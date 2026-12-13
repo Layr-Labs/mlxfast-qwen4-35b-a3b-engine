@@ -1,0 +1,13 @@
+.build/
+.build-worker/
+.swiftpm/
+benchd-bin/
+weights/
+reference_weights/
+goldens/
+*.golden.json
+score.json
+*.sha256.tmp
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,17 @@
+# Verified <sha256> <bytes> <path> manifest for mlx-community/Qwen4-35B-A3B-oQ4e-mtp@1818a053e7a73515b84be7661dd628c4db7e375f
+# (13 files: 7 weight shards + 6 JSON configs; byte-identical to Darkbloom v0.10.23 / 2026-12-04-r2).
+# Embedded 1-layer native Lightning MTP head (76 mtp.* tensors across shards 3, 4, 7):
+#   provenance sha256 = 8b37b80a1b6ca70af51114666b56654b6ad966e28e4726026a62cc227c457f86 (14947520924 bytes)
+bdbe3b2d72d1a5b32b0b11a5a71ab9330631c150ce9cdf7b1cbd3731efed9066 220062 config.json
+fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc 201 generation_config.json
+d749c002f404a445dbd02fcdd0de66b3511291c625665106d76769b2c1ed881a 5000135784 model-00001-of-00007.safetensors
+9c2b2d23c48f885b2bb222a4fffdb5ccd239e52582b7fd2ec815a3d6c2d545ec 5000135846 model-00002-of-00007.safetensors
+f2421bff8b51bc3534f3bc0a86c598c66e9b809143d585ee43f5e416841ad8e5 5014005763 model-00003-of-00007.safetensors
+ecd5c9677b60256c2ca8b433c11c3f09fbc57a0a640b8ca438d70a52e5a62729 5101663561 model-00004-of-00007.safetensors
+398b835c63e2382fc350f63aa31cfd74da78064909a8f0e9187ea293cffae585 5133842457 model-00005-of-00007.safetensors
+cb1198bca2c9e9448fcef45f9d5b4efd3fc17fad81783276f65d007679830ed2 5133842480 model-00006-of-00007.safetensors
+112b8e4fa5933072b0fcf25ca287dfa83dac9af55f1905628c37a6da30bf64e8 4831851600 model-00007-of-00007.safetensors
+5ace46422784a7c05e4b43015ebf009035139efcc2fdd12793c74dfff4ece333 351614 model.safetensors.index.json
+87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b 476 preprocessor_config.json
+7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af 132 processor_config.json
+c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a 471 video_preprocessor_config.json

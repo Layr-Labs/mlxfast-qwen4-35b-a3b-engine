@@ -1,0 +1,414 @@
+# qwen4-35b-a3b-mlx-v1 RANKED BENCHMARK.
+#
+# benchmark.json's runner.workflow names this file. Yukon dispatches it once per
+# submission; a hosted no-credential surface check runs first, and only if it
+# passes does the measurement reach the ranked Apple Silicon M5 Max 128 GB box.
+#
+# NO SECRET, ANYWHERE, BY DESIGN. This file references no repository secret,
+# inherits none, and asks for read-only contents permission only. Hidden assets
+# (the timed-pool goldens, the hidden correctness golden, the reference baseline
+# workspace, the box calibration band, and the pinned benchd binary) are staged
+# out of band on the box and pin-verified by tools/ranked-box-preflight.sh
+# against fixtures/qwen4_35b_a3b_mlx_v1_track.json before any build or GPU work.
+#
+# NOTE ON ENV VAR NAMES: MLXFAST_QWEN38_GOLDEN_DIR and MLXFAST_QWEN_MTP_TRACK_ID
+# are hardcoded inside the pinned official benchd binary and the runner service
+# environment. They are retained verbatim here and in tools/seatbelt-profile.py
+# so the Seatbelt deny-list and benchd contract stay synchronized.
+#
+# Trigger: workflow_dispatch ONLY (no pull_request, push, or schedule trigger).
+# Public benchd channel: Layr-Labs/benchd (verified via tools/fetch-benchd.sh).
+# Runner hook: ACTIONS_RUNNER_HOOK_JOB_STARTED verifies pinned workflow and non-editable surface.
+
+name: Qwen 4 35B-A3B MLX ranked benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      prestaged_metallib:
+        description: >-
+          Use the box-staged mlx.metallib + fingerprint sidecar from
+          MLXFAST_METALLIB_STAGE instead of building the Metal library in the
+          job. The sidecar fingerprint must equal the checkout's vendored-source
+          fingerprint; on a mismatch (a candidate that edits a vendored kernel)
+          the job builds the library from the checkout instead.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  surface-check:
+    name: editable-surface + static review (hosted, no GPU, no credential)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+          persist-credentials: false
+          # Full history so the protected default branch is present as
+          # origin/<default branch> for the trusted protected-tip surface gate.
+          fetch-depth: 0
+
+      - name: Candidate diff stays inside the protected base's editable surface
+        id: surface
+        # THE DISPATCHED COMMIT DOES NOT JUDGE ITSELF. The editablePaths
+        # allowlist and every gate script are extracted from the protected
+        # default branch tip (origin/<default branch>), never from the candidate
+        # or merge-base. Every file outside editablePaths must match the
+        # protected default branch tip identically (blocking stale-base
+        # downgrades and tampering), while queued submissions branched before an
+        # editablePaths-only frontier promotion remain valid.
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+          if ! base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"; then
+            echo "::error::the protected default branch ${DEFAULT_BRANCH} is not in the checkout (${base_ref}); refusing to judge the candidate against its own benchmark.json" >&2
+            exit 1
+          fi
+          if ! git merge-base "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "::error::the dispatched commit ${GITHUB_SHA} shares no history with protected ${DEFAULT_BRANCH} (${base_sha}); refusing unrelated-history submission" >&2
+            exit 1
+          fi
+          trusted="${RUNNER_TEMP}/trusted-surface-gate"
+          mkdir -p "${trusted}"
+          for script in \
+            enforce-modifiable-surface.sh \
+            hardened-git.sh \
+            overlay-editable-paths.sh \
+            apply-optional-defaults.sh \
+            submission-static-review-checks.sh; do
+            git show "${base_sha}:.github/scripts/${script}" > "${trusted}/${script}"
+            chmod 755 "${trusted}/${script}"
+          done
+          echo "protected base ${base_sha} (${DEFAULT_BRANCH} tip); candidate ${GITHUB_SHA}"
+          if ! BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
+            "${trusted}/enforce-modifiable-surface.sh"; then
+            echo "::error::non-editable/protected files in ${GITHUB_SHA} differ from current protected ${DEFAULT_BRANCH} (${base_sha}); rebase onto latest ${DEFAULT_BRANCH} before submitting" >&2
+            exit 1
+          fi
+          {
+            echo "base_sha=${base_sha}"
+            echo "trusted_dir=${trusted}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Overlay candidate editablePaths onto a clean protected base worktree
+        env:
+          BASE_SHA: ${{ steps.surface.outputs.base_sha }}
+          TRUSTED_DIR: ${{ steps.surface.outputs.trusted_dir }}
+        run: |
+          set -euo pipefail
+          base_tree="${RUNNER_TEMP}/trusted-base-checkout"
+          rm -rf "${base_tree}"
+          git worktree add --detach "${base_tree}" "${BASE_SHA}"
+          (
+            cd "${base_tree}"
+            SUBMISSION_WORKTREE="${GITHUB_WORKSPACE}" \
+            TRUSTED_MAIN_SHA="${BASE_SHA}" \
+            CONTRACT_PATH=benchmark.json \
+              "${TRUSTED_DIR}/overlay-editable-paths.sh"
+          )
+          git worktree remove --force "${base_tree}"
+
+      - name: Protected default for an absent optional editable path
+        env:
+          BASE_SHA: ${{ steps.surface.outputs.base_sha }}
+          TRUSTED_DIR: ${{ steps.surface.outputs.trusted_dir }}
+        run: |
+          set -euo pipefail
+          "${TRUSTED_DIR}/apply-optional-defaults.sh"
+
+      - name: Benchmark manifest lint
+        run: |
+          set -euo pipefail
+          python3 tools/lint-benchmark-manifest.py --gitlink-targets report
+
+      - name: Submission static review (diff + whole-surface)
+        env:
+          BASE_SHA: ${{ steps.surface.outputs.base_sha }}
+          TRUSTED_DIR: ${{ steps.surface.outputs.trusted_dir }}
+        run: |
+          set -euo pipefail
+          if [[ "${BASE_SHA}" != "${GITHUB_SHA}" ]]; then
+            MLXFAST_SUBMISSION_REVIEW_BASE_SHA="${BASE_SHA}" \
+            HEAD_SHA="${GITHUB_SHA}" \
+            CONTRACT_PATH=benchmark.json \
+              "${TRUSTED_DIR}/submission-static-review-checks.sh"
+          fi
+          CONTRACT_PATH=benchmark.json \
+          MLXFAST_SUBMISSION_REVIEW_MODE=whole-surface \
+            "${TRUSTED_DIR}/submission-static-review-checks.sh"
+
+      - name: Workflow egress scan
+        run: ./tools/ci-workflow-egress-scan.sh
+
+  ranked:
+    name: ranked measurement (self-hosted, qwen4-35b-a3b-mlx-v1 box)
+    needs: surface-check
+    runs-on: [self-hosted, macOS, qwen4-35b-a3b-mlx-v1]
+    timeout-minutes: 360
+    env:
+      MLXFAST_MACMON_CANDIDATES: /opt/homebrew/bin/macmon
+      MLXFAST_MIN_WIRED_LIMIT_MB: "98304"
+      MLXFAST_REQUIRE_FAN_HELPER: "1"
+      MLXFAST_REQUIRE_ISOLATED_RUNNER: "1"
+      MLXFAST_OFFICIAL_BENCHMARK_RUN: "1"
+      DARKBLOOM_QWEN4_PLE_RESIDENCY: "memory"
+      DARKBLOOM_QWEN4_HC_PREFILL_NAX: "1"
+      DARKBLOOM_QWEN4_RESERVED_TOKEN_MASK: "1"
+      DARKBLOOM_QWEN4_DECODE_STEPS_BETWEEN_CHUNKS: "2"
+      MLXFAST_MAX_WEIGHTS_BYTES: "47244640256"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: false
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Re-verify protected base surface gate on the ranked box
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+          if ! base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"; then
+            echo "::error::the protected default branch ${DEFAULT_BRANCH} is not in the checkout (${base_ref}); refusing to run on the ranked box" >&2
+            exit 1
+          fi
+          if ! git merge-base "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "::error::the dispatched commit ${GITHUB_SHA} shares no history with protected ${DEFAULT_BRANCH} (${base_sha}); refusing unrelated-history submission on the ranked box" >&2
+            exit 1
+          fi
+          trusted="${RUNNER_TEMP}/ranked-trusted-gate"
+          rm -rf "${trusted}"
+          mkdir -p "${trusted}"
+          for script in enforce-modifiable-surface.sh hardened-git.sh apply-optional-defaults.sh; do
+            git show "${base_sha}:.github/scripts/${script}" > "${trusted}/${script}"
+            chmod 755 "${trusted}/${script}"
+          done
+          if ! BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
+            "${trusted}/enforce-modifiable-surface.sh"; then
+            echo "::error::non-editable/protected files in ${GITHUB_SHA} differ from current protected ${DEFAULT_BRANCH} (${base_sha}); refusing stale non-editable submission on the ranked box -- rebase onto latest ${DEFAULT_BRANCH}" >&2
+            exit 1
+          fi
+          BASE_SHA="${base_sha}" "${trusted}/apply-optional-defaults.sh"
+
+      - name: Runner environment carries the box paths and the toolchain
+        run: |
+          set -euo pipefail
+          fail=0
+          for var in BENCHD_BIN_DIR MLXFAST_REFERENCE_DIR MLXFAST_BASELINE_WORKSPACE MLXFAST_QWEN38_GOLDEN_DIR; do
+            eval "value=\${${var}:-}"
+            if [[ -z "${value}" ]]; then
+              echo "::error::${var} is not exported by the runner service environment" >&2
+              fail=1
+            elif [[ ! -d "${value}" ]]; then
+              echo "::error::${var}=${value} is not a directory on this box" >&2
+              fail=1
+            fi
+          done
+          for var in MLXFAST_BASELINE_CALIBRATION; do
+            eval "value=\${${var}:-}"
+            if [[ -z "${value}" ]]; then
+              echo "::error::${var} is not exported by the runner service environment (run tools/calibrate-box.sh on this box)" >&2
+              fail=1
+            elif [[ ! -f "${value}" ]]; then
+              echo "::error::${var}=${value} is not a file on this box" >&2
+              fail=1
+            fi
+          done
+          if [[ "${{ inputs.prestaged_metallib }}" == "true" ]]; then
+            stage="${MLXFAST_METALLIB_STAGE:-}"
+            if [[ -z "${stage}" || ! -f "${stage}/mlx.metallib" || ! -f "${stage}/mlx.metallib.fingerprint" ]]; then
+              echo "::error::prestaged_metallib was requested but MLXFAST_METALLIB_STAGE does not name a directory holding mlx.metallib and mlx.metallib.fingerprint" >&2
+              fail=1
+            fi
+          fi
+          for tool in swift git jq python3 bc shasum; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::${tool} is not on the runner service PATH" >&2; fail=1; }
+          done
+          [[ "${fail}" == "0" ]] || exit 1
+          echo "runner environment ok: benchd=${BENCHD_BIN_DIR} reference=${MLXFAST_REFERENCE_DIR} baseline_workspace=${MLXFAST_BASELINE_WORKSPACE} baseline_calibration=${MLXFAST_BASELINE_CALIBRATION} goldens=${MLXFAST_QWEN38_GOLDEN_DIR} swift=$(command -v swift) prestaged_metallib=${{ inputs.prestaged_metallib }}"
+
+      - name: Reference workspace is the pinned commit, built and staged
+        run: |
+          set -euo pipefail
+          want="$(jq -r '.baseline_reference_commit // ""' fixtures/qwen4_35b_a3b_mlx_v1_track.json)"
+          if [[ ! "${want}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the track contract declares no 40-hex baseline_reference_commit (got '${want}')" >&2
+            exit 1
+          fi
+          have="$(git -c safe.directory="${MLXFAST_BASELINE_WORKSPACE}" -C "${MLXFAST_BASELINE_WORKSPACE}" rev-parse HEAD 2>/dev/null || true)"
+          if [[ "${have}" != "${want}" ]]; then
+            echo "::error::the reference workspace at ${MLXFAST_BASELINE_WORKSPACE} is at '${have:-nothing}' but the contract pins ${want}; re-stage it on the box with tools/stage-baseline-workspace.sh" >&2
+            exit 1
+          fi
+          staged="${MLXFAST_BASELINE_WORKSPACE}/.build/release"
+          if [[ ! -x "${staged}/bench-worker" ]]; then
+            echo "::error::the reference workspace has no executable worker at ${staged}/bench-worker; nothing in this job builds it" >&2
+            exit 1
+          fi
+          for artifact in mlx.metallib mlx.metallib.fingerprint pagedattention.metal; do
+            if [[ ! -f "${staged}/${artifact}" ]]; then
+              echo "::error::the reference worker has no sibling ${artifact} at ${staged}/${artifact}" >&2
+              exit 1
+            fi
+          done
+          if [[ ! -d "${staged}/mlx-swift-lm_MLXLMCommon.bundle" ]]; then
+            echo "::error::the reference worker has no sibling mlx-swift-lm_MLXLMCommon.bundle at ${staged}/mlx-swift-lm_MLXLMCommon.bundle" >&2
+            exit 1
+          fi
+          if [[ ! -f "${MLXFAST_BASELINE_WORKSPACE}/weights/config.json" ]]; then
+            echo "::error::the reference workspace has no transformed weights at ${MLXFAST_BASELINE_WORKSPACE}/weights" >&2
+            exit 1
+          fi
+          echo "reference workspace ok: ${MLXFAST_BASELINE_WORKSPACE} at ${want}, worker staged with its metallib pair, Qwen4 Metal bundle, and transformed weights"
+
+      - name: Ranked box preflight (staged assets, contract pins, no credential)
+        run: ./tools/ranked-box-preflight.sh
+
+      - name: Empty the resident log root before any entry code runs
+        run: |
+          set -euo pipefail
+          rm -f score.json score.json.sha256
+          root="${RUNNER_TEMP}/mlxfast-resident-logs"
+          tools/resident-log-root.sh prepare "${root}" >/dev/null
+          echo "RESIDENT_UP_LOG_ROOT=${root}" >> "${GITHUB_ENV}"
+
+      - name: Ranked box hygiene (Spotlight off, isolated runner, AC power, thermal)
+        run: ./tools/ranked-box-hygiene.sh
+
+      - name: Resolve the pinned benchd (sha256 + bytes, no credential)
+        run: ./tools/fetch-benchd.sh
+
+      - name: Restore the worker build cache (content-keyed, box-owned)
+        run: |
+          set -euo pipefail
+          if tools/build-cache.sh restore; then
+            echo "MLXFAST_BUILD_CACHE_HIT=1" >> "${GITHUB_ENV}"
+          else
+            echo "MLXFAST_BUILD_CACHE_HIT=0" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Setup (toolchain, Metal kernels, pinned checkpoint)
+        env:
+          MLXFAST_OFFICIAL_BENCHMARK_RUN: "1"
+        run: |
+          set -euo pipefail
+          if [[ "${MLXFAST_BUILD_CACHE_HIT}" == "1" ]]; then
+            want="$(tools/build-mlx-metallib.sh --print-fingerprint)"
+            have="$(awk '/^mlxfast-metallib-fingerprint-v1 /{print $2}' .build-worker/release/mlx.metallib.fingerprint)"
+            if [[ -z "${have}" || "${have}" != "${want}" ]]; then
+              echo "::error::the cached mlx.metallib.fingerprint (${have:-none}) is not this checkout's vendored-source fingerprint (${want}); refusing" >&2
+              exit 1
+            fi
+            echo "build cache hit: reusing bench-worker, the trusted CLI and mlx.metallib (fingerprint ${want})"
+            MLXFAST_SKIP_SWIFT_BUILD=1 MLXFAST_SKIP_MLX_METALLIB=1 MLXFAST_MLX_METALLIB="${PWD}/.build-worker/release/mlx.metallib" ./setup.sh
+            tools/stage-bench-worker.sh
+          elif [[ "${{ inputs.prestaged_metallib }}" == "true" ]] \
+            && [[ "$(awk '/^mlxfast-metallib-fingerprint-v1 /{print $2}' "${MLXFAST_METALLIB_STAGE}/mlx.metallib.fingerprint")" == "$(tools/build-mlx-metallib.sh --print-fingerprint)" ]]; then
+            stage="${MLXFAST_METALLIB_STAGE}"
+            want="$(tools/build-mlx-metallib.sh --print-fingerprint)"
+            echo "pre-staged mlx.metallib adopted: fingerprint ${want} verified against the vendored tree"
+            MLXFAST_SKIP_MLX_METALLIB=1 MLXFAST_MLX_METALLIB="${stage}/mlx.metallib" ./setup.sh
+            mkdir -p .build-worker/release
+            cp "${stage}/mlx.metallib" .build-worker/release/mlx.metallib
+            cp "${stage}/mlx.metallib.fingerprint" .build-worker/release/mlx.metallib.fingerprint
+            tools/stage-bench-worker.sh
+          else
+            if [[ "${{ inputs.prestaged_metallib }}" == "true" ]]; then
+              echo "the pre-staged mlx.metallib fingerprint is not this checkout's vendored-source fingerprint ($(tools/build-mlx-metallib.sh --print-fingerprint)): building mlx.metallib from this checkout"
+            fi
+            ./setup.sh
+          fi
+
+      - name: Save the worker build cache
+        if: env.MLXFAST_BUILD_CACHE_HIT != '1'
+        run: tools/build-cache.sh save
+
+      - name: Transform the reference checkpoint with the candidate's transform
+        env:
+          MLXFAST_OFFICIAL_BENCHMARK_RUN: "1"
+        run: |
+          set -euo pipefail
+          [[ -d "${MLXFAST_REFERENCE_DIR}" ]] || { echo "::error::MLXFAST_REFERENCE_DIR=${MLXFAST_REFERENCE_DIR} is not a directory" >&2; exit 1; }
+          rm -rf weights
+          tools/sandboxed-cli.sh transform --reference "${MLXFAST_REFERENCE_DIR}" --output weights
+          [[ -f weights/config.json ]] || { echo "::error::the transform wrote no weights/config.json" >&2; exit 1; }
+          echo "transformed tree: $(find weights -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ') files; digest $("${BENCHD_BIN_DIR}/benchd" weights-digest --weights weights 2>/dev/null || echo unavailable)"
+
+      - name: Verify pinned embedded MTP head declaration and weights digest
+        env:
+          MLXFAST_OFFICIAL_BENCHMARK_RUN: "1"
+        run: |
+          set -euo pipefail
+          tools/spec-declaration.sh validate --weights weights
+          .build/release/mlxfast-swift verify-mtp-head --weights weights
+
+      - name: Record the dispatched candidate sha (author-at-seal)
+        run: |
+          printf '%s\n' "${GITHUB_SHA}" > "${RUNNER_TEMP}/candidate.sha"
+          {
+            printf 'MLXFAST_CANDIDATE_SHA_FILE=%s\n' "${RUNNER_TEMP}/candidate.sha"
+            printf 'MLXFAST_COMMIT_SHA=%s\n' "${GITHUB_SHA}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Sensor check before timing
+        run: |
+          set -euo pipefail
+          MLXFAST_MACMON=""
+          if [[ -n "${MLXFAST_MACMON_BIN:-}" && -x "${MLXFAST_MACMON_BIN}" ]]; then MLXFAST_MACMON="${MLXFAST_MACMON_BIN}"; fi
+          if [[ -z "${MLXFAST_MACMON}" ]] && command -v macmon >/dev/null 2>&1; then MLXFAST_MACMON="$(command -v macmon)"; fi
+          if [[ -z "${MLXFAST_MACMON}" ]]; then
+            IFS=: read -r -a candidates <<< "${MLXFAST_MACMON_CANDIDATES}:${HOME}/bin/macmon"
+            for c in "${candidates[@]}"; do [[ -x "${c}" ]] && { MLXFAST_MACMON="${c}"; break; }; done
+          fi
+          if [[ -z "${MLXFAST_MACMON}" ]]; then
+            echo "::error::macmon was not found (MLXFAST_MACMON_BIN, PATH, ${MLXFAST_MACMON_CANDIDATES}, ${HOME}/bin/macmon); the cool gate needs its GPU temperature reader" >&2
+            exit 1
+          fi
+          export MLXFAST_MACMON MLXFAST_MACMON_BIN="${MLXFAST_MACMON}"
+          { printf 'MLXFAST_MACMON=%s\n' "${MLXFAST_MACMON}"; printf 'MLXFAST_MACMON_BIN=%s\n' "${MLXFAST_MACMON}"; } >> "${GITHUB_ENV}"
+          load="$(sysctl -n vm.loadavg | awk '{print $2}')"
+          util="$("${MLXFAST_MACMON}" pipe -s1 2>/dev/null | jq -r '.gpu_usage[1] // 1' || true)"
+          temp="$("${MLXFAST_MACMON}" pipe -s1 2>/dev/null | jq -r '.temp.gpu_temp_avg // empty')"
+          if [[ -z "${temp}" ]]; then
+            echo "::error::the GPU temperature reader stopped returning samples between preflight and timing; refusing to hand the cool gate a dead sensor" >&2
+            exit 1
+          fi
+          if [[ "$(jq -n --argjson t "${temp}" '$t > 5')" != "true" ]]; then
+            echo "::error::GPU temperature reads ${temp}C, at or below the 5C implausibility floor; the sensor is broken or frozen" >&2
+            exit 1
+          fi
+          echo "ranked: starting line (load=${load} gpu_util=${util} gpu_temp=${temp}C); the per-phase 50C cool gate inside the pinned benchd holds every timed leg"
+
+      - name: Benchmark (benchd iterate --mode official, seal)
+        run: |
+          rm -f score.json score.json.sha256
+          MLXFAST_SCORE_PATH=score.json \
+          MLXFAST_BASELINE_WORKSPACE="${MLXFAST_BASELINE_WORKSPACE}" \
+          MLXFAST_BASELINE_CALIBRATION="${MLXFAST_BASELINE_CALIBRATION}" \
+            ./tools/qwen4-35b-a3b-measure-and-score.sh
+
+      - name: Clean resident log root after measurement
+        if: always()
+        run: |
+          set -euo pipefail
+          root="${RESIDENT_UP_LOG_ROOT:-${RUNNER_TEMP:+${RUNNER_TEMP}/mlxfast-resident-logs}}"
+          if [[ -n "${root}" ]]; then
+            tools/resident-log-root.sh clean "${root}"
+          fi
+
+      - name: Upload score artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: benchmark-results-${{ github.run_id }}
+          path: score.json
+          if-no-files-found: error

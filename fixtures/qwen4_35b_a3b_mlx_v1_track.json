@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "track_id": "qwen4-35b-a3b-mlx-v1",
+  "track_name": "Qwen 4 35B-A3B native Swift MLX (Darkbloom v0.10.23 + native MTP)",
+  "official_scoring_enabled": true,
+  "official_pairs": 3,
+  "official_pair_combine": "mean",
+  "runner": {
+    "provider": "github-actions",
+    "workflow": "benchmark.yml",
+    "maxConcurrentWorkflows": 2
+  },
+  "runner_name": "qwen4_moe",
+  "allowed_modes": [
+    "serial",
+    "mtp"
+  ],
+  "benchmark_name": "mlxfast-qwen4-35b-a3b",
+  "kv_backend": "paged",
+  "scored_batch_size": 1,
+  "decode_speedup_floor": 0.95,
+  "prefill_speedup_floor": 0.95,
+  "scores_against_live_control_leg": true,
+  "paired_flow_retired": true,
+  "prefill_band_up_tolerance": 0.05,
+  "prefill_band_down_tolerance": 0.05,
+  "decode_band_up_tolerance": 0.03,
+  "decode_band_down_tolerance": 0.05,
+  "decode_band_down_enabled": false,
+  "prefill_band_down_enabled": false,
+  "score_decode_weight": 0.75,
+  "score_prefill_weight": 0.25,
+  "correctness_steps": 64,
+  "benchmark_decode_steps": 128,
+  "local_submit_benchmark_decode_steps": 1023,
+  "official_prefill_warmup_runs": 1,
+  "official_prefill_timed_runs": 1,
+  "vocab_size": 248320,
+  "num_hidden_layers": 40,
+  "seed_tokens": 512,
+  "golden_model_type": "qwen4_moe",
+  "scored_exponents": {
+    "prefill_gain_exponent": 0.25,
+    "decode_gain_exponent": 0.75
+  },
+  "live_goldens": [
+    "live-1",
+    "live-2",
+    "live-3"
+  ],
+  "timed_prompt_pool": [
+    {
+      "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-1.golden.json",
+      "sha256": "223f2909c9cdff73f42fbf9926894f9a701dd9d8a360799540d566a71f04b192",
+      "bytes": 32877
+    },
+    {
+      "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-2.golden.json",
+      "sha256": "41a73fd319fff961b5bb10c4c7e57ede40443b119429572731f1a356dd8da783",
+      "bytes": 32410
+    },
+    {
+      "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-3.golden.json",
+      "sha256": "8a95d3207f0716161781e16bd83c9637ecdba68f75f6e7e50b157a398edf09c2",
+      "bytes": 32922
+    }
+  ],
+  "hidden_correctness_golden": {
+    "sha256": "f1ec93ec63639ef1c68ed3f0d96be518c1e1d584bf570759904386fd91270543",
+    "bytes": 32883
+  },
+  "warmup_golden": {
+    "sha256": "9dbd9472f9a5a2d3e0110ffb5de68ca6f433cc039fb43028e2f8e59d5718e9ca",
+    "bytes": 33072
+  },
+  "baseline_reference_commit": "4461114c1b691edf767a76e21592caa112bd2782",
+  "d_inference_revision": "078b094a04",
+  "mlx_swift_revision": "b1c94d29c5ddff16838fdc25b83fbe8fde48b3e8",
+  "mlx_swift_lm_revision": "0abe55cab0bcc5227510dc30e73a344fd617296e",
+  "target": {
+    "upstream_model_id": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "base_model_id": "Qwen/Qwen4-35B-A3B",
+    "quantized_model_id": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "upstream_revision": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "architecture": "Qwen4MoeForConditionalGeneration",
+    "model_type": "qwen4_moe",
+    "text_model_type": "qwen4_moe_text",
+    "hidden_size": 2048,
+    "num_hidden_layers": 40,
+    "vocab_size": 248320,
+    "format": "safetensors",
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "tensor_namespace": "language_model",
+    "mlp_kind": "moe",
+    "n_routed_experts": 256,
+    "num_experts_per_tok": 8,
+    "max_position_embeddings": 1048576,
+    "manifest_path": "fixtures/qwen4-weights.sha256",
+    "mtp_drafter": {
+      "embedded": true,
+      "tensor_prefix": "mtp.",
+      "tensor_count": 76,
+      "shards": [
+        "model-00003-of-00007.safetensors",
+        "model-00004-of-00007.safetensors",
+        "model-00007-of-00007.safetensors"
+      ],
+      "num_hidden_layers": 1,
+      "max_draft_tokens": 3
+    }
+  },
+  "scoring_semantics": {
+    "formula": "composite = prefill_gain ^ 0.25 * decode_gain ^ 0.75. Per component: gain = control / candidate per-token time (serial-anchored -- a faster candidate scores > 1). Paired on M5 Max 128 GB: official_pairs pairs of serial-control leg vs candidate leg (serial or native 1-layer MTP up to depth 3), single-stream (scored_batch_size 1) on native paged KV."
+  },
+  "mtp_head": {
+    "decoder": "mtp",
+    "embedded": true,
+    "shards": [
+      "model-00003-of-00007.safetensors",
+      "model-00004-of-00007.safetensors",
+      "model-00007-of-00007.safetensors"
+    ],
+    "sha256": "8b37b80a1b6ca70af51114666b56654b6ad966e28e4726026a62cc227c457f86",
+    "bytes": 14947520924,
+    "max_draft_tokens": 3,
+    "permitted_draft_depths": [
+      1,
+      2,
+      3
+    ]
+  },
+  "live_golden_speculative": {
+    "mtp1": {
+      "live-1": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-1.golden.json",
+        "sha256": "223f2909c9cdff73f42fbf9926894f9a701dd9d8a360799540d566a71f04b192",
+        "bytes": 32877
+      },
+      "live-2": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-2.golden.json",
+        "sha256": "41a73fd319fff961b5bb10c4c7e57ede40443b119429572731f1a356dd8da783",
+        "bytes": 32410
+      },
+      "live-3": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-3.golden.json",
+        "sha256": "8a95d3207f0716161781e16bd83c9637ecdba68f75f6e7e50b157a398edf09c2",
+        "bytes": 32922
+      }
+    },
+    "mtp2": {
+      "live-1": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-1.golden.json",
+        "sha256": "223f2909c9cdff73f42fbf9926894f9a701dd9d8a360799540d566a71f04b192",
+        "bytes": 32877
+      },
+      "live-2": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-2.golden.json",
+        "sha256": "41a73fd319fff961b5bb10c4c7e57ede40443b119429572731f1a356dd8da783",
+        "bytes": 32410
+      },
+      "live-3": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-3.golden.json",
+        "sha256": "8a95d3207f0716161781e16bd83c9637ecdba68f75f6e7e50b157a398edf09c2",
+        "bytes": 32922
+      }
+    },
+    "mtp3": {
+      "live-1": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-1.golden.json",
+        "sha256": "223f2909c9cdff73f42fbf9926894f9a701dd9d8a360799540d566a71f04b192",
+        "bytes": 32877
+      },
+      "live-2": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-2.golden.json",
+        "sha256": "41a73fd319fff961b5bb10c4c7e57ede40443b119429572731f1a356dd8da783",
+        "bytes": 32410
+      },
+      "live-3": {
+        "r2_path": "correctness_prompts/qwen4-35b-a3b-mlx-v1/live-3.golden.json",
+        "sha256": "8a95d3207f0716161781e16bd83c9637ecdba68f75f6e7e50b157a398edf09c2",
+        "bytes": 32922
+      }
+    }
+  },
+  "calibration_max_cv_percent": 1.0,
+  "scope": {
+    "mode": "full"
+  }
+}

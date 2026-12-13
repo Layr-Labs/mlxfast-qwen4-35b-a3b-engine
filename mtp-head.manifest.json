@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "source": "pinned",
+  "embedded": true,
+  "sha256": "8b37b80a1b6ca70af51114666b56654b6ad966e28e4726026a62cc227c457f86",
+  "bytes": 14947520924,
+  "max_bytes": 16106127360,
+  "max_draft_tokens": 3,
+  "spec": {
+    "decoder": "mtp",
+    "enabled": false,
+    "num_speculative_tokens": 0
+  }
+}

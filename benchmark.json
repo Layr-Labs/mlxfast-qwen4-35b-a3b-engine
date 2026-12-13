@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "name": "mlxfast-qwen4-35b-a3b",
+  "trackId": "qwen4-35b-a3b-mlx-v1",
+  "description": "Native Swift Qwen 4 35B-A3B paged inference with native 1-layer MTP speculative decoding. Paired scoring on M5 Max 128 GB.",
+  "category": "swift",
+  "direction": "+",
+  "editablePaths": [
+    "Vendor/mlx-swift-lm/Libraries/MLXLLM/Models/Qwen4Exp",
+    "Vendor/mlx-swift-lm/Libraries/MLXLMCommon/ContinuousBatchingV2",
+    "Vendor/mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels",
+    "mtp-head.manifest.json"
+  ],
+  "optionalEditablePaths": [
+    "mtp-head.manifest.json"
+  ],
+  "editableSurfaceByteBudget": {
+    "exemptPathMaxBytes": 512000000,
+    "exemptPathMaxFileBytes": 100000000,
+    "maxTotalBytes": 15000000,
+    "maxFileBytes": 524288,
+    "maxGrowthBytes": 262144
+  },
+  "contractPath": "fixtures/qwen4_35b_a3b_mlx_v1_track.json",
+  "setupCommand": [
+    "bash",
+    "-c",
+    "./tools/fetch-benchd.sh && ./setup.sh"
+  ],
+  "preSubmitCommand": [
+    "bash",
+    "-c",
+    "./tools/qwen4-35b-a3b-measure-and-score.sh --preflight-only"
+  ],
+  "benchmarkCommand": [
+    "bash",
+    "-c",
+    "MLXFAST_SCORE_PATH=score.json ./tools/benchmark.sh --local-iterate"
+  ],
+  "runner": {
+    "provider": "github-actions",
+    "workflow": "benchmark.yml",
+    "maxConcurrentWorkflows": 2
+  },
+  "minScoreImprovementBips": 50,
+  "scoreArtifact": "benchmark-results-<run_id>/score.json",
+  "scorePath": "score.json",
+  "scoring": {
+    "mode": "qwen4-native-paged-mtp-composite",
+    "formula": "composite = prefill_gain^0.25 * decode_gain^0.75",
+    "scoredExponents": {
+      "prefillGainExponent": 0.25,
+      "decodeGainExponent": 0.75
+    },
+    "scoredBatchSize": 1,
+    "kvBackend": "paged",
+    "specMode": "mtp",
+    "pairsPerCohort": 3,
+    "minPairsPerCohort": 3,
+    "decodeSpeedupFloor": 0.95,
+    "decodeSpeedupCeiling": 5.0
+  },
+  "leaderboard": {
+    "namespace": "qwen4-35b-a3b-mlx-v1"
+  },
+  "staticReviewTrackId": "qwen4-35b-a3b-mlx-v1",
+  "commands": null
+}
