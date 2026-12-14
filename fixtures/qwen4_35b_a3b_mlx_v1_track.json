@@ -73,7 +73,7 @@
     "sha256": "9dbd9472f9a5a2d3e0110ffb5de68ca6f433cc039fb43028e2f8e59d5718e9ca",
     "bytes": 33072
   },
-  "baseline_reference_commit": "4461114c1b691edf767a76e21592caa112bd2782",
+  "baseline_reference_commit": "13ef41dc4adf0d62b616a93e603e659f041dfe7b",
   "d_inference_revision": "078b094a04",
   "mlx_swift_revision": "b1c94d29c5ddff16838fdc25b83fbe8fde48b3e8",
   "mlx_swift_lm_revision": "0abe55cab0bcc5227510dc30e73a344fd617296e",
