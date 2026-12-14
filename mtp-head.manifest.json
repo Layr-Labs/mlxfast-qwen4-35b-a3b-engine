@@ -7,8 +7,8 @@
   "max_bytes": 16106127360,
   "max_draft_tokens": 3,
   "spec": {
-    "decoder": "mtp",
-    "enabled": false,
-    "num_speculative_tokens": 0
+    "decoder": "dflash",
+    "enabled": true,
+    "num_speculative_tokens": 3
   }
 }
