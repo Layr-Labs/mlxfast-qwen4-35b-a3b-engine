@@ -45,8 +45,8 @@ enum Qwen4ExpNGramIDKernel {
     /// history for the previous EOS).
     static let maxWidth = 16
 
-    /// Widest prompt chunk the launch serves; each thread's EOS scan is
-    /// linear in the history.
+    /// Widest prompt chunk the launch serves; each thread checks only the
+    /// last `(n - 1) <= 7` positions in O(1) time.
     static let promptMaxWidth = 2_048
     static let promptEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT"]?
@@ -108,15 +108,18 @@ enum Qwen4ExpNGramIDKernel {
             auto row = history + size_t(b) * size_t(L);
             const int p = L - W + t;
             const int64_t eos = int64_t(EOS);
-            // The cummax of EOS positions at p - 1 (-1 when none).
-            int64_t previous_eos = -1;
-            for (int q = 0; q < p; ++q) {
+            const int n = 2 + h / HPN;
+            // O(1) backward EOS check: only EOS within the last (n - 1) <= 7
+            // positions can invalidate a shift k in 1 ..< n.
+            const int q_min = metal::max(0, p - (n - 1));
+            int64_t previous_eos = int64_t(q_min) - 1;
+            for (int q = p - 1; q >= q_min; --q) {
               if (row[q] == eos) {
                 previous_eos = int64_t(q);
+                break;
               }
             }
             const int64_t position_in_segment = int64_t(p) - (previous_eos + 1);
-            const int n = 2 + h / HPN;
             int64_t mixed = 0;
             for (int k = 0; k < n; ++k) {
               int64_t token;

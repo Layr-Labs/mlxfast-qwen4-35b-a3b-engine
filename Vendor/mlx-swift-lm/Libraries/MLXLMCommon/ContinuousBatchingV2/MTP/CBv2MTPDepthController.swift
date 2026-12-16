@@ -185,6 +185,9 @@ final class CBv2MTPDepthController {
     }
 
     private var warmedVerificationShapes: Set<VerificationShape> = []
+    /// Per-bucket acceptance gates of a fixed depth (`CBv2MTPFixedDepthGate`).
+    private var fixedGates: [Int: CBv2MTPFixedDepthGate] = [:]
+    private var fixedGateRows: [CBv2RequestID] = []
     private var workloadRows: [CBv2RequestID] = []
     private var lastDecision = CBv2MTPDepthDecision(
         depth: 0, decodeRowBucket: 0, reason: "inactive", isExploration: false)
@@ -338,6 +341,17 @@ final class CBv2MTPDepthController {
         var state = buckets[decodeRowBucket] ?? BucketState()
         state.acceptance.observe(drafted: drafted, accepted: accepted)
         buckets[decodeRowBucket] = state
+        if fixedDepth != nil, CBv2MTPFixedDepthGate.enabled {
+            fixedGates[decodeRowBucket, default: CBv2MTPFixedDepthGate()].observe(
+                drafted: drafted, accepted: accepted)
+        }
+    }
+
+    /// A different set of rows is a different text: its gate starts fresh.
+    func beginFixedGateRows(_ rowIDs: [CBv2RequestID]) {
+        guard fixedDepth != nil, rowIDs != fixedGateRows else { return }
+        fixedGateRows = rowIDs
+        fixedGates.removeAll(keepingCapacity: true)
     }
 
     func observeCost(decodeRowBucket: Int, depth: Int, wallTimeNanos: UInt64) {
@@ -479,11 +493,17 @@ final class CBv2MTPDepthController {
             }
             let wanted = depth ?? fixedDepth
             let held = widthCap.map { min(wanted, $0) } ?? wanted
+            // One-row plans: the fixed depth is a cap; the gate picks 1...cap.
+            let gated =
+                CBv2MTPFixedDepthGate.enabled && plannedDecodeRows == 1 && held > 1
+                ? (fixedGates[bucket] ?? CBv2MTPFixedDepthGate()).depth(cap: held) : held
             return finish(
                 CBv2MTPDepthDecision(
-                    depth: held, decodeRowBucket: bucket,
-                    reason: held < wanted
-                        ? "cohort_depth_cap" : depth == nil ? "fixed" : "fixed_by_rows",
+                    depth: gated, decodeRowBucket: bucket,
+                    reason: gated < held
+                        ? "fixed_acceptance_gate"
+                        : held < wanted
+                            ? "cohort_depth_cap" : depth == nil ? "fixed" : "fixed_by_rows",
                     isExploration: false),
                 mutate: mutate)
         }
@@ -1171,5 +1191,57 @@ enum CBv2MTPMarginalDepthPolicy {
         }
         let exponential = exp(value)
         return exponential / (1.0 + exponential)
+    }
+}
+
+/// Acceptance gate of a fixed draft depth: picks 1...cap by expected committed tokens per unit round cost.
+/// Drafts are only proposals; the target verifies each one, so committed tokens do not depend on the depth.
+struct CBv2MTPFixedDepthGate {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    /// Conditional acceptance each position starts from and drifts back to.
+    static let prior = 0.9
+    static let alpha = 0.25
+    /// Share of the gap to the prior an unobserved position closes per round.
+    static let relaxation = 1.0 / 16
+    /// Cost of one more draft step and verify row, relative to a depth-1 round.
+    static let stepCost = 0.19
+    static let maximumDepth = 7
+
+    private(set) var probabilities = [Double](repeating: prior, count: maximumDepth)
+
+    /// `drafted` positions have a known outcome; the first `accepted` matched.
+    mutating func observe(drafted: Int, accepted: Int) {
+        let observed = min(max(drafted, 0), Self.maximumDepth)
+        for position in 0 ..< Self.maximumDepth {
+            if position < observed, accepted >= position {
+                let outcome = accepted > position ? 1.0 : 0.0
+                probabilities[position] += Self.alpha * (outcome - probabilities[position])
+            } else {
+                probabilities[position] += Self.relaxation * (Self.prior - probabilities[position])
+            }
+        }
+    }
+
+    func depth(cap: Int) -> Int {
+        let limit = min(cap, Self.maximumDepth)
+        guard limit > 1 else { return max(limit, 0) }
+        var reach = 1.0
+        var expected = 1.0
+        var best = 1
+        var bestValue = 0.0
+        for depth in 1 ... limit {
+            reach *= probabilities[depth - 1]
+            expected += reach
+            let value = expected / (1.0 + Self.stepCost * Double(depth - 1))
+            if value >= bestValue {
+                best = depth
+                bestValue = value
+            }
+        }
+        return best
     }
 }

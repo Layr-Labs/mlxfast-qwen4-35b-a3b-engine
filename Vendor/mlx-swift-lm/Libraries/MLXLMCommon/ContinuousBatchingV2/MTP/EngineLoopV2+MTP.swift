@@ -167,9 +167,10 @@ extension EngineLoopV2 {
             // (its committed prefix is re-sampled under the grammar); a free
             // span's targets are already masked.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
+                let record = scheduler.record(for: verify.rows[0].id),
+                record.generatedTokenCount + 1 < record.request.maxTokens,
                 Self.mtpPrefoldsRow(
-                    constrained: scheduler.record(for: verify.rows[0].id)?.request
-                        .tokenConstraint != nil,
+                    constrained: record.request.tokenConstraint != nil,
                     freeSpan: verify.rows[0].freeSpan != nil),
                 let state = verify.rows[0].assistantState,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
