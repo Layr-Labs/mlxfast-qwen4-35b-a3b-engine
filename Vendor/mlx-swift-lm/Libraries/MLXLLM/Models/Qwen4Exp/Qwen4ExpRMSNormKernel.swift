@@ -82,6 +82,53 @@ enum Qwen4ExpRMSNormKernel {
         return dimensions % (4 * reduceThreads(rowSize: dimensions)) == 0
     }
 
+    private static let scalarLock = NSLock()
+    nonisolated(unsafe) private static var scalarCache: [UInt32: MLXArray] = [:]
+
+    static func cachedScalar(_ value: Float) -> MLXArray {
+        scalarLock.withLock {
+            let key = value.bitPattern
+            if let result = scalarCache[key] { return result }
+            let result = MLXArray([value])
+            if scalarCache.count < 32 {
+                scalarCache[key] = result
+            }
+            return result
+        }
+    }
+
+    private struct LaunchKey: Hashable {
+        let wide: Bool
+        let dtype: DType
+        let dimensions: Int
+        let threads: Int
+        let groups: Int
+        let rows: Int
+        let ndim: Int
+        let d0: Int
+        let d1: Int
+        let d2: Int
+        let d3: Int
+    }
+
+    private static let launchCacheLimit = 128
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     /// `Qwen4ExpRMSNorm(x)` for `weight [D]` (no groups) or `weight [G·D]`
     /// with `groupSize` D (each D-wide group of the last axis normalized with
     /// its own weight slice, as the module's reshape does), or nil where not
@@ -98,7 +145,7 @@ enum Qwen4ExpRMSNormKernel {
         let width = x.dim(-1)
         let dimensions = groupSize ?? width
         guard dimensions > 0, width % dimensions == 0, covers(dimensions),
-            weight.shape == [width],
+            weight.ndim == 1, weight.dim(0) == width,
             [.bfloat16, .float16, .float32].contains(x.dtype),
             [.bfloat16, .float16, .float32].contains(weight.dtype)
         else { return nil }
@@ -107,11 +154,42 @@ enum Qwen4ExpRMSNormKernel {
         let threads = reduceThreads(rowSize: dimensions)
         // One SIMD group per row where MLX's reduction has one anyway.
         let wide = simdGroups && threads > 32
+        let groups = width / dimensions
+        let epsArray = cachedScalar(eps)
+        let ndim = x.ndim
+        if ndim <= 4 {
+            let d0 = x.dim(0)
+            let d1 = ndim > 1 ? x.dim(1) : 0
+            let d2 = ndim > 2 ? x.dim(2) : 0
+            let d3 = ndim > 3 ? x.dim(3) : 0
+            let launch = cachedLaunch(
+                for: LaunchKey(
+                    wide: wide, dtype: x.dtype, dimensions: dimensions, threads: threads,
+                    groups: groups, rows: rows, ndim: ndim, d0: d0, d1: d1, d2: d2, d3: d3)
+            ) {
+                let outputShape: [Int]
+                switch ndim {
+                case 1: outputShape = [d0]
+                case 2: outputShape = [d0, d1]
+                case 3: outputShape = [d0, d1, d2]
+                default: outputShape = [d0, d1, d2, d3]
+                }
+                return (wide ? simdGroupsKernel : kernel).prepare(
+                    template: [
+                        ("T", x.dtype), ("D", dimensions),
+                        ("TG", threads), ("G", groups),
+                    ],
+                    grid: (wide ? threads : 32, 1, rows),
+                    threadGroup: (wide ? threads : 32, 1, 1),
+                    outputShapes: [outputShape], outputDTypes: [x.dtype])
+            }
+            return launch([x, weight, epsArray])[0]
+        }
         let outputs = (wide ? simdGroupsKernel : kernel)(
-            [x, weight, MLXArray([eps])],
+            [x, weight, epsArray],
             template: [
                 ("T", x.dtype), ("D", dimensions),
-                ("TG", threads), ("G", width / dimensions),
+                ("TG", threads), ("G", groups),
             ],
             grid: (wide ? threads : 32, 1, rows), threadGroup: (wide ? threads : 32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
@@ -422,6 +500,35 @@ enum Qwen4ExpQSAQKKernel {
     /// explicit `fma` (1) or with contraction off (0).
     @TaskLocal static var contractOverride: Int?
 
+    private struct LaunchKey: Hashable {
+        let dtype: DType
+        let batch: Int
+        let length: Int
+        let dimensions: Int
+        let queryHeads: Int
+        let keyHeads: Int
+        let rotaryDim: Int
+        let contract: Int
+    }
+
+    private static let launchCacheLimit = 128
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     /// `q [B, L, HQ, D]`, `k [B, L, HK, D]` (projection views), `offsets
     /// [B]` or `[1]` integer rope offsets; nil where not covered.
     static func apply(
@@ -439,25 +546,37 @@ enum Qwen4ExpQSAQKKernel {
         let keyHeads = k.dim(2)
         let rowCap = prefillWideEnabled ? prefillMaxRows : Qwen4ExpRMSNormKernel.maxRows
         guard [128, 256].contains(dimensions), k.dim(0) == batch, k.dim(1) == length,
-            k.dim(3) == dimensions, qWeight.shape == [dimensions],
-            kWeight.shape == [dimensions], offsets.ndim == 1,
+            k.dim(3) == dimensions,
+            qWeight.ndim == 1, qWeight.dim(0) == dimensions,
+            kWeight.ndim == 1, kWeight.dim(0) == dimensions, offsets.ndim == 1,
             offsets.dim(0) == 1 || offsets.dim(0) == batch,
             [.int32, .int64, .uint32].contains(offsets.dtype),
             rotaryDim % 2 == 0, rotaryDim >= 2, rotaryDim <= dimensions,
             (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
             batch * length * (queryHeads + keyHeads) <= rowCap
         else { return nil }
-        let outputs = kernel(
-            [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
-            template: [
-                ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
-                ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2),
-            ],
-            grid: (32, 1, batch * length * (queryHeads + keyHeads)), threadGroup: (32, 1, 1),
-            outputShapes: [
-                [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],
-            ],
-            outputDTypes: [q.dtype, q.dtype])
+        let contract = contractOverride ?? 2
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let launch = cachedLaunch(
+            for: LaunchKey(
+                dtype: q.dtype, batch: batch, length: length, dimensions: dimensions,
+                queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
+                contract: contract)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                    ("ROT", rotaryDim), ("CONTRACT", contract),
+                ],
+                grid: (32, 1, batch * length * (queryHeads + keyHeads)),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],
+                ],
+                outputDTypes: [q.dtype, q.dtype])
+        }
+        let outputs = launch([q, k, qWeight, kWeight, epsArray, offsets, logBaseArray])
         return (outputs[0], outputs[1])
     }
 

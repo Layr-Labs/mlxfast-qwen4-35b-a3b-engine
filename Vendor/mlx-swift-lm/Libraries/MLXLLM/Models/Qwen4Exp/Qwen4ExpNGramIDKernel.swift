@@ -55,6 +55,63 @@ enum Qwen4ExpNGramIDKernel {
     }()
     static var widthLimit: Int { promptEnabled ? promptMaxWidth : maxWidth }
 
+    private struct TableOperandKey: Hashable {
+        let multipliers: [Int64]
+        let headVocabSizes: [Int]
+        let headOffsets: [Int]
+    }
+
+    private struct TableOperands {
+        let multipliers: MLXArray
+        let headVocabSizes: MLXArray
+        let headOffsets: MLXArray
+    }
+
+    private struct LaunchKey: Hashable {
+        let ngramSize: Int
+        let headsPerNgram: Int
+        let eosTokenId: Int
+        let heads: Int
+        let inputWidth: Int
+        let batch: Int
+    }
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var operandCache: [TableOperandKey: TableOperands] = [:]
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedOperands(for tables: Qwen4ExpNGramTables) -> TableOperands {
+        let key = TableOperandKey(
+            multipliers: tables.multipliers,
+            headVocabSizes: tables.headVocabSizes,
+            headOffsets: tables.headOffsets)
+        return cacheLock.withLock {
+            if let cached = operandCache[key] { return cached }
+            let operands = TableOperands(
+                multipliers: MLXArray(tables.multipliers),
+                headVocabSizes: MLXArray(tables.headVocabSizes.map { Int64($0) }),
+                headOffsets: MLXArray(tables.headOffsets.map { Int64($0) }))
+            if operandCache.count < 64 {
+                operandCache[key] = operands
+            }
+            return operands
+        }
+    }
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        cacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < 128 {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     /// `Qwen4ExpNGramIDs.gpuIds(history:inputWidth:tables:)`: `[B, W, heads]`
     /// int64, or nil where not covered.
     static func apply(
@@ -72,20 +129,31 @@ enum Qwen4ExpNGramIDKernel {
         else { return nil }
         let batch = history.dim(0)
         let length = history.dim(1)
-        let outputs = kernel(
-            [
-                history,
-                MLXArray(tables.multipliers),
-                MLXArray(tables.headVocabSizes.map { Int64($0) }),
-                MLXArray(tables.headOffsets.map { Int64($0) }),
-                MLXArray([Int32(length), Int32(inputWidth)]),
-            ],
-            template: [
-                ("NG", tables.ngramSize), ("HPN", tables.headsPerNgram),
-                ("EOS", tables.eosTokenId),
-            ],
-            grid: (heads, inputWidth, batch), threadGroup: (heads, 1, 1),
-            outputShapes: [[batch, inputWidth, heads]], outputDTypes: [.int64])
+        let operands = cachedOperands(for: tables)
+        let launch = cachedLaunch(
+            for: LaunchKey(
+                ngramSize: tables.ngramSize,
+                headsPerNgram: tables.headsPerNgram,
+                eosTokenId: tables.eosTokenId,
+                heads: heads,
+                inputWidth: inputWidth,
+                batch: batch)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("NG", tables.ngramSize), ("HPN", tables.headsPerNgram),
+                    ("EOS", tables.eosTokenId),
+                ],
+                grid: (heads, inputWidth, batch), threadGroup: (heads, 1, 1),
+                outputShapes: [[batch, inputWidth, heads]], outputDTypes: [.int64])
+        }
+        let outputs = launch([
+            history,
+            operands.multipliers,
+            operands.headVocabSizes,
+            operands.headOffsets,
+            MLXArray([Int32(length), Int32(inputWidth)]),
+        ])
         return outputs[0]
     }
 
