@@ -255,6 +255,13 @@ enum Qwen4ExpHCFused {
         _ plan: Plan, hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?,
         norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear, tokenGrouped: Bool? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
+        if tokenGrouped == nil, Qwen4ExpStageRepeat.spec == nil,
+            let fast = applyFast(
+                plan, hyper: hyper, pending: pending, norm: norm, down: down,
+                injection: injection, needInjection: true)
+        {
+            return fast
+        }
         let tokens = hyper.dim(1)
         let width = plan.hcCount * plan.hidden
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
@@ -1981,5 +1988,830 @@ private let tailSource = """
         T gate = hct_sigmoid(scaled);
         T doubled = T(2.0f) * gate;
         injection[size_t(tok) * 4 + column] = doubled;
+    }
+    """
+// MARK: - Vectorized HC Fast Path + Multi-Token Upmix Tile (`qwen4_moe`)
+
+extension Qwen4ExpHCFused {
+    static let fastFlag = "MLXFAST_QWEN4_HC_FAST"
+    static let fastEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[fastFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    @TaskLocal static var fastOverride: Bool?
+
+    struct FastKind: Hashable {
+        let downRows: Int
+        let hidden: Int
+        let hasInject: Bool
+    }
+
+    private struct FastNormLaunchKey: Hashable {
+        let tokens: Int
+        let dtype: DType
+        let weightDType: DType
+        let hidden: Int
+        let width: Int
+        let downOut: Int
+        let residual: Bool
+        let hasInject: Bool
+    }
+
+    private struct FastUpmixLaunchKey: Hashable {
+        let tokens: Int
+        let dtype: DType
+        let hidden: Int
+        let downOut: Int
+    }
+
+    private static let fastLock = NSLock()
+    nonisolated(unsafe) private static var fastVerdicts: [FastKind: Bool] = [:]
+    nonisolated(unsafe) private static var fastNormLaunchCache:
+        [FastNormLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var fastUpmixLaunchCache:
+        [FastUpmixLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    static func fastVerdict(_ kind: FastKind) -> Bool? {
+        fastLock.withLock { fastVerdicts[kind] }
+    }
+
+    static func applyFast(
+        _ plan: Plan, hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?,
+        norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, needInjection: Bool
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard isEnabled(), fastEnabled, fastOverride != false, twoLaunch, wideSplitEnabled,
+            twoLaunchOverride == nil, wideSplitOverride == nil,
+            hcSplitByEnvironment == nil, hcSplitOverride == nil,
+            actOnceOverride == nil, Qwen4ExpHCFold.enabledOverride == nil,
+            Qwen4ExpHCFoldRPT8.enabledOverride == nil, Qwen4ExpHCFoldRPT8.forced == nil,
+            plan.fold, plan.foldRPT8, plan.hcCount == 4, plan.hidden == 2_048,
+            hyper.ndim == 3, hyper.dim(0) == 1, (1 ... 4).contains(hyper.dim(1)),
+            hyper.dtype == .bfloat16, hyper.dim(2) == 4 * plan.hidden,
+            norm.groupSize == plan.hidden, norm.dimensions == 4 * plan.hidden,
+            norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32,
+            let downBank = down as? QuantizedLinear,
+            ObjectIdentifier(type(of: downBank)) == ObjectIdentifier(QuantizedLinear.self),
+            downBank.bias == nil, downBank.mode == .affine, downBank.bits == 8,
+            downBank.groupSize == 64, downBank.weight.dtype == .uint32,
+            downBank.scales.dtype == .bfloat16, let downBiases = downBank.biases,
+            downBiases.dtype == .bfloat16,
+            plan.up.bits == 8, plan.up.groupSize == 64, let upBiases = plan.up.biases
+        else { return nil }
+        let downOut = downBank.weight.dim(0)
+        let width = 4 * plan.hidden
+        guard downOut == 256,
+            downBank.weight.shape == [downOut, width * 8 / 32],
+            downBank.scales.shape == [downOut, width / 64],
+            downBiases.shape == downBank.scales.shape
+        else { return nil }
+        let hasInject = injection != nil
+        var injectWeight = downBank.weight
+        var injectScales = downBank.scales
+        var injectBiases = downBiases
+        if let injection {
+            guard let injBank = injection as? QuantizedLinear,
+                ObjectIdentifier(type(of: injBank)) == ObjectIdentifier(QuantizedLinear.self),
+                injBank.bias == nil, injBank.mode == .affine, injBank.bits == 8,
+                injBank.groupSize == 64, injBank.weight.dtype == .uint32,
+                injBank.scales.dtype == .bfloat16, let iBiases = injBank.biases,
+                iBiases.dtype == .bfloat16,
+                injBank.weight.shape == [4, width * 8 / 32],
+                injBank.scales.shape == [4, width / 64],
+                iBiases.shape == injBank.scales.shape
+            else { return nil }
+            injectWeight = injBank.weight
+            injectScales = injBank.scales
+            injectBiases = iBiases
+        }
+        let kind = FastKind(downRows: downOut, hidden: plan.hidden, hasInject: hasInject)
+        if fastOverride != true {
+            guard fastVerdict(kind) == true else { return nil }
+        }
+
+        let tokens = hyper.dim(1)
+        let residual = pending != nil
+        let branch = pending?.branch ?? hyper
+        let inject = pending?.injection ?? hyper
+        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let inputs = [
+            hyper, branch, inject, norm.weight, eps, inverse,
+            downBank.weight, downBank.scales, downBiases,
+            injectWeight, injectScales, injectBiases,
+        ]
+        let normKey = FastNormLaunchKey(
+            tokens: tokens, dtype: hyper.dtype, weightDType: norm.weight.dtype,
+            hidden: plan.hidden, width: width, downOut: downOut,
+            residual: residual, hasInject: hasInject)
+        let normLaunch = fastLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+            if let cached = fastNormLaunchCache[normKey] { return cached }
+            let outShapes: [[Int]] = [
+                residual ? [1, tokens, width] : [1],
+                [1, tokens, width],
+                [1, tokens, downOut],
+                [1, tokens, hasInject ? 4 : 1],
+            ]
+            let outDTypes = [DType](repeating: hyper.dtype, count: 4)
+            let built: MLXFast.MLXFastKernel.Launch
+            if tokens == 1 {
+                built = fastNormHybrid1Kernel.prepare(
+                    template: [
+                        ("T", hyper.dtype), ("WT", norm.weight.dtype),
+                        ("H", plan.hidden), ("K", width), ("DOWN_OUT", downOut),
+                        ("RESIDUAL", residual), ("HAS_INJECT", hasInject),
+                    ],
+                    grid: (1024, downOut / 2 + (hasInject ? 2 : 0), 1),
+                    threadGroup: (1024, 1, 1),
+                    outputShapes: outShapes,
+                    outputDTypes: outDTypes)
+            } else {
+                // Token-major grid (TOKEN_MINOR = false) matches da1a25b's M5 Max layout.
+                built = fastNormHybridWideKernel.prepare(
+                    template: [
+                        ("T", hyper.dtype), ("WT", norm.weight.dtype),
+                        ("H", plan.hidden), ("K", width), ("DOWN_OUT", downOut),
+                        ("RESIDUAL", residual), ("HAS_INJECT", hasInject),
+                    ],
+                    grid: (512, downOut / 8 + (hasInject ? 1 : 0), tokens),
+                    threadGroup: (512, 1, 1),
+                    outputShapes: outShapes,
+                    outputDTypes: outDTypes)
+            }
+            if fastNormLaunchCache.count < launchCacheLimit {
+                fastNormLaunchCache[normKey] = built
+            }
+            return built
+        }
+        let normOut = normLaunch(inputs)
+
+        let upmixKey = FastUpmixLaunchKey(
+            tokens: tokens, dtype: hyper.dtype, hidden: plan.hidden, downOut: downOut)
+        let upmixLaunch = fastLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+            if let cached = fastUpmixLaunchCache[upmixKey] { return cached }
+            let built = fastUpmixKernel.prepare(
+                template: [("T", hyper.dtype), ("H", plan.hidden), ("K_SIZE", downOut)],
+                grid: (32, 2, plan.hidden / 4),
+                threadGroup: (32, 2, 1),
+                outputShapes: [[1, tokens, plan.hidden]],
+                outputDTypes: [hyper.dtype])
+            if fastUpmixLaunchCache.count < launchCacheLimit {
+                fastUpmixLaunchCache[upmixKey] = built
+            }
+            return built
+        }
+        let mixedOut = upmixLaunch([normOut[1], normOut[2], plan.up.weight, plan.up.scales, upBiases])
+
+        Qwen4ExpHCHybridInvocation.recordNative()
+        Qwen4ExpHCFoldInvocation.record()
+        if plan.foldRPT8 && tokens >= Qwen4ExpHCFoldRPT8.minTokens {
+            Qwen4ExpHCFoldRPT8Invocation.record()
+        }
+        Qwen4ExpHCFusedInvocation.record()
+        if tokens >= 2 { Qwen4ExpHCFusedInvocation.recordAct() }
+        let hiddenOut = residual ? normOut[0] : hyper
+        let injOut: MLXArray
+        if hasInject {
+            injOut = normOut[3]
+        } else if needInjection {
+            injOut = MLXArray.ones([1, tokens, 4], dtype: hyper.dtype)
+        } else {
+            injOut = normOut[3]
+        }
+        return (hiddenOut, mixedOut[0], injOut)
+    }
+
+    static func preCheckFast(
+        norm: Qwen4ExpRMSNorm, down: Linear, up: Linear, injection: Linear,
+        hcCount: Int, hiddenSize: Int
+    ) -> (checked: Int, failed: Int) {
+        guard isEnabled(), fastEnabled, hcCount == 4, hiddenSize == 2_048,
+            let downBank = down as? QuantizedLinear, downBank.bits == 8, downBank.groupSize == 64,
+            let upBank = up as? QuantizedLinear, upBank.bits == 8, upBank.groupSize == 64
+        else { return (0, 0) }
+        let downOut = downBank.weight.dim(0)
+        let width = hcCount * hiddenSize
+        let kind = FastKind(downRows: downOut, hidden: hiddenSize, hasInject: true)
+        let plan = Plan(
+            rows: downOut, hidden: hiddenSize, hcCount: hcCount, up: upBank,
+            packsPerThread: 2, windowLimit: maxTokens, wideSplit: 32, actOnce: true, fold: true,
+            foldRPT8: true)
+        var checked = 0
+        var failed = 0
+        var allOk = true
+        for tokens in [1, 2, 3, 4] {
+            let seed = UInt64(8_700 + tokens * 10 + 1)
+            let hyper = (MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)) * 3)
+                .asType(.bfloat16)
+            let branch = (MLXRandom.normal([1, tokens, hiddenSize], key: MLXRandom.key(seed + 1)) * 2)
+                .asType(.bfloat16)
+            let inject = (sigmoid(MLXRandom.normal([1, tokens, hcCount], key: MLXRandom.key(seed + 2))) * 2)
+                .asType(.bfloat16)
+            for residual in [false, true] {
+                let pending: (MLXArray, MLXArray)? = residual ? (branch, inject) : nil
+                guard
+                    let fastOut = $fastOverride.withValue(true, operation: {
+                        applyFast(
+                            plan, hyper: hyper, pending: pending, norm: norm, down: down,
+                            injection: injection, needInjection: true)
+                    }),
+                    let refOut = $fastOverride.withValue(false, operation: {
+                        apply(
+                            plan, hyper: hyper, pending: pending, norm: norm, down: down,
+                            injection: injection)
+                    })
+                else {
+                    allOk = false
+                    continue
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                eval(fastOut.0, fastOut.1, fastOut.2, refOut.0, refOut.1, refOut.2)
+                checked += 1
+                let pairs = [(fastOut.0, refOut.0), (fastOut.1, refOut.1), (fastOut.2, refOut.2)]
+                var matched = true
+                for (a, b) in pairs {
+                    guard a.shape == b.shape, a.dtype == b.dtype, a.dtype.size == 2 else {
+                        matched = false
+                        break
+                    }
+                    let diff = notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                        .asType(.int32).sum().item(Int.self)
+                    if diff != 0 {
+                        matched = false
+                        break
+                    }
+                }
+                if !matched {
+                    failed += 1
+                    allOk = false
+                }
+            }
+        }
+        if checked != 8 || failed != 0 { allOk = false }
+        fastLock.withLock { fastVerdicts[kind] = allOk }
+        return (checked, failed)
+    }
+
+    private static let fastNormHybrid1Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_hybrid_fast_1",
+        inputNames: [
+            "hyper", "branch", "inject", "weight", "eps", "inv",
+            "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
+        ],
+        outputNames: ["hidden", "normed", "act", "inj_out"],
+        source: """
+            constexpr int NSIMD = H / 128;
+            threadgroup float hc_part[4 * NSIMD];
+            threadgroup float staged_q[124 * 32];
+            threadgroup float lead_q[4 * 32];
+            qwen4_hc_norm_hybrid_fast_body<T, WT, H, K, DOWN_OUT, RESIDUAL, HAS_INJECT, 32, 2, 2, true, false>(
+                hyper, branch, inject, weight, eps[0], inv[0],
+                down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                hidden, normed, act, inj_out,
+                hc_part, staged_q, lead_q,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCActHeader + qwen4HCFastBodyHeader,
+        ensureRowContiguous: true)
+
+    private static let fastNormHybridWideKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_hybrid_fast_w",
+        inputNames: [
+            "hyper", "branch", "inject", "weight", "eps", "inv",
+            "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
+        ],
+        outputNames: ["hidden", "normed", "act", "inj_out"],
+        source: """
+            constexpr int NSIMD = H / 128;
+            threadgroup float hc_part[4 * NSIMD];
+            threadgroup float staged_q[240 * 32];
+            threadgroup float lead_q[8 * 32];
+            qwen4_hc_norm_hybrid_fast_body<T, WT, H, K, DOWN_OUT, RESIDUAL, HAS_INJECT, 16, 8, 4, false, false>(
+                hyper, branch, inject, weight, eps[0], inv[0],
+                down_w, down_s, down_b, inject_w, inject_s, inject_b,
+                hidden, normed, act, inj_out,
+                hc_part, staged_q, lead_q,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCActHeader + qwen4HCFastBodyHeader,
+        ensureRowContiguous: true)
+
+    private static let fastUpmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_fast",
+        inputNames: ["normed", "act", "w", "scales", "biases"],
+        outputNames: ["mixed"],
+        source: """
+            const int toks = int(normed_shape[1]);
+            const uint tg = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            if (toks == 1) {
+                hcu_tile_run<T, H, K_SIZE, 1>(normed, act, w, scales, biases, mixed, tg, sg, lane);
+            } else if (toks == 2) {
+                hcu_tile_run<T, H, K_SIZE, 2>(normed, act, w, scales, biases, mixed, tg, sg, lane);
+            } else if (toks == 3) {
+                hcu_tile_run<T, H, K_SIZE, 3>(normed, act, w, scales, biases, mixed, tg, sg, lane);
+            } else if (toks == 4) {
+                hcu_tile_run<T, H, K_SIZE, 4>(normed, act, w, scales, biases, mixed, tg, sg, lane);
+            } else {
+                hcu_tile_run_dyn<T, H, K_SIZE, 7>(toks, normed, act, w, scales, biases, mixed, tg, sg, lane);
+            }
+            """,
+        header: upmixHeader + qwen4HCUpmixTileHeader,
+        ensureRowContiguous: true)
+}
+
+private let qwen4HCFastBodyHeader = """
+    inline float hc_qdot_8_vec(uint2 w2, const thread float* xt, float scale, float bias, float sum) {
+        float accum = 0.0f;
+        accum += xt[0] * float(w2.x & 0xffu);
+        accum += xt[1] * float((w2.x >> 8) & 0xffu);
+        accum += xt[2] * float((w2.x >> 16) & 0xffu);
+        accum += xt[3] * float((w2.x >> 24) & 0xffu);
+        accum += xt[4] * float(w2.y & 0xffu);
+        accum += xt[5] * float((w2.y >> 8) & 0xffu);
+        accum += xt[6] * float((w2.y >> 16) & 0xffu);
+        accum += xt[7] * float((w2.y >> 24) & 0xffu);
+        return scale * accum + sum * bias;
+    }
+
+    inline float hc_qdot_4_vec(uint w1, const thread float* xt, float scale, float bias, float sum) {
+        float accum = 0.0f;
+        accum += xt[0] * float(w1 & 0xffu);
+        accum += xt[1] * float((w1 >> 8) & 0xffu);
+        accum += xt[2] * float((w1 >> 16) & 0xffu);
+        accum += xt[3] * float((w1 >> 24) & 0xffu);
+        return scale * accum + sum * bias;
+    }
+
+    template <
+        typename T, typename WT, int H, int K, int DOWN_OUT,
+        bool RESIDUAL, bool HAS_INJECT,
+        int SPLIT, int RPT, int IRPT, bool PFW, bool TOKEN_MINOR,
+        typename InjPtr>
+    inline void qwen4_hc_norm_hybrid_fast_body(
+        const device T* hyper,
+        const device T* branch,
+        InjPtr inject,
+        const device WT* weight,
+        float eps_val,
+        float inv_val,
+        const device uint32_t* down_w,
+        const device T* down_s,
+        const device T* down_b,
+        const device uint32_t* inject_w,
+        const device T* inject_s,
+        const device T* inject_b,
+        device T* hidden,
+        device T* normed,
+        device T* act,
+        device T* inj_out,
+        threadgroup float* hc_part,
+        threadgroup float* staged_q,
+        threadgroup float* lead_q,
+        uint3 tg_pos,
+        uint sg,
+        uint lane) {
+        const uint tg = TOKEN_MINOR ? tg_pos.z : tg_pos.y;
+        const uint tok = TOKEN_MINOR ? tg_pos.y : tg_pos.z;
+        constexpr int NSIMD = H / 128;
+        constexpr int QUADS = DOWN_OUT / RPT;
+        const int irow0 = (int(tg) - QUADS) * IRPT;
+        const device T* hyper_row = hyper + size_t(tok) * K;
+        const device T* branch_row = branch + size_t(tok) * H;
+        T inject_row[4];
+        for (int s = 0; s < 4; ++s) {
+            inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+        }
+        constexpr int GROUPS = K / 64;
+
+        if (tg < uint(QUADS)) {
+            constexpr int VPT = 8;
+            constexpr int BLOCK = VPT * 32;
+            constexpr int SCALE_STEP = 64 / VPT;
+            constexpr int NB = K / BLOCK;
+            constexpr int NQ = NB / SPLIT;
+            const int out_row = int(tg) * RPT;
+            const int s = (int(sg) * NQ * BLOCK) / H;
+            T hb[NQ][VPT];
+            uint2 wq[PFW ? NQ : 1][PFW ? RPT : 1];
+            float wsc[PFW ? NQ : 1][PFW ? RPT : 1];
+            float wbi[PFW ? NQ : 1][PFW ? RPT : 1];
+            for (int q = 0; q < NQ; ++q) {
+                const int b = int(sg) * NQ + q;
+                const int k = b * BLOCK;
+                const int p0 = k + int(lane) * VPT;
+                const int j0 = p0 - s * H;
+                const device metal::vec<T, 4>* hp =
+                    (const device metal::vec<T, 4>*)(hyper_row + size_t(s) * H + j0);
+                const metal::vec<T, 4> h0 = hp[0];
+                const metal::vec<T, 4> h1 = hp[1];
+                if (RESIDUAL) {
+                    const device metal::vec<T, 4>* bp =
+                        (const device metal::vec<T, 4>*)(branch_row + j0);
+                    const metal::vec<T, 4> b0 = bp[0];
+                    const metal::vec<T, 4> b1 = bp[1];
+                    const T g = inject_row[s];
+                    for (int i = 0; i < 4; ++i) {
+                        T w0 = b0[i] * g;
+                        hb[q][i] = h0[i] + w0;
+                        T w1 = b1[i] * g;
+                        hb[q][4 + i] = h1[i] + w1;
+                    }
+                } else {
+                    for (int i = 0; i < 4; ++i) {
+                        hb[q][i] = h0[i];
+                        hb[q][4 + i] = h1[i];
+                    }
+                }
+                if (PFW) {
+                    const device uint8_t* wp = (const device uint8_t*)down_w
+                        + out_row * K + int(lane) * VPT + k;
+                    const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                    const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                    for (int row = 0; row < RPT; ++row) {
+                        wq[PFW ? q : 0][PFW ? row : 0] = *(const device uint2*)(wp + row * K);
+                        wsc[PFW ? q : 0][PFW ? row : 0] = float(sp[row * GROUPS]);
+                        wbi[PFW ? q : 0][PFW ? row : 0] = float(bp[row * GROUPS]);
+                    }
+                }
+                float ta = 0.0f;
+                float tb = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    float y = static_cast<float>(hb[q][i]);
+                    float sq = y * y;
+                    ta = sq + ta;
+                }
+                for (int i = 4; i < 8; ++i) {
+                    float y = static_cast<float>(hb[q][i]);
+                    float sq = y * y;
+                    tb = sq + tb;
+                }
+                const int vb = 2 * (b % (H / BLOCK));
+                for (int v = 0; v < 2; ++v) {
+                    const ushort src = ushort(16 * v + int(lane) / 2);
+                    const float a = simd_shuffle(ta, src);
+                    const float c = simd_shuffle(tb, src);
+                    const float partial = simd_sum((lane & 1u) == 0u ? a : c);
+                    if (lane == 0) {
+                        hc_part[s * NSIMD + vb + v] = partial;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float r;
+            {
+                float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+                float sum = simd_sum(value);
+                float mean = sum * inv_val;
+                float shifted = mean + eps_val;
+                r = metal::precise::rsqrt(shifted);
+            }
+            float result[RPT > 4 ? RPT : 4] = {0.0f};
+            float xv[VPT];
+            T xb[VPT];
+            for (int q = 0; q < NQ; ++q) {
+                const int b = int(sg) * NQ + q;
+                const int k = b * BLOCK;
+                const int p0 = k + int(lane) * VPT;
+                const device metal::vec<WT, 4>* wp_norm =
+                    (const device metal::vec<WT, 4>*)(weight + p0);
+                const metal::vec<WT, 4> nw0 = wp_norm[0];
+                const metal::vec<WT, 4> nw1 = wp_norm[1];
+                for (int i = 0; i < 4; ++i) {
+                    float y0 = static_cast<float>(hb[q][i]);
+                    float f0 = 1.0f + static_cast<float>(nw0[i]);
+                    xb[i] = static_cast<T>((y0 * r) * f0);
+                    float y1 = static_cast<float>(hb[q][4 + i]);
+                    float f1 = 1.0f + static_cast<float>(nw1[i]);
+                    xb[4 + i] = static_cast<T>((y1 * r) * f1);
+                }
+                if (int(tg) == b % QUADS) {
+                    if (RESIDUAL) {
+                        device metal::vec<T, 4>* hdst =
+                            (device metal::vec<T, 4>*)(hidden + size_t(tok) * K + p0);
+                        hdst[0] = metal::vec<T, 4>(hb[q][0], hb[q][1], hb[q][2], hb[q][3]);
+                        hdst[1] = metal::vec<T, 4>(hb[q][4], hb[q][5], hb[q][6], hb[q][7]);
+                    }
+                    device metal::vec<T, 4>* ndst =
+                        (device metal::vec<T, 4>*)(normed + size_t(tok) * K + p0);
+                    ndst[0] = metal::vec<T, 4>(xb[0], xb[1], xb[2], xb[3]);
+                    ndst[1] = metal::vec<T, 4>(xb[4], xb[5], xb[6], xb[7]);
+                }
+                float sum = hc_load_vector_regs<T, VPT, 8>(xb, xv);
+                const device uint8_t* wp = (const device uint8_t*)down_w
+                    + out_row * K + int(lane) * VPT + k;
+                const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                for (int row = 0; row < RPT; ++row) {
+                    const float qv = PFW
+                        ? hc_qdot_8_vec(
+                              wq[PFW ? q : 0][PFW ? row : 0], xv, wsc[PFW ? q : 0][PFW ? row : 0],
+                              wbi[PFW ? q : 0][PFW ? row : 0], sum)
+                        : hc_qdot_8_vec(
+                              *(const device uint2*)(wp + row * K), xv,
+                              float(sp[row * GROUPS]), float(bp[row * GROUPS]), sum);
+                    if (sg == 0) {
+                        result[row] += qv;
+                    } else {
+                        staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] = qv;
+                    }
+                }
+            }
+            if (sg == 0) {
+                for (int row = 0; row < RPT; ++row) {
+                    lead_q[row * 32 + int(lane)] = result[row];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg >= uint(RPT)) return;
+            {
+                const int row = int(sg);
+                float acc = lead_q[row * 32 + int(lane)];
+                for (int b = NQ; b < NB; ++b) {
+                    acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                    act[size_t(tok) * DOWN_OUT + out_row + row] = hca_activate(T(acc));
+                }
+            }
+            return;
+        }
+
+        if (!HAS_INJECT) return;
+
+        constexpr int VPT = 4;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int NB = K / BLOCK;
+        constexpr int NE = NB / SPLIT;
+        const int s = (int(sg) * NE * BLOCK) / H;
+        T hb[NE][VPT];
+        for (int e = 0; e < NE; ++e) {
+            const int b = int(sg) * NE + e;
+            const int k = b * BLOCK;
+            const int p0 = k + int(lane) * VPT;
+            const int j0 = p0 - s * H;
+            const metal::vec<T, 4> h0 =
+                *(const device metal::vec<T, 4>*)(hyper_row + size_t(s) * H + j0);
+            float total = 0.0f;
+            if (RESIDUAL) {
+                const metal::vec<T, 4> b0 = *(const device metal::vec<T, 4>*)(branch_row + j0);
+                const T g = inject_row[s];
+                for (int i = 0; i < 4; ++i) {
+                    T w0 = b0[i] * g;
+                    hb[e][i] = h0[i] + w0;
+                    float y = static_cast<float>(hb[e][i]);
+                    float sq = y * y;
+                    total = sq + total;
+                }
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    hb[e][i] = h0[i];
+                    float y = static_cast<float>(hb[e][i]);
+                    float sq = y * y;
+                    total = sq + total;
+                }
+            }
+            const float partial = simd_sum(total);
+            if (lane == 0) {
+                hc_part[s * NSIMD + (b % (H / BLOCK))] = partial;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float r;
+        {
+            float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+            float sum = simd_sum(value);
+            float mean = sum * inv_val;
+            float shifted = mean + eps_val;
+            r = metal::precise::rsqrt(shifted);
+        }
+        float result[4] = {0.0f};
+        float xv[VPT];
+        T xb[VPT];
+        for (int e = 0; e < NE; ++e) {
+            const int b = int(sg) * NE + e;
+            const int k = b * BLOCK;
+            const int p0 = k + int(lane) * VPT;
+            const device uint8_t* wp = (const device uint8_t*)inject_w + int(lane) * VPT + k;
+            const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+            const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+            const metal::vec<WT, 4> nw = *(const device metal::vec<WT, 4>*)(weight + p0);
+            for (int i = 0; i < 4; ++i) {
+                float y = static_cast<float>(hb[e][i]);
+                float f = 1.0f + static_cast<float>(nw[i]);
+                xb[i] = static_cast<T>((y * r) * f);
+            }
+            float sum = hc_load_vector_regs<T, VPT, 8>(xb, xv);
+            for (int row = 0; row < IRPT; ++row) {
+                const uint w1 = *(const device uint*)(wp + (irow0 + row) * K);
+                const float q = hc_qdot_4_vec(
+                    w1, xv, float(sp[(irow0 + row) * GROUPS]),
+                    float(bp[(irow0 + row) * GROUPS]), sum);
+                if (sg == 0) {
+                    result[row] += q;
+                } else {
+                    staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+                }
+            }
+        }
+        if (sg == 0) {
+            for (int row = 0; row < IRPT; ++row) {
+                lead_q[row * 32 + int(lane)] = result[row];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= uint(IRPT)) return;
+        {
+            const int row = int(sg);
+            float acc = lead_q[row * 32 + int(lane)];
+            for (int b = NE; b < NB; ++b) {
+                acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) {
+                inj_out[size_t(tok) * 4 + irow0 + row] = T(2.0f) * hca_sigmoid(T(acc) / T(4.0f));
+            }
+        }
+    }
+    """
+
+private let qwen4HCUpmixTileHeader = """
+    template <typename T, int H, int K_SIZE, int TC>
+    inline void hcu_tile_run(
+        const device T* normed,
+        const device T* act,
+        const device uint32_t* w,
+        const device T* scales,
+        const device T* biases,
+        device T* mixed,
+        uint tg,
+        uint sg,
+        uint lane) {
+        static_assert(K_SIZE == 256, "upmix tile expects K_SIZE == 256");
+        const int col0 = (int(tg) * 2 + int(sg)) * 2;
+        float xv[TC][8];
+        float sums[TC];
+        #pragma unroll
+        for (int t = 0; t < TC; ++t) {
+            const device metal::vec<T, 4>* ap =
+                (const device metal::vec<T, 4>*)(act + size_t(t) * K_SIZE + int(lane) * 8);
+            const metal::vec<T, 4> a0 = ap[0];
+            const metal::vec<T, 4> a1 = ap[1];
+            float s = 0.0f;
+            s += float(a0[0]);
+            s += float(a0[1]);
+            s += float(a0[2]);
+            s += float(a0[3]);
+            s += float(a1[0]);
+            s += float(a1[1]);
+            s += float(a1[2]);
+            s += float(a1[3]);
+            sums[t] = s;
+            xv[t][0] = float(a0[0]);
+            xv[t][1] = float(a0[1]);
+            xv[t][2] = float(a0[2]);
+            xv[t][3] = float(a0[3]);
+            xv[t][4] = float(a1[0]);
+            xv[t][5] = float(a1[1]);
+            xv[t][6] = float(a1[2]);
+            xv[t][7] = float(a1[3]);
+        }
+        T total[TC][2];
+        for (int s = 0; s < 4; ++s) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = col0 + c + s * H;
+                const uint2 w2 = *(const device uint2*)(
+                    (const device uint8_t*)w + size_t(n) * K_SIZE + int(lane) * 8);
+                const int gs_idx = n * (K_SIZE / 64) + int(lane) / 8;
+                const float sc = float(scales[gs_idx]);
+                const float bi = float(biases[gs_idx]);
+                float wf[8];
+                wf[0] = float(w2.x & 0xffu);
+                wf[1] = float((w2.x >> 8) & 0xffu);
+                wf[2] = float((w2.x >> 16) & 0xffu);
+                wf[3] = float((w2.x >> 24) & 0xffu);
+                wf[4] = float(w2.y & 0xffu);
+                wf[5] = float((w2.y >> 8) & 0xffu);
+                wf[6] = float((w2.y >> 16) & 0xffu);
+                wf[7] = float((w2.y >> 24) & 0xffu);
+                #pragma unroll
+                for (int t = 0; t < TC; ++t) {
+                    float accum = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        accum += xv[t][i] * wf[i];
+                    }
+                    const float dot = 0.0f + (sc * accum + sums[t] * bi);
+                    const T up_v = T(simd_sum(dot));
+                    if (lane == 0) {
+                        const T stream_pre = normed[size_t(t) * (4 * H) + n];
+                        const T gate = hcu_sigmoid(up_v);
+                        const T product = gate * stream_pre;
+                        const T lifted = product + T(0);
+                        total[t][c] = (s == 0) ? lifted : (lifted + total[t][c]);
+                    }
+                }
+            }
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < TC; ++t) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    mixed[size_t(t) * H + col0 + c] = total[t][c] * T(0.25f);
+                }
+            }
+        }
+    }
+
+    template <typename T, int H, int K_SIZE, int TC_CAP>
+    inline void hcu_tile_run_dyn(
+        int toks,
+        const device T* normed,
+        const device T* act,
+        const device uint32_t* w,
+        const device T* scales,
+        const device T* biases,
+        device T* mixed,
+        uint tg,
+        uint sg,
+        uint lane) {
+        static_assert(K_SIZE == 256, "upmix tile expects K_SIZE == 256");
+        const int col0 = (int(tg) * 2 + int(sg)) * 2;
+        float xv[TC_CAP][8];
+        float sums[TC_CAP];
+        for (int t = 0; t < toks; ++t) {
+            const device metal::vec<T, 4>* ap =
+                (const device metal::vec<T, 4>*)(act + size_t(t) * K_SIZE + int(lane) * 8);
+            const metal::vec<T, 4> a0 = ap[0];
+            const metal::vec<T, 4> a1 = ap[1];
+            float s = 0.0f;
+            s += float(a0[0]);
+            s += float(a0[1]);
+            s += float(a0[2]);
+            s += float(a0[3]);
+            s += float(a1[0]);
+            s += float(a1[1]);
+            s += float(a1[2]);
+            s += float(a1[3]);
+            sums[t] = s;
+            xv[t][0] = float(a0[0]);
+            xv[t][1] = float(a0[1]);
+            xv[t][2] = float(a0[2]);
+            xv[t][3] = float(a0[3]);
+            xv[t][4] = float(a1[0]);
+            xv[t][5] = float(a1[1]);
+            xv[t][6] = float(a1[2]);
+            xv[t][7] = float(a1[3]);
+        }
+        T total[TC_CAP][2];
+        for (int s = 0; s < 4; ++s) {
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = col0 + c + s * H;
+                const uint2 w2 = *(const device uint2*)(
+                    (const device uint8_t*)w + size_t(n) * K_SIZE + int(lane) * 8);
+                const int gs_idx = n * (K_SIZE / 64) + int(lane) / 8;
+                const float sc = float(scales[gs_idx]);
+                const float bi = float(biases[gs_idx]);
+                float wf[8];
+                wf[0] = float(w2.x & 0xffu);
+                wf[1] = float((w2.x >> 8) & 0xffu);
+                wf[2] = float((w2.x >> 16) & 0xffu);
+                wf[3] = float((w2.x >> 24) & 0xffu);
+                wf[4] = float(w2.y & 0xffu);
+                wf[5] = float((w2.y >> 8) & 0xffu);
+                wf[6] = float((w2.y >> 16) & 0xffu);
+                wf[7] = float((w2.y >> 24) & 0xffu);
+                for (int t = 0; t < toks; ++t) {
+                    float accum = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        accum += xv[t][i] * wf[i];
+                    }
+                    const float dot = 0.0f + (sc * accum + sums[t] * bi);
+                    const T up_v = T(simd_sum(dot));
+                    if (lane == 0) {
+                        const T stream_pre = normed[size_t(t) * (4 * H) + n];
+                        const T gate = hcu_sigmoid(up_v);
+                        const T product = gate * stream_pre;
+                        const T lifted = product + T(0);
+                        total[t][c] = (s == 0) ? lifted : (lifted + total[t][c]);
+                    }
+                }
+            }
+        }
+        if (lane == 0) {
+            for (int t = 0; t < toks; ++t) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    mixed[size_t(t) * H + col0 + c] = total[t][c] * T(0.25f);
+                }
+            }
+        }
     }
     """

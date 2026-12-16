@@ -138,7 +138,8 @@ final class Qwen4ExpMTPModule: Module {
         hidden: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
-        cache: [any CBv2AttendingLayerCache]
+        cache: [any CBv2AttendingLayerCache],
+        assistantOutputRow: MLXArray? = nil
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
@@ -148,6 +149,20 @@ final class Qwen4ExpMTPModule: Module {
                 hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        if let row = assistantOutputRow {
+            // `[1, 1, W]`: the selected row only (`selectedOutputRowEnabled`).
+            precondition(
+                layers.count == 1 && residual.ndim == 3 && residual.dim(0) == 1,
+                "assistantOutputRow requires a single-layer B=1 assistant forward")
+            return layers[0].cbv2Forward(
+                residual,
+                inputIds: nextTokenIds,
+                modelLayerIndex: 0,
+                attentionCache: cache[0],
+                recurrentState: [],
+                positionIds: nil,
+                assistantOutputRow: row)
+        }
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
                 residual,
@@ -326,6 +341,27 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         return target.maskReserved(target.lmHead!(mixed))
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_SELECTED_OUTPUT_ROW`: the one-layer assistant's
+    /// routed MoE runs on the single row its caller reads (prefold windows:
+    /// the accepted row; single-chunk priming: the last row), not the whole
+    /// window. Attention and its caches still cover every row. Drafts only.
+    /// Unset/`1`: on; `0/off/false/no`: MoE on the whole window. Read once.
+    /// Source: dadon, submission d96d8c5e.
+    static let selectedOutputRowEnabled: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_SELECTED_OUTPUT_ROW"])
+        ?? true
+
+    private func canSelectAssistantOutputRow(hidden: MLXArray) -> Bool {
+        Self.selectedOutputRowEnabled
+            && mtp.layers.count == 1
+            && hidden.ndim == 3
+            && hidden.dim(0) == 1
+            && hidden.dim(1) > 1
+            && Qwen4ExpDecodeProfile.dumpDirectory == nil
+            && Qwen4ExpStageRepeat.spec == nil
+    }
+
     func moduleForwardLast(
         hidden: MLXArray,
         tokens: MLXArray,
@@ -335,7 +371,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
-            cache: attendingCaches(cache))
+            cache: attendingCaches(cache),
+            assistantOutputRow: canSelectAssistantOutputRow(hidden: hidden)
+                ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil)
         let lastResidual =
             residual.dim(1) == 1
             ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
@@ -845,6 +883,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
         var prefold: Prefold?
+        /// The prompt pairs folded into the head by `primeObservedPromptHistory`
+        /// (kept until the first round finalizes, for prefix checkpoints).
+        var primedPrompt: (hidden: MLXArray, tokens: MLXArray, frontier: MLXArray)?
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -952,6 +993,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         func clearAll() {
             prefold = nil
+            primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -2007,6 +2049,57 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             observation.hidden[0..., (count - 1) ..< count, 0...]
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_PRIME_AHEAD`: fold the observed prompt into the
+    /// empty head inside the prompt's own step (`primeObservedPromptHistory`),
+    /// so the first draft round feeds only its carry. Unset: on;
+    /// `0/false/no/off`: the first round replays the prompt. Read once.
+    static let primeAhead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_AHEAD")
+    /// Shorter prompt histories stay with the first round.
+    static let primeAheadMinimumTokens = 16
+
+    /// The final prompt chunk was observed: run the head over the queued
+    /// prompt pairs now (the same `moduleForward` the first round would run
+    /// over them, without the carry, whose token is not sampled yet) and
+    /// return the head's cache arrays, which join the prompt step's
+    /// evaluation. Only the head's KV and index rows are needed; its outputs
+    /// for these rows are never read (the first round drafts from the carry's
+    /// row), so they are not evaluated. Applies only to an empty head whose
+    /// policy replays the whole prompt (`Qwen4ExpMTPPriming`) within one
+    /// replay chunk and the priming bound; otherwise nothing changes and the
+    /// first round replays as before. Drafter state only: the target verifies
+    /// every proposal, so committed tokens are unchanged.
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState)
+        -> [MLXArray]
+    {
+        guard Self.primeAhead, !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight, state.prefold == nil, state.primedPrompt == nil,
+            state.cacheOffset == 0, state.logicalInputBase == 0,
+            !state.backlogTokens.isEmpty,
+            state.backlogHidden.count == state.backlogTokens.count,
+            let frontier = state.targetHiddenFrontier,
+            !shouldSkipColdPromptReplay(state), boundedPrimingDrop(state) == 0,
+            !Qwen4ExpMTPPriming.needsChunking(
+                backlog: state.backlogTokens, chunkTokens: primeChunkTokens),
+            state.backlogInputCount >= Self.primeAheadMinimumTokens
+        else { return [] }
+        let hidden =
+            state.backlogHidden.count == 1
+            ? state.backlogHidden[0] : concatenated(state.backlogHidden, axis: 1)
+        let tokens =
+            state.backlogTokens.count == 1
+            ? state.backlogTokens[0] : concatenated(state.backlogTokens, axis: 1)
+        _ = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+        state.primedPrompt = (hidden, tokens, frontier)
+        state.backlogHidden.removeAll(keepingCapacity: true)
+        state.backlogTokens.removeAll(keepingCapacity: true)
+        state.roundBaseOffset = state.cacheOffset
+        state.roundValidHistoryOffset = state.cacheOffset
+        state.coldPromptReplayEligible = false
+        Qwen4ExpPrimeAheadInvocation.record(rows: tokens.dim(1))
+        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+    }
+
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
@@ -2848,6 +2941,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
+        state.primedPrompt = nil
         state.clearRound()
         state.logicalInputBase = logicalInputBase
     }
@@ -2915,6 +3009,45 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         override ?? isMoETarget(modelType: modelType)
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_FIRST_MISMATCH`: compute prefold's accepted count
+    /// via cached Int32 index arrays and `min(which(matches, k, indices))`
+    /// instead of `cumprod + sum`. Unset/`1`: on; `0/off/false/no`: legacy
+    /// `cumprod + sum`. Read once.
+    static let prefoldFirstMismatchEnabled: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_FIRST_MISMATCH"])
+        ?? true
+
+    private nonisolated(unsafe) static let prefoldFirstMismatchTables:
+        [(k: MLXArray, indices: MLXArray)] = {
+            let tables = (0 ... maximumChainedDraftTokens).map { k -> (MLXArray, MLXArray) in
+                let kArr = MLXArray(Int32(k))
+                let idxArr =
+                    k == 0
+                    ? MLXArray([Int32(0)])
+                    : MLXArray(Array(Int32(0) ..< Int32(k))).reshaped([1, k])
+                return (kArr, idxArr)
+            }
+            eval(tables.flatMap { [$0.0, $0.1] })
+            return tables
+        }()
+
+    private static func prefoldAcceptedCount(
+        draftTokens: MLXArray, targetTokens: MLXArray, width: Int
+    ) -> MLXArray {
+        let k = width - 1
+        if k == 0 {
+            return prefoldFirstMismatchTables[0].indices
+        }
+        let draftI32 = draftTokens.dtype == .int32 ? draftTokens : draftTokens.asType(.int32)
+        let matches = draftI32 .== targetTokens[0..., 0 ..< k]
+        if prefoldFirstMismatchEnabled, k <= maximumChainedDraftTokens {
+            let table = prefoldFirstMismatchTables[k]
+            return MLX.min(which(matches, table.k, table.indices), axis: 1)
+        }
+        return cumprod(matches.asType(.int32), axis: 1).sum(axis: 1).asType(.int32)
+    }
+
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
@@ -2945,18 +3078,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // An invalidated target column (non-finite logits) fails the step;
         // keep its embedding lookup in range regardless.
         let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
+        // The accepted row's index depends on the tokens alone, so it is
+        // known ahead of the assistant's MoE (`selectedOutputRowEnabled`).
+        let accepted = Self.prefoldAcceptedCount(
+            draftTokens: draftTokens, targetTokens: tokens, width: width)
+        let selectsRow = width > 1 && canSelectAssistantOutputRow(hidden: targetHidden)
         let allResidual = mtp.forwardResidual(
             hidden: targetHidden, nextTokenIds: tokens,
-            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches))
-        let accepted: MLXArray
-        if width == 1 {
-            accepted = MLXArray([Int32(0)])
-        } else {
-            let matches = (draftTokens.asType(.int32) .== tokens[0..., 0 ..< (width - 1)])
-                .asType(.int32)
-            accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
-        }
-        let residual = take(allResidual, accepted, axis: 1)
+            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
+            assistantOutputRow: selectsRow ? accepted : nil)
+        let residual = selectsRow ? allResidual : take(allResidual, accepted, axis: 1)
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(residual)
         }
@@ -3094,6 +3225,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return
         }
         state.clearAll()
+    }
+}
+
+/// Prompt histories folded into the head inside the prompt's step
+/// (`primeObservedPromptHistory`). Witness only.
+public enum Qwen4ExpPrimeAheadInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    nonisolated(unsafe) private static var rowCount = 0
+    static func record(rows: Int) {
+        lock.withLock {
+            calls += 1
+            rowCount += rows
+        }
+    }
+    public static func snapshot() -> (calls: Int, rows: Int) {
+        lock.withLock { (calls, rowCount) }
     }
 }
 

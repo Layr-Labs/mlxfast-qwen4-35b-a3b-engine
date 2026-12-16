@@ -112,10 +112,18 @@ enum Qwen4ExpSparseMoePrefill {
     private static let bankModules = BankModules()
 
     /// The block's output for a prompt window, or nil (the caller keeps the
-    /// shared block).
-    static func apply(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> MLXArray? {
+    /// shared block). When `tailRows > 0 && tailRows < x.dim(1)`, router and
+    /// shared expert still run on the full window (keeping identical split-K
+    /// reduction order on M5 Max), while routed MoE sort/GEMMs/combine run on
+    /// only the last `tailRows` rows and leading unread rows are zero-padded.
+    static func apply(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0
+    ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
-        guard isEnabled, x.ndim == 3, x.dim(0) == 1, x.dim(1) * 8 > qmvSortedAssignmentLimit,
+        let length = x.ndim == 3 ? x.dim(1) : 0
+        let narrowTail = tailRows > 0 && tailRows < length
+        let activeLength = narrowTail ? tailRows : length
+        guard isEnabled, x.ndim == 3, x.dim(0) == 1, activeLength * 8 > qmvSortedAssignmentLimit,
             x.dtype == .bfloat16, x.dim(2) == 2048,
             block.numExperts == 256, block.topK == 8, block.normTopkProb,
             Qwen4ExpFusions.isEnabled, Qwen4ExpRowOwnedRouter.enabled(),
@@ -127,7 +135,8 @@ enum Qwen4ExpSparseMoePrefill {
             let banks = expertBanks(block.switchMLP)
         else { return nil }
         typealias P = Qwen4ExpDecodeProfile
-        let tokenShape = x.shape
+        let tailStart = narrowTail ? (length - tailRows) : 0
+        let activeShape = [x.dim(0), activeLength, x.dim(2)]
         let hidden = 512
         // Diagnostic builds only (`-DQWEN4_NAX_DIAG_SELFTEST`): the once-per-
         // process device self-test of the tensor-unit kernels on these banks.
@@ -143,7 +152,11 @@ enum Qwen4ExpSparseMoePrefill {
         let route = P.substage(
             "moe.router",
             { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
-                let probabilities = MLX.softmax(block.gate(x), axis: -1, precise: true)
+                let logits = block.gate(x)
+                if Qwen4ExpPrefillMoE.routerEnabled {
+                    return Qwen4ExpPrefillMoE.route(logits: logits)
+                }
+                let probabilities = MLX.softmax(logits, axis: -1, precise: true)
                 if Qwen4ExpPrefillRowOwnedRoute.enabled, probabilities.dtype == .bfloat16,
                     probabilities.dim(-1) == 256
                 {
@@ -151,9 +164,12 @@ enum Qwen4ExpSparseMoePrefill {
                 }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
-        let flatX = x.reshaped([-1, x.dim(-1)])
-        let flatIndices = route.expertIDs.reshaped([-1, 8])
-        let weights = route.routeScores.reshaped([-1, 8]).asType(x.dtype)
+        let routedX = narrowTail ? x[0..., tailStart..., 0...] : x
+        let routedIDs = narrowTail ? route.expertIDs[0..., tailStart..., 0...] : route.expertIDs
+        let routedScores = narrowTail ? route.routeScores[0..., tailStart..., 0...] : route.routeScores
+        let flatX = routedX.reshaped([-1, routedX.dim(-1)])
+        let flatIndices = routedIDs.reshaped([-1, 8])
+        let weights = routedScores.reshaped([-1, 8]).asType(x.dtype)
 
         // The tensor-unit expert GEMMs (Qwen4ExpNAXGateUp; nil without tensor
         // units or with the kill), each checked against the stock graph below
@@ -162,35 +178,50 @@ enum Qwen4ExpSparseMoePrefill {
         // 1024 sorted rows: 128 tokens); shorter ones keep the stock graph,
         // whose gather QMV these kernels do not reproduce.
         let nax =
-            x.dim(1) * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: block.numExperts)
+            activeLength * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: block.numExperts)
             ? Qwen4ExpNAXGateUp.activeOptions : nil
         let rowMapped = nax?.rowMap == true
 
         // Route sort (stable by expert, then route), its inverse, and the
         // replicated token rows (or, row-mapped, each sorted row's token row:
         // the replicated copy is then only built by the self-check).
+        // Row-mapped, the counting sort (Qwen4ExpPrefillMoE.sort) writes the
+        // same integers plus the NAX GEMMs' tile descriptors in one launch.
         let sorted = P.substage(
             "moe.sort",
-            { () -> (rows: MLXArray?, ids: MLXArray, inverse: MLXArray, rowMap: MLXArray?) in
+            {
+                () -> (
+                    rows: MLXArray?, ids: MLXArray, inverse: MLXArray, rowMap: MLXArray?,
+                    counted: Qwen4ExpPrefillMoE.Sorted?
+                ) in
                 if rowMapped {
                     let flat = flatIndices.flattened()
-                    if let counted = Qwen4ExpMoECountSort.apply(
-                        flat: flat, experts: block.numExperts, topK: 8)
+                    func stockSort() -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray) {
+                        let order = argSort(flat)
+                        if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
+                            return (tail.ids, tail.inverse, tail.rowMap)
+                        }
+                        return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                    }
+                    if !Qwen4ExpPrefillMoENax.gemmEnabled,
+                        let counted = Qwen4ExpMoECountSort.apply(
+                            flat: flat, experts: block.numExperts, topK: 8)
                     {
-                        return (nil, counted.ids, counted.inverse, counted.rowMap)
+                        return (nil, counted.ids, counted.inverse, counted.rowMap, nil)
                     }
-                    let order = argSort(flat)
-                    if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
-                        return (nil, tail.ids, tail.inverse, tail.rowMap)
+                    if let counted = Qwen4ExpPrefillMoE.sort(
+                        flat: flat,
+                        tileRows: Qwen4ExpPrefillMoENax.tileRows(tokens: activeLength),
+                        reference: stockSort)
+                    {
+                        return (nil, counted.ids, counted.inverse, counted.rowMap, counted)
                     }
-                    return (
-                        nil, flat[order], argSort(order),
-                        order.floorDivide(8).asType(.uint32)
-                    )
+                    let stock = stockSort()
+                    return (nil, stock.ids, stock.inverse, stock.rowMap, nil)
                 }
                 let (rows, ids, inverse) = gatherSort(
                     x: MLX.expandedDimensions(flatX, axes: [-2, -3]), indices: flatIndices)
-                return (rows, ids, inverse, nil)
+                return (rows, ids, inverse, nil, nil)
             },
             arrays: { sort in
                 [sort.ids, sort.inverse] + [sort.rows, sort.rowMap].compactMap { $0 }
@@ -230,26 +261,58 @@ enum Qwen4ExpSparseMoePrefill {
                 biases: bank.biases, swiGLU: swiGLU, options: nax!)
         }
 
+        let owned = sorted.counted
+        let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: activeLength)
+        func ownedChecked(
+            _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
+            fallback: () -> MLXArray
+        ) -> MLXArray {
+            guard let owned,
+                Qwen4ExpPrefillMoENax.supports(
+                    x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                    scales: bank.scales, biases: bank.biases, swiGLU: swiGLU, schedule: schedule)
+            else { return fallback() }
+            return Qwen4ExpNAXGateUp.checked(
+                "pfmoe \(kind) \(schedule)", rows: owned.ids.size, experts: block.numExperts,
+                kernel: {
+                    Qwen4ExpPrefillMoENax.launch(
+                        x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                        scales: bank.scales, biases: bank.biases, swiGLU: swiGLU,
+                        schedule: schedule)
+                },
+                stock: fallback)
+        }
+
         let activated: MLXArray
         if let nax, naxGateUp, nax.swiGLU {
             activated = P.substage("moe.gateup") {
-                Qwen4ExpNAXGateUp.checked(
-                    "gateup+swiglu \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: {
-                        naxProject(
-                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true)
-                    },
-                    stock: { swiGLU(gatherQMM(rows(), banks.gateUp)) })
+                ownedChecked(
+                    "gateup+swiglu", naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap,
+                    swiGLU: true
+                ) {
+                    Qwen4ExpNAXGateUp.checked(
+                        "gateup+swiglu \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                        kernel: {
+                            naxProject(
+                                naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true)
+                        },
+                        stock: { swiGLU(gatherQMM(rows(), banks.gateUp)) })
+                }
             }
         } else if let nax, naxGateUp {
             let gateUp = P.substage("moe.gateup") {
-                Qwen4ExpNAXGateUp.checked(
-                    "gateup \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: {
-                        naxProject(
-                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: false)
-                    },
-                    stock: { gatherQMM(rows(), banks.gateUp) })
+                ownedChecked(
+                    "gateup", naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap,
+                    swiGLU: false
+                ) {
+                    Qwen4ExpNAXGateUp.checked(
+                        "gateup \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                        kernel: {
+                            naxProject(
+                                naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: false)
+                        },
+                        stock: { gatherQMM(rows(), banks.gateUp) })
+                }
             }
             activated = P.substage("moe.swiglu") { swiGLU(gateUp) }
         } else {
@@ -263,38 +326,48 @@ enum Qwen4ExpSparseMoePrefill {
                 scales: banks.down.scales, biases: banks.down.biases)
         {
             down = P.substage("moe.down") {
-                Qwen4ExpNAXGateUp.checked(
-                    "down \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: { naxProject(activated, banks.down, rowMap: nil, swiGLU: false) },
-                    stock: { gatherQMM(activated, banks.down) })
+                ownedChecked("down", activated, banks.down, rowMap: nil, swiGLU: false) {
+                    Qwen4ExpNAXGateUp.checked(
+                        "down \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                        kernel: { naxProject(activated, banks.down, rowMap: nil, swiGLU: false) },
+                        stock: { gatherQMM(activated, banks.down) })
+                }
             }
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        // Shared expert, its N = 1 gate, and the gated combine.
-        let sharedY = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
-        let sharedGate = P.substage("moe.sgate") {
+        // Shared expert and its N = 1 gate (kept on full x so split-K matches
+        // the full prompt window bit-for-bit, then sliced to the active tail).
+        let sharedYFull = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
+        let sharedGateFull = P.substage("moe.sgate") {
             Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+        }
+        let sharedY = narrowTail ? sharedYFull[0..., tailStart..., 0...] : sharedYFull
+        let sharedGate = narrowTail ? sharedGateFull[0..., tailStart..., 0...] : sharedGateFull
+        func finish(_ activeY: MLXArray) -> MLXArray {
+            lock.withLock { calls += 1 }
+            guard narrowTail else { return activeY }
+            let zeros = MLXArray.zeros(
+                [x.dim(0), tailStart, activeY.dim(2)], dtype: activeY.dtype)
+            return concatenated([zeros, activeY], axis: 1)
         }
         if let fused = Qwen4ExpMoEPrefillCombine.apply(
             sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
-            weights: weights, sharedGate: sharedGate, sharedY: sharedY, outputShape: tokenShape)
+            weights: weights, sharedGate: sharedGate, sharedY: sharedY, outputShape: activeShape)
         {
-            lock.withLock { calls += 1 }
-            return fused
+            return finish(fused)
         }
         let combined = P.substage("moe.combine") {
             weightedExpertUnsort(
                 sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
                 weights: weights
-            ).reshaped(tokenShape)
+            ).reshaped(activeShape)
         }
 
         let y = P.substage("moe.mix") {
             Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
         }
-        lock.withLock { calls += 1 }
-        return y
+        return finish(y)
     }
 }
 

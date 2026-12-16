@@ -138,6 +138,17 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         // (`withPromptLayerSubmission`), so the GPU runs the first layers
         // while the host builds the rest. Evaluation order only: the same
         // kernels on the same inputs, so every value keeps its bits.
+        if Self.standalonePromptUnlimitedCBMegabytes {
+            return GPU.withCommandBufferLimits(.init(operations: 50, megabytes: 1 << 20)) {
+                CBv2LayerSubmission.withScope(
+                    stride: 1,
+                    mayEvaluate: { !pool.writeValidation.isFaulted },
+                    afterFailedSubmission: { Stream.gpu.synchronize() }
+                ) {
+                    recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+                }
+            }
+        }
         return CBv2LayerSubmission.withScope(
             stride: 1,
             mayEvaluate: { !pool.writeValidation.isFaulted },
@@ -175,6 +186,16 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
 
     static let standalonePromptSubmissionEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB`: remove the 50 MB input-byte
+    /// command-buffer cut during qualifying standalone Qwen4 prompt forwards
+    /// while keeping the 50-operation limit and per-layer submission stride 1.
+    /// Unset/`1`: on; `0/off/false/no`: keep MLX's default byte limit. Read once.
+    static let standalonePromptUnlimitedCBMegabytes: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
