@@ -533,8 +533,22 @@ extension EngineLoopV2 {
                     tokens: inputs, inputEmbeddings: nil, caches: caches,
                     requirement: requirement)
             }
-            if let observedHidden,
-                try observeCommittedTarget(row: row, tokens: inputs, hidden: observedHidden),
+            let observedPrompt =
+                try observedHidden.map {
+                    try observeCommittedTarget(row: row, tokens: inputs, hidden: $0)
+                } ?? false
+            if observedPrompt, row.samples,
+                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                let observed = committedObservationRows.last(where: { $0.id == rec.id })
+            {
+                // The final prompt chunk: let the drafter fold the prompt
+                // history now, inside this step's evaluation (before the first
+                // token is read back) rather than in the first draft round.
+                committedObservationEvalTargets.append(
+                    contentsOf: stateful.primeObservedPromptHistory(
+                        requestState: observed.assistantState))
+            }
+            if let observedHidden, observedPrompt,
                 row.samples, mtpSeedsCarryFromPrefill, mtpHistoryEligible(rec)
             {
                 // The final prompt row's hidden produced the first token: the

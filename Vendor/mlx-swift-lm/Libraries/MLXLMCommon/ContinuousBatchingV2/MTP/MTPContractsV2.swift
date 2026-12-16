@@ -39,6 +39,23 @@ public protocol CBv2MTPPolicyTopTwoProviding: AnyObject {
     func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray)
 }
 
+/// Additive target capability for fusing reserved-token masking, non-finite
+/// detection, and exact top-two extraction into one vocabulary scan during
+/// rectangular MTP verification when raw logits are not otherwise consumed.
+/// Source: benbuschmann, submission 547322bc.
+public protocol CBv2MTPPolicyTopTwoNonFiniteProviding: CBv2MTPPolicyTopTwoProviding {
+    var cbv2MTPTopTwoNonFiniteAvailable: Bool { get }
+    var cbv2MTPVerifyHeadFusedAvailable: Bool { get }
+    func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R
+    func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray)
+}
+
+extension CBv2MTPPolicyTopTwoNonFiniteProviding {
+    public var cbv2MTPVerifyHeadFusedAvailable: Bool { false }
+}
+
 /// Runtime availability for type-erased model adapters whose static wrapper
 /// type cannot express whether the wrapped target implements top-two.
 public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {
@@ -604,9 +621,20 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Called by the MTP-step prompt path right after the final prompt chunk
+    /// was observed (the row that samples the first token). A drafter may fold
+    /// the queued prompt history into its own state there and return the
+    /// arrays to evaluate; they join that step's evaluation, so the work runs
+    /// with the prompt, before the first token is read back, instead of in the
+    /// first draft round. Drafter state only: target values are unchanged.
+    /// Default: nothing.
+    func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray]
 }
 
 extension CBv2MTPRequestStatefulDrafter {
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        []
+    }
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
         []
     }
