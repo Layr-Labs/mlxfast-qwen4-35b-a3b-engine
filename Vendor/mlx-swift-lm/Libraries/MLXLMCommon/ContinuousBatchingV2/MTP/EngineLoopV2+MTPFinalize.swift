@@ -239,6 +239,7 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
+                CBv2ReadbackSpin.spinUntilAvailable([verify.acceptancePacket])
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
                 policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
