@@ -31,8 +31,7 @@ public enum CBv2ParallelArgMax {
     public static let maxRows = 65_535
 
     /// Scoped opt-in for callers whose returned logits are strictly internal
-    /// and immediately reduced by `CBv2ParallelArgMax.pick` (never exposed to
-    /// diagnostics, constraints, logprobs, or external samplers). When set by a
+    /// and immediately reduced by `CBv2ParallelArgMax.pick`. When set by a
     /// model whose reserved tail slots would otherwise be overwritten with
     /// lowest-finite, `pick` scans only `0 ..< limit` without copying the full
     /// vocabulary.
@@ -46,10 +45,7 @@ public enum CBv2ParallelArgMax {
     /// `(argMax(logits.asType(.float32), axis: -1).asType(.int32),
     /// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
     /// where not covered. When `validVocab` is provided (`1 ... vocab`), scans
-    /// only columns `0 ..< validVocab` while preserving the full row stride
-    /// `vocab` — mathematically bit-identical to overwriting columns
-    /// `validVocab ..< vocab` with lowest-finite before greedy argmax and
-    /// non-finite checking.
+    /// only columns `0 ..< validVocab` while preserving row stride `vocab`.
     public static func pick(
         _ logits: MLXArray, validVocab: Int? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {

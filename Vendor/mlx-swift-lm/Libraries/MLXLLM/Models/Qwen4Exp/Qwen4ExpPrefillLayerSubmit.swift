@@ -19,9 +19,8 @@ enum Qwen4ExpPrefillLayerSubmit {
 
     /// Layers at the start of a prompt window that also submit at their own end
     /// (`CBv2LayerSubmission.modelBoundary`), ahead of the first attention
-    /// layer's boundary. Evaluation order only: the same kernels in the same
-    /// graph order. `DARKBLOOM_QWEN4_PREFILL_EARLY_LAYERS=0` keeps the engine's
-    /// boundaries alone.
+    /// layer's boundary. Evaluation order only.
+    /// `DARKBLOOM_QWEN4_PREFILL_EARLY_LAYERS=0` keeps the engine's boundaries alone.
     static let earlyLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_EARLY_LAYERS"],
             let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), value >= 0

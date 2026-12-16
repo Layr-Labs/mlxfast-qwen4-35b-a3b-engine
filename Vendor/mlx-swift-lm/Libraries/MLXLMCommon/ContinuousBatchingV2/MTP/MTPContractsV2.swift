@@ -39,6 +39,22 @@ public protocol CBv2MTPPolicyTopTwoProviding: AnyObject {
     func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray)
 }
 
+/// Additive target capability for fusing reserved-token masking, non-finite
+/// detection, and exact top-two extraction into one vocabulary scan during
+/// rectangular MTP verification when raw logits are not otherwise consumed.
+public protocol CBv2MTPPolicyTopTwoNonFiniteProviding: CBv2MTPPolicyTopTwoProviding {
+    var cbv2MTPTopTwoNonFiniteAvailable: Bool { get }
+    var cbv2MTPVerifyHeadFusedAvailable: Bool { get }
+    func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R
+    func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray)
+}
+
+extension CBv2MTPPolicyTopTwoNonFiniteProviding {
+    public var cbv2MTPVerifyHeadFusedAvailable: Bool { false }
+}
+
 /// Runtime availability for type-erased model adapters whose static wrapper
 /// type cannot express whether the wrapped target implements top-two.
 public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {
@@ -575,6 +591,14 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     ) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
+    /// One-request rounds: called after each of the round's draft steps
+    /// (`drafted` steps so far, `planned` the round's depth). A depth at or
+    /// below `drafted` ends the round's drafting there; the drafter has
+    /// already dropped any later proposal from its own state. nil continues.
+    /// Every depth verifies exactly. Default nil.
+    func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -619,6 +643,9 @@ extension CBv2MTPRequestStatefulDrafter {
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
+    public func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
         requestStates: [any CBv2MTPRequestState]

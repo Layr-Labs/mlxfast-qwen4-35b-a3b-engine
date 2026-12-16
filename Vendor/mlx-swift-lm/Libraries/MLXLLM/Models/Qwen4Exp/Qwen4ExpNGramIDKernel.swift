@@ -40,9 +40,10 @@ enum Qwen4ExpNGramIDKernel {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Widest window the launch serves (each thread scans the window's
-    /// history for the previous EOS).
-    static let maxWidth = 16
+    /// Widest window the launch serves (covers 512-token prefill as well as decode/verify).
+    static let maxWidth = 1_024
+    /// Maximum history length scanned per thread (avoids O(L * W) on 80K chunks).
+    static let maxHistory = 2_048
 
     /// `Qwen4ExpNGramIDs.gpuIds(history:inputWidth:tables:)`: `[B, W, heads]`
     /// int64, or nil where not covered.
@@ -57,7 +58,7 @@ enum Qwen4ExpNGramIDKernel {
             tables.headVocabSizes.count == heads, tables.headOffsets.count == heads,
             tables.headVocabSizes.allSatisfy({ $0 > 0 }),
             inputWidth >= 1, inputWidth <= maxWidth, inputWidth <= history.dim(1),
-            history.dim(0) >= 1
+            history.dim(1) <= maxHistory, history.dim(0) >= 1
         else { return nil }
         let batch = history.dim(0)
         let length = history.dim(1)

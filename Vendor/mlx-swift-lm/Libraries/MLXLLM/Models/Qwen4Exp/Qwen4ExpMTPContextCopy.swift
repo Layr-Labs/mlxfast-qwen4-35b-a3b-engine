@@ -90,6 +90,7 @@ final class Qwen4ExpMTPContextCopy {
         for rawEnd in ends.reversed() {
             let end = Int(rawEnd)
             if end >= tail { continue }
+            if tokens.count - (end + 1) < Self.minimumCopy { continue }
             examined += 1
             if examined > Self.candidates { break }
             var length = 3

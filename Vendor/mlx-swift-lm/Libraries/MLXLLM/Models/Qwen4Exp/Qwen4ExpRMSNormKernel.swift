@@ -416,6 +416,9 @@ enum Qwen4ExpQSAQKKernel {
     /// explicit `fma` (1) or with contraction off (0).
     @TaskLocal static var contractOverride: Int?
 
+    /// Rows of one QSA QK norm+RoPE call the launch serves (including T=512 prefill: 512 * 18 = 9,216).
+    static let maxRows = 16_384
+
     /// `q [B, L, HQ, D]`, `k [B, L, HK, D]` (projection views), `offsets
     /// [B]` or `[1]` integer rope offsets; nil where not covered.
     static func apply(
@@ -438,7 +441,7 @@ enum Qwen4ExpQSAQKKernel {
             [.int32, .int64, .uint32].contains(offsets.dtype),
             rotaryDim % 2 == 0, rotaryDim >= 2, rotaryDim <= dimensions,
             (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
-            batch * length * (queryHeads + keyHeads) <= Qwen4ExpRMSNormKernel.maxRows
+            batch * length * (queryHeads + keyHeads) <= maxRows
         else { return nil }
         let outputs = kernel(
             [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
