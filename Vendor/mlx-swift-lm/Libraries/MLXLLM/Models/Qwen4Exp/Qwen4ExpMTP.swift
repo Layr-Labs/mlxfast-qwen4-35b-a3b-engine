@@ -3276,6 +3276,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
+        // A non-finite probability keeps the planned depth.
+        guard p.isFinite else { return nil }
         if p >= gate.hi, planned > 2 { return nil }
         if p >= gate.lo { return 2 }
         // One draft: the second step added one head row past the round's
@@ -3284,6 +3286,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         guard state.cacheOffset >= offset else { return 2 }
         trim(state: state, to: offset)
         state.roundDraftSteps = 1
+        if Self.roundLog && state.roundLogTokens.count > 2 { state.roundLogTokens.removeLast() }
         return 1
     }
 
