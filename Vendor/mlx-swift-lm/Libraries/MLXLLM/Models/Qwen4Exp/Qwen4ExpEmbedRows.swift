@@ -90,6 +90,18 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         return same
     }
 
+    private struct LaunchKey: Hashable {
+        let vocab: Int
+        let width: Int
+        let groups: Int
+        let groupSize: Int
+        let tokens: Int
+    }
+
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
     private static func launch(
         _ embed: QuantizedEmbedding, bound: Bound, _ ids: MLXArray
     ) -> MLXArray? {
@@ -101,22 +113,31 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
         else { return nil }
         let words = embed.weight.dim(1)
         let width = words * 4
-        guard embed.scales.dim(1) * embed.groupSize == width,
+        let groups = embed.scales.dim(1)
+        let vocab = embed.weight.dim(0)
+        guard groups * embed.groupSize == width,
             biases.shape == embed.scales.shape
         else { return nil }
         let tokens = ids.size
         let flat = ids.reshaped(tokens).asType(.int32)
-        let out = kernel(
-            [flat, bound.weight, bound.scales, bound.biases],
-            template: [
-                ("VOCAB", embed.weight.dim(0)), ("T", DType.bfloat16),
-                ("WIDTH", width), ("GROUPS", embed.scales.dim(1)),
-                ("GS", embed.groupSize),
-            ],
-            grid: (width, tokens, 1),
-            threadGroup: (min(width, 256), 1, 1),
-            outputShapes: [[tokens, width]],
-            outputDTypes: [.bfloat16])[0]
+        let key = LaunchKey(
+            vocab: vocab, width: width, groups: groups, groupSize: embed.groupSize, tokens: tokens)
+        let prepared = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+            if let cached = launchCache[key] { return cached }
+            let built = kernel.prepare(
+                template: [
+                    ("VOCAB", vocab), ("T", DType.bfloat16),
+                    ("WIDTH", width), ("GROUPS", groups),
+                    ("GS", embed.groupSize),
+                ],
+                grid: (width, tokens, 1),
+                threadGroup: (min(width, 256), 1, 1),
+                outputShapes: [[tokens, width]],
+                outputDTypes: [.bfloat16])
+            if launchCache.count < 64 { launchCache[key] = built }
+            return built
+        }
+        let out = prepared([flat, bound.weight, bound.scales, bound.biases])[0]
         return out.reshaped(ids.dim(0), ids.dim(1), width)
     }
 

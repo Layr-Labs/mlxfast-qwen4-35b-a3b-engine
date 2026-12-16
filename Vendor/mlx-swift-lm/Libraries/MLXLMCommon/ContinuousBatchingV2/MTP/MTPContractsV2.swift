@@ -39,6 +39,18 @@ public protocol CBv2MTPPolicyTopTwoProviding: AnyObject {
     func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray)
 }
 
+/// Additive target capability for fusing reserved-token masking, non-finite
+/// detection, and exact top-two extraction into one vocabulary scan during
+/// rectangular MTP verification when raw logits are not otherwise consumed.
+/// Credit: benbuschmann, submission 547322bc.
+public protocol CBv2MTPPolicyTopTwoNonFiniteProviding: CBv2MTPPolicyTopTwoProviding {
+    var cbv2MTPTopTwoNonFiniteAvailable: Bool { get }
+    func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R
+    func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray)
+}
+
 /// Runtime availability for type-erased model adapters whose static wrapper
 /// type cannot express whether the wrapped target implements top-two.
 public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {
@@ -522,6 +534,10 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// True when the round's newest draft step ran no device work (e.g. a
+    /// context-copy step on a full-depth copy round), so an intermediate
+    /// early `asyncEval` ahead of the target window is redundant. Default false.
+    func draftStepHasNoDeviceWork(_ state: any CBv2MTPRequestState, planned: Int) -> Bool
     /// Opt in to poll a round's acceptance packet until its work finishes
     /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
     /// of parking the engine thread in the event wait, so finalize starts as
@@ -621,6 +637,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func draftStepHasNoDeviceWork(_ state: any CBv2MTPRequestState, planned: Int) -> Bool {
+        false
+    }
     public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,

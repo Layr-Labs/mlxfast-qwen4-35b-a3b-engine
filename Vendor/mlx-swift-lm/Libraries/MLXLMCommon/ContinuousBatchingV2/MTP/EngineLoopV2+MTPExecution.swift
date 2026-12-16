@@ -917,7 +917,10 @@ extension EngineLoopV2 {
                 // drafter that opts in, so its steps run while the target graph
                 // is built. This is nonblocking and joins the round's sole
                 // finalize fence.
-                if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
+                let submitsStep =
+                    batch > 1
+                    || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
+                if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
                         owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }

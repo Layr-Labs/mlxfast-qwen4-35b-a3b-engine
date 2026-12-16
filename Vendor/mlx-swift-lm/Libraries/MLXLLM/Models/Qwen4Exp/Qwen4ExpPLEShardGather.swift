@@ -250,6 +250,20 @@ final class Qwen4ExpPLEShardGather {
         return scaledValuesUnchecked(ids, shards: shards, weightScale: weightScale, probing: false)
     }
 
+    private struct ScaledLaunchKey: Hashable {
+        let windowCount: Int
+        let scalesDType: DType
+        let words: Int
+        let groups: Int
+        let groupSize: Int
+        let rows: Int
+        let headEmbedDim: Int
+    }
+
+    private static let scaledLaunchLock = NSLock()
+    nonisolated(unsafe) private static var scaledLaunchCache:
+        [ScaledLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
     private func scaledValuesUnchecked(
         _ ids: MLXArray, shards: [Embedding], weightScale: MLXArray, probing: Bool
     ) -> MLXArray? {
@@ -270,6 +284,8 @@ final class Qwen4ExpPLEShardGather {
         var scaled: [MLXArray] = []
         scaled.reserveCapacity(columns)
         let scale = weightScale.reshaped(1)
+        let tgX = min(layout.words, 64)
+        let tgY = max(1, min(rows, 256 / tgX))
         for (window, prefix) in zip(windows, prefixes) {
             // `prefix` is [meta, weights..., scales..., biases...] (`bindings`).
             var inputs: [MLXArray] = []
@@ -278,16 +294,32 @@ final class Qwen4ExpPLEShardGather {
             inputs.append(prefix[0])
             inputs.append(scale)
             inputs.append(contentsOf: prefix[1...])
-            let outputs = Self.scaledKernel(window: window.count)(
-                inputs,
-                template: [
-                    ("T", layout.scalesDType), ("WORDS", layout.words),
-                    ("GROUPS", layout.groups), ("GS", layout.groupSize),
-                ],
-                grid: (rows, 1, 1),
-                threadGroup: (min(rows, 64), 1, 1),
-                outputShapes: [[rows, headEmbedDim]],
-                outputDTypes: [layout.scalesDType])
+            let key = ScaledLaunchKey(
+                windowCount: window.count, scalesDType: layout.scalesDType,
+                words: layout.words, groups: layout.groups, groupSize: layout.groupSize,
+                rows: rows, headEmbedDim: headEmbedDim)
+            let launch: MLXFast.MLXFastKernel.Launch
+            if let cached = Self.scaledLaunchLock.withLock({ Self.scaledLaunchCache[key] }) {
+                launch = cached
+            } else {
+                let k = Self.scaledKernel(window: window.count)
+                let built = k.prepare(
+                    template: [
+                        ("T", layout.scalesDType), ("WORDS", layout.words),
+                        ("GROUPS", layout.groups), ("GS", layout.groupSize),
+                    ],
+                    grid: (layout.words, rows, 1),
+                    threadGroup: (tgX, tgY, 1),
+                    outputShapes: [[rows, headEmbedDim]],
+                    outputDTypes: [layout.scalesDType])
+                Self.scaledLaunchLock.withLock {
+                    if Self.scaledLaunchCache.count < 128 {
+                        Self.scaledLaunchCache[key] = built
+                    }
+                }
+                launch = built
+            }
+            let outputs = launch(inputs)
             scaled.append(outputs[0])
         }
         return stacked(scaled, axis: 1).reshaped(rows * columns, headEmbedDim)
@@ -351,7 +383,8 @@ final class Qwen4ExpPLEShardGather {
                 "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k + 2)]; }"
         }.joined(separator: "\n")
         return """
-                const uint n = thread_position_in_grid.x;
+                const uint j = thread_position_in_grid.x;
+                const uint n = thread_position_in_grid.y;
                 const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
                 const bool valid = row >= meta[2] && row < meta[\(window + 2)];
                 const device uint32_t* w = w0;
@@ -361,18 +394,20 @@ final class Qwen4ExpPLEShardGather {
                 if (valid) {
             \(select)
                 }
-                constexpr int EMBED = WORDS * 8;
+                const uint32_t word = valid ? w[local * WORDS + int64_t(j)] : 0u;
+                const int e0 = int(j) * 8;
+                const int g = e0 / GS;
+                const T scale = valid ? sc[local * GROUPS + g] : T(0.0f);
+                const T bias = valid ? bi[local * GROUPS + g] : T(0.0f);
                 const T weight_scale = ws[0];
-                const device uint8_t* wb = (const device uint8_t*)(w + local * WORDS);
-                for (int byte = 0; byte < WORDS * 4; ++byte) {
-                    uint val = valid ? uint(wb[byte]) : 0u;
-                    for (int i = 0; i < 2; i++) {
-                        uint8_t d = (val >> (4 * i)) & 0x0f;
-                        const int e = byte * 2 + i;
-                        const T scale = valid ? sc[local * GROUPS + e / GS] : T(0.0f);
-                        const T bias = valid ? bi[local * GROUPS + e / GS] : T(0.0f);
+                device T* dst = out + (size_t(n) * size_t(WORDS) + size_t(j)) * 8;
+                {
+                    #pragma clang fp reassociate(off)
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 8; ++i) {
+                        const uint8_t d = uint8_t((word >> (4 * i)) & 0x0fu);
                         const T v = scale * d + bias;
-                        out[int64_t(n) * EMBED + e] = v * weight_scale;
+                        dst[i] = v * weight_scale;
                     }
                 }
             """

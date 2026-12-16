@@ -396,6 +396,13 @@ extension EngineLoopV2 {
                     && logitDiagnostic == nil && !needsPolicyTopTwo && shortlistSize == nil
                     && useParallelArgMax && Device.defaultDevice().deviceType == .gpu)
                 ? CBv2ParallelArgMax.DeferredValidVocab() : nil
+            let fusedTopTwoProvider: (any CBv2MTPPolicyTopTwoNonFiniteProviding)? =
+                (deferredTailMask == nil && needsPolicyTopTwo
+                    && !hasConstraints && logprobK == 0 && !useTargetPrefix && spanSampler == nil
+                    && logitDiagnostic == nil && shortlistSize == nil)
+                ? (mtp.model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)
+                    .flatMap { $0.cbv2MTPTopTwoNonFiniteAvailable ? $0 : nil }
+                : nil
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -417,21 +424,29 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
-                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
-                    try SwitchGLUSortScope.$minimumAssignments.withValue(
-                        mtp.drafter.verifySortMinimumAssignments
-                    ) {
-                        try withQwen4PositionScope(
-                            ids: rows.map(\.rec.id), positionIds: positionIds
+                let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
+                    try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                        try SwitchGLUSortScope.$minimumAssignments.withValue(
+                            mtp.drafter.verifySortMinimumAssignments
                         ) {
-                            try checkedModelForward(phase: .mtpVerification) {
-                                recurrentModel.forwardWithHiddenCaptured(
-                                    tokens: tokens, caches: caches, recurrentState: evaluations,
-                                    positionIds: positionIds)
+                            try self.withQwen4PositionScope(
+                                ids: rows.map(\.rec.id), positionIds: positionIds
+                            ) {
+                                try self.checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHiddenCaptured(
+                                        tokens: tokens, caches: caches, recurrentState: evaluations,
+                                        positionIds: positionIds)
+                                }
                             }
                         }
                     }
                 }
+                output =
+                    if let fusedTopTwoProvider {
+                        try fusedTopTwoProvider.cbv2WithDeferredLogitsMask(runRecurrentForward)
+                    } else {
+                        try runRecurrentForward()
+                    }
                 for (row, evaluation) in zip(rows, evaluations) {
                     precondition(
                         evaluation.isCaptured,
@@ -445,22 +460,42 @@ extension EngineLoopV2 {
                     recurrent[row.rec.id] = [evaluation]
                 }
             } else {
-                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
-                    try SwitchGLUSortScope.$minimumAssignments.withValue(
-                        mtp.drafter.verifySortMinimumAssignments
-                    ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                let runForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
+                    try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                        try SwitchGLUSortScope.$minimumAssignments.withValue(
+                            mtp.drafter.verifySortMinimumAssignments
+                        ) {
+                            try self.checkedModelForward(phase: .mtpVerification) {
+                                mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                            }
                         }
                     }
                 }
+                output =
+                    if let fusedTopTwoProvider {
+                        try fusedTopTwoProvider.cbv2WithDeferredLogitsMask(runForward)
+                    } else {
+                        try runForward()
+                    }
             }
             if let nativePagedWork, let windowWork {
                 try nativePagedWork.closeWindow(windowWork)
             }
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
-            if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
+            if let fusedTopTwoProvider {
+                let batch = output.logits.dim(0)
+                let width = output.logits.dim(1)
+                let vocabulary = output.logits.dim(2)
+                let flat = output.logits.reshaped([1, batch * width, vocabulary])
+                let fused = fusedTopTwoProvider.cbv2MTPTopTwoAndNonFinite(flat)
+                nonFinite = fused.nonFinite.reshaped([batch, width])
+                policyTopTwo = (
+                    fused.ids.reshaped([batch, width, 2]).asType(.int32),
+                    fused.values.reshaped([batch, width, 2]).asType(.float32)
+                )
+                scores = policyTopTwo!.ids[0..., 0..., 0]
+            } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
                 useParallelArgMax, output.logits.ndim == 3,
                 let picked = CBv2ParallelArgMax.pick(
                     output.logits.reshaped([

@@ -79,6 +79,44 @@ enum Qwen4ExpHCPrefillNax {
         return bank
     }
 
+    /// Single-launch compiled `silu(x / 4)` for prefill HC down outputs
+    /// (`hcCount == 4`), fusing `Divide` + `Sigmoid` + `Multiply` into one
+    /// Metal elementwise pass (eliminates 80 launches + ~20 MB DRAM per
+    /// 512-token prefill with identical bits). Kill:
+    /// `DARKBLOOM_QWEN4_HC_PREFILL_SCALED_SILU=0`.
+    static let scaledSiluEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_SCALED_SILU"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let scaledSilu4Compiled: @Sendable ([MLXArray]) -> [MLXArray] = compile(
+        shapeless: true
+    ) { args in
+        let scaled = args[0] / Float(4)
+        return [scaled * sigmoid(scaled)]
+    }
+
+    static func scaledSilu(_ x: MLXArray, hcCount: Int) -> MLXArray {
+        if scaledSiluEnabled, hcCount == 4 {
+            return scaledSilu4Compiled([x])[0]
+        }
+        return silu(x / Float(hcCount))
+    }
+
+    private struct LaunchKey: Hashable {
+        let dtype: DType
+        let bits: Int
+        let rows: Int
+        let hidden: Int
+        let inject: Bool
+        let tokens: Int
+    }
+
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
     /// normed streams `[1, T, hc*H]` and the raw inject rows `[1, T, hc]`
     /// (nil: ones, the final mixer's).
@@ -87,20 +125,31 @@ enum Qwen4ExpHCPrefillNax {
     ) -> (MLXArray, MLXArray) {
         let tokens = act.dim(1)
         let rows = act.dim(2)
-        let outputs = kernel(
-            [
-                act.reshaped([tokens, rows]), up.weight, up.scales, up.biases!,
-                normed.reshaped([tokens, 4 * hidden]),
-                (injectRaw ?? normed).reshaped([tokens, -1]),
-            ],
-            template: [
-                ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden),
-                ("INJECT", injectRaw != nil),
-            ],
-            grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-            outputDTypes: [act.dtype, act.dtype])
+        let hasInject = injectRaw != nil
+        let key = LaunchKey(
+            dtype: act.dtype, bits: up.bits, rows: rows, hidden: hidden,
+            inject: hasInject, tokens: tokens)
+        let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let built = kernel.prepare(
+                template: [
+                    ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden),
+                    ("INJECT", hasInject),
+                ],
+                grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1),
+                threadGroup: (128, 1, 1),
+                outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+                outputDTypes: [act.dtype, act.dtype])
+            if launchCache.count < 64 {
+                launchCache[key] = built
+            }
+            return built
+        }
+        let outputs = launch([
+            act.reshaped([tokens, rows]), up.weight, up.scales, up.biases!,
+            normed.reshaped([tokens, 4 * hidden]),
+            (injectRaw ?? normed).reshaped([tokens, -1]),
+        ])
         Qwen4ExpHCPrefillNaxInvocation.record()
         let injection =
             injectRaw == nil ? MLXArray.ones([1, tokens, 4], dtype: act.dtype) : outputs[1]

@@ -4,6 +4,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -198,6 +199,27 @@ enum Qwen4ExpGDNPrefillPrework {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    private struct LaunchKey: Hashable {
+        let steps: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+    }
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var scale128Cached: MLXArray?
+
+    private static func scale128() -> MLXArray {
+        launchLock.withLock {
+            if let s = scale128Cached { return s }
+            let s = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+            eval(s)
+            scale128Cached = s
+            return s
+        }
+    }
+
     /// `(q, k, v, convState?)` `[1, S, H, 128]` + optional `[1, 3, C]`.
     static func applyWithConvState(
         convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
@@ -216,16 +238,22 @@ enum Qwen4ExpGDNPrefillPrework {
                 weight.dim(2) == 1, weight.dtype == .bfloat16
             else { return nil }
             let steps = qkv.dim(1)
-            let scale = MLXArray(pow(Float(keyDim), -0.5)).asType(.bfloat16).reshaped([1])
-            let outputs = csKernel(
-                [convState, qkv, weight, scale],
-                template: [("T", qkv.dtype), ("HK", keyHeads), ("HV", valueHeads)],
-                grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
-                outputShapes: [
-                    [1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
-                    [1, steps, valueHeads, valueDim], [1, 3, channels],
-                ],
-                outputDTypes: [qkv.dtype, qkv.dtype, qkv.dtype, qkv.dtype])
+            let key = LaunchKey(
+                steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
+            let launch = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+                if let cached = launchCache[key] { return cached }
+                let built = csKernel.prepare(
+                    template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
+                    grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
+                    outputShapes: [
+                        [1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
+                        [1, steps, valueHeads, valueDim], [1, 3, channels],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                if launchCache.count < 64 { launchCache[key] = built }
+                return built
+            }
+            let outputs = launch([convState, qkv, weight, scale128()])
             return (outputs[0], outputs[1], outputs[2], outputs[3])
         }
         guard let base = apply(
