@@ -180,7 +180,8 @@ extension EngineLoopV2 {
 
         @discardableResult
         func observeCommittedTarget(
-            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray
+            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray,
+            finalPromptChunk: Bool = false
         ) throws -> Bool {
             guard
                 let state = try mtpTakeHistoryState(
@@ -217,6 +218,11 @@ extension EngineLoopV2 {
             observationDrafter?.observeCommittedHostTokens(
                 row.rec.tokens[row.start ..< row.start + row.count], startingAt: row.start,
                 requestState: state)
+            if finalPromptChunk, let observationDrafter {
+                // Assistant-only prompt priming, evaluated with this step.
+                committedObservationEvalTargets.append(
+                    contentsOf: observationDrafter.primeObservedPromptHistory(requestState: state))
+            }
             retainObservationFence()
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))
@@ -534,7 +540,9 @@ extension EngineLoopV2 {
                     requirement: requirement)
             }
             if let observedHidden,
-                try observeCommittedTarget(row: row, tokens: inputs, hidden: observedHidden),
+                try observeCommittedTarget(
+                    row: row, tokens: inputs, hidden: observedHidden,
+                    finalPromptChunk: row.samples),
                 row.samples, mtpSeedsCarryFromPrefill, mtpHistoryEligible(rec)
             {
                 // The final prompt row's hidden produced the first token: the
@@ -932,7 +940,7 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                if batch == 1, !mtp.ceilingWarmVisitPending(upTo: plannedDepth),
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),
