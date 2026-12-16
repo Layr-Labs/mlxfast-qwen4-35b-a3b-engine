@@ -570,6 +570,7 @@ final class CBv2MTPRoundDriver {
         plannedDecodeRows: Int, canSpeculate: Bool,
         rowIDs: [CBv2RequestID]? = nil
     ) {
+        if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
             let changedCohort = Set(rowIDs) != Set(goodputPlanRows)
             if changedCohort {
