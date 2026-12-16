@@ -16,7 +16,7 @@
 //      temporary buffer allocation.
 //   3. Preserves MLX's `sdpa_vector` one-pass arithmetic expression for
 //      expression (`BN = 32` strided key striping, `fast::exp`, `simd_max`,
-//      `simd_sum`, `precise::divide`, exact causal bound), while amortizing
+//      `simd_sum`, `acc / total_sum`, exact causal bound), while amortizing
 //      K/V loads across `HPT = 2` query heads per threadgroup for `L >= 3`
 //      and using a 4-bank reduction buffer to cut threadgroup barriers 4x.
 //   4. Applies exact `Sigmoid` gating (`out * sigmoid(gate)`) directly in the
@@ -44,6 +44,57 @@ enum PagedDirectVectorSDPA {
 
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabled }
+
+    private struct LaunchKey: Hashable {
+        let dtype: DType
+        let kvH: Int
+        let qH: Int
+        let qL: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let scalarCacheLimit = 32
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
+    nonisolated(unsafe) private static var vbaseCache: [Int: MLXArray] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        cacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private static func cachedScale(_ scale: Float) -> MLXArray {
+        let key = scale.bitPattern
+        return cacheLock.withLock {
+            if let cached = scaleCache[key] { return cached }
+            let array = MLXArray([scale])
+            if scaleCache.count < scalarCacheLimit {
+                scaleCache[key] = array
+            }
+            return array
+        }
+    }
+
+    private static func cachedVBase(_ valueOffset: Int) -> MLXArray {
+        cacheLock.withLock {
+            if let cached = vbaseCache[valueOffset] { return cached }
+            let array = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+            if vbaseCache.count < scalarCacheLimit {
+                vbaseCache[valueOffset] = array
+            }
+            return array
+        }
+    }
 
     /// Fused write + direct paged exact-vector SDPA + sigmoid output gate for
     /// a single-segment, unquantized, windowless, `baseOffset == 0` row.
@@ -81,7 +132,7 @@ enum PagedDirectVectorSDPA {
             group.key.headDim == headDim,
             group.key.valueHeadDim == headDim,
             queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
-            queries.dim(0) == 1, keys.dim(0) == 1, values.shape == keys.shape,
+            queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1,
             gate.dim(0) == 1,
             queries.dtype == .bfloat16 || queries.dtype == .float16,
             keys.dtype == queries.dtype, values.dtype == queries.dtype,
@@ -95,6 +146,7 @@ enum PagedDirectVectorSDPA {
         guard (1 ... 8).contains(qL),
             writeSlots.count == qL,
             queries.dim(3) == headDim, keys.dim(2) == qL, keys.dim(3) == headDim,
+            values.dim(1) == kvH, values.dim(2) == qL, values.dim(3) == headDim,
             gate.dim(1) == qL, gate.dim(2) == qH, gate.dim(3) == headDim,
             kvH > 0, qH % kvH == 0,
             frontier >= 0, totalKeys >= qL, totalKeys <= maximumKeys,
@@ -124,30 +176,32 @@ enum PagedDirectVectorSDPA {
             Int32(totalKeys), Int32(frontier), Int32(qL), bound0,
             Int32(0), Int32(0), Int32(0), Int32(0),
         ])
-        let vbase = MLXArray([
-            Int64(segment.valueOffset), 0, 0, 0, 0, 0, 0, 0,
-        ])
+        let vbase = cachedVBase(segment.valueOffset)
         let writeSlotsArray = MLXArray(packedWriteSlots)
-        let scaleArray = MLXArray([scale])
+        let scaleArray = cachedScale(scale)
 
-        let outputs = kernel(
-            [
-                queries, keys, values, gate, segment.storage,
-                plan.table, writeSlotsArray, meta, vbase,
-                group.writeFence, scaleArray,
-            ],
-            template: [
-                ("T", queries.dtype),
-                ("KVH", kvH),
-                ("HQ", qH),
-                ("GQA", gqa),
-                ("HPT", hpt),
-                ("DO_CAUSAL", doCausal),
-            ],
-            grid: (1024 * headGroups, qL, 1),
-            threadGroup: (1024, 1, 1),
-            outputShapes: [[1, qL, qH * headDim], [1]],
-            outputDTypes: [queries.dtype, .int32])
+        let launch = cachedLaunch(
+            for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", queries.dtype),
+                    ("KVH", kvH),
+                    ("HQ", qH),
+                    ("GQA", gqa),
+                    ("HPT", hpt),
+                    ("DO_CAUSAL", doCausal),
+                ],
+                grid: (1024 * headGroups, qL, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [[1, qL, qH * headDim], [1]],
+                outputDTypes: [queries.dtype, .int32])
+        }
+        let outputs = launch([
+            queries, keys, values, gate, segment.storage,
+            plan.table, writeSlotsArray, meta, vbase,
+            group.writeFence, scaleArray,
+        ])
 
         group.writeFence = outputs[1]
         record(width: qL)
@@ -465,7 +519,7 @@ enum PagedDirectVectorSDPA {
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 4; ++j) {
                 float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
-                out_vals[j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+                out_vals[j] = total_sum == 0.0f ? acc : (acc / total_sum);
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
               _Pragma("clang loop unroll(full)")
@@ -476,7 +530,7 @@ enum PagedDirectVectorSDPA {
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 4; ++j) {
                 float acc = simd_sum(outputs[j][simd_gid * BD + simd_lid] * factor);
-                out_vals[4 + j] = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+                out_vals[4 + j] = total_sum == 0.0f ? acc : (acc / total_sum);
               }
 
               if (simd_lid == 0) {

@@ -162,7 +162,7 @@ final class CBv2AttentionPacketForward {
 //
 // `DARKBLOOM_CBV2_READBACK_SPIN_US=<n>`: the spin budget in microseconds
 // (default 25,000); `0` keeps the sleeping wait. Read once.
-enum CBv2ReadbackSpin {
+public enum CBv2ReadbackSpin {
     static let environmentKey = "DARKBLOOM_CBV2_READBACK_SPIN_US"
 
     static func budgetNanos(_ raw: String?) -> UInt64 {
@@ -178,7 +178,7 @@ enum CBv2ReadbackSpin {
     /// Only for arrays `asyncEval` already scheduled (an unscheduled array
     /// never becomes available here: it costs the budget, never a value), on
     /// the thread that owns them.
-    static func spinUntilAvailable(_ arrays: [MLXArray]) {
+    public static func spinUntilAvailable(_ arrays: [MLXArray]) {
         guard budget > 0, !arrays.isEmpty else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         var next = 0

@@ -917,7 +917,10 @@ extension EngineLoopV2 {
                 // drafter that opts in, so its steps run while the target graph
                 // is built. This is nonblocking and joins the round's sole
                 // finalize fence.
-                if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
+                let submitsStep =
+                    batch > 1
+                    || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
+                if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
                         owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
@@ -928,7 +931,7 @@ extension EngineLoopV2 {
                     mtp.recordEarlyDraftSubmission()
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
-                let stepTokens = concatenated(nextRows, axis: 0)
+                let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
@@ -984,7 +987,21 @@ extension EngineLoopV2 {
                 mtp.markRound(row.rec.id, k: k)
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+        let canPackTokens =
+            batch == 1 && !draftSteps.isEmpty && seedColumn.ndim == 2
+            && seedColumn.dim(0) == 1 && seedColumn.dim(1) == 1
+            && seedColumn.dtype == .int32 && draftSteps.allSatisfy { $0.dtype == .int32 }
+        let packedTokens: MLXArray?
+        let draftIDs: MLXArray
+        if canPackTokens {
+            let packed = concatenated(targetColumns, axis: 1)
+            packedTokens = packed
+            draftIDs = packed[0..., 1...]
+        } else {
+            packedTokens = nil
+            draftIDs = stacked(draftSteps, axis: 1)
+        }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
@@ -997,10 +1014,9 @@ extension EngineLoopV2 {
         for metadata in rowMetadata {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
-        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
 
         let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+            columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {

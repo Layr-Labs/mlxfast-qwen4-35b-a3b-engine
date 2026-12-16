@@ -32,6 +32,13 @@ enum Qwen4ExpLayerSubmission {
         return value
     }
 
+    /// `DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT`: a one-request verify window
+    /// also submits its first layer's mixer alone, so the GPU starts while the
+    /// host builds that layer's MoE. Evaluation order only. `0` disables it.
+    static let firstMixerFlag = "DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT"
+    static let submitsFirstMixer =
+        Qwen4ExpEnvironment.snapshot[firstMixerFlag, default: "1"] != "0"
+
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
     /// enqueue points move.
