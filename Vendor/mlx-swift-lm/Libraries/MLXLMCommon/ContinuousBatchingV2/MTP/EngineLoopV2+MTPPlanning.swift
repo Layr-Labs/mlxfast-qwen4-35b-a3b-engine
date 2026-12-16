@@ -421,6 +421,18 @@ extension EngineLoopV2 {
                     }.min() ?? 0
             }
             lower(to: marginalDepth, reason: "marginal_policy")
+        } else if mtp.usesAdaptiveFixedCeiling, !decision.isExploration, depth >= 2,
+            eligibleRows.count == 1
+        {
+            let rec = eligibleRows[0]
+            let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
+            let adaptiveDepth = mtp.adaptiveFixedCeilingDepth(
+                for: rec.id,
+                offeredDepth: depth,
+                remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
+                verificationLimit: verificationLimit,
+                mutate: clamp != nil)
+            lower(to: adaptiveDepth, reason: "adaptive_fixed_ceiling")
         }
         if depth > 0 {
             lower(
