@@ -442,8 +442,21 @@ extension EngineLoopV2 {
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
             // Flag the model's logits before a host sampler sees them.
-            nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
-            if mtp.usesRequestStatefulDrafter {
+            let adapter = mtp.model as? CBv2SteppableLanguageModelAdapter
+            let checkedProvider = adapter?.checkedPairProvider
+                ?? (mtp.model as? any CBv2CheckedPairProviding)
+            if mtp.usesRequestStatefulDrafter, let checked = checkedProvider {
+                let batch = output.logits.dim(0)
+                let width = output.logits.dim(1)
+                let flat = output.logits.reshaped([1, batch * width, output.logits.dim(2)])
+                let pair = checked.cbv2CheckedPair(flat)
+                nonFinite = pair.flags.reshaped([batch, width])
+                policyTopTwo = (
+                    pair.ids.reshaped([batch, width, 2]),
+                    pair.values.reshaped([batch, width, 2])
+                )
+            } else if mtp.usesRequestStatefulDrafter {
+                nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
                 guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
                     preconditionFailure(
                         "CBv2 request-stateful rectangular MTP target lacks top-two provider")
@@ -457,6 +470,8 @@ extension EngineLoopV2 {
                     topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
                     topTwo.values.reshaped([batch, width, 2]).asType(.float32)
                 )
+            } else {
+                nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
             }
             if useTargetPrefix || spanSampler != nil {
                 let drafts: MLXArray? =

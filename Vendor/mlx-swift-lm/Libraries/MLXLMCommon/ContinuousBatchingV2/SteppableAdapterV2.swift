@@ -465,6 +465,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPSteppableModel {
 }
 
 extension CBv2SteppableLanguageModelAdapter: CBv2MTPPolicyTopTwoProviding {
+    // The engine accesses the wrapped model through this adapter. Keep the
+    // existing two-call fallback for models without the checked reduction.
+    var checkedPairProvider: (any CBv2CheckedPairProviding)? {
+        model as? any CBv2CheckedPairProviding
+    }
+
     public func cbv2MTPTopTwo(
         _ logits: MLXArray
     ) -> (ids: MLXArray, values: MLXArray) {

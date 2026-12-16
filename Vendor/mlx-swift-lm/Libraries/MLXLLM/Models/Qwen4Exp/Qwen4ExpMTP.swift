@@ -136,13 +136,15 @@ final class Qwen4ExpMTPModule: Module {
         hidden: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
-        cache: [any CBv2AttendingLayerCache]
+        cache: [any CBv2AttendingLayerCache],
+        draftOutput: Qwen4ExpDecoderLayer.DraftOutput? = nil
     ) -> (mixed: MLXArray, residual: MLXArray) {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
             fuseInputs(tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        if draftOutput != nil { precondition(layers.count == 1) }
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
                 residual,
@@ -150,7 +152,7 @@ final class Qwen4ExpMTPModule: Module {
                 modelLayerIndex: 0,
                 attentionCache: layerCache,
                 recurrentState: [],
-                positionIds: nil)
+                positionIds: nil, draftOutput: draftOutput)
         }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
         return (mixed, residual)
@@ -309,13 +311,27 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     func moduleForward(
         hidden: MLXArray,
         tokens: MLXArray,
-        cache: [any KVCache]
+        cache: [any KVCache],
+        draftOutput: Qwen4ExpDecoderLayer.DraftOutput? = nil
     ) -> (mixed: MLXArray, residual: MLXArray) {
         mtp(
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
-            cache: attendingCaches(cache))
+            cache: attendingCaches(cache), draftOutput: draftOutput)
+    }
+
+    private var canSelectDraftRow: Bool {
+        Self.isMoETarget(modelType: target.configuration.modelType)
+            && mtp.layers.count == 1 && !mtp.layers[0].isLinear && !mtp.layers[0].hasPLE
+    }
+
+    private func replayForDraft(hidden: MLXArray, tokens: MLXArray, cache: [any KVCache])
+        -> (mixed: MLXArray, residual: MLXArray)
+    {
+        let select = tokens.dim(1) > 1 && tokens.dim(0) == 1 && canSelectDraftRow
+        return moduleForward(
+            hidden: hidden, tokens: tokens, cache: cache, draftOutput: select ? .last : nil)
     }
 
     func shortlistLogits(hidden: MLXArray, ids: MLXArray) -> MLXArray {
@@ -2055,7 +2071,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                                 hidden: feed.hidden, tokens: feed.tokens,
                                 chunkTokens: primeChunkTokens,
                                 forward: { hidden, tokens in
-                                    self.moduleForward(
+                                    self.replayForDraft(
                                         hidden: hidden, tokens: tokens, cache: state.caches)
                                 },
                                 materialize: { output in
@@ -2069,7 +2085,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                                             + state.qwen4Sidecars)
                                 })
                         } else {
-                            output = moduleForward(
+                            output = replayForDraft(
                                 hidden: feed.hidden.count == 1
                                     ? feed.hidden[0] : concatenated(feed.hidden, axis: 1),
                                 tokens: feed.tokens.count == 1
@@ -2080,7 +2096,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                         let feed = beginRound(
                             tokens: tokens, hidden: hidden, state: state,
                             skipColdPromptReplay: skipsColdHistory)
-                        output = moduleForward(
+                        output = replayForDraft(
                             hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
                     }
                 } else {
@@ -2312,18 +2328,30 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     private func draftToken(
         hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false,
-        maximumHostToken: Int = -1
+        firstOfNextRound: Bool = false, maximumHostToken: Int = -1
     ) -> MLXArray {
         if let shortlist {
             let logits = shortlistLogits(hidden: hidden, ids: shortlist)
             return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
                 .asType(.int32)
         }
-        if let rows = draftVocabularyRows(maximumHostToken: maximumHostToken),
-            chained || draftsEveryStepFromPrefix,
-            let logits = leadingRowLogits(hidden: hidden, rows: rows)
+        if let tier = draftVocabularyRows(maximumHostToken: maximumHostToken),
+            chained || draftsEveryStepFromPrefix
         {
-            return Self.draftPick(logits[0..., -1, 0...])
+            // Keep the first proposal broad. Later proposals are useful only
+            // after every preceding draft survives target verification.
+            var rows = tier
+            if chained, !firstOfNextRound, case nil = Self.draftVocabularyOverride, maximumHostToken >= 0 {
+                // Round the observed vocabulary up to a 16K boundary. Bound
+                // before adding so even an out-of-vocabulary ID is safe.
+                if maximumHostToken < tier {
+                    let block = 16_384
+                    rows = min(tier, max(2, maximumHostToken / block + 1) * block)
+                }
+            }
+            if let logits = leadingRowLogits(hidden: hidden, rows: rows) {
+                return Self.draftPick(logits[0..., -1, 0...])
+            }
         }
         return Self.draftPick(headLogits(hidden)[0..., -1, 0...])
     }
@@ -2378,7 +2406,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             modelType: target.configuration.modelType,
             override: Self.draftVocabularyEveryStepOverride)
     }
-    /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
+    /// Upper bounds for head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
     static let qwen4MoEDraftVocabularyTiers = [65_536, 98_304, 131_072, 151_680]
     /// First control-token id of the Qwen3.5/Qwen4 tokenizer (248,044
     /// `<|endoftext|>` ... 248,076; ordinary BPE ids end at 248,043). Chat
@@ -2525,6 +2553,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             head.bias == nil, rows < head.weight.dim(0)
         else { return nil }
         if let low = draftHeadRows(head), rows <= low.rows {
+            // At the cap all three arrays are already the requested size.
+            if rows == low.rows {
+                return quantizedMM(
+                    hidden, low.weight, scales: low.scales, biases: low.biases,
+                    transpose: true, groupSize: Self.draftHeadGroupSize, bits: low.bits,
+                    mode: .affine)
+            }
             return quantizedMM(
                 hidden, low.weight[0 ..< rows],
                 scales: low.scales[0 ..< rows],
@@ -2727,7 +2762,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // An invalidated target column (non-finite logits) fails the step;
         // keep its embedding lookup in range regardless.
         let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
-        let output = moduleForward(hidden: targetHidden, tokens: tokens, cache: state.caches)
         let accepted: MLXArray
         if width == 1 {
             accepted = MLXArray([Int32(0)])
@@ -2736,10 +2770,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 .asType(.int32)
             accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
         }
-        let residual = take(output.residual, accepted, axis: 1)
-        let mixed = take(output.mixed, accepted, axis: 1)
+        // Keep the accepted index on device. The full window is still
+        // committed or trimmed by the existing round settlement logic.
+        let select = width > 1 && canSelectDraftRow
+        let output = moduleForward(
+            hidden: targetHidden, tokens: tokens, cache: state.caches,
+            draftOutput: select ? .selected(accepted) : nil)
+        let residual = select ? output.residual : take(output.residual, accepted, axis: 1)
+        let mixed = select ? output.mixed : take(output.mixed, accepted, axis: 1)
         let draft = draftToken(
-            hidden: mixed, shortlist: nil, chained: true,
+            hidden: mixed, shortlist: nil, chained: true, firstOfNextRound: true,
             maximumHostToken: state.maximumHostToken)
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
         return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
