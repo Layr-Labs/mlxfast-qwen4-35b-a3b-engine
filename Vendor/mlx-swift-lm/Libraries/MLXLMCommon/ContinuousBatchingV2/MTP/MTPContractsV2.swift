@@ -604,9 +604,20 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Called by the MTP-step prompt path right after the final prompt chunk
+    /// was observed (the row that samples the first token). A drafter may fold
+    /// the queued prompt history into its own state there and return the
+    /// arrays to evaluate; they join that step's evaluation, so the work runs
+    /// with the prompt, before the first token is read back, instead of in the
+    /// first draft round. Drafter state only: target values are unchanged.
+    /// Default: nothing.
+    func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray]
 }
 
 extension CBv2MTPRequestStatefulDrafter {
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        []
+    }
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
         []
     }
