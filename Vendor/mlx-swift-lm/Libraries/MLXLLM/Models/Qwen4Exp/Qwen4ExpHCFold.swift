@@ -396,7 +396,9 @@ enum Qwen4ExpHCFoldRPT8 {
         if let enabledOverride { return enabledOverride }
         let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
+        if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
+        return modelType.hasPrefix("qwen4_moe")
     }
 
     /// The self-check and tests only: true takes 8 rows wherever they fit (no
