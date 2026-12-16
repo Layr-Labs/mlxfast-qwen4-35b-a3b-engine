@@ -84,6 +84,8 @@ private func lightningMTPLayerConfiguration(
 final class Qwen4ExpMTPModule: Module {
     let hiddenSize: Int
     let hcCount: Int
+    /// The draft's token embedding in one launch (`Qwen4ExpEmbedRows`).
+    let embedRows = Qwen4ExpEmbedRows()
 
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFcNormEmbedding: Qwen4ExpRMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFcNormHidden: Qwen4ExpRMSNorm
@@ -140,7 +142,10 @@ final class Qwen4ExpMTPModule: Module {
     ) -> (mixed: MLXArray, residual: MLXArray) {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            fuseInputs(tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+            fuseInputs(
+                tokenEmbeddings: embedRows.apply(embedTokens, nextTokenIds)
+                    ?? embedTokens(nextTokenIds),
+                hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         for (layer, layerCache) in zip(layers, cache) {
@@ -405,6 +410,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
         assistant.prepareDraftHeadRows()
+        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         return assistant
     }
 
@@ -1973,20 +1979,32 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         requestState: any CBv2MTPRequestState
     ) {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
-        if let maximum = tokens.lazy.filter({ $0 < Self.qwen4ControlTokenStart }).max() {
-            state.maximumHostToken = max(state.maximumHostToken, maximum)
-        }
         let lastTier = Self.qwen4MoEDraftVocabularyTiers.last!
-        for (offset, token) in tokens.enumerated()
-        where token >= lastTier && token < Self.qwen4ControlTokenStart {
-            state.lastHighHostToken = max(state.lastHighHostToken, start + offset)
-        }
-        state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
-        if let leading = Self.draftListLeadingRows {
-            for token in tokens where token >= leading && token < lastTier {
-                if state.draftListIDs.insert(token).inserted { state.draftListStale = true }
+        let leading = Self.draftListLeadingRows
+        let limit = Self.draftListMaximumIDs
+        var maximum = state.maximumHostToken
+        var lastHigh = state.lastHighHostToken
+        for (offset, token) in tokens.enumerated() where token < Self.qwen4ControlTokenStart {
+            maximum = max(maximum, token)
+            if token >= lastTier {
+                lastHigh = max(lastHigh, start + offset)
+            } else if let leading, token >= leading, state.draftListIDs.count <= limit,
+                state.draftListIDs.insert(token).inserted
+            {
+                // The set is append-only until release. The first excess ID
+                // permanently selects the tiered fallback for this request.
+                state.draftListStale = true
+                if state.draftListIDs.count > limit {
+                    state.draftListRows = nil
+                    state.draftListColumns = nil
+                    state.draftListReady = false
+                    state.draftListDistinctColumns = 0
+                }
             }
         }
+        state.maximumHostToken = maximum
+        state.lastHighHostToken = lastHigh
+        state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
         state.contextCopy?.record(tokens, startingAt: start)
     }
 
@@ -2531,12 +2549,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let weight: MLXArray
         let scales: MLXArray
         let biases: MLXArray?
+        // Immutable views of this head only. No hidden state or logits survive a step.
+        let leadingViews: (weight: MLXArray, scales: MLXArray, biases: MLXArray)?
         init(rows: Int, bits: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
             self.rows = rows
             self.bits = bits
             self.weight = weight
             self.scales = scales
             self.biases = biases
+            if let n = Qwen4ExpInlineMTPAssistant.draftListLeadingRows, n > 0, n < rows,
+                let biases
+            {
+                self.leadingViews = (weight[0 ..< n], scales[0 ..< n], biases[0 ..< n])
+            } else {
+                self.leadingViews = nil
+            }
         }
     }
 
@@ -2641,7 +2668,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             prefixRows < head.weight.dim(0),
             let low = draftHeadRows(head),
-            let lowBiases = low.biases
+            let lowBiases = low.biases, let views = low.leadingViews
         else { return nil }
         let leading = min(leadingWanted, low.rows)
         // Text that keeps committing new ids past the leading rows (other
@@ -2672,8 +2699,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         guard leading + (state.draftListRows?.count ?? 0) < prefixRows else { return nil }
         var logits = quantizedMM(
-            hidden, low.weight[0 ..< leading], scales: low.scales[0 ..< leading],
-            biases: lowBiases[0 ..< leading], transpose: true,
+            hidden, views.weight, scales: views.scales, biases: views.biases, transpose: true,
             groupSize: Self.draftHeadGroupSize, bits: low.bits, mode: .affine)
         if let listed = state.draftListRows {
             logits = concatenated(

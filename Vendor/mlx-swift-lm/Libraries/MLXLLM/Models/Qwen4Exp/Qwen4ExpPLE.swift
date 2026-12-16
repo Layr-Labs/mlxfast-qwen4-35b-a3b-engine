@@ -891,6 +891,13 @@ final class Qwen4ExpNGramEmbedding: Module {
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
         if !mmap {
+            // lit-fuse-002: the dequant and `* weightScale` inside the gather.
+            if let scaled = shardGather?.scaledValues(
+                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return scaled.reshaped(rows, heads * tables.headEmbedDim)
+            }
             if let values = shardGather?.values(ids, shards: ngramEmbedding.shards) {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()
                 return values.reshaped(rows, heads * tables.headEmbedDim)
@@ -908,7 +915,12 @@ final class Qwen4ExpNGramEmbedding: Module {
     @discardableResult
     func prepareResidentGather() -> Bool {
         guard !mmap, let shardGather else { return false }
-        return shardGather.prepare(shards: ngramEmbedding.shards)
+        let bound = shardGather.prepare(shards: ngramEmbedding.shards)
+        if bound {
+            shardGather.prepareScaled(
+                shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+        }
+        return bound
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
