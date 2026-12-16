@@ -75,9 +75,9 @@ enum Qwen4ExpRMSNormKernel {
     }
 
     /// Row widths whose reduction this launch reproduces: powers of two from
-    /// 128 to 4096 (whole 4·TG blocks, an exact `1 / D`).
+    /// 128 to 8192 (whole 4·TG blocks, an exact `1 / D`).
     static func covers(_ dimensions: Int) -> Bool {
-        guard dimensions >= 128, dimensions <= 4_096, dimensions & (dimensions - 1) == 0
+        guard dimensions >= 128, dimensions <= 8_192, dimensions & (dimensions - 1) == 0
         else { return false }
         return dimensions % (4 * reduceThreads(rowSize: dimensions)) == 0
     }
@@ -106,7 +106,8 @@ enum Qwen4ExpRMSNormKernel {
         guard rows >= 1, rows <= maxRows else { return nil }
         let threads = reduceThreads(rowSize: dimensions)
         // One SIMD group per row where MLX's reduction has one anyway.
-        let wide = simdGroups && threads > 32
+        // Always use real SIMD groups above 4096 so `PER_THREAD = 8` (no spill).
+        let wide = (simdGroups || dimensions > 4_096) && threads > 32
         let outputs = (wide ? simdGroupsKernel : kernel)(
             [x, weight, MLXArray([eps])],
             template: [
