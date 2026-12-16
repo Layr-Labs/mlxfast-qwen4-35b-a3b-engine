@@ -41,9 +41,10 @@ enum Qwen4ExpNGramIDKernel {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Widest window the launch serves (each thread scans the window's
-    /// history for the previous EOS).
-    static let maxWidth = 16
+    /// Widest window the launch serves (covers 512-token prefill as well as decode/verify).
+    static let maxWidth = 1_024
+    /// Maximum history length scanned per thread (avoids O(L * W) on 80K chunks).
+    static let maxHistory = 2_048
 
     /// Widest prompt chunk the launch serves; each thread's EOS scan is
     /// linear in the history.

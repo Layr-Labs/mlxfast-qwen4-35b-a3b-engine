@@ -80,6 +80,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     public var qwen4IndexPositionIds: MLXArray?
     public var qwen4PooledIndexKeys: MLXArray?
     public var qwen4PooledIndexBlocks: Int = 0
+    public var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] = []
     /// Highest absolute position this row has ever WRITTEN. Equal to
     /// `absoluteOffset` for every row that never rolled back, and strictly
     /// greater afterwards: `rollback` retreats the cursor, it does not
