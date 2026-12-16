@@ -5,10 +5,44 @@
 // This is not a wrap of `qwen3_5`. Instant cache / keepwarm stay out.
 // N-gram PLE remains packed on SSD; hardware-tier qualification is separate.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+
+/// Enables Metal `MTLResidencySet` wiring once per process for `qwen4_moe`
+/// targets on GPU when no external wired limit has been installed yet. Keeps
+/// model weights and KV slabs pinned in standing command-queue residency sets
+/// (up to 90% of `maxRecommendedWorkingSetSize`). `DARKBLOOM_QWEN4_WIRED_LIMIT=0`
+/// disables it.
+private enum Qwen4ExpWiredResidency {
+    static let environmentKey = "DARKBLOOM_QWEN4_WIRED_LIMIT"
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var installed = false
+
+    static func ensureInstalled(modelType: String?) {
+        guard let modelType, modelType.hasPrefix("qwen4_moe") else { return }
+        let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let raw, ["0", "off", "false", "no"].contains(raw) { return }
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !installed else { return }
+        guard let maxBytes = GPU.maxRecommendedWorkingSetBytes(), maxBytes > 0 else { return }
+        let target = min(maxBytes, Int(Double(maxBytes) * 0.90))
+        guard target > 0 else { return }
+        var previous: size_t = 0
+        if mlx_set_wired_limit(&previous, size_t(target)) == 0 {
+            if previous > size_t(target) {
+                var ignored: size_t = 0
+                _ = mlx_set_wired_limit(&ignored, previous)
+            }
+            installed = true
+        }
+    }
+}
 
 // MARK: - Configuration
 
@@ -2429,6 +2463,7 @@ final class Qwen4ExpTextModelInner: Module {
     let cpuPreramp: Qwen4ExpCPUPreramp?
     /// `Qwen4ExpMultirow`, fixed at construction.
     let exactMultirow: Bool
+    private let attentionLayerCount: Int
     let batchingPolicy = Qwen4ExpBatchedQSAPolicyState()
     var currentBatchedQSAPolicy: Bool {
         let attention = layers.compactMap(\.selfAttn)
@@ -2444,9 +2479,11 @@ final class Qwen4ExpTextModelInner: Module {
         self.exactMultirow = Qwen4ExpMultirow.isEnabled(modelType: args.modelType)
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
-        _layers.wrappedValue = try (0 ..< args.hiddenLayers).map { index in
+        let builtLayers = try (0 ..< args.hiddenLayers).map { index in
             try Qwen4ExpDecoderLayer(args, layerIdx: index, mmapPLE: mmapPLE)
         }
+        self.attentionLayerCount = builtLayers.reduce(0) { $0 + ($1.isLinear ? 0 : 1) }
+        _layers.wrappedValue = builtLayers
         // oQ4e has no final `norm`. Fusion tiles embeddings by `hc_count`
         // and mixes the residual streams here (`use_combine=False`).
         _hyperConnectionMixer.wrappedValue = Qwen4ExpGatedResidual(args, useCombine: false)
@@ -2511,7 +2548,7 @@ final class Qwen4ExpTextModelInner: Module {
                 liveBatchRows: inputs.dim(0), sequenceWidth: inputs.dim(1)) : nil
         defer { shapeCall?.end() }
         precondition(
-            caches.count == layers.filter({ !$0.isLinear }).count,
+            caches.count == attentionLayerCount,
             "Qwen4 CBv2 requires only QSA caches")
         var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
             embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
@@ -2667,6 +2704,7 @@ public class Qwen4ExpTextModel:
     }
 
     public init(_ args: Qwen4ExpTextConfiguration, pleResidency: Qwen4ExpPLEResidencyMode) {
+        Qwen4ExpWiredResidency.ensureInstalled(modelType: args.modelType)
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
@@ -2760,6 +2798,7 @@ public class Qwen4ExpTextModel:
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        Qwen4ExpWiredResidency.ensureInstalled(modelType: configuration.modelType)
         var weights = weights
         weights = weights.filter { key, _ in
             !Qwen4ExpWeightSanitizer.shouldDrop(key, mmapPLE: mmapPLE)
