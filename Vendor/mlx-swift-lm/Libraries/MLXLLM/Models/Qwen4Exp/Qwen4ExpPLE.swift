@@ -915,7 +915,8 @@ final class Qwen4ExpNGramEmbedding: Module {
     @discardableResult
     func prepareResidentGather() -> Bool {
         guard !mmap, let shardGather else { return false }
-        let bound = shardGather.prepare(shards: ngramEmbedding.shards)
+        let bound = shardGather.prepare(
+            shards: ngramEmbedding.shards, grouped: Qwen4ExpPLEGroupedGather.enabledByEnvironment)
         if bound {
             shardGather.prepareScaled(
                 shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
