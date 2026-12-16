@@ -60,8 +60,11 @@ enum Qwen4ExpSparseMoePrefill {
     /// The block's routed gate/up and down banks (4-bit g64 affine, no bias,
     /// no global scales), or nil.
     static func expertBanks(_ switchMLP: SwitchGLU) -> (gateUp: Bank, down: Bank)? {
-        var gateUp: Bank?
-        var down: Bank?
+        let key = ObjectIdentifier(switchMLP)
+        let cached = bankModules.withLock { $0[key] }
+        if let cached, let banks = bankArrays(cached.gateUp, cached.down) { return banks }
+        var gateUp: QuantizedSwitchLinear?
+        var down: QuantizedSwitchLinear?
         for (path, module) in switchMLP.leafModules().flattened() {
             guard let q = module as? QuantizedSwitchLinear,
                 ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedSwitchLinear.self),
@@ -71,12 +74,42 @@ enum Qwen4ExpSparseMoePrefill {
             else { continue }
             let names = Set(q.parameters().flattened().map(\.0))
             guard names == ["weight", "scales", "biases"] else { continue }
-            if path == "gate_up_proj" { gateUp = (q.weight, q.scales, biases, q.bits, q.groupSize) }
-            if path == "down_proj" { down = (q.weight, q.scales, biases, q.bits, q.groupSize) }
+            if path == "gate_up_proj" { gateUp = q }
+            if path == "down_proj" { down = q }
         }
-        guard let gateUp, let down else { return nil }
-        return (gateUp, down)
+        guard let gateUp, let down, let banks = bankArrays(gateUp, down) else { return nil }
+        bankModules.withLock { $0[key] = (gateUp, down) }
+        return banks
     }
+
+    /// Bank arrays read from the validated modules, re-checking the cheap
+    /// properties each call (the module walk above runs once per block).
+    private static func bankArrays(_ gateUp: QuantizedSwitchLinear, _ down: QuantizedSwitchLinear)
+        -> (gateUp: Bank, down: Bank)?
+    {
+        func bank(_ q: QuantizedSwitchLinear) -> Bank? {
+            guard q.mode == .affine, let biases = q.biases, q.bits == 4, q.groupSize == 64,
+                q.weight.dtype == .uint32, q.weight.ndim == 3,
+                q.scales.dtype == .bfloat16, biases.dtype == .bfloat16
+            else { return nil }
+            return (q.weight, q.scales, biases, q.bits, q.groupSize)
+        }
+        guard let g = bank(gateUp), let d = bank(down) else { return nil }
+        return (g, d)
+    }
+
+    private final class BankModules: @unchecked Sendable {
+        private let lock = NSLock()
+        private var modules: [ObjectIdentifier: (gateUp: QuantizedSwitchLinear, down: QuantizedSwitchLinear)] = [:]
+        func withLock<R>(
+            _ body: (inout [ObjectIdentifier: (gateUp: QuantizedSwitchLinear, down: QuantizedSwitchLinear)]) -> R
+        ) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&modules)
+        }
+    }
+    private static let bankModules = BankModules()
 
     /// The block's output for a prompt window, or nil (the caller keeps the
     /// shared block).
@@ -136,6 +169,9 @@ enum Qwen4ExpSparseMoePrefill {
                 if rowMapped {
                     let flat = flatIndices.flattened()
                     let order = argSort(flat)
+                    if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
+                        return (nil, tail.ids, tail.inverse, tail.rowMap)
+                    }
                     return (
                         nil, flat[order], argSort(order),
                         order.floorDivide(8).asType(.uint32)
@@ -242,4 +278,49 @@ enum Qwen4ExpSparseMoePrefill {
         lock.withLock { calls += 1 }
         return y
     }
+}
+
+/// The row-mapped route sort's integer tail in one launch: from `order =
+/// argSort(flat)` it writes the sorted expert ids `flat[order]`, the inverse
+/// permutation (the scatter `inverse[order[i]] = i`, which equals
+/// `argSort(order)` because `order` is a permutation) and each sorted row's
+/// token row `order / topK`. Integer copies and one integer division only, so
+/// the results equal the four launches it replaces. Kill:
+/// DARKBLOOM_QWEN4_MOE_SORT_TAIL=0.
+enum Qwen4ExpMoESortTail {
+    static let envFlag = "DARKBLOOM_QWEN4_MOE_SORT_TAIL"
+    static let enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static func apply(flat: MLXArray, order: MLXArray, topK: Int)
+        -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)?
+    {
+        guard enabled, flat.ndim == 1, order.ndim == 1, flat.dtype == .uint32,
+            order.dtype == .uint32, flat.size == order.size, flat.size > 0, topK > 0
+        else { return nil }
+        let n = flat.size
+        let out = kernel(
+            [flat, order],
+            template: [("K", topK)],
+            grid: (n, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[n], [n], [n]],
+            outputDTypes: [.uint32, .uint32, .uint32])
+        return (out[0], out[1], out[2])
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_moe_sort_tail",
+        inputNames: ["flat", "order"],
+        outputNames: ["ids", "inv", "rm"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= uint(order_shape[0])) { return; }
+            const uint o = order[i];
+            ids[i] = flat[o];
+            inv[o] = i;
+            rm[i] = o / uint(K);
+            """)
 }
