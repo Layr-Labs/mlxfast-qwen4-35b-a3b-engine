@@ -265,6 +265,23 @@ enum Qwen4ExpRouterGEMV {
             .reshaped(x.dim(0), x.dim(1), -1)
     }
 
+    static let multiTokenFlag = "MLXFAST_QWEN4_ROUTER_MT"
+    static let multiTokenEnabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[multiTokenFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var multiTokenOverride: Bool?
+    /// Rows the load-time check covers; wider calls keep `kernel`.
+    static let multiTokenMaxRows = 8
+    private static let multiTokenLock = NSLock()
+    /// Set by `preCheck` when every checked row count matched bit for bit.
+    nonisolated(unsafe) private static var multiTokenVerified = false
+    static var isMultiTokenEnabled: Bool {
+        if let multiTokenOverride { return multiTokenOverride }
+        return multiTokenEnabledByEnvironment && multiTokenLock.withLock { multiTokenVerified }
+    }
+
     /// `linear(x)` for `x [1, S, K]` (each row as its own one-row call), or
     /// nil where MLX's one-row kernel is not the `bm4/tm4/tn4` gemv.
     static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
@@ -284,6 +301,14 @@ enum Qwen4ExpRouterGEMV {
             inputs < 16 * outputs
         else { return nil }
         let rows = x.dim(1)
+        if rows <= multiTokenMaxRows, isMultiTokenEnabled {
+            let result = multiTokenKernel(
+                [x, weight],
+                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                grid: (32, outputs, 1), threadGroup: (32, 2, 1),
+                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
+            return result[0]
+        }
         let result = kernel(
             [x, weight],
             template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
@@ -291,6 +316,100 @@ enum Qwen4ExpRouterGEMV {
             outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
         return result[0]
     }
+
+    /// Load-time bit-exact check of `multiTokenKernel` against `kernel` for
+    /// every row count up to `multiTokenMaxRows` on `linear`. Unchecked, or
+    /// any mismatch, keeps `kernel`.
+    static func preCheck(_ linear: Linear) -> (checked: Int, failed: Int) {
+        guard isEnabled, multiTokenEnabledByEnvironment,
+            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
+        else { return (0, 0) }
+        let weight = linear.weight
+        guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype) else {
+            return (0, 0)
+        }
+        let outputs = weight.dim(0)
+        let inputs = weight.dim(1)
+        guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
+            inputs < 16 * outputs
+        else { return (0, 0) }
+        var checked = 0
+        var failed = 0
+        for rows in 1 ... multiTokenMaxRows {
+            let x = (MLXRandom.normal([1, rows, inputs], key: MLXRandom.key(UInt64(9_100 + rows)))
+                * Float(0.5)).asType(weight.dtype)
+            let got = multiTokenKernel(
+                [x, weight],
+                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                grid: (32, outputs, 1), threadGroup: (32, 2, 1),
+                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])[0]
+            let want = kernel(
+                [x, weight],
+                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])[0]
+            eval(got, want)
+            checked += 1
+            let ok: Bool
+            if weight.dtype.size == 2 {
+                ok =
+                    notEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
+                    .asType(.int32).sum().item(Int.self) == 0
+            } else {
+                ok =
+                    notEqual(got.view(dtype: .uint32), want.view(dtype: .uint32))
+                    .asType(.int32).sum().item(Int.self) == 0
+            }
+            if !ok { failed += 1 }
+        }
+        multiTokenLock.withLock { multiTokenVerified = failed == 0 }
+        return (checked, failed)
+    }
+
+    private static let multiTokenKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: """
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint n = threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup;
+            if (n >= uint(N)) {
+              return;
+            }
+            const device T* mat = w + size_t(n) * K;
+            float result[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+              result[r] = 0.0f;
+            }
+            int bn = int(lane) * TN;
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
+              #pragma unroll
+              for (int r = 0; r < R; ++r) {
+                const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(x + size_t(r) * K + bn);
+                result[r] += wv[0] * float(xv[0]);
+                result[r] += wv[1] * float(xv[1]);
+                result[r] += wv[2] * float(xv[2]);
+                result[r] += wv[3] * float(xv[3]);
+              }
+              bn += BLOCK_N;
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+              float acc = result[r];
+              for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc += simd_shuffle_down(acc, sn);
+              }
+              if (lane == 0) {
+                y[size_t(r) * N + n] = static_cast<T>(acc);
+              }
+            }
+            """,
+        ensureRowContiguous: true)
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_router_gemv_sg",

@@ -184,6 +184,14 @@ extension EngineLoopV2 {
                     if (try? requireNativeWork()) != nil {
                         asyncEval(targets)
                         _ = try? nativeWorkSubmitted()
+                        // The fold is queued first; the next round's later
+                        // draft steps follow it while the host waits.
+                        if let chained = stateful.speculateAfterPrefold(requestState: state),
+                            (try? requireNativeWork()) != nil
+                        {
+                            asyncEval(chained)
+                            _ = try? nativeWorkSubmitted()
+                        }
                     }
                     mtp.recordPrefoldWindow()
                 }

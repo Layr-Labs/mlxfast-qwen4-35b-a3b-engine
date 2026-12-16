@@ -578,6 +578,11 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]?
+    /// Opt-in, after `prefoldVerifyWindow` was submitted: build the next
+    /// round's later draft steps behind the fold, for use only if the whole
+    /// window is accepted. Returns the arrays to submit, or nil. Drafts only.
+    /// Default nil.
+    func speculateAfterPrefold(requestState: any CBv2MTPRequestState) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
     /// One-request rounds: called after each of the round's draft steps
@@ -630,6 +635,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]? { nil }
+    public func speculateAfterPrefold(
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }

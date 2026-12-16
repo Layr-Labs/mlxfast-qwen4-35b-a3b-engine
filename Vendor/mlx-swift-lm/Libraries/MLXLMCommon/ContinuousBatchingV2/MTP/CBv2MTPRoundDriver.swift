@@ -329,6 +329,18 @@ final class CBv2MTPRoundDriver {
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
+    /// `DARKBLOOM_CBV2_MTP_WIDTH_WARMUP=n` (default 4, `0`/`off` disables):
+    /// the process's first `n` fixed-depth one-row plans verify narrower
+    /// windows, so each width compiles its kernels in the first request (the
+    /// benchmark's warm-up). Read once; tokens are unaffected.
+    nonisolated(unsafe) static var widthWarmupPlans: Int = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_WIDTH_WARMUP"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return 4 }
+        if ["0", "false", "no", "off"].contains(raw) { return 0 }
+        return max(0, Int(raw) ?? 4)
+    }()
 
     /// `DARKBLOOM_CBV2_MTP_COLD_REFRESH=0/false/no/off` turns the cold-outlier
     /// refresh off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); on for

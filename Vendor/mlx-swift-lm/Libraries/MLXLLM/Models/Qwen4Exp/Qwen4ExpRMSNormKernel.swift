@@ -74,10 +74,21 @@ enum Qwen4ExpRMSNormKernel {
         return min(1024, ((rowSize + 3) / 4 + 31) / 32 * 32)
     }
 
+    static let wideMaxDimEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["MLXFAST_QWEN4_RMSNORM_WIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Row widths whose reduction this launch reproduces: powers of two from
     /// 128 to 4096 (whole 4·TG blocks, an exact `1 / D`).
     static func covers(_ dimensions: Int) -> Bool {
-        guard dimensions >= 128, dimensions <= 4_096, dimensions & (dimensions - 1) == 0
+        covers(dimensions, simdGroups: false)
+    }
+
+    static func covers(_ dimensions: Int, simdGroups: Bool) -> Bool {
+        let maxDim = (simdGroups && wideMaxDimEnabled) ? 8_192 : 4_096
+        guard dimensions >= 128, dimensions <= maxDim, dimensions & (dimensions - 1) == 0
         else { return false }
         return dimensions % (4 * reduceThreads(rowSize: dimensions)) == 0
     }
@@ -97,16 +108,16 @@ enum Qwen4ExpRMSNormKernel {
         }
         let width = x.dim(-1)
         let dimensions = groupSize ?? width
-        guard dimensions > 0, width % dimensions == 0, covers(dimensions),
+        let threads = reduceThreads(rowSize: dimensions)
+        // One SIMD group per row where MLX's reduction has one anyway.
+        let wide = simdGroups && threads > 32
+        guard dimensions > 0, width % dimensions == 0, covers(dimensions, simdGroups: wide),
             weight.shape == [width],
             [.bfloat16, .float16, .float32].contains(x.dtype),
             [.bfloat16, .float16, .float32].contains(weight.dtype)
         else { return nil }
         let rows = x.size / dimensions
-        guard rows >= 1, rows <= maxRows else { return nil }
-        let threads = reduceThreads(rowSize: dimensions)
-        // One SIMD group per row where MLX's reduction has one anyway.
-        let wide = simdGroups && threads > 32
+        guard rows >= 1, rows <= (dimensions > 4_096 ? 31 : maxRows) else { return nil }
         let outputs = (wide ? simdGroupsKernel : kernel)(
             [x, weight, MLXArray([eps])],
             template: [

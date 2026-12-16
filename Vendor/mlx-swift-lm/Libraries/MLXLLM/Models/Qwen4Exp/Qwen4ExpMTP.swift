@@ -100,7 +100,8 @@ final class Qwen4ExpMTPModule: Module {
             dimensions: args.hiddenSize, eps: args.rmsNormEps,
             simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _preFcNormHidden.wrappedValue = Qwen4ExpRMSNorm(
-            dimensions: hcHidden, eps: args.rmsNormEps)
+            dimensions: hcHidden, eps: args.rmsNormEps,
+            simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _fcEmbedding.wrappedValue = Linear(args.hiddenSize, args.hiddenSize, bias: false)
         _fcHidden.wrappedValue = Linear(args.hiddenSize, args.hiddenSize, bias: false)
         let layerConfig = lightningMTPLayerConfiguration(args)
@@ -734,6 +735,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// The proposal's probability under the rows it was scored on
         /// (`draftWidthGate`).
         var confidence: MLXArray?
+        /// The next round's later draft steps, built behind the fold
+        /// (`speculateAfterPrefold`); their rows follow the window's in the
+        /// head. Kept only when the whole window is accepted.
+        var chain: PrefoldChain?
 
         init(baseOffset: Int, width: Int, draft: MLXArray, residual: MLXArray) {
             self.baseOffset = baseOffset
@@ -743,8 +748,38 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         var arrays: [MLXArray] {
-            [draft, residual] + [committedTokens, committedHidden].compactMap { $0 }
+            var all: [MLXArray] = [draft, residual]
+            all.append(contentsOf: [committedTokens, committedHidden].compactMap { $0 })
+            if let chain = chain { all.append(contentsOf: chain.arrays) }
+            return all
         }
+    }
+
+    /// Draft steps 2... of the next round, each as `draftStep` builds it from
+    /// the fold's proposal and residual with every window row kept.
+    final class PrefoldChain {
+        let drafts: [MLXArray]
+        let residuals: [MLXArray]
+        let mixed: [MLXArray]
+        /// The draft head rows the drafts were scored on
+        /// (`draftVocabularyRows`; nil: the whole head), and the size of the
+        /// request's draft-list id set then (`draftListLogits`).
+        let draftRows: Int?
+        let draftListIDCount: Int
+
+        init(
+            drafts: [MLXArray], residuals: [MLXArray], mixed: [MLXArray], draftRows: Int?,
+            draftListIDCount: Int
+        ) {
+            self.drafts = drafts
+            self.residuals = residuals
+            self.mixed = mixed
+            self.draftRows = draftRows
+            self.draftListIDCount = draftListIDCount
+        }
+
+        var count: Int { drafts.count }
+        var arrays: [MLXArray] { drafts + residuals + mixed }
     }
 
     final class RequestState: CBv2MTPRequestState {
@@ -805,6 +840,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
         var prefold: Prefold?
+        /// The consumed fold's chain: this round's draft steps 2... .
+        var roundChain: PrefoldChain?
+        /// Running share of head-drafted rounds that kept every draft
+        /// (`speculateAfterPrefold` builds a chain only while it is high).
+        var fullAcceptanceRate = 0.5
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -823,8 +863,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         var committedInputCount: Int {
             // A finalized prefold also holds the next carry's row, which the
-            // ordinary state keeps out of the head until the next round.
-            let prefoldCarry = !roundInFlight && prefold?.keptRows != nil ? 1 : 0
+            // ordinary state keeps out of the head until the next round, and
+            // any kept chain rows after it.
+            let prefoldCarry =
+                !roundInFlight && prefold?.keptRows != nil ? 1 + (prefold?.chain?.count ?? 0) : 0
             let committedCache =
                 roundInFlight ? roundValidHistoryOffset : cacheOffset - prefoldCarry
             let inFlightColdBase = roundInFlight ? roundSkippedColdInputCount : 0
@@ -908,10 +950,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundCopy.removeAll(keepingCapacity: true)
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
+            roundChain = nil
         }
 
         func clearAll() {
             prefold = nil
+            roundChain = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -2083,6 +2127,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             }
             revertPrefold(state)
         }
+        if !isFirstStep, let chained = consumeChainStep(state: state) {
+            return chained
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -2202,7 +2249,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         for requestState in requestStates {
             guard let state = requestState as? RequestState, !state.isReleased,
-                state.roundInFlight,
+                state.roundInFlight, state.roundChain == nil,
                 state.roundDraftSteps < Self.maximumChainedDraftTokens,
                 state.caches.count == 1,
                 let layer = state.caches[0] as? CBv2LayerCache, layer.rows.count == 1
@@ -2764,14 +2811,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let (logicalInputBase, overflow) = state.logicalInputBase
             .addingReportingOverflow(state.roundSkippedColdInputCount)
         precondition(!overflow, "Lightning MTP logical input frontier overflowed")
+        if state.roundCopy.isEmpty, state.roundDraftSteps > 0 {
+            let full: Double = committedDraftCount == state.roundDraftSteps ? 1 : 0
+            state.fullAcceptanceRate += Self.prefoldChainRateWeight
+                * (full - state.fullAcceptanceRate)
+        }
         if let prefold = state.prefold, prefold.keptRows == nil,
             committedDraftCount + 1 <= prefold.width,
-            state.cacheOffset == prefold.baseOffset + prefold.width
+            state.cacheOffset == prefold.baseOffset + prefold.width + (prefold.chain?.count ?? 0)
         {
             // The fold already holds the committed drafts' rows and the next
-            // carry's: keep exactly those.
+            // carry's: keep exactly those. A chain built behind it assumed the
+            // whole window: its rows stay only then.
             let kept = committedDraftCount + 1
-            trim(state: state, to: prefold.baseOffset + kept)
+            if prefold.chain != nil, kept == prefold.width {
+                Qwen4ExpPrefoldInvocation.recordChainKept()
+            } else {
+                prefold.chain = nil
+                trim(state: state, to: prefold.baseOffset + kept)
+            }
             prefold.keptRows = kept
             if committedDraftCount > 0 {
                 prefold.committedTokens = committedDraftTokens
@@ -2913,6 +2971,64 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_PREFOLD_CHAIN`: behind a submitted fold, also
+    /// build the next round's later draft steps as if the whole window were
+    /// accepted (the fold's proposal and residual, every window row kept in
+    /// the head), so they run on the GPU while the engine reads the
+    /// acceptance back. `finalizeRound` keeps them only when every draft was
+    /// accepted (then they are the steps `draftStep` would build); otherwise
+    /// their rows are trimmed and the round drafts as usual. Built only while
+    /// most recent rounds keep every draft. Drafts only: committed tokens stay
+    /// the target's. Unset: on for `qwen4_moe` targets; `0/off` disables it.
+    /// Read once.
+    static let prefoldChainOverride: Bool? =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_CHAIN"])
+    static let prefoldChainMinimumRate = 0.5
+    static let prefoldChainRateWeight = 0.25
+
+    public func speculateAfterPrefold(requestState: any CBv2MTPRequestState) -> [MLXArray]? {
+        guard
+            Self.prefoldChainOverride ?? Self.isMoETarget(modelType: target.configuration.modelType),
+            let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            state.roundCopy.isEmpty,
+            state.fullAcceptanceRate >= Self.prefoldChainMinimumRate,
+            let prefold = state.prefold, prefold.keptRows == nil, prefold.chain == nil,
+            state.cacheOffset == prefold.baseOffset + prefold.width
+        else { return nil }
+        // The next round drafts as many as this one: its first comes from the
+        // fold, the rest chain from it.
+        let steps = min(prefold.width - 2, Self.maximumChainedDraftTokens - 1)
+        guard steps > 0 else { return nil }
+        var tokens = prefold.draft.reshaped([1, 1])
+        var hidden = prefold.residual
+        var drafts: [MLXArray] = []
+        var residuals: [MLXArray] = []
+        var mixed: [MLXArray] = []
+        for _ in 0 ..< steps {
+            let output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+            let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+            let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+            let draft = draftToken(
+                hidden: lastMixed, shortlist: nil, chained: true,
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens, requestState: state)
+            drafts.append(draft)
+            residuals.append(lastResidual)
+            mixed.append(lastMixed)
+            tokens = draft.reshaped([1, 1])
+            hidden = lastResidual
+        }
+        let chain = PrefoldChain(
+            drafts: drafts, residuals: residuals, mixed: mixed,
+            draftRows: draftVocabularyRows(
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens),
+            draftListIDCount: state.draftListIDs.count)
+        prefold.chain = chain
+        Qwen4ExpPrefoldInvocation.recordChainBuilt()
+        return chain.arrays + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+    }
+
     /// The first draft step of a round that follows a finalized prefold: the
     /// committed rows and this carry's are in the head already, so the
     /// round's state is set as `prepareRound` plus the fold would have left
@@ -2922,15 +3038,31 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     private func consumePrefold(
         tokens: MLXArray, hidden: MLXArray, state: RequestState
     ) -> (tokens: MLXArray, hidden: MLXArray)? {
+        // A kept chain serves only head drafts scored on the rows it used:
+        // the same vocabulary rows and the same draft list (its id set only
+        // grows).
+        if let prefold = state.prefold, let chain = prefold.chain, let kept = prefold.keptRows,
+            !state.roundCopy.isEmpty
+                || draftVocabularyRows(
+                    maximumHostToken: state.maximumHostToken,
+                    recentHighTokens: state.recentHighTokens) != chain.draftRows
+                || state.draftListIDs.count != chain.draftListIDCount
+        {
+            if state.cacheOffset == prefold.baseOffset + kept + chain.count {
+                trim(state: state, to: prefold.baseOffset + kept)
+            }
+            prefold.chain = nil
+        }
         guard let prefold = state.prefold, let kept = prefold.keptRows,
             !state.roundInFlight, state.backlogTokens.isEmpty, state.backlogHidden.isEmpty,
             state.targetHiddenFrontier == nil,
-            state.cacheOffset == prefold.baseOffset + kept,
+            state.cacheOffset == prefold.baseOffset + kept + (prefold.chain?.count ?? 0),
             (prefold.committedTokens?.dim(1) ?? 0) == kept - 1
         else { return nil }
         state.prefold = nil
         state.roundBaseOffset = prefold.baseOffset
-        state.roundValidHistoryOffset = state.cacheOffset
+        state.roundValidHistoryOffset = prefold.baseOffset + kept
+        state.roundChain = prefold.chain
         state.roundSkippedColdInputCount = 0
         state.roundInFlight = true
         state.roundTrustedHidden = [prefold.committedHidden].compactMap { $0 } + [hidden]
@@ -2947,6 +3079,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundFirstConfidence = state.roundCopy.isEmpty ? prefold.confidence : nil
         Qwen4ExpPrefoldInvocation.record(consumed: true)
         return (draft, prefold.residual)
+    }
+
+    /// A later draft step taken from the consumed fold's chain: its head row
+    /// is in the cache already, in step order, so only the round advances.
+    /// nil once the chain is used up (the next step drafts as usual).
+    private func consumeChainStep(state: RequestState) -> (tokens: MLXArray, hidden: MLXArray)? {
+        guard let chain = state.roundChain else { return nil }
+        let index = state.roundDraftSteps - 1
+        guard index >= 0, index < chain.count else { return nil }
+        let draft = chain.drafts[index]
+        let residual = chain.residuals[index]
+        state.roundRoots.append(contentsOf: [residual, chain.mixed[index], draft])
+        if Self.roundLog { state.roundLogTokens.append(draft) }
+        state.roundDraftSteps += 1
+        Qwen4ExpPrefoldInvocation.recordChainStep()
+        return (draft, residual)
     }
 
     /// Undo a finalized prefold: the head drops the folded rows and the
@@ -3076,5 +3224,27 @@ public enum Qwen4ExpPrefoldInvocation {
 
     public static func snapshot() -> (consumed: Int, reverted: Int) {
         lock.withLock { (consumed, reverted) }
+    }
+
+    nonisolated(unsafe) private static var chainsBuilt = 0
+    nonisolated(unsafe) private static var chainsKept = 0
+    nonisolated(unsafe) private static var chainSteps = 0
+
+    static func recordChainBuilt() {
+        lock.withLock { chainsBuilt += 1 }
+    }
+
+    static func recordChainKept() {
+        lock.withLock { chainsKept += 1 }
+    }
+
+    static func recordChainStep() {
+        lock.withLock { chainSteps += 1 }
+    }
+
+    /// Chains built behind a fold, chains kept at finalize, and draft steps
+    /// taken from kept chains (`speculateAfterPrefold`).
+    public static func chainSnapshot() -> (built: Int, kept: Int, steps: Int) {
+        lock.withLock { (chainsBuilt, chainsKept, chainSteps) }
     }
 }

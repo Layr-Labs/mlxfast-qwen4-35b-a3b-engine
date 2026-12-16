@@ -3066,8 +3066,19 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareGDNDeferredSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        prepareRouterGEMVSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+    }
+
+    func prepareRouterGEMVSelfChecks() {
+        guard let gate = model.layers.first?.mlp.gate else { return }
+        let result = Qwen4ExpRouterGEMV.preCheck(gate)
+        guard result.checked > 0 else { return }
+        let msg =
+            "[mlxfast-router] load-time self-check: \(result.checked) probes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) failed\n"
+        FileHandle.standardError.write(Data(msg.utf8))
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one

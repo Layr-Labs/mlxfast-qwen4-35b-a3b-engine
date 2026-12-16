@@ -422,6 +422,17 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        // The process's first fixed-depth one-row plans verify narrower windows
+        // (depths 2, 1, 2, 1 under depth 3) so later requests find them compiled.
+        if depth > 1, clamp != nil, mtp.config.fixedDraftTokens != nil,
+            rows.count == 1, eligibleRows.count == 1,
+            CBv2MTPRoundDriver.widthWarmupPlans > 0, mtp.hasValidCarry(for: eligibleRows[0])
+        {
+            CBv2MTPRoundDriver.widthWarmupPlans -= 1
+            lower(
+                to: 1 + CBv2MTPRoundDriver.widthWarmupPlans % (depth - 1),
+                reason: "width_warmup")
+        }
         if depth > 0 {
             lower(
                 to: Self.mtpDepthWithinOutputBudget(
