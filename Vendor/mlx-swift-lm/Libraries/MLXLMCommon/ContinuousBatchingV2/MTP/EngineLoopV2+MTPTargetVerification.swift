@@ -37,7 +37,8 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
+        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
+        packedTokens: MLXArray? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -376,7 +377,7 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularColumnsAsRows = false
                 }
             }
-            let tokens = concatenated(columns, axis: 1)
+            let tokens = packedTokens ?? concatenated(columns, axis: 1)
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
@@ -387,14 +388,32 @@ extension EngineLoopV2 {
             let shortlistSize = (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
                 .draftShortlistSize
             let useParallelArgMax = (sampler as? CBv2DefaultSampler)?.parallelArgMax == true
-            // When logits stay strictly internal to single-pass greedy argmax +
-            // non-finite checking, models with a reserved tail mask can skip the
-            // full-vocab copy and let `CBv2ParallelArgMax.pick` bound its scan.
-            let deferredTailMask: CBv2ParallelArgMax.DeferredValidVocab? =
+            let totalVerifyRows = tokens.dim(0) * tokens.dim(1)
+            let verifyHeadFusedProvider: (any CBv2MTPPolicyTopTwoNonFiniteProviding)? =
                 (!hasConstraints && logprobK == 0 && !useTargetPrefix && spanSampler == nil
-                    && logitDiagnostic == nil && !needsPolicyTopTwo && shortlistSize == nil
+                    && logitDiagnostic == nil && shortlistSize == nil
+                    && (2 ... 8).contains(totalVerifyRows))
+                ? (mtp.model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)
+                    .flatMap { $0.cbv2MTPVerifyHeadFusedAvailable ? $0 : nil }
+                : nil
+            // Fast fixed-depth greedy path: skip BOTH reserved-token copy AND
+            // top-2 reduction; `CBv2ParallelArgMax.pick(..., validVocab:)`
+            // computes greedy token + nonFinite in one single pass when the
+            // fused verify head does not cover the window.
+            let deferredTailMask: CBv2ParallelArgMax.DeferredValidVocab? =
+                (verifyHeadFusedProvider == nil && !hasConstraints && logprobK == 0
+                    && !useTargetPrefix && spanSampler == nil && logitDiagnostic == nil
+                    && !needsPolicyTopTwo && shortlistSize == nil
                     && useParallelArgMax && Device.defaultDevice().deviceType == .gpu)
                 ? CBv2ParallelArgMax.DeferredValidVocab() : nil
+            let fusedTopTwoProvider: (any CBv2MTPPolicyTopTwoNonFiniteProviding)? =
+                verifyHeadFusedProvider
+                ?? (deferredTailMask == nil && needsPolicyTopTwo
+                    && !hasConstraints && logprobK == 0 && !useTargetPrefix && spanSampler == nil
+                    && logitDiagnostic == nil && shortlistSize == nil
+                    ? (mtp.model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)
+                        .flatMap { $0.cbv2MTPTopTwoNonFiniteAvailable ? $0 : nil }
+                    : nil)
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -416,21 +435,29 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
-                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
-                    try SwitchGLUSortScope.$minimumAssignments.withValue(
-                        mtp.drafter.verifySortMinimumAssignments
-                    ) {
-                        try withQwen4PositionScope(
-                            ids: rows.map(\.rec.id), positionIds: positionIds
+                let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
+                    try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                        try SwitchGLUSortScope.$minimumAssignments.withValue(
+                            mtp.drafter.verifySortMinimumAssignments
                         ) {
-                            try checkedModelForward(phase: .mtpVerification) {
-                                recurrentModel.forwardWithHiddenCaptured(
-                                    tokens: tokens, caches: caches, recurrentState: evaluations,
-                                    positionIds: positionIds)
+                            try self.withQwen4PositionScope(
+                                ids: rows.map(\.rec.id), positionIds: positionIds
+                            ) {
+                                try self.checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHiddenCaptured(
+                                        tokens: tokens, caches: caches, recurrentState: evaluations,
+                                        positionIds: positionIds)
+                                }
                             }
                         }
                     }
                 }
+                output =
+                    if let fusedTopTwoProvider {
+                        try fusedTopTwoProvider.cbv2WithDeferredLogitsMask(runRecurrentForward)
+                    } else {
+                        try runRecurrentForward()
+                    }
                 for (row, evaluation) in zip(rows, evaluations) {
                     precondition(
                         evaluation.isCaptured,
@@ -444,22 +471,46 @@ extension EngineLoopV2 {
                     recurrent[row.rec.id] = [evaluation]
                 }
             } else {
-                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
-                    try SwitchGLUSortScope.$minimumAssignments.withValue(
-                        mtp.drafter.verifySortMinimumAssignments
-                    ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                let runForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
+                    try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                        try SwitchGLUSortScope.$minimumAssignments.withValue(
+                            mtp.drafter.verifySortMinimumAssignments
+                        ) {
+                            try self.checkedModelForward(phase: .mtpVerification) {
+                                mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                            }
                         }
                     }
                 }
+                output =
+                    if let fusedTopTwoProvider {
+                        try fusedTopTwoProvider.cbv2WithDeferredLogitsMask(runForward)
+                    } else {
+                        try runForward()
+                    }
             }
             if let nativePagedWork, let windowWork {
                 try nativePagedWork.closeWindow(windowWork)
             }
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
-            if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
+            if let fusedTopTwoProvider {
+                let batch = output.logits.dim(0)
+                let width = output.logits.dim(1)
+                let vocabulary = output.logits.dim(2)
+                let flat = output.logits.reshaped([1, batch * width, vocabulary])
+                let fused = fusedTopTwoProvider.cbv2MTPTopTwoAndNonFinite(flat)
+                nonFinite = fused.nonFinite.reshaped([batch, width])
+                if needsPolicyTopTwo {
+                    policyTopTwo = (
+                        fused.ids.reshaped([batch, width, 2]).asType(.int32),
+                        fused.values.reshaped([batch, width, 2]).asType(.float32)
+                    )
+                    scores = policyTopTwo!.ids[0..., 0..., 0]
+                } else {
+                    scores = fused.ids.reshaped([batch, width, 2])[0..., 0..., 0].asType(.int32)
+                }
+            } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
                 useParallelArgMax, output.logits.ndim == 3,
                 let picked = CBv2ParallelArgMax.pick(
                     output.logits.reshaped([

@@ -114,6 +114,54 @@ enum Qwen4ExpGDNDeferred {
     private static let stepKernel = makeStepKernel(vec: false)
     private static let stepKernelVec = makeStepKernel(vec: true)
 
+    private struct StepLaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+        let steps: Int
+        let rowsPerSimdgroup: Int
+    }
+
+    private struct FoldLaunchKey: Hashable {
+        let valueHeads: Int
+        let rowsPerSimdgroup: Int
+        let keep: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var stepLaunchCache:
+        [StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var foldLaunchCache:
+        [FoldLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedStepLaunch(
+        for key: StepLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = stepLaunchCache[key] { return cached }
+            let launch = build()
+            if stepLaunchCache.count < launchCacheLimit {
+                stepLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private static func cachedFoldLaunch(
+        for key: FoldLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = foldLaunchCache[key] { return cached }
+            let launch = build()
+            if foldLaunchCache.count < launchCacheLimit {
+                foldLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     /// B == 1 verify window with the deferred state; nil where not covered.
     static func step(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
@@ -125,7 +173,8 @@ enum Qwen4ExpGDNDeferred {
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
             convState.dim(2) == qkv.dim(2), convState.dim(1) == 3,
-            ssm.shape == [1, valueHeads, 128, 128], ssm.dtype == .float32,
+            ssm.ndim == 4, ssm.dim(0) == 1, ssm.dim(1) == valueHeads,
+            ssm.dim(2) == 128, ssm.dim(3) == 128, ssm.dtype == .float32,
             Qwen4ExpGDNFusedStep.eligible(
                 qkv: qkv, z: z, a: a, b: b, convWeight: convWeight, aLog: aLog,
                 dtBias: dtBias, qScale: qScale, normWeight: normWeight,
@@ -135,21 +184,33 @@ enum Qwen4ExpGDNDeferred {
         let channels = qkv.dim(2)
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let o = kernel(
-            [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-                normWeight, epsilon],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rps),
-            ],
-            grid: (32, 128 / rps, valueHeads),
-            threadGroup: (32, 128 / rps, 1),
-            outputShapes: [
-                [1, steps, valueHeads, 128], [1, steps, 3, channels],
-                [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
-                [1, steps, valueHeads, 2],
-            ],
-            outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        let launch = cachedStepLaunch(
+            for: StepLaunchKey(
+                kernel: ObjectIdentifier(kernel),
+                keyHeads: keyHeads,
+                valueHeads: valueHeads,
+                channels: channels,
+                steps: steps,
+                rowsPerSimdgroup: rps)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps),
+                ],
+                grid: (32, 128 / rps, valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [
+                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
+                    [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
+                    [1, steps, valueHeads, 2],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        }
+        let o = launch([
+            qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+            normWeight, epsilon,
+        ])
         return Step(
             normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
@@ -223,15 +284,19 @@ enum Qwen4ExpGDNDeferred {
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
         let rps = 4
-        return foldKernel(
-            [base.reshaped(valueHeads, 128, 128), tape, tapeGB],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
-            ],
-            grid: (32, 128 / rps, valueHeads),
-            threadGroup: (32, 128 / rps, 1),
-            outputShapes: [[1, valueHeads, 128, 128]],
-            outputDTypes: [.float32])[0]
+        let launch = cachedFoldLaunch(
+            for: FoldLaunchKey(valueHeads: valueHeads, rowsPerSimdgroup: rps, keep: keep)
+        ) {
+            foldKernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+                ],
+                grid: (32, 128 / rps, valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [[1, valueHeads, 128, 128]],
+                outputDTypes: [.float32])
+        }
+        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
     }
 
     // MARK: staging

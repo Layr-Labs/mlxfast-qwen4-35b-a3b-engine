@@ -1085,8 +1085,19 @@ public final class EngineLoopV2: @unchecked Sendable {
     let config: CBv2EngineLoopConfig
     let gauges: CBv2EngineGauges
 
+    /// The engine queue's QoS: `.userInteractive` (the host phase between GPU
+    /// rounds stays on a performance core), `.userInitiated` with
+    /// `DARKBLOOM_CBV2_ENGINE_QOS=initiated`. Scheduling only; no work-interval
+    /// or framework lookups (friend 2 patch 18, lit-pre-004, QoS part only).
+    static let engineQoS: DispatchQoS = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_ENGINE_QOS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["initiated", "userinitiated", "0", "off"].contains(raw ?? "")
+            ? .userInitiated : .userInteractive
+    }()
+
     private let engineQueue = DispatchQueue(
-        label: "com.eigen.cbv2.engine", qos: .userInitiated)
+        label: "com.eigen.cbv2.engine", qos: EngineLoopV2.engineQoS)
     private let nativePrefixQueueKey = DispatchSpecificKey<UInt8>()
     private let watchdogQueue = DispatchQueue(
         label: "com.eigen.cbv2.watchdog", qos: .utility)
