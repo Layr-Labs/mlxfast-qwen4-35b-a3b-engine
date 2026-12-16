@@ -14,6 +14,16 @@
 // the tail's 3-gram, a copy only after a 12-token match, at least two copied
 // tokens, and a pause of 8 proposals after 4 rounds whose first copied token
 // missed.
+//
+// A second, separate source (`proposeRound`) covers the ramp into a repeat:
+// while the newest tokens start re-reading an earlier stretch, the backward
+// match grows 3, 4, ... 11 tokens before the 12-token rule fires, and those
+// rounds draft from the head even though the copy is already right. With
+// `shortEnterMatch` (env `DARKBLOOM_QWEN4_MTP_COPY_SHORT_MATCH`, 0 = off) a
+// round with no 12-token proposal copies after a shorter match, with its
+// own, stricter pause (`shortMissesBeforeQuiet` first-token misses pause it
+// for `shortQuietRounds` rounds) so text whose short matches do not continue
+// falls back to the head. `propose` keeps the 12-token rule unchanged.
 
 import Foundation
 
@@ -30,6 +40,25 @@ final class Qwen4ExpMTPContextCopy {
     private var index: [UInt64: [Int32]] = [:]
     private var misses = 0
     private var quiet = 0
+    private var shortMisses = 0
+    private var shortQuiet = 0
+
+    static let shortMissesBeforeQuiet = 2
+    static let shortQuietRounds = 16
+    /// `DARKBLOOM_QWEN4_MTP_COPY_SHORT_MATCH`: the shorter backward match
+    /// (3 ..< `enterMatch`) after which a round with no 12-token proposal
+    /// copies; `0/off` disables the second source. Read once.
+    static let shortEnterMatch: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_SHORT_MATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw else { return defaultShortEnterMatch }
+        if ["0", "off", "false", "no"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 3, value < enterMatch else {
+            return defaultShortEnterMatch
+        }
+        return value
+    }()
+    static let defaultShortEnterMatch = 6
 
     var count: Int { tokens.count }
 
@@ -78,7 +107,31 @@ final class Qwen4ExpMTPContextCopy {
     /// shorter than `minimumCopy`, or proposals are paused. Pure: the same
     /// state gives the same proposal.
     func propose(limit: Int) -> [Int] {
-        guard quiet == 0, limit >= Self.minimumCopy, tokens.count > Self.enterMatch else {
+        guard quiet == 0 else { return [] }
+        return proposal(limit: limit, enter: Self.enterMatch)
+    }
+
+    /// A round's copied drafts from either source: the 12-token proposal
+    /// (`propose`), else, when that is empty, not paused and the short source
+    /// is on and not paused, a proposal after `shortEnterMatch` tokens.
+    /// `short` tells `observe` which source the round used. Pure.
+    func proposeRound(limit: Int) -> (drafts: [Int], short: Bool) {
+        guard quiet == 0 else { return ([], false) }
+        let long = proposal(limit: limit, enter: Self.enterMatch)
+        if !long.isEmpty { return (long, false) }
+        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false) }
+        let short = proposal(limit: limit, enter: Self.shortEnterMatch)
+        return (short, !short.isEmpty)
+    }
+
+    /// A round began with no copied drafts while the short source was
+    /// paused: one round of its pause has passed.
+    func noteRoundWithoutCopy() {
+        if shortQuiet > 0 { shortQuiet -= 1 }
+    }
+
+    private func proposal(limit: Int, enter: Int) -> [Int] {
+        guard limit >= Self.minimumCopy, tokens.count > enter else {
             return []
         }
         let tail = tokens.count - 1
@@ -103,7 +156,7 @@ final class Qwen4ExpMTPContextCopy {
                 if length == Self.maximumMatch { break }
             }
         }
-        guard bestLength >= Self.enterMatch else { return [] }
+        guard bestLength >= enter else { return [] }
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
         guard last - first >= Self.minimumCopy else { return [] }
@@ -116,7 +169,19 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     /// Outcome of a round that drafted a copy: `accepted` of its drafts.
-    func observe(accepted: Int) {
+    func observe(accepted: Int, short: Bool = false) {
+        if short {
+            if accepted > 0 {
+                shortMisses = 0
+                return
+            }
+            shortMisses += 1
+            if shortMisses >= Self.shortMissesBeforeQuiet {
+                shortMisses = 0
+                shortQuiet = Self.shortQuietRounds
+            }
+            return
+        }
         if accepted > 0 {
             misses = 0
             return

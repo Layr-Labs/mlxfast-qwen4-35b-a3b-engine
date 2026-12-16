@@ -271,20 +271,34 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        let combined = P.substage("moe.combine") {
-            weightedExpertUnsort(
-                sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
-                weights: weights
-            ).reshaped(tokenShape)
-        }
-
-        // Shared expert, its N = 1 gate, and the gated combine.
+        // Shared expert and its N = 1 gate.
         let sharedY = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
         let sharedGate = P.substage("moe.sgate") {
             Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         }
-        let y = P.substage("moe.mix") {
-            Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
+        let sortedOutputs = MLX.squeezed(down, axis: -2)
+        // The combine and the gated shared add in one launch once the load-time
+        // check passed (Qwen4ExpMoESharedFold); else the two launches.
+        let y: MLXArray
+        if Qwen4ExpMoESharedFold.supports(
+            sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
+            sharedGate: sharedGate, sharedY: sharedY)
+        {
+            y = P.substage("moe.combine+mix") {
+                Qwen4ExpMoESharedFold.apply(
+                    sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
+                    sharedGate: sharedGate, sharedY: sharedY
+                ).reshaped(tokenShape)
+            }
+        } else {
+            let combined = P.substage("moe.combine") {
+                weightedExpertUnsort(
+                    sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights
+                ).reshaped(tokenShape)
+            }
+            y = P.substage("moe.mix") {
+                Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
+            }
         }
         lock.withLock { calls += 1 }
         return y
