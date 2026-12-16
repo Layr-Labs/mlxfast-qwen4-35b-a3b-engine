@@ -133,6 +133,9 @@ final class CBv2MTPRoundInFlight {
         /// Lazy [B,k] draft ids retained for exact accepted-prefix slicing
         /// into stateful assistant finalization.
         let draftIDs: MLXArray
+        /// The drafts as the acceptance walk sees them: equal to `draftIDs`
+        /// unless a row skip cut the walk (drafts past the live rows are -1).
+        let walkDraftIDs: MLXArray
         /// Lazy [B, 1+k, H] pre-norm hidden — the next carry is gathered
         /// from it at the finalize sync (index = accepted position).
         let lastHidden: MLXArray

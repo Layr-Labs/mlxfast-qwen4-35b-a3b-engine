@@ -476,6 +476,7 @@ extension EngineLoopV2 {
                 let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
                 recurrentModel.recurrentStateSpec != nil
             {
+                flushDeferredRecurrentCommits()
                 guard let recurrentState = recurrentStates[rec.id] else {
                     preconditionFailure("CBv2 recurrent MTP prefill state missing")
                 }
@@ -965,7 +966,8 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let joinedWindow = batch == 1 ? Self.mtpJoinWindow(seed: seedColumn, drafts: draftSteps) : nil
+        let draftIDs = joinedWindow?.drafts ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
@@ -980,28 +982,55 @@ extension EngineLoopV2 {
         }
         let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+        // Doubtful-draft row skip (Inkling2 c1d975a8/377fa1bd idea): the drafter
+        // decides on the device how many verify rows are worth computing. Rows
+        // past the count may skip work; the acceptance walk is cut before them
+        // by replacing their drafts with an impossible id in the packet only.
+        var liveRows: MLXArray?
+        if batch == 1, k >= 2, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+            let state = rowMetadata[0].assistantState
+        {
+            liveRows = stateful.verifyLiveRows(requestState: state, depth: k)
+        }
+        // Drafts at or past the live count cannot be accepted: draft j rides row
+        // j, which must be live for the round to commit through it.
+        var walkDraftIDs = draftIDs
+        if let liveRows {
+            let position = MLXArray(Array(1 ... Int32(k)))
+            walkDraftIDs = which(
+                position .< liveRows.reshaped([1, 1]), draftIDs, MLXArray(Int32(-1)))
+        }
+        let target = try CBv2MTPVerifyLiveRows.$current.withValue(
+            liveRows.map { CBv2MTPVerifyLiveRows.Rows(live: $0, width: k + 1) }
+        ) {
+            try mtpBuildTargetVerification(
+                columns: targetColumns, rows: verifyRows, driver: mtp,
+                joined: joinedWindow.map { (tokens: $0.tokens, drafts: walkDraftIDs) })
+        }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
-        var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
+        var packetParts = [walkDraftIDs.reshaped([-1]), target.scores.reshaped([-1])]
+        if target.packet != nil {
+            packetParts = []
+        }
         if let shortlist = target.shortlist {
             packetParts.append(shortlist.massScaled.reshaped([-1]))
         }
         if let accept = target.accept {
             packetParts.append(accept.asType(.int32).reshaped([-1]))
         }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
+        let acceptancePacket = target.packet ?? concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
             rows: rowMetadata,
             acceptancePacket: acceptancePacket,
             draftIDs: draftIDs,
+            walkDraftIDs: walkDraftIDs,
             lastHidden: target.hidden,
             targetTokens: target.scores,
             shortlistIDs: target.shortlist?.ids,

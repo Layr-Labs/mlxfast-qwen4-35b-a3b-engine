@@ -573,6 +573,14 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]?
+    /// Opt-in, one-request rounds only: a lazy `[1]` int32 count `L` in
+    /// `1 ... depth + 1` of verify rows worth computing in full this round,
+    /// decided on the device from the drafts' own confidences. Rows at or
+    /// past `L` may have their work skipped (their values are never used):
+    /// the engine cuts the acceptance walk before them, so a skipped row can
+    /// never be committed, and a round commits only the target's own tokens
+    /// from live rows. Default nil: every row is live.
+    func verifyLiveRows(requestState: any CBv2MTPRequestState, depth: Int) -> MLXArray?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
     /// Called after ordinary-decode history observed a row, when every array
@@ -618,6 +626,9 @@ extension CBv2MTPRequestStatefulDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? { nil }
+    public func verifyLiveRows(requestState: any CBv2MTPRequestState, depth: Int) -> MLXArray? {
+        nil
+    }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
@@ -1172,4 +1183,21 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         guard head > 0 else { return storage }
         return Array(storage[head...]) + Array(storage[..<head])
     }
+}
+
+
+/// The verify window's live-row count while the engine builds a one-request
+/// round's target graph (`CBv2MTPRequestStatefulDrafter.verifyLiveRows`).
+/// A model may read it to skip work for rows at or past the count; `width` is
+/// the window's row count (a call with another row count must ignore it).
+public enum CBv2MTPVerifyLiveRows {
+    public struct Rows: @unchecked Sendable {
+        public let live: MLXArray
+        public let width: Int
+        public init(live: MLXArray, width: Int) {
+            self.live = live
+            self.width = width
+        }
+    }
+    @TaskLocal public static var current: Rows?
 }

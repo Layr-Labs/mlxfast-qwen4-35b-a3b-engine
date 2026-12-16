@@ -572,7 +572,20 @@ extension EngineLoopV2 {
                     // tokens restore the pre-verify snapshot by rollback.
                     do {
                         if confirmed > 0 {
-                            try evaluations[0].commit(keepPositions: confirmed)
+                            if Self.defersRecurrentCommits, nativeShutdownState == nil, hybridPrefixCache == nil,
+                                completeCheckpointCapture == nil
+                            {
+                                let evaluation = evaluations[0]
+                                let keep = confirmed
+                                deferredRecurrentCommits.append {
+                                    do { try evaluation.commit(keepPositions: keep) } catch {
+                                        preconditionFailure(
+                                            "CBv2 captured MTP finalization failed for \(id): \(error)")
+                                    }
+                                }
+                            } else {
+                                try evaluations[0].commit(keepPositions: confirmed)
+                            }
                         } else {
                             try evaluations[0].rollback()
                         }
