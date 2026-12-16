@@ -124,11 +124,18 @@ final class Qwen4ExpPLEShardGather {
     private var windowOperandPrefixes: [[MLXArray]] = []
     /// Shards that could not be bound, so a declined table is not rechecked.
     private var declined: [Token]?
+    /// Every row id each column can produce (`init`).
+    let columnRanges: [Range<Int>]
+    /// The one-launch gather's operands and group count
+    /// (`Qwen4ExpPLEGroupedGather`), once its load-time check passed, with
+    /// the shard tokens it was checked for.
+    private var grouped: (operands: [MLXArray], groups: Int, tokens: [Token])?
 
     /// `columnRanges[c]` holds every row id column `c` can produce.
     init(shardOffsets: [Int], columnRanges: [Range<Int>], headEmbedDim: Int) {
         self.shardOffsets = shardOffsets
         self.headEmbedDim = headEmbedDim
+        self.columnRanges = columnRanges
         self.windows = Self.makeWindows(shardOffsets: shardOffsets, columnRanges: columnRanges)
     }
 
@@ -172,14 +179,74 @@ final class Qwen4ExpPLEShardGather {
     }
 
     /// Bind every shard now (load time) so a forward never evaluates them.
+    /// `grouped`: first consolidate the shards for the one-launch gather
+    /// (`Qwen4ExpPLEGroupedGather`) and check it against the windowed one.
     @discardableResult
-    func prepare(shards: [Embedding]) -> Bool {
+    func prepare(shards: [Embedding], grouped groupedGather: Bool = false) -> Bool {
         // One evaluation of the whole table instead of one per bound array.
         eval(
             shards.compactMap { $0 as? QuantizedEmbedding }.flatMap {
                 [$0.weight, $0.scales] + ($0.biases.map { [$0] } ?? [])
             })
-        return bindings(shards) != nil
+        grouped = nil
+        let groups =
+            groupedGather && windows != nil && Device.defaultDevice().deviceType == .gpu
+            ? consolidate(shards) : nil
+        guard bindings(shards) != nil else { return false }
+        if let groups, let layout,
+            let operands = Self.groupedOperands(
+                groups: groups, shardOffsets: shardOffsets,
+                ranges: Qwen4ExpPLEGroupedGather.partition(
+                    shards: shards.count, groups: Qwen4ExpPLEGroupedGather.maxGroups))
+        {
+            let candidate = (operands: operands, groups: groups.count, tokens: shards.map(Token.init))
+            let ok = groupedMatchesWindowed(candidate, layout: layout, shards: shards)
+            if ok { grouped = candidate }
+            let message =
+                "[qwen4-ple-grouped-gather] load-time self-check: \(ok ? "ok" : "mismatched (windowed gather kept)"), "
+                + "\(groups.count) groups\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
+        return true
+    }
+
+    /// Both gathers' packed rows, scales and biases on random ids of every
+    /// column plus every shard's first and last row, bit for bit.
+    private func groupedMatchesWindowed(
+        _ candidate: (operands: [MLXArray], groups: Int, tokens: [Token]), layout: Layout,
+        shards: [Embedding]
+    ) -> Bool {
+        let columns = columnRanges.count
+        guard columns > 0 else { return false }
+        var rows: [[Int64]] = []
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0 ..< 48 {
+            rows.append(columnRanges.map { Int64(Int.random(in: $0, using: &generator)) })
+        }
+        // Each shard's first and last rows, in the column whose range holds them.
+        for shard in 0 ..< (shardOffsets.count - 1) {
+            for id in [shardOffsets[shard], shardOffsets[shard + 1] - 1] {
+                guard let column = columnRanges.firstIndex(where: { $0.contains(id) }) else {
+                    continue
+                }
+                var row = columnRanges.map { Int64($0.lowerBound) }
+                row[column] = Int64(id)
+                rows.append(row)
+            }
+        }
+        let ids = MLXArray(rows.flatMap { $0 }).reshaped(rows.count, columns)
+        guard let reference = windowedArrays(ids, shards: shards) else { return false }
+        let mine = Self.groupedGather(
+            ids.reshaped(-1), operands: candidate.operands, groups: candidate.groups,
+            words: layout.words, scaleGroups: layout.groups, scalesDType: layout.scalesDType)
+        eval(reference.packed, reference.pair, mine.packed, mine.pair)
+        let scaleWord: DType = layout.scalesDType.size == 4 ? .uint32 : .uint16
+        return reference.packed.shape == mine.packed.shape
+            && reference.pair.shape == mine.pair.shape
+            && arrayEqual(reference.packed, mine.packed).item(Bool.self)
+            && arrayEqual(
+                reference.pair.view(dtype: scaleWord), mine.pair.view(dtype: scaleWord)
+            ).item(Bool.self)
     }
 
     /// The rows of `ids` (`[..., columns]`), dequantized to bfloat16
@@ -194,10 +261,66 @@ final class Qwen4ExpPLEShardGather {
         let columns = windows.count
         let rows = ids.size / columns
         let flat = ids.reshaped(rows * columns)
+        if let grouped, grouped.tokens.count == bound.count,
+            zip(grouped.tokens, bound).allSatisfy({ $0 == $1.token })
+        {
+            // One launch for every id (`Qwen4ExpPLEGroupedGather`): the
+            // arrays the windowed launches stack below, element for element.
+            let gathered = Self.groupedGather(
+                flat, operands: grouped.operands, groups: grouped.groups, words: layout.words,
+                scaleGroups: layout.groups, scalesDType: layout.scalesDType)
+            return dequantized(
+                gathered.packed,
+                scales: gathered.pair[0],
+                biases: gathered.pair[1],
+                groupSize: layout.groupSize, bits: layout.bits, mode: .affine
+            ).asType(.bfloat16)
+        }
+        return windowedValues(flat, rows: rows, layout: layout, prefixes: prefixes)
+    }
+
+    /// The windowed launches' packed rows and scales/biases, stacked
+    /// (`[n, words]`, `[2, n, groups]`); the load-time reference.
+    private func windowedArrays(_ ids: MLXArray, shards: [Embedding]) -> (
+        packed: MLXArray, pair: MLXArray
+    )? {
+        guard let windows, let binding = bindings(shards) else { return nil }
+        let (layout, prefixes) = binding
+        let columns = windows.count
+        let rows = ids.size / columns
+        let parts = windowedParts(
+            ids.reshaped(rows * columns), rows: rows, layout: layout, prefixes: prefixes)
+        return (
+            stacked(parts.packed, axis: 1).reshaped(rows * columns, layout.words),
+            stacked(parts.affine, axis: 2).reshaped(2, rows * columns, layout.groups)
+        )
+    }
+
+    private func windowedValues(
+        _ flat: MLXArray, rows: Int, layout: Layout, prefixes: [[MLXArray]]
+    ) -> MLXArray {
+        let columns = prefixes.count
+        let parts = windowedParts(flat, rows: rows, layout: layout, prefixes: prefixes)
+        let packed = parts.packed
+        let affine = parts.affine
+        let weight = stacked(packed, axis: 1).reshaped(rows * columns, layout.words)
+        let pair = stacked(affine, axis: 2)
+        return dequantized(
+            weight,
+            scales: pair[0].reshaped(rows * columns, layout.groups),
+            biases: pair[1].reshaped(rows * columns, layout.groups),
+            groupSize: layout.groupSize, bits: layout.bits, mode: .affine
+        ).asType(.bfloat16)
+    }
+
+    private func windowedParts(
+        _ flat: MLXArray, rows: Int, layout: Layout, prefixes: [[MLXArray]]
+    ) -> (packed: [MLXArray], affine: [MLXArray]) {
+        guard let windows else { return ([], []) }
         var packed: [MLXArray] = []
         var affine: [MLXArray] = []
-        packed.reserveCapacity(columns)
-        affine.reserveCapacity(columns)
+        packed.reserveCapacity(windows.count)
+        affine.reserveCapacity(windows.count)
         for (window, prefix) in zip(windows, prefixes) {
             var inputs: [MLXArray] = []
             inputs.reserveCapacity(1 + prefix.count)
@@ -216,14 +339,7 @@ final class Qwen4ExpPLEShardGather {
             packed.append(outputs[0])
             affine.append(outputs[1])
         }
-        let weight = stacked(packed, axis: 1).reshaped(rows * columns, layout.words)
-        let pair = stacked(affine, axis: 2)
-        return dequantized(
-            weight,
-            scales: pair[0].reshaped(rows * columns, layout.groups),
-            biases: pair[1].reshaped(rows * columns, layout.groups),
-            groupSize: layout.groupSize, bits: layout.bits, mode: .affine
-        ).asType(.bfloat16)
+        return (packed, affine)
     }
 
     // MARK: Binding

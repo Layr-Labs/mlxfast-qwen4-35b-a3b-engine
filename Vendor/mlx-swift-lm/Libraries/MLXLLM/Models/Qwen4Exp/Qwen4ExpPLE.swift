@@ -908,7 +908,8 @@ final class Qwen4ExpNGramEmbedding: Module {
     @discardableResult
     func prepareResidentGather() -> Bool {
         guard !mmap, let shardGather else { return false }
-        return shardGather.prepare(shards: ngramEmbedding.shards)
+        return shardGather.prepare(
+            shards: ngramEmbedding.shards, grouped: Qwen4ExpPLEGroupedGather.enabledByEnvironment)
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -1578,16 +1579,20 @@ final class Qwen4ExpPLELayer: Module {
     /// last rows, the same values), and the output is evaluated only with the
     /// staged states, so they no longer keep `normed` and `history` until the
     /// chunk's end, or concatenate the whole window there for a few rows.
+    /// `addResidual`: returns `hidden + output` (one kernel with the output's
+    /// last add where `Qwen4ExpPLEFusedTail` is on; the same values).
     func cbv2Forward(
         _ hidden: MLXArray,
         inputIds: MLXArray,
         recurrentState: [CBv2RecurrentStateEvaluation],
         captureRecurrentWindow: Bool = false,
-        tieState: Bool = false
+        tieState: Bool = false,
+        addResidual: Bool = false
     ) -> MLXArray {
         if captureRecurrentWindow {
             return cbv2ForwardCaptured(
-                hidden, inputIds: inputIds, recurrentState: recurrentState)
+                hidden, inputIds: inputIds, recurrentState: recurrentState,
+                addResidual: addResidual)
         }
         let batch = hidden.dim(0)
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
@@ -1685,8 +1690,19 @@ final class Qwen4ExpPLELayer: Module {
                     "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
             }
         }
+        if addResidual, !tie {
+            return Self.residual(hidden: hidden, gated: gated, conv: convOut)
+        }
         let output = gated + convOut
-        return tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
+        let tied = tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
+        return addResidual ? hidden + tied : tied
+    }
+
+    /// `hidden + (gated + conv)`.
+    private static func residual(hidden: MLXArray, gated: MLXArray, conv: MLXArray) -> MLXArray {
+        Qwen4ExpPLEFusedTail.applies(hidden, gated, conv)
+            ? Qwen4ExpPLEFusedTail.residual(hidden: hidden, gated: gated, conv: conv)
+            : hidden + (gated + conv)
     }
 
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
@@ -1694,7 +1710,8 @@ final class Qwen4ExpPLELayer: Module {
     func cbv2ForwardCaptured(
         _ hidden: MLXArray,
         inputIds: MLXArray,
-        recurrentState: [CBv2RecurrentStateEvaluation]
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        addResidual: Bool = false
     ) -> MLXArray {
         let batch = hidden.dim(0)
         let width = inputIds.dim(1)
@@ -1763,26 +1780,47 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
-        let convOut = shortConv(normed, state: convState)
-        Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
+        // `shortConv` over the one concatenation the per-position stacks
+        // below also read (the same rows).
         let convInput = concatenated([convState, normed], axis: 1)
+        let convOut = silu(conv1d(convInput))
+        Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
+        let windowStacks = Qwen4ExpPLEFusedTail.isEnabled && batch == 1
         for (row, evaluation) in recurrentState.enumerated() {
-            let convStack = concatenated(
-                (0 ..< width).map { position in
-                    convInput[
-                        row ..< (row + 1),
-                        (position + 1) ..< (position + 1 + shortConvStateLen),
-                        0...]
-                }, axis: 0)
-            let ssmStack = concatenated(
-                (0 ..< width).map { position in
-                    history[
-                        row ..< (row + 1),
-                        (position + 1) ..< (position + 1 + tables.contextLen)
-                    ]
-                    .asType(.float32)
-                    .reshaped([1, 1, 1, tables.contextLen])
-                }, axis: 0)
+            let convStack: MLXArray
+            let ssmStack: MLXArray
+            if windowStacks {
+                // One-row windows: every position's rows as one strided view
+                // of the same contiguous arrays (position p starts one row
+                // later than p - 1), copied once.
+                let channels = convInput.dim(2)
+                convStack = contiguous(
+                    asStrided(
+                        convInput, [width, shortConvStateLen, channels],
+                        strides: [channels, channels, 1], offset: channels))
+                ssmStack = asStrided(
+                    history, [width, tables.contextLen], strides: [1, 1], offset: 1
+                )
+                .asType(.float32)
+                .reshaped([width, 1, 1, tables.contextLen])
+            } else {
+                convStack = concatenated(
+                    (0 ..< width).map { position in
+                        convInput[
+                            row ..< (row + 1),
+                            (position + 1) ..< (position + 1 + shortConvStateLen),
+                            0...]
+                    }, axis: 0)
+                ssmStack = concatenated(
+                    (0 ..< width).map { position in
+                        history[
+                            row ..< (row + 1),
+                            (position + 1) ..< (position + 1 + tables.contextLen)
+                        ]
+                        .asType(.float32)
+                        .reshaped([1, 1, 1, tables.contextLen])
+                    }, axis: 0)
+            }
             do {
                 if Qwen4ExpGDNDeferred.active(positions: width), batch == 1 {
                     // The GDN layers stage compact prefix replays
@@ -1800,7 +1838,8 @@ final class Qwen4ExpPLELayer: Module {
                     "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
             }
         }
-        return gated + convOut
+        return addResidual
+            ? Self.residual(hidden: hidden, gated: gated, conv: convOut) : gated + convOut
     }
 
     private func embedGPU(hidden: MLXArray, history: MLXArray, inputWidth: Int) -> MLXArray {
@@ -1826,17 +1865,14 @@ final class Qwen4ExpPLELayer: Module {
         let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
         let queries = normQuery(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
-        var gate = (keys * queries).sum(axis: -1, keepDims: true)
-        gate = gate / sqrt(Float(hiddenSize))
-        // Fusion `mx.maximum(mx.abs(gate), 1e-6)`: the Python scalar is weak
-        // and takes the gate's dtype. A bare `MLXArray(Float(1e-6))` is a
-        // strong float32 scalar that promoted the whole PLE output — and the
-        // residual entering the next hyper-connection — to float32, so that
-        // layer computed at a different precision than the qwen4 reference
-        // and the HC hybrid kernel declined its bf16-only shape there.
-        let floor = MLXArray(Float(1e-6)).asType(gate.dtype)
-        gate = MLX.sign(gate) * sqrt(MLX.maximum(MLX.abs(gate), floor))
-        var gated = sigmoid(gate) * values.expandedDimensions(axis: -2)
+        let rowSum = (keys * queries).sum(axis: -1, keepDims: true)
+        // The gate tail as one kernel where `Qwen4ExpPLEFusedTail` is on
+        // (the same ops at their traced dtypes).
+        var gated =
+            Qwen4ExpPLEFusedTail.applies(rowSum, values)
+            ? Qwen4ExpPLEFusedTail.gate(rowSum: rowSum, values: values, hiddenSize: hiddenSize)
+            : Qwen4ExpPLEFusedTail.unfusedGate(
+                rowSum: rowSum, values: values, hiddenSize: hiddenSize)
         gated = gated.reshaped(hidden.shape)
         var normed = normConv(gated)
         if let mask, mask.ndim == 2 {

@@ -2468,11 +2468,10 @@ final class Qwen4ExpDecoderLayer: Module {
             hiddenStates = Qwen4ExpActivation.keep(materialize(input))
             if let ple {
                 hiddenStates = P.stage("ple") {
-                    hiddenStates
-                        + ple.cbv2Forward(
-                            hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
-                            captureRecurrentWindow: captureRecurrentWindow,
-                            tieState: tiesPrefillStates)
+                    ple.cbv2Forward(
+                        hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
+                        captureRecurrentWindow: captureRecurrentWindow,
+                        tieState: tiesPrefillStates, addResidual: true)
                 }
             }
             P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
@@ -3103,6 +3102,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
+        preparePLEFusedTailSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         prepareNarrowTileSelfChecks()
