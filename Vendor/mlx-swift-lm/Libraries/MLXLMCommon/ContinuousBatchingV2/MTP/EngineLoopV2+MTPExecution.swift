@@ -5,6 +5,13 @@
 import Foundation
 import MLX
 
+/// An assistant may omit a chain hidden only when every planned step copies.
+/// The engine supplies the actual bound for a single greedy text row. Nil
+/// keeps the ordinary chain, including when a request joins a cohort.
+package protocol CBv2MTPCopyWindowState: CBv2MTPRequestState {
+    var singleRequestCopyDepth: Int? { get set }
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -912,6 +919,22 @@ extension EngineLoopV2 {
                     if let rowsStep {
                         result = (rowsStep.tokens[index], rowsStep.hiddens[index])
                     } else {
+                        if draftIndex == 0,
+                            let copyState = requestStates[index] as? any CBv2MTPCopyWindowState
+                        {
+                            let request = verifyRows[index].rec.request
+                            copyState.singleRequestCopyDepth =
+                                batch == 1 && mtp.config.acceptance == .exact
+                                && mtp.config.verificationMode != .serialTarget
+                                && request.tokenConstraint == nil && request.multimodal == nil
+                                && request.positionState == nil
+                                && request.sampling.temperature == 0
+                                && request.sampling.topLogprobs == 0
+                                && request.sampling.logitBias.isEmpty
+                                && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
+                                && logitDiagnostic == nil && !CBv2StepProfiler.enabled
+                                ? plannedDepth : nil
+                        }
                         result = stateful.draftStep(
                             tokens: currentTokens[index],
                             hidden: currentHidden[index],

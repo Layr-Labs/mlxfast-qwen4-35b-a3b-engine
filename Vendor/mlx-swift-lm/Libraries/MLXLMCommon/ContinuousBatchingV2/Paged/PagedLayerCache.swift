@@ -96,8 +96,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// check reads these instead of syncing the device array per layer.
     public private(set) var hostPositionOffsets: [Int32] = []
 
-    private func advancePositionOffsets(by length: Int) {
-        cachedPositionOffsets = cachedPositionOffsets + Int32(length)
+    private func advancePositionOffsets(by length: Int, fused: MLXArray? = nil) {
+        cachedPositionOffsets = fused ?? (cachedPositionOffsets + Int32(length))
         hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
@@ -3485,12 +3485,13 @@ extension PagedLayerCache {
             let direct = PagedDirectVectorSDPA.writeAndAttendGated(
                 queries: queries, keys: keys, values: values, gate: gate,
                 group: group, segment: segment, plan: plan,
+                pages: row.table, offsets: cachedPositionOffsets,
                 writeSlots: writeSlots, frontier: frontier, scale: scale)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
-            advancePositionOffsets(by: l)
+            advancePositionOffsets(by: l, fused: direct.nextOffsets)
             Qwen4DenseDecodeReadInvocation.record(width: l)
-            return (finishAttentionCall(direct), true)
+            return (finishAttentionCall(direct.output), true)
         }
         // Multi-segment fallback: commit reserved slots and finish via covering gather.
         pool.writeTokens(
