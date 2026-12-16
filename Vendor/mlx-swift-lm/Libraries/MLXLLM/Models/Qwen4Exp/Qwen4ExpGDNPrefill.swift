@@ -129,8 +129,24 @@ enum Qwen4ExpGDNPrefill {
 
         let (out, newSsmState) = P.substage(
             "gdn.recur",
-            {
-                gatedDeltaUpdate(
+            { () -> (MLXArray, MLXArray) in
+                // The gates `gatedDeltaUpdate` computes for this window.
+                if Qwen4ExpGDNPrefillWide.isEnabled, Qwen4ExpFusions.isEnabled,
+                    ssmState.dtype == .float32
+                {
+                    let (g, beta) = Qwen4ExpFusions.gdnGates(
+                        a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias)
+                    if let wide = Qwen4ExpGDNPrefillWide.update(
+                        q: q, k: k, v: v, g: g, beta: beta, state: ssmState)
+                    {
+                        return wide
+                    }
+                    return gatedDeltaUpdate(
+                        q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        state: ssmState, mask: nil, useBlockedSeq: true,
+                        precomputedGates: (g, beta))
+                }
+                return gatedDeltaUpdate(
                     q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
                     state: ssmState, mask: nil, useBlockedSeq: true)
             }, arrays: { [$0.0, $0.1] })

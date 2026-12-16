@@ -166,8 +166,25 @@ public enum Qwen4ExpTextPositions {
     }
 
     public static func synthesized(offset: Int, length: Int) -> MLXArray {
-        MLXArray.arange(offset, offset + length, dtype: .int32).reshaped([1, length])
+        guard sharedRamp else {
+            return MLXArray.arange(offset, offset + length, dtype: .int32).reshaped([1, length])
+        }
+        // roof-001: the 10 QSA layers of one forward share one ramp launch. Each
+        // caller gets its own reshape wrapper (no copy), as appends mutate theirs.
+        let base = rampLock.withLock { () -> MLXArray in
+            if let ramp, ramp.offset == offset, ramp.length == length { return ramp.array }
+            let array = MLXArray.arange(offset, offset + length, dtype: .int32)
+            ramp = (offset, length, array)
+            return array
+        }
+        return base.reshaped([1, length])
     }
+
+    /// `DARKBLOOM_CBV2_SHARED_INDEX_RAMP=0` gives every layer its own ramp.
+    static let sharedRamp =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_SHARED_INDEX_RAMP"] != "0"
+    private static let rampLock = NSLock()
+    nonisolated(unsafe) private static var ramp: (offset: Int, length: Int, array: MLXArray)?
 }
 
 enum Qwen4ExpGatheredQSA {
