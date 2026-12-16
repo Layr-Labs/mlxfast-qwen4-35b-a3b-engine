@@ -2319,11 +2319,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
                 .asType(.int32)
         }
-        if let rows = draftVocabularyRows(maximumHostToken: maximumHostToken),
-            chained || draftsEveryStepFromPrefix,
-            let logits = leadingRowLogits(hidden: hidden, rows: rows)
+        if let tier = draftVocabularyRows(maximumHostToken: maximumHostToken),
+            chained || draftsEveryStepFromPrefix
         {
-            return Self.draftPick(logits[0..., -1, 0...])
+            // Keep the first proposal broad. Later proposals are useful only
+            // after every preceding draft survives target verification.
+            var rows = tier
+            if chained, case nil = Self.draftVocabularyOverride, maximumHostToken >= 0 {
+                // Round the observed vocabulary up to a 16K boundary. Bound
+                // before adding so even an out-of-vocabulary ID is safe.
+                if maximumHostToken < tier {
+                    let block = 16_384
+                    rows = min(tier, max(2, maximumHostToken / block + 1) * block)
+                }
+            }
+            if let logits = leadingRowLogits(hidden: hidden, rows: rows) {
+                return Self.draftPick(logits[0..., -1, 0...])
+            }
         }
         return Self.draftPick(headLogits(hidden)[0..., -1, 0...])
     }
@@ -2378,7 +2390,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             modelType: target.configuration.modelType,
             override: Self.draftVocabularyEveryStepOverride)
     }
-    /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
+    /// Upper bounds for head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
     static let qwen4MoEDraftVocabularyTiers = [65_536, 98_304, 131_072, 151_680]
     /// First control-token id of the Qwen3.5/Qwen4 tokenizer (248,044
     /// `<|endoftext|>` ... 248,076; ordinary BPE ids end at 248,043). Chat
@@ -2525,6 +2537,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             head.bias == nil, rows < head.weight.dim(0)
         else { return nil }
         if let low = draftHeadRows(head), rows <= low.rows {
+            // At the cap all three arrays are already the requested size.
+            if rows == low.rows {
+                return quantizedMM(
+                    hidden, low.weight, scales: low.scales, biases: low.biases,
+                    transpose: true, groupSize: Self.draftHeadGroupSize, bits: low.bits,
+                    mode: .affine)
+            }
             return quantizedMM(
                 hidden, low.weight[0 ..< rows],
                 scales: low.scales[0 ..< rows],
