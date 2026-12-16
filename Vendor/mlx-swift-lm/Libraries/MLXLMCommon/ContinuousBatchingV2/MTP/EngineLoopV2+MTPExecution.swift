@@ -932,7 +932,7 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                if batch == 1, !mtp.ceilingWarmVisitPending(upTo: plannedDepth),
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),

@@ -3128,6 +3128,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
+        prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         prepareNarrowTileSelfChecks()

@@ -422,6 +422,15 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        if mtp.adaptsUnderCeiling, !decision.isExploration, depth > 1, !eligibleRows.isEmpty {
+            // Declared depth as a ceiling: the most optimistic row's choice
+            // keeps a cohort's rectangle (batch 1: the row's own choice).
+            let ceiling = depth
+            let chosen =
+                eligibleRows.map { mtp.ceilingDepth(for: $0.id, offeredDepth: ceiling) }.max()
+                ?? ceiling
+            lower(to: chosen, reason: "adaptive_ceiling")
+        }
         if depth > 0 {
             lower(
                 to: Self.mtpDepthWithinOutputBudget(
