@@ -8,6 +8,7 @@
 //   - Logits come from the mixed `[B, T, H]` mixer output.
 //   - There is no Qwen3.5 `targetFinalNorm` — oQ4e has no final RMSNorm.
 
+import Cmlx
 import CoreFoundation
 import Foundation
 import MLX
@@ -2987,11 +2988,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         Qwen4ExpPrefoldInvocation.record(consumed: false)
     }
 
-    /// In a round that starts from the fold ahead, after the second draft
-    /// step was submitted, the first proposal's probability under its scored
-    /// rows (computed behind the previous verification) picks the window:
-    /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), below 0.995 two, else the planned depth.
+    /// The first prefolded proposal's probability picks the window. Below
+    /// 0.6 keep one draft, below 0.995 two, otherwise the planned depth.
+    /// When the scalar is already available we can stop before drafting
+    /// the second token. Otherwise keep overlapping that step with the fold.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
@@ -3004,11 +3004,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
-        guard drafted == 2, let gate = Self.draftWidthGate,
+        guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
-            state.roundCopy.isEmpty, state.roundDraftSteps == 2,
+            state.roundCopy.isEmpty, state.roundDraftSteps == drafted,
             let confidence = state.roundFirstConfidence
         else { return nil }
+        if drafted == 1 {
+            // One nonblocking probe. No extra head row exists to roll back
+            // here. The engine returns the unused slots to the scheduler.
+            var ready = false
+            guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
+            return confidence.item(Float.self) < gate.lo ? 1 : nil
+        }
         let p = confidence.item(Float.self)
         if p >= gate.hi, planned > 2 { return nil }
         if p >= gate.lo { return 2 }
