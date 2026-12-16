@@ -119,6 +119,9 @@ final class Qwen4ExpPLEShardGather {
 
     private var layout: Layout?
     private var bound: [Bound] = []
+    /// Pre-assembled `[window.meta, weights..., scales..., biases...]` per window
+    /// matching `bound`, avoiding repeated per-column array allocations in `values`.
+    private var windowOperandPrefixes: [[MLXArray]] = []
     /// Shards that could not be bound, so a declined table is not rechecked.
     private var declined: [Token]?
 
@@ -187,7 +190,7 @@ final class Qwen4ExpPLEShardGather {
             ids.size > 0, Device.defaultDevice().deviceType == .gpu,
             let binding = bindings(shards)
         else { return nil }
-        let (layout, bound) = binding
+        let (layout, prefixes) = binding
         let columns = windows.count
         let rows = ids.size / columns
         let flat = ids.reshaped(rows * columns)
@@ -195,11 +198,11 @@ final class Qwen4ExpPLEShardGather {
         var affine: [MLXArray] = []
         packed.reserveCapacity(columns)
         affine.reserveCapacity(columns)
-        for window in windows {
-            let operands = bound[window.start ..< window.stop]
-            let inputs: [MLXArray] =
-                [flat, window.meta] + operands.map(\.weight) + operands.map(\.scales)
-                + operands.map(\.biases)
+        for (window, prefix) in zip(windows, prefixes) {
+            var inputs: [MLXArray] = []
+            inputs.reserveCapacity(1 + prefix.count)
+            inputs.append(flat)
+            inputs.append(contentsOf: prefix)
             let outputs = Self.kernel(window: window.count)(
                 inputs,
                 template: [
@@ -227,17 +230,20 @@ final class Qwen4ExpPLEShardGather {
 
     /// The bound shards, rebound in full when any shard changed since the
     /// last call (load time, or a weight update after it).
-    private func bindings(_ shards: [Embedding]) -> (Layout, [Bound])? {
-        guard !shards.isEmpty, shards.count == shardOffsets.count - 1 else { return nil }
+    private func bindings(_ shards: [Embedding]) -> (Layout, [[MLXArray]])? {
+        guard let windows, !shards.isEmpty, shards.count == shardOffsets.count - 1 else {
+            return nil
+        }
         if let layout, bound.count == shards.count,
             zip(bound, shards).allSatisfy({ $0.token == Token($1) })
         {
-            return (layout, bound)
+            return (layout, windowOperandPrefixes)
         }
         let tokens = shards.map(Token.init)
         if declined == tokens { return nil }
         layout = nil
         bound = []
+        windowOperandPrefixes = []
         var common: Layout?
         var fresh: [Bound] = []
         fresh.reserveCapacity(shards.count)
@@ -253,10 +259,21 @@ final class Qwen4ExpPLEShardGather {
             fresh.append(binding.1)
         }
         guard let common else { return nil }
+        let prefixes: [[MLXArray]] = windows.map { window in
+            let operands = fresh[window.start ..< window.stop]
+            var arrays: [MLXArray] = []
+            arrays.reserveCapacity(1 + operands.count * 3)
+            arrays.append(window.meta)
+            for op in operands { arrays.append(op.weight) }
+            for op in operands { arrays.append(op.scales) }
+            for op in operands { arrays.append(op.biases) }
+            return arrays
+        }
         layout = common
         bound = fresh
+        windowOperandPrefixes = prefixes
         declined = nil
-        return (common, fresh)
+        return (common, prefixes)
     }
 
     private func bind(_ shard: Embedding, rows: Int) -> (Layout, Bound)? {
