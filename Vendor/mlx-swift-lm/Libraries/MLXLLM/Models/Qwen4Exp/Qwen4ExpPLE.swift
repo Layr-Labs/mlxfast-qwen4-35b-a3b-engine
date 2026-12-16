@@ -910,13 +910,26 @@ final class Qwen4ExpNGramEmbedding: Module {
         return gatherFlat(flat, rows: rows)
     }
 
+    func historyValues(_ history: MLXArray, width: Int) -> MLXArray? {
+        guard !mmap, let output = shardGather?.lookup(
+            history: history, width: width, shards: ngramEmbedding.shards,
+            scale: ngramEmbedding.weightScale)
+        else { return nil }
+        Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+        return output
+    }
+
     /// Bind a resident table's shards for the GPU gather (load time).
     /// Returns whether the GPU gather can serve this table.
     @discardableResult
-    func prepareResidentGather() -> Bool {
+    func prepareResidentGather(historyEnabled: Bool = false) -> Bool {
         guard !mmap, let shardGather else { return false }
         let bound = shardGather.prepare(shards: ngramEmbedding.shards)
         if bound {
+            if historyEnabled {
+                shardGather.prepareHistory(
+                    shards: ngramEmbedding.shards, scale: ngramEmbedding.weightScale, tables: tables)
+            }
             shardGather.prepareScaled(
                 shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
         }
@@ -1895,6 +1908,9 @@ final class Qwen4ExpPLELayer: Module {
     private func embedGPU(
         hidden: MLXArray, history: MLXArray, inputWidth: Int, decode: Bool = false
     ) -> MLXArray {
+        if ngramIDKernel, let values = pleEmbedding.historyValues(history, width: inputWidth) {
+            return values.asType(hidden.dtype)
+        }
         let ids =
             (ngramIDKernel
                 ? Qwen4ExpNGramIDKernel.apply(
@@ -1989,7 +2005,7 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     func prepareResidentGather() {
-        pleEmbedding.prepareResidentGather()
+        pleEmbedding.prepareResidentGather(historyEnabled: ngramIDKernel)
         chainsChecked = Qwen4ExpPLEFusedChains.check(hiddenSize: hiddenSize, hcCount: hcCount)
     }
 

@@ -89,15 +89,20 @@ final class Qwen4ExpPLEShardGather {
         var count: Int { stop - start }
     }
 
-    /// The shard module and its weight handle (`Module.update` gives the
+    /// Shard identity and all three affine handles (`Module.update` gives the
     /// weight a new handle), so a reloaded shard is bound again.
     struct Token: Equatable {
         let shard: ObjectIdentifier
         let weight: UnsafeMutableRawPointer?
+        let quantizedScales: UnsafeMutableRawPointer?
+        let quantizedBiases: UnsafeMutableRawPointer?
 
         init(_ shard: Embedding) {
             self.shard = ObjectIdentifier(shard)
             self.weight = shard.weight.ctx.ctx
+            let quantized = shard as? QuantizedEmbedding
+            self.quantizedScales = quantized?.scales.ctx.ctx
+            self.quantizedBiases = quantized?.biases?.ctx.ctx
         }
     }
 
@@ -116,6 +121,64 @@ final class Qwen4ExpPLEShardGather {
     let headEmbedDim: Int
     /// nil when a column spans more than `maxWindow` shards.
     let windows: [Window]?
+
+    private var historyLookup: Qwen4ExpPLEGroupedGather.Lookup?
+
+    /// Only use a checked plan while it is still bound to the same table.
+    func lookup(history: MLXArray, width: Int, shards: [Embedding], scale: MLXArray) -> MLXArray? {
+        guard let lookup = historyLookup, lookup.scale.ctx.ctx == scale.ctx.ctx,
+            history.ndim == 2, history.dtype == .int64, history.dim(0) == 1,
+            width >= 1, width <= Qwen4ExpNGramIDKernel.widthLimit,
+            history.dim(1) >= width, history.dim(1) <= Int(Int32.max),
+            Device.defaultDevice().deviceType == .gpu,
+            bound.count == shards.count, zip(bound, shards).allSatisfy({ $0.token == Token($1) })
+        else { return nil }
+        return lookup.apply(history: history, width: width)
+    }
+
+    /// Grouping is exact and is only attempted on a fully validated resident
+    /// affine table. All unrelated configurations keep the windowed path.
+    func prepareHistory(
+        shards: [Embedding], scale: MLXArray, tables: Qwen4ExpNGramTables
+    ) {
+        guard historyLookup == nil, Qwen4ExpPLEGroupedGather.enabled,
+            Self.scaledEnabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            scale.dtype == .bfloat16, scale.size == 1,
+            tables.ngramSize >= 2, tables.ngramSize <= 8,
+            tables.headsPerNgram >= 1, tables.ngramHeads <= 1024,
+            tables.ngramHeads == (tables.ngramSize - 1) * tables.headsPerNgram,
+            tables.multipliers.count == tables.ngramSize,
+            tables.headVocabSizes.count == tables.ngramHeads,
+            tables.headOffsets.count == tables.ngramHeads,
+            tables.shardOffsets == shardOffsets, tables.headEmbedDim == headEmbedDim,
+            tables.embedDim == tables.ngramHeads * headEmbedDim,
+            let end = shardOffsets.last, shardOffsets.first == 0,
+            shards.count >= Qwen4ExpPLEGroupedGather.maxGroups,
+            let layout, layout.bits == 4, layout.scalesDType == .bfloat16,
+            layout.groupSize > 0, layout.groupSize % 4 == 0, layout.words > 0,
+            layout.groups * layout.groupSize == headEmbedDim, layout.words * 8 == headEmbedDim
+        else { return }
+        for (start, count) in zip(tables.headOffsets, tables.headVocabSizes) {
+            guard start >= 0, count > 0, start <= end, count <= end - start else { return }
+        }
+        let ranges = Qwen4ExpPLEGroupedGather.partition(
+            shards: shards.count, groups: Qwen4ExpPLEGroupedGather.maxGroups)
+        let starts = ranges.map { shardOffsets[$0.lowerBound] } + [end]
+        // Drop old operand references before replacing contiguous groups.
+        // A failed grouping or numerical check leaves ordinary bindings usable.
+        self.layout = nil
+        bound = []
+        windowOperandPrefixes = []
+        scaledChecked = false
+        guard let groups = consolidate(shards),
+            bindings(shards) != nil, self.layout == layout,
+            let inputs = Self.fusedOperands(groups)
+        else { return }
+        let candidate = Qwen4ExpPLEGroupedGather.Lookup(
+            operands: inputs, starts: starts, scale: scale, tables: tables, layout: layout)
+        if candidate.check(self, shards: shards) { historyLookup = candidate }
+    }
+
 
     private var layout: Layout?
     private var bound: [Bound] = []
@@ -393,6 +456,7 @@ final class Qwen4ExpPLEShardGather {
         }
         let tokens = shards.map(Token.init)
         if declined == tokens { return nil }
+        historyLookup = nil
         scaledChecked = false
         layout = nil
         bound = []

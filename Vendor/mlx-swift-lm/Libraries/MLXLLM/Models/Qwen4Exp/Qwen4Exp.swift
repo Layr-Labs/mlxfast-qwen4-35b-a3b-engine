@@ -800,6 +800,15 @@ final class Qwen4ExpGatedResidual: Module {
             }, norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight)
     }
 
+    /// `qwen4_moe` only: the load-time self-check of `hcFast` (80 per-layer
+    /// mixers with `block_inject_weight`; final mixer stays on baseline path).
+    func preCheckHCFast() -> (checked: Int, failed: Int) {
+        guard Qwen4ExpHCFused.fastEnabled, hcFold, let blockInjectWeight else { return (0, 0) }
+        return Qwen4ExpHCFused.preCheckFast(
+            norm: hcNorm, down: inputMixWeightDown, up: inputMixWeightUp,
+            injection: blockInjectWeight, hcCount: hcCount, hiddenSize: hiddenSize)
+    }
+
     /// `hcFoldRPT8` only: the load-time self-checks of the folded launch at 8
     /// down rows (`Qwen4ExpHCFoldRPT8.preCheck`). Returns (probes checked,
     /// failed).
@@ -2414,6 +2423,13 @@ final class Qwen4ExpDecoderLayer: Module {
         return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
+    /// The one-layer assistant caches the entire attention window. Only
+    /// the requested row feeds the next proposal after that cache update.
+    enum DraftOutput {
+        case last
+        case selected(MLXArray)
+    }
+
     func cbv2Forward(
         _ x: MLXArray,
         inputIds: MLXArray,
@@ -2421,14 +2437,16 @@ final class Qwen4ExpDecoderLayer: Module {
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        draftOutput: DraftOutput? = nil
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         let output = cbv2ForwardDeferred(
             .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
             attentionCache: attentionCache, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            draftOutput: draftOutput)
         let out = materialize(output)
         Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
@@ -2465,7 +2483,8 @@ final class Qwen4ExpDecoderLayer: Module {
         positionIds: MLXArray?,
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
-        decodePLE: Bool = false
+        decodePLE: Bool = false,
+        draftOutput: DraftOutput? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2566,6 +2585,23 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
+        if let draftOutput {
+            // Keep the complete QSA write and every sidecar. After injection
+            // the remaining operations are token local in this terminal layer.
+            precondition(!isLinear && ple == nil && !captureRecurrentWindow)
+            let all = applyHyperInjection(
+                branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            let row: MLXArray
+            switch draftOutput {
+            case .last:
+                row = all[0..., (all.dim(1) - 1)..., 0...]
+            case .selected(let index):
+                row = take(all, index, axis: 1)
+            }
+            let (mixed, hyper, injection) = mlpHyperConnection(row)
+            let branch = P.stage("moe") { routedMLP(mixed) }
+            return .pending(branch: branch, hyper: hyper, injection: injection)
+        }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
         let mlpInject: MLXArray
@@ -3130,8 +3166,44 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareGDNDeferredSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        prepareHCFastSelfChecks()
+        prepareRouterGEMVSelfChecks()
+        prepareMoEFastSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+    }
+
+    func prepareHCFastSelfChecks() {
+        guard let mixer = model.layers.first?.attnHyperConnection else { return }
+        let result = mixer.preCheckHCFast()
+        guard result.checked > 0 else { return }
+        let msg =
+            "[mlxfast-hc] load-time self-check: \(result.checked) probes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) failed\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
+    func prepareMoEFastSelfChecks() {
+        guard let mlp = model.layers.first?.mlp else { return }
+        let result = Qwen4ExpMoEDecodeFolds.preCheckFast(
+            gate: mlp.sharedExpert.gateProj, up: mlp.sharedExpert.upProj,
+            sharedGate: mlp.sharedExpertGate, sharedDown: mlp.sharedExpert.downProj,
+            switchMLP: mlp.switchMLP)
+        guard result.checked > 0 else { return }
+        let msg =
+            "[mlxfast-moe] load-time self-check: \(result.checked) probes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) failed\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
+    func prepareRouterGEMVSelfChecks() {
+        guard let gate = model.layers.first?.mlp.gate else { return }
+        let result = Qwen4ExpRouterGEMV.preCheck(gate)
+        guard result.checked > 0 else { return }
+        let msg =
+            "[mlxfast-router] load-time self-check: \(result.checked) probes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) failed\n"
+        FileHandle.standardError.write(Data(msg.utf8))
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one
