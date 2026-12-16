@@ -328,7 +328,83 @@ final class CBv2MTPRoundDriver {
     /// Qwen acceptance is request-owned; raw nonchained wall cost is shared
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
+    private var adaptiveFixedCeiling: [CBv2RequestID: CBv2MTPAdaptiveFixedCeilingState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
+
+    /// `DARKBLOOM_CBV2_MTP_ADAPTIVE_FIXED=1/true/yes/on` enables opt-in adaptive
+    /// per-request depth selection within a fixed-depth ceiling (`1...fixedDepth`)
+    /// for single-stream request-stateful MTP decoding (off by default so it does
+    /// not double-clamp alongside per-round confidence width gating). Read once;
+    /// target verification and committed tokens are unchanged.
+    static let envAdaptiveFixedCeiling: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ADAPTIVE_FIXED"]
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+    var adaptiveFixedCeilingEnabled = CBv2MTPRoundDriver.envAdaptiveFixedCeiling
+
+    struct CBv2MTPAdaptiveFixedCeilingState: Equatable {
+        static let priorAlpha = 1.5
+        static let priorBeta = 0.3
+        static let hysteresis = 0.02
+        /// Relative round cost for k = 1, 2, 3 (index k - 1).
+        /// k = 1 runs zero chained draft steps (prefold supplies draft 1) + T=2 verify.
+        static let costRatios: [Double] = [1.00, 1.176, 1.353]
+
+        private(set) var succ: [Double] = [priorAlpha, priorAlpha, priorAlpha]
+        private(set) var fail: [Double] = [priorBeta, priorBeta, priorBeta]
+        private(set) var currentDepth: Int? = nil
+
+        mutating func selectDepth(cap: Int, mutate: Bool) -> Int {
+            let clampedCap = min(max(cap, 1), Self.costRatios.count)
+            var reach = 1.0
+            var expected = 1.0
+            var values = [Double](repeating: 0, count: clampedCap)
+            var bestK = 1
+            var bestVal = -Double.infinity
+            for d in 1 ... clampedCap {
+                let p = succ[d - 1] / (succ[d - 1] + fail[d - 1])
+                reach *= p
+                expected += reach
+                let val = expected / Self.costRatios[d - 1]
+                values[d - 1] = val
+                if val > bestVal {
+                    bestVal = val
+                    bestK = d
+                }
+            }
+            let current = min(currentDepth ?? clampedCap, clampedCap)
+            let chosen: Int
+            if bestK != current, values[bestK - 1] > values[current - 1] * (1.0 + Self.hysteresis) {
+                chosen = bestK
+            } else {
+                chosen = current
+            }
+            if mutate { currentDepth = chosen }
+            return chosen
+        }
+
+        mutating func observe(
+            draftedDepth: Int,
+            acceptedDepth: Int,
+            rejectionObserved: Bool,
+            endedByTruncation: Bool
+        ) {
+            let drafted = min(max(draftedDepth, 0), succ.count)
+            let accepted = min(max(acceptedDepth, 0), drafted)
+            for pos in 0 ..< accepted {
+                succ[pos] += 1.0
+            }
+            if rejectionObserved, accepted < drafted {
+                fail[accepted] += 1.0
+            } else if !rejectionObserved, !endedByTruncation,
+                drafted > 0, accepted == drafted, drafted < succ.count
+            {
+                succ[drafted] += 0.5
+            }
+        }
+    }
 
     /// `DARKBLOOM_CBV2_MTP_COLD_REFRESH=0/false/no/off` turns the cold-outlier
     /// refresh off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); on for
@@ -984,6 +1060,36 @@ final class CBv2MTPRoundDriver {
             && usesRequestStatefulDrafter && config.fixedDraftTokens == nil
     }
 
+    var usesAdaptiveFixedCeiling: Bool {
+        adaptiveFixedCeilingEnabled
+            && usesRequestStatefulDrafter
+            && (config.fixedDraftTokens ?? 0) >= 2
+            && config.maxDraftTokens >= 2
+    }
+
+    func adaptiveFixedCeilingDepth(
+        for id: CBv2RequestID,
+        offeredDepth: Int,
+        remainingTokens: Int,
+        verificationLimit: Int,
+        mutate: Bool
+    ) -> Int {
+        guard usesAdaptiveFixedCeiling, offeredDepth >= 2, remainingTokens > 1,
+            verificationLimit > 0
+        else {
+            return min(max(offeredDepth, 0), config.maxDraftTokens)
+        }
+        let cap = min(offeredDepth, min(remainingTokens - 1, verificationLimit))
+        guard cap >= 1 else { return 0 }
+        if let copied = copiedDraftDepth(for: id, limit: cap) {
+            return copied
+        }
+        var state = adaptiveFixedCeiling[id] ?? CBv2MTPAdaptiveFixedCeilingState()
+        let selected = state.selectDepth(cap: cap, mutate: mutate)
+        if mutate { adaptiveFixedCeiling[id] = state }
+        return selected
+    }
+
     var shouldApplyMarginalPolicyToPlan: Bool {
         usesMarginalPolicy && !planDecision.isExploration
     }
@@ -1212,15 +1318,25 @@ final class CBv2MTPRoundDriver {
         rejectionObserved: Bool,
         endedByTruncation: Bool
     ) {
-        guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else { return }
-        var state = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
-        state.observe(
-            draftedDepth: draftedDepth,
-            acceptedDepth: acceptedDepth,
-            rejectionObserved: rejectionObserved,
-            endedByTruncation: endedByTruncation,
-            optimismLimit: drafter.fullAcceptanceOptimismLimit)
-        requestAcceptance[id] = state
+        guard usesRequestStatefulDrafter else { return }
+        if config.fixedDraftTokens == nil {
+            var state = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
+            state.observe(
+                draftedDepth: draftedDepth,
+                acceptedDepth: acceptedDepth,
+                rejectionObserved: rejectionObserved,
+                endedByTruncation: endedByTruncation,
+                optimismLimit: drafter.fullAcceptanceOptimismLimit)
+            requestAcceptance[id] = state
+        } else if usesAdaptiveFixedCeiling {
+            var state = adaptiveFixedCeiling[id] ?? CBv2MTPAdaptiveFixedCeilingState()
+            state.observe(
+                draftedDepth: draftedDepth,
+                acceptedDepth: acceptedDepth,
+                rejectionObserved: rejectionObserved,
+                endedByTruncation: endedByTruncation)
+            adaptiveFixedCeiling[id] = state
+        }
     }
 
     func pendingHistoryCarry(for id: CBv2RequestID) -> CBv2MTPCarry? {
@@ -1297,6 +1413,7 @@ final class CBv2MTPRoundDriver {
         releaseAssistantState(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        adaptiveFixedCeiling.removeValue(forKey: id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1310,6 +1427,7 @@ final class CBv2MTPRoundDriver {
         seedMarks.remove(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        adaptiveFixedCeiling.removeValue(forKey: id)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1355,10 +1473,12 @@ final class CBv2MTPRoundDriver {
         seedMarks.removeAll(keepingCapacity: false)
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
+        adaptiveFixedCeiling.removeAll(keepingCapacity: false)
     }
 
     var requestStateCountForTesting: Int {
         carries.count + assistantStates.count + requestAcceptance.count
+            + adaptiveFixedCeiling.count
             + roundMarks.count + seedMarks.count + pendingSeedCosts.count
     }
 
