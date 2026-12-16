@@ -8,6 +8,43 @@
 import Foundation
 import MLX
 
+/// Deferred dense-context QSA indexer input chunk recorded while the sequence
+/// stays within the dense token budget (`offset + length <= tokenBudget`).
+/// Materialized identically via `updateIndexer` only if the sequence later
+/// crosses into sparse QSA attention.
+public struct CBv2Qwen4DeferredIndexChunk {
+    public let offset: Int
+    public var length: Int
+    public let hidden: MLXArray
+    public let positionIds: MLXArray?
+
+    public init(offset: Int, length: Int, hidden: MLXArray, positionIds: MLXArray?) {
+        self.offset = offset
+        self.length = length
+        self.hidden = hidden
+        self.positionIds = positionIds
+    }
+}
+
+public enum CBv2Qwen4DeferredIndexList {
+    public static func trim(_ chunks: inout [CBv2Qwen4DeferredIndexChunk], to tokenCount: Int) {
+        if tokenCount <= 0 {
+            chunks.removeAll(keepingCapacity: false)
+            return
+        }
+        while let last = chunks.last {
+            if last.offset >= tokenCount {
+                chunks.removeLast()
+            } else if last.offset + last.length > tokenCount {
+                chunks[chunks.count - 1].length = tokenCount - last.offset
+                break
+            } else {
+                break
+            }
+        }
+    }
+}
+
 /// Write K/V and keep the QSA indexer side-state without paying leftover
 /// dense SDPA. One request per view; experimental multirow models obtain
 /// independent views through `CBv2Qwen4BatchScopeProviding`.
@@ -38,6 +75,8 @@ public protocol CBv2Qwen4GatheredCache: AnyObject {
     /// Completed pooled QSA index-key blocks (Fusion `pooled_indexer_keys`).
     var qwen4PooledIndexKeys: MLXArray? { get set }
     var qwen4PooledIndexBlocks: Int { get set }
+    /// Dense-context deferred indexer chunks not yet projected into `qwen4IndexKeys`.
+    var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] { get set }
 
     func clearQwen4IndexerState()
 }
@@ -48,6 +87,10 @@ extension CBv2Qwen4GatheredCache {
         !qwen4HasWriteFault
     }
     public func qwen4RefuseWindow(_ reason: String) -> Bool { false }
+    public var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] {
+        get { [] }
+        set {}
+    }
 
     public func clearQwen4IndexerState() {
         qwen4IndexKeys = nil
@@ -55,6 +98,7 @@ extension CBv2Qwen4GatheredCache {
         qwen4IndexPositionIds = nil
         qwen4PooledIndexKeys = nil
         qwen4PooledIndexBlocks = 0
+        qwen4DeferredIndexChunks.removeAll(keepingCapacity: false)
     }
 }
 
@@ -70,6 +114,14 @@ public protocol CBv2Qwen4IndexerRow: CBv2SequenceKV {
     var qwen4IndexPositionIds: MLXArray? { get set }
     var qwen4PooledIndexKeys: MLXArray? { get set }
     var qwen4PooledIndexBlocks: Int { get set }
+    var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] { get set }
+}
+
+extension CBv2Qwen4IndexerRow {
+    public var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] {
+        get { [] }
+        set {}
+    }
 }
 
 public enum CBv2Qwen4IndexerSnapshotError: Error, Equatable {
@@ -128,6 +180,11 @@ extension CBv2Qwen4IndexerRow {
             qwen4IndexPositionIds = nil
             qwen4PooledIndexKeys = nil
             qwen4PooledIndexBlocks = 0
+            qwen4DeferredIndexChunks.removeAll(keepingCapacity: false)
+            return
+        }
+        if qwen4IndexKeys == nil, !qwen4DeferredIndexChunks.isEmpty {
+            CBv2Qwen4DeferredIndexList.trim(&qwen4DeferredIndexChunks, to: tokenCount)
             return
         }
         guard
@@ -293,10 +350,17 @@ public enum CBv2Qwen4IndexerBind: Sendable {
         row.qwen4IndexPositionIds = cache.qwen4IndexPositionIds
         row.qwen4PooledIndexKeys = cache.qwen4PooledIndexKeys
         row.qwen4PooledIndexBlocks = cache.qwen4PooledIndexBlocks
+        var deferred = cache.qwen4DeferredIndexChunks
+        if !deferred.isEmpty {
+            CBv2Qwen4DeferredIndexList.trim(&deferred, to: row.absoluteOffset)
+        }
+        row.qwen4DeferredIndexChunks = deferred
     }
 
     public static func restore(_ cache: CBv2Qwen4GatheredCache, from row: CBv2SequenceKV) -> Bool {
-        guard let row = row as? CBv2Qwen4IndexerRow, row.qwen4IndexKeys != nil else {
+        guard let row = row as? CBv2Qwen4IndexerRow,
+            row.qwen4IndexKeys != nil || !row.qwen4DeferredIndexChunks.isEmpty
+        else {
             return false
         }
         cache.qwen4IndexKeys = row.qwen4IndexKeys
@@ -304,6 +368,7 @@ public enum CBv2Qwen4IndexerBind: Sendable {
         cache.qwen4IndexPositionIds = row.qwen4IndexPositionIds
         cache.qwen4PooledIndexKeys = row.qwen4PooledIndexKeys
         cache.qwen4PooledIndexBlocks = row.qwen4PooledIndexBlocks
+        cache.qwen4DeferredIndexChunks = row.qwen4DeferredIndexChunks
         return true
     }
 }

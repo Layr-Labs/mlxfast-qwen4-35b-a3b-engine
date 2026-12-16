@@ -429,6 +429,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     public var qwen4IndexPositionIds: MLXArray?
     public var qwen4PooledIndexKeys: MLXArray?
     public var qwen4PooledIndexBlocks: Int = 0
+    public var qwen4DeferredIndexChunks: [CBv2Qwen4DeferredIndexChunk] = []
     /// Set only by Qwen4 call sites (`DARKBLOOM_QWEN4_ASYNC_INDEXER_RELEASE`):
     /// `clearQwen4IndexerState` drops the released arrays on
     /// `CBv2Qwen4IndexerRelease`'s queue. False: the protocol default's behaviour.
@@ -3757,14 +3758,20 @@ extension PagedLayerCache {
             qwen4IndexPositionIds = nil
             qwen4PooledIndexKeys = nil
             qwen4PooledIndexBlocks = 0
+            qwen4DeferredIndexChunks.removeAll(keepingCapacity: false)
             return
         }
-        let held = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap { $0 }
+        var held = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap { $0 }
+        for chunk in qwen4DeferredIndexChunks {
+            held.append(chunk.hidden)
+            if let pos = chunk.positionIds { held.append(pos) }
+        }
         qwen4IndexKeys = nil
         qwen4IndexTokenCount = nil
         qwen4IndexPositionIds = nil
         qwen4PooledIndexKeys = nil
         qwen4PooledIndexBlocks = 0
+        qwen4DeferredIndexChunks.removeAll(keepingCapacity: false)
         if !held.isEmpty { CBv2Qwen4IndexerRelease.hand(held) }
     }
 }

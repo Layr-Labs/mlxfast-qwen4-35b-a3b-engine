@@ -82,8 +82,6 @@ enum Qwen4ExpSparseMoePrefill {
         return banks
     }
 
-    /// Bank arrays read from the validated modules, re-checking the cheap
-    /// properties each call (the module walk above runs once per block).
     private static func bankArrays(_ gateUp: QuantizedSwitchLinear, _ down: QuantizedSwitchLinear)
         -> (gateUp: Bank, down: Bank)?
     {
@@ -292,12 +290,9 @@ enum Qwen4ExpSparseMoePrefill {
 }
 
 /// The row-mapped route sort's integer tail in one launch: from `order =
-/// argSort(flat)` it writes the sorted expert ids `flat[order]`, the inverse
-/// permutation (the scatter `inverse[order[i]] = i`, which equals
-/// `argSort(order)` because `order` is a permutation) and each sorted row's
-/// token row `order / topK`. Integer copies and one integer division only, so
-/// the results equal the four launches it replaces. Kill:
-/// DARKBLOOM_QWEN4_MOE_SORT_TAIL=0.
+/// argSort(flat)` writes sorted expert ids `flat[order]`, inverse permutation
+/// `inverse[order[i]] = i`, and token row map `order / topK`.
+/// Kill switch: `DARKBLOOM_QWEN4_MOE_SORT_TAIL=0`.
 enum Qwen4ExpMoESortTail {
     static let envFlag = "DARKBLOOM_QWEN4_MOE_SORT_TAIL"
     static let enabled: Bool = {
@@ -320,6 +315,14 @@ enum Qwen4ExpMoESortTail {
             outputShapes: [[n], [n], [n]],
             outputDTypes: [.uint32, .uint32, .uint32])
         return (out[0], out[1], out[2])
+    }
+
+    static func warmUp() {
+        guard enabled else { return }
+        let probe = MLXArray([UInt32(0), UInt32(1), UInt32(2), UInt32(3), UInt32(4), UInt32(5), UInt32(6), UInt32(7)])
+        if let out = apply(flat: probe, order: probe, topK: 8) {
+            eval(out.ids, out.inverse, out.rowMap)
+        }
     }
 
     private static let kernel = MLXFast.metalKernel(

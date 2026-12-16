@@ -422,6 +422,9 @@ enum Qwen4ExpQSAQKKernel {
     /// explicit `fma` (1) or with contraction off (0).
     @TaskLocal static var contractOverride: Int?
 
+    /// Rows of one QSA QK norm+RoPE call the launch serves (including T=512 prefill: 512 * 18 = 9,216).
+    static let maxRows = 16_384
+
     /// `q [B, L, HQ, D]`, `k [B, L, HK, D]` (projection views), `offsets
     /// [B]` or `[1]` integer rope offsets; nil where not covered.
     static func apply(
