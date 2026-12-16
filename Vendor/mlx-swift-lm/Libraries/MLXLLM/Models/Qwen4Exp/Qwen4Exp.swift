@@ -1121,6 +1121,57 @@ final class Qwen4ExpAttention: Module {
     /// `qwen4_moe`: the q / k / v / indexer projection fold's 3 ... 8-row
     /// calls opt into the multi-projection tile (`DARKBLOOM_QWEN4_QSA_TILE`).
     let tileProjectionFold: Bool
+    /// `DARKBLOOM_QWEN4_PREFILL_STRIDED_GATE`: on prefill (`L > 1`) where the
+    /// dense SDPA output would otherwise be copied into a contiguous `[B, L, H*D]`
+    /// buffer and immediately reshaped back for `sigmoidGate`, pass the
+    /// transposed strided view directly into `Qwen35DecodeFusions.sigmoidGate`.
+    /// Unset/`1`: on (after load-time bit-exact check); `0/false/no/off`: copy first.
+    static let prefillStridedGateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_STRIDED_GATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    private static let prefillStridedGateLock = NSLock()
+    nonisolated(unsafe) private static var prefillStridedGateVerifiedDTypes: Set<DType> = []
+
+    static func isPrefillStridedGateVerified(dtype: DType) -> Bool {
+        prefillStridedGateLock.withLock { prefillStridedGateVerifiedDTypes.contains(dtype) }
+    }
+
+    static func preCheckPrefillStridedGate(heads: Int = 32, headDim: Int = 256) {
+        guard prefillStridedGateEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        let dtypes: [DType] = [.bfloat16, .float16]
+        var verified: Set<DType> = []
+        var failed = 0
+        for dtype in dtypes {
+            let B = 1, L = 16
+            let attended = (MLXRandom.normal([B, heads, L, headDim], key: MLXRandom.key(9_201))
+                * Float(0.5)).asType(dtype)
+            let gate = (MLXRandom.normal([B, L, heads, headDim], key: MLXRandom.key(9_202))
+                * Float(0.5)).asType(dtype)
+            let want = Qwen35DecodeFusions.sigmoidGate(
+                attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).reshaped(B, L, heads, headDim),
+                gate
+            ).reshaped(B, L, -1)
+            let got = Qwen35DecodeFusions.sigmoidGate(
+                attended.transposed(0, 2, 1, 3),
+                gate
+            ).reshaped(B, L, -1)
+            eval(want, got)
+            let mismatches = notEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
+                .asType(.int32).sum().item(Int.self)
+            if mismatches == 0 {
+                verified.insert(dtype)
+            } else {
+                failed += 1
+            }
+        }
+        prefillStridedGateLock.withLock { prefillStridedGateVerifiedDTypes = verified }
+        let msg =
+            "[qsa-strided-gate] self-check \(failed == 0 ? "ok" : "failed"): \(dtypes.count) dtypes, \(verified.count) ok, \(failed) mismatched\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
     // Written only during model preparation. Each attention bank must pass.
     private var tile3Verified = false
 
@@ -2011,6 +2062,16 @@ final class Qwen4ExpAttention: Module {
                         ?? cache.updateAndAttend(
                             queries: queries, keys: keys, values: values,
                             scale: scale, sinks: nil)
+                    if L > 1,
+                        Self.prefillStridedGateEnabled,
+                        Self.isPrefillStridedGateVerified(dtype: attended.dtype),
+                        attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
+                    {
+                        let gatedOut = Qwen35DecodeFusions.sigmoidGate(
+                            attended.transposed(0, 2, 1, 3), fusedGate
+                        ).reshaped(B, L, -1)
+                        return (gatedOut, true)
+                    }
                     return (
                         attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false
                     )
@@ -2421,14 +2482,16 @@ final class Qwen4ExpDecoderLayer: Module {
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        assistantOutputRow: MLXArray? = nil
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         let output = cbv2ForwardDeferred(
             .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
             attentionCache: attentionCache, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            assistantOutputRow: assistantOutputRow)
         let out = materialize(output)
         Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
@@ -2465,7 +2528,8 @@ final class Qwen4ExpDecoderLayer: Module {
         positionIds: MLXArray?,
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
-        decodePLE: Bool = false
+        decodePLE: Bool = false,
+        assistantOutputRow: MLXArray? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2596,6 +2660,18 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
+        if let row = assistantOutputRow {
+            // The MTP assistant reads one row of this window: attention, KV
+            // and index sidecars above covered every row; the MoE runs on it alone.
+            precondition(
+                moeTailRows == 0 && row.ndim == 1 && row.dim(0) == 1,
+                "assistantOutputRow requires moeTailRows == 0 and a [1] index")
+            let selectedMixed = take(mlpMixed, row, axis: 1)
+            let mlpBranch = P.stage("moe") { routedMLP(selectedMixed) }
+            return .pending(
+                branch: mlpBranch, hyper: take(mlpHyper, row, axis: 1),
+                injection: take(mlpInject, row, axis: 1))
+        }
         let mlpBranch = P.stage("moe") {
             if moeTailRows > 0 {
                 return Qwen4ExpLastLayerTail.moe(mlpMixed, rows: moeTailRows) { self.routedMLP($0) }
@@ -2642,6 +2718,12 @@ final class Qwen4ExpTextModelInner: Module {
     /// `Qwen4ExpMultirow`, fixed at construction.
     let exactMultirow: Bool
     private let attentionLayerCount: Int
+    private static let targetEmbedRowsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TARGET_EMBED_ROWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    let targetRows: Qwen4ExpEmbedRows? = targetEmbedRowsEnabled ? Qwen4ExpEmbedRows() : nil
     let batchingPolicy = Qwen4ExpBatchedQSAPolicyState()
     var currentBatchedQSAPolicy: Bool {
         let attention = layers.compactMap(\.selfAttn)
@@ -2669,7 +2751,9 @@ final class Qwen4ExpTextModelInner: Module {
     }
 
     func embedAndTile(_ inputs: MLXArray, inputEmbeddings: MLXArray? = nil) -> MLXArray {
-        let embedded = inputEmbeddings ?? embedTokens(inputs)
+        let embedded = inputEmbeddings
+            ?? (inputs.dtype == .int32 ? targetRows?.apply(embedTokens, inputs) : nil)
+            ?? embedTokens(inputs)
         return Qwen4ExpActivation.keep(
             tiled(embedded, repetitions: [1, 1, configuration.hcCount]))
     }
@@ -2940,6 +3024,17 @@ public class Qwen4ExpTextModel:
         return model.embedTokens.asLinear(hidden)
     }
 
+    /// `DARKBLOOM_QWEN4_PROMPT_LAST_MASK`: a prompt window's tail head masks
+    /// the reserved slots of the one row it returns, not of all 64 projected
+    /// rows (the mask is elementwise, so the row keeps its bits). Unset/`1`:
+    /// on; `0/off/false/no`: mask before slicing. Read once. Source: dadon,
+    /// submission d96d8c5e.
+    private static let promptLastMaskEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_LAST_MASK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Reserved special-token slots at the dtype's lowest finite value for
     /// `qwen4_moe` (`Qwen4ExpReservedTokenMask`); other heads unchanged.
     func maskReserved(_ logits: MLXArray) -> MLXArray {
@@ -3124,9 +3219,31 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             layer.ple?.prepareResidentGather()
         }
         Qwen4ExpMoEPrefillCombine.preCheck()
+        if let targetRows = model.targetRows {
+            let ok = targetRows.prepare(model.embedTokens)
+            let msg =
+                "[qwen4-target-embed] load-time self-check: \(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn {
+            Qwen4ExpAttention.preCheckPrefillStridedGate(
+                heads: attention.attentionHeads, headDim: attention.headDim)
+        }
         prepareTileSelfChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
+        if Qwen4ExpRouterGEMV.multiTokenEnabledByEnvironment {
+            var result = (checked: 0, failed: 0)
+            for layer in model.layers {
+                let bank = Qwen4ExpRouterGEMV.preCheck(layer.mlp.gate)
+                result.checked += bank.checked
+                result.failed += bank.failed
+            }
+            if result.checked > 0 {
+                let msg = "[router-mt] checked=\(result.checked) failed=\(result.failed)\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
+        }
         prepareGDNDeferredSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
@@ -3538,7 +3655,17 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                 width: inputs.dim(1), batch: inputs.dim(0)),
             decodePLE: inputs.dim(1) == 1 && inputEmbedding == nil)
-        let logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        let logits: MLXArray
+        if Self.promptLastMaskEnabled, Qwen4ExpPromptTailHead.enabledInProcess,
+            hidden.ndim == 3, hidden.dim(1) > Qwen4ExpPromptTailHead.rows,
+            CBv2CertifiedTokenRequest.current == nil, Qwen4ExpStageRepeat.spec == nil,
+            P.dumpDirectory == nil
+        {
+            logits = maskReserved(
+                Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
+        } else {
+            logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        }
         P.endDump(logits: logits)
         // A greedy decode step's tokens and non-finite flags from these
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.

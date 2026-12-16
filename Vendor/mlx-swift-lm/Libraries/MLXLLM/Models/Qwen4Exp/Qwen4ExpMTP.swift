@@ -138,7 +138,8 @@ final class Qwen4ExpMTPModule: Module {
         hidden: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
-        cache: [any CBv2AttendingLayerCache]
+        cache: [any CBv2AttendingLayerCache],
+        assistantOutputRow: MLXArray? = nil
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
@@ -148,6 +149,20 @@ final class Qwen4ExpMTPModule: Module {
                 hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        if let row = assistantOutputRow {
+            // `[1, 1, W]`: the selected row only (`selectedOutputRowEnabled`).
+            precondition(
+                layers.count == 1 && residual.ndim == 3 && residual.dim(0) == 1,
+                "assistantOutputRow requires a single-layer B=1 assistant forward")
+            return layers[0].cbv2Forward(
+                residual,
+                inputIds: nextTokenIds,
+                modelLayerIndex: 0,
+                attentionCache: cache[0],
+                recurrentState: [],
+                positionIds: nil,
+                assistantOutputRow: row)
+        }
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
                 residual,
@@ -326,6 +341,27 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         return target.maskReserved(target.lmHead!(mixed))
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_SELECTED_OUTPUT_ROW`: the one-layer assistant's
+    /// routed MoE runs on the single row its caller reads (prefold windows:
+    /// the accepted row; single-chunk priming: the last row), not the whole
+    /// window. Attention and its caches still cover every row. Drafts only.
+    /// Unset/`1`: on; `0/off/false/no`: MoE on the whole window. Read once.
+    /// Source: dadon, submission d96d8c5e.
+    static let selectedOutputRowEnabled: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_SELECTED_OUTPUT_ROW"])
+        ?? true
+
+    private func canSelectAssistantOutputRow(hidden: MLXArray) -> Bool {
+        Self.selectedOutputRowEnabled
+            && mtp.layers.count == 1
+            && hidden.ndim == 3
+            && hidden.dim(0) == 1
+            && hidden.dim(1) > 1
+            && Qwen4ExpDecodeProfile.dumpDirectory == nil
+            && Qwen4ExpStageRepeat.spec == nil
+    }
+
     func moduleForwardLast(
         hidden: MLXArray,
         tokens: MLXArray,
@@ -335,7 +371,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
-            cache: attendingCaches(cache))
+            cache: attendingCaches(cache),
+            assistantOutputRow: canSelectAssistantOutputRow(hidden: hidden)
+                ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil)
         let lastResidual =
             residual.dim(1) == 1
             ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
@@ -2945,9 +2983,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // An invalidated target column (non-finite logits) fails the step;
         // keep its embedding lookup in range regardless.
         let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
-        let allResidual = mtp.forwardResidual(
-            hidden: targetHidden, nextTokenIds: tokens,
-            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches))
+        // The accepted row's index depends on the tokens alone, so it is
+        // known ahead of the assistant's MoE (`selectedOutputRowEnabled`).
         let accepted: MLXArray
         if width == 1 {
             accepted = MLXArray([Int32(0)])
@@ -2956,7 +2993,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 .asType(.int32)
             accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
         }
-        let residual = take(allResidual, accepted, axis: 1)
+        let selectsRow = width > 1 && canSelectAssistantOutputRow(hidden: targetHidden)
+        let allResidual = mtp.forwardResidual(
+            hidden: targetHidden, nextTokenIds: tokens,
+            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
+            assistantOutputRow: selectsRow ? accepted : nil)
+        let residual = selectsRow ? allResidual : take(allResidual, accepted, axis: 1)
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(residual)
         }
