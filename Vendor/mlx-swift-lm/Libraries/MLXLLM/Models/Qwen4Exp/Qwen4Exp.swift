@@ -3261,6 +3261,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
+        prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         prepareRouterGEMVSelfChecks()
@@ -3375,6 +3376,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let result = Qwen4ExpAffineQMM.preCheckTiles(lmHead)
             checked += result.checked
             failed += result.failed
+            Qwen4ExpHeadXP.preCheck(lmHead)
         }
         Qwen4ExpTileQMV.logLoad(
             checked: checked, failed: failed,

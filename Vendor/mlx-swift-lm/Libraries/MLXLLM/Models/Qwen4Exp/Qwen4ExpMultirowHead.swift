@@ -86,7 +86,10 @@ enum Qwen4ExpMultirowHead {
     static func logits(
         _ lmHead: Linear, _ hidden: MLXArray, multiToken: Bool, tile: Bool = tileEnabledInProcess
     ) -> MLXArray {
-        Qwen4ExpAffineQMM.apply(
+        if multiToken, tile, let fast = Qwen4ExpHeadXP.apply(lmHead, hidden) {
+            return fast
+        }
+        return Qwen4ExpAffineQMM.apply(
             lmHead, hidden, multiToken: multiToken ? true : nil,
             multiTokenRows: multiToken ? rowsPerSimdgroup : nil,
             tile: multiToken && tile ? true : nil)
