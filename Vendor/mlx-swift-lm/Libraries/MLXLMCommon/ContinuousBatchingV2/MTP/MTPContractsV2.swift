@@ -522,6 +522,11 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// True when the drafter's most recent `draftStep` on `state` was a pure
+    /// host-side copy after the first draft step (no assistant forward and no
+    /// cache mutation), so an intermediate early `asyncEval` is redundant.
+    /// Default false.
+    func lastDraftStepWasPureCopy(_ state: any CBv2MTPRequestState) -> Bool
     /// Opt in to poll a round's acceptance packet until its work finishes
     /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
     /// of parking the engine thread in the event wait, so finalize starts as
@@ -621,6 +626,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func lastDraftStepWasPureCopy(_ state: any CBv2MTPRequestState) -> Bool { false }
     public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,

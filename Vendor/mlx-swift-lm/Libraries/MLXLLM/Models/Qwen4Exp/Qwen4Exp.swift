@@ -2421,14 +2421,16 @@ final class Qwen4ExpDecoderLayer: Module {
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        assistantOutputRow: MLXArray? = nil
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         let output = cbv2ForwardDeferred(
             .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
             attentionCache: attentionCache, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            assistantOutputRow: assistantOutputRow)
         let out = materialize(output)
         Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
@@ -2465,7 +2467,8 @@ final class Qwen4ExpDecoderLayer: Module {
         positionIds: MLXArray?,
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
-        decodePLE: Bool = false
+        decodePLE: Bool = false,
+        assistantOutputRow: MLXArray? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2596,6 +2599,19 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
+        if let row = assistantOutputRow {
+            precondition(
+                moeTailRows == 0 && row.ndim == 1 && row.dim(0) == 1,
+                "assistantOutputRow requires moeTailRows == 0 and a [1] index")
+            let selectedMixed = take(mlpMixed, row, axis: 1)
+            let selectedHyper = take(mlpHyper, row, axis: 1)
+            let selectedInject = take(mlpInject, row, axis: 1)
+            let mlpBranch = P.stage("moe") {
+                routedMLP(selectedMixed)
+            }
+            P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
+            return .pending(branch: mlpBranch, hyper: selectedHyper, injection: selectedInject)
+        }
         let mlpBranch = P.stage("moe") {
             if moeTailRows > 0 {
                 return Qwen4ExpLastLayerTail.moe(mlpMixed, rows: moeTailRows) { self.routedMLP($0) }
@@ -2939,6 +2955,16 @@ public class Qwen4ExpTextModel:
         }
         return model.embedTokens.asLinear(hidden)
     }
+
+    /// `DARKBLOOM_QWEN4_PROMPT_LAST_MASK`: apply reserved-token masking only
+    /// after `Qwen4ExpPromptTailHead` slices out the last prompt row instead
+    /// of masking all 64 projected rows. Unset/`1`: on; `0/off/false/no`: mask
+    /// before slicing. Read once.
+    private static let promptLastMaskEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_LAST_MASK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 
     /// Reserved special-token slots at the dtype's lowest finite value for
     /// `qwen4_moe` (`Qwen4ExpReservedTokenMask`); other heads unchanged.
@@ -3538,7 +3564,19 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                 width: inputs.dim(1), batch: inputs.dim(0)),
             decodePLE: inputs.dim(1) == 1 && inputEmbedding == nil)
-        let logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        let logits: MLXArray
+        if Self.promptLastMaskEnabled,
+            Qwen4ExpPromptTailHead.enabledInProcess,
+            hidden.ndim == 3, hidden.dim(1) > Qwen4ExpPromptTailHead.rows,
+            CBv2CertifiedTokenRequest.current == nil,
+            Qwen4ExpStageRepeat.spec == nil,
+            P.dumpDirectory == nil
+        {
+            logits = maskReserved(
+                Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
+        } else {
+            logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        }
         P.endDump(logits: logits)
         // A greedy decode step's tokens and non-finite flags from these
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.
