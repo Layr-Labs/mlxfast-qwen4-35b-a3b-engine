@@ -279,6 +279,7 @@ extension EngineLoopV2 {
                 let output: (logits: MLXArray, lastHidden: MLXArray)
                 var recurrentArrays: [MLXArray] = []
                 if let recurrentModel {
+                    flushDeferredRecurrentCommits()
                     let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
                         guard let state = recurrentStates[row.rec.id] else {
                             preconditionFailure(
@@ -410,6 +411,7 @@ extension EngineLoopV2 {
                 // recurrent layer. Finalize commits the accepted position
                 // (device-side slice) or rolls the transaction back — no
                 // repair forward on either path.
+                flushDeferredRecurrentCommits()
                 let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
                     guard let state = recurrentStates[row.rec.id] else {
                         preconditionFailure(
