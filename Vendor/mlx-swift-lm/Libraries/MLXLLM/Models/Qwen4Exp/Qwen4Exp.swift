@@ -439,6 +439,10 @@ final class Qwen4ExpRMSNorm: Module {
         {
             return y
         }
+        // 8,192-wide rows (`Qwen4ExpWideRMSNorm`, self-checked at load).
+        if groupSize == nil, let y = Qwen4ExpWideRMSNorm.apply(x, weight: weight, eps: eps) {
+            return y
+        }
         return expression(x)
     }
 
@@ -2269,6 +2273,20 @@ final class Qwen4ExpAttention: Module {
     }
 }
 
+/// Fuses reserved-token masking, non-finite detection, and exact top-two
+/// extraction into one single-pass Metal reduction during fast rectangular MTP
+/// verification, and (with `Qwen4ExpVerifyHeadFused`) into the target head's own
+/// launch. Source: benbuschmann, submission 547322bc. Kill switch:
+/// `DARKBLOOM_QWEN4_FUSED_VERIFY_TOPTWO=0` (the head: `DARKBLOOM_QWEN4_VERIFY_HEAD_FUSED=0`).
+enum Qwen4ExpFusedVerifyTopTwo {
+    static let environmentKey = "DARKBLOOM_QWEN4_FUSED_VERIFY_TOPTWO"
+    static let enabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+}
+
 // MARK: - Decoder
 
 final class Qwen4ExpDecoderLayer: Module {
@@ -2433,12 +2451,13 @@ final class Qwen4ExpDecoderLayer: Module {
         } else {
             hiddenStates = Qwen4ExpActivation.keep(materialize(input))
             if let ple {
+                // `hiddenStates + ple(...)`; decode and verify windows add it
+                // inside the PLE tail's kernel (`Qwen4ExpPLEFusedChains`).
                 hiddenStates = P.stage("ple") {
-                    hiddenStates
-                        + ple.cbv2Forward(
-                            hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
-                            captureRecurrentWindow: captureRecurrentWindow,
-                            tieState: tiesPrefillStates)
+                    ple.cbv2Forward(
+                        hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
+                        captureRecurrentWindow: captureRecurrentWindow,
+                        tieState: tiesPrefillStates, addResidual: true)
                 }
             }
             P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
@@ -2649,7 +2668,7 @@ final class Qwen4ExpTextModelInner: Module {
         return hyperConnectionMixer.mix(hidden)
     }
 
-    func cbv2ForwardResidual(
+    func cbv2ForwardStream(
         _ inputs: MLXArray,
         inputEmbeddings: MLXArray? = nil,
         caches: [any CBv2AttendingLayerCache],
@@ -2657,7 +2676,7 @@ final class Qwen4ExpTextModelInner: Module {
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0
-    ) -> MLXArray {
+    ) -> Qwen4ExpDecoderLayer.Residual {
         // The engine's step forward (`cbv2Forward` and MTP verify enter here).
         cpuPreramp?.forwardBegan()
         defer { cpuPreramp?.forwardEnded() }
@@ -2738,8 +2757,60 @@ final class Qwen4ExpTextModelInner: Module {
                 residual = .hidden(hiddenStates)
             }
         }
-        guard let last = layers.last else { return hiddenStates }
-        return last.materialize(residual)
+        return residual
+    }
+
+    func cbv2ForwardResidual(
+        _ inputs: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        caches: [any CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray? = nil,
+        captureRecurrentWindow: Bool = false,
+        lastLayerTailRows: Int = 0
+    ) -> MLXArray {
+        materializeStream(
+            cbv2ForwardStream(
+                inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+                recurrentState: recurrentState, positionIds: positionIds,
+                captureRecurrentWindow: captureRecurrentWindow,
+                lastLayerTailRows: lastLayerTailRows))
+    }
+
+    func materializeStream(_ stream: Qwen4ExpDecoderLayer.Residual) -> MLXArray {
+        if let last = layers.last { return last.materialize(stream) }
+        guard case .hidden(let hidden) = stream else {
+            preconditionFailure("Qwen4 pending residual without a layer")
+        }
+        return hidden
+    }
+
+    /// The pre-mixer residual and the final mixer's output. The last layer's
+    /// pending injection runs inside the mixer's fused launch where
+    /// `mixFinal` applies (the same bits).
+    func cbv2ForwardResidualAndMixed(
+        _ inputs: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        caches: [any CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray? = nil,
+        captureRecurrentWindow: Bool = false,
+        lastLayerTailRows: Int = 0
+    ) -> (residual: MLXArray, mixed: MLXArray) {
+        let stream = cbv2ForwardStream(
+            inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+            recurrentState: recurrentState, positionIds: positionIds,
+            captureRecurrentWindow: captureRecurrentWindow,
+            lastLayerTailRows: lastLayerTailRows)
+        if lastLayerTailRows == 0,
+            case .pending(let branch, let hyper, let injection) = stream,
+            let fused = hyperConnectionMixer.mixFinal(
+                branch: branch, hyper: hyper, injection: injection)
+        {
+            return fused
+        }
+        let residual = materializeStream(stream)
+        return (residual, hyperConnectionMixer.mix(residual))
     }
 
     func cbv2Forward(
@@ -2751,11 +2822,19 @@ final class Qwen4ExpTextModelInner: Module {
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0
     ) -> MLXArray {
-        let residual = cbv2ForwardResidual(
+        let stream = cbv2ForwardStream(
             inputs, inputEmbeddings: inputEmbeddings, caches: caches,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows)
+        if lastLayerTailRows == 0,
+            case .pending(let branch, let hyper, let injection) = stream,
+            let fused = hyperConnectionMixer.mixFinal(
+                branch: branch, hyper: hyper, injection: injection)
+        {
+            return fused.mixed
+        }
+        let residual = materializeStream(stream)
         return Qwen4ExpDecodeProfile.stage("final_hc") {
             // The stepper's long forward reads one row: mix the kept tail only.
             if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
@@ -2799,6 +2878,9 @@ public class Qwen4ExpTextModel:
     let masksReservedTokens: Bool
     /// Verify windows score on the multi-token head (`Qwen4ExpMultirowHead`).
     let multirowHead: Bool
+    /// T2: fused verify head (top-2 + non-finite + reserved mask in the
+    /// head's epilogue; `Qwen4ExpVerifyHeadFused`).
+    let verifyHeadFused = Qwen4ExpVerifyHeadFused()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -2865,6 +2947,9 @@ public class Qwen4ExpTextModel:
         let headInput = Qwen4ExpStageRepeat.chained("head", hidden) {
             self.maskReserved(self.unmaskedHeadLogits($0))
         }
+        if Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction {
+            verifyHeadFused.stage(headInput)
+        }
         return maskReserved(unmaskedHeadLogits(headInput))
     }
 
@@ -2881,7 +2966,9 @@ public class Qwen4ExpTextModel:
     /// Reserved special-token slots at the dtype's lowest finite value for
     /// `qwen4_moe` (`Qwen4ExpReservedTokenMask`); other heads unchanged.
     func maskReserved(_ logits: MLXArray) -> MLXArray {
-        guard masksReservedTokens else { return logits }
+        guard masksReservedTokens, !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction else {
+            return logits
+        }
         return Qwen4ExpReservedTokenMask.apply(logits, mask: Qwen4ExpReservedTokenMask.sharedMask)
     }
 
@@ -3066,8 +3153,28 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareGDNDeferredSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        prepareGDNPrefillWideSelfCheck()
+        prepareMoESharedFoldSelfCheck()
+        model.hyperConnectionMixer.preCheckFinalFused()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+        prepareVerifyAndPrefillPipelines()
+    }
+
+    /// Load-time compile and bit check of the fused verify top-two reduction and
+    /// the fused verify head (`Qwen4ExpVerifyHeadFused.preCheck`: per verify
+    /// width, against the stock head), so the first timed round never compiles
+    /// or checks. A failed check keeps the stock head. Source: benbuschmann,
+    /// submission 547322bc.
+    private func prepareVerifyAndPrefillPipelines() {
+        guard Qwen4ExpFusedVerifyTopTwo.enabledInProcess else { return }
+        let probeVerify = MLXArray.zeros([1, 4, 64], dtype: .bfloat16)
+        let range = masksReservedTokens ? Qwen4ExpReservedTokenMask.reservedIDs : nil
+        let fused = cbv2TopTwoAndNonFiniteRows(probeVerify, maskReservedRange: range)
+        eval(fused.ids, fused.values, fused.nonFinite)
+        _ = verifyHeadFused.preCheck(
+            lmHead: lmHead, masksReservedTokens: masksReservedTokens,
+            multirowHead: multirowHead, reference: { self.unmaskedHeadLogits($0) })
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one
@@ -3684,11 +3791,10 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             P.endDump(logits: logits)
             return (logits, residual)
         }
-        let residual = model.cbv2ForwardResidual(
+        let (residual, mixed) = model.cbv2ForwardResidualAndMixed(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow)
-        let mixed = model.hyperConnectionMixer.mix(residual)
         let logits: MLXArray
         if masksReservedTokens,
             let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
@@ -3727,6 +3833,62 @@ extension Qwen4ExpTextModel: CBv2MTPPolicyTopTwoProviding {
         return (
             topTwo.ids.reshaped([batch, length, 2]),
             topTwo.values.reshaped([batch, length, 2])
+        )
+    }
+}
+
+extension Qwen4ExpTextModel: CBv2MTPPolicyTopTwoNonFiniteProviding {
+    public var cbv2MTPTopTwoNonFiniteAvailable: Bool {
+        Qwen4ExpFusedVerifyTopTwo.enabledInProcess
+    }
+
+    public var cbv2MTPVerifyHeadFusedAvailable: Bool {
+        masksReservedTokens && Qwen4ExpFusedVerifyTopTwo.enabledInProcess
+            && verifyHeadFused.isAvailable
+    }
+
+    public func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R {
+        guard masksReservedTokens, Qwen4ExpFusedVerifyTopTwo.enabledInProcess else {
+            return try body()
+        }
+        let fusedScope = verifyHeadFused.openScope()
+        var fusedScopeSucceeded = false
+        defer { verifyHeadFused.closeScope(fusedScope, succeeded: fusedScopeSucceeded) }
+        let result = try Qwen4ExpReservedTokenMask.$deferMaskToVerifyReduction.withValue(
+            true, operation: body)
+        fusedScopeSucceeded = true
+        return result
+    }
+
+    public func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray) {
+        precondition(logits.ndim == 3, "Qwen4 MTP policy logits must be [B,L,V]")
+        let batch = logits.dim(0)
+        let length = logits.dim(1)
+        let vocabularySize = logits.dim(2)
+        precondition(batch > 0 && length > 0 && vocabularySize >= 2)
+        let rows = batch * length
+        let reservedRange =
+            masksReservedTokens && vocabularySize == Qwen4ExpReservedTokenMask.vocabularySize
+            ? Qwen4ExpReservedTokenMask.reservedIDs
+            : nil
+        if reservedRange != nil,
+            let staged = verifyHeadFused.take(rows: rows, logitsDType: logits.dtype)
+        {
+            return (
+                staged.ids.reshaped([batch, length, 2]),
+                staged.values.reshaped([batch, length, 2]),
+                staged.nonFinite.reshaped([batch, length])
+            )
+        }
+        let fused = cbv2TopTwoAndNonFiniteRows(
+            logits.reshaped([1, rows, vocabularySize]),
+            maskReservedRange: reservedRange)
+        return (
+            fused.ids.reshaped([batch, length, 2]),
+            fused.values.reshaped([batch, length, 2]),
+            fused.nonFinite.reshaped([batch, length])
         )
     }
 }
@@ -3772,6 +3934,26 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
         _ logits: MLXArray
     ) -> (ids: MLXArray, values: MLXArray) {
         languageModel.cbv2MTPTopTwo(logits)
+    }
+}
+
+extension Qwen4ExpModel: CBv2MTPPolicyTopTwoNonFiniteProviding {
+    public var cbv2MTPTopTwoNonFiniteAvailable: Bool {
+        languageModel.cbv2MTPTopTwoNonFiniteAvailable
+    }
+
+    public var cbv2MTPVerifyHeadFusedAvailable: Bool {
+        languageModel.cbv2MTPVerifyHeadFusedAvailable
+    }
+
+    public func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R {
+        try languageModel.cbv2WithDeferredLogitsMask(body)
+    }
+
+    public func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray) {
+        languageModel.cbv2MTPTopTwoAndNonFinite(logits)
     }
 }
 
@@ -3856,5 +4038,47 @@ enum Qwen4ExpStageRepeat {
             input = chainCompiled([input, y.reshaped(-1)[0 ..< 1]])[0]
         }
         return input
+    }
+}
+
+extension Qwen4ExpTextModel {
+    /// Settles the wide-row GDN prompt kernel's self-check (a 64-position
+    /// window against the shipped kernel, bit for bit) at load, so the first
+    /// timed prefill never runs it. A mismatch keeps the shipped kernel.
+    func prepareGDNPrefillWideSelfCheck() {
+        guard Qwen4ExpGDNPrefillWide.isEnabled,
+            let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn
+        else { return }
+        let rows = Qwen4ExpGDNPrefillWide.rows
+        let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
+        guard
+            Qwen4ExpGDNPrefillWide.matchesGeometry(
+                T: Qwen4ExpGDNPrefillWide.minT, keyHeadDim: gdn.headKDim,
+                valueHeadDim: gdn.headVDim, rows: rows)
+        else { return }
+        let geometry = Qwen4ExpGDNPrefillWide.Geometry(
+            dtype: dtype, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads,
+            valueHeadDim: gdn.headVDim, rows: rows)
+        guard Qwen4ExpGDNPrefillWide.selected(geometry) else { return }
+        // Prompt-length windows with the gates of the first, middle and last GDN layer.
+        let gdnLayers = model.layers.compactMap(\.linearAttn)
+        let picks = [0, gdnLayers.count / 2, gdnLayers.count - 1].filter {
+            gdnLayers.indices.contains($0)
+        }
+        _ = Qwen4ExpGDNPrefillWide.extendedSelfCheck(
+            geometry, gates: Array(Set(picks)).sorted().map {
+                (gdnLayers[$0].aLog, gdnLayers[$0].dtBias)
+            })
+    }
+}
+
+extension Qwen4ExpTextModel {
+    /// Load-time bit check of the prompt MoE's unsort + shared-expert fold.
+    func prepareMoESharedFoldSelfCheck() {
+        let result = Qwen4ExpMoESharedFold.selfCheck()
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-moe-prefill] shared fold self-check: \(result.checked) probes, \(result.failed) mismatched, active=\(Qwen4ExpMoESharedFold.enabled)\n"
+                    .utf8))
     }
 }
