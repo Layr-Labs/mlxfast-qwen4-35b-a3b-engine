@@ -356,7 +356,8 @@ enum Qwen4ExpGDNFusedStep {
         guard qkv.ndim == 3, convState.ndim == 3, convState.dtype == .bfloat16,
             convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
             convState.dim(1) == 3,
-            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32
+            ssm.ndim == 4, ssm.dim(0) == qkv.dim(0), ssm.dim(1) == valueHeads,
+            ssm.dim(2) == 128, ssm.dim(3) == 128, ssm.dtype == .float32
         else { return nil }
         return launch(
             Qwen4ExpGDNVecState.scope ? vecKernel : kernel, convStates: [convState],
@@ -429,14 +430,44 @@ enum Qwen4ExpGDNFusedStep {
             qkv.dim(2) == (2 * keyHeads + valueHeads) * 128,
             z.ndim == 4, z.dim(0) == qkv.dim(0), z.dim(1) == qkv.dim(1),
             z.dim(2) == valueHeads, z.dim(3) == 128, z.dtype == .bfloat16,
-            a.ndim == 3, b.shape == a.shape, a.dim(0) == qkv.dim(0), a.dim(1) == qkv.dim(1),
-            a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
-            aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
+            a.ndim == 3, b.ndim == 3, b.shape3 == a.shape3, a.dim(0) == qkv.dim(0),
+            a.dim(1) == qkv.dim(1), a.dim(2) == valueHeads, a.dtype == .bfloat16,
+            b.dtype == .bfloat16,
+            aLog.ndim == 1, aLog.dim(0) == valueHeads,
+            dtBias.ndim == 1, dtBias.dim(0) == valueHeads,
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
-            normWeight.shape == [128], normWeight.dtype == .bfloat16,
+            normWeight.ndim == 1, normWeight.dim(0) == 128, normWeight.dtype == .bfloat16,
             qScale.dtype == .bfloat16, qScale.size == 1
         else { return false }
         return true
+    }
+
+    private struct LaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let batch: Int
+        let steps: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+        let rowsPerSimdgroup: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
     }
 
     private static func launch(
@@ -454,21 +485,43 @@ enum Qwen4ExpGDNFusedStep {
         let batch = qkv.dim(0)
         let steps = qkv.dim(1)
         let channels = qkv.dim(2)
+        let rps = rowsPerSimdgroup
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let outputs = kernel(
-            [qkv, z, a, b] + convStates + [convWeight] + states
-                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup),
-            ],
-            grid: (32, 128 / rowsPerSimdgroup, batch * valueHeads),
-            threadGroup: (32, 128 / rowsPerSimdgroup, 1),
-            outputShapes: [
-                [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
-                [batch, steps, valueHeads, 128, 128],
-            ],
-            outputDTypes: [.bfloat16, .bfloat16, .float32])
+        let prepared = cachedLaunch(
+            for: LaunchKey(
+                kernel: ObjectIdentifier(kernel),
+                batch: batch,
+                steps: steps,
+                keyHeads: keyHeads,
+                valueHeads: valueHeads,
+                channels: channels,
+                rowsPerSimdgroup: rps)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps),
+                ],
+                grid: (32, 128 / rps, batch * valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [
+                    [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
+                    [batch, steps, valueHeads, 128, 128],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .float32])
+        }
+        let inputs: [MLXArray]
+        if convStates.count == 1, states.count == 1 {
+            inputs = [
+                qkv, z, a, b, convStates[0], convWeight, states[0],
+                aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon,
+            ]
+        } else {
+            inputs =
+                [qkv, z, a, b] + convStates + [convWeight] + states
+                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon]
+        }
+        let outputs = prepared(inputs)
         return Output(normed: outputs[0], convStack: outputs[1], stateStack: outputs[2])
     }
 

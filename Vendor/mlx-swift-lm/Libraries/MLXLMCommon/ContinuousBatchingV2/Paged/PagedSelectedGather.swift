@@ -12,9 +12,19 @@ import os
 enum PagedSelectedGather {
     static let boundEnvFlag = "DARKBLOOM_QWEN4_PAGED_SELECTED_GATHER_BOUND"
 
+    struct BindingDescriptor {
+        let segmentIDs: [Int]
+        let bindingCount: Int
+        let bounds: MLXArray
+        let valueOffsets: MLXArray
+        let expectedPages: [Range<Int>]
+        let expectedValueOffsets: [Int]
+    }
+
     struct Plan {
         let table: MLXArray
         let segmentIDs: [Int]
+        let bindingDescriptors: [BindingDescriptor]
     }
 
     static let maximumBindings = PagedSegmentDispatchPlan.maximumBindings
@@ -134,13 +144,65 @@ enum PagedSelectedGather {
     private static let complete = MLXFast.metalKernel(
         name: "cbv2_selected_gather_complete", inputNames: ["previous"], outputNames: ["witness"],
         source: "witness[0] = previous[0] + 1;", ensureRowContiguous: true)
+    private static let completeLaunch = complete.prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
 
     static func prepare(group: PagedKVGroup, pages: [Int32]) -> Plan {
         let segmentIDs =
             group.segmentLayout.map { layout in
                 Array(Set(pages.map { layout.segmentIndex(page: $0) })).sorted()
             } ?? []
-        return Plan(table: MLXArray(pages), segmentIDs: segmentIDs)
+        var descriptors: [BindingDescriptor] = []
+        if !segmentIDs.isEmpty {
+            let batches = bindingBatches(segmentIDs: segmentIDs)
+            descriptors.reserveCapacity(batches.count)
+            var valid = true
+            for pass in batches {
+                var segments: [PagedKVSegment] = []
+                segments.reserveCapacity(pass.count)
+                for index in pass {
+                    guard let segment = group.segments[index] else {
+                        valid = false
+                        break
+                    }
+                    segments.append(segment)
+                }
+                guard valid else { break }
+                let bindingCount = bindingClass(for: pass.count)
+                var bounds: [Int32] = []
+                bounds.reserveCapacity(2 * bindingCount)
+                var valueOffsets: [Int64] = []
+                valueOffsets.reserveCapacity(bindingCount)
+                var expectedPages: [Range<Int>] = []
+                expectedPages.reserveCapacity(segments.count)
+                var expectedValueOffsets: [Int] = []
+                expectedValueOffsets.reserveCapacity(segments.count)
+                for segment in segments {
+                    bounds.append(Int32(segment.pages.lowerBound))
+                    bounds.append(Int32(segment.pages.upperBound))
+                    valueOffsets.append(Int64(segment.valueOffset))
+                    expectedPages.append(segment.pages)
+                    expectedValueOffsets.append(segment.valueOffset)
+                }
+                bounds.append(
+                    contentsOf: repeatElement(
+                        Int32(0), count: 2 * (bindingCount - segments.count)))
+                valueOffsets.append(
+                    contentsOf: repeatElement(
+                        Int64(0), count: bindingCount - segments.count))
+                descriptors.append(
+                    BindingDescriptor(
+                        segmentIDs: pass,
+                        bindingCount: bindingCount,
+                        bounds: MLXArray(bounds),
+                        valueOffsets: MLXArray(valueOffsets),
+                        expectedPages: expectedPages,
+                        expectedValueOffsets: expectedValueOffsets))
+            }
+            if !valid { descriptors.removeAll(keepingCapacity: false) }
+        }
+        return Plan(
+            table: MLXArray(pages), segmentIDs: segmentIDs, bindingDescriptors: descriptors)
     }
 
     static func gather(group: PagedKVGroup, plan: Plan, indices: MLXArray, length: Int)
@@ -230,10 +292,7 @@ enum PagedSelectedGather {
                             outputShapes: [[1]], outputDTypes: [.int32])[0]
                 }
             }
-            fence =
-                complete(
-                    [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            fence = completeLaunch([fence])[0]
             group.writeFence = fence
             output = depends(input: destination, dependencies: [fence])
         }
@@ -507,6 +566,8 @@ enum PagedSelectedBlockGather {
         name: "cbv2_selected_block_gather_complete", inputNames: ["previous"],
         outputNames: ["witness"], source: "witness[0] = previous[0] + 1;",
         ensureRowContiguous: true)
+    private static let completeLaunch = complete.prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
 
     /// `selected` `[1, W, 512]` int32 (each row chronological), the window's
     /// first query at absolute position `queryOffset`, `keyTokens` the
@@ -591,10 +652,7 @@ enum PagedSelectedBlockGather {
                     fence = results[1]
                 }
             }
-            fence =
-                complete(
-                    [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            fence = completeLaunch([fence])[0]
             group.writeFence = fence
             output = depends(input: destination!, dependencies: [fence])
         }

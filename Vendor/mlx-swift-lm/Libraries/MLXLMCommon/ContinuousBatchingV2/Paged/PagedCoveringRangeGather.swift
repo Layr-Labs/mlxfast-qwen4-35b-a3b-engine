@@ -92,6 +92,8 @@ enum PagedCoveringRangeGather {
         name: "cbv2_segment_transfer_complete", inputNames: ["previous"],
         outputNames: ["witness"], source: "witness[0] = previous[0] + 1;",
         ensureRowContiguous: true)
+    private static let completionLaunch = completionKernel.prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
 
     /// K and V `[1, H, count, D]` (views of one `[2, 1, H, count, D]` output)
     /// of the row whose page table `plan` describes, `length` its logical
@@ -105,53 +107,137 @@ enum PagedCoveringRangeGather {
         precondition(plan.table.size * group.pageSize >= length)
         let h = group.key.kvHeads
         let d = group.key.headDim
-        let batches = PagedSelectedGather.bindingBatches(segmentIDs: plan.segmentIDs)
-        precondition(!batches.isEmpty, "covering range gather needs at least one segment")
-        let rows = [plan.table, MLXArray([Int32(start), Int32(count), Int32(length)])]
+        let range = MLXArray([Int32(start), Int32(count), Int32(length)])
         let common: [(String, any KernelTemplateArg)] = [
             ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
         ]
         var fence = group.writeFence
         var output: MLXArray?
-        for pass in batches {
-            let bindingCount = PagedSegmentDispatchPlan.bindingClasses.first { $0 >= pass.count }!
-            let segments = pass.map { index -> PagedKVSegment in
-                guard let segment = group.segments[index] else {
-                    preconditionFailure("covering range gather names an uncommitted segment")
+        if !plan.bindingDescriptors.isEmpty {
+            for descriptor in plan.bindingDescriptors {
+                let bindingCount = descriptor.bindingCount
+                var storage: [MLXArray] = []
+                storage.reserveCapacity(bindingCount)
+                var geometryMatches = true
+                var segments: [PagedKVSegment] = []
+                for (i, index) in descriptor.segmentIDs.enumerated() {
+                    guard let segment = group.segments[index] else {
+                        preconditionFailure("covering range gather names an uncommitted segment")
+                    }
+                    storage.append(segment.storage)
+                    if segment.pages != descriptor.expectedPages[i]
+                        || segment.valueOffset != descriptor.expectedValueOffsets[i]
+                    {
+                        geometryMatches = false
+                    }
+                    if !geometryMatches {
+                        if segments.isEmpty {
+                            segments.reserveCapacity(descriptor.segmentIDs.count)
+                            for j in 0 ..< i {
+                                segments.append(group.segments[descriptor.segmentIDs[j]]!)
+                            }
+                        }
+                        segments.append(segment)
+                    }
                 }
-                return segment
-            }
-            var storage = segments.map(\.storage)
-            storage.append(
-                contentsOf: repeatElement(storage[0], count: bindingCount - storage.count))
-            var bounds = segments.flatMap {
-                [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
-            }
-            bounds.append(
-                contentsOf: repeatElement(Int32(0), count: 2 * (bindingCount - segments.count)))
-            var valueOffsets = segments.map { Int64($0.valueOffset) }
-            valueOffsets.append(
-                contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
-            let tail = [MLXArray(bounds), MLXArray(valueOffsets)]
-            if let current = output {
-                fence =
-                    kernel(bindings: bindingCount, first: false)(
-                        storage + rows + [current, fence] + tail, template: common,
+                if bindingCount > storage.count {
+                    storage.append(
+                        contentsOf: repeatElement(storage[0], count: bindingCount - storage.count))
+                }
+                let boundsArray: MLXArray
+                let valueOffsetsArray: MLXArray
+                if geometryMatches {
+                    boundsArray = descriptor.bounds
+                    valueOffsetsArray = descriptor.valueOffsets
+                } else {
+                    var bounds = segments.flatMap {
+                        [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+                    }
+                    bounds.append(
+                        contentsOf: repeatElement(
+                            Int32(0), count: 2 * (bindingCount - segments.count)))
+                    var valueOffsets = segments.map { Int64($0.valueOffset) }
+                    valueOffsets.append(
+                        contentsOf: repeatElement(
+                            Int64(0), count: bindingCount - segments.count))
+                    boundsArray = MLXArray(bounds)
+                    valueOffsetsArray = MLXArray(valueOffsets)
+                }
+                if let current = output {
+                    var inputs = storage
+                    inputs.reserveCapacity(bindingCount + 6)
+                    inputs.append(plan.table)
+                    inputs.append(range)
+                    inputs.append(current)
+                    inputs.append(fence)
+                    inputs.append(boundsArray)
+                    inputs.append(valueOffsetsArray)
+                    fence =
+                        kernel(bindings: bindingCount, first: false)(
+                            inputs, template: common,
+                            grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                            outputShapes: [[1]], outputDTypes: [.int32])[0]
+                } else {
+                    var inputs = storage
+                    inputs.reserveCapacity(bindingCount + 5)
+                    inputs.append(plan.table)
+                    inputs.append(range)
+                    inputs.append(fence)
+                    inputs.append(boundsArray)
+                    inputs.append(valueOffsetsArray)
+                    let results = kernel(bindings: bindingCount, first: true)(
+                        inputs, template: common,
                         grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
-                        outputShapes: [[1]], outputDTypes: [.int32])[0]
-            } else {
-                let results = kernel(bindings: bindingCount, first: true)(
-                    storage + rows + [fence] + tail, template: common,
-                    grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
-                    outputShapes: [[2, 1, h, count, d], [1]], outputDTypes: [group.dtype, .int32])
-                output = results[0]
-                fence = results[1]
+                        outputShapes: [[2, 1, h, count, d], [1]],
+                        outputDTypes: [group.dtype, .int32])
+                    output = results[0]
+                    fence = results[1]
+                }
+            }
+        } else {
+            let batches = PagedSelectedGather.bindingBatches(segmentIDs: plan.segmentIDs)
+            precondition(!batches.isEmpty, "covering range gather needs at least one segment")
+            let rows = [plan.table, range]
+            for pass in batches {
+                let bindingCount =
+                    PagedSegmentDispatchPlan.bindingClasses.first { $0 >= pass.count }!
+                let segments = pass.map { index -> PagedKVSegment in
+                    guard let segment = group.segments[index] else {
+                        preconditionFailure("covering range gather names an uncommitted segment")
+                    }
+                    return segment
+                }
+                var storage = segments.map(\.storage)
+                storage.append(
+                    contentsOf: repeatElement(storage[0], count: bindingCount - storage.count))
+                var bounds = segments.flatMap {
+                    [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+                }
+                bounds.append(
+                    contentsOf: repeatElement(
+                        Int32(0), count: 2 * (bindingCount - segments.count)))
+                var valueOffsets = segments.map { Int64($0.valueOffset) }
+                valueOffsets.append(
+                    contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
+                let tail = [MLXArray(bounds), MLXArray(valueOffsets)]
+                if let current = output {
+                    fence =
+                        kernel(bindings: bindingCount, first: false)(
+                            storage + rows + [current, fence] + tail, template: common,
+                            grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                            outputShapes: [[1]], outputDTypes: [.int32])[0]
+                } else {
+                    let results = kernel(bindings: bindingCount, first: true)(
+                        storage + rows + [fence] + tail, template: common,
+                        grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                        outputShapes: [[2, 1, h, count, d], [1]],
+                        outputDTypes: [group.dtype, .int32])
+                    output = results[0]
+                    fence = results[1]
+                }
             }
         }
-        fence =
-            completionKernel(
-                [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.int32])[0]
+        fence = completionLaunch([fence])[0]
         group.writeFence = fence
         let ordered = depends(input: output!, dependencies: [fence])
         return (ordered[0 ..< 1].squeezed(axis: 0), ordered[1 ..< 2].squeezed(axis: 0))
