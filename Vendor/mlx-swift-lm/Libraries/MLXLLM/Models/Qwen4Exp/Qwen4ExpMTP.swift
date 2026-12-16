@@ -884,6 +884,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
         var prefold: Prefold?
+        /// The prompt pairs folded into the head by `primeObservedPromptHistory`
+        /// (kept until the first round finalizes, for prefix checkpoints).
+        var primedPrompt: (hidden: MLXArray, tokens: MLXArray, frontier: MLXArray)?
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -993,6 +996,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         func clearAll() {
             prefold = nil
+            primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -2050,6 +2054,57 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             observation.hidden[0..., (count - 1) ..< count, 0...]
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_PRIME_AHEAD`: fold the observed prompt into the
+    /// empty head inside the prompt's own step (`primeObservedPromptHistory`),
+    /// so the first draft round feeds only its carry. Unset: on;
+    /// `0/false/no/off`: the first round replays the prompt. Read once.
+    static let primeAhead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_AHEAD")
+    /// Shorter prompt histories stay with the first round.
+    static let primeAheadMinimumTokens = 16
+
+    /// The final prompt chunk was observed: run the head over the queued
+    /// prompt pairs now (the same `moduleForward` the first round would run
+    /// over them, without the carry, whose token is not sampled yet) and
+    /// return the head's cache arrays, which join the prompt step's
+    /// evaluation. Only the head's KV and index rows are needed; its outputs
+    /// for these rows are never read (the first round drafts from the carry's
+    /// row), so they are not evaluated. Applies only to an empty head whose
+    /// policy replays the whole prompt (`Qwen4ExpMTPPriming`) within one
+    /// replay chunk and the priming bound; otherwise nothing changes and the
+    /// first round replays as before. Drafter state only: the target verifies
+    /// every proposal, so committed tokens are unchanged.
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState)
+        -> [MLXArray]
+    {
+        guard Self.primeAhead, !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight, state.prefold == nil, state.primedPrompt == nil,
+            state.cacheOffset == 0, state.logicalInputBase == 0,
+            !state.backlogTokens.isEmpty,
+            state.backlogHidden.count == state.backlogTokens.count,
+            let frontier = state.targetHiddenFrontier,
+            !shouldSkipColdPromptReplay(state), boundedPrimingDrop(state) == 0,
+            !Qwen4ExpMTPPriming.needsChunking(
+                backlog: state.backlogTokens, chunkTokens: primeChunkTokens),
+            state.backlogInputCount >= Self.primeAheadMinimumTokens
+        else { return [] }
+        let hidden =
+            state.backlogHidden.count == 1
+            ? state.backlogHidden[0] : concatenated(state.backlogHidden, axis: 1)
+        let tokens =
+            state.backlogTokens.count == 1
+            ? state.backlogTokens[0] : concatenated(state.backlogTokens, axis: 1)
+        _ = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+        state.primedPrompt = (hidden, tokens, frontier)
+        state.backlogHidden.removeAll(keepingCapacity: true)
+        state.backlogTokens.removeAll(keepingCapacity: true)
+        state.roundBaseOffset = state.cacheOffset
+        state.roundValidHistoryOffset = state.cacheOffset
+        state.coldPromptReplayEligible = false
+        Qwen4ExpPrimeAheadInvocation.record(rows: tokens.dim(1))
+        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+    }
+
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
@@ -2936,6 +2991,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
+        state.primedPrompt = nil
         state.clearRound()
         state.logicalInputBase = logicalInputBase
     }
@@ -3259,6 +3315,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return
         }
         state.clearAll()
+    }
+}
+
+/// Prompt histories folded into the head inside the prompt's step
+/// (`primeObservedPromptHistory`). Witness only.
+public enum Qwen4ExpPrimeAheadInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    nonisolated(unsafe) private static var rowCount = 0
+    static func record(rows: Int) {
+        lock.withLock {
+            calls += 1
+            rowCount += rows
+        }
+    }
+    public static func snapshot() -> (calls: Int, rows: Int) {
+        lock.withLock { (calls, rowCount) }
     }
 }
 
