@@ -764,6 +764,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// Largest committed target token id seen on the host
         /// (`observeCommittedHostTokens`); -1 before any.
         var maximumHostToken = -1
+        /// Absolute position of the newest committed non-control token past
+        /// the last draft tier (-1: none) and the committed host count.
+        var lastHighHostToken = -1
+        var committedHostEnd = 0
+        /// True while such a token is among the newest `recentHighWindow`
+        /// committed tokens: the request is writing in ids the tiered head
+        /// rows cannot propose.
+        var recentHighTokens: Bool {
+            lastHighHostToken >= 0
+                && committedHostEnd - lastHighHostToken <= Qwen4ExpInlineMTPAssistant.recentHighWindow
+        }
         /// Committed host tokens for context-copy drafts; nil when disabled.
         let contextCopy: Qwen4ExpMTPContextCopy?
         /// This round's copied drafts (empty: the head drafts).
@@ -1936,6 +1947,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         if let maximum = tokens.lazy.filter({ $0 < Self.qwen4ControlTokenStart }).max() {
             state.maximumHostToken = max(state.maximumHostToken, maximum)
         }
+        let lastTier = Self.qwen4MoEDraftVocabularyTiers.last!
+        for (offset, token) in tokens.enumerated()
+        where token >= lastTier && token < Self.qwen4ControlTokenStart {
+            state.lastHighHostToken = max(state.lastHighHostToken, start + offset)
+        }
+        state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
         state.contextCopy?.record(tokens, startingAt: start)
     }
 
@@ -2096,7 +2113,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                     ? MLXArray([Int32(state.roundCopy[0])])
                     : draftToken(
                         hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
-                        maximumHostToken: state.maximumHostToken)
+                        maximumHostToken: state.maximumHostToken,
+                        recentHighTokens: state.recentHighTokens)
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
                 if Self.roundLog {
                     if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
@@ -2312,14 +2330,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     private func draftToken(
         hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false,
-        maximumHostToken: Int = -1
+        maximumHostToken: Int = -1, recentHighTokens: Bool = false
     ) -> MLXArray {
         if let shortlist {
             let logits = shortlistLogits(hidden: hidden, ids: shortlist)
             return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
                 .asType(.int32)
         }
-        if let rows = draftVocabularyRows(maximumHostToken: maximumHostToken),
+        if let rows = draftVocabularyRows(
+            maximumHostToken: maximumHostToken, recentHighTokens: recentHighTokens),
             chained || draftsEveryStepFromPrefix,
             let logits = leadingRowLogits(hidden: hidden, rows: rows)
         {
@@ -2399,7 +2418,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         ?? true
 
     static func resolvedDraftVocabularyRows(
-        modelType: String, override: Int??, maximumHostToken: Int, capped: Bool = false
+        modelType: String, override: Int??, maximumHostToken: Int, capped: Bool = false,
+        recentHighTokens: Bool = false
     ) -> Int? {
         if let override {
             guard let rows = override, maximumHostToken < rows else { return nil }
@@ -2407,13 +2427,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         guard isMoETarget(modelType: modelType) else { return nil }
         return qwen4MoEDraftVocabularyTiers.first { maximumHostToken < $0 }
-            ?? (capped ? qwen4MoEDraftVocabularyTiers.last : nil)
+            ?? (capped && !recentHighTokens ? qwen4MoEDraftVocabularyTiers.last : nil)
     }
 
-    private func draftVocabularyRows(maximumHostToken: Int) -> Int? {
+    /// A request that committed a token past the last tier within this many
+    /// committed tokens scores the whole head (`DRAFT_VOCAB_CAP` otherwise
+    /// pins it to the last tier for the rest of the request, so text living
+    /// in ids above it could never be proposed). Drafts only.
+    static let recentHighWindow = 32
+
+    private func draftVocabularyRows(maximumHostToken: Int, recentHighTokens: Bool) -> Int? {
         Self.resolvedDraftVocabularyRows(
             modelType: target.configuration.modelType, override: Self.draftVocabularyOverride,
-            maximumHostToken: maximumHostToken, capped: Self.draftVocabularyCap)
+            maximumHostToken: maximumHostToken, capped: Self.draftVocabularyCap,
+            recentHighTokens: recentHighTokens)
     }
 
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS`: draft steps that score a
@@ -2740,7 +2767,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let mixed = take(output.mixed, accepted, axis: 1)
         let draft = draftToken(
             hidden: mixed, shortlist: nil, chained: true,
-            maximumHostToken: state.maximumHostToken)
+            maximumHostToken: state.maximumHostToken,
+            recentHighTokens: state.recentHighTokens)
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
         return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
     }

@@ -1784,9 +1784,17 @@ final class Qwen4ExpPLELayer: Module {
                     .reshaped([1, 1, 1, tables.contextLen])
                 }, axis: 0)
             do {
-                try evaluation.stageCaptured(
-                    modelLayerIndex: pleIndex,
-                    conv: convStack, ssm: ssmStack, positions: width)
+                if Qwen4ExpGDNDeferred.active(positions: width), batch == 1 {
+                    // The GDN layers stage compact prefix replays
+                    // (`Qwen4ExpGDNDeferred`); one transaction takes one mode.
+                    try Qwen4ExpGDNDeferred.stageAsReplay(
+                        evaluation, modelLayerIndex: pleIndex, positions: width,
+                        convStack: convStack, ssmStack: ssmStack)
+                } else {
+                    try evaluation.stageCaptured(
+                        modelLayerIndex: pleIndex,
+                        conv: convStack, ssm: ssmStack, positions: width)
+                }
             } catch {
                 preconditionFailure(
                     "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")

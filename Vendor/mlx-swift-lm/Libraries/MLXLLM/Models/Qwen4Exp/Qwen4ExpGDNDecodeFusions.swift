@@ -153,7 +153,7 @@ enum Qwen4ExpGDNL2QK {
         name: "qwen4_gdn_l2_qk", inputNames: ["conv", "qs"],
         outputNames: ["qn", "kn"], source: source, ensureRowContiguous: false)
 
-    private static let source = """
+    static let source = """
         constexpr int N_READS = 4;
         const uint lane = thread_index_in_simdgroup;
         const uint head = threadgroup_position_in_grid.y;
@@ -258,7 +258,7 @@ enum Qwen4ExpGDNGatedNorm {
         name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
         outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
 
-    private static let header = """
+    static let header = """
         struct Qwen4NormSigmoid {
           template <typename U>
           U operator()(U x) thread {
@@ -270,7 +270,7 @@ enum Qwen4ExpGDNGatedNorm {
 
     // `rms_single_row` (axis 128, N_READS = 4, one SIMD group; its second
     // SIMD sum adds zeros) with the norm weight, then the sigmoid gate.
-    private static let source = """
+    static let source = """
         constexpr int N_READS = 4;
         constexpr int D = 128;
         const uint lane = thread_index_in_simdgroup;
@@ -410,12 +410,11 @@ enum Qwen4ExpGDNFusedStep {
     @TaskLocal static var rowStatesOverride: Bool?
     static var rowStates: Bool { rowStatesOverride ?? rowStatesByEnvironment }
 
-    private static func launch(
-        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+    static func eligible(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
-        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
-    ) -> Output? {
+        normWeight: MLXArray, keyHeads: Int, valueHeads: Int
+    ) -> Bool {
         guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
             Qwen4ExpGDNGatedNorm.isEnabled, Qwen4ExpGDNFusedConvolution.enabled(),
@@ -436,6 +435,21 @@ enum Qwen4ExpGDNFusedStep {
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
             normWeight.shape == [128], normWeight.dtype == .bfloat16,
             qScale.dtype == .bfloat16, qScale.size == 1
+        else { return false }
+        return true
+    }
+
+    private static func launch(
+        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
+        guard
+            eligible(
+                qkv: qkv, z: z, a: a, b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias,
+                qScale: qScale, normWeight: normWeight, keyHeads: keyHeads,
+                valueHeads: valueHeads)
         else { return nil }
         let batch = qkv.dim(0)
         let steps = qkv.dim(1)
@@ -635,7 +649,7 @@ enum Qwen4ExpGDNFusedStep {
         return rows
     }()
 
-    private static let source = """
+    static let source = """
         constexpr int D = 128;
         constexpr int N_READS = 4;
         constexpr int KEPT = 3;
@@ -853,7 +867,7 @@ enum Qwen4ExpGDNFusedStep {
         }
         """
 
-    private static let header = """
+    static let header = """
         // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
         // SiLU equals the unfused depthwise conv + compiled `silu`.
         struct Qwen4StepConvSigmoid {
