@@ -2,6 +2,8 @@
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
+import Cmlx
+import Darwin
 import Foundation
 import MLX
 
@@ -95,6 +97,19 @@ extension EngineLoopV2 {
     /// production traffic (mass typically ≥0.99 at K=256) shortlisted while
     /// flat/uncertain positions fall back.
     static let mtpShortlistMassThresholdPPM: Int32 = 900_000
+
+    /// Returns once `array`'s producing work has finished (non-blocking
+    /// availability checks with a yield between them), or after 50 ms; the
+    /// caller's read then completes (or waits) as before.
+    static func pollUntilAvailable(_ array: MLXArray) {
+        var available = false
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 50_000_000
+        while true {
+            _mlx_array_is_available(&available, array.ctx)
+            if available || DispatchTime.now().uptimeNanoseconds > deadline { return }
+            sched_yield()
+        }
+    }
 
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.

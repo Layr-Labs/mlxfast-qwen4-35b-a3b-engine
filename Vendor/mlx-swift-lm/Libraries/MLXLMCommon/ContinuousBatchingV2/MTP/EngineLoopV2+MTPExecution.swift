@@ -748,7 +748,8 @@ extension EngineLoopV2 {
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
         precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
-        let k = depths.first!
+        var k = depths.first!
+        let plannedDepth = k
         let batch = verifyRows.count
         var captures: [CBv2MTPRowCapture] = []
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
@@ -931,6 +932,15 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
+                if batch == 1,
+                    let narrowed = stateful.narrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth),
+                    narrowed <= draftIndex + 1
+                {
+                    draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
+                    break
+                }
             }
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
@@ -963,6 +973,15 @@ extension EngineLoopV2 {
                 draftSteps.append(next)
                 draftInput = next.reshaped([batch, 1])
                 draftHidden = nextHidden
+            }
+        }
+        if draftSteps.count < plannedDepth {
+            // A narrowed round: return the unused speculative tokens and keep
+            // the round mark equal to the window's depth.
+            k = draftSteps.count
+            for row in verifyRows {
+                scheduler.rollbackComputed(id: row.rec.id, tokens: plannedDepth - k)
+                mtp.markRound(row.rec.id, k: k)
             }
         }
         let draftIDs = stacked(draftSteps, axis: 1)
