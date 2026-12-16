@@ -284,6 +284,9 @@ enum Qwen4ExpAffineQMM: Sendable {
             weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
             bits: quantized.bits, groupSize: quantized.groupSize)
         // The R=4 tile's kinds of the same bank (own log line; stock counts only).
+        if quantized.bits == 8, Qwen4ExpTileQMV.enabledInProcess {
+            Qwen4ExpPackedGDN.shared.prepare(quantized)
+        }
         if Qwen4ExpTileQMV.enabledInProcess {
             _ = Qwen4ExpTileR4.preCheck(
                 weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
@@ -342,6 +345,14 @@ enum Qwen4ExpAffineQMM: Sendable {
         if let packedHead, tile == true, Qwen4ExpTileQMV.enabledInProcess,
             tokens < tokenFloor(bits: quantized.bits, environment: environment),
             let y = packedHead.apply(quantized, x: xCompute, biases: affineBiases)
+        {
+            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+        }
+        if tile == true, quantized.bits == 8, tokens >= 2, tokens <= 4,
+            tokens < tokenFloor(bits: quantized.bits, environment: environment),
+            Qwen4ExpTileQMV.enabledInProcess,
+            let y = Qwen4ExpPackedGDN.shared.apply(
+                weight: packedWeight, scales: packedScales, biases: affineBiases, x: xCompute)
         {
             return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         }

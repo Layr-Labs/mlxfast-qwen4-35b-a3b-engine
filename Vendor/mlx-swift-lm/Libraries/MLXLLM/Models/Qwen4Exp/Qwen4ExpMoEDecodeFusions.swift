@@ -197,11 +197,19 @@ enum Qwen4ExpMoEDecodeFolds {
                 routerLogits: routerLogits.reshaped(rows, 256),
                 rowsAdjacent: moeRowsAdjacent(multirow: multirow))?.routed ?? $0
         }
-        guard
-            let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
-                x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256),
+        let packedFront: (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray, scores: MLXArray)? =
+            multirow
+            ? nil
+            : Qwen4ExpPackedExperts.front(
+                switchMLP: switchMLP, x: frontInput, gate: g, up: u, gateLogit: l,
+                routedGateUp: banks.gateUp, routerLogits: routerLogits,
                 rowsAdjacent: moeRowsAdjacent(multirow: multirow))
+        guard
+            let front = packedFront
+                ?? Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                    x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                    routerLogits: routerLogits.reshaped(rows, 256),
+                    rowsAdjacent: moeRowsAdjacent(multirow: multirow))
         else { return nil }
         let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
             Qwen4ExpAffineQMV.tryMoETail(

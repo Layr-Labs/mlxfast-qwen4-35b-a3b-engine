@@ -3298,6 +3298,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         preparePromptMoEChecks()
+        preparePackedExperts()
         prepareRouterGEMVSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
@@ -3387,6 +3388,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let result = gdn.qwen4PreCheckTiles()
             checked += result.checked
             failed += result.failed
+        }
+        // Every GDN layer's fused in-projection (the first one decides the
+        // packed widths by timing; each layer is bit-checked).
+        if Qwen4ExpPackedGDN.enabled {
+            for gdn in model.layers.compactMap(\.linearAttn) { _ = gdn.qwen4PreCheckTiles() }
         }
         if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn {
             let result = attention.preCheckTiles()
