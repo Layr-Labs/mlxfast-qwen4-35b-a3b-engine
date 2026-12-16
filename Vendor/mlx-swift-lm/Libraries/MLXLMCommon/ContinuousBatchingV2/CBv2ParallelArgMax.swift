@@ -26,7 +26,7 @@ import MLXFast
 /// their names and sources, so their compiled libraries are the same.
 public enum CBv2ParallelArgMax {
     public static let threads = 256
-    /// Values per threadgroup of the first pass (32 per thread).
+    /// Default values per threadgroup of the first pass (32 per thread).
     public static let chunk = 8_192
     public static let maxRows = 65_535
 
@@ -62,18 +62,60 @@ public enum CBv2ParallelArgMax {
         let vocab = logits.dim(1)
         let limit = validVocab ?? vocab
         guard limit >= 1, limit <= vocab else { return nil }
-        let parts = (limit + chunk - 1) / chunk
-        let partial = partialKernel(
-            [logits, MLXArray([Int32(vocab), Int32(limit)])],
-            template: [("T", logits.dtype), ("TPB", threads), ("CHUNK", chunk)],
-            grid: (threads, parts, rows), threadGroup: (threads, 1, 1),
-            outputShapes: [[rows, parts], [rows, parts], [rows, parts]],
-            outputDTypes: [.uint32, .float32, .int32])
-        let final = finalKernel(
-            [partial[0], partial[1], partial[2], MLXArray([Int32(parts)])],
-            grid: (32, 1, rows), threadGroup: (32, 1, 1),
-            outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32])
+        let key = PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype)
+        let plan = prepared(key)
+        let partial = plan.reduce([logits, plan.bounds])
+        let final = plan.merge([partial[0], partial[1], partial[2], plan.parts])
         return (final[0], final[1])
+    }
+
+    /// The width is the source stride. The valid limit can be smaller.
+    /// Cache only dispatch configuration and these integer constants.
+    private struct PickKey: Hashable {
+        let rows: Int
+        let width: Int
+        let limit: Int
+        let dtype: DType
+    }
+
+    private struct PickPlan {
+        let reduce: MLXFast.MLXFastKernel.Launch
+        let merge: MLXFast.MLXFastKernel.Launch
+        let bounds: MLXArray
+        let parts: MLXArray
+    }
+
+    private static let planLock = NSLock()
+    nonisolated(unsafe) private static var plans: [PickKey: PickPlan] = [:]
+
+    private static func prepared(_ key: PickKey) -> PickPlan {
+        if let hit = planLock.withLock({ plans[key] }) { return hit }
+        // At 49,152 columns the original partition exposes only six groups.
+        // Increase parallelism for a single short row. The comparator and
+        // the nonfinite reduction are independent of the partition.
+        let block = key.rows == 1 && key.limit >= 16_384 && key.limit <= 65_536
+            ? 1_024 : chunk
+        let count = (key.limit + block - 1) / block
+        let reduce = partialKernel.prepare(
+            template: [("T", key.dtype), ("TPB", threads), ("CHUNK", block)],
+            grid: (threads, count, key.rows), threadGroup: (threads, 1, 1),
+            outputShapes: [[key.rows, count], [key.rows, count], [key.rows, count]],
+            outputDTypes: [.uint32, .float32, .int32])
+        let merge = finalKernel.prepare(
+            grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
+            outputShapes: [[key.rows], [key.rows]], outputDTypes: [.int32, .int32])
+        let bounds = MLXArray([Int32(key.width), Int32(key.limit)])
+        let parts = MLXArray([Int32(count)])
+        eval(bounds, parts)
+        let plan = PickPlan(
+            reduce: reduce, merge: merge,
+            bounds: bounds,
+            parts: parts)
+        return planLock.withLock {
+            if let hit = plans[key] { return hit }
+            if plans.count < 128 { plans[key] = plan }
+            return plan
+        }
     }
 
     private static let header = """

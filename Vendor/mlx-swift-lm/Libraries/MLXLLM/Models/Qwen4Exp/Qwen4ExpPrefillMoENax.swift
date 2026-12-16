@@ -52,10 +52,66 @@ enum Qwen4ExpPrefillMoENax {
     /// (8 T / 256): one partly filled tile per expert, a weight-streaming loop.
     static let smallWindowTokens = 768
 
+    /// The two-step (bk64) or four-step (bk128) K walk inside one barrier
+    /// pair, unrolled (`STEEL_PRAGMA_UNROLL` for `NO_UNROLL`): the same ops
+    /// in the same order on the same accumulators, so the same bits; a
+    /// source-level change only. Earlier closed Yukon track (qwen38-125b):
+    /// one word, 2.6% of the hot gather kernel (+0.94% composite there).
+    /// Each kernel kind is checked against the rolled owned kernel on its
+    /// first window and falls back to it on a mismatch.
+    /// Kill: `DARKBLOOM_QWEN4_PFMOE_KUNROLL=0`; `64` unrolls the bk64
+    /// schedules only.
+    static let kUnrollMode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_KUNROLL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "64" ? "64" : "all"
+    }()
+    static func kUnroll(depthK: Int) -> Bool {
+        kUnrollMode == "all" || (kUnrollMode == "64" && depthK == 64)
+    }
+
+    /// The tile's activation rows staged in threadgroup memory (kAK = 64 deep
+    /// slices, rows padded by 8 values) instead of every fragment reading
+    /// device memory. The same values in the same K order: the same bits.
+    /// Threadgroup bytes with the weight tile (64 rows x (bk + 8) x 2 B):
+    /// bk64: 9,216 + 9,216 = 18,432 (bm32: 13,824); bk128: 17,408 + 9,216 =
+    /// 26,624 (the whole 128-deep A tile, 17,408, would not fit: 34,816 B),
+    /// so bk128 stages two 64-deep slices a K block, one extra barrier pair.
+    /// Earlier closed track (qwen38-125b): 11% of the gather kernel (bk64).
+    /// Kill: `DARKBLOOM_QWEN4_PFMOE_STAGE_A=0`; `64` stages the bk64
+    /// schedules only. Checked against the unstaged owned kernel on the first
+    /// window; unstaged after a mismatch or a failed launch (`stageFailed`).
+    static let stageMode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_STAGE_A"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "64" ? "64" : "all"
+    }()
+    nonisolated(unsafe) static var stageFailed = false
+    static func stagedBytes(tileRows: Int, depthK: Int) -> Int {
+        64 * (depthK + 8) * 2 + tileRows * (64 + 8) * 2
+    }
+    static func stage(tileRows: Int, depthK: Int) -> Bool {
+        !stageFailed && stageMode != "off" && (stageMode == "all" || depthK == 64)
+            && stagedBytes(tileRows: tileRows, depthK: depthK) < 32 * 1024
+    }
+
     struct Schedule: Equatable, CustomStringConvertible {
         let tileRows: Int
         let depthK: Int
-        var description: String { "bm\(tileRows) bk\(depthK) seg gx\(gridX)" }
+        var unrolled = false
+        var staged = false
+        var description: String {
+            "bm\(tileRows) bk\(depthK) seg gx\(gridX)" + (unrolled ? " ku" : "")
+                + (staged ? " sa" : "")
+        }
+        var rolled: Schedule {
+            Schedule(tileRows: tileRows, depthK: depthK, unrolled: false, staged: staged)
+        }
+        var unstaged: Schedule {
+            Schedule(tileRows: tileRows, depthK: depthK, unrolled: unrolled, staged: false)
+        }
         var gridX: Int { 32 }
     }
 
@@ -70,7 +126,20 @@ enum Qwen4ExpPrefillMoENax {
     #endif
 
     static func schedule(tokens: Int) -> Schedule {
+        // Plain: the unrolled and staged variants are used only where the
+        // load-time tuner (`tune`) measured them faster (`tuned`).
         wideEnabled && tokens <= smallWindowTokens ? small : standard
+    }
+
+    /// The tuner's choice for a gate/up or down launch of `rows` sorted rows
+    /// on `base`'s schedule; `base` (plain) where it chose nothing.
+    static func tuned(_ base: Schedule, gateUp: Bool, rows: Int) -> Schedule {
+        guard let v = tunedLock.withLock({ tunedTable[TuneKey(gateUp: gateUp, rows: rows)] })
+        else { return base }
+        return Schedule(
+            tileRows: base.tileRows, depthK: base.depthK,
+            unrolled: v.unrolled && kUnroll(depthK: base.depthK),
+            staged: v.staged && stage(tileRows: base.tileRows, depthK: base.depthK))
     }
 
     /// The tile rows the route sort cuts for a window of `tokens` tokens.
@@ -110,7 +179,7 @@ enum Qwen4ExpPrefillMoENax {
             ],
             template: [
                 ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                ("GX", gx),
+                ("GX", gx), ("STAGE_A", schedule.staged),
             ],
             grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * colBlocks * 2, bm / 32),
             threadGroup: (32, 2, bm / 32),
@@ -119,9 +188,12 @@ enum Qwen4ExpPrefillMoENax {
     }
 
     private static func kernel(_ schedule: Schedule) -> MLXFast.MLXFastKernel {
-        switch (schedule.tileRows, schedule.depthK) {
-        case (64, 128): return kernelBM64BK128
-        case (32, 64): return kernelBM32BK64
+        switch (schedule.tileRows, schedule.depthK, schedule.unrolled) {
+        case (64, 128, false): return kernelBM64BK128
+        case (64, 128, true): return kernelBM64BK128U
+        case (32, 64, false): return kernelBM32BK64
+        case (32, 64, true): return kernelBM32BK64U
+        case (_, _, true): return kernelBM64BK64U
         default: return kernelBM64BK64
         }
     }
@@ -129,12 +201,18 @@ enum Qwen4ExpPrefillMoENax {
     private static let kernelBM64BK64 = makeKernel(tileRows: 64, depthK: 64)
     private static let kernelBM64BK128 = makeKernel(tileRows: 64, depthK: 128)
     private static let kernelBM32BK64 = makeKernel(tileRows: 32, depthK: 64)
+    private static let kernelBM64BK64U = makeKernel(tileRows: 64, depthK: 64, unrolled: true)
+    private static let kernelBM64BK128U = makeKernel(tileRows: 64, depthK: 128, unrolled: true)
+    private static let kernelBM32BK64U = makeKernel(tileRows: 32, depthK: 64, unrolled: true)
 
-    private static func makeKernel(tileRows: Int, depthK: Int) -> MLXFast.MLXFastKernel {
+    private static func makeKernel(tileRows: Int, depthK: Int, unrolled: Bool = false)
+        -> MLXFast.MLXFastKernel
+    {
         // One g64 group or less per loader thread and K step:
         // kVPT = 64 x depthK / (tileRows / 32 x 64) <= 64.
         precondition(64 * depthK / (tileRows * 2) <= 64)
-        let header = Self.header
+        let header = (unrolled ? "#define QWEN4_PFMOE_KK_PRAGMA STEEL_PRAGMA_UNROLL\n"
+            : "#define QWEN4_PFMOE_KK_PRAGMA STEEL_PRAGMA_NO_UNROLL\n") + Self.header
             .replacingOccurrences(
                 of: "STEEL_CONST int kBM = 64;", with: "STEEL_CONST int kBM = \(tileRows);")
             .replacingOccurrences(
@@ -142,7 +220,7 @@ enum Qwen4ExpPrefillMoENax {
             .replacingOccurrences(
                 of: "STEEL_CONST int kBK = 64;", with: "STEEL_CONST int kBK = \(depthK);")
         return MLXFast.metalKernel(
-            name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)",
+            name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)\(unrolled ? "_ku" : "")",
             inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map"],
             outputNames: ["y"], source: Self.source,
             header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
@@ -171,6 +249,9 @@ enum Qwen4ExpPrefillMoENax {
         // Affine 4-bit, group 64: every loader thread dequantizes kVPT
         // consecutive values of one weight row per K step (one group).
         STEEL_CONST int kGS = 64;
+        // Staged activation tile (STAGE_A): kAK-deep slices of the tile's rows.
+        STEEL_CONST int kAK = 64;
+        STEEL_CONST int kBKA = kAK + 8;
         STEEL_CONST int kVPT = kBN * kBK / kThreads;
         STEEL_CONST int kTPR = kBK / kVPT;
         STEEL_CONST int kWords = kVPT / 8;
@@ -270,7 +351,7 @@ enum Qwen4ExpPrefillMoENax {
         // Activation fragments are read straight from device memory; rows past
         // the tile are clamped to its last row and never stored; 16-row fragments
         // without rows are skipped.
-        template <typename T, bool DB, bool ROW_MAP, bool EPI>
+        template <typename T, bool DB, bool ROW_MAP, bool EPI, bool STAGE_A>
         METAL_FUNC void gather_tile(
             const device T* x,
             const device uint32_t* w,
@@ -284,6 +365,7 @@ enum Qwen4ExpPrefillMoENax {
             const int tile,
             const int col_block,
             threadgroup T* Ws,
+            threadgroup T* As,
             const uint sgid,
             const uint lane) {
           constexpr int BKP = kBK + 16 / sizeof(T);
@@ -301,6 +383,8 @@ enum Qwen4ExpPrefillMoENax {
           const int rows = min(int(kSM), tile_rows - m0);
           const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
           const short2 sc = BaseNAXFrag::get_coord();
+          // Per fragment row: the element offset of its activation row, in
+          // device memory (x) or, staged, in the threadgroup tile (As).
           size_t x_off[kTM][2];
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < kTM; i++) {
@@ -309,22 +393,30 @@ enum Qwen4ExpPrefillMoENax {
               size_t off = 0;
               if (rows > 0) {
                 const int r = min(int(i * 16 + sc.y + h * 8), rows - 1);
-                const int sorted_row = row_start + m0 + r;
-                const size_t xr =
-                    ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
-                off = xr * size_t(K) + size_t(sc.x);
+                if (STAGE_A) {
+                  off = size_t(m0 + r) * size_t(kBKA) + size_t(sc.x);
+                } else {
+                  const int sorted_row = row_start + m0 + r;
+                  const size_t xr =
+                      ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
+                  off = xr * size_t(K) + size_t(sc.x);
+                }
               }
               x_off[i][h] = off;
             }
           }
+          const int tid = int(sgid * 32 + lane);
           const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;
 
           NAXTile<float, kTM, kTN> D;
           D.clear();
 
-          auto k_step = [&](const threadgroup T* wb, const int kb) {
-            STEEL_PRAGMA_NO_UNROLL
-            for (short kk1 = 0; kk1 < kBK; kk1 += kSK) {
+          // K steps [kk_lo, kk_hi) of block kb; staged, the activation slice
+          // holding them (kAK deep from kk_lo - kk_lo % kAK) is in As.
+          auto k_step = [&](const threadgroup T* wb, const int kb, const short kk_lo,
+                            const short kk_hi) {
+            QWEN4_PFMOE_KK_PRAGMA
+            for (short kk1 = kk_lo; kk1 < kk_hi; kk1 += kSK) {
               NAXTile<T, kTN, 2> Btile;
               Btile.template load<T, BKP, 1>(wb + kk1);
               const int k = kb * kBK + kk1;
@@ -334,9 +426,17 @@ enum Qwen4ExpPrefillMoENax {
                   NAXTile<T, 1, 2> Atile;
                   STEEL_PRAGMA_UNROLL
                   for (short h = 0; h < 2; h++) {
-                    const device T* xp = x + x_off[i][h] + k;
-                    const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
-                    const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                    vec<T, 4> a0;
+                    vec<T, 4> a1;
+                    if (STAGE_A) {
+                      const threadgroup T* ap = As + x_off[i][h] + (kk1 % kAK);
+                      a0 = *(const threadgroup vec<T, 4>*)(ap);
+                      a1 = *(const threadgroup vec<T, 4>*)(ap + 16);
+                    } else {
+                      const device T* xp = x + x_off[i][h] + k;
+                      a0 = *(const device vec<T, 4>*)(xp);
+                      a1 = *(const device vec<T, 4>*)(xp + 16);
+                    }
                     STEEL_PRAGMA_UNROLL
                     for (short c = 0; c < 4; c++) {
                       Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
@@ -368,11 +468,38 @@ enum Qwen4ExpPrefillMoENax {
               if (more) {
                 loader.fetch(kb + 1);
               }
-              k_step(wsg + (kb & 1) * kTile, kb);
+              k_step(wsg + (kb & 1) * kTile, kb, 0, kBK);
               if (more) {
                 loader.store(Ws + ((kb + 1) & 1) * kTile);
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+          } else if constexpr (STAGE_A) {
+            // The tile's activation rows are staged cooperatively, one kAK-deep
+            // slice at a time (one slice per barrier pair when kBK == kAK): the
+            // same values the fragments read from device memory, so the same
+            // bits. Rows past the tile are never read.
+            constexpr int kChunks = kAK / 8;
+            for (int kb = 0; kb < K_it; kb++) {
+              for (short s = 0; s < kBK / kAK; s++) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (s == 0) {
+                  loader.fetch(kb);
+                  loader.store(Ws);
+                }
+                const int kbase = kb * kBK + s * kAK;
+                for (int c = tid; c < tile_rows * kChunks; c += kThreads) {
+                  const int r = c / kChunks;
+                  const int col = (c % kChunks) * 8;
+                  const int sorted_row = row_start + r;
+                  const size_t xr =
+                      ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
+                  *(threadgroup vec<T, 8>*)(As + r * kBKA + col) =
+                      *(const device vec<T, 8>*)(x + xr * size_t(K) + size_t(kbase + col));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                k_step(wsg, kb, short(s * kAK), short((s + 1) * kAK));
+              }
             }
           } else {
             for (int kb = 0; kb < K_it; kb++) {
@@ -380,7 +507,7 @@ enum Qwen4ExpPrefillMoENax {
               loader.fetch(kb);
               loader.store(Ws);
               threadgroup_barrier(mem_flags::mem_threadgroup);
-              k_step(wsg, kb);
+              k_step(wsg, kb, 0, kBK);
             }
           }
 
@@ -424,6 +551,7 @@ enum Qwen4ExpPrefillMoENax {
     private static let source = #"""
             constexpr int BKP = qwen4_gqmm::kBK + 16 / sizeof(T);
             threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP];
+            threadgroup T As[STAGE_A ? qwen4_gqmm::kBM * qwen4_gqmm::kBKA : 1];
             const int N = params[0];
             const int K = params[1];
             const int col_blocks = N / qwen4_gqmm::kBN;
@@ -440,8 +568,8 @@ enum Qwen4ExpPrefillMoENax {
             if (tile >= int(tile_count[0])) {
                 return;
             }
-            qwen4_gqmm::gather_tile<T, DB, ROW_MAP, EPI>(
-                x, w, scales, biases, tiles, row_map, y, N, K, tile, col_block, Ws,
+            qwen4_gqmm::gather_tile<T, DB, ROW_MAP, EPI, STAGE_A>(
+                x, w, scales, biases, tiles, row_map, y, N, K, tile, col_block, Ws, As,
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """#
 }

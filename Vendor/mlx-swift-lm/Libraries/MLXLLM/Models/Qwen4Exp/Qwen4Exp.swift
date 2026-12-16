@@ -3261,6 +3261,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
+        prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         prepareRouterGEMVSelfChecks()
@@ -4156,7 +4157,7 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
         var state: UInt64 = 0x9E37_79B9_7F4A_7C15
         let start = DispatchTime.now().uptimeNanoseconds
-        let ok: Bool =
+        func run() -> Bool {
             (try? withError { _ -> Bool in
                 for tokens in [512, 1024] {
                     let values: [Float] = (0 ..< tokens * 2048).map { _ in
@@ -4166,9 +4167,31 @@ extension Qwen4ExpTextModel {
                     let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
                     guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
                     try checkedEval(y)
+                    // The last layer's routed tail (its own sorted rows).
+                    if tokens == 512,
+                        let t = Qwen4ExpSparseMoePrefill.apply(
+                            block, x, tailRows: Qwen4ExpLastLayerTail.tailRows)
+                    {
+                        try checkedEval(t)
+                    }
                 }
                 return true
             }) ?? false
+        }
+        // Plain kernels first (their checks settle), then the variant tuner;
+        // the chosen variants' own bit checks settle in a second run, so
+        // nothing compiles or checks itself during a served prompt. Any
+        // failure leaves plain.
+        var ok = run()
+        if ok, Qwen4ExpPrefillMoENax.autotuneEnabled {
+            Qwen4ExpPrefillMoENax.tune(block: block)
+            if Qwen4ExpPrefillMoENax.tunedCount > 0, !run() {
+                Qwen4ExpPrefillMoENax.clearTuned()
+                FileHandle.standardError.write(
+                    Data("[qwen4-pfmoe] tuned variant failed to launch: plain\n".utf8))
+                ok = run()
+            }
+        }
         if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(

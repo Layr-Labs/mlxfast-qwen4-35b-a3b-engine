@@ -3087,7 +3087,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     static let earlyWidthGateEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_EARLY_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
+        // Off unless asked for: the acceptance gate already narrows such rounds.
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
     }()
 
     static func resolvedPrefold(modelType: String, override: Bool?) -> Bool {
