@@ -39,6 +39,17 @@ public protocol CBv2MTPPolicyTopTwoProviding: AnyObject {
     func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray)
 }
 
+/// Additive target capability for fusing reserved-token masking, non-finite
+/// detection, and exact top-two extraction into one vocabulary scan during
+/// rectangular MTP verification when raw logits are not otherwise consumed.
+public protocol CBv2MTPPolicyTopTwoNonFiniteProviding: CBv2MTPPolicyTopTwoProviding {
+    var cbv2MTPTopTwoNonFiniteAvailable: Bool { get }
+    func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R
+    func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray)
+}
+
 /// Runtime availability for type-erased model adapters whose static wrapper
 /// type cannot express whether the wrapped target implements top-two.
 public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {

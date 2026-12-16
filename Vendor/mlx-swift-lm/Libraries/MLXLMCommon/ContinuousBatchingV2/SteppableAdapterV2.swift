@@ -476,6 +476,30 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPPolicyTopTwoProviding {
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPPolicyTopTwoNonFiniteProviding {
+    public var cbv2MTPTopTwoNonFiniteAvailable: Bool {
+        (model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)?.cbv2MTPTopTwoNonFiniteAvailable
+            ?? false
+    }
+
+    public func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R {
+        guard let provider = model as? any CBv2MTPPolicyTopTwoNonFiniteProviding else {
+            return try body()
+        }
+        return try provider.cbv2WithDeferredLogitsMask(body)
+    }
+
+    public func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray) {
+        guard let provider = model as? any CBv2MTPPolicyTopTwoNonFiniteProviding else {
+            preconditionFailure(
+                "CBv2 MTP fused top-two reached a target without the additive provider")
+        }
+        return provider.cbv2MTPTopTwoAndNonFinite(logits)
+    }
+}
+
 extension CBv2SteppableLanguageModelAdapter:
     CBv2MTPPolicyTopTwoCapabilityProviding
 {
