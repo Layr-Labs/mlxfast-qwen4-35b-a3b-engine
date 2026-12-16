@@ -54,15 +54,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
     ) -> (any CBv2MTPPrefixCheckpoint)? {
         guard let state = requestState as? RequestState,
             state.owner == ObjectIdentifier(self), !state.isReleased,
-            !state.roundInFlight, state.cacheOffset == 0,
+            !state.roundInFlight,
             count > 1, state.committedInputCount == count - 1,
-            !state.backlogHidden.isEmpty,
-            state.backlogHidden.count == state.backlogTokens.count,
             let frontier = state.targetHiddenFrontier,
             let descriptors = prefixCheckpointTensorDescriptors(targetInputCount: count)
         else { return nil }
-        let arrays = [concatenated(state.backlogHidden, axis: 1),
-                      concatenated(state.backlogTokens, axis: 1), frontier]
+        // An unprimed head's history is its backlog; a head primed with the
+        // prompt's final chunk kept the folded history (`primedPrompt`).
+        let history: (hidden: [MLXArray], tokens: [MLXArray])
+        if state.cacheOffset == 0, !state.backlogHidden.isEmpty,
+            state.backlogHidden.count == state.backlogTokens.count
+        {
+            history = (state.backlogHidden, state.backlogTokens)
+        } else if let primed = state.primedPrompt, state.backlogTokens.isEmpty,
+            state.cacheOffset == primed.tokens.dim(1)
+        {
+            history = ([primed.hidden], [primed.tokens])
+        } else {
+            return nil
+        }
+        let arrays = [concatenated(history.hidden, axis: 1),
+                      concatenated(history.tokens, axis: 1), frontier]
         guard matches(arrays, descriptors: descriptors) else { return nil }
         // Byte-preserving compaction only, charged by complete-checkpoint
         // capture before this call. Never normalize or cast restored history.

@@ -483,6 +483,13 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     func observeCommittedTarget(
         _ observation: CBv2MTPCommittedTargetObservation,
         requestState: any CBv2MTPRequestState)
+    /// Called right after the observation of a request's final prompt chunk,
+    /// while that target step's graph is still being built. A drafter may
+    /// fold its queued prompt history into its own state here and return the
+    /// arrays to evaluate with the step (before its sampled token is read
+    /// back). Assistant state only; target inputs and outputs are unchanged.
+    /// Default: nothing.
+    func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray]
 
     /// Draft-head shortlist opt-in. Non-nil K asks target verification to
     /// additionally surface each verify position's top-K token ids and
@@ -608,6 +615,9 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
 
 extension CBv2MTPRequestStatefulDrafter {
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        []
+    }
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray] {
         []
     }
     public var compactsStepObservedHistory: Bool { false }

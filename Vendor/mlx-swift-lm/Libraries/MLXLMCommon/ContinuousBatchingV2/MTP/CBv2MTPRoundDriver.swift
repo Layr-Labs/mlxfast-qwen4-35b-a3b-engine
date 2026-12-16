@@ -329,6 +329,10 @@ final class CBv2MTPRoundDriver {
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
+    /// Fixed-depth builds of a request-stateful drafter adapt each request's
+    /// depth below the declared ceiling (`CBv2MTPCeilingDepthPolicy`).
+    let adaptsUnderCeiling: Bool
+    private var ceilingAcceptance: [CBv2RequestID: CBv2MTPCeilingAcceptance] = [:]
 
     /// `DARKBLOOM_CBV2_MTP_COLD_REFRESH=0/false/no/off` turns the cold-outlier
     /// refresh off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); on for
@@ -488,6 +492,9 @@ final class CBv2MTPRoundDriver {
             && stateful?.requiresCommittedObservationFence == false
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
+        self.adaptsUnderCeiling =
+            CBv2MTPCeilingDepthPolicy.enabled && stateful != nil
+            && (config.fixedDraftTokens ?? 0) > 1 && config.maxDraftTokens > 1
         self.config = config
         self.drafter = drafter
         self.model = model
@@ -1205,6 +1212,38 @@ final class CBv2MTPRoundDriver {
         configured && environment != "0"
     }
 
+    /// The ceiling policy's depth for this request's next round: 1 ...
+    /// `offeredDepth` (`CBv2MTPCeilingDepthPolicy.select`). Pure.
+    func ceilingDepth(for id: CBv2RequestID, offeredDepth: Int) -> Int {
+        guard adaptsUnderCeiling, offeredDepth > 1 else { return offeredDepth }
+        if let unvisited = CBv2MTPCeilingDepthPolicy.unvisitedDepth(upTo: offeredDepth) {
+            return unvisited
+        }
+        // A context-copy proposal drafts from the request's own tokens (the
+        // round does not train the estimates): keep the ceiling for it.
+        // `copiedDraftCount` is pure (`Qwen4ExpMTPContextCopy.propose`).
+        if let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let state = assistantStates[id],
+            stateful.copiedDraftCount(requestState: state, limit: offeredDepth) > 0
+        {
+            return offeredDepth
+        }
+        return CBv2MTPCeilingDepthPolicy.select(
+            ceiling: offeredDepth,
+            acceptance: ceilingAcceptance[id] ?? CBv2MTPCeilingAcceptance())
+    }
+
+    /// True while a round planned at `depth` is one of the ceiling policy's
+    /// warm-visit rounds (`CBv2MTPCeilingDepthPolicy.unvisitedDepth`): such a
+    /// round verifies its planned width, so the drafter does not narrow it.
+    func ceilingWarmVisitPending(upTo depth: Int) -> Bool {
+        adaptsUnderCeiling && CBv2MTPCeilingDepthPolicy.unvisitedDepth(upTo: depth) != nil
+    }
+
+    func ceilingAcceptanceForTesting(_ id: CBv2RequestID) -> CBv2MTPCeilingAcceptance? {
+        ceilingAcceptance[id]
+    }
+
     func observeRequestAcceptance(
         id: CBv2RequestID,
         draftedDepth: Int,
@@ -1212,6 +1251,13 @@ final class CBv2MTPRoundDriver {
         rejectionObserved: Bool,
         endedByTruncation: Bool
     ) {
+        if adaptsUnderCeiling, !endedByTruncation {
+            var state = ceilingAcceptance[id] ?? CBv2MTPCeilingAcceptance()
+            state.observe(
+                drafted: draftedDepth, accepted: acceptedDepth,
+                rejectionObserved: rejectionObserved)
+            ceilingAcceptance[id] = state
+        }
         guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else { return }
         var state = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
         state.observe(
@@ -1297,6 +1343,7 @@ final class CBv2MTPRoundDriver {
         releaseAssistantState(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        ceilingAcceptance.removeValue(forKey: id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1310,6 +1357,7 @@ final class CBv2MTPRoundDriver {
         seedMarks.remove(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        ceilingAcceptance.removeValue(forKey: id)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1355,11 +1403,12 @@ final class CBv2MTPRoundDriver {
         seedMarks.removeAll(keepingCapacity: false)
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
+        ceilingAcceptance.removeAll(keepingCapacity: false)
     }
 
     var requestStateCountForTesting: Int {
         carries.count + assistantStates.count + requestAcceptance.count
-            + roundMarks.count + seedMarks.count + pendingSeedCosts.count
+            + ceilingAcceptance.count + roundMarks.count + seedMarks.count + pendingSeedCosts.count
     }
 
     // MARK: Metrics (lock-protected; polled cross-thread)
@@ -1417,6 +1466,7 @@ final class CBv2MTPRoundDriver {
         drafted: Int, accepted: Int, emitted: Int,
         audit: CBv2MTPRoundAuditRecord? = nil
     ) {
+        if adaptsUnderCeiling { CBv2MTPCeilingDepthPolicy.noteFinalizedRound(depth: drafted) }
         metricsLock.lock()
         metrics.rounds += 1
         metrics.draftedTokens += drafted

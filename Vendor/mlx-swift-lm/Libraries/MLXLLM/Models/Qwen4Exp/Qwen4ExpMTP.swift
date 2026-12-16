@@ -806,6 +806,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
         var prefold: Prefold?
+        /// The prompt history folded into the head with the prompt's final
+        /// chunk (`primeObservedPromptHistory`), kept only until the first
+        /// round so a prefix checkpoint can still be captured from it.
+        var primedPrompt: (hidden: MLXArray, tokens: MLXArray)?
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -881,6 +885,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 + [targetHiddenFrontier].compactMap { $0 }
                 + roundTrustedHidden + roundTrustedTokens + roundRoots
                 + (prefold?.arrays ?? [])
+                + (primedPrompt.map { [$0.hidden, $0.tokens] } ?? [])
             return arrays.reduce(0) { total, array in
                 let (next, overflow) = total.addingReportingOverflow(array.nbytes)
                 return overflow ? Int.max : next
@@ -913,6 +918,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         func clearAll() {
             prefold = nil
+            primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -2287,6 +2293,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.backlogHidden.count == state.backlogTokens.count,
             "Lightning MTP trusted backlog diverged")
 
+        state.primedPrompt = nil
         state.roundBaseOffset = state.cacheOffset
         state.roundValidHistoryOffset = state.cacheOffset
         state.roundDraftSteps = 0
@@ -2319,6 +2326,53 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     static func resolvedPrimeTokens(modelType: String, override: Int?) -> Int {
         override ?? (isMoETarget(modelType: modelType) ? qwen4MoEPrimeTokens : 0)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_PRIME_AT_PREFILL`: fold the queued prompt history
+    /// into the empty head inside the step that observes the prompt's final
+    /// chunk (`primeObservedPromptHistory`), instead of at the first round's
+    /// first draft step. Same trusted rows in the same order; only the
+    /// head's cache is written, so target values are unchanged. Unset: on
+    /// for `qwen4_moe` targets, off for Flash-Next; `0/off` keeps the fold at
+    /// the first draft step. Read once.
+    static let primeAtPrefillOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PRIME_AT_PREFILL"])
+
+    var primesAtPrefill: Bool {
+        Self.primeAtPrefillOverride ?? Self.isMoETarget(modelType: target.configuration.modelType)
+    }
+
+    /// Folds the whole queued prompt history (every trusted pair before the
+    /// final prompt row, which stays the frontier) into an empty head, as the
+    /// first draft step's replay would, when that replay would be one
+    /// unbounded, unchunked pass. Returns the head arrays to evaluate with the
+    /// target step, or nothing (the first draft step then replays as before).
+    public func primeObservedPromptHistory(
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        guard primesAtPrefill, !Self.forceDoubleForward, !skipColdPromptReplay,
+            let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight, state.prefold == nil, state.cacheOffset == 0,
+            state.logicalInputBase == 0, state.targetHiddenFrontier != nil,
+            !state.backlogTokens.isEmpty,
+            state.backlogHidden.count == state.backlogTokens.count
+        else { return [] }
+        let rows = state.backlogInputCount
+        let chunk = Qwen4ExpMTPPriming.validatedChunkTokens(primeChunkTokens)
+        guard rows < Int.max, primeTokenLimit == 0 || rows + 1 <= primeTokenLimit,
+            chunk == 0 || rows + 1 <= chunk
+        else { return [] }
+        let hidden =
+            state.backlogHidden.count == 1
+            ? state.backlogHidden[0] : concatenated(state.backlogHidden, axis: 1)
+        let tokens =
+            state.backlogTokens.count == 1
+            ? state.backlogTokens[0] : concatenated(state.backlogTokens, axis: 1)
+        _ = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+        state.backlogHidden.removeAll(keepingCapacity: false)
+        state.backlogTokens.removeAll(keepingCapacity: false)
+        state.primedPrompt = (hidden, tokens)
+        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
     }
 
     /// Oldest trusted pairs a cold head skips under the priming bound.
@@ -2520,7 +2574,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return isMoETarget(modelType: modelType) ? 4 : nil
     }
 
-    static let draftHeadBits: Int? = draftHeadBitsOverride ?? nil
+    /// The draft rows' bit width as built (`resolvedDraftHeadBits`): 4 for
+    /// `qwen4_moe` targets unless `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS`
+    /// overrides it. The draft list reads the same rows, so it uses this too.
+    static let draftHeadBits: Int? = draftHeadBitsOverride ?? 4
     static let draftHeadGroupSize = 64
 
     /// The draft-only low-bit head rows (`draftHeadBits`), built eagerly at
@@ -2602,7 +2659,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
 
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
-    /// low-bit draft rows' first 49,152 rows plus the rows of
+    /// low-bit draft rows' first 16,384 rows plus the rows of
     /// every id the request has committed (prompt and output) at or past
     /// them, instead of the whole head-row prefix, whenever that list is the
     /// smaller. Each listed row is the same QMV as in the prefix and the
@@ -2614,12 +2671,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return 49_152
+        if let raw, let rows = Int(raw), rows >= 1024 { return rows }
+        return 16_384
     }()
 
     /// Committed ids past the leading rows a request may list (one 64-row
-    /// block); beyond that its drafts score the head-row prefix.
-    static let draftListMaximumIDs = 64
+    /// blocks); beyond that its drafts score the head-row prefix.
+    static let draftListMaximumIDs: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST_IDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, let ids = Int(raw), ids >= 1 { return ids }
+        return 256
+    }()
 
     private nonisolated(unsafe) static let draftListBase49152: MLXArray = {
         let base = MLXArray(Array(Int32(0) ..< Int32(49_152)))
@@ -2991,14 +3054,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
     /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), below 0.995 two, else the planned depth.
+    /// dropped), below 0.98 two, else the planned depth.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, 0.995)
+        if let raw {
+            let parts = raw.split(separator: ",").compactMap {
+                Float($0.trimmingCharacters(in: .whitespaces))
+            }
+            if parts.count == 2, parts[0] >= 0, parts[0] <= parts[1], parts[1] <= 1 {
+                return (parts[0], parts[1])
+            }
+        }
+        return (0.6, 0.98)
     }()
 
     public func narrowedDraftDepth(

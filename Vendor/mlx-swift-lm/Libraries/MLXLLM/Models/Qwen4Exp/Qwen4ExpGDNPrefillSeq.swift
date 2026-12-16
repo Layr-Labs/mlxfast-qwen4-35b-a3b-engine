@@ -1,0 +1,520 @@
+// Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
+//
+// The Qwen4 GDN prompt-window recurrence (`gatedDeltaBlockedSeq` of
+// MLXLMCommon/Qwen4ExpGDNBlocked.swift) with the value block as a parameter.
+// The kernel sources are that file's `gdnBlockedSeqSource` and
+// `gdnDeferredSource`, unchanged except for the kernel names.
+
+import Foundation
+import MLX
+import MLXLMCommon
+
+/// The stepper's prompt windows (one request, T >= 64, Dk == 128, no mask)
+/// can run the blocked sequential recurrence with 8 or 16 value rows per
+/// threadgroup (one or two rows per SIMD group) instead of 32 (four rows per
+/// SIMD group, walked one after another), optionally with each step's y
+/// reduction deferred into the next step (`deferY`, the same lane values
+/// reduced). Each value row keeps its own 32 lanes, its four contiguous Dk
+/// values a lane, the same Kahan dot, the same `simd_sum`s and the same
+/// per-step order; only the number of threadgroups over the value rows
+/// changes, so y and the state are the DB=32 kernel's bits. That kernel is
+/// the stock `gated_delta_step`'s arithmetic, as is the packed prompt kernel
+/// (probe-checked against it), so a recurrent state is the same whichever of
+/// them ran a window.
+///
+/// At model load, on this GPU (`prepare`): every variant runs random windows
+/// against DB=32, y and state compared bit for bit, and a mismatching variant
+/// is dropped. The passing variants and the shared prompt path
+/// (`gatedDeltaUpdate`: the packed kernel where its probe passed, else
+/// DB=32) are then timed on a 512-token window of the layer geometry and
+/// the fastest serves. Every candidate produces the same bits, so the choice
+/// changes only time. Kill: DARKBLOOM_QWEN4_GDN_PREFILL_SEQ=0.
+enum Qwen4ExpGDNPrefillSeq {
+    static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_SEQ"
+    static let threads = 256
+    static let minT = 64
+    static let keyHeadDim = 128
+
+    struct Variant: Hashable, CustomStringConvertible {
+        let valueBlock: Int
+        let deferY: Bool
+        var description: String { "db\(valueBlock)" + (deferY ? "-dy" : "") }
+    }
+
+    static let variants: [Variant] = [
+        Variant(valueBlock: 8, deferY: false), Variant(valueBlock: 16, deferY: false),
+        Variant(valueBlock: 8, deferY: true), Variant(valueBlock: 16, deferY: true),
+    ]
+
+    static let enabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    struct Geometry: Hashable {
+        let dtype: String
+        let keyHeads: Int
+        let valueHeads: Int
+        let valueHeadDim: Int
+    }
+
+    private static let lock = NSLock()
+    /// The variant serving each geometry (absent: the shared prompt path).
+    nonisolated(unsafe) private static var selected: [Geometry: Variant] = [:]
+    nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
+        Geometry(
+            dtype: String(describing: q.dtype), keyHeads: q.dim(2), valueHeads: v.dim(2),
+            valueHeadDim: v.dim(3))
+    }
+
+    static func blockT(for dtype: DType) -> Int {
+        dtype == .float32 ? 16 : 32
+    }
+
+    private static func kernel(blockT: Int, valueBlock: Int, deferY: Bool) -> MLXFast.MLXFastKernel {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = blockT * 1000 + valueBlock + (deferY ? 100_000 : 0)
+        if let existing = kernels[key] { return existing }
+        let name =
+            "darkbloom_qwen4_gdn_prefill_seq_tb\(blockT)_db\(valueBlock)" + (deferY ? "_dy" : "")
+        let built = MLXFast.metalKernel(
+            name: name,
+            inputNames: ["q", "k", "v", "g", "beta", "state_in", "T"],
+            outputNames: ["y", "state_out"],
+            source: deferY
+                ? gdnPrefillSeqDeferredSource(blockT: blockT, valueBlock: valueBlock)
+                : gdnPrefillSeqSource(blockT: blockT, valueBlock: valueBlock),
+            header: gdnPrefillSeqHeader)
+        kernels[key] = built
+        return built
+    }
+
+    /// The recurrence over `[B, T, H, D]` windows with `valueBlock` rows per
+    /// threadgroup; grid `(threads * Dv / valueBlock, Hv, B)`.
+    static func run(
+        q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray,
+        valueBlock: Int, deferY: Bool
+    ) -> (MLXArray, MLXArray) {
+        let B = q.dim(0)
+        let T = q.dim(1)
+        let Hv = v.dim(2)
+        let Dv = v.dim(3)
+        let built = kernel(blockT: blockT(for: q.dtype), valueBlock: valueBlock, deferY: deferY)
+        let outputs = built(
+            [q, k, v, g, beta, state, MLXArray(T)],
+            template: [
+                ("InT", q.dtype),
+                ("Dk", q.dim(3)),
+                ("Dv", Dv),
+                ("Hk", q.dim(2)),
+                ("Hv", Hv),
+            ],
+            grid: (threads * (Dv / valueBlock), Hv, B),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [[B, T, Hv, Dv], state.shape],
+            outputDTypes: [q.dtype, .float32])
+        return (outputs[0], outputs[1])
+    }
+
+    private static func covers(q: MLXArray, v: MLXArray, valueBlock: Int) -> Bool {
+        q.ndim == 4 && v.ndim == 4 && q.dim(1) >= minT && q.dim(3) == keyHeadDim
+            && v.dim(3) % 32 == 0 && v.dim(3) % valueBlock == 0 && q.dim(2) > 0
+            && v.dim(2) % q.dim(2) == 0
+    }
+
+    /// The shared prompt path's choice for these flags (the pipelined
+    /// kernel is an inexact opt-in; with it on, or the blocked kernels off,
+    /// this module stays out).
+    private static var sharedPathIsExactBlocked: Bool {
+        Qwen4ExpFusions.isEnabled && Qwen4ExpGDNBlockedSeq.isEnabled()
+            && !Qwen4ExpGDNPipelined.isEnabled()
+    }
+
+    /// `gatedDeltaUpdate(q:k:v:a:b:aLog:dtBias:state:mask: nil,
+    /// useBlockedSeq: true)` for a prompt window, or nil where not covered
+    /// (kill switch, flags, geometry, or the shared path selected).
+    static func update(
+        q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray, aLog: MLXArray,
+        dtBias: MLXArray, state: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard enabledInProcess, sharedPathIsExactBlocked, q.ndim == 4, v.ndim == 4,
+            let variant = lock.withLock({ selected[geometry(q: q, v: v)] }),
+            covers(q: q, v: v, valueBlock: variant.valueBlock)
+        else { return nil }
+        let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+        let state = state.dtype == .float32 ? state : state.asType(.float32)
+        return run(
+            q: q, k: k, v: v, g: g, beta: beta, state: state, valueBlock: variant.valueBlock,
+            deferY: variant.deferY)
+    }
+
+    private struct Window {
+        let q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
+    }
+
+    private static func randomWindow(
+        seed: UInt64, T: Int, keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int,
+        dtype: DType
+    ) -> Window {
+        let key = MLXRandom.split(key: MLXRandom.key(seed), into: 6)
+        let rawQ = MLXRandom.normal([1, T, keyHeads, keyDim], key: key[0])
+        let rawK = MLXRandom.normal([1, T, keyHeads, keyDim], key: key[1])
+        // L2-normalised q and k, as the layer's prework writes them.
+        let q = (rawQ * rsqrt((rawQ * rawQ).sum(axis: -1, keepDims: true))
+            * pow(Float(keyDim), -0.5)).asType(dtype)
+        let k = (rawK * rsqrt((rawK * rawK).sum(axis: -1, keepDims: true))).asType(dtype)
+        let v = MLXRandom.normal([1, T, valueHeads, valueDim], key: key[2]).asType(dtype)
+        let g = MLXRandom.uniform(low: Float(0.5), high: Float(1.0), [1, T, valueHeads], key: key[3])
+        let beta = MLXRandom.uniform(low: Float(0), high: Float(1), [1, T, valueHeads], key: key[4])
+        let state = MLXRandom.normal([1, valueHeads, valueDim, keyDim], key: key[5]) * 0.1
+        eval(q, k, v, g, beta, state)
+        return Window(q: q, k: k, v: v, g: g, beta: beta, state: state)
+    }
+
+    /// Load-time check and choice for one layer geometry (see the type).
+    static func prepare(
+        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int, dtype: DType = .bfloat16
+    ) {
+        guard enabledInProcess, sharedPathIsExactBlocked, keyDim == keyHeadDim,
+            valueDim % 32 == 0, keyHeads > 0, valueHeads % keyHeads == 0
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        // Bit check: several lengths, a partial last block included.
+        var passing = variants.filter { valueDim % $0.valueBlock == 0 }
+        for (seed, T) in [(0, 512), (1, 77), (2, 160)] where !passing.isEmpty {
+            let w = randomWindow(
+                seed: UInt64(9100 + seed), T: T, keyHeads: keyHeads, valueHeads: valueHeads,
+                keyDim: keyDim, valueDim: valueDim, dtype: dtype)
+            let reference = run(
+                q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state, valueBlock: 32,
+                deferY: false)
+            eval(reference.0, reference.1)
+            passing = passing.filter { variant in
+                let candidate = run(
+                    q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
+                    valueBlock: variant.valueBlock, deferY: variant.deferY)
+                let same =
+                    arrayEqual(reference.0.view(dtype: .uint16), candidate.0.view(dtype: .uint16))
+                    .item(Bool.self)
+                    && arrayEqual(
+                        reference.1.view(dtype: .uint32), candidate.1.view(dtype: .uint32)
+                    ).item(Bool.self)
+                return same
+            }
+        }
+        // Timing: the shared path and each passing variant, interleaved,
+        // best of several rounds of back-to-back windows.
+        let w = randomWindow(
+            seed: 9200, T: 512, keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim,
+            valueDim: valueDim, dtype: dtype)
+        let shared: () -> (MLXArray, MLXArray) = {
+            Qwen4ExpGDNPacked.update(
+                q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+                ?? gatedDeltaBlockedSeq(
+                    q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+        }
+        var candidates: [(name: String, variant: Variant?, body: () -> (MLXArray, MLXArray))] = [
+            ("shared", nil, shared)
+        ]
+        for variant in passing {
+            candidates.append(
+                (
+                    variant.description, variant,
+                    {
+                        run(
+                            q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
+                            valueBlock: variant.valueBlock, deferY: variant.deferY)
+                    }
+                ))
+        }
+        var best = [Double](repeating: .infinity, count: candidates.count)
+        let chain = 6
+        for round in 0 ..< 6 {
+            for (index, candidate) in candidates.enumerated() {
+                Stream().synchronize()
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                var outputs: [MLXArray] = []
+                for _ in 0 ..< chain {
+                    let (y, s) = candidate.body()
+                    outputs.append(y)
+                    outputs.append(s)
+                }
+                eval(outputs)
+                Stream().synchronize()
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6 / Double(chain)
+                // Round 0 compiles the pipelines.
+                if round > 0 { best[index] = min(best[index], ms) }
+            }
+        }
+        let winner = best.indices.min(by: { best[$0] < best[$1] }) ?? 0
+        let chosen = candidates[winner].variant
+        let geometry = Geometry(
+            dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
+            valueHeadDim: valueDim)
+        lock.withLock { selected[geometry] = chosen }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let timings = candidates.indices.map {
+            "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
+        }.joined(separator: " ")
+        let message =
+            "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/"
+            + "\(variants.count) variants exact; T=512 \(timings); "
+            + "serving \(candidates[winner].name), \(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
+    }
+}
+
+extension Qwen4ExpTextModel {
+    /// `Qwen4ExpGDNPrefillSeq`'s load-time check and choice (one GDN layer's
+    /// geometry covers every GDN layer), so serving never syncs on it.
+    func prepareGDNPrefillSeqSelfCheck() {
+        guard let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn else {
+            return
+        }
+        Qwen4ExpGDNPrefillSeq.prepare(
+            keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
+            valueDim: gdn.headVDim)
+    }
+}
+
+private let gdnPrefillSeqHeader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    """
+
+private func gdnPrefillSeqSource(blockT: Int, valueBlock: Int) -> String {
+    """
+        constexpr int TB = \(blockT);
+        constexpr int DB = \(valueBlock);
+        const int tid = thread_position_in_threadgroup.x;
+        const int blk = threadgroup_position_in_grid.x;
+        const int hv  = threadgroup_position_in_grid.y;
+        const int b   = threadgroup_position_in_grid.z;
+        const int hk  = hv / (Hv / Hk);
+        const int dv0 = blk * DB;
+
+        // Preserve the canonical gated_delta_step reduction exactly: one
+        // 32-lane SIMD group per value row, with each lane owning four
+        // contiguous Dk values. Eight SIMD groups cover DB / 8 value rows
+        // each.
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
+        const int simd = tid / 32;
+        const int lane = tid % 32;
+        const int d0 = lane * 4;
+
+        threadgroup InT k_s[TB][Dk + 8];
+        threadgroup InT q_s[TB][Dk + 8];
+        threadgroup InT v_s[TB][DB + 8];
+        threadgroup float g_s[TB];
+        threadgroup float b_s[TB];
+
+        const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+        const size_t krow = (size_t)Hk * Dk;
+
+        float st[DV_PER_SIMD][4];
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            const device float* S_in =
+                state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
+        }
+
+        device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tt = min(TB, T - t0);
+            for (int p = tid; p < tt * Dk; p += 256) {
+                const int r = p / Dk, d = p % Dk;
+                k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
+                q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+            }
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, d = p % DB;
+                v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
+            }
+            for (int p = tid; p < tt; p += 256) {
+                g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
+                b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int t = 0; t < tt; ++t) {
+                const float gt = g_s[t];
+                const float bt = b_s[t];
+                for (int j = 0; j < DV_PER_SIMD; ++j) {
+                    const int dv = simd * DV_PER_SIMD + j;
+                    float kv_mem = 0.0f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            st[j][i] = st[j][i] * gt;
+                            const float product =
+                                st[j][i] * (float)k_s[t][d0 + i];
+                            const float corrected = product - kv_compensation;
+                            const float next_sum = kv_mem + corrected;
+                            kv_compensation = (next_sum - kv_mem) - corrected;
+                            kv_mem = next_sum;
+                        }
+                    }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta =
+                        ((float)v_s[t][dv] - kv_mem) * bt;
+
+                    float out = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        st[j][i] =
+                            st[j][i] + (float)k_s[t][d0 + i] * delta;
+                        out += st[j][i] * (float)q_s[t][d0 + i];
+                    }
+                    out = simd_sum(out);
+                    if (lane == 0) {
+                        y_base[(size_t)(t0 + t) * Hv * Dv + dv] =
+                            (InT)out;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            device float* S_out =
+                state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
+        }
+    """
+}
+
+private func gdnPrefillSeqDeferredSource(blockT: Int, valueBlock: Int) -> String {
+    """
+        constexpr int TB = \(blockT);
+        constexpr int DB = \(valueBlock);
+        const int tid = thread_position_in_threadgroup.x;
+        const int blk = threadgroup_position_in_grid.x;
+        const int hv  = threadgroup_position_in_grid.y;
+        const int b   = threadgroup_position_in_grid.z;
+        const int hk  = hv / (Hv / Hk);
+        const int dv0 = blk * DB;
+
+        // Preserve the canonical gated_delta_step reduction exactly: one
+        // 32-lane SIMD group per value row, with each lane owning four
+        // contiguous Dk values. Eight SIMD groups cover DB / 8 value rows
+        // each.
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
+        const int simd = tid / 32;
+        const int lane = tid % 32;
+        const int d0 = lane * 4;
+
+        threadgroup InT k_s[TB][Dk + 8];
+        threadgroup InT q_s[TB][Dk + 8];
+        threadgroup InT v_s[TB][DB + 8];
+        threadgroup float g_s[TB];
+        threadgroup float b_s[TB];
+        threadgroup InT y_s[TB][DB];
+
+        const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+        const size_t krow = (size_t)Hk * Dk;
+
+        float st[DV_PER_SIMD][4];
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            const device float* S_in =
+                state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
+        }
+
+        device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tt = min(TB, T - t0);
+            for (int p = tid; p < tt * Dk; p += 256) {
+                const int r = p / Dk, d = p % Dk;
+                k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
+                q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+            }
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, d = p % DB;
+                v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
+            }
+            for (int p = tid; p < tt; p += 256) {
+                g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
+                b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float pend[DV_PER_SIMD];
+            for (int t = 0; t < tt; ++t) {
+                const float gt = g_s[t];
+                const float bt = b_s[t];
+                for (int j = 0; j < DV_PER_SIMD; ++j) {
+                    const int dv = simd * DV_PER_SIMD + j;
+                    float kv_mem = 0.0f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            st[j][i] = st[j][i] * gt;
+                            const float product =
+                                st[j][i] * (float)k_s[t][d0 + i];
+                            const float corrected = product - kv_compensation;
+                            const float next_sum = kv_mem + corrected;
+                            kv_compensation = (next_sum - kv_mem) - corrected;
+                            kv_mem = next_sum;
+                        }
+                    }
+                    // The previous step's y reduction, off the recurrence's
+                    // critical path (the same lane values, so the same sum).
+                    if (t > 0) {
+                        const float yprev = simd_sum(pend[j]);
+                        if (lane == 0) {
+                            y_s[t - 1][dv] = (InT)yprev;
+                        }
+                    }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta =
+                        ((float)v_s[t][dv] - kv_mem) * bt;
+
+                    float out = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        st[j][i] =
+                            st[j][i] + (float)k_s[t][d0 + i] * delta;
+                        out += st[j][i] * (float)q_s[t][d0 + i];
+                    }
+                    pend[j] = out;
+                }
+            }
+            for (int j = 0; j < DV_PER_SIMD; ++j) {
+                const float ylast = simd_sum(pend[j]);
+                if (lane == 0) {
+                    y_s[tt - 1][simd * DV_PER_SIMD + j] = (InT)ylast;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, c = p % DB;
+                y_base[(size_t)(t0 + r) * Hv * Dv + c] = y_s[r][c];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            device float* S_out =
+                state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
+        }
+    """
+}
