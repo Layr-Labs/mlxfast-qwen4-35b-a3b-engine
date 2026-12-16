@@ -6,18 +6,20 @@
 // `DARKBLOOM_QWEN4_PFMOE_GEMM=0`). The Metal text below is the shared
 // Qwen4ExpNAXGateUpMetalSources (MLXLMCommon; the oMLX m5_gather_qmm_nax
 // adaptation, Apple MIT and oMLX notices there and in MiMoV26NAXMetalSources)
-// copied line for line; only its three schedule constants are substituted
-// per kernel (kBM / kWM: rows per tile and SIMD groups along M; kBK: K depth
-// per barrier pair), as the shared `makeKernel` already does for kBM / kWM.
+// adapted here with shared descriptors and an optional SIMD-local weight
+// loader. The descriptors and staged BK128 loop come from akki-rock05's
+// 9c0b7393. That loop remains the register kernel's bitwise reference.
 //
 // What changes against Qwen4ExpNAXGateUp.launch:
 // - the tile descriptors come from the route's counting sort
 //   (Qwen4ExpPrefillMoE.sort), written once a layer and shared by gate/up and
 //   down, instead of one scan launch per GEMM;
-// - windows of at most `smallWindowTokens` tokens (about 16 rows an expert,
-//   a 64-row tile per expert holding ~16 rows) take 128-deep K steps: half
-//   the barrier pairs and twice the weight bytes in flight per loader thread
-//   (one whole g64 group a thread). Kill: `DARKBLOOM_QWEN4_PFMOE_WIDE=0`.
+// - short windows (at most 24 rows per expert on average) use one SIMD group
+//   per 32 weight rows, across all 64 assignment rows. Each lane loads one
+//   g64 group. Integer shuffles put each nibble in the same NAX fragment as
+//   the staged path, without threadgroup memory or barriers. Disable with
+//   DARKBLOOM_QWEN4_PFMOE_REGISTERS=0 to use the 128-deep staged loop, or
+//   DARKBLOOM_QWEN4_PFMOE_WIDE=0 to use the standard 64-deep schedule.
 //
 // Exact by construction: every output element is the same chain of 16x32x16
 // tensor ops over the same activation fragment and the same dequantized
@@ -25,10 +27,9 @@
 // 32, ... for any kBK), fp32 accumulators rounded once at the store, and the
 // SwiGLU epilogue rounds gate and up to the activation dtype where the plain
 // store would (the [rows, 512] activation is stored at bf16, then read by
-// down: the one seam, unchanged). Only barriers, tile cut and the source of
-// the descriptors move. Each kernel kind is still checked against the stock
-// graph bit for bit on its first window (Qwen4ExpNAXGateUp.checked); on a
-// mismatch the kind falls back to the shared NAX kernel (itself checked).
+// down at the same precision). Model preparation checks the register kernel against
+// the staged schedule, which has its own check against shared NAX and the
+// stock graph. A mismatch keeps the checked fallback for that kind.
 
 import Foundation
 import MLX
@@ -39,6 +40,16 @@ enum Qwen4ExpPrefillMoENax {
         Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GEMM")
     static let wideByEnvironment =
         Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_WIDE")
+    private static let registerWeights =
+        Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGISTERS")
+    @TaskLocal static var preparing = false
+    private struct Projection: Hashable {
+        let gated: Bool
+        let sparse: Bool
+    }
+    private static let choiceLock = NSLock()
+    nonisolated(unsafe) private static var chosen: [Projection: Bool] = [:]
+
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var gemmOverride: Bool?
     @TaskLocal static var wideOverride: Bool?
@@ -97,25 +108,57 @@ enum Qwen4ExpPrefillMoENax {
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool, schedule: Schedule
     ) -> MLXArray {
-        let bm = schedule.tileRows
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
         let rows = sorted.ids.size
         let colBlocks = n / 64
         let gx = schedule.gridX
-        let out = kernel(schedule)(
-            [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
-            ],
-            template: [
-                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                ("GX", gx),
-            ],
-            grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * colBlocks * 2, bm / 32),
-            threadGroup: (32, 2, bm / 32),
-            outputShapes: [[rows, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])
-        return out[0]
+        func run(_ registers: Bool) -> [MLXArray] {
+            let wm = registers ? 1 : schedule.tileRows / 32
+            let project = registers ? registerKernel : kernel(schedule)
+            return project(
+                [
+                    x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+                    MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+                ],
+                template: [
+                    ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+                    ("GX", gx),
+                ],
+                grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * colBlocks * 2, wm),
+                threadGroup: (32, 2, wm),
+                outputShapes: [[rows, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])
+        }
+
+        // Check the two A3B banks against the staged schedule, including a
+        // separate check for sparse windows such as the final layer's tail.
+        guard registerWeights, schedule.tileRows == 64, schedule.depthK == 128,
+            weight.dim(0) == 256, x.dtype == .bfloat16, x.size <= Int(UInt32.max),
+            (swiGLU && rowMap != nil && n == 1024 && k == 2048)
+                || (!swiGLU && rowMap == nil && n == 2048 && k == 512)
+        else { return run(false)[0] }
+        let key = Projection(gated: swiGLU, sparse: rows <= 8 * weight.dim(0))
+        if let useRegisters = choiceLock.withLock({ chosen[key] }) {
+            return run(useRegisters)[0]
+        }
+        let original = run(false)[0]
+        guard preparing else { return original }
+        // Never time a request. Calibration uses the prepared synthetic
+        // windows and actual banks. Leave the existing outer check intact.
+        let faster = (try? withError { error -> Bool in
+            guard let probe = run(true).first else { return false }
+            try error.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            try checkedEval(original, probe)
+            guard Qwen4ExpPrefillMoE.sameBits(original, probe) else { return false }
+            let selected = try Qwen4ExpKernelChoice.preferAlternative(
+                "register expert n\(n) k\(k) rows=\(rows)", outputs: 1
+            ) { useRegisters, _ in run(useRegisters) }
+            try error.check()
+            return selected
+        }) ?? false
+        choiceLock.withLock { chosen[key] = faster }
+        return original
     }
 
     private static func kernel(_ schedule: Schedule) -> MLXFast.MLXFastKernel {
@@ -129,27 +172,32 @@ enum Qwen4ExpPrefillMoENax {
     private static let kernelBM64BK64 = makeKernel(tileRows: 64, depthK: 64)
     private static let kernelBM64BK128 = makeKernel(tileRows: 64, depthK: 128)
     private static let kernelBM32BK64 = makeKernel(tileRows: 32, depthK: 64)
+    private static let registerKernel = makeKernel(tileRows: 64, depthK: 64, registers: true)
 
-    private static func makeKernel(tileRows: Int, depthK: Int) -> MLXFast.MLXFastKernel {
-        // One g64 group or less per loader thread and K step:
-        // kVPT = 64 x depthK / (tileRows / 32 x 64) <= 64.
-        precondition(64 * depthK / (tileRows * 2) <= 64)
+    private static func makeKernel(tileRows: Int, depthK: Int, registers: Bool = false)
+        -> MLXFast.MLXFastKernel
+    {
+        let wm = registers ? 1 : tileRows / 32
+        precondition(depthK / wm <= 64)
+        let mode = "#define QWEN4_PFMOE_REGISTERS \(registers ? 1 : 0)\n"
         let header = Self.header
             .replacingOccurrences(
-                of: "STEEL_CONST int kBM = 64;", with: "STEEL_CONST int kBM = \(tileRows);")
+                of: "STEEL_CONST int kBM = 64;", with: "STEEL_CONST int kBM = \(tileRows);"
+            )
             .replacingOccurrences(
-                of: "STEEL_CONST int kWM = 2;", with: "STEEL_CONST int kWM = \(tileRows / 32);")
+                of: "STEEL_CONST int kWM = 2;", with: "STEEL_CONST int kWM = \(wm);"
+            )
             .replacingOccurrences(
                 of: "STEEL_CONST int kBK = 64;", with: "STEEL_CONST int kBK = \(depthK);")
         return MLXFast.metalKernel(
-            name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)",
+            name: "qwen4_pfmoe_nax_affine4_bm\(tileRows)_bk\(depthK)" + (registers ? "_reg" : ""),
             inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map"],
             outputNames: ["y"], source: Self.source,
-            header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
+            header: MiMoV26NAXMetalSources.mlxHeader + "\n" + mode + header + "\n",
             ensureRowContiguous: true)
     }
 
-    // MARK: Metal (Qwen4ExpNAXGateUpMetalSources, line for line)
+    // MARK: Metal (adapted from Qwen4ExpNAXGateUpMetalSources)
 
     private static let header = #"""
         using namespace metal;
@@ -177,6 +225,23 @@ enum Qwen4ExpPrefillMoENax {
         static_assert(kGS % kVPT == 0, "one group per loader thread and K step");
         static_assert(kWords * 8 == kVPT, "whole packed words per loader thread");
         static_assert(kTN == 2, "paired 16x32x16 tensor ops");
+
+        #if QWEN4_PFMOE_REGISTERS
+        static_assert(kWM == 1 && kBK == kGS && kTPR == 1, "one group per lane");
+        // The four lanes sharing sc.y differ in bits 3 and 0. Lane j holds
+        // row sc.y + 8*j. Transpose their 4 x 4 packed halfwords so lane j
+        // gets nibble columns 4*j .. 4*j+3 from each of the four rows.
+        METAL_FUNC ushort4 transpose_packs(uint2 raw, uint lane) {
+          const bool high = (lane & 8u) != 0;
+          const bool odd = (lane & 1u) != 0;
+          const uint other = simd_shuffle_xor(high ? raw.x : raw.y, ushort(8));
+          const ushort2 lo = as_type<ushort2>(high ? other : raw.x);
+          const ushort2 hi = as_type<ushort2>(high ? raw.y : other);
+          const ushort2 send = odd ? ushort2(lo.x, hi.x) : ushort2(lo.y, hi.y);
+          const ushort2 recv = as_type<ushort2>(simd_shuffle_xor(as_type<uint>(send), ushort(1)));
+          return odd ? ushort4(recv.x, lo.y, recv.y, hi.y) : ushort4(lo.x, recv.x, hi.x, recv.y);
+        }
+        #endif
 
         // The pinned MLX functors of the compiled silu(gate) * up (our MLX fork
         // 72dffa2d, unary_ops.h Sigmoid and binary_ops.h Multiply), renamed.
@@ -294,39 +359,71 @@ enum Qwen4ExpPrefillMoENax {
           const int tile_rows = int(desc.z);
           const int K_it = K / kBK;
 
-          AffineTileLoader<T, EPI> loader(
-              w, scales, biases, expert, N, K, col_block, sgid * 32 + lane);
-
           const int m0 = kSM * int(sgid / kWN);
           const int rows = min(int(kSM), tile_rows - m0);
           const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
           const short2 sc = BaseNAXFrag::get_coord();
-          size_t x_off[kTM][2];
+          #if QWEN4_PFMOE_REGISTERS
+          const uint lid = sgid * 32 + uint(sc.y + 2 * sc.x);
+          using XOffset = uint;
+          #else
+          const uint lid = sgid * 32 + lane;
+          using XOffset = size_t;
+          #endif
+          AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);
+          XOffset x_off[kTM][2];
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < kTM; i++) {
             STEEL_PRAGMA_UNROLL
             for (short h = 0; h < 2; h++) {
               size_t off = 0;
-              if (rows > 0) {
+              if (QWEN4_PFMOE_REGISTERS ? i < m_frags : rows > 0) {
                 const int r = min(int(i * 16 + sc.y + h * 8), rows - 1);
                 const int sorted_row = row_start + m0 + r;
                 const size_t xr =
                     ROW_MAP ? size_t(row_map[sorted_row]) : size_t(sorted_row);
                 off = xr * size_t(K) + size_t(sc.x);
               }
-              x_off[i][h] = off;
+              x_off[i][h] = XOffset(off);
             }
           }
-          const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;
-
           NAXTile<float, kTM, kTN> D;
           D.clear();
 
           auto k_step = [&](const threadgroup T* wb, const int kb) {
+            #if QWEN4_PFMOE_REGISTERS
+            loader.fetch(kb);
+            float4 scale, bias;
+            STEEL_PRAGMA_UNROLL
+            for (short r = 0; r < 4; r++) {
+              const ushort src = ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8));
+              scale[r] = simd_shuffle(loader.s, src);
+              bias[r] = simd_shuffle(loader.b, src);
+            }
+            STEEL_PRAGMA_UNROLL
+            #else
             STEEL_PRAGMA_NO_UNROLL
+            #endif
             for (short kk1 = 0; kk1 < kBK; kk1 += kSK) {
               NAXTile<T, kTN, 2> Btile;
+              #if QWEN4_PFMOE_REGISTERS
+              STEEL_PRAGMA_UNROLL
+              for (short kk = 0; kk < 2; kk++) {
+                const short p = kk1 / 8 + kk * 2;
+                const ushort4 packs = transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);
+                STEEL_PRAGMA_UNROLL
+                for (short r = 0; r < 4; r++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short j = 0; j < 4; j++) {
+                    const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
+                    Btile.frag_at(r / 2, kk)[(r & 1) * 4 + j] =
+                        static_cast<T>(scale[r] * float(q) + bias[r]);
+                  }
+                }
+              }
+              #else
               Btile.template load<T, BKP, 1>(wb + kk1);
+              #endif
               const int k = kb * kBK + kk1;
               STEEL_PRAGMA_UNROLL
               for (short i = 0; i < kTM; i++) {
@@ -359,6 +456,12 @@ enum Qwen4ExpPrefillMoENax {
             }
           };
 
+          #if QWEN4_PFMOE_REGISTERS
+          for (int kb = 0; kb < K_it; kb++) {
+            k_step(Ws, kb);
+          }
+          #else
+          const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;
           if constexpr (DB) {
             loader.fetch(0);
             loader.store(Ws);
@@ -383,6 +486,7 @@ enum Qwen4ExpPrefillMoENax {
               k_step(wsg, kb);
             }
           }
+          #endif
 
           if (rows <= 0) {
             return;
@@ -392,6 +496,12 @@ enum Qwen4ExpPrefillMoENax {
             NAXTile<T, kTM, 1> act;
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < kTM; i++) {
+              #if QWEN4_PFMOE_REGISTERS
+              if (i >= m_frags) {
+                act.frag_at(i, 0) = vec<T, 8>(0);
+                continue;
+              }
+              #endif
               STEEL_PRAGMA_UNROLL
               for (short e = 0; e < BaseNAXFrag::kElemsPerFrag; e++) {
                 const T g = static_cast<T>(D.frag_at(i, 0)[e]);
@@ -422,8 +532,12 @@ enum Qwen4ExpPrefillMoENax {
         """#
 
     private static let source = #"""
+            #if QWEN4_PFMOE_REGISTERS
+            threadgroup T* Ws = nullptr;
+            #else
             constexpr int BKP = qwen4_gqmm::kBK + 16 / sizeof(T);
             threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP];
+            #endif
             const int N = params[0];
             const int K = params[1];
             const int col_blocks = N / qwen4_gqmm::kBN;

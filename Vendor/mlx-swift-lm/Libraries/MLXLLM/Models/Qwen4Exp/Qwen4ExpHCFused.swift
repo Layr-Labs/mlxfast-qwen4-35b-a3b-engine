@@ -395,6 +395,14 @@ enum Qwen4ExpHCFused {
         let width = plan.hcCount * plan.hidden
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        if let pending, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+            hyper.dtype == .bfloat16, pending.branch.dtype == .bfloat16,
+            pending.injection.dtype == .bfloat16,
+            let launch = sharedBranchLaunch(tokens: tokens, weight: norm.weight.dtype)
+        {
+            let outputs = launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse])
+            return (outputs[0], outputs[1])
+        }
         let residual = pending != nil
         let outputs = normKernel(
             [
@@ -410,6 +418,81 @@ enum Qwen4ExpHCFused {
             outputShapes: [[1, tokens, residual ? width : 1], [1, tokens, width]],
             outputDTypes: [hyper.dtype, hyper.dtype])
         return (residual ? outputs[0] : hyper, outputs[1])
+    }
+
+    private struct SharedBranchKey: Hashable {
+        let tokens: Int
+        let weight: DType
+    }
+
+    nonisolated(unsafe) private static var sharedBranchWeight: DType?
+    nonisolated(unsafe) private static var sharedBranchLaunches:
+        [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func sharedBranchLaunch(tokens: Int, weight: DType, probe: Bool = false)
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        launchCacheLock.withLock {
+            guard probe || sharedBranchWeight == weight else { return nil }
+            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            if let cached = sharedBranchLaunches[key] { return cached }
+            let launch = sharedBranchKernel.prepare(
+                template: [("T", DType.bfloat16), ("H", 2048)],
+                grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if sharedBranchLaunches.count < launchCacheLimit { sharedBranchLaunches[key] = launch }
+            return launch
+        }
+    }
+
+    /// Only the checked weight dtype uses the four-stream kernel. Smaller
+    /// prompts keep one group per stream for parallelism.
+    static func preCheckSharedBranch(_ norm: Qwen4ExpRMSNorm?) {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_SHARED_BRANCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !["0", "false", "off", "no"].contains(raw ?? ""),
+            isPrefillEnabled(), Qwen4ExpHyperConnectionCompile.residualFusionEnabled(),
+            Qwen4ExpHCPrefillNax.available, let norm, norm.dimensions == 8192,
+            norm.groupSize == 2048, norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32
+        else { return }
+        let tokens = 512
+        let wt = norm.weight.dtype
+        let ok = (try? withError { error -> Bool in
+            guard let launch = sharedBranchLaunch(tokens: tokens, weight: wt, probe: true)
+            else { return false }
+            func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+            }
+            let inputs = [
+                sample(8192, 8500), sample(2048, 8501), sample(4, 8502), norm.weight,
+                MLXArray([norm.eps]), MLXArray([Float(1) / 2048]),
+            ]
+            let original = normKernel.prepare(
+                template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
+                grid: (512, 4, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            let ref = original(inputs)
+            let got = launch(inputs)
+            try error.check()
+            guard ref.count == 2, got.count == 2 else { return false }
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            try checkedEval(ref, got)
+            for (a, b) in zip(ref, got) {
+                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                    arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                else { return false }
+            }
+            let useShared = try Qwen4ExpKernelChoice.preferAlternative(
+                "shared residual norm", outputs: 2
+            ) { shared, _ in (shared ? launch : original)(inputs) }
+            try error.check()
+            return useShared
+        }) ?? false
+        launchCacheLock.withLock { sharedBranchWeight = ok ? wt : nil }
+        let result = ok ? "selected" : "keeping the original norm"
+        FileHandle.standardError.write(Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
     }
 
     /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
@@ -448,6 +531,12 @@ enum Qwen4ExpHCFused {
         source: normSource,
         header: "",
         ensureRowContiguous: true)
+
+    private static let sharedBranchKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_shared_branch",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: sharedBranchSource, header: "", ensureRowContiguous: true)
 
     private static let upmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix",
@@ -521,6 +610,62 @@ func qwen4HCUpmixActDerived(_ source: String) -> String? {
             of: tail,
             with: "xb[i] = (col + i < K_SIZE) ? act[size_t(tok) * K_SIZE + col + i] : T(0);")
 }
+
+// One threadgroup per token. Keep the four values of branch in registers
+// across streams and repeat normSource's two reductions for each stream.
+private let sharedBranchSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tok = threadgroup_position_in_grid.z;
+    const size_t base = size_t(tok) * 4 * H + lid * 4;
+    T b[4];
+    float xs[4][4];
+    threadgroup float partials[4 * 16];
+    threadgroup float rms[4];
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 4; ++i) b[i] = branch[size_t(tok) * H + lid * 4 + i];
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        const size_t offset = base + s * H;
+        T g = inject[tok * 4 + s];
+        float total = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            T weighted = b[i] * g;
+            T h = hyper[offset + i] + weighted;
+            hidden[offset + i] = h;
+            float y = static_cast<float>(h);
+            xs[s][i] = y;
+            float sq = y * y;
+            total = sq + total;
+        }
+        float partial = simd_sum(total);
+        if (lane == 0) partials[s * 16 + gid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid < 4) {
+        float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
+        float sum = simd_sum(value);
+        if (lane == 0) {
+            float mean = sum * inv[0];
+            float shifted = mean + eps[0];
+            rms[gid] = metal::precise::rsqrt(shifted);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        float r = rms[s];
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            float scaled = xs[s][i] * r;
+            float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed[base + s * H + i] = static_cast<T>(out);
+        }
+    }
+    """
 
 // One threadgroup per (token, stream); thread t owns values [4t, 4t + 4).
 private let normSource = """

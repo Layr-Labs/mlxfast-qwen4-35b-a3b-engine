@@ -2973,6 +2973,7 @@ public class Qwen4ExpTextModel:
     let masksReservedTokens: Bool
     /// Verify windows score on the multi-token head (`Qwen4ExpMultirowHead`).
     let multirowHead: Bool
+    private let packedHead = Qwen4ExpPackedHead()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -3048,7 +3049,8 @@ public class Qwen4ExpTextModel:
             if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_HEAD"] == "0" {
                 return lmHead(hidden)
             }
-            return Qwen4ExpMultirowHead.logits(lmHead, hidden, multiToken: multirowHead)
+            return Qwen4ExpMultirowHead.logits(
+                lmHead, hidden, multiToken: multirowHead, packedHead: packedHead)
         }
         return model.embedTokens.asLinear(hidden)
     }
@@ -3257,12 +3259,15 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             FileHandle.standardError.write(Data(msg.utf8))
         }
         prepareTileSelfChecks()
-        preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
+        prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
+        preparePromptMoEChecks()
         prepareRouterGEMVSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
@@ -3373,6 +3378,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_HEAD"] != "0"
         {
             let result = Qwen4ExpAffineQMM.preCheckTiles(lmHead)
+            packedHead.prepare(lmHead)
             checked += result.checked
             failed += result.failed
         }
@@ -4147,24 +4153,25 @@ enum Qwen4ExpStageRepeat {
 
 extension Qwen4ExpTextModel {
     /// Load-time run of the prompt MoE on this checkpoint's first MoE layer for
-    /// both prefill schedules (512 tokens: the small-window kernels; 1024: the
-    /// standard ones), so the first-use bit checks of the shared NAX kernels
-    /// and of the Qwen4-owned GEMMs (`Qwen4ExpNAXGateUp.checked`: kernel against
-    /// the stock graph) settle here, not in the first timed prefill, and a
-    /// launch that fails to compile is caught: the owned GEMMs then stay off.
+    /// the regular and short-tail schedules plus the standard schedule, so the
+    /// first-use bit checks of `Qwen4ExpNAXGateUp` settle at load and any
+    /// launch failure keeps the stock fallback.
     func preparePromptMoEChecks() {
         guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
         var state: UInt64 = 0x9E37_79B9_7F4A_7C15
         let start = DispatchTime.now().uptimeNanoseconds
         let ok: Bool =
             (try? withError { _ -> Bool in
-                for tokens in [512, 1024] {
+                for tokens in [512, 1024, 128] {
                     let values: [Float] = (0 ..< tokens * 2048).map { _ in
                         state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
                         return Float(Int((state >> 33) % 2001) - 1000) / 500
                     }
                     let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
-                    guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
+                    let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
+                        Qwen4ExpSparseMoePrefill.apply(block, x)
+                    }
+                    guard let y = result else { continue }
                     try checkedEval(y)
                 }
                 return true
@@ -4173,9 +4180,8 @@ extension Qwen4ExpTextModel {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
             Data(
-                ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024 tokens): "
+                ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024, 128 tokens): "
                     + (ok ? "ok" : "ERROR: owned GEMMs off") + String(format: ", %.0f ms\n", ms))
                     .utf8))
     }
-
 }
