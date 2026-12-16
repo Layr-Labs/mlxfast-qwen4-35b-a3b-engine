@@ -588,6 +588,16 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int?
+    /// One-request rounds: called before draft step `drafted + 1` is built
+    /// (`drafted` >= 1 steps so far, `planned` the round's depth). Returning
+    /// `drafted` ends the round's drafting there, exactly as
+    /// `narrowedDraftDepth` would have after that step, without building it;
+    /// the drafter's state already holds only the `drafted` proposals. The
+    /// drafter must not wait for device work to decide. nil builds the step.
+    /// Every depth verifies exactly. Default nil.
+    func readyNarrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -634,6 +644,9 @@ extension CBv2MTPRequestStatefulDrafter {
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
     public func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
+    public func readyNarrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? { nil }
     public func draftRowsStep(

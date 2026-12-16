@@ -883,6 +883,18 @@ extension EngineLoopV2 {
                     }
                     return requestState
                 }
+                // A drafter that can already tell the round ends at the steps
+                // drafted so far says so before the next step is built
+                // (`readyNarrowedDraftDepth`): the same window as its
+                // `narrowedDraftDepth` verdict after that step, without the
+                // step's build and device work.
+                if batch == 1, draftIndex > 0,
+                    stateful.readyNarrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex,
+                        planned: plannedDepth) == draftIndex
+                {
+                    break
+                }
                 let shortlists = verifyRows.map { draftIndex == 0 ? $0.carry!.shortlist : nil }
                 // A cohort drafts its rows together when the drafter batches
                 // them (shared launches); otherwise, and for one row, per row.
