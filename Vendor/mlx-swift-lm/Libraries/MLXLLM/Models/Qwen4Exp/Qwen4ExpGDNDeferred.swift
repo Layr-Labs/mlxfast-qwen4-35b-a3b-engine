@@ -114,6 +114,55 @@ enum Qwen4ExpGDNDeferred {
     private static let stepKernel = makeStepKernel(vec: false)
     private static let stepKernelVec = makeStepKernel(vec: true)
 
+    private struct StepLaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+        let steps: Int
+        let rowsPerSimdgroup: Int
+    }
+
+    private struct FoldLaunchKey: Hashable {
+        let vec: Bool
+        let valueHeads: Int
+        let rowsPerSimdgroup: Int
+        let keep: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var stepLaunchCache:
+        [StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var foldLaunchCache:
+        [FoldLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedStepLaunch(
+        for key: StepLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = stepLaunchCache[key] { return cached }
+            let launch = build()
+            if stepLaunchCache.count < launchCacheLimit {
+                stepLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private static func cachedFoldLaunch(
+        for key: FoldLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = foldLaunchCache[key] { return cached }
+            let launch = build()
+            if foldLaunchCache.count < launchCacheLimit {
+                foldLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     /// B == 1 verify window with the deferred state; nil where not covered.
     static func step(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
@@ -125,7 +174,8 @@ enum Qwen4ExpGDNDeferred {
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
             convState.dim(2) == qkv.dim(2), convState.dim(1) == 3,
-            ssm.shape == [1, valueHeads, 128, 128], ssm.dtype == .float32,
+            ssm.ndim == 4, ssm.dim(0) == 1, ssm.dim(1) == valueHeads,
+            ssm.dim(2) == 128, ssm.dim(3) == 128, ssm.dtype == .float32,
             Qwen4ExpGDNFusedStep.eligible(
                 qkv: qkv, z: z, a: a, b: b, convWeight: convWeight, aLog: aLog,
                 dtBias: dtBias, qScale: qScale, normWeight: normWeight,
@@ -135,21 +185,33 @@ enum Qwen4ExpGDNDeferred {
         let channels = qkv.dim(2)
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let o = kernel(
-            [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-                normWeight, epsilon],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rps),
-            ],
-            grid: (32, 128 / rps, valueHeads),
-            threadGroup: (32, 128 / rps, 1),
-            outputShapes: [
-                [1, steps, valueHeads, 128], [1, steps, 3, channels],
-                [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
-                [1, steps, valueHeads, 2],
-            ],
-            outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        let launch = cachedStepLaunch(
+            for: StepLaunchKey(
+                kernel: ObjectIdentifier(kernel),
+                keyHeads: keyHeads,
+                valueHeads: valueHeads,
+                channels: channels,
+                steps: steps,
+                rowsPerSimdgroup: rps)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps),
+                ],
+                grid: (32, 128 / rps, valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [
+                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
+                    [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
+                    [1, steps, valueHeads, 2],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        }
+        let o = launch([
+            qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+            normWeight, epsilon,
+        ])
         return Step(
             normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
@@ -217,21 +279,111 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    /// Kill: `DARKBLOOM_QWEN4_GDN_FOLD_VEC=0`.
+    static let foldVecEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_VEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Tuning: `DARKBLOOM_QWEN4_GDN_FOLD_RPS=4|8` (default `8`).
+    static let foldRPS: Int = {
+        if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_RPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v == 4 || v == 8
+        {
+            return v
+        }
+        return 8
+    }()
+
+    private static let foldVecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_fold_vec",
+        inputNames: ["base", "tape", "gb"],
+        outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              const float4 sv = *(const device float4*)(
+                  base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx);
+              state[r][0] = sv.x;
+              state[r][1] = sv.y;
+              state[r][2] = sv.z;
+              state[r][3] = sv.w;
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)(k_ + 4 * dk_idx);
+              const T k_reg[4] = {kv[0], kv[1], kv[2], kv[3]};
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              *(device float4*)(o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx) = float4(
+                  state[r][0], state[r][1], state[r][2], state[r][3]);
+            }
+            """,
+        ensureRowContiguous: true)
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
-        let rps = 4
-        return foldKernel(
-            [base.reshaped(valueHeads, 128, 128), tape, tapeGB],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
-            ],
-            grid: (32, 128 / rps, valueHeads),
-            threadGroup: (32, 128 / rps, 1),
-            outputShapes: [[1, valueHeads, 128, 128]],
-            outputDTypes: [.float32])[0]
+        let rps = foldRPS
+        let useVec = foldVecEnabled
+        let k = useVec ? foldVecKernel : foldKernel
+        let launch = cachedFoldLaunch(
+            for: FoldLaunchKey(
+                vec: useVec, valueHeads: valueHeads, rowsPerSimdgroup: rps, keep: keep)
+        ) {
+            k.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+                ],
+                grid: (32, 128 / rps, valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [[1, valueHeads, 128, 128]],
+                outputDTypes: [.float32])
+        }
+        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
     }
 
     // MARK: staging
@@ -388,6 +540,13 @@ extension Qwen35GatedDeltaNet {
         }
         let (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
         let state = recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
+        // The window on the tape launch where it is verified (`Qwen4ExpGDNTape`).
+        if let taped = qwen4TapeVerify(
+            qkv: qkv, z: z, a: a, b: b, state: state, modelLayerIndex: modelLayerIndex,
+            evaluation: recurrentState[0])
+        {
+            return taped
+        }
         let convState =
             state?.conv
             ?? MLXArray.zeros([1, convKernelSize - 1, convDim], dtype: inputs.dtype)

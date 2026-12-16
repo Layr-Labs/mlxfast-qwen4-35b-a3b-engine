@@ -182,6 +182,171 @@ final class Qwen4ExpPLEShardGather {
         return bindings(shards) != nil
     }
 
+    /// `DARKBLOOM_QWEN4_PLE_GATHER_DEQUANT=0` restores the separate shard
+    /// gather + `stacked(packed/affine)` + `dequantized` + `* weightScale` path.
+    static let fusedDequantEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_GATHER_DEQUANT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let fusedDequantVerdictLock = NSLock()
+    nonisolated(unsafe) private static var fusedDequantVerdict: Bool?
+
+    /// Load-time bit-for-bit self-check of the fused 4-bit gather+dequant+scale
+    /// kernel against `values(_:shards:) * weightScale`.
+    func preCheckScaledValues(shards: [Embedding], weightScale: MLXArray) -> (checked: Int, failed: Int) {
+        guard Self.fusedDequantEnabled,
+            let windows, !windows.isEmpty,
+            Device.defaultDevice().deviceType == .gpu,
+            weightScale.size == 1, weightScale.dtype == .bfloat16,
+            let binding = bindings(shards)
+        else { return (0, 0) }
+        let (layout, prefixes) = binding
+        guard layout.bits == 4, layout.groupSize == 32,
+            layout.scalesDType == .bfloat16,
+            layout.words * 8 == headEmbedDim,
+            layout.groups * 4 == layout.words
+        else { return (0, 0) }
+        if Self.fusedDequantVerdictLock.withLock({ Self.fusedDequantVerdict }) != nil {
+            return (0, 0)
+        }
+        let ok = ensureFusedDequantVerdict(
+            windows: windows, layout: layout, prefixes: prefixes,
+            shards: shards, weightScale: weightScale, when: "load")
+        return (1, ok ? 0 : 1)
+    }
+
+    private func ensureFusedDequantVerdict(
+        windows: [Window], layout: Layout, prefixes: [[MLXArray]],
+        shards: [Embedding], weightScale: MLXArray, when: String
+    ) -> Bool {
+        if let known = Self.fusedDequantVerdictLock.withLock({ Self.fusedDequantVerdict }) {
+            return known
+        }
+        let ok = selfCheckScaledValues(
+            windows: windows, layout: layout, prefixes: prefixes,
+            shards: shards, weightScale: weightScale)
+        Self.fusedDequantVerdictLock.withLock { Self.fusedDequantVerdict = ok }
+        let msg =
+            "[qwen4-ple-gather-dequant] "
+            + (ok ? "self-check ok (\(when))\n"
+                : "self-check MISMATCH (\(when)): keeps separate gather+dequant\n")
+        FileHandle.standardError.write(Data(msg.utf8))
+        return ok
+    }
+
+    private func selfCheckScaledValues(
+        windows: [Window], layout: Layout, prefixes: [[MLXArray]],
+        shards: [Embedding], weightScale: MLXArray
+    ) -> Bool {
+        let row0 = windows.map { Int64(shardOffsets[$0.start]) }
+        let row1 = windows.map { Int64(max(shardOffsets[$0.start], shardOffsets[$0.stop] - 1)) }
+        let probe = MLXArray(row0 + row1, [2, windows.count])
+        let got = launchScaledValues(
+            probe, windows: windows, layout: layout, prefixes: prefixes, weightScale: weightScale)
+        guard let base = values(probe, shards: shards) else { return false }
+        let want = base.reshaped(2, windows.count * headEmbedDim) * weightScale
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(got, want)
+        guard got.shape == want.shape, got.dtype == .bfloat16, want.dtype == .bfloat16 else {
+            return false
+        }
+        let diff = notEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
+            .asType(.int32).sum().item(Int.self)
+        return diff == 0
+    }
+
+    /// Fused windowed gather + 4-bit g32 affine dequant + `* weightScale` for
+    /// memory-resident bfloat16 PLE tables. Returns `[rows, columns * headEmbedDim]`
+    /// in bfloat16, eliminating `stacked(affine)`, `dequantized`, and the
+    /// trailing scale launch while parallelizing across `layout.words`.
+    func scaledValues(_ ids: MLXArray, shards: [Embedding], weightScale: MLXArray) -> MLXArray? {
+        guard Self.fusedDequantEnabled,
+            let windows, !windows.isEmpty, ids.ndim >= 1, ids.dim(-1) == windows.count,
+            ids.size > 0, Device.defaultDevice().deviceType == .gpu,
+            weightScale.size == 1, weightScale.dtype == .bfloat16,
+            let binding = bindings(shards)
+        else { return nil }
+        let (layout, prefixes) = binding
+        guard layout.bits == 4, layout.groupSize == 32,
+            layout.scalesDType == .bfloat16,
+            layout.words * 8 == headEmbedDim,
+            layout.groups * 4 == layout.words,
+            ensureFusedDequantVerdict(
+                windows: windows, layout: layout, prefixes: prefixes,
+                shards: shards, weightScale: weightScale, when: "first use")
+        else { return nil }
+        return launchScaledValues(
+            ids, windows: windows, layout: layout, prefixes: prefixes, weightScale: weightScale)
+    }
+
+    private struct FusedDequantLaunchKey: Hashable {
+        let windowCount: Int
+        let scalesDType: DType
+        let words: Int
+        let groups: Int
+        let rows: Int
+        let headEmbedDim: Int
+    }
+
+    private static let fusedDequantLaunchLock = NSLock()
+    nonisolated(unsafe) private static var fusedDequantLaunchCache:
+        [FusedDequantLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private func launchScaledValues(
+        _ ids: MLXArray, windows: [Window], layout: Layout, prefixes: [[MLXArray]],
+        weightScale: MLXArray
+    ) -> MLXArray {
+        let columns = windows.count
+        let rows = ids.size / columns
+        let flat = ids.reshaped(rows * columns)
+        let scale1D = weightScale.reshaped(1)
+        var columnOutputs: [MLXArray] = []
+        columnOutputs.reserveCapacity(columns)
+        let tgX = min(layout.words, 64)
+        let tgY = max(1, min(rows, 256 / tgX))
+        for (window, prefix) in zip(windows, prefixes) {
+            // `prefix` is [meta, weights..., scales..., biases...].
+            var inputs: [MLXArray] = []
+            inputs.reserveCapacity(prefix.count + 2)
+            inputs.append(flat)
+            inputs.append(prefix[0])
+            inputs.append(scale1D)
+            inputs.append(contentsOf: prefix[1...])
+            let key = FusedDequantLaunchKey(
+                windowCount: window.count, scalesDType: layout.scalesDType,
+                words: layout.words, groups: layout.groups, rows: rows,
+                headEmbedDim: headEmbedDim)
+            let launch: MLXFast.MLXFastKernel.Launch
+            if let cached = Self.fusedDequantLaunchLock.withLock({
+                Self.fusedDequantLaunchCache[key]
+            }) {
+                launch = cached
+            } else {
+                let kernel = Self.fusedDequantKernel(window: window.count)
+                let built = kernel.prepare(
+                    template: [
+                        ("T", layout.scalesDType), ("WORDS", layout.words),
+                        ("GROUPS", layout.groups),
+                    ],
+                    grid: (layout.words, rows, 1),
+                    threadGroup: (tgX, tgY, 1),
+                    outputShapes: [[rows, headEmbedDim]],
+                    outputDTypes: [.bfloat16])
+                Self.fusedDequantLaunchLock.withLock {
+                    if Self.fusedDequantLaunchCache.count < 128 {
+                        Self.fusedDequantLaunchCache[key] = built
+                    }
+                }
+                launch = built
+            }
+            let outputs = launch(inputs)
+            columnOutputs.append(outputs[0])
+        }
+        return stacked(columnOutputs, axis: 1).reshaped(rows, columns * headEmbedDim)
+    }
+
     /// The rows of `ids` (`[..., columns]`), dequantized to bfloat16
     /// `[rows * columns, headEmbedDim]`, or nil when this table or device
     /// cannot use the kernel (the caller then takes the host gather).
@@ -331,6 +496,63 @@ final class Qwen4ExpPLEShardGather {
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var fusedDequantKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    static func fusedDequantKernel(window: Int) -> MLXFast.MLXFastKernel {
+        precondition(window >= 1 && window <= maxWindow, "PLE shard window \(window)")
+        return kernelLock.withLock {
+            if let kernel = fusedDequantKernels[window] { return kernel }
+            let names = ["w", "s", "b"].flatMap { kind in (0 ..< window).map { "\(kind)\($0)" } }
+            let kernel = MLXFast.metalKernel(
+                name: "qwen4_ple_shard_gather_dequant4_\(window)",
+                inputNames: ["idx", "meta", "wscale"] + names,
+                outputNames: ["out"],
+                source: fusedDequantSource(window: window),
+                ensureRowContiguous: true)
+            fusedDequantKernels[window] = kernel
+            return kernel
+        }
+    }
+
+    /// Parallelized across `WORDS` (x) and `rows` (y). Exact match to MLX
+    /// `affine_dequantize` (`bits == 4, groupSize == 32`, `scale * d + bias`)
+    /// followed by `* weightScale` in `bfloat16`.
+    static func fusedDequantSource(window: Int) -> String {
+        let select = (0 ..< window).map { k in
+            let condition = k == window - 1 ? "true" : "row < meta[\(k + 3)]"
+            let keyword = k == 0 ? "if" : "else if"
+            return
+                "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k + 2)]; }"
+        }.joined(separator: "\n")
+        return """
+                const uint j = thread_position_in_grid.x;
+                const uint n = thread_position_in_grid.y;
+                const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
+                const bool valid = row >= meta[2] && row < meta[\(window + 2)];
+                const device uint32_t* w = w0;
+                const device T* sc = s0;
+                const device T* bi = b0;
+                int64_t local = 0;
+                if (valid) {
+            \(select)
+                }
+                const uint32_t word = valid ? w[local * WORDS + int64_t(j)] : 0u;
+                const int g = int(j) >> 2;
+                const T scale = valid ? sc[local * GROUPS + g] : T(0.0f);
+                const T bias = valid ? bi[local * GROUPS + g] : T(0.0f);
+                const T ws = wscale[0];
+                device T* dst = out + (size_t(n) * size_t(WORDS) + size_t(j)) * 8;
+                {
+                    #pragma clang fp reassociate(off)
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 8; ++i) {
+                        const uint8_t d = uint8_t((word >> (4 * i)) & 0x0fu);
+                        const T deq = scale * d + bias;
+                        dst[i] = deq * ws;
+                    }
+                }
+            """
+    }
 
     static func kernel(window: Int) -> MLXFast.MLXFastKernel {
         precondition(window >= 1 && window <= maxWindow, "PLE shard window \(window)")

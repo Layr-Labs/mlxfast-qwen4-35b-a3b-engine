@@ -4,6 +4,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -99,15 +100,19 @@ enum Qwen4ExpGDNPrefill {
         if let prework = P.substage(
             "gdn.qk",
             {
-                Qwen4ExpGDNPrefillPrework.apply(
+                Qwen4ExpGDNPrefillPrework.applyWithConvState(
                     convState: convState, qkv: qkv, weight: gdn.conv1d.weight,
                     bias: gdn.conv1d.bias, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads,
                     keyDim: gdn.headKDim, valueDim: gdn.headVDim)
-            }, arrays: { $0.map { [$0.q, $0.k, $0.v] } ?? [] })
+            },
+            arrays: { p in
+                guard let p else { return [] }
+                return p.convState.map { [p.q, p.k, p.v, $0] } ?? [p.q, p.k, p.v]
+            })
         {
             (q, k, v) = (prework.q, prework.k, prework.v)
             // The last K-1 rows of [conv state; window]: the window's own.
-            newConvState = contiguous(qkv[0..., (S - nKeep)..., 0...])
+            newConvState = prework.convState ?? contiguous(qkv[0..., (S - nKeep)..., 0...])
         } else {
             // Causal depthwise conv over [conv state; window], then SiLU.
             let convInput = concatenated([keep(convState), keep(qkv)], axis: 1)
@@ -185,6 +190,149 @@ enum Qwen4ExpGDNPrefillPrework {
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// Emit `newConvState` `[1, 3, C]` in the same prework launch, eliminating
+    /// 30 separate copy kernels per prefill. Kill: `DARKBLOOM_QWEN4_GDN_PREFILL_CS=0`.
+    static let fuseConvStateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_CS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private struct LaunchKey: Hashable {
+        let withConvState: Bool
+        let steps: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+    }
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var scale128Cached: MLXArray?
+
+    private static func scale128() -> MLXArray {
+        launchLock.withLock {
+            if let s = scale128Cached { return s }
+            let s = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+            eval(s)
+            scale128Cached = s
+            return s
+        }
+    }
+
+    /// `(q, k, v, convState?)` `[1, S, H, 128]` + optional `[1, 3, C]`.
+    static func applyWithConvState(
+        convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
+        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)? {
+        if fuseConvStateEnabled, qkv.ndim == 3, qkv.dim(1) >= 3 {
+            let channels = 2 * keyHeads * keyDim + valueHeads * valueDim
+            guard isEnabled, Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
+                GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
+                ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+                bias == nil, keyDim == 128, valueDim == 128,
+                qkv.dim(0) == 1, qkv.dim(2) == channels, qkv.dtype == .bfloat16,
+                convState.ndim == 3, convState.dim(0) == 1, convState.dim(1) == 3,
+                convState.dim(2) == channels, convState.dtype == .bfloat16,
+                weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4,
+                weight.dim(2) == 1, weight.dtype == .bfloat16
+            else { return nil }
+            let steps = qkv.dim(1)
+            let key = LaunchKey(
+                withConvState: true, steps: steps, keyHeads: keyHeads,
+                valueHeads: valueHeads, channels: channels)
+            let launch = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+                if let cached = launchCache[key] { return cached }
+                let built = csKernel.prepare(
+                    template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
+                    grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
+                    outputShapes: [
+                        [1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
+                        [1, steps, valueHeads, valueDim], [1, 3, channels],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                if launchCache.count < 64 { launchCache[key] = built }
+                return built
+            }
+            let outputs = launch([convState, qkv, weight, scale128()])
+            return (outputs[0], outputs[1], outputs[2], outputs[3])
+        }
+        guard let base = apply(
+            convState: convState, qkv: qkv, weight: weight, bias: bias,
+            keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+        else { return nil }
+        return (base.q, base.k, base.v, nil)
+    }
+
+    private static let csKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_prework_cs",
+        inputNames: ["st", "xin", "w", "qs"],
+        outputNames: ["qn", "kn", "vn", "cs"],
+        source: """
+            constexpr int D = 128;
+            constexpr int KEPT = 3;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t = threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            if (t >= S || head >= uint(2 * HK + HV)) { return; }
+            const uint c0 = head * D + lane * 4;
+            const bool write_cs = (t + KEPT >= S);
+            const size_t cs_row = write_cs ? size_t(t + KEPT - S) : 0;
+            T x[4];
+            for (int i = 0; i < 4; i++) {
+                const uint c = c0 + uint(i);
+                float acc = 0.0;
+                for (int j = 0; j < KEPT + 1; ++j) {
+                    const int r = int(t) + j;
+                    const T value = r < KEPT
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - KEPT) * xin_strides[1] + c * xin_strides[2]];
+                    if (write_cs && j == KEPT) {
+                        cs[cs_row * C + c] = value;
+                    }
+                    acc += static_cast<float>(value) * w[c * w_strides[0] + j * w_strides[1]];
+                }
+                const T conv = static_cast<T>(acc);
+                const T sig = Qwen4PreworkSigmoid()(conv);
+                x[i] = conv * sig;
+            }
+            const size_t row = size_t(t);
+            if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
+                return;
+            }
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; i++) {
+                const T squared = x[i] * x[i];
+                total = squared + total;
+            }
+            total = static_cast<T>(simd_sum(static_cast<float>(total)));
+            total = static_cast<T>(0) + total;
+            const T shifted = total + static_cast<T>(1e-6f);
+            const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+            const bool is_q = head < uint(HK);
+            const T scale = qs[0];
+            device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+            for (int i = 0; i < 4; i++) {
+                T y = x[i] * inv;
+                if (is_q) { y = y * scale; }
+                dst[i] = y;
+            }
+            """,
+        header: """
+            struct Qwen4PreworkSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            """,
+        ensureRowContiguous: false)
 
     /// `(q, k, v)` `[1, S, H, 128]` from `qkv` `[1, S, 2·Hk·128 + Hv·128]`
     /// and the conv state `[1, K-1, C]`; nil where not covered.

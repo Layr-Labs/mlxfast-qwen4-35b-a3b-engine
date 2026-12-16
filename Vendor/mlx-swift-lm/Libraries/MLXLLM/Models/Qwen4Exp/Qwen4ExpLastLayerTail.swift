@@ -61,8 +61,9 @@ enum Qwen4ExpLastLayerTail {
             let key = MLXRandom.key(UInt64(1234 + seed))
             let x = (MLXRandom.normal([1, width, 2048], key: key) * 0.7).asType(.bfloat16)
             let full = layer.routedMLP(x)
-            let tail = layer.routedMLP(x[0..., (width - tailRows)..., 0...])
+            let tailFull = layer.routedMLP(x, tailRows: tailRows)
             let kept = full[0..., (width - tailRows)..., 0...]
+            let tail = tailFull[0..., (width - tailRows)..., 0...]
             let same = arrayEqual(kept.view(dtype: .uint16), tail.view(dtype: .uint16))
             if !same.item(Bool.self) {
                 ok = false

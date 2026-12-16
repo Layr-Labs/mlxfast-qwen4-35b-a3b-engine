@@ -547,6 +547,12 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// True between a round's first draft step and its finalize/discard when
     /// the round's drafts were copied from the context. Default false.
     func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
+    /// True when no step of a `planned`-draft round needs the head and the
+    /// newest one built no device work; its arrays then go with the round's.
+    /// Default false.
+    func draftStepHasNoDeviceWork(
+        _ requestState: any CBv2MTPRequestState, planned: Int
+    ) -> Bool
     /// Opt-in observation-fenced assistants receive this after all current
     /// evaluationTargets have completed, before finalization/retirement. A
     /// model may drain its retained construction stream and reconcile measured
@@ -628,6 +634,9 @@ extension CBv2MTPRequestStatefulDrafter {
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
+    public func draftStepHasNoDeviceWork(
+        _ requestState: any CBv2MTPRequestState, planned: Int
+    ) -> Bool { false }
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState

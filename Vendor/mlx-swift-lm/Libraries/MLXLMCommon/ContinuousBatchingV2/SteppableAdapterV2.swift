@@ -138,13 +138,19 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         // (`withPromptLayerSubmission`), so the GPU runs the first layers
         // while the host builds the rest. Evaluation order only: the same
         // kernels on the same inputs, so every value keeps its bits.
-        return CBv2LayerSubmission.withScope(
-            stride: 1,
-            mayEvaluate: { !pool.writeValidation.isFaulted },
-            afterFailedSubmission: { Stream.gpu.synchronize() }
-        ) {
-            recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+        let runScoped = {
+            CBv2LayerSubmission.withScope(
+                stride: 1,
+                mayEvaluate: { !pool.writeValidation.isFaulted },
+                afterFailedSubmission: { Stream.gpu.synchronize() }
+            ) {
+                recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+            }
         }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_UNLIMITED_CB_MB"] != "0" {
+            return GPU.withCommandBufferLimits(.init(operations: 50, megabytes: 1 << 20), runScoped)
+        }
+        return runScoped()
     }
 
     /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`

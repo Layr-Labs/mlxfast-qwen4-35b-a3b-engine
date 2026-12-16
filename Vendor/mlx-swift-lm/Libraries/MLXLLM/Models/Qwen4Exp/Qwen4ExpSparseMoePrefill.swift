@@ -112,10 +112,18 @@ enum Qwen4ExpSparseMoePrefill {
     private static let bankModules = BankModules()
 
     /// The block's output for a prompt window, or nil (the caller keeps the
-    /// shared block).
-    static func apply(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> MLXArray? {
+    /// shared block). When `tailRows > 0 && tailRows < x.dim(1)`, router and
+    /// shared expert still run on the full window (keeping identical split-K
+    /// reduction order on M5 Max), while routed MoE sort/GEMMs/combine run on
+    /// only the last `tailRows` rows and leading unread rows are zero-padded.
+    static func apply(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0
+    ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
-        guard isEnabled, x.ndim == 3, x.dim(0) == 1, x.dim(1) * 8 > qmvSortedAssignmentLimit,
+        let length = x.ndim == 3 ? x.dim(1) : 0
+        let narrowTail = tailRows > 0 && tailRows < length
+        let activeLength = narrowTail ? tailRows : length
+        guard isEnabled, x.ndim == 3, x.dim(0) == 1, activeLength * 8 > qmvSortedAssignmentLimit,
             x.dtype == .bfloat16, x.dim(2) == 2048,
             block.numExperts == 256, block.topK == 8, block.normTopkProb,
             Qwen4ExpFusions.isEnabled, Qwen4ExpRowOwnedRouter.enabled(),
@@ -127,7 +135,8 @@ enum Qwen4ExpSparseMoePrefill {
             let banks = expertBanks(block.switchMLP)
         else { return nil }
         typealias P = Qwen4ExpDecodeProfile
-        let tokenShape = x.shape
+        let tailStart = narrowTail ? (length - tailRows) : 0
+        let activeShape = [x.dim(0), activeLength, x.dim(2)]
         let hidden = 512
         // Diagnostic builds only (`-DQWEN4_NAX_DIAG_SELFTEST`): the once-per-
         // process device self-test of the tensor-unit kernels on these banks.
@@ -151,9 +160,12 @@ enum Qwen4ExpSparseMoePrefill {
                 }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
-        let flatX = x.reshaped([-1, x.dim(-1)])
-        let flatIndices = route.expertIDs.reshaped([-1, 8])
-        let weights = route.routeScores.reshaped([-1, 8]).asType(x.dtype)
+        let routedX = narrowTail ? x[0..., tailStart..., 0...] : x
+        let routedIDs = narrowTail ? route.expertIDs[0..., tailStart..., 0...] : route.expertIDs
+        let routedScores = narrowTail ? route.routeScores[0..., tailStart..., 0...] : route.routeScores
+        let flatX = routedX.reshaped([-1, routedX.dim(-1)])
+        let flatIndices = routedIDs.reshaped([-1, 8])
+        let weights = routedScores.reshaped([-1, 8]).asType(x.dtype)
 
         // The tensor-unit expert GEMMs (Qwen4ExpNAXGateUp; nil without tensor
         // units or with the kill), each checked against the stock graph below
@@ -162,7 +174,7 @@ enum Qwen4ExpSparseMoePrefill {
         // 1024 sorted rows: 128 tokens); shorter ones keep the stock graph,
         // whose gather QMV these kernels do not reproduce.
         let nax =
-            x.dim(1) * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: block.numExperts)
+            activeLength * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: block.numExperts)
             ? Qwen4ExpNAXGateUp.activeOptions : nil
         let rowMapped = nax?.rowMap == true
 
@@ -271,20 +283,44 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        let combined = P.substage("moe.combine") {
-            weightedExpertUnsort(
-                sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
-                weights: weights
-            ).reshaped(tokenShape)
-        }
-
-        // Shared expert, its N = 1 gate, and the gated combine.
-        let sharedY = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
-        let sharedGate = P.substage("moe.sgate") {
+        // Shared expert and its N = 1 gate (kept on full x so split-K matches
+        // the full prompt window bit-for-bit, then sliced to the active tail).
+        let sharedYFull = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
+        let sharedGateFull = P.substage("moe.sgate") {
             Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         }
-        let y = P.substage("moe.mix") {
-            Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
+        let sharedY = narrowTail ? sharedYFull[0..., tailStart..., 0...] : sharedYFull
+        let sharedGate = narrowTail ? sharedGateFull[0..., tailStart..., 0...] : sharedGateFull
+        let sortedOutputs = MLX.squeezed(down, axis: -2)
+        // The combine and the gated shared add in one launch once the load-time
+        // check passed (Qwen4ExpMoESharedFold); else the two launches.
+        let activeY: MLXArray
+        if Qwen4ExpMoESharedFold.supports(
+            sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
+            sharedGate: sharedGate, sharedY: sharedY)
+        {
+            activeY = P.substage("moe.combine+mix") {
+                Qwen4ExpMoESharedFold.apply(
+                    sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
+                    sharedGate: sharedGate, sharedY: sharedY
+                ).reshaped(activeShape)
+            }
+        } else {
+            let combined = P.substage("moe.combine") {
+                weightedExpertUnsort(
+                    sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights
+                ).reshaped(activeShape)
+            }
+            activeY = P.substage("moe.mix") {
+                Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
+            }
+        }
+        let y: MLXArray
+        if narrowTail {
+            let zeros = MLXArray.zeros([x.dim(0), tailStart, activeY.dim(2)], dtype: activeY.dtype)
+            y = concatenated([zeros, activeY], axis: 1)
+        } else {
+            y = activeY
         }
         lock.withLock { calls += 1 }
         return y
@@ -306,6 +342,29 @@ enum Qwen4ExpMoESortTail {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    private struct LaunchKey: Hashable {
+        let n: Int
+        let topK: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     static func apply(flat: MLXArray, order: MLXArray, topK: Int)
         -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)?
     {
@@ -313,12 +372,14 @@ enum Qwen4ExpMoESortTail {
             order.dtype == .uint32, flat.size == order.size, flat.size > 0, topK > 0
         else { return nil }
         let n = flat.size
-        let out = kernel(
-            [flat, order],
-            template: [("K", topK)],
-            grid: (n, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[n], [n], [n]],
-            outputDTypes: [.uint32, .uint32, .uint32])
+        let launch = cachedLaunch(for: LaunchKey(n: n, topK: topK)) {
+            kernel.prepare(
+                template: [("K", topK)],
+                grid: (n, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[n], [n], [n]],
+                outputDTypes: [.uint32, .uint32, .uint32])
+        }
+        let out = launch([flat, order])
         return (out[0], out[1], out[2])
     }
 
@@ -368,6 +429,30 @@ enum Qwen4ExpMoECountSort {
     static let maxAssignments = 16_384
     static let threadsPerGroup = 256
 
+    private struct LaunchKey: Hashable {
+        let n: Int
+        let experts: Int
+        let topK: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
     static func apply(flat: MLXArray, experts: Int, topK: Int)
         -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)?
     {
@@ -376,12 +461,14 @@ enum Qwen4ExpMoECountSort {
         else { return nil }
         let n = flat.size
         let groups = (n + threadsPerGroup - 1) / threadsPerGroup
-        let out = kernel(
-            [flat],
-            template: [("K", topK), ("E", experts)],
-            grid: (groups * threadsPerGroup, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
-            outputShapes: [[n], [n], [n]],
-            outputDTypes: [.uint32, .uint32, .uint32])
+        let launch = cachedLaunch(for: LaunchKey(n: n, experts: experts, topK: topK)) {
+            kernel.prepare(
+                template: [("K", topK), ("E", experts)],
+                grid: (groups * threadsPerGroup, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+                outputShapes: [[n], [n], [n]],
+                outputDTypes: [.uint32, .uint32, .uint32])
+        }
+        let out = launch([flat])
         return (out[0], out[1], out[2])
     }
 
