@@ -1,21 +1,4 @@
 // Copyright © 2026 Eigen Labs.
-//
-// One-launch parallel WORDS-strided n-gram table gather for every decode,
-// verify, and prefill window (`Qwen4ExpPLEShardGather.scaledValues`).
-//
-// Builds on the 9-group shard consolidation architecture (PR #74): the 128
-// resident row shards are consolidated at load time into 9 contiguous groups
-// (~1.4 GB each, one group at a time so peak transient overhead is 1 group and
-// steady-state footprint is unchanged) and each shard module holds zero-copy
-// views into its group. One single Metal launch binds all 9 groups (31 buffers)
-// and dispatches `grid = (WORDS, n, 1)` so 32 lanes per row perform coalesced
-// 32-bit packed loads and unpack 8 nibbles per thread directly into scaled
-// bfloat16 output, with `prepare()` launch caching and bit-exact load-time
-// verification against per-column gathers.
-//
-// Kill switches:
-//   DARKBLOOM_QWEN4_PLE_GROUPED_GATHER=0  (disables consolidation + 1-launch)
-//   DARKBLOOM_QWEN4_PLE_GROUPED_PREFILL=0 (keeps per-column gather on prefill)
 
 import Cmlx
 import Foundation
@@ -23,9 +6,25 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// One launch for every n-gram row of a decode or verify window
+/// (`Qwen4ExpPLEShardGather.scaledValues`).
+///
+/// The resident table's 128 row shards are separate buffers and one kernel
+/// binds at most 31, so the scaled gather launches once per n-gram column (16
+/// launches) and stacks the 16 outputs (16 copies). At load the shards are
+/// copied into nine contiguous groups (about 1.4 GB each, one group at a time)
+/// and every shard module then holds views of its group's rows, the same
+/// values. One kernel binds the nine groups, and thread `i` selects id `i`'s
+/// group and row and writes row `i` of the stacked result with the per-column
+/// kernel's expressions (`scale * d + bias`, then `* weightScale`, on the
+/// same bf16 operands).
+///
+/// A load-time check compares the result with the per-column launches bit for
+/// bit (every column's first and last row, every shard's first and last row,
+/// random ids of every column); a mismatch keeps the per-column launches.
+/// Kill switch: `DARKBLOOM_QWEN4_PLE_GROUPED_GATHER=0`.
 enum Qwen4ExpPLEGroupedGather {
     static let environmentKey = "DARKBLOOM_QWEN4_PLE_GROUPED_GATHER"
-    static let prefillEnvironmentKey = "DARKBLOOM_QWEN4_PLE_GROUPED_PREFILL"
 
     static let enabledByEnvironment: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
@@ -33,15 +32,11 @@ enum Qwen4ExpPLEGroupedGather {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    static let prefillEnabledByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[prefillEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    /// Maximum groups one launch binds: 9 * 3 = 27 buffers + idx + meta + ws + out = 31.
+    /// Groups one launch binds: three buffers each, plus the ids, the group
+    /// offsets and two outputs, within Metal's 31 buffer arguments.
     static let maxGroups = 9
 
+    /// Contiguous shard ranges, as even as possible.
     static func partition(shards: Int, groups: Int) -> [Range<Int>] {
         let count = min(max(groups, 1), shards)
         guard count > 0 else { return [] }
@@ -66,7 +61,7 @@ enum Qwen4ExpPLEGroupedGather {
             if let kernel = kernels[groups] { return kernel }
             let names = ["w", "s", "b"].flatMap { kind in (0 ..< groups).map { "\(kind)\($0)" } }
             let kernel = MLXFast.metalKernel(
-                name: "qwen4_ple_grouped_gather_scaled_par_\(groups)",
+                name: "qwen4_ple_grouped_gather_scaled_\(groups)",
                 inputNames: ["idx", "meta", "ws"] + names,
                 outputNames: ["out"],
                 source: scaledSource(groups: groups),
@@ -76,54 +71,11 @@ enum Qwen4ExpPLEGroupedGather {
         }
     }
 
-    struct LaunchKey: Hashable {
-        let groups: Int
-        let scalesDType: DType
-        let words: Int
-        let groupsCount: Int
-        let groupSize: Int
-        let n: Int
-        let headEmbedDim: Int
-    }
-
-    private static let launchLock = NSLock()
-    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
-        [:]
-
-    static func preparedLaunch(
-        groups: Int, scalesDType: DType, words: Int, groupsCount: Int, groupSize: Int,
-        n: Int, headEmbedDim: Int
-    ) -> MLXFast.MLXFastKernel.Launch {
-        let key = LaunchKey(
-            groups: groups, scalesDType: scalesDType, words: words,
-            groupsCount: groupsCount, groupSize: groupSize, n: n, headEmbedDim: headEmbedDim)
-        if let cached = launchLock.withLock({ launchCache[key] }) {
-            return cached
-        }
-        // Acquire kernel strictly OUTSIDE launchLock to prevent lock nesting.
-        let kernel = scaledKernel(groups: groups)
-        let tgX = min(words, 64)
-        let tgY = max(1, min(n, 256 / tgX))
-        let built = kernel.prepare(
-            template: [
-                ("T", scalesDType), ("WORDS", words),
-                ("GROUPS", groupsCount), ("GS", groupSize),
-            ],
-            grid: (words, n, 1),
-            threadGroup: (tgX, tgY, 1),
-            outputShapes: [[n, headEmbedDim]],
-            outputDTypes: [scalesDType])
-        launchLock.withLock {
-            if launchCache.count < 128 {
-                launchCache[key] = built
-            }
-        }
-        return built
-    }
-
-    /// Parallel WORDS-strided 1-launch gather + dequant + weightScale multiply.
-    /// `grid = (WORDS, n, 1)` -> 32 coalesced threads per row, each unpacking
-    /// one 32-bit word (8 4-bit nibbles) from a single quantization group.
+    /// One thread per id. `meta` holds the groups' first table rows and the
+    /// table's row count. The body after the row select is the per-column
+    /// scaled kernel's (`Qwen4ExpPLEShardGather.scaledSource`); an id outside
+    /// the table (impossible for hashed ids) gets zero scales and biases, as
+    /// there.
     static func scaledSource(groups: Int) -> String {
         let select = (0 ..< groups).map { k in
             let condition = k == groups - 1 ? "true" : "row < meta[\(k + 1)]"
@@ -132,9 +84,8 @@ enum Qwen4ExpPLEGroupedGather {
                 "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k)]; }"
         }.joined(separator: "\n")
         return """
-                const uint j = thread_position_in_grid.x;
-                const uint n = thread_position_in_grid.y;
-                const int64_t row = idx[int64_t(n)];
+                const uint n = thread_position_in_grid.x;
+                const int64_t row = idx[n];
                 const bool valid = row >= meta[0] && row < meta[\(groups)];
                 const device uint32_t* w = w0;
                 const device T* sc = s0;
@@ -143,20 +94,18 @@ enum Qwen4ExpPLEGroupedGather {
                 if (valid) {
             \(select)
                 }
-                const uint32_t word = valid ? w[local * WORDS + int64_t(j)] : 0u;
-                const int e0 = int(j) * 8;
-                const int g = e0 / GS;
-                const T scale = valid ? sc[local * GROUPS + g] : T(0.0f);
-                const T bias = valid ? bi[local * GROUPS + g] : T(0.0f);
+                constexpr int EMBED = WORDS * 8;
                 const T weight_scale = ws[0];
-                device T* dst = out + (size_t(n) * size_t(WORDS) + size_t(j)) * 8;
-                {
-                    #pragma clang fp reassociate(off)
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 8; ++i) {
-                        const uint8_t d = uint8_t((word >> (4 * i)) & 0x0fu);
+                const device uint8_t* wb = (const device uint8_t*)(w + local * WORDS);
+                for (int byte = 0; byte < WORDS * 4; ++byte) {
+                    uint val = valid ? uint(wb[byte]) : 0u;
+                    for (int i = 0; i < 2; i++) {
+                        uint8_t d = (val >> (4 * i)) & 0x0f;
+                        const int e = byte * 2 + i;
+                        const T scale = valid ? sc[local * GROUPS + e / GS] : T(0.0f);
+                        const T bias = valid ? bi[local * GROUPS + e / GS] : T(0.0f);
                         const T v = scale * d + bias;
-                        dst[i] = v * weight_scale;
+                        out[int64_t(n) * EMBED + e] = v * weight_scale;
                     }
                 }
             """
@@ -164,9 +113,12 @@ enum Qwen4ExpPLEGroupedGather {
 }
 
 extension Qwen4ExpPLEShardGather {
-    /// Copies resident shards into `Qwen4ExpPLEGroupedGather.maxGroups` contiguous
-    /// groups one group at a time and updates each shard module to hold zero-copy
-    /// views into its group.
+    /// Copies the shards into `Qwen4ExpPLEGroupedGather.maxGroups` contiguous
+    /// groups and points every shard module at views of its group's rows (the
+    /// same values). Load time, before any binding; one group at a time, so
+    /// at most one group's copy is alive beside the shards it replaces.
+    /// Returns the groups' arrays, or nil (nothing changed) where the shards
+    /// do not share one affine layout.
     func consolidate(_ shards: [Embedding]) -> [(
         weight: MLXArray, scales: MLXArray, biases: MLXArray
     )]? {
@@ -200,12 +152,14 @@ extension Qwen4ExpPLEShardGather {
             let biases = concatenated(members.map { $0.biases! }, axis: 0)
             eval(weight, scales, biases)
             var start = 0
+            var views: [MLXArray] = []
             for member in members {
                 let rows = member.weight.dim(0)
                 let w = weight[start ..< start + rows]
                 let s = scales[start ..< start + rows]
                 let b = biases[start ..< start + rows]
                 eval(w, s, b)
+                views += [w, s, b]
                 member.update(
                     parameters: ModuleParameters.unflattened([
                         "weight": w, "scales": s, "biases": b,
@@ -217,9 +171,10 @@ extension Qwen4ExpPLEShardGather {
         return groups
     }
 
+    /// The grouped launch's operands: `[meta, w..., s..., b...]`, each group
+    /// bound by its leading rows at its own address (`boundRows`).
     static func groupedOperands(
-        groups: [(weight: MLXArray, scales: MLXArray, biases: MLXArray)],
-        shardOffsets: [Int],
+        groups: [(weight: MLXArray, scales: MLXArray, biases: MLXArray)], shardOffsets: [Int],
         ranges: [Range<Int>]
     ) -> [MLXArray]? {
         guard groups.count == ranges.count, !groups.isEmpty,
@@ -231,8 +186,7 @@ extension Qwen4ExpPLEShardGather {
         var s: [MLXArray] = []
         var b: [MLXArray] = []
         for group in groups {
-            guard let bw = boundRows(group.weight),
-                let bs = boundRows(group.scales),
+            guard let bw = boundRows(group.weight), let bs = boundRows(group.scales),
                 let bb = boundRows(group.biases)
             else { return nil }
             w.append(bw)

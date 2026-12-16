@@ -256,12 +256,11 @@ enum Qwen4ExpAffineQMM: Sendable {
     static func apply(
         _ linear: Linear, _ x: MLXArray,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
-        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
-        packedHead: Qwen4ExpPackedHead? = nil
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
     ) -> MLXArray {
         if let y = tryMatmul(
             x, linear, environment: environment, multiToken: multiToken,
-            multiTokenRows: multiTokenRows, tile: tile, packedHead: packedHead)
+            multiTokenRows: multiTokenRows, tile: tile)
         {
             Qwen4ExpAffineQMMInvocation.recordNative()
             return y
@@ -306,8 +305,7 @@ enum Qwen4ExpAffineQMM: Sendable {
     static func tryMatmul(
         _ x: MLXArray, _ linear: Linear,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
-        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
-        packedHead: Qwen4ExpPackedHead? = nil
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -339,12 +337,6 @@ enum Qwen4ExpAffineQMM: Sendable {
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
         let outputDim = quantized.shape.0
-        if let packedHead, tile == true, Qwen4ExpTileQMV.enabledInProcess,
-            tokens < tokenFloor(bits: quantized.bits, environment: environment),
-            let y = packedHead.apply(quantized, x: xCompute, biases: affineBiases)
-        {
-            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
-        }
         if tile == true, tokens < tokenFloor(bits: quantized.bits, environment: environment),
             Qwen4ExpTileQMV.enabledInProcess,
             let y = Qwen4ExpTileR4.apply(

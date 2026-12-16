@@ -816,6 +816,81 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return finishAttentionCall(output)
     }
 
+    /// Read-only eligibility predicate for `updateAndAttendTailQueries`:
+    /// verifies that a single-row dense prompt chunk of `kvLength` tokens can
+    /// commit all `kvLength` K/V rows while attending only the final
+    /// `tailQueries` block (`kvLength % blockSize == 0`, `tailQueries == blockSize`)
+    /// with identical SDPA block arithmetic to full `updateAndAttend`.
+    public func canUpdateAndAttendTailQueries(
+        kvLength: Int, tailQueries: Int, queryDType: DType
+    ) -> Bool {
+        guard !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            attentionMetadata == nil, attentionPacket == nil,
+            kind.sharesKVWithLayer == nil, kind.headDim == kind.valueHeadDim,
+            pool.groupKey(forLayer: layerIndex).quantization == nil,
+            !mtpSerializesRectangularAttention, boundSpanContext == nil, !kind.isBidirectional,
+            pagedRows.count == 1,
+            kvLength > 1, tailQueries > 0, tailQueries < kvLength,
+            CBv2AttentionV1.shouldBlockQueries(kvLength)
+        else { return false }
+        let blockSize = CBv2AttentionV1.queryBlockSize
+        guard kvLength % blockSize == 0, tailQueries == blockSize else { return false }
+        if CBv2AttentionV1.fusedCausalPrefillEnabled, kind.attention == .full,
+            attentionSoftcap == nil,
+            CBv2AttentionV1.mlxFusesCausalAttention(
+                queryLength: kvLength, queryHeadDim: kind.headDim,
+                valueHeadDim: kind.valueHeadDim, dtype: queryDType,
+                naxAvailable: MiMoV26NAXGatherQMM.naxAvailable),
+            MiMoV26NAXGatherQMM.gpuStream(.default)
+        {
+            return false
+        }
+        return true
+    }
+
+    /// Last-layer prompt tail specialization (`Qwen4ExpLastLayerTail`): commit
+    /// the full `keys`/`values` chunk (`L` tokens) and advance offsets by `L`,
+    /// while executing SDPA only for the final `tailQueries` block (`queries`
+    /// already sliced to `[1, queryHeads, tailQueries, headDim]`). Returns `nil`
+    /// without mutating cache state when preconditions do not hold.
+    public func updateAndAttendTailQueries(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scale: Float, sinks: MLXArray?
+    ) -> MLXArray? {
+        guard queries.ndim == 4, keys.ndim == 4, values.ndim == 4,
+            queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1
+        else { return nil }
+        let qLen = queries.dim(2)
+        let kvLen = keys.dim(2)
+        guard values.dim(2) == kvLen,
+            canUpdateAndAttendTailQueries(
+                kvLength: kvLen, tailQueries: qLen, queryDType: queries.dtype)
+        else { return nil }
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values,
+                group: pool.groupKey(forLayer: layerIndex), rank: 4, batch: 1,
+                tokens: kvLen, layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        let effectiveSinks = kind.hasSinks ? sinks : nil
+        let chunkSinks = prefillSinks(effectiveSinks, queryDType: queries.dtype)
+        let row = pagedRows[0]
+        let rawKV = prefillKVWritingChunk(
+            row: row, chunkKeys: keys, chunkValues: values, dtype: queries.dtype)
+        let kv = prepareRetainedWork(rawKV, row: row)
+        let output = prefillAttendTailBlock(
+            queries: queries, kv: kv, fullQueryCount: kvLen, scale: scale, sinks: chunkSinks)
+        retainedPrefillKV = retainsChunkForBorrowers ? [kv] : []
+        advancePositionOffsets(by: kvLen)
+        return finishAttentionCall(output)
+    }
+
     /// Whether `writePromptKVWithoutAttention` may stand in for this layer's
     /// prompt-chunk `updateAndAttend`: plain native K/V whose attention call
     /// carries nothing beyond the write and the offset advance — no quantized
@@ -2267,6 +2342,38 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             offset += count
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+
+    /// Execute only the final `queries.dim(2)`-row block of `prefillAttend`
+    /// over a `fullQueryCount`-token chunk (`offset = fullQueryCount - count`),
+    /// preserving the exact block bounds, masks, and SDPA call of the full loop.
+    private func prefillAttendTailBlock(
+        queries: MLXArray, kv: PrefillKV, fullQueryCount l: Int, scale: Float, sinks: MLXArray?
+    ) -> MLXArray {
+        let count = queries.dim(2)
+        let offset = l - count
+        let historyCount = kv.historyCount
+        precondition(
+            kv.queryCount == l,
+            "[PagedLayerCache] chunk view holds \(kv.queryCount) query columns, got \(l)")
+        let k = cast(kv.keys, to: queries.dtype)
+        let v = cast(kv.values, to: queries.dtype)
+        let qStart = kv.queryStart
+        let kStart = kv.start
+        var window: Int?
+        if case .slidingWindow(let w) = kind.attention { window = w }
+        let (visibleStart, visibleEnd) = CBv2AttentionV1.queryBlockBounds(
+            historyCount: historyCount, offset: offset, count: count, window: window)
+        let blockQPos = MLXArray(Int32(qStart + offset) ..< Int32(qStart + offset + count))
+            .expandedDimensions(axis: 1)
+        let blockKPos = MLXArray(Int32(kStart + visibleStart) ..< Int32(kStart + visibleEnd))
+            .expandedDimensions(axis: 0)
+        return attendQueryBlock(
+            queries: queries,
+            keys: k[0..., 0..., visibleStart ..< visibleEnd, 0...],
+            values: v[0..., 0..., visibleStart ..< visibleEnd, 0...],
+            qpos: blockQPos, kpos: blockKPos,
+            queryStart: qStart, scale: scale, sinks: sinks, preparedMask: nil)
     }
 
     /// Whether uniform query blocks may share one SDPA call: one source row,

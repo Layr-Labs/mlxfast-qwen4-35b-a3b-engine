@@ -30,10 +30,31 @@ enum Qwen4ExpLastLayerTail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_TAIL`: extend last-layer prompt tail
+    /// narrowing from `routedMLP` backward through `mlp_hc`, `o_proj`, gate,
+    /// SDPA (last 128-query block), and (when bitwise verified) `q_proj` while
+    /// preserving full K/V and index-key writes. Unset/`1`: on; `0/off/false/no`:
+    /// keep Shot 6's `routedMLP`-only tail. Read once.
+    static let attnTailEnabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_ATTN_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    enum AttentionTailMode: Int, Sendable {
+        case off = 0
+        case sdpaOnward = 1
+        case qProjOnward = 2
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var mixOK = false
+    nonisolated(unsafe) private static var verifiedAttnMode: AttentionTailMode = .off
     static var mixVerified: Bool { lock.withLock { mixOK } }
+    static var currentAttentionTailMode: AttentionTailMode {
+        lock.withLock { verifiedAttnMode }
+    }
 
     /// Rows to keep for a forward of `width` rows, or 0.
     static func rows(width: Int, batch: Int) -> Int {
@@ -42,6 +63,17 @@ enum Qwen4ExpLastLayerTail {
             lock.withLock({ verified })
         else { return 0 }
         return tailRows
+    }
+
+    /// Verified attention-tail mode for a prompt forward of `width` rows.
+    static func attentionTailMode(width: Int, batch: Int) -> AttentionTailMode {
+        guard attnTailEnabledInProcess, enabledInProcess, batch == 1,
+            width >= minimumWidth, width > tailRows, width % tailRows == 0,
+            CBv2CertifiedTokenRequest.current == nil,
+            Qwen4ExpPromptTailHead.enabledInProcess,
+            lock.withLock({ verified && mixOK })
+        else { return .off }
+        return lock.withLock { verifiedAttnMode }
     }
 
     static func moe(_ x: MLXArray, rows: Int, _ body: (MLXArray) -> MLXArray) -> MLXArray {
@@ -98,5 +130,135 @@ enum Qwen4ExpLastLayerTail {
         lock.withLock { mixOK = ok }
         FileHandle.standardError.write(
             Data("[qwen4-last-layer-tail] final mix self-check: \(ok ? "ok" : "mismatched (off)")\n".utf8))
+    }
+
+    /// Bitwise load-time qualification for narrowing the last QSA layer from
+    /// `q_proj` onward (preferred) or SDPA onward (fallback) on a real
+    /// 512-token paged prompt chunk, checking the COMPLETE kept 128-row
+    /// layer-39 output residual (including `routedMLP`, guaranteeing parity
+    /// with `4526bd8`'s `split_k` MoE tail!), the full 512-row index sidecars,
+    /// and a follow-up decode step against the written paged K/V cache.
+    static func preCheckAttentionTail(_ layer: Qwen4ExpDecoderLayer?, layerIndex: Int) {
+        guard enabledInProcess, attnTailEnabledInProcess,
+            let layer, !layer.isLinear, let attn = layer.selfAttn,
+            layer.ple == nil
+        else {
+            lock.withLock { verifiedAttnMode = .off }
+            return
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let width = 512
+        let hcWidth = layer.attnHyperConnection.hcCount * layer.attnHyperConnection.hiddenSize
+        let kind = CBv2LayerKind(
+            attention: .full,
+            headDim: attn.headDim,
+            kvHeads: attn.kvHeads,
+            queryHeads: attn.attentionHeads,
+            modelLayerIndex: layerIndex,
+            qwen4IndexerCompressRatio: attn.indexer.compressRatio)
+        let config = PagedKVPoolConfig(
+            capacityBytes: 8 * 1024 * 1024,
+            dtype: .bfloat16,
+            maxPrefillChunk: width,
+            nominalMaxSequenceLength: width + 16)
+        guard let backend = try? PagedKVBackend(layerKinds: [kind], config: config) else {
+            lock.withLock { verifiedAttnMode = .off }
+            return
+        }
+
+        func matches(_ mode: AttentionTailMode) -> Bool {
+            for seed in 0 ..< 2 {
+                guard
+                    let stateRef = try? backend.makeSequenceState(
+                        layerKinds: [kind], promptLength: width, maxLength: width + 8),
+                    let stateCand = try? backend.makeSequenceState(
+                        layerKinds: [kind], promptLength: width, maxLength: width + 8)
+                else { return false }
+                defer {
+                    backend.release(stateRef)
+                    backend.release(stateCand)
+                }
+                guard let rowRef = stateRef.first.flatMap({ $0 }),
+                    let rowCand = stateCand.first.flatMap({ $0 }),
+                    let cacheRef = backend.makeLayerCaches().first,
+                    let cacheCand = backend.makeLayerCaches().first
+                else { return false }
+                cacheRef.setRows([rowRef])
+                cacheCand.setRows([rowCand])
+
+                let key = MLXRandom.key(UInt64(9_810 + seed * 31 + mode.rawValue * 7))
+                let hidden = (MLXRandom.normal([1, width, hcWidth], key: key) * 0.5)
+                    .asType(.bfloat16)
+                let inputIds = MLXArray.zeros([1, width], dtype: .int32)
+                let refRes = layer.cbv2ForwardDeferred(
+                    .hidden(hidden), inputIds: inputIds, modelLayerIndex: layerIndex,
+                    attentionCache: cacheRef, recurrentState: [], positionIds: nil,
+                    moeTailRows: 0, attnTailMode: .off)
+                let refFull = layer.materialize(refRes)
+                let refTail = refFull[0..., (width - tailRows)..., 0...]
+
+                let candRes = layer.cbv2ForwardDeferred(
+                    .hidden(hidden), inputIds: inputIds, modelLayerIndex: layerIndex,
+                    attentionCache: cacheCand, recurrentState: [], positionIds: nil,
+                    moeTailRows: tailRows, attnTailMode: mode)
+                let candTail = layer.materialize(candRes)
+
+                // Follow-up 1-token decode probe verifies full 512-row paged K/V parity.
+                let probe = (MLXRandom.normal(
+                    [1, 1, attn.oProj.weight.dim(0)],
+                    key: MLXRandom.key(UInt64(9_900 + seed))) * 0.5).asType(.bfloat16)
+                let refDecode = attn.cbv2Forward(probe, cache: cacheRef, positionIds: nil)
+                let candDecode = attn.cbv2Forward(probe, cache: cacheCand, positionIds: nil)
+
+                guard candTail.shape == refTail.shape,
+                    candTail.dtype == .bfloat16, refTail.dtype == .bfloat16,
+                    cacheRef.offset == width + 1, cacheCand.offset == width + 1,
+                    let refIdxK = Qwen4ExpIndexCapacity.logicalTokens(
+                        cacheRef.qwen4IndexKeys, length: width + 1),
+                    let candIdxK = Qwen4ExpIndexCapacity.logicalTokens(
+                        cacheCand.qwen4IndexKeys, length: width + 1),
+                    let refIdxP = Qwen4ExpIndexCapacity.logicalPositions(
+                        cacheRef.qwen4IndexPositionIds, length: width + 1),
+                    let candIdxP = Qwen4ExpIndexCapacity.logicalPositions(
+                        cacheCand.qwen4IndexPositionIds, length: width + 1)
+                else { return false }
+
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                eval(refTail, candTail, refDecode, candDecode, refIdxK, candIdxK, refIdxP, candIdxP)
+
+                let tailOK = arrayEqual(
+                    refTail.view(dtype: .uint16), candTail.view(dtype: .uint16)).item(Bool.self)
+                let decOK = arrayEqual(
+                    refDecode.view(dtype: .uint16), candDecode.view(dtype: .uint16)).item(Bool.self)
+                let idxKOK = arrayEqual(
+                    refIdxK.view(dtype: .uint16), candIdxK.view(dtype: .uint16)).item(Bool.self)
+                let idxPOK = arrayEqual(refIdxP, candIdxP).item(Bool.self)
+                if !(tailOK && decOK && idxKOK && idxPOK) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let chosen: AttentionTailMode
+        if matches(.qProjOnward) {
+            chosen = .qProjOnward
+        } else if matches(.sdpaOnward) {
+            chosen = .sdpaOnward
+        } else {
+            chosen = .off
+        }
+        lock.withLock { verifiedAttnMode = chosen }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let label: String
+        switch chosen {
+        case .qProjOnward: label = "q_proj+sdpa+o+mlp_hc (ok)"
+        case .sdpaOnward: label = "sdpa+o+mlp_hc (ok)"
+        case .off: label = "mismatched (off)"
+        }
+        let message =
+            "[qwen4-last-layer-attn-tail] load-time self-check: \(label), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
     }
 }

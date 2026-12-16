@@ -78,8 +78,12 @@ public enum Qwen4ExpHCHybrid: Sendable {
     /// Flash-Next low rank: its kernel keeps the original name and source.
     static let flashNextLowRank = 320
 
+    public static let enabledInProcess: Bool = isEnabled(environment: Qwen4ExpEnvironment.snapshot)
+
+    public static func isEnabled() -> Bool { enabledInProcess }
+
     public static func isEnabled(
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]
     ) -> Bool {
         guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
         else { return true }

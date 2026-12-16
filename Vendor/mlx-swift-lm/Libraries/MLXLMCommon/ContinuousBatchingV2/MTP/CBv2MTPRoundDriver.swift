@@ -615,17 +615,13 @@ final class CBv2MTPRoundDriver {
             let carry = carries[id],
             let stateful = drafter as? any CBv2MTPRequestStatefulDrafter
         else { return decision }
-        // A copy may undo the one-row acceptance gate only up to the original caps.
-        let limit = min(
-            fixed, depthController.fixedDepthByDecodeRows?.first ?? fixed,
-            depthController.depthCap(plannedDecodeRows: 1) ?? fixed)
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
-        guard stateful.copiedDraftCount(requestState: state, limit: limit) > 0 else {
+        guard stateful.copiedDraftCount(requestState: state, limit: fixed) > 0 else {
             return decision
         }
         return CBv2MTPDepthDecision(
-            depth: limit, decodeRowBucket: decision.decodeRowBucket,
+            depth: fixed, decodeRowBucket: decision.decodeRowBucket,
             reason: "fixed_context_copy", isExploration: false)
     }
 
