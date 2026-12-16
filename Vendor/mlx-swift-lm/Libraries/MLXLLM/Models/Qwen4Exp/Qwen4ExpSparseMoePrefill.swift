@@ -271,6 +271,18 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
+        // Shared expert, its N = 1 gate, and the gated combine.
+        let sharedY = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
+        let sharedGate = P.substage("moe.sgate") {
+            Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+        }
+        if let fused = Qwen4ExpMoEPrefillCombine.apply(
+            sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
+            weights: weights, sharedGate: sharedGate, sharedY: sharedY, outputShape: tokenShape)
+        {
+            lock.withLock { calls += 1 }
+            return fused
+        }
         let combined = P.substage("moe.combine") {
             weightedExpertUnsort(
                 sortedOutputs: MLX.squeezed(down, axis: -2), inverseOrder: inverseOrder,
@@ -278,11 +290,6 @@ enum Qwen4ExpSparseMoePrefill {
             ).reshaped(tokenShape)
         }
 
-        // Shared expert, its N = 1 gate, and the gated combine.
-        let sharedY = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
-        let sharedGate = P.substage("moe.sgate") {
-            Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
-        }
         let y = P.substage("moe.mix") {
             Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
         }

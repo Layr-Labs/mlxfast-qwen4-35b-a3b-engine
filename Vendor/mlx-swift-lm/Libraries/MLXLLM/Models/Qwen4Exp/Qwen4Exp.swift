@@ -473,6 +473,10 @@ final class Qwen4ExpRMSNorm: Module {
         {
             return y
         }
+        // 8,192-wide rows (`Qwen4ExpWideRMSNorm`, self-checked at load).
+        if groupSize == nil, let y = Qwen4ExpWideRMSNorm.apply(x, weight: weight, eps: eps) {
+            return y
+        }
         return expression(x)
     }
 
@@ -1117,6 +1121,16 @@ final class Qwen4ExpAttention: Module {
     /// `qwen4_moe`: the q / k / v / indexer projection fold's 3 ... 8-row
     /// calls opt into the multi-projection tile (`DARKBLOOM_QWEN4_QSA_TILE`).
     let tileProjectionFold: Bool
+    // Written only during model preparation. Each attention bank must pass.
+    private var tile3Verified = false
+
+    func prepareTile3() -> Bool {
+        tile3Verified = tileProjectionFold && indexer.kvHeads == 1
+            && indexer.nHeads * indexer.headDim == 512 && indexer.headDim == 128
+            && Qwen4ExpQSATile3.preCheck(
+                [qProj, kProj, vProj], index: indexer.indexQKProj, key: indexer.denseKeyOnlyLinear())
+        return tile3Verified
+    }
     /// Verify windows past the budget always take the compact path
     /// (`Qwen4ExpCompactQSA.compactVerifyEnvFlag`).
     let compactVerify: Bool
@@ -1290,13 +1304,18 @@ final class Qwen4ExpAttention: Module {
                 tokenBudget: indexer.tokenBudget)
         let denseFoldKeyLinear: Linear? =
             denseIndexKeyOnly && L <= 2 ? indexer.denseKeyOnlyLinear() : nil
-        let folded =
+        let tile3 =
+            denseIndexKeyOnly && L == 4 && tile3Verified
+            ? Qwen4ExpQSATile3.project(
+                projectionInput, [qProj, kProj, vProj], key: indexer.denseKeyOnlyLinear())
+            : nil
+        let folded = tile3 ?? (
             B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(
                 projectionInput,
                 [qProj, kProj, vProj, denseFoldKeyLinear ?? indexer.indexQKProj],
                 rowsAdjacent: rowFolds, tile: tileProjectionFold)
-            : nil
+            : nil)
         let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
@@ -1329,7 +1348,7 @@ final class Qwen4ExpAttention: Module {
             if denseIndexKeyOnly {
                 indexProjectionArg = nil
                 if let f = folded {
-                    if denseFoldKeyLinear != nil {
+                    if denseFoldKeyLinear != nil || tile3 != nil {
                         rawIndexKeysArg = f[3]
                     } else {
                         rawIndexKeysArg = f[3][0..., 0..., (indexer.nHeads * indexer.headDim)...]
@@ -3099,6 +3118,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         for layer in model.layers {
             layer.ple?.prepareResidentGather()
         }
+        Qwen4ExpMoEPrefillCombine.preCheck()
         prepareTileSelfChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
@@ -3188,6 +3208,15 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let result = attention.preCheckTiles()
             checked += result.checked
             failed += result.failed
+        }
+        if CBv2Qwen4QSATile3.enabledInProcess && Qwen4ExpDenseIndexKeyOnly.isEnabled
+            && Qwen4ExpQSAProjectionFold.isEnabled && Qwen4ExpTileQMV.qsaFoldEnabledInProcess
+        {
+            let banks = model.layers.compactMap(\.selfAttn)
+            let failures = banks.filter { !$0.prepareTile3() }.count
+            let message = "[qwen4-qsa-tile3] load-time self-check: \(banks.count) banks, "
+                + "\(failures) mismatched or unavailable (those keep four projections)\n"
+            FileHandle.standardError.write(Data(message.utf8))
         }
         // The target head's kinds (its verify windows and batched rows), when
         // it scores through `Qwen4ExpMultirowHead` with its tile on.

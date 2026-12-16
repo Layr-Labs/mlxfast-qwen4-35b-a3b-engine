@@ -404,6 +404,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
+        Qwen4ExpWideRMSNorm.preCheck(
+            assistant.mtp.preFcNormHidden,
+            dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
         assistant.prepareDraftHeadRows()
         return assistant
     }
@@ -2601,6 +2604,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return made
     }
 
+    private static let draftListDefaultRows = 49_152
+
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
     /// low-bit draft rows' first 49,152 rows plus the rows of
     /// every id the request has committed (prompt and output) at or past
@@ -2614,21 +2619,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return 49_152
+        return draftListDefaultRows
     }()
 
     /// Committed ids past the leading rows a request may list (one 64-row
     /// block); beyond that its drafts score the head-row prefix.
     static let draftListMaximumIDs = 64
 
-    private nonisolated(unsafe) static let draftListBase49152: MLXArray = {
-        let base = MLXArray(Array(Int32(0) ..< Int32(49_152)))
+    private nonisolated(unsafe) static let draftListDefaultBase: MLXArray = {
+        let base = MLXArray(Array(Int32(0) ..< Int32(draftListDefaultRows)))
         eval(base)
         return base
     }()
 
     private static func draftListBase(_ leading: Int) -> MLXArray {
-        if leading == 49_152 { return draftListBase49152 }
+        if leading == draftListDefaultRows { return draftListDefaultBase }
         return MLXArray(Array(Int32(0) ..< Int32(leading)))
     }
 
