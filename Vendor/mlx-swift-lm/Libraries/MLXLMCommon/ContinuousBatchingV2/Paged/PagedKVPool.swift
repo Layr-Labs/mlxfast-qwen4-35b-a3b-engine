@@ -244,6 +244,9 @@ public final class PagedKVPool {
     private var lastRowSerial: UInt64 = 0
     /// Extra native page promises retained by row-issued immutable snapshots.
     private(set) var immutableSnapshotReservedPages = 0
+    /// Defer segment buffer allocation until `allocatePage` for standalone
+    /// single-row stepper pools (no admission controller or native binding).
+    var lazyStepperSegments = false
 
     func noteImmutableSnapshotPages(_ delta: Int) {
         precondition(immutableSnapshotReservedPages + delta >= 0)
@@ -923,7 +926,18 @@ public final class PagedKVPool {
 
     /// `hint`: the page the same row layer allocated last, if any.
     func allocatePage(group key: PagedKVGroupKey, after hint: Int32? = nil) -> Int32 {
-        group(key).allocatePage(after: hint) { [unowned self] handle in
+        let g = group(key)
+        if lazyStepperSegments, !g.hasFreePage, g.segmentLayout != nil,
+            g.committedUsablePages < g.pagesReserved
+        {
+            do {
+                try materializeLazyStepperSegment(for: key)
+            } catch {
+                preconditionFailure(
+                    "[PagedKVPool] lazy stepper segment growth failed for group \(key): \(error)")
+            }
+        }
+        return g.allocatePage(after: hint) { [unowned self] handle in
             pageReuseObserver?.pagedKVPool(self, willReuse: handle)
         }
     }

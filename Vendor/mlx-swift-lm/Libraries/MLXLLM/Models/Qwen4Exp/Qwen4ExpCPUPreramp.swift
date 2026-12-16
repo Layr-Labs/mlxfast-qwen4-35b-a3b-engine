@@ -33,8 +33,7 @@ final class Qwen4ExpCPUPreramp: @unchecked Sendable {
     /// Tests only: the mode for models built in this scope.
     @TaskLocal static var modeOverride: Mode?
 
-    /// `first` by default for `qwen4_moe`, `off` for other Qwen4 models unless
-    /// the switch names a mode (`0/off/false/no` disables on any model).
+    /// `off` unless the switch names a mode; Qwen4 models only.
     static func mode(
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Mode {
@@ -44,14 +43,13 @@ final class Qwen4ExpCPUPreramp: @unchecked Sendable {
             environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
         switch raw {
-        case "0", "off", "false", "no": return .off
         case "first", "1", "on", "true", "yes": return .first
         case "linger": return .linger(milliseconds: 1000)
         default:
             if raw.hasPrefix("linger:"), let ms = Int(raw.dropFirst("linger:".count)) {
                 return .linger(milliseconds: min(5000, max(100, ms)))
             }
-            return modelType.hasPrefix("qwen4_moe") ? .first : .off
+            return .off
         }
     }
 

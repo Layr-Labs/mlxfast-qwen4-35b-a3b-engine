@@ -351,16 +351,28 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
         // admission. On a refused commit, unwind exactly the charge THIS
         // call took — a `reserved: true` caller still owns its own hold and
         // balances it with `unreserve` per the admission contract above.
-        do {
-            try commitSlabs()
-        } catch {
-            if !reserved,
-                nativeModelBinding == nil
-                    || CBv2NativePagedOperation.constructing?.tracking.mayExecute == true
-            {
-                pool.unreserve(needs)
+        // Standalone single-row stepper pools (no admission floor or native
+        // binding) already validated their full grant in `pool.reserve(needs)`:
+        // materialize segments lazily on demand as pages are allocated instead
+        // of allocating the entire `maxLength` up front inside timed prefill.
+        let deferStepperSegments =
+            pool.config.segmentSizeBytes != nil && nativeModelBinding == nil
+            && pool.memoryAdmission == nil && !reserved && promptLength == 0
+            && reservedTokens == nil && !pool.hasAsymmetricLayers && maxLength >= 4096
+        if deferStepperSegments {
+            pool.lazyStepperSegments = true
+        } else {
+            do {
+                try commitSlabs()
+            } catch {
+                if !reserved,
+                    nativeModelBinding == nil
+                        || CBv2NativePagedOperation.constructing?.tracking.mayExecute == true
+                {
+                    pool.unreserve(needs)
+                }
+                throw error
             }
-            throw error
         }
         var states: [CBv2SequenceKV?] = []
         states.reserveCapacity(layerKinds.count)

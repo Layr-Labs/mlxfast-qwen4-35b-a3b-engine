@@ -3261,7 +3261,7 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
         let hidden = model.cbv2Forward(
             inputs, inputEmbeddings: inputEmbedding, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds)
-        let logits = headLogits(hidden)
+        let logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
         P.endDump(logits: logits)
         // A greedy decode step's tokens and non-finite flags from these
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.

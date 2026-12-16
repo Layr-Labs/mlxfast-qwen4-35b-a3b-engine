@@ -398,6 +398,9 @@ enum Qwen4ExpHCFoldRPT8 {
             .lowercased()
         if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
         if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
+        // `qwen4_moe` by default: its MTP depth-3 verify window (T = 4) is
+        // the -13.5 % a launch row of the microbench, and only kinds whose
+        // load-time self-check matched 4 rows bit for bit take 8 rows.
         return modelType.hasPrefix("qwen4_moe")
     }
 

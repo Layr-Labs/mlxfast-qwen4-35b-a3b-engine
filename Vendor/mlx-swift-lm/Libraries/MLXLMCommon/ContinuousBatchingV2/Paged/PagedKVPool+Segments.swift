@@ -271,6 +271,41 @@ extension PagedKVPool {
         }
     }
 
+    /// Materialize one segment chunk on demand for a standalone stepper pool
+    /// whose reservation already passed `reserveSegments`.
+    func materializeLazyStepperSegment(for key: PagedKVGroupKey) throws {
+        let g = group(key)
+        guard let layout = g.segmentLayout, let segmentGrant else { return }
+        let remaining = g.pagesReserved - g.committedUsablePages
+        guard remaining > 0 else { return }
+        let step = min(remaining, layout.maximumUsablePages)
+        let target = g.committedUsablePages + step
+        let grant = segmentGrant.snapshot()
+        let plan = try g.planGrowth(usablePages: target)
+        guard !plan.segmentIDs.isEmpty else { return }
+        let otherPhysical = bytesMaterialized - g.committedSegmentBytes
+        let physical = otherPhysical + plan.physicalBytes
+        guard physical <= max(grant.bytes, bytesMaterialized) else {
+            PagedKVStorageTelemetry.increment(&storageTelemetry.grantRefusals)
+            throw CBv2KVError.capacityExhausted(needed: physical, available: grant.bytes)
+        }
+        let prepared = try g.prepareGrowth(
+            plan, evaluate: slabEval, admission: memoryAdmission,
+            hostZeroed: config.hostZeroedSegments)
+        let actual = otherPhysical + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
+        let accepted = segmentGrant.publish(
+            expected: grant, physicalBytes: actual, existingPhysicalBytes: bytesMaterialized
+        ) {
+            g.installGrowth(prepared)
+        }
+        storageTelemetry.record(accepted)
+        guard accepted == .installed else {
+            throw CBv2KVError.capacityExhausted(
+                needed: actual, available: segmentGrant.snapshot().bytes)
+        }
+        storageTelemetry.recordSettlement(bound: physical, actual: actual)
+    }
+
     /// Capture on the engine queue, then hand the immutable value to gauges.
     var segmentStorageSnapshot: PagedKVStorageSnapshot? {
         guard let segmentGrant else { return nil }
