@@ -2395,6 +2395,13 @@ final class Qwen4ExpDecoderLayer: Module {
         return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
+    /// The one-layer assistant caches the entire attention window. Only
+    /// the requested row feeds the next proposal after that cache update.
+    enum DraftOutput {
+        case last
+        case selected(MLXArray)
+    }
+
     func cbv2Forward(
         _ x: MLXArray,
         inputIds: MLXArray,
@@ -2402,14 +2409,16 @@ final class Qwen4ExpDecoderLayer: Module {
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        draftOutput: DraftOutput? = nil
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         let output = cbv2ForwardDeferred(
             .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
             attentionCache: attentionCache, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            draftOutput: draftOutput)
         let out = materialize(output)
         Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
@@ -2445,7 +2454,8 @@ final class Qwen4ExpDecoderLayer: Module {
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
         captureRecurrentWindow: Bool = false,
-        moeTailRows: Int = 0
+        moeTailRows: Int = 0,
+        draftOutput: DraftOutput? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2545,6 +2555,23 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
+        if let draftOutput {
+            // Keep the complete QSA write and every sidecar. After injection
+            // the remaining operations are token local in this terminal layer.
+            precondition(!isLinear && ple == nil && !captureRecurrentWindow)
+            let all = applyHyperInjection(
+                branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            let row: MLXArray
+            switch draftOutput {
+            case .last:
+                row = all[0..., (all.dim(1) - 1)..., 0...]
+            case .selected(let index):
+                row = take(all, index, axis: 1)
+            }
+            let (mixed, hyper, injection) = mlpHyperConnection(row)
+            let branch = P.stage("moe") { routedMLP(mixed) }
+            return .pending(branch: branch, hyper: hyper, injection: injection)
+        }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
         let mlpInject: MLXArray

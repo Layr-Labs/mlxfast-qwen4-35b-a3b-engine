@@ -41,12 +41,21 @@ enum Qwen4ExpNGramIDKernel {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Widest window the launch serves (each thread scans the window's
-    /// history for the previous EOS).
-    static let maxWidth = 16
+    /// A layer owns all three arrays. Only the input sizes vary per call.
+    final class Constants {
+        let multipliers: MLXArray
+        let sizes: MLXArray
+        let offsets: MLXArray
 
-    /// Widest prompt chunk the launch serves; each thread's EOS scan is
-    /// linear in the history.
+        init(_ tables: Qwen4ExpNGramTables) {
+            multipliers = MLXArray(tables.multipliers)
+            sizes = MLXArray(tables.headVocabSizes.map { Int64($0) })
+            offsets = MLXArray(tables.headOffsets.map { Int64($0) })
+        }
+    }
+
+    /// Each thread inspects at most the requested n-gram, even in prefill.
+    static let maxWidth = 16
     static let promptMaxWidth = 2_048
     static let promptEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT"]?
@@ -58,7 +67,8 @@ enum Qwen4ExpNGramIDKernel {
     /// `Qwen4ExpNGramIDs.gpuIds(history:inputWidth:tables:)`: `[B, W, heads]`
     /// int64, or nil where not covered.
     static func apply(
-        history: MLXArray, inputWidth: Int, tables: Qwen4ExpNGramTables
+        history: MLXArray, inputWidth: Int, tables: Qwen4ExpNGramTables,
+        constants: Constants? = nil
     ) -> MLXArray? {
         let heads = tables.ngramHeads
         guard Device.defaultDevice().deviceType == .gpu, history.ndim == 2,
@@ -72,12 +82,10 @@ enum Qwen4ExpNGramIDKernel {
         else { return nil }
         let batch = history.dim(0)
         let length = history.dim(1)
+        let fixed = constants ?? Constants(tables)
         let outputs = kernel(
             [
-                history,
-                MLXArray(tables.multipliers),
-                MLXArray(tables.headVocabSizes.map { Int64($0) }),
-                MLXArray(tables.headOffsets.map { Int64($0) }),
+                history, fixed.multipliers, fixed.sizes, fixed.offsets,
                 MLXArray([Int32(length), Int32(inputWidth)]),
             ],
             template: [
@@ -108,24 +116,17 @@ enum Qwen4ExpNGramIDKernel {
             auto row = history + size_t(b) * size_t(L);
             const int p = L - W + t;
             const int64_t eos = int64_t(EOS);
-            // The cummax of EOS positions at p - 1 (-1 when none).
-            int64_t previous_eos = -1;
-            for (int q = 0; q < p; ++q) {
-              if (row[q] == eos) {
-                previous_eos = int64_t(q);
-              }
-            }
-            const int64_t position_in_segment = int64_t(p) - (previous_eos + 1);
             const int n = 2 + h / HPN;
+            // Shift zero always uses the current token. For subsequent
+            // shifts, a previous EOS masks itself and all older tokens.
+            bool ended = false;
             int64_t mixed = 0;
             for (int k = 0; k < n; ++k) {
-              int64_t token;
-              if (k == 0) {
-                token = row[p];
-              } else {
-                const int64_t source = int64_t(p) - int64_t(k);
-                const bool valid = position_in_segment >= int64_t(k) && source >= 0;
-                token = valid ? row[source] : eos;
+              const int source = p - k;
+              int64_t token = eos;
+              if (!ended && source >= 0) {
+                token = row[source];
+                ended = k > 0 && token == eos;
               }
               // MLX's Multiply on int64: two's-complement wrapping.
               const int64_t term = int64_t(uint64_t(token) * uint64_t(mult[k]));

@@ -891,6 +891,13 @@ final class Qwen4ExpNGramEmbedding: Module {
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
         if !mmap {
+            // lit-fuse-002: the dequant and `* weightScale` inside the gather.
+            if let scaled = shardGather?.scaledValues(
+                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return scaled.reshaped(rows, heads * tables.headEmbedDim)
+            }
             if let values = shardGather?.values(ids, shards: ngramEmbedding.shards) {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()
                 return values.reshaped(rows, heads * tables.headEmbedDim)
@@ -908,7 +915,12 @@ final class Qwen4ExpNGramEmbedding: Module {
     @discardableResult
     func prepareResidentGather() -> Bool {
         guard !mmap, let shardGather else { return false }
-        return shardGather.prepare(shards: ngramEmbedding.shards)
+        let bound = shardGather.prepare(shards: ngramEmbedding.shards)
+        if bound {
+            shardGather.prepareScaled(
+                shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+        }
+        return bound
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -1496,6 +1508,7 @@ final class Qwen4ExpPLELayer: Module {
     /// Decode and verify windows' n-gram ids in one launch
     /// (`Qwen4ExpNGramIDKernel`, `qwen4_moe`).
     let ngramIDKernel: Bool
+    private let ngramConstants: Qwen4ExpNGramIDKernel.Constants?
 
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpNGramEmbedding
     @ModuleInfo(key: "key_proj") var keyProj: Linear
@@ -1509,8 +1522,11 @@ final class Qwen4ExpPLELayer: Module {
         _ args: Qwen4ExpTextConfiguration, layerIndex: Int, pleIndex: Int, mmap: Bool,
         gpuGather: Bool? = nil
     ) {
-        self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
-        self.ngramIDKernel = Qwen4ExpNGramIDKernel.applies(modelType: args.modelType)
+        let geometry = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
+        let useKernel = Qwen4ExpNGramIDKernel.applies(modelType: args.modelType)
+        self.tables = geometry
+        self.ngramIDKernel = useKernel
+        self.ngramConstants = useKernel ? Qwen4ExpNGramIDKernel.Constants(geometry) : nil
         self.hcCount = args.hcCount
         self.hiddenSize = args.hiddenSize
         self.convDilation = args.ngramSize
@@ -1807,7 +1823,8 @@ final class Qwen4ExpPLELayer: Module {
         let ids =
             (ngramIDKernel
                 ? Qwen4ExpNGramIDKernel.apply(
-                    history: history, inputWidth: inputWidth, tables: tables) : nil)
+                    history: history, inputWidth: inputWidth, tables: tables,
+                    constants: ngramConstants) : nil)
             ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: inputWidth, tables: tables)
         let gathered = pleEmbedding.gather(ids)
         return gathered.reshaped(hidden.dim(0), hidden.dim(1), tables.embedDim)
