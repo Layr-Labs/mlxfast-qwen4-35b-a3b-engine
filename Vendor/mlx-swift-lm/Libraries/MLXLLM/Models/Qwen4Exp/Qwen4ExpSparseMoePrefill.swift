@@ -30,6 +30,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -76,6 +77,40 @@ enum Qwen4ExpSparseMoePrefill {
         }
         guard let gateUp, let down else { return nil }
         return (gateUp, down)
+    }
+
+    private static let invertPermutationKernel = MLXFast.metalKernel(
+        name: "qwen4_invert_permutation",
+        inputNames: ["order"],
+        outputNames: ["inv"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i < order_shape[0]) {
+                inv[order[i]] = T(i);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Deterministic exact inverse of a 1D permutation `order` (`inv[order[i]] = i`),
+    /// bit-for-bit identical to `argSort(order)` with one O(N) scatter pass instead
+    /// of a full sort.
+    static func invertPermutation(_ order: MLXArray) -> MLXArray {
+        guard Device.defaultDevice().deviceType == .gpu,
+            order.ndim == 1, order.size > 0,
+            order.dtype == .uint32 || order.dtype == .int32
+        else {
+            return argSort(order)
+        }
+        let n = order.size
+        let threads = min(256, max(32, ((n + 31) / 32) * 32))
+        let grid = ((n + threads - 1) / threads) * threads
+        return invertPermutationKernel(
+            [order],
+            template: [("T", order.dtype)],
+            grid: (grid, 1, 1),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [[n]],
+            outputDTypes: [order.dtype])[0]
     }
 
     /// The block's output for a prompt window, or nil (the caller keeps the
@@ -137,7 +172,7 @@ enum Qwen4ExpSparseMoePrefill {
                     let flat = flatIndices.flattened()
                     let order = argSort(flat)
                     return (
-                        nil, flat[order], argSort(order),
+                        nil, flat[order], invertPermutation(order),
                         order.floorDivide(8).asType(.uint32)
                     )
                 }

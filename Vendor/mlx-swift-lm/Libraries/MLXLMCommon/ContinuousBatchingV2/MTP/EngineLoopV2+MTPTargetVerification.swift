@@ -381,6 +381,20 @@ extension EngineLoopV2 {
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
             let windowWork = try nativePagedWork?.prepareWindow()
+            let needsPolicyTopTwo =
+                mtp.usesRequestStatefulDrafter
+                && (mtp.config.fixedDraftTokens == nil || logitDiagnostic != nil)
+            let shortlistSize = (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
+                .draftShortlistSize
+            let useParallelArgMax = (sampler as? CBv2DefaultSampler)?.parallelArgMax == true
+            // When logits stay strictly internal to single-pass greedy argmax +
+            // non-finite checking, models with a reserved tail mask can skip the
+            // full-vocab copy and let `CBv2ParallelArgMax.pick` bound its scan.
+            let deferredTailMask: CBv2ParallelArgMax.DeferredValidVocab? =
+                (!hasConstraints && logprobK == 0 && !useTargetPrefix && spanSampler == nil
+                    && logitDiagnostic == nil && !needsPolicyTopTwo && shortlistSize == nil
+                    && useParallelArgMax && Device.defaultDevice().deviceType == .gpu)
+                ? CBv2ParallelArgMax.DeferredValidVocab() : nil
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -402,16 +416,18 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
-                output = try SwitchGLUSortScope.$minimumAssignments.withValue(
-                    mtp.drafter.verifySortMinimumAssignments
-                ) {
-                    try withQwen4PositionScope(
-                        ids: rows.map(\.rec.id), positionIds: positionIds
+                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                    try SwitchGLUSortScope.$minimumAssignments.withValue(
+                        mtp.drafter.verifySortMinimumAssignments
                     ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHiddenCaptured(
-                                tokens: tokens, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                        try withQwen4PositionScope(
+                            ids: rows.map(\.rec.id), positionIds: positionIds
+                        ) {
+                            try checkedModelForward(phase: .mtpVerification) {
+                                recurrentModel.forwardWithHiddenCaptured(
+                                    tokens: tokens, caches: caches, recurrentState: evaluations,
+                                    positionIds: positionIds)
+                            }
                         }
                     }
                 }
@@ -428,11 +444,13 @@ extension EngineLoopV2 {
                     recurrent[row.rec.id] = [evaluation]
                 }
             } else {
-                output = try SwitchGLUSortScope.$minimumAssignments.withValue(
-                    mtp.drafter.verifySortMinimumAssignments
-                ) {
-                    try checkedModelForward(phase: .mtpVerification) {
-                        mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                output = try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                    try SwitchGLUSortScope.$minimumAssignments.withValue(
+                        mtp.drafter.verifySortMinimumAssignments
+                    ) {
+                        try checkedModelForward(phase: .mtpVerification) {
+                            mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                        }
                     }
                 }
             }
@@ -441,34 +459,54 @@ extension EngineLoopV2 {
             }
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
-            // Flag the model's logits before a host sampler sees them.
-            nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
-            if mtp.usesRequestStatefulDrafter {
-                guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
-                    preconditionFailure(
-                        "CBv2 request-stateful rectangular MTP target lacks top-two provider")
-                }
+            if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
+                useParallelArgMax, output.logits.ndim == 3,
+                let picked = CBv2ParallelArgMax.pick(
+                    output.logits.reshaped([
+                        output.logits.dim(0) * output.logits.dim(1), output.logits.dim(2),
+                    ]),
+                    validVocab: deferredTailMask?.limit)
+            {
                 let batch = output.logits.dim(0)
                 let width = output.logits.dim(1)
-                let vocabulary = output.logits.dim(2)
-                let flat = output.logits.reshaped([1, batch * width, vocabulary])
-                let topTwo = provider.cbv2MTPTopTwo(flat)
-                policyTopTwo = (
-                    topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
-                    topTwo.values.reshaped([batch, width, 2]).asType(.float32)
-                )
-            }
-            if useTargetPrefix || spanSampler != nil {
-                let drafts: MLXArray? =
-                    typicalDelta != nil
-                    ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
-                let scored = scoreColumns(output.logits, columnOffset: 0, drafts: drafts)
-                scores = scored.scores
-                accept = scored.accept
-            } else if let policyTopTwo {
-                scores = policyTopTwo.ids[0..., 0..., 0]
+                scores = picked.tokens.reshaped([batch, width])
+                nonFinite = picked.nonFinite.reshaped([batch, width])
             } else {
-                scores = argMax(output.logits, axis: -1).asType(.int32)
+                let effectiveLogits: MLXArray =
+                    if let limit = deferredTailMask?.limit {
+                        output.logits[0..., 0..., 0 ..< limit]
+                    } else {
+                        output.logits
+                    }
+                // Flag the model's logits before a host sampler sees them.
+                nonFinite = stepNonFiniteFlags(effectiveLogits, keptAxes: 2)
+                if needsPolicyTopTwo {
+                    guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
+                        preconditionFailure(
+                            "CBv2 request-stateful rectangular MTP target lacks top-two provider")
+                    }
+                    let batch = effectiveLogits.dim(0)
+                    let width = effectiveLogits.dim(1)
+                    let vocabulary = effectiveLogits.dim(2)
+                    let flat = effectiveLogits.reshaped([1, batch * width, vocabulary])
+                    let topTwo = provider.cbv2MTPTopTwo(flat)
+                    policyTopTwo = (
+                        topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
+                        topTwo.values.reshaped([batch, width, 2]).asType(.float32)
+                    )
+                }
+                if useTargetPrefix || spanSampler != nil {
+                    let drafts: MLXArray? =
+                        typicalDelta != nil
+                        ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
+                    let scored = scoreColumns(effectiveLogits, columnOffset: 0, drafts: drafts)
+                    scores = scored.scores
+                    accept = scored.accept
+                } else if let policyTopTwo {
+                    scores = policyTopTwo.ids[0..., 0..., 0]
+                } else {
+                    scores = argMax(effectiveLogits, axis: -1).asType(.int32)
+                }
             }
             captureDiagnostics(
                 output.logits, columnOffset: 0, phase: "rectangular_verify", topTwo: policyTopTwo)
@@ -478,9 +516,7 @@ extension EngineLoopV2 {
             // target top-K ids feed the NEXT round's shortlisted draft, and
             // the captured probability mass rides the acceptance packet so
             // finalize can gate coverage without an extra host sync.
-            if let size = (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
-                .draftShortlistSize
-            {
+            if let size = shortlistSize {
                 shortlist = Self.mtpDraftShortlist(logits: output.logits, size: size)
             }
         }

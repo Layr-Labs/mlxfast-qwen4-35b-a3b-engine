@@ -1350,7 +1350,7 @@ final class Qwen4ExpAttention: Module {
             for position in offset ..< offset + L { ramps.append(Int32(position)) }
         }
         let window = indexerWindow(
-            projected: indexProjection, positions: MLXArray(ramps, [B, L]))
+            projected: indexProjection, positions: MLXArray(ramps, [B, L]), needsQueries: false)
         // A paged bank attends every row in one call (its rows share one K/V
         // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
         // views then only carry each row's index side-state.
@@ -1375,9 +1375,9 @@ final class Qwen4ExpAttention: Module {
             if !indexedTogether {
                 _ = updateIndexer(
                     hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
-                    textPositions: nil, length: L,
+                    textPositions: nil, length: L, needsQueries: false,
                     prepared: {
-                        (window.queries[slice], window.rawKeys[slice], window.positions[slice])
+                        (window.queries?[slice], window.rawKeys[slice], window.positions[slice])
                     })
             }
             Qwen4ExpQSAInvocation.recordDense()
@@ -1581,13 +1581,14 @@ final class Qwen4ExpAttention: Module {
                 }
             }
         }
+        let needsSparse = windowNeedsSparseAttention(offset: offset, length: L)
         let (indexerReady, indexQueries) = Qwen4ExpDecodeProfile.substage(
             "qsa.index",
             {
                 updateIndexer(
                     hidden: x, cache: gatheredCache, offset: offset,
                     positionIds: positionIds, textPositions: textPositions, length: L,
-                    indexProjection: indexProjection)
+                    indexProjection: indexProjection, needsQueries: needsSparse)
             }, arrays: { [$0.1].compactMap { $0 } + [queries, keys] })
         // A batched row needs its index history exactly where its one-row
         // call does: a window that must attend sparsely. A dense window
@@ -1977,7 +1978,13 @@ final class Qwen4ExpAttention: Module {
     /// `projected` is `[B, L, nHeads + kvHeads, D]`; every op is per row
     /// (elementwise or a per-row reduction), so a cohort's rows equal their
     /// one-request windows.
-    func indexerWindow(projected: MLXArray, positions: MLXArray) -> IndexerWindow {
+    func indexerWindow(
+        projected: MLXArray, positions: MLXArray, needsQueries: Bool = true
+    ) -> IndexerWindow {
+        let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
+        guard needsQueries else {
+            return (nil, rawKeys, positions)
+        }
         // Text positions: the norm and the rope in one launch (the same values).
         if let rotation = mrope.defaultRotation,
             let queries = Qwen4ExpIndexQueryKernel.apply(
@@ -1985,14 +1992,10 @@ final class Qwen4ExpAttention: Module {
                 weight: indexer.qLayerNorm.weight, eps: indexer.qLayerNorm.eps,
                 positions: positions, invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
         {
-            return (
-                queries, projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2),
-                positions
-            )
+            return (queries, rawKeys, positions)
         }
         let queries = indexer.qLayerNorm(projected[0..., 0..., 0 ..< indexer.nHeads, 0...])
             .transposed(0, 2, 1, 3)
-        let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
         return (
             applyIndexRope(queries, positions: positions).transposed(0, 2, 1, 3), rawKeys,
             positions
@@ -2002,12 +2005,13 @@ final class Qwen4ExpAttention: Module {
     /// One request's index queries, raw index keys and their positions for
     /// this window (`updateIndexer` builds them after its frontier checks;
     /// exact multirow rows pass their slice of the cohort's).
-    typealias IndexerWindow = (queries: MLXArray, rawKeys: MLXArray, positions: MLXArray)
+    typealias IndexerWindow = (queries: MLXArray?, rawKeys: MLXArray, positions: MLXArray)
 
     private func updateIndexer(
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
         positionIds: MLXArray?, textPositions: MLXArray?, length: Int,
-        indexProjection: MLXArray? = nil, prepared: (() -> IndexerWindow)? = nil
+        indexProjection: MLXArray? = nil, needsQueries: Bool = true,
+        prepared: (() -> IndexerWindow)? = nil
     ) -> (Bool, MLXArray?) {
         guard let cache else { return (false, nil) }
         if asyncIndexerRelease { (cache as? PagedLayerCache)?.qwen4AsyncIndexerRelease = true }
@@ -2040,7 +2044,8 @@ final class Qwen4ExpAttention: Module {
                         B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim),
                 positions: Qwen4ExpTextPositions.indexerPositions(
                     positionIds: positionIds, textPositions: textPositions,
-                    offset: offset, length: length))
+                    offset: offset, length: length),
+                needsQueries: needsQueries)
         let indexQueries = window.queries
         let rawKeys = window.rawKeys
         let positions = window.positions
@@ -3261,7 +3266,7 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
         let hidden = model.cbv2Forward(
             inputs, inputEmbeddings: inputEmbedding, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds)
-        let logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        let logits = headLogits(hidden)
         P.endDump(logits: logits)
         // A greedy decode step's tokens and non-finite flags from these
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.
@@ -3486,7 +3491,24 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow)
         let mixed = model.hyperConnectionMixer.mix(residual)
-        let logits = headLogits(mixed)
+        let logits: MLXArray
+        if masksReservedTokens,
+            let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
+            P.dumpDirectory == nil,
+            Qwen4ExpStageRepeat.spec == nil
+        {
+            let raw = unmaskedHeadLogits(mixed)
+            if raw.ndim > 0, raw.dim(-1) == Qwen4ExpReservedTokenMask.vocabularySize,
+                Qwen4ExpReservedTokenMask.lowestFinite(raw.dtype) != nil
+            {
+                deferredMask.limit = Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+                logits = raw
+            } else {
+                logits = maskReserved(raw)
+            }
+        } else {
+            logits = headLogits(mixed)
+        }
         P.endDump(logits: logits)
         return (logits, residual)
     }

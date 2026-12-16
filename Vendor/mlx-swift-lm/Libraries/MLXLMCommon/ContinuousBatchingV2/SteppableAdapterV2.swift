@@ -128,56 +128,9 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             preconditionFailure(
                 "CBv2 recurrent forward reached a model without recurrent-state support")
         }
-        let kvCaches = asKVCaches(caches)
-        guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
-            return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
-        }
-        // A whole-prompt forward outside any engine step (the teacher-forced
-        // stepper's timed prompt): submit at every attention layer boundary,
-        // as the engine does for its own prompt steps
-        // (`withPromptLayerSubmission`), so the GPU runs the first layers
-        // while the host builds the rest. Evaluation order only: the same
-        // kernels on the same inputs, so every value keeps its bits.
-        return CBv2LayerSubmission.withScope(
-            stride: 1,
-            mayEvaluate: { !pool.writeValidation.isFaulted },
-            afterFailedSubmission: { Stream.gpu.synchronize() }
-        ) {
-            recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
-        }
+        return recurrent.cbv2Forward(
+            tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
     }
-
-    /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`
-    /// positions) one-row forwards of a model that submits its prompt layers
-    /// early, on plain paged layer caches, with no layer-submission scope
-    /// already open: the pool whose write faults gate each submission. nil
-    /// keeps whole-graph submission (decode steps, verify windows, engine
-    /// steps, which open their own scope). `DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT=0`
-    /// (also `false/no/off`, read once) keeps whole-graph submission.
-    private func standalonePromptSubmissionPool(
-        tokens: MLXArray, caches: [CBv2AttendingLayerCache]
-    ) -> PagedKVPool? {
-        guard Self.standalonePromptSubmissionEnabled, tokens.ndim == 2, tokens.dim(0) == 1,
-            tokens.dim(1) > Self.standalonePromptSubmissionMinimumTokens,
-            cbv2SubmitsPromptLayersEarly, CBv2LayerSubmission.current == nil,
-            let pool = (caches.first as? PagedLayerCache)?.pool,
-            caches.allSatisfy({ cache in
-                guard let paged = cache as? PagedLayerCache else { return false }
-                return paged.pool === pool && paged.attentionMetadata == nil
-                    && paged.attentionPacket == nil
-            }),
-            !pool.usesStepOwnedAttention, pool.nativeModelBinding == nil
-        else { return nil }
-        return pool
-    }
-
-    static let standalonePromptSubmissionMinimumTokens = 16
-
-    static let standalonePromptSubmissionEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STANDALONE_PROMPT_SUBMIT"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
 }
 
 extension CBv2SteppableLanguageModelAdapter: CBv2PositionedRecurrentSteppableModel {
