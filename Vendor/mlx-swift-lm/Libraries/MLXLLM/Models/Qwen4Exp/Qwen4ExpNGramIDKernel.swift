@@ -41,12 +41,11 @@ enum Qwen4ExpNGramIDKernel {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Widest window the launch serves (each thread scans the window's
-    /// history for the previous EOS).
+    /// Default upper bound for decode windows.
     static let maxWidth = 16
 
-    /// Widest prompt chunk the launch serves; each thread's EOS scan is
-    /// linear in the history.
+    /// Widest prompt chunk the launch serves; each thread inspects at
+    /// most NG - 1 predecessors.
     static let promptMaxWidth = 2_048
     static let promptEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT"]?
@@ -108,25 +107,15 @@ enum Qwen4ExpNGramIDKernel {
             auto row = history + size_t(b) * size_t(L);
             const int p = L - W + t;
             const int64_t eos = int64_t(EOS);
-            // The cummax of EOS positions at p - 1 (-1 when none).
-            int64_t previous_eos = -1;
-            for (int q = 0; q < p; ++q) {
-              if (row[q] == eos) {
-                previous_eos = int64_t(q);
-              }
-            }
-            const int64_t position_in_segment = int64_t(p) - (previous_eos + 1);
+            // A prior EOS matters only if it is inside this particular
+            // n-gram. After the boundary, every older slot is EOS padding.
             const int n = 2 + h / HPN;
             int64_t mixed = 0;
+            bool in_segment = true;
             for (int k = 0; k < n; ++k) {
-              int64_t token;
-              if (k == 0) {
-                token = row[p];
-              } else {
-                const int64_t source = int64_t(p) - int64_t(k);
-                const bool valid = position_in_segment >= int64_t(k) && source >= 0;
-                token = valid ? row[source] : eos;
-              }
+              const int source = p - k;
+              const int64_t token = (source >= 0 && in_segment) ? row[source] : eos;
+              if (k != 0 && token == eos) { in_segment = false; }
               // MLX's Multiply on int64: two's-complement wrapping.
               const int64_t term = int64_t(uint64_t(token) * uint64_t(mult[k]));
               mixed = k == 0 ? term : (mixed ^ term);

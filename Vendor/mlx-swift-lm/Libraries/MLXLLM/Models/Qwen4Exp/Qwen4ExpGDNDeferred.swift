@@ -5,16 +5,12 @@
 // The stacked verify launch (`Qwen4ExpGDNFusedStep`) writes the fp32 recurrent
 // state after EVERY window position (S x 2 MiB a layer, 30 layers), of which
 // finalize keeps one. Here the verify launch writes only the state after the
-// last position, plus a small "tape" of the per-position values the recurrence
-// consumed (conv+SiLU+L2-normed q/k, v at the types the kernel keeps them,
-// decay and beta; about 3 KiB a head). Full acceptance commits the last state
-// as is. A strict accepted prefix `keep < S` commits `fold(base, tape, keep)`:
-// ONE kernel per layer that replays the first `keep` positions in registers
-// with the verify kernel's own recurrence (Kahan kv_mem, same simd_sum order)
-// and writes only the new base state (read 2 MiB, write 2 MiB). The fold is
-// lazy: it runs inside the next round's graph, with no extra sync.
-// Values are bit-identical to the stacked kernel's state at position keep-1
-// for every keep; `Qwen4ExpGDNDeferred.selfCheck` proves it on the model's own
+// last position. It records only the key, decay and the FP32 per-value
+// delta already computed by the verify recurrence. A partial commit reuses
+// that delta. Each state element needs only its own decay and update, in
+// position order, with no repeated key/state dot product or SIMD reduction.
+// Full acceptance commits the existing final state without replay.
+// Qwen4ExpGDNDeferred.selfCheck checks bit equality on the model's own
 // GDN parameters at load time (all keep, S = 2...4, both state-load kernels)
 // and any mismatch keeps the stacked path.
 // Kill: DARKBLOOM_QWEN4_GDN_DEFERRED_STATE=0 (judge sets nothing: default on).
@@ -53,9 +49,9 @@ enum Qwen4ExpGDNDeferred {
         let convStack: MLXArray
         /// [1, HV, 128, 128] fp32: the state after the last position.
         let stateFinal: MLXArray
-        /// [1, S, 3, HV, 128] bf16: q (scaled), k, v after conv/SiLU/L2.
+        /// [1, S, HV, 128] bf16 keys.
         let tape: MLXArray
-        /// [1, S, HV, 2] fp32: decay, beta.
+        /// [1, S, HV, 129] fp32, 128 deltas followed by decay.
         let tapeGB: MLXArray
     }
 
@@ -75,22 +71,26 @@ enum Qwen4ExpGDNDeferred {
                 + "+ size_t(dv_idx) * D;\n              if (s == S - 1)")
         let anchor = "const uint dk_idx = lane;"
         guard out.components(separatedBy: anchor).count == 2 else { return nil }
+        let deltaAnchor = "auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;"
+        guard out.components(separatedBy: deltaAnchor).count == 2 else { return nil }
+        out = out.replacingOccurrences(
+            of: deltaAnchor, with: deltaAnchor + """
+
+            if (lane == 0u) {
+              const size_t vbase = ((size_t(bb) * S + s) * HV + hv) * (D + 1);
+              tape_gb[vbase + dv_idx] = delta;
+            }
+            """)
         let tape = """
             {
-              // Deferred state: the per-position recurrence inputs, for the fold.
               const uint tid = sg * 32u + lane;
               for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
-                const uint s_ = e / uint(D);
-                const uint d_ = e % uint(D);
-                const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
-                tape[o] = tq[e];
-                tape[o + size_t(HV) * D] = tk[e];
-                tape[o + 2 * size_t(HV) * D] = tv[e];
+                const size_t h = (size_t(bb) * S + e / uint(D)) * HV + hv;
+                tape[h * D + e % uint(D)] = tk[e];
               }
               if (tid < uint(S)) {
-                const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
-                tape_gb[o] = tg_g[tid];
-                tape_gb[o + 1] = tg_beta[tid];
+                const size_t h = (size_t(bb) * S + tid) * HV + hv;
+                tape_gb[h * (D + 1) + D] = tg_g[tid];
               }
             }
 
@@ -102,7 +102,7 @@ enum Qwen4ExpGDNDeferred {
     private static func makeStepKernel(vec: Bool) -> MLXFast.MLXFastKernel? {
         guard let src = deferredSource(vec: vec) else { return nil }
         return MLXFast.metalKernel(
-            name: vec ? "qwen4_gdn_window_step_deferred_vec" : "qwen4_gdn_window_step_deferred",
+            name: vec ? "qwen4_gdn_window_step_delta_vec" : "qwen4_gdn_window_step_delta",
             inputNames: [
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
@@ -146,8 +146,8 @@ enum Qwen4ExpGDNDeferred {
             threadGroup: (32, 128 / rps, 1),
             outputShapes: [
                 [1, steps, valueHeads, 128], [1, steps, 3, channels],
-                [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
-                [1, steps, valueHeads, 2],
+                [1, valueHeads, 128, 128], [1, steps, valueHeads, 128],
+                [1, steps, valueHeads, 129],
             ],
             outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         return Step(
@@ -155,65 +155,32 @@ enum Qwen4ExpGDNDeferred {
     }
 
     private static let foldKernel = MLXFast.metalKernel(
-        name: "qwen4_gdn_replay_fold",
+        name: "qwen4_gdn_delta_replay",
         inputNames: ["base", "tape", "gb"],
         outputNames: ["o"],
         source: """
-            constexpr int D = 128;
-            constexpr int n_per_t = D / 32;
-            constexpr uint NSG = uint(D / RPS);
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint hv = threadgroup_position_in_grid.z;
-            const uint dk_idx = lane;
-            float state[RPS][n_per_t];
-            for (int r = 0; r < RPS; ++r) {
-              const uint dv_row = sg + NSG * uint(r);
-              for (int i = 0; i < n_per_t; ++i) {
-                state[r][i] = base[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i];
+            constexpr uint D = 128;
+            const uint lane = thread_position_in_grid.x;
+            const uint row = thread_position_in_grid.y;
+            const uint hv = thread_position_in_grid.z;
+            const uint col = lane * 4u;
+            const size_t start = (size_t(hv) * D + row) * D + col;
+            float saved[4];
+            for (uint j = 0; j < 4; ++j) { saved[j] = base[start + j]; }
+            for (uint s = 0; s < uint(KEEP); ++s) {
+              const size_t head = size_t(s) * HV + hv;
+              const float decay = gb[head * (D + 1) + D];
+              const float delta = gb[head * (D + 1) + row];
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                for (uint j = 0; j < 4; ++j) { saved[j] = saved[j] * decay; }
+              }
+              for (uint j = 0; j < 4; ++j) {
+                saved[j] = saved[j] + tape[head * D + col + j] * delta;
               }
             }
-            for (int s = 0; s < KEEP; ++s) {
-              const float g_v = gb[(size_t(s) * HV + hv) * 2];
-              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
-              float kv_mem[RPS];
-              for (int r = 0; r < RPS; ++r) {
-                kv_mem[r] = 0.0f;
-                {
-                  #pragma clang fp reassociate(off)
-                  #pragma clang fp contract(off)
-                  float kv_compensation = 0.0f;
-                  for (int i = 0; i < n_per_t; ++i) {
-                    auto s_idx = n_per_t * dk_idx + i;
-                    state[r][i] = state[r][i] * g_v;
-                    auto product = state[r][i] * k_[s_idx];
-                    auto corrected = product - kv_compensation;
-                    auto next_sum = kv_mem[r] + corrected;
-                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
-                    kv_mem[r] = next_sum;
-                  }
-                }
-              }
-              for (int r = 0; r < RPS; ++r) {
-                kv_mem[r] = simd_sum(kv_mem[r]);
-              }
-              for (int r = 0; r < RPS; ++r) {
-                const uint dv_idx = sg + NSG * uint(r);
-                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-                for (int i = 0; i < n_per_t; ++i) {
-                  auto s_idx = n_per_t * dk_idx + i;
-                  state[r][i] = state[r][i] + k_[s_idx] * delta;
-                }
-              }
-            }
-            for (int r = 0; r < RPS; ++r) {
-              const uint dv_row = sg + NSG * uint(r);
-              for (int i = 0; i < n_per_t; ++i) {
-                o[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i] = state[r][i];
-              }
-            }
+            for (uint j = 0; j < 4; ++j) { o[start + j] = saved[j]; }
             """,
         ensureRowContiguous: true)
 
@@ -222,14 +189,13 @@ enum Qwen4ExpGDNDeferred {
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
-        let rps = 4
         return foldKernel(
             [base.reshaped(valueHeads, 128, 128), tape, tapeGB],
             template: [
-                ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+                ("HV", valueHeads), ("KEEP", keep),
             ],
-            grid: (32, 128 / rps, valueHeads),
-            threadGroup: (32, 128 / rps, 1),
+            grid: (32, 128, valueHeads),
+            threadGroup: (32, 8, 1),
             outputShapes: [[1, valueHeads, 128, 128]],
             outputDTypes: [.float32])[0]
     }

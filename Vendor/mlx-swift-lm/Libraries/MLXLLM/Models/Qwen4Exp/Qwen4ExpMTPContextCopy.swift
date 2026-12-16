@@ -110,6 +110,36 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[first ..< last].map(Int.init)
     }
 
+    /// An additional full-window proposal for shorter, unambiguous
+    /// repetitions. Require two earlier, non-overlapping six-token suffixes
+    /// with identical complete continuations. The original long match wins.
+    func consensus(limit: Int) -> [Int] {
+        guard limit == 3, quiet == 0, misses == 0, tokens.count >= 24 else { return [] }
+        let tail = tokens.count - 1
+        guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return [] }
+        var nextEnd = tail - 9
+        var first: ArraySlice<Int32>?
+        var votes = 0
+        for raw in ends.suffix(Self.candidates).reversed() {
+            let end = Int(raw)
+            guard end >= 5, end <= nextEnd,
+                tokens[end - 5] == tokens[tail - 5],
+                tokens[end - 4] == tokens[tail - 4],
+                tokens[end - 3] == tokens[tail - 3] else { continue }
+            let proposal = tokens[(end + 1) ... (end + 3)]
+            if let first {
+                guard first.elementsEqual(proposal) else { return [] }
+            } else {
+                first = proposal
+            }
+            nextEnd = end - 9
+            votes += 1
+        }
+        guard votes >= 2, let first else { return [] }
+        return first.map(Int.init)
+    }
+
     /// A proposal was skipped because proposals are paused.
     func notePausedProposal() {
         if quiet > 0 { quiet -= 1 }

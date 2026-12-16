@@ -388,7 +388,7 @@ enum Qwen4ExpMoECountSort {
     // Ids >= E (none from a finite route) share the last bucket, so the
     // outputs stay a permutation.
     private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_moe_count_sort",
+        name: "qwen4_moe_mask_rank",
         inputNames: ["flat"],
         outputNames: ["ids", "inv", "rm"],
         source: """
@@ -397,39 +397,50 @@ enum Qwen4ExpMoECountSort {
             const uint i0 = threadgroup_position_in_grid.x * TPG;
             const uint n = uint(flat_shape[0]);
             const uint i = i0 + tid;
-            threadgroup uint total[E + 1];
-            threadgroup uint before[E + 1];
-            threadgroup uint base[E + 1];
-            threadgroup uint keys[TPG];
-            for (uint b = tid; b <= uint(E); b += TPG) {
-              total[b] = 0;
-              before[b] = 0;
+            // Each input increments its histogram bin once. Pack the
+            // number in earlier tiles into the upper 16 bits. Both counts
+            // are bounded by maxAssignments, so the low half never carries.
+            threadgroup atomic_uint counts[257];
+            threadgroup atomic_uint masks[257 * 8];
+            threadgroup uint base[257];
+            threadgroup uint tiles[8];
+            for (uint b = tid; b < 257u; b += TPG) {
+              atomic_store_explicit(&counts[b], 0u, memory_order_relaxed);
             }
-            keys[tid] = i < n ? min(uint(flat[i]), uint(E)) : uint(E);
+            for (uint w = tid; w < 257u * 8u; w += TPG) {
+              atomic_store_explicit(&masks[w], 0u, memory_order_relaxed);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint mine = i < n ? min(uint(flat[i]), uint(E)) : uint(E);
+            const uint word = tid >> 5;
+            const uint bit = 1u << (tid & 31u);
+            if (i < n) {
+              atomic_fetch_or_explicit(&masks[8u * mine + word], bit, memory_order_relaxed);
+            }
             for (uint j = tid; j < n; j += TPG) {
               const uint key = min(uint(flat[j]), uint(E));
-              atomic_fetch_add_explicit(
-                  (threadgroup atomic_uint*)&total[key], 1u, memory_order_relaxed);
-              if (j < i0) {
-                atomic_fetch_add_explicit(
-                    (threadgroup atomic_uint*)&before[key], 1u, memory_order_relaxed);
-              }
+              atomic_fetch_add_explicit(&counts[key], j < i0 ? 65537u : 1u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint b = tid; b <= uint(E); b += TPG) {
-              uint s = before[b];
-              for (uint k = 0; k < b; ++k) {
-                s += total[k];
-              }
-              base[b] = s;
+            const uint histogramValue = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+            const uint size = histogramValue & 65535u;
+            const uint prefix = simd_prefix_exclusive_sum(size);
+            const uint subtotal = simd_sum(size);
+            if ((tid & 31u) == 0u) { tiles[word] = subtotal; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint offset = (histogramValue >> 16) + prefix;
+            for (uint g = 0; g < word; ++g) { offset += tiles[g]; }
+            base[tid] = offset;
+            if (tid == 255u) {
+              base[256] = n - (atomic_load_explicit(&counts[256], memory_order_relaxed) & 65535u)
+                         + (atomic_load_explicit(&counts[256], memory_order_relaxed) >> 16);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (i < n) {
-              const uint mine = keys[tid];
               uint r = base[mine];
-              for (uint t = 0; t < tid; ++t) {
-                r += keys[t] == mine ? 1u : 0u;
+              for (uint w = 0; w <= word; ++w) {
+                const uint mask = atomic_load_explicit(&masks[8u * mine + w], memory_order_relaxed);
+                r += popcount(w == word ? mask & (bit - 1u) : mask);
               }
               ids[r] = flat[i];
               inv[i] = r;

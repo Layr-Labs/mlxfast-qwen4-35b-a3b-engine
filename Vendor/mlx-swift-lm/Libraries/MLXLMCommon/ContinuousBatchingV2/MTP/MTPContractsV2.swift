@@ -522,11 +522,6 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
-    /// Opt in to poll a round's acceptance packet until its work finishes
-    /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
-    /// of parking the engine thread in the event wait, so finalize starts as
-    /// soon as the verification ends. Values are unchanged. Default false.
-    var pollsAcceptanceReadback: Bool { get }
     /// Host values of trusted target tokens the request just committed, at
     /// absolute positions `start...`: prompt and decode inputs, each round's
     /// seed and each round's kept tokens (a position may repeat with the same
@@ -547,6 +542,17 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// True between a round's first draft step and its finalize/discard when
     /// the round's drafts were copied from the context. Default false.
     func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
+
+    /// A complete remaining context copy. Called after the first draft
+    /// of a single-request round. On success the drafter owns all steps.
+    func remainingCopy(_ request: any CBv2MTPRequestState, depth: Int) -> [MLXArray]?
+
+    /// Whether a prefold already has a low-confidence first draft ready.
+    func firstProposalSuffices(_ request: any CBv2MTPRequestState) -> Bool
+
+    /// May end a single-request depth-three round early after two proposals.
+    /// If returning one, restore the assistant history to the first step.
+    func proposalLimit(afterSecond state: any CBv2MTPRequestState) -> Int?
     /// Opt-in observation-fenced assistants receive this after all current
     /// evaluationTargets have completed, before finalization/retirement. A
     /// model may drain its retained construction stream and reconcile measured
@@ -580,14 +586,6 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     ) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
-    /// One-request rounds: called after each of the round's draft steps
-    /// (`drafted` steps so far, `planned` the round's depth). A depth at or
-    /// below `drafted` ends the round's drafting there; the drafter has
-    /// already dropped any later proposal from its own state. nil continues.
-    /// Every depth verifies exactly. Default nil.
-    func narrowedDraftDepth(
-        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
-    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -621,21 +619,22 @@ extension CBv2MTPRequestStatefulDrafter {
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
-    public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
+    public func remainingCopy(
+        _ request: any CBv2MTPRequestState, depth: Int
+    ) -> [MLXArray]? { nil }
+    public func firstProposalSuffices(_ request: any CBv2MTPRequestState) -> Bool { false }
+    public func proposalLimit(afterSecond state: any CBv2MTPRequestState) -> Int? { nil }
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
-    public func narrowedDraftDepth(
-        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
-    ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
         requestStates: [any CBv2MTPRequestState]

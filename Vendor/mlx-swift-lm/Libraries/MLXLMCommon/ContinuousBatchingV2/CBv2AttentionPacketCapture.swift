@@ -199,3 +199,11 @@ enum CBv2ReadbackSpin {
         }
     }
 }
+
+/// An availability query only. Never schedule, poll or block for a draft.
+public enum CBv2ProposalReadiness {
+    public static func available(_ confidence: MLXArray) -> Bool {
+        var ready = false
+        return _mlx_array_is_available(&ready, confidence.ctx) == 0 && ready
+    }
+}
