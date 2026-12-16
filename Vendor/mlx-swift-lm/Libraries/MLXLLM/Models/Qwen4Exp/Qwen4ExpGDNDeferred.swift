@@ -887,7 +887,10 @@ extension Qwen35GatedDeltaNet {
             preconditionFailure(
                 "Qwen4 deferred GDN replay stage failed at layer \(modelLayerIndex): \(error)")
         }
-        let projectionOutInput = fused.normed.reshaped(B, S, -1)
+        // `out_proj`'s first weights, read beside the window step.
+        let projectionOutInput = Qwen4ExpWeightWarm.before(
+            fused.normed.reshaped(B, S, -1), .recurrentOut, weights: [outProj.weight],
+            anchor: qkv)
         if qwen4NarrowTile,
             let narrow = Qwen4ExpNarrowProjection.apply(
                 outProj, projectionOutInput, role: .outProjection)

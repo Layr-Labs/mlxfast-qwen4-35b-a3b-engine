@@ -6799,7 +6799,10 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     private func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
-        flushDeferredRecurrentCommits()
+        // Every general step comes here, nearly always without a victim. A
+        // flush then would run the deferred commits before the next round's
+        // drafts are submitted, which is what deferring them avoids.
+        if !ids.isEmpty { flushDeferredRecurrentCommits() }
         if let tracking = nativeShutdownState { guard tracking.beginCommit() else { return } }
         defer { nativeShutdownState?.endCommit() }
         // Preemption only happens on the non-chained path, where the

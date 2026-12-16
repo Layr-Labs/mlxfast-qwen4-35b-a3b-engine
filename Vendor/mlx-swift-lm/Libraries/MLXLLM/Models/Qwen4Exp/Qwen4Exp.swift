@@ -1492,7 +1492,10 @@ final class Qwen4ExpAttention: Module {
         } else {
             gated = output * sigmoid(qSplit[1].reshaped(B, L, -1))
         }
-        let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", gated) { outProjection($0) }
+        // `o_proj`'s first weights, read beside the attention.
+        let warmed = Qwen4ExpWeightWarm.before(
+            gated, .attentionOut, weights: [oProj.weight], anchor: queries)
+        let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", warmed) { outProjection($0) }
         return Qwen4ExpDecodeProfile.substage("qsa.out") { outProjection(gatedInput) }
     }
 
@@ -2599,6 +2602,13 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         P.dumpStage("attn_hc.mixed", layer: modelLayerIndex, attnMixed)
         P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
+        // The next projection's first weights, read beside the HC launch.
+        let attnAnchor: MLXArray
+        if case .pending(let branch, _, _) = input { attnAnchor = branch } else { attnAnchor = attnHyper }
+        let attnInput = Qwen4ExpWeightWarm.before(
+            attnMixed, .inProjection,
+            weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
+            anchor: attnAnchor)
         let attnBranch: MLXArray
         if isLinear {
             precondition(attentionCache == nil, "Qwen4 recurrent layer received attention KV")
@@ -2608,7 +2618,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 P.stage("gdn") { () -> MLXArray in
                     if !captureRecurrentWindow, recurrentState.count == 1,
                         let prefill = Qwen4ExpGDNPrefill.recurrent(
-                            linearAttn!, attnMixed,
+                            linearAttn!, attnInput,
                             states: [
                                 recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
                             ],
@@ -2628,19 +2638,19 @@ final class Qwen4ExpDecoderLayer: Module {
                     }
                     if captureRecurrentWindow,
                         let deferred = linearAttn!.qwen4DeferredVerify(
-                            attnMixed, modelLayerIndex: modelLayerIndex,
+                            attnInput, modelLayerIndex: modelLayerIndex,
                             recurrentState: recurrentState)
                     {
                         return deferred
                     }
                     return if captureRecurrentWindow {
                         linearAttn!.cbv2ForwardCaptured(
-                            attnMixed, modelLayerIndex: modelLayerIndex,
+                            attnInput, modelLayerIndex: modelLayerIndex,
                             recurrentState: recurrentState,
                             preferCapturedStacks: true)
                     } else {
                         linearAttn!.cbv2Forward(
-                            Qwen4ExpStageRepeat.chained("gdn", attnMixed) { input in
+                            Qwen4ExpStageRepeat.chained("gdn", attnInput) { input in
                                 self.linearAttn!.cbv2Recurrent(
                                     input,
                                     states: recurrentState.map {
@@ -2658,7 +2668,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 preconditionFailure("Qwen4 QSA layer is missing its CBv2 cache")
             }
             attnBranch = P.stage("qsa") {
-                selfAttn!.cbv2Forward(attnMixed, cache: attentionCache, positionIds: positionIds)
+                selfAttn!.cbv2Forward(attnInput, cache: attentionCache, positionIds: positionIds)
             }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
@@ -2715,7 +2725,12 @@ final class Qwen4ExpDecoderLayer: Module {
             if moeTailRows > 0 {
                 return routedMLP(mlpMixed, tailRows: moeTailRows)
             }
-            return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpMixed) { self.routedMLP($0) })
+            // The shared expert's gate and up weights, read beside the HC launch.
+            let mlpInput = Qwen4ExpWeightWarm.before(
+                mlpMixed, .sharedExpert,
+                weights: [mlp.sharedExpert.gateProj.weight, mlp.sharedExpert.upProj.weight],
+                anchor: attnBranch)
+            return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) })
         }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
