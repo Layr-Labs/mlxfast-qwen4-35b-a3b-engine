@@ -522,6 +522,11 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// Opt in to poll a round's acceptance packet until its work finishes
+    /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
+    /// of parking the engine thread in the event wait, so finalize starts as
+    /// soon as the verification ends. Values are unchanged. Default false.
+    var pollsAcceptanceReadback: Bool { get }
     /// Host values of trusted target tokens the request just committed, at
     /// absolute positions `start...`: prompt and decode inputs, each round's
     /// seed and each round's kept tokens (a position may repeat with the same
@@ -608,6 +613,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
