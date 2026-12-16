@@ -226,6 +226,158 @@ final class Qwen4ExpPLEShardGather {
         ).asType(.bfloat16)
     }
 
+    // MARK: Scaled values (lit-fuse-002)
+
+    /// `DARKBLOOM_QWEN4_PLE_GATHER_DEQUANT=0` keeps the gather, two stacks,
+    /// `dequantized` and `* weightScale` as separate launches.
+    static let scaledEnabledByEnvironment: Bool = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_GATHER_DEQUANT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    /// Set by `prepareScaled` once the load-time probe matched `values * scale`.
+    private(set) var scaledChecked = false
+
+    /// `values(ids) * weightScale` reshaped to `[rows * columns, headEmbedDim]`,
+    /// with each column's launch writing its dequantized, scaled bf16 rows
+    /// directly (`scale * q + bias`, then `* weightScale`: `affine_dequantize`'s
+    /// and `Multiply`'s expressions on the same bf16 operands). Nil where the
+    /// probe did not pass or the layout is not 4-bit bf16.
+    func scaledValues(_ ids: MLXArray, shards: [Embedding], weightScale: MLXArray) -> MLXArray? {
+        guard scaledChecked else { return nil }
+        return scaledValuesUnchecked(ids, shards: shards, weightScale: weightScale, probing: false)
+    }
+
+    private func scaledValuesUnchecked(
+        _ ids: MLXArray, shards: [Embedding], weightScale: MLXArray, probing: Bool
+    ) -> MLXArray? {
+        guard Self.scaledEnabledByEnvironment, let windows, !windows.isEmpty, ids.ndim >= 1,
+            ids.dim(-1) == windows.count, ids.size > 0,
+            Device.defaultDevice().deviceType == .gpu,
+            weightScale.dtype == .bfloat16, weightScale.size == 1,
+            let binding = bindings(shards), probing || scaledChecked
+        else { return nil }
+        let (layout, prefixes) = binding
+        guard layout.bits == 4, layout.scalesDType == .bfloat16,
+            layout.words * 32 / layout.bits == headEmbedDim,
+            layout.groups * layout.groupSize == headEmbedDim
+        else { return nil }
+        let columns = windows.count
+        let rows = ids.size / columns
+        let flat = ids.reshaped(rows * columns)
+        var scaled: [MLXArray] = []
+        scaled.reserveCapacity(columns)
+        let scale = weightScale.reshaped(1)
+        for (window, prefix) in zip(windows, prefixes) {
+            // `prefix` is [meta, weights..., scales..., biases...] (`bindings`).
+            var inputs: [MLXArray] = []
+            inputs.reserveCapacity(prefix.count + 2)
+            inputs.append(flat)
+            inputs.append(prefix[0])
+            inputs.append(scale)
+            inputs.append(contentsOf: prefix[1...])
+            let outputs = Self.scaledKernel(window: window.count)(
+                inputs,
+                template: [
+                    ("T", layout.scalesDType), ("WORDS", layout.words),
+                    ("GROUPS", layout.groups), ("GS", layout.groupSize),
+                ],
+                grid: (rows, 1, 1),
+                threadGroup: (min(rows, 64), 1, 1),
+                outputShapes: [[rows, headEmbedDim]],
+                outputDTypes: [layout.scalesDType])
+            scaled.append(outputs[0])
+        }
+        return stacked(scaled, axis: 1).reshaped(rows * columns, headEmbedDim)
+    }
+
+    /// Load time: compare the scaled launch with `values * weightScale` bit for
+    /// bit on the first and last row of every column; enable it only on a match.
+    @discardableResult
+    func prepareScaled(shards: [Embedding], weightScale: MLXArray) -> Bool {
+        scaledChecked = false
+        guard Self.scaledEnabledByEnvironment, let windows, !windows.isEmpty else { return false }
+        let columns = windows.count
+        var probe: [Int64] = []
+        for edge in 0 ..< 2 {
+            for window in windows {
+                // Window meta holds `[column, columns, offsets...]`; take the
+                // column's first and last bound rows.
+                let offsets = window.meta.asArray(Int64.self)
+                probe.append(edge == 0 ? offsets[2] : offsets[offsets.count - 1] - 1)
+            }
+        }
+        let ids = MLXArray(probe).reshaped(2, columns)
+        guard let reference = values(ids, shards: shards),
+            let candidate = scaledValuesUnchecked(
+                ids, shards: shards, weightScale: weightScale, probing: true)
+        else { return false }
+        let expected = (reference.reshaped(2 * columns, headEmbedDim) * weightScale)
+            .view(dtype: .uint16)
+        let same = all(expected .== candidate.view(dtype: .uint16)).item(Bool.self)
+        scaledChecked = same
+        return same
+    }
+
+    nonisolated(unsafe) private static var scaledKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    static func scaledKernel(window: Int) -> MLXFast.MLXFastKernel {
+        precondition(window >= 1 && window <= maxWindow, "PLE shard window \(window)")
+        return kernelLock.withLock {
+            if let kernel = scaledKernels[window] { return kernel }
+            let names = ["w", "s", "b"].flatMap { kind in (0 ..< window).map { "\(kind)\($0)" } }
+            let kernel = MLXFast.metalKernel(
+                name: "qwen4_ple_shard_gather_scaled_\(window)",
+                inputNames: ["idx", "meta", "ws"] + names,
+                outputNames: ["out"],
+                source: scaledSource(window: window),
+                ensureRowContiguous: true)
+            scaledKernels[window] = kernel
+            return kernel
+        }
+    }
+
+    /// `source(window:)`'s row select, then `affine_dequantize`'s 4-bit loop
+    /// (`out[i] = scale * d + bias`) and `Multiply` by the bf16 weight scale.
+    /// A row outside the window gets zero scales and biases, as the copy
+    /// path's zero rows dequantize to zero.
+    static func scaledSource(window: Int) -> String {
+        let select = (0 ..< window).map { k in
+            let condition = k == window - 1 ? "true" : "row < meta[\(k + 3)]"
+            let keyword = k == 0 ? "if" : "else if"
+            return
+                "    \(keyword) (\(condition)) { w = w\(k); sc = s\(k); bi = b\(k); local = row - meta[\(k + 2)]; }"
+        }.joined(separator: "\n")
+        return """
+                const uint n = thread_position_in_grid.x;
+                const int64_t row = idx[int64_t(n) * meta[1] + meta[0]];
+                const bool valid = row >= meta[2] && row < meta[\(window + 2)];
+                const device uint32_t* w = w0;
+                const device T* sc = s0;
+                const device T* bi = b0;
+                int64_t local = 0;
+                if (valid) {
+            \(select)
+                }
+                constexpr int EMBED = WORDS * 8;
+                const T weight_scale = ws[0];
+                const device uint8_t* wb = (const device uint8_t*)(w + local * WORDS);
+                for (int byte = 0; byte < WORDS * 4; ++byte) {
+                    uint val = valid ? uint(wb[byte]) : 0u;
+                    for (int i = 0; i < 2; i++) {
+                        uint8_t d = (val >> (4 * i)) & 0x0f;
+                        const int e = byte * 2 + i;
+                        const T scale = valid ? sc[local * GROUPS + e / GS] : T(0.0f);
+                        const T bias = valid ? bi[local * GROUPS + e / GS] : T(0.0f);
+                        const T v = scale * d + bias;
+                        out[int64_t(n) * EMBED + e] = v * weight_scale;
+                    }
+                }
+            """
+    }
+
     // MARK: Binding
 
     /// The bound shards, rebound in full when any shard changed since the
@@ -241,6 +393,7 @@ final class Qwen4ExpPLEShardGather {
         }
         let tokens = shards.map(Token.init)
         if declined == tokens { return nil }
+        scaledChecked = false
         layout = nil
         bound = []
         windowOperandPrefixes = []

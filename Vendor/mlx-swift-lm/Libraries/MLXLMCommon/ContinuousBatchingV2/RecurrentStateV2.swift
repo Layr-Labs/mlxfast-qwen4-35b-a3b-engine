@@ -237,7 +237,30 @@ public struct CBv2RecurrentLayerState {
     public let conv: MLXArray?
     public let ssm: MLXArray?
 
+    /// One optional prefix per committed layer. Replacement and release drop it
+    /// with its exact SSM generation. Rollback keeps that generation intact.
+    public struct PendingReplay {
+        public let base: MLXArray
+        public let tape: MLXArray
+        public let tapeGB: MLXArray
+        public let keep: Int
+
+        public init(base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int) {
+            self.base = base
+            self.tape = tape
+            self.tapeGB = tapeGB
+            self.keep = keep
+        }
+    }
+
+    public let pendingReplay: PendingReplay?
+
     public init(conv: MLXArray?, ssm: MLXArray?) {
+        self.init(conv: conv, ssm: ssm, pendingReplay: nil)
+    }
+
+    public init(conv: MLXArray?, ssm: MLXArray?, pendingReplay: PendingReplay?) {
+        self.pendingReplay = pendingReplay
         self.conv = conv
         self.ssm = ssm
     }
@@ -395,7 +418,7 @@ public final class CBv2RecurrentRequestState {
                         + "\(layer.ssmShape)/\(layer.ssmDType) "
                         + "at layer \(layer.modelLayerIndex)")
             }
-            adopted[layer.modelLayerIndex] = state
+            adopted[layer.modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
         }
         guard adopted.count == spec.layers.count else {
             throw CBv2RecurrentStateError.invalidSpec(
@@ -424,7 +447,8 @@ public final class CBv2RecurrentRequestState {
     /// from the scheduler's optimistically advanced token cursor.
     public func confirmedStateSnapshot() -> [Int: CBv2RecurrentLayerState]? {
         guard !isReleased, !committed.isEmpty else { return nil }
-        return committed
+        // Prefix snapshots can outlive this request. Export only the model state.
+        return committed.mapValues { CBv2RecurrentLayerState(conv: $0.conv, ssm: $0.ssm) }
     }
 
     /// Bind the latest visible generation for a target forward. A chained
@@ -572,7 +596,8 @@ public final class CBv2RecurrentRequestState {
 
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
-        pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]
+        let layer = pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]
+        return layer.map { CBv2RecurrentLayerState(conv: $0.conv, ssm: $0.ssm) }
     }
 
     /// The engine has stopped and synchronized a failed planned cohort. No
@@ -603,7 +628,7 @@ public final class CBv2RecurrentRequestState {
 public final class CBv2RecurrentStateEvaluation {
     private unowned let owner: CBv2RecurrentRequestState
     private let generation: UInt64
-    private let input: [Int: CBv2RecurrentLayerState]
+    private var input: [Int: CBv2RecurrentLayerState]
     private let requiredLayers: Set<Int>
     private var staged: [Int: CBv2RecurrentLayerState] = [:]
     private var stagedCapturedPositions: Int?
@@ -768,6 +793,7 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.commit(generation: generation)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
     }
 
@@ -783,6 +809,7 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.commit(generation: generation, keepPositions: keepPositions)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
         stagedPrefixReplay.removeAll(keepingCapacity: false)
     }
@@ -793,6 +820,7 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.rollback(generation: generation)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
         stagedPrefixReplay.removeAll(keepingCapacity: false)
     }

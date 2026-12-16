@@ -91,20 +91,22 @@ enum Qwen4ExpHCFused {
         else { return nil }
         let rows = bank.rows
         let outputs = hcCount * hiddenSize
+        let upWeightCols = rows * upBank.bits / 32
+        let upScaleCols = rows / upBank.groupSize
         guard
             Qwen4ExpAffineQMV.matchesDecodeGeometry(
                 tokens: 1, inputDim: rows, outputDim: outputs, bits: upBank.bits,
                 groupSize: upBank.groupSize),
-            upBank.weight.shape == [outputs, rows * upBank.bits / 32],
-            upBank.scales.shape == [outputs, rows / upBank.groupSize],
-            upBiases.shape == upBank.scales.shape
+            upBank.weight.ndim == 2, upBank.weight.shape2 == (outputs, upWeightCols),
+            upBank.scales.ndim == 2, upBank.scales.shape2 == (outputs, upScaleCols),
+            upBiases.ndim == 2, upBiases.shape2 == (outputs, upScaleCols)
         else { return nil }
         return Plan(
             rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
             packsPerThread: Qwen4ExpAffineQMV.packsPerThread(
                 inputDim: rows, outputDim: outputs, bits: upBank.bits),
             windowLimit: widest, wideSplit: wideSplit, actOnce: actOnce, fold: fold,
-            foldRPT8: foldRPT8)
+            foldRPT8: foldRPT8, validatedBank: bank)
     }
 
     struct Plan {
@@ -127,6 +129,110 @@ enum Qwen4ExpHCFused {
         /// `Qwen4ExpHCFoldRPT8` (opt-in): folded windows of `minTokens` or
         /// more tokens take 8 down rows a threadgroup where self-checked.
         var foldRPT8: Bool = false
+        /// Already-validated down/injection bank from `plan(...)` so `normHybrid`
+        /// does not re-validate the same modules within one HC invocation.
+        var validatedBank:
+            (down: QuantizedLinear, injection: QuantizedLinear, rows: Int, width: Int)? = nil
+    }
+
+    private static let launchCacheLimit = 256
+    private static let launchCacheLock = NSLock()
+
+    private struct UpmixLaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let tokens: Int
+        let hidden: Int
+        let hcCount: Int
+        let rows: Int
+        let dtype: DType
+        let bits: Int
+        let groupSize: Int
+        let packsPerThread: Int
+        let grouped: Bool
+    }
+
+    nonisolated(unsafe) private static var upmixLaunchCache:
+        [UpmixLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedUpmixLaunch(
+        for key: UpmixLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = upmixLaunchCache[key] { return cached }
+            let launch = build()
+            if upmixLaunchCache.count < launchCacheLimit {
+                upmixLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private struct NormHybridWideLaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let tokens: Int
+        let hidden: Int
+        let hcCount: Int
+        let bankRows: Int
+        let dtype: DType
+        let weightDType: DType
+        let residual: Bool
+        let downBits: Int
+        let injectBits: Int
+        let staged: Int
+        let warm: Bool
+        let split: Int
+        let irpt: Int
+        let minor: Bool
+        let hasFold: Bool
+        let foldRows: Int
+        let pfw: Bool
+        let writesAct: Bool
+    }
+
+    nonisolated(unsafe) private static var normHybridWideLaunchCache:
+        [NormHybridWideLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedNormHybridWideLaunch(
+        for key: NormHybridWideLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = normHybridWideLaunchCache[key] { return cached }
+            let launch = build()
+            if normHybridWideLaunchCache.count < launchCacheLimit {
+                normHybridWideLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private struct NormHybridSplitLaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let tokens: Int
+        let hidden: Int
+        let hcCount: Int
+        let bankRows: Int
+        let dtype: DType
+        let weightDType: DType
+        let residual: Bool
+        let downBits: Int
+        let injectBits: Int
+        let staged: Int
+    }
+
+    nonisolated(unsafe) private static var normHybridSplitLaunchCache:
+        [NormHybridSplitLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedNormHybridSplitLaunch(
+        for key: NormHybridSplitLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = normHybridSplitLaunchCache[key] { return cached }
+            let launch = build()
+            if normHybridSplitLaunchCache.count < launchCacheLimit {
+                normHybridSplitLaunchCache[key] = launch
+            }
+            return launch
+        }
     }
 
     /// Single-precision normalizer as MLX's `NumberOfElements` computes it.
@@ -194,25 +300,21 @@ enum Qwen4ExpHCFused {
         let grouped = Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped)
         // `actOnce`: the up-mix reads launch A's activations.
         let actKernel = activated == nil ? nil : (grouped ? groupedUpmixActKernel : upmixActKernel)
-        func upmix(_ combined: MLXArray) -> [MLXArray] {
-            let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed]
-            if let actKernel, let activated {
-                return actKernel(
-                    inputs + [activated],
-                    template: [
-                        ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
-                        ("K_SIZE", plan.rows), ("H", plan.hidden),
-                        ("PACKS_PER_THREAD", plan.packsPerThread),
-                    ],
-                    grid: grouped
-                        ? (32, 2 * tokens * (plan.hidden / 2 + 1), 1)
-                        : (32, 2 * (plan.hidden / 2 + 1), tokens),
-                    threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
-                    outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
-                    outputDTypes: [hyper.dtype, hyper.dtype])
-            }
-            return (grouped ? groupedUpmixKernel : upmixKernel)(
-                inputs,
+        let selectedUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
+        let upmixLaunch = cachedUpmixLaunch(
+            for: UpmixLaunchKey(
+                kernel: ObjectIdentifier(selectedUpmixKernel),
+                tokens: tokens,
+                hidden: plan.hidden,
+                hcCount: plan.hcCount,
+                rows: plan.rows,
+                dtype: hyper.dtype,
+                bits: plan.up.bits,
+                groupSize: plan.up.groupSize,
+                packsPerThread: plan.packsPerThread,
+                grouped: grouped)
+        ) {
+            selectedUpmixKernel.prepare(
                 template: [
                     ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
                     ("K_SIZE", plan.rows), ("H", plan.hidden),
@@ -224,6 +326,14 @@ enum Qwen4ExpHCFused {
                 threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
                 outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
                 outputDTypes: [hyper.dtype, hyper.dtype])
+        }
+        func upmix(_ combined: MLXArray) -> [MLXArray] {
+            if actKernel != nil, let activated {
+                return upmixLaunch([
+                    combined, plan.up.weight, plan.up.scales, upBiases, normed, activated,
+                ])
+            }
+            return upmixLaunch([combined, plan.up.weight, plan.up.scales, upBiases, normed])
         }
         let combined = Qwen4ExpStageRepeat.chained("hc.b", combinedOut) { upmix($0)[0] }
         let mixed = upmix(combined)
@@ -751,8 +861,15 @@ extension Qwen4ExpHCFused {
     ) -> (hidden: MLXArray, normed: MLXArray, combined: MLXArray, act: MLXArray?)? {
         let tokens = hyper.dim(1)
         let width = plan.hcCount * plan.hidden
+        let validatedBank:
+            (down: QuantizedLinear, injection: QuantizedLinear, rows: Int, width: Int)?
+        if let cached = plan.validatedBank, cached.down === down, cached.injection === injection {
+            validatedBank = cached
+        } else {
+            validatedBank = Qwen4ExpHCHybrid.compatible(down: down, injection: injection)
+        }
         guard twoLaunch, Qwen4ExpHCHybrid.isEnabled(),
-            let bank = Qwen4ExpHCHybrid.compatible(down: down, injection: injection),
+            let bank = validatedBank,
             bank.width == width,
             Qwen4ExpHCHybrid.eligible(
                 hyper, width: width,
@@ -794,17 +911,36 @@ extension Qwen4ExpHCFused {
                 act && foldKernel == nil
                 ? normHybridWideActKernel(rows: bank.rows, tokenMinor: minor) : nil
             let writesAct = act && (foldKernel != nil || actKernel != nil)
-            let foldTemplate: [(String, any KernelTemplateArg)] =
-                foldKernel != nil
-                ? [("RPT", foldRows), ("PFW", Qwen4ExpHCFold.prefetch(tokens: tokens))] : []
-            let outputs =
-                (foldKernel ?? actKernel
-                ?? normHybridWideKernel(rows: bank.rows, tokenMinor: minor))(
-                    [
-                        hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
-                        bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
-                        injectBiases,
-                    ],
+            let selectedKernel =
+                foldKernel ?? actKernel
+                ?? normHybridWideKernel(rows: bank.rows, tokenMinor: minor)
+            let hasFold = foldKernel != nil
+            let pfw = hasFold ? Qwen4ExpHCFold.prefetch(tokens: tokens) : false
+            let launch = cachedNormHybridWideLaunch(
+                for: NormHybridWideLaunchKey(
+                    kernel: ObjectIdentifier(selectedKernel),
+                    tokens: tokens,
+                    hidden: plan.hidden,
+                    hcCount: plan.hcCount,
+                    bankRows: bank.rows,
+                    dtype: hyper.dtype,
+                    weightDType: norm.weight.dtype,
+                    residual: residual,
+                    downBits: bank.down.bits,
+                    injectBits: bank.injection.bits,
+                    staged: staged,
+                    warm: warmWeights,
+                    split: split,
+                    irpt: irpt,
+                    minor: minor,
+                    hasFold: hasFold,
+                    foldRows: hasFold ? foldRows : 0,
+                    pfw: pfw,
+                    writesAct: writesAct)
+            ) {
+                let foldTemplate: [(String, any KernelTemplateArg)] =
+                    hasFold ? [("RPT", foldRows), ("PFW", pfw)] : []
+                return selectedKernel.prepare(
                     template: [
                         ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
                         ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
@@ -821,6 +957,12 @@ extension Qwen4ExpHCFused {
                     ] + (writesAct ? [[1, tokens, bank.rows]] : []),
                     outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype]
                         + (writesAct ? [hyper.dtype] : []))
+            }
+            let outputs = launch([
+                hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
+                bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
+                injectBiases,
+            ])
             Qwen4ExpHCHybridInvocation.recordNative()
             if foldKernel != nil { Qwen4ExpHCFoldInvocation.record() }
             if foldKernel != nil, foldRows == Qwen4ExpHCFoldRPT8.downRows {
@@ -837,24 +979,40 @@ extension Qwen4ExpHCFused {
                 injectBits: bank.injection.bits)
         else { return nil }
         let tiles = bank.rows / 8
-        let outputs = normHybridKernel(rows: bank.rows)(
-            [
-                hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
-                bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
-                injectBiases,
-            ],
-            template: [
-                ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
-                ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
-                ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
-            ],
-            grid: (256, tiles + 1, tokens),
-            threadGroup: (256, 1, 1),
-            outputShapes: [
-                residual ? [1, tokens, width] : [1], [1, tokens, width],
-                [1, tokens, bank.rows + plan.hcCount],
-            ],
-            outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
+        let splitKernel = normHybridKernel(rows: bank.rows)
+        let splitLaunch = cachedNormHybridSplitLaunch(
+            for: NormHybridSplitLaunchKey(
+                kernel: ObjectIdentifier(splitKernel),
+                tokens: tokens,
+                hidden: plan.hidden,
+                hcCount: plan.hcCount,
+                bankRows: bank.rows,
+                dtype: hyper.dtype,
+                weightDType: norm.weight.dtype,
+                residual: residual,
+                downBits: bank.down.bits,
+                injectBits: bank.injection.bits,
+                staged: staged)
+        ) {
+            splitKernel.prepare(
+                template: [
+                    ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
+                    ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
+                    ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
+                ],
+                grid: (256, tiles + 1, tokens),
+                threadGroup: (256, 1, 1),
+                outputShapes: [
+                    residual ? [1, tokens, width] : [1], [1, tokens, width],
+                    [1, tokens, bank.rows + plan.hcCount],
+                ],
+                outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
+        }
+        let outputs = splitLaunch([
+            hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
+            bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
+            injectBiases,
+        ])
         Qwen4ExpHCHybridInvocation.recordNative()
         return (residual ? outputs[0] : hyper, outputs[1], outputs[2], nil)
     }

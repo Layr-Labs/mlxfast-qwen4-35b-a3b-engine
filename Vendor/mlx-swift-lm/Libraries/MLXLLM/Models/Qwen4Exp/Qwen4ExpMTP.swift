@@ -84,6 +84,8 @@ private func lightningMTPLayerConfiguration(
 final class Qwen4ExpMTPModule: Module {
     let hiddenSize: Int
     let hcCount: Int
+    /// The draft's token embedding in one launch (`Qwen4ExpEmbedRows`).
+    let embedRows = Qwen4ExpEmbedRows()
 
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFcNormEmbedding: Qwen4ExpRMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFcNormHidden: Qwen4ExpRMSNorm
@@ -132,15 +134,18 @@ final class Qwen4ExpMTPModule: Module {
             .reshaped(hidden.shape)
     }
 
-    func callAsFunction(
+    func forwardResidual(
         hidden: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache]
-    ) -> (mixed: MLXArray, residual: MLXArray) {
+    ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            fuseInputs(tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+            fuseInputs(
+                tokenEmbeddings: embedRows.apply(embedTokens, nextTokenIds)
+                    ?? embedTokens(nextTokenIds),
+                hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         for (layer, layerCache) in zip(layers, cache) {
@@ -152,6 +157,17 @@ final class Qwen4ExpMTPModule: Module {
                 recurrentState: [],
                 positionIds: nil)
         }
+        return residual
+    }
+
+    func callAsFunction(
+        hidden: MLXArray,
+        nextTokenIds: MLXArray,
+        embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache]
+    ) -> (mixed: MLXArray, residual: MLXArray) {
+        let residual = forwardResidual(
+            hidden: hidden, nextTokenIds: nextTokenIds, embedTokens: embedTokens, cache: cache)
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
         return (mixed, residual)
     }
@@ -310,6 +326,25 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         return target.maskReserved(target.lmHead!(mixed))
     }
 
+    func moduleForwardLast(
+        hidden: MLXArray,
+        tokens: MLXArray,
+        cache: [any KVCache]
+    ) -> (mixed: MLXArray, residual: MLXArray) {
+        let residual = mtp.forwardResidual(
+            hidden: hidden,
+            nextTokenIds: tokens,
+            embedTokens: target.model.embedTokens,
+            cache: attendingCaches(cache))
+        let lastResidual =
+            residual.dim(1) == 1
+            ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
+        let lastMixed = Qwen4ExpDecodeProfile.stage("final_hc") {
+            mtp.hyperConnectionMixer.mix(lastResidual)
+        }
+        return (lastMixed, lastResidual)
+    }
+
     func moduleForward(
         hidden: MLXArray,
         tokens: MLXArray,
@@ -404,7 +439,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
+        Qwen4ExpWideRMSNorm.preCheck(
+            assistant.mtp.preFcNormHidden,
+            dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
         assistant.prepareDraftHeadRows()
+        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         return assistant
     }
 
@@ -2120,7 +2159,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                                             + state.qwen4Sidecars)
                                 })
                         } else {
-                            output = moduleForward(
+                            output = moduleForwardLast(
                                 hidden: feed.hidden.count == 1
                                     ? feed.hidden[0] : concatenated(feed.hidden, axis: 1),
                                 tokens: feed.tokens.count == 1
@@ -2131,14 +2170,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                         let feed = beginRound(
                             tokens: tokens, hidden: hidden, state: state,
                             skipColdPromptReplay: skipsColdHistory)
-                        output = moduleForward(
+                        output = moduleForwardLast(
                             hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
                     }
                 } else {
                     precondition(
                         state.roundDraftSteps < Self.maximumChainedDraftTokens,
                         "Lightning MTP exceeded its five-step draft chain")
-                    output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+                    output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
@@ -2554,7 +2593,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var weights: [MLXArray] = []
         var scales: [MLXArray] = []
         var biases: [MLXArray] = []
-        let chunk = 16_384
+        let chunk = 16 * 1024
         var start = 0
         while start < rows {
             let end = min(start + chunk, rows)
@@ -2601,6 +2640,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return made
     }
 
+    private static let draftListDefaultRows = 49_152
+
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
     /// low-bit draft rows' first 49,152 rows plus the rows of
     /// every id the request has committed (prompt and output) at or past
@@ -2614,21 +2655,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return 49_152
+        return draftListDefaultRows
     }()
 
     /// Committed ids past the leading rows a request may list (one 64-row
     /// block); beyond that its drafts score the head-row prefix.
     static let draftListMaximumIDs = 64
 
-    private nonisolated(unsafe) static let draftListBase49152: MLXArray = {
-        let base = MLXArray(Array(Int32(0) ..< Int32(49_152)))
+    private nonisolated(unsafe) static let draftListDefaultBase: MLXArray = {
+        let base = MLXArray(Array(Int32(0) ..< Int32(draftListDefaultRows)))
         eval(base)
         return base
     }()
 
     private static func draftListBase(_ leading: Int) -> MLXArray {
-        if leading == 49_152 { return draftListBase49152 }
+        if leading == draftListDefaultRows { return draftListDefaultBase }
         return MLXArray(Array(Int32(0) ..< Int32(leading)))
     }
 
@@ -2904,7 +2945,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // An invalidated target column (non-finite logits) fails the step;
         // keep its embedding lookup in range regardless.
         let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
-        let output = moduleForward(hidden: targetHidden, tokens: tokens, cache: state.caches)
+        let allResidual = mtp.forwardResidual(
+            hidden: targetHidden, nextTokenIds: tokens,
+            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches))
         let accepted: MLXArray
         if width == 1 {
             accepted = MLXArray([Int32(0)])
@@ -2913,8 +2956,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 .asType(.int32)
             accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
         }
-        let residual = take(output.residual, accepted, axis: 1)
-        let mixed = take(output.mixed, accepted, axis: 1)
+        let residual = take(allResidual, accepted, axis: 1)
+        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
+            mtp.hyperConnectionMixer.mix(residual)
+        }
         let captureGate = Self.draftWidthGate != nil
         let draft = draftToken(
             hidden: mixed, shortlist: nil, chained: true,
