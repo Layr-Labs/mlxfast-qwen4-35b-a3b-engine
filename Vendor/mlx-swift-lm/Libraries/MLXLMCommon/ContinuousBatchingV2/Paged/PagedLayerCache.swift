@@ -3397,6 +3397,136 @@ extension PagedLayerCache {
         Qwen4DenseDecodeReadInvocation.record(width: l)
         return finishAttentionCall(output)
     }
+
+    /// Zero-copy fused write + direct paged exact-vector SDPA + sigmoid output
+    /// gate (`DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA`). Returns `(output, true)` with
+    /// contiguous gated `[1, L, HQ * D]` output when the fused kernel ran,
+    /// `(output, false)` with ungated `[1, HQ, L, D]` output if fallback was
+    /// taken after slot reservation or on a validation fault, or `nil` before
+    /// any state change when ineligible.
+    public func qwen4AttendDenseGated(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+    ) -> (output: MLXArray, gated: Bool)? {
+        guard PagedDirectVectorSDPA.isEnabled else { return nil }
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard pagedRows.count == 1, queries.ndim == 4, queries.dim(0) == 1, keys.ndim == 4,
+            values.shape == keys.shape, keys.dim(0) == 1, keys.dim(2) == queries.dim(2),
+            gate.ndim == 4, gate.dim(0) == 1, gate.dim(1) == queries.dim(2),
+            gate.dim(2) == queries.dim(1), gate.dim(3) == queries.dim(3),
+            queries.dtype == .bfloat16 || queries.dtype == .float16,
+            keys.dtype == queries.dtype, values.dtype == queries.dtype,
+            gate.dtype == queries.dtype,
+            kind.qwen4IndexerCompressRatio != nil, attentionSoftcap == nil,
+            !kind.isBidirectional, kind.headDim == PagedDirectVectorSDPA.headDim,
+            kind.headDim == kind.valueHeadDim,
+            kind.sharesKVWithLayer == nil, boundSpanContext == nil,
+            attentionMetadata == nil, attentionPacket == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            usesGatheredNativeDecode
+        else { return nil }
+        let group = pool.group(groupKey)
+        guard group.dtype == queries.dtype,
+            group.pageSize == PagedDirectVectorSDPA.pageSize,
+            group.segmentLayout != nil
+        else { return nil }
+        let row = pagedRows[0]
+        let l = queries.dim(2)
+        guard (1 ... 8).contains(l), !row.isReleased,
+            row.supportsRangeCovering, row.groupKey == groupKey, row.pool === pool,
+            row.windowSize == nil, row.ringPages == nil,
+            row.baseOffset == 0, row.frozenHighWater == 0,
+            row.absoluteOffset >= row.frozenHighWater,
+            row.absoluteOffset + l <= row.maxLength,
+            row.absoluteOffset + l <= PagedDirectVectorSDPA.maximumKeys
+        else { return nil }
+        if l > 1 {
+            let keysAfter = row.absoluteOffset + l
+            guard mtpSerializesRectangularAttention,
+                PagedCausalVectorVerify.applies(
+                    enabled: true, width: l, queryHeads: queries.dim(1),
+                    kvHeads: keys.dim(1), keysStart: 0, keys: keysAfter,
+                    columnLengths: (0 ..< l).map {
+                        (start: 0, length: keysAfter - (l - 1 - $0))
+                    })
+            else { return nil }
+        }
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return (faultOutput(queries), false) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
+                tokens: l, layerIndex: layerIndex),
+            validateGatheredCall(queries: queries, rows: pagedRows, writing: true, sinks: nil)
+        else {
+            return (faultOutput(queries), false)
+        }
+        guard beginAttentionWork(queries: queries, rows: pagedRows) else {
+            return (faultOutput(queries), false)
+        }
+        defer { if pool.usesStepOwnedAttention { pool.activeAttentionLayer = nil } }
+        retainedPrefillKV = []
+        dropPrefillMirrorsForDecodeCall()
+        let frontier = row.absoluteOffset
+        guard let writeSlots = row.reserveNativeWriteSlots(count: l),
+            !pool.writeValidation.isFaulted, row.absoluteOffset == frontier + l
+        else {
+            advancePositionOffsets(by: l)
+            return (finishAttentionCall(faultOutput(queries)), false)
+        }
+        let plan = row.cachedSelectedGatherPlan()
+        if plan.segmentIDs.count == 1,
+            let segment = group.segments[plan.segmentIDs[0]],
+            pool.authorizeAttentionRead(row: row, start: 0, count: frontier + l),
+            let direct = PagedDirectVectorSDPA.writeAndAttendGated(
+                queries: queries, keys: keys, values: values, gate: gate,
+                group: group, segment: segment, plan: plan,
+                writeSlots: writeSlots, frontier: frontier, scale: scale)
+        {
+            if l > 1 { PagedCausalVectorVerify.record() }
+            advancePositionOffsets(by: l)
+            Qwen4DenseDecodeReadInvocation.record(width: l)
+            return (finishAttentionCall(direct), true)
+        }
+        // Multi-segment fallback: commit reserved slots and finish via covering gather.
+        pool.writeTokens(
+            group: group.key, slots: writeSlots,
+            keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        let output: MLXArray
+        if pool.writeValidation.isFaulted {
+            output = faultOutput(queries)
+        } else if l == 1 {
+            let range = attendRange(row: row, qPosFromEnd: 0)
+            guard let gathered = row.gatherRangeCovering(start: range.start, count: range.length)
+            else { preconditionFailure("Qwen4 dense read: the prevalidated row refused its range") }
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries,
+                keys: cast(gathered.keys, to: queries.dtype),
+                values: cast(gathered.values, to: queries.dtype),
+                scale: scale, mask: .none,
+                sinks: prefillSinks(nil, queryDType: queries.dtype))
+        } else {
+            let finalRange = row.decodeAttendRange
+            guard
+                let gathered = row.gatherRangeCovering(
+                    start: finalRange.start, count: finalRange.length)
+            else { preconditionFailure("Qwen4 dense read: the prevalidated row refused its range") }
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries,
+                keys: cast(gathered.keys, to: queries.dtype),
+                values: cast(gathered.values, to: queries.dtype),
+                scale: scale, mask: .causal,
+                sinks: CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype))
+            PagedCausalVectorVerify.record()
+        }
+        advancePositionOffsets(by: l)
+        Qwen4DenseDecodeReadInvocation.record(width: l)
+        return (finishAttentionCall(output), false)
+    }
 }
 
 /// `PagedLayerCache.qwen4AttendDense` calls that took the covering read (tests).

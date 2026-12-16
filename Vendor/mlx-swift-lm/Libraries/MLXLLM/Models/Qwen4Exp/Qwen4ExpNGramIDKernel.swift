@@ -18,8 +18,9 @@ import MLXLMCommon
 ///     and `BitwiseXor`), then MLX's signed `Remainder` by the head's vocab
 ///     size (sign of the divisor) plus the head's offset.
 /// Integers, so the ids are equal by construction. Windows of up to
-/// `maxWidth` positions (decode, verify); prompt chunks keep the ops.
-/// `DARKBLOOM_QWEN4_PLE_ID_KERNEL=0` restores the MLX ops.
+/// `maxWidth` positions (decode, verify), and prompt chunks of up to
+/// `promptMaxWidth` (`DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT=0` keeps the ops
+/// for those). `DARKBLOOM_QWEN4_PLE_ID_KERNEL=0` restores the MLX ops.
 enum Qwen4ExpNGramIDKernel {
     static let environmentKey = "DARKBLOOM_QWEN4_PLE_ID_KERNEL"
 
@@ -44,6 +45,16 @@ enum Qwen4ExpNGramIDKernel {
     /// history for the previous EOS).
     static let maxWidth = 16
 
+    /// Widest prompt chunk the launch serves; each thread's EOS scan is
+    /// linear in the history.
+    static let promptMaxWidth = 2_048
+    static let promptEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    static var widthLimit: Int { promptEnabled ? promptMaxWidth : maxWidth }
+
     /// `Qwen4ExpNGramIDs.gpuIds(history:inputWidth:tables:)`: `[B, W, heads]`
     /// int64, or nil where not covered.
     static func apply(
@@ -56,7 +67,7 @@ enum Qwen4ExpNGramIDKernel {
             heads <= 1_024, tables.multipliers.count == tables.ngramSize,
             tables.headVocabSizes.count == heads, tables.headOffsets.count == heads,
             tables.headVocabSizes.allSatisfy({ $0 > 0 }),
-            inputWidth >= 1, inputWidth <= maxWidth, inputWidth <= history.dim(1),
+            inputWidth >= 1, inputWidth <= widthLimit, inputWidth <= history.dim(1),
             history.dim(0) >= 1
         else { return nil }
         let batch = history.dim(0)

@@ -137,12 +137,18 @@ enum Qwen4ExpSparseMoePrefill {
                 down: (banks.down.weight, banks.down.scales, banks.down.biases), hidden: hidden)
         }
 
-        // Router: dense bf16 gate, precise softmax, top-8, normalized scores
-        // (the stock route for more than 16 rows).
+        // Router: dense bf16 gate, precise softmax, top-8, normalized scores.
+        // The row-owned top-8 kernel (the decode route) computes each row
+        // exactly as the stock route does, in one launch.
         let route = P.substage(
             "moe.router",
-            {
+            { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
                 let probabilities = MLX.softmax(block.gate(x), axis: -1, precise: true)
+                if Qwen4ExpPrefillRowOwnedRoute.enabled, probabilities.dtype == .bfloat16,
+                    probabilities.dim(-1) == 256
+                {
+                    return qwen35A3BRowOwnedRoute(probabilities, rows: probabilities.size / 256)
+                }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
         let flatX = x.reshaped([-1, x.dim(-1)])
@@ -168,6 +174,11 @@ enum Qwen4ExpSparseMoePrefill {
             { () -> (rows: MLXArray?, ids: MLXArray, inverse: MLXArray, rowMap: MLXArray?) in
                 if rowMapped {
                     let flat = flatIndices.flattened()
+                    if let counted = Qwen4ExpMoECountSort.apply(
+                        flat: flat, experts: block.numExperts, topK: 8)
+                    {
+                        return (nil, counted.ids, counted.inverse, counted.rowMap)
+                    }
                     let order = argSort(flat)
                     if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
                         return (nil, tail.ids, tail.inverse, tail.rowMap)
@@ -322,5 +333,107 @@ enum Qwen4ExpMoESortTail {
             ids[i] = flat[o];
             inv[o] = i;
             rm[i] = o / uint(K);
+            """)
+}
+
+/// Prompt windows route with the row-owned top-8 kernel
+/// (`qwen35A3BRowOwnedRoute`, the decode route for 1...16 rows) in place of
+/// argpartition, gather, sum and divide. Each row is computed independently
+/// and MLX's sort and 8-wide row sum do not depend on the row count, so the
+/// ids and scores are the same bits. Kill:
+/// DARKBLOOM_QWEN4_PREFILL_ROW_OWNED_ROUTE=0.
+enum Qwen4ExpPrefillRowOwnedRoute {
+    static let envFlag = "DARKBLOOM_QWEN4_PREFILL_ROW_OWNED_ROUTE"
+    static let enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+}
+
+/// The row-mapped route sort in one launch: a stable counting sort of the
+/// expert ids. Element j with id e lands at rank (ids < e) + (earlier
+/// elements with id e), which is its position in MLX's stable `argSort(flat)`
+/// (a merge sort that keeps equal keys in index order). It writes the same
+/// three integer arrays as `Qwen4ExpMoESortTail` after that sort. Every
+/// threadgroup counts all ids, so it is limited to `maxAssignments`. Kill:
+/// DARKBLOOM_QWEN4_MOE_COUNT_SORT=0.
+enum Qwen4ExpMoECountSort {
+    static let envFlag = "DARKBLOOM_QWEN4_MOE_COUNT_SORT"
+    static let enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    static let maxAssignments = 16_384
+    static let threadsPerGroup = 256
+
+    static func apply(flat: MLXArray, experts: Int, topK: Int)
+        -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)?
+    {
+        guard enabled, flat.ndim == 1, flat.dtype == .uint32, flat.size > 0,
+            flat.size <= maxAssignments, experts == 256, topK > 0
+        else { return nil }
+        let n = flat.size
+        let groups = (n + threadsPerGroup - 1) / threadsPerGroup
+        let out = kernel(
+            [flat],
+            template: [("K", topK), ("E", experts)],
+            grid: (groups * threadsPerGroup, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[n], [n], [n]],
+            outputDTypes: [.uint32, .uint32, .uint32])
+        return (out[0], out[1], out[2])
+    }
+
+    // Ids >= E (none from a finite route) share the last bucket, so the
+    // outputs stay a permutation.
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_moe_count_sort",
+        inputNames: ["flat"],
+        outputNames: ["ids", "inv", "rm"],
+        source: """
+            constexpr uint TPG = 256;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint i0 = threadgroup_position_in_grid.x * TPG;
+            const uint n = uint(flat_shape[0]);
+            const uint i = i0 + tid;
+            threadgroup uint total[E + 1];
+            threadgroup uint before[E + 1];
+            threadgroup uint base[E + 1];
+            threadgroup uint keys[TPG];
+            for (uint b = tid; b <= uint(E); b += TPG) {
+              total[b] = 0;
+              before[b] = 0;
+            }
+            keys[tid] = i < n ? min(uint(flat[i]), uint(E)) : uint(E);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = tid; j < n; j += TPG) {
+              const uint key = min(uint(flat[j]), uint(E));
+              atomic_fetch_add_explicit(
+                  (threadgroup atomic_uint*)&total[key], 1u, memory_order_relaxed);
+              if (j < i0) {
+                atomic_fetch_add_explicit(
+                    (threadgroup atomic_uint*)&before[key], 1u, memory_order_relaxed);
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint b = tid; b <= uint(E); b += TPG) {
+              uint s = before[b];
+              for (uint k = 0; k < b; ++k) {
+                s += total[k];
+              }
+              base[b] = s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (i < n) {
+              const uint mine = keys[tid];
+              uint r = base[mine];
+              for (uint t = 0; t < tid; ++t) {
+                r += keys[t] == mine ? 1u : 0u;
+              }
+              ids[r] = flat[i];
+              inv[i] = r;
+              rm[r] = i / uint(K);
+            }
             """)
 }

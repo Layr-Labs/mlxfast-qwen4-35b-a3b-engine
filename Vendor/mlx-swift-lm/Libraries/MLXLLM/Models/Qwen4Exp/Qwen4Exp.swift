@@ -960,6 +960,22 @@ final class Qwen4ExpGatedResidual: Module {
 
 // MARK: - QSA indexer + attention
 
+/// Skip dead index-query norm/RoPE and projection rows when a single-stream
+/// text window stays strictly below the QSA budget (`offset + L <= tokenBudget`),
+/// where attention is 100% dense and `indexQueries` is never consumed.
+/// Raw index keys and positions are still recorded identically for any later
+/// sparse crossover. Kill switch: `DARKBLOOM_QWEN4_DENSE_INDEX_KEY_ONLY=0`.
+enum Qwen4ExpDenseIndexKeyOnly {
+    static let environmentKey = "DARKBLOOM_QWEN4_DENSE_INDEX_KEY_ONLY"
+    static let enabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledInProcess }
+}
+
 final class Qwen4ExpQSAIndexer: Module {
     let nHeads: Int
     let kvHeads: Int
@@ -982,6 +998,36 @@ final class Qwen4ExpQSAIndexer: Module {
         _qLayerNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
         _kLayerNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
         super.init()
+    }
+
+    /// Zero-copy row slice covering only the raw index-key rows
+    /// `[nHeads * headDim, (nHeads + kvHeads) * headDim)` of `indexQKProj`.
+    /// Every affine row is independent and `nHeads * headDim` (512) is a
+    /// multiple of the QMM/QMV N-tile, so the sliced rows produce identical bits.
+    func denseKeyOnlyLinear() -> Linear? {
+        guard kvHeads == 1,
+            let quantized = indexQKProj as? QuantizedLinear,
+            ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
+            quantized.bias == nil, quantized.mode == .affine,
+            quantized.weight.ndim == 2, quantized.scales.ndim == 2
+        else { return nil }
+        let keyStart = nHeads * headDim
+        let keyEnd = (nHeads + kvHeads) * headDim
+        guard keyStart > 0, quantized.weight.dim(0) == keyEnd,
+            quantized.scales.dim(0) == keyEnd
+        else { return nil }
+        if let biases = quantized.biases, biases.shape != quantized.scales.shape {
+            return nil
+        }
+        return QuantizedLinear(
+            weight: quantized.weight[keyStart ..< keyEnd],
+            bias: nil,
+            scales: quantized.scales[keyStart ..< keyEnd],
+            biases: quantized.biases.map { $0[keyStart ..< keyEnd] },
+            groupSize: quantized.groupSize,
+            bits: quantized.bits,
+            mode: quantized.mode,
+            globalScale: quantized.globalScale)
     }
 }
 
@@ -1200,16 +1246,26 @@ final class Qwen4ExpAttention: Module {
         let rowFolds =
             B > 1 && Qwen4ExpMultirow.qsaFolds
             && maximumBatchRows == Qwen4ExpMultirow.maximumRows
+        let offsetForDense = B == 1 ? ((cache as? KVCache)?.offset ?? 0) : Int.max
+        let denseIndexKeyOnly =
+            Qwen4ExpDenseIndexKeyOnly.isEnabled
+            && B == 1 && positionIds == nil && indexer.kvHeads == 1
+            && offsetForDense + L <= indexer.tokenBudget
+            && !Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                offset: offsetForDense, compressRatio: indexer.compressRatio,
+                tokenBudget: indexer.tokenBudget)
+        let denseFoldKeyLinear: Linear? =
+            denseIndexKeyOnly && L <= 2 ? indexer.denseKeyOnlyLinear() : nil
         let folded =
             B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(
-                projectionInput, [qProj, kProj, vProj, indexer.indexQKProj],
+                projectionInput,
+                [qProj, kProj, vProj, denseFoldKeyLinear ?? indexer.indexQKProj],
                 rowsAdjacent: rowFolds, tile: tileProjectionFold)
             : nil
         let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let gate = qSplit[1].reshaped(B, L, -1)
         let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
@@ -1228,14 +1284,40 @@ final class Qwen4ExpAttention: Module {
         let values = (folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
+        var alreadyGated = false
         let output: MLXArray
         if B == 1 {
-            output = attendProjected(
+            let fusedGate: MLXArray? =
+                Qwen4ExpFusions.isEnabled && denseDecodeRead && qsaType == x.dtype
+                && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
+            let indexProjectionArg: MLXArray?
+            let rawIndexKeysArg: MLXArray?
+            if denseIndexKeyOnly {
+                indexProjectionArg = nil
+                if let f = folded {
+                    if denseFoldKeyLinear != nil {
+                        rawIndexKeysArg = f[3]
+                    } else {
+                        rawIndexKeysArg = f[3][0..., 0..., (indexer.nHeads * indexer.headDim)...]
+                    }
+                } else {
+                    rawIndexKeysArg = nil
+                }
+            } else {
+                indexProjectionArg = folded.map {
+                    $0[3].reshaped(B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
+                }
+                rawIndexKeysArg = nil
+            }
+            output = attendProjectedImpl(
                 x, queries: queries, keys: keys, values: values,
                 cache: cache, positionIds: positionIds,
-                indexProjection: folded.map {
-                    $0[3].reshaped(B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
-                }, roped: prepared != nil)
+                indexProjection: indexProjectionArg,
+                rawIndexKeys: rawIndexKeysArg,
+                skipIndexQueries: denseIndexKeyOnly,
+                roped: prepared != nil,
+                fusedGate: fusedGate,
+                alreadyGated: &alreadyGated)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -1293,14 +1375,18 @@ final class Qwen4ExpAttention: Module {
         }
         // The output gate as one compiled kernel (each op at its traced
         // dtype: the same values) where Qwen4's compiled chains are on.
-        // The compiled gate reads the gate half of the q projection in place
-        // (head layout, strided), so the reshape copy of `gate` is not made.
-        let gated =
-            Qwen4ExpFusions.isEnabled && output.dtype == gate.dtype
-            ? Qwen35DecodeFusions.sigmoidGate(
+        // When the direct paged SDPA kernel already applied the gate in its
+        // store epilogue (`alreadyGated`), skip this launch completely.
+        let gated: MLXArray
+        if alreadyGated {
+            gated = output
+        } else if Qwen4ExpFusions.isEnabled && output.dtype == qSplit[1].dtype {
+            gated = Qwen35DecodeFusions.sigmoidGate(
                 output.reshaped(B, L, attentionHeads, -1), qSplit[1]
             ).reshaped(B, L, -1)
-            : output * sigmoid(gate)
+        } else {
+            gated = output * sigmoid(qSplit[1].reshaped(B, L, -1))
+        }
         let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", gated) { outProjection($0) }
         return Qwen4ExpDecodeProfile.substage("qsa.out") { outProjection(gatedInput) }
     }
@@ -1547,6 +1633,21 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
         batchedRow: Bool = false, roped: Bool = false
     ) -> MLXArray {
+        var unusedGated = false
+        return attendProjectedImpl(
+            x, queries: inputQueries, keys: inputKeys, values: values,
+            cache: cache, positionIds: positionIds, indexProjection: indexProjection,
+            batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated)
+    }
+
+    private func attendProjectedImpl(
+        _ x: MLXArray, queries inputQueries: MLXArray, keys inputKeys: MLXArray,
+        values: MLXArray, cache: any CBv2AttendingLayerCache,
+        positionIds: MLXArray?, indexProjection: MLXArray? = nil,
+        rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
+        batchedRow: Bool = false, roped: Bool = false,
+        fusedGate: MLXArray? = nil, alreadyGated: inout Bool
+    ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
         precondition(B == 1, "Qwen4 sparse attention requires a request-local view")
@@ -1588,7 +1689,8 @@ final class Qwen4ExpAttention: Module {
                 updateIndexer(
                     hidden: x, cache: gatheredCache, offset: offset,
                     positionIds: positionIds, textPositions: textPositions, length: L,
-                    indexProjection: indexProjection, needsQueries: needsSparse)
+                    indexProjection: indexProjection, rawIndexKeys: rawIndexKeys,
+                    needsQueries: needsSparse)
             }, arrays: { [$0.1].compactMap { $0 } + [queries, keys] })
         // A batched row needs its index history exactly where its one-row
         // call does: a window that must attend sparsely. A dense window
@@ -1835,6 +1937,35 @@ final class Qwen4ExpAttention: Module {
                 reason: "Qwen4 batched long-context attention cannot fall back to dense SDPA")
         }
         Qwen4ExpQSAInvocation.recordDense()
+        if let fusedGate, denseDecodeRead, let paged = cache as? PagedLayerCache {
+            let result = Qwen4ExpDecodeProfile.substage(
+                "qsa.dense",
+                { () -> (output: MLXArray, gated: Bool) in
+                    if let res = paged.qwen4AttendDenseGated(
+                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale)
+                    {
+                        if res.gated {
+                            return (res.output.asType(x.dtype), true)
+                        }
+                        return (
+                            res.output.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype),
+                            false
+                        )
+                    }
+                    let attended =
+                        paged.qwen4AttendDense(
+                            queries: queries, keys: keys, values: values, scale: scale)
+                        ?? cache.updateAndAttend(
+                            queries: queries, keys: keys, values: values,
+                            scale: scale, sinks: nil)
+                    return (
+                        attended.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype), false
+                    )
+                },
+                arrays: { [$0.output] })
+            alreadyGated = result.gated
+            return result.output
+        }
         return Qwen4ExpDecodeProfile.substage("qsa.dense") {
             // `denseDecodeRead`: the covering read where it applies (nil,
             // before any state change, elsewhere).
@@ -2010,8 +2141,8 @@ final class Qwen4ExpAttention: Module {
     private func updateIndexer(
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
         positionIds: MLXArray?, textPositions: MLXArray?, length: Int,
-        indexProjection: MLXArray? = nil, needsQueries: Bool = true,
-        prepared: (() -> IndexerWindow)? = nil
+        indexProjection: MLXArray? = nil, rawIndexKeys: MLXArray? = nil,
+        needsQueries: Bool = true, prepared: (() -> IndexerWindow)? = nil
     ) -> (Bool, MLXArray?) {
         guard let cache else { return (false, nil) }
         if asyncIndexerRelease { (cache as? PagedLayerCache)?.qwen4AsyncIndexerRelease = true }
@@ -2036,9 +2167,34 @@ final class Qwen4ExpAttention: Module {
             cache: cache,
             committedTokens: offset,
             compressRatio: indexer.compressRatio)
-        let window =
-            prepared?()
-            ?? indexerWindow(
+        let indexQueries: MLXArray?
+        let rawKeys: MLXArray
+        let positions: MLXArray
+        if let prepared {
+            let window = prepared()
+            indexQueries = window.queries
+            rawKeys = window.rawKeys
+            positions = window.positions
+        } else if !needsQueries {
+            positions = Qwen4ExpTextPositions.indexerPositions(
+                positionIds: positionIds, textPositions: textPositions,
+                offset: offset, length: length)
+            if let rawIndexKeys {
+                rawKeys = rawIndexKeys
+            } else if let indexProjection {
+                rawKeys = indexProjection[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
+            } else if Qwen4ExpDenseIndexKeyOnly.isEnabled,
+                let keyOnly = indexer.denseKeyOnlyLinear()
+            {
+                rawKeys = qwen4Linear(keyOnly, hidden)
+            } else {
+                let full = qwen4Linear(indexer.indexQKProj, hidden).reshaped(
+                    B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim)
+                rawKeys = full[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
+            }
+            indexQueries = nil
+        } else {
+            let window = indexerWindow(
                 projected: indexProjection
                     ?? qwen4Linear(indexer.indexQKProj, hidden).reshaped(
                         B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim),
@@ -2046,9 +2202,10 @@ final class Qwen4ExpAttention: Module {
                     positionIds: positionIds, textPositions: textPositions,
                     offset: offset, length: length),
                 needsQueries: needsQueries)
-        let indexQueries = window.queries
-        let rawKeys = window.rawKeys
-        let positions = window.positions
+            indexQueries = window.queries
+            rawKeys = window.rawKeys
+            positions = window.positions
+        }
         let end = offset + length
         if Qwen4ExpIndexCapacity.isEnabled() {
             if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
