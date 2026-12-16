@@ -36,14 +36,18 @@ enum Qwen4ExpPromptTailHead {
     }()
 
     static func logits(
-        _ hidden: MLXArray, head: (MLXArray) -> MLXArray, enabled: Bool = enabledInProcess
+        _ hidden: MLXArray,
+        unmaskedHead: (MLXArray) -> MLXArray,
+        postMask: (MLXArray) -> MLXArray,
+        enabled: Bool = enabledInProcess
     ) -> MLXArray {
         guard enabled, hidden.ndim == 3, hidden.dim(1) > rows,
             CBv2CertifiedTokenRequest.current == nil
-        else { return head(hidden) }
+        else { return postMask(unmaskedHead(hidden)) }
         let length = hidden.dim(1)
         let tail = hidden[0..., (length - rows)..., 0...]
-        let logits = head(tail)
-        return logits[0..., (rows - 1)..., 0...]
+        let rawTailLogits = unmaskedHead(tail)
+        let lastRow = rawTailLogits[0..., (rows - 1)..., 0...]
+        return postMask(lastRow)
     }
 }

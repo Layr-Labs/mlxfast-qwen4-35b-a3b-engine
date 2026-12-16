@@ -175,6 +175,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     /// Tests: this assistant's prefold choice (nil: `resolvedPrefold`).
     final class PrefoldStorage: @unchecked Sendable { var forTesting: Bool? }
     let prefoldStorage = PrefoldStorage()
+    /// The last one-row draft scoring's row while the width gate is on
+    /// (`draftWidthGate`), read by the fold ahead.
+    final class WidthGateRow: @unchecked Sendable { var row: MLXArray? }
+    let widthGateRow = WidthGateRow()
     /// Tests: this assistant's step-history choices (nil: the resolved
     /// switches, `resolvedStepCompact` / `resolvedStepHistoryStorage`).
     final class StepHistoryStorage: @unchecked Sendable {
@@ -720,23 +724,37 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let width: Int
         /// The next round's first proposal and head residual at the accepted
         /// row, selected on the device.
-        let draft: MLXArray
+        /// nil: the head was not scored (a full context-copy round: the next
+        /// round most likely proposes its own copy); `mixed` scores it on demand.
+        let draft: MLXArray?
+        let mixed: MLXArray
         let residual: MLXArray
+        /// The proposal's top-1 draft probability (row skip), when computed.
+        var confidence: MLXArray?
         /// Set by `finalizeRound`: rows kept (the committed drafts' and the
         /// carry's), and the committed pairs the ordinary state would queue.
         var keptRows: Int?
         var committedTokens: MLXArray?
         var committedHidden: MLXArray?
+        /// The proposal's probability under the rows it was scored on
+        /// (`draftWidthGate`).
+        var confidence: MLXArray?
 
-        init(baseOffset: Int, width: Int, draft: MLXArray, residual: MLXArray) {
+        init(
+            baseOffset: Int, width: Int, draft: MLXArray?, mixed: MLXArray, residual: MLXArray
+        ) {
             self.baseOffset = baseOffset
             self.width = width
             self.draft = draft
+            self.mixed = mixed
             self.residual = residual
         }
 
         var arrays: [MLXArray] {
-            [draft, residual] + [committedTokens, committedHidden].compactMap { $0 }
+            [
+                draft, draft == nil ? mixed : nil, residual, confidence, committedTokens,
+                committedHidden,
+            ].compactMap { $0 }
         }
     }
 
@@ -761,6 +779,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var roundTrustedHidden: [MLXArray] = []
         var roundTrustedTokens: [MLXArray] = []
         var roundRoots: [MLXArray] = []
+        /// Per draft step of the round, the proposal's top-1 draft probability
+        /// (`[1]` float32; ones for copied or unscored proposals), for the
+        /// row skip (`verifyLiveRows`).
+        var roundConfidence: [MLXArray] = []
         /// Largest committed target token id seen on the host
         /// (`observeCommittedHostTokens`); -1 before any.
         var maximumHostToken = -1
@@ -781,6 +803,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var roundCopy: [Int] = []
         /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
         var roundLogTokens: [MLXArray] = []
+        /// Committed ids (prompt and output) at or past the draft list's
+        /// leading rows and below the low-bit draft rows
+        /// (`draftListLeadingRows`), and the draft rows gathered for them.
+        var draftListIDs = Set<Int>()
+        var draftListStale = false
+        var draftListRows: (weight: MLXArray, scales: MLXArray, biases: MLXArray, count: Int)?
+        var draftListColumns: MLXArray?
+        /// This round's first proposal's probability when it came from the
+        /// fold ahead (`draftWidthGate`).
+        var roundFirstConfidence: MLXArray?
+        /// Scored columns of the listed rows without the repeats of the last
+        /// id that fill their last 64-row block (`draftWidthGate`).
+        var draftListDistinctColumns = 0
         /// The verify window folded into the head behind its verification
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
@@ -885,8 +920,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundTrustedHidden.removeAll(keepingCapacity: true)
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
+            roundConfidence.removeAll(keepingCapacity: true)
             roundCopy.removeAll(keepingCapacity: true)
             roundLogTokens.removeAll(keepingCapacity: true)
+            roundFirstConfidence = nil
         }
 
         func clearAll() {
@@ -1142,6 +1179,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     public var submitsEveryDraftStepEarly: Bool {
         Self.resolvedEarlyDrafts(
             modelType: target.configuration.modelType, override: Self.earlyDraftsOverride)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_POLLED_READBACK`: poll each round's acceptance
+    /// packet instead of parking the engine thread in the event wait
+    /// (`pollsAcceptanceReadback`): the thread is running when the
+    /// verification ends, so the next round's draft step is submitted while
+    /// the fold ahead still runs. Unset: on for `qwen4_moe` targets;
+    /// `0/false/no/off` off. Read once.
+    static let polledReadbackOverride: Bool? =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_POLLED_READBACK"])
+
+    public var pollsAcceptanceReadback: Bool {
+        Self.polledReadbackOverride ?? Self.isMoETarget(modelType: target.configuration.modelType)
     }
 
     /// `DARKBLOOM_QWEN4_MTP_COST_REFRESH`: whether the depth policy keeps
@@ -1953,6 +2003,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.lastHighHostToken = max(state.lastHighHostToken, start + offset)
         }
         state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
+        if let leading = Self.draftListLeadingRows {
+            let limit = Self.qwen4MoEDraftVocabularyTiers.last!
+            for token in tokens where token >= leading && token < limit {
+                if state.draftListIDs.insert(token).inserted { state.draftListStale = true }
+            }
+        }
         state.contextCopy?.record(tokens, startingAt: start)
     }
 
@@ -2033,6 +2089,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 "Lightning MTP exceeded its five-step draft chain")
             let draft = MLXArray([Int32(state.roundCopy[state.roundDraftSteps])])
             state.roundRoots.append(draft)
+            state.roundConfidence.append(MLXArray([Float(1)]))
             if Self.roundLog { state.roundLogTokens.append(draft) }
             state.roundDraftSteps += 1
             return (draft, hidden)
@@ -2108,14 +2165,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-                let draft =
-                    isFirstStep && !state.roundCopy.isEmpty
-                    ? MLXArray([Int32(state.roundCopy[0])])
-                    : draftToken(
+                let draft: MLXArray
+                var confidence: MLXArray?
+                if isFirstStep && !state.roundCopy.isEmpty {
+                    draft = MLXArray([Int32(state.roundCopy[0])])
+                } else {
+                    (draft, confidence) = draftTokenAndConfidence(
                         hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
                         maximumHostToken: state.maximumHostToken,
-                        recentHighTokens: state.recentHighTokens)
+                        recentHighTokens: state.recentHighTokens, requestState: state)
+                }
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+                let stepConfidence = confidence ?? MLXArray([Float(1)])
+                state.roundConfidence.append(stepConfidence)
+                if confidence != nil { state.roundRoots.append(stepConfidence) }
                 if Self.roundLog {
                     if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
                     state.roundLogTokens.append(draft)
@@ -2330,36 +2393,92 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     private func draftToken(
         hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false,
-        maximumHostToken: Int = -1, recentHighTokens: Bool = false
+        maximumHostToken: Int = -1, recentHighTokens: Bool = false, requestState: RequestState? = nil
     ) -> MLXArray {
+        draftTokenAndConfidence(
+            hidden: hidden, shortlist: shortlist, chained: chained,
+            maximumHostToken: maximumHostToken, recentHighTokens: recentHighTokens,
+            requestState: requestState, wantsConfidence: false
+        ).token
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_ROW_SKIP` (default on; `0/off` disables) with
+    /// `DARKBLOOM_QWEN4_MTP_ROW_SKIP_THRESHOLD` (default 0.25): the round's
+    /// verify rows past a doubtful draft skip their routed-expert reads (the
+    /// engine cuts the acceptance walk before them), after Inkling2's row skip
+    /// (c1d975a8, 377fa1bd). Read once.
+    static let rowSkipEnabled = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ROW_SKIP")
+    static let rowSkipThreshold: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROW_SKIP_THRESHOLD"],
+            let value = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value > 0, value <= 1
+        else { return 0.25 }
+        return value
+    }()
+
+    /// `1 / sum(exp(l - max l))`, the top-1 probability of `[1, V]` logits.
+    private static func topProbability(_ logits: MLXArray) -> MLXArray {
+        let l = logits.asType(.float32)
+        let m = max(l, axis: -1, keepDims: true)
+        return (1 / sum(exp(l - m), axis: -1)).reshaped([1])
+    }
+
+    private func draftTokenAndConfidence(
+        hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false,
+        maximumHostToken: Int = -1, recentHighTokens: Bool = false,
+        requestState: RequestState? = nil, wantsConfidence: Bool = true
+    ) -> (token: MLXArray, confidence: MLXArray?) {
+        let scores = wantsConfidence && Self.rowSkipEnabled
         if let shortlist {
             let logits = shortlistLogits(hidden: hidden, ids: shortlist)
-            return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
-                .asType(.int32)
+            return (
+                shortlist[argMax(logits[0..., -1, 0...], axis: -1)].asType(.int32), nil
+            )
+        }
+        if let rows = draftVocabularyRows(
+            maximumHostToken: maximumHostToken, recentHighTokens: recentHighTokens),
+            chained || draftsEveryStepFromPrefix,
+            let state = requestState,
+            let listed = draftListLogits(state, hidden: hidden, prefixRows: rows)
+        {
+            if Self.draftWidthGate != nil {
+                widthGateRow.row = listed.logits[0..., 0 ..< state.draftListDistinctColumns]
+            }
+            let token = take(listed.ids, argMax(listed.logits, axis: -1)).asType(.int32)
+            return (
+                token,
+                scores ? Self.topProbability(listed.logits[0..., -1, 0...]) : nil
+            )
         }
         if let rows = draftVocabularyRows(
             maximumHostToken: maximumHostToken, recentHighTokens: recentHighTokens),
             chained || draftsEveryStepFromPrefix,
             let logits = leadingRowLogits(hidden: hidden, rows: rows)
         {
-            return Self.draftPick(logits[0..., -1, 0...])
+            let last = logits[0..., -1, 0...]
+            if Self.draftWidthGate != nil { widthGateRow.row = last }
+            return (
+                argMax(last, axis: -1).asType(.int32),
+                scores ? Self.topProbability(last) : nil
+            )
         }
-        return Self.draftPick(headLogits(hidden)[0..., -1, 0...])
+        let last = headLogits(hidden)[0..., -1, 0...]
+        if Self.draftWidthGate != nil { widthGateRow.row = last }
+        return (argMax(last, axis: -1).asType(.int32), scores ? Self.topProbability(last) : nil)
     }
 
-    /// `argMax(rows, axis: -1)` as int32 for draft logits `[B, V]`, split over
-    /// many threadgroups (`CBv2ParallelArgMax`, MLX's ArgMax comparator, so the
-    /// same ids). MLX's argmax reduces each row in one threadgroup.
-    /// `DARKBLOOM_QWEN4_MTP_DRAFT_PICK=0` keeps MLX's argmax.
-    static func draftPick(_ rows: MLXArray) -> MLXArray {
-        if draftPickEnabled, let picked = CBv2ParallelArgMax.pick(rows) {
-            return picked.tokens
-        }
-        return argMax(rows, axis: -1).asType(.int32)
+    public func verifyLiveRows(requestState: any CBv2MTPRequestState, depth: Int) -> MLXArray? {
+        guard Self.rowSkipEnabled, depth >= 2, let state = requestState as? RequestState,
+            !state.isReleased, state.roundInFlight, state.roundConfidence.count == depth
+        else { return nil }
+        // Row j is live while the product of the first j drafts' probabilities
+        // (the estimated chance the round reaches and accepts draft j) is at
+        // least the threshold; products only fall, so live rows are a prefix.
+        let cumulative = cumprod(concatenated(state.roundConfidence, axis: 0), axis: 0)
+        let live = (cumulative .>= MLXArray(Self.rowSkipThreshold)).asType(.int32)
+            .sum(axis: 0, keepDims: true) + MLXArray(Int32(1))
+        return live
     }
-
-    static let draftPickEnabled: Bool =
-        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_PICK"]) ?? true
 
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB`: a round's chained draft steps
     /// score only the first rows of the quantized head (a contiguous view:
@@ -2546,6 +2665,83 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return made
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
+    /// low-bit draft rows' first 49,152 rows plus the rows of
+    /// every id the request has committed (prompt and output) at or past
+    /// them, instead of the whole head-row prefix, whenever that list is the
+    /// smaller. Each listed row is the same QMV as in the prefix and the
+    /// columns keep ascending id order, so the draft equals the prefix draft
+    /// whenever that id is listed; ids outside the list cannot be proposed.
+    /// Committed tokens remain target tokens. `0/off/false/no` keeps the
+    /// prefix. Read once.
+    static let draftListLeadingRows: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
+        return 49_152
+    }()
+
+    /// Committed ids past the leading rows a request may list (one 64-row
+    /// block); beyond that its drafts score the head-row prefix.
+    static let draftListMaximumIDs = 64
+
+    private func draftListLogits(_ state: RequestState, hidden: MLXArray, prefixRows: Int)
+        -> (logits: MLXArray, ids: MLXArray)?
+    {
+        guard let leadingWanted = Self.draftListLeadingRows,
+            hidden.dim(-1) > 0, hidden.size == hidden.dim(-1),
+            !target.configuration.tieWordEmbeddings,
+            let head = target.lmHead as? QuantizedLinear, head.bias == nil,
+            prefixRows < head.weight.dim(0),
+            let low = draftHeadRows(head), let bits = Self.draftHeadBits,
+            let lowBiases = low.biases
+        else { return nil }
+        let leading = min(leadingWanted, low.rows)
+        // Text that keeps committing new ids past the leading rows (other
+        // scripts) drafts from the whole prefix again.
+        guard state.draftListIDs.count <= Self.draftListMaximumIDs else { return nil }
+        if state.draftListStale || state.draftListColumns == nil {
+            var ids = state.draftListIDs.filter { $0 >= leading && $0 < low.rows }.sorted()
+            state.draftListDistinctColumns = leading + ids.count
+            // Whole 64-row blocks: the last id repeats (a later column with
+            // the same logit never wins the first-index argmax).
+            if let last = ids.last {
+                while ids.count % 64 != 0 { ids.append(last) }
+            }
+            let base = MLXArray(Array(Int32(0) ..< Int32(leading)))
+            if ids.isEmpty {
+                state.draftListRows = nil
+                state.draftListColumns = base
+            } else {
+                let index = MLXArray(ids.map { Int32($0) })
+                state.draftListRows = (
+                    take(low.weight, index, axis: 0), take(low.scales, index, axis: 0),
+                    take(lowBiases, index, axis: 0), ids.count
+                )
+                state.draftListColumns = concatenated([base, index], axis: 0)
+            }
+            state.draftListStale = false
+        }
+        guard leading + (state.draftListRows?.count ?? 0) < prefixRows,
+            let columns = state.draftListColumns
+        else { return nil }
+        var logits = quantizedMM(
+            hidden, low.weight[0 ..< leading], scales: low.scales[0 ..< leading],
+            biases: lowBiases[0 ..< leading], transpose: true,
+            groupSize: Self.draftHeadGroupSize, bits: bits, mode: .affine)
+        if let listed = state.draftListRows {
+            logits = concatenated(
+                [
+                    logits,
+                    quantizedMM(
+                        hidden, listed.weight, scales: listed.scales, biases: listed.biases,
+                        transpose: true, groupSize: Self.draftHeadGroupSize, bits: bits,
+                        mode: .affine),
+                ], axis: -1)
+        }
+        return (logits.reshaped([1, -1]), columns)
+    }
+
     private func leadingRowLogits(hidden: MLXArray, rows: Int) -> MLXArray? {
         guard !target.configuration.tieWordEmbeddings,
             let head = target.lmHead as? QuantizedLinear,
@@ -2724,6 +2920,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         override ?? isMoETarget(modelType: modelType)
     }
 
+    static let prefoldCopySkip: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_SKIP"])
+        ?? true
+
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
@@ -2765,12 +2965,35 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         let residual = take(output.residual, accepted, axis: 1)
         let mixed = take(output.mixed, accepted, axis: 1)
-        let draft = draftToken(
-            hidden: mixed, shortlist: nil, chained: true,
-            maximumHostToken: state.maximumHostToken,
-            recentHighTokens: state.recentHighTokens)
-        state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
-        return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+        // A round whose every draft was a context copy: the next round most
+        // likely copies too and discards this proposal, so skip the head read
+        // here and score `mixed` on demand if it does not (a draft either
+        // way; drafts never change the output). An on-demand draft carries no
+        // confidence, so row skip treats it as certain.
+        // `DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_SKIP=0` always scores it here.
+        let skipHead =
+            Self.prefoldCopySkip && !state.roundCopy.isEmpty
+            && state.roundCopy.count >= state.roundDraftSteps
+        var draft: MLXArray?
+        var confidence: MLXArray?
+        if !skipHead {
+            (draft, confidence) = draftTokenAndConfidence(
+                hidden: mixed, shortlist: nil, chained: true,
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens, requestState: state)
+            if Self.draftWidthGate != nil, let row = widthGateRow.row {
+                widthGateRow.row = nil
+                let scored = row.asType(.float32)
+                confidence = exp(scored.max(axis: -1) - logSumExp(scored, axis: -1)).reshaped([1])
+            }
+        }
+        let folded = Prefold(
+            baseOffset: base, width: width, draft: draft, mixed: mixed, residual: residual)
+        folded.confidence = confidence
+        state.prefold = folded
+        if skipHead { Qwen4ExpPrefoldHeadSkip.record(skipped: true) }
+        return [draft ?? mixed, residual] + [confidence].compactMap { $0 }
+            + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
     }
 
     /// The first draft step of a round that follows a finalized prefold: the
@@ -2796,14 +3019,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundTrustedHidden = [prefold.committedHidden].compactMap { $0 } + [hidden]
         state.roundTrustedTokens = [prefold.committedTokens].compactMap { $0 } + [tokens]
         state.targetHiddenFrontier = nil
-        let draft =
-            state.roundCopy.isEmpty ? prefold.draft : MLXArray([Int32(state.roundCopy[0])])
+        let draft: MLXArray
+        if !state.roundCopy.isEmpty {
+            draft = MLXArray([Int32(state.roundCopy[0])])
+        } else if let scored = prefold.draft {
+            draft = scored
+        } else {
+            Qwen4ExpPrefoldHeadSkip.record(skipped: false)
+            draft = draftToken(
+                hidden: prefold.mixed, shortlist: nil, chained: true,
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens, requestState: state)
+        }
         state.roundRoots.append(contentsOf: [prefold.residual, draft])
+        let foldedConfidence =
+            state.roundCopy.isEmpty ? prefold.confidence : nil
+        state.roundConfidence.append(foldedConfidence ?? MLXArray([Float(1)]))
+        if let foldedConfidence { state.roundRoots.append(foldedConfidence) }
         if Self.roundLog {
             state.roundLogTokens.append(tokens.reshaped([-1]))
             state.roundLogTokens.append(draft)
         }
         state.roundDraftSteps = 1
+        state.roundFirstConfidence = state.roundCopy.isEmpty ? prefold.confidence : nil
         Qwen4ExpPrefoldInvocation.record(consumed: true)
         return (draft, prefold.residual)
     }
@@ -2824,6 +3062,40 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundBaseOffset = state.cacheOffset
         state.roundValidHistoryOffset = state.cacheOffset
         Qwen4ExpPrefoldInvocation.record(consumed: false)
+    }
+
+    /// In a round that starts from the fold ahead, after the second draft
+    /// step was submitted, the first proposal's probability under its scored
+    /// rows (computed behind the previous verification) picks the window:
+    /// below 0.6 one draft (the second proposal and its head row are
+    /// dropped), below 0.995 two, else the planned depth.
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
+    /// planned depth. Read once.
+    static let draftWidthGate: (lo: Float, hi: Float)? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
+        return (0.6, 0.995)
+    }()
+
+    public func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? {
+        guard drafted == 2, let gate = Self.draftWidthGate,
+            let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            state.roundCopy.isEmpty, state.roundDraftSteps == 2,
+            let confidence = state.roundFirstConfidence
+        else { return nil }
+        let p = confidence.item(Float.self)
+        if p >= gate.hi, planned > 2 { return nil }
+        if p >= gate.lo { return 2 }
+        // One draft: the second step added one head row past the round's
+        // valid history.
+        let offset = state.roundValidHistoryOffset
+        guard state.cacheOffset >= offset else { return 2 }
+        trim(state: state, to: offset)
+        state.roundDraftSteps = 1
+        return 1
     }
 
     private func trim(state: RequestState, to offset: Int) {
@@ -2885,6 +3157,23 @@ public enum Qwen4ExpMTPCohortDraftInvocation {
         }
     }
     public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
+}
+
+/// Prefold head skips on predicted copy rounds (`skipped`) and the misses
+/// that scored the head at the next round's first step (`lateScored`).
+/// Witness only (friend patch 02's counter).
+public enum Qwen4ExpPrefoldHeadSkip {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var skipped = 0
+    nonisolated(unsafe) private static var lateScored = 0
+    static func record(skipped wasSkipped: Bool) {
+        lock.withLock {
+            if wasSkipped { skipped += 1 } else { lateScored += 1 }
+        }
+    }
+    public static func snapshot() -> (skipped: Int, lateScored: Int) {
+        lock.withLock { (skipped, lateScored) }
+    }
 }
 
 /// Prefolded verify windows the next round consumed or reverted.

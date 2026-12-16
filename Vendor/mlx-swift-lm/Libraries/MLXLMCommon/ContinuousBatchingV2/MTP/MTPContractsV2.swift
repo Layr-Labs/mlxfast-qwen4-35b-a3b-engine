@@ -522,6 +522,11 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// Opt in to poll a round's acceptance packet until its work finishes
+    /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
+    /// of parking the engine thread in the event wait, so finalize starts as
+    /// soon as the verification ends. Values are unchanged. Default false.
+    var pollsAcceptanceReadback: Bool { get }
     /// Host values of trusted target tokens the request just committed, at
     /// absolute positions `start...`: prompt and decode inputs, each round's
     /// seed and each round's kept tokens (a position may repeat with the same
@@ -573,8 +578,24 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]?
+    /// Opt-in, one-request rounds only: a lazy `[1]` int32 count `L` in
+    /// `1 ... depth + 1` of verify rows worth computing in full this round,
+    /// decided on the device from the drafts' own confidences. Rows at or
+    /// past `L` may have their work skipped (their values are never used):
+    /// the engine cuts the acceptance walk before them, so a skipped row can
+    /// never be committed, and a round commits only the target's own tokens
+    /// from live rows. Default nil: every row is live.
+    func verifyLiveRows(requestState: any CBv2MTPRequestState, depth: Int) -> MLXArray?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
+    /// One-request rounds: called after each of the round's draft steps
+    /// (`drafted` steps so far, `planned` the round's depth). A depth at or
+    /// below `drafted` ends the round's drafting there; the drafter has
+    /// already dropped any later proposal from its own state. nil continues.
+    /// Every depth verifies exactly. Default nil.
+    func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -608,6 +629,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
@@ -618,7 +640,13 @@ extension CBv2MTPRequestStatefulDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? { nil }
+    public func verifyLiveRows(requestState: any CBv2MTPRequestState, depth: Int) -> MLXArray? {
+        nil
+    }
     public var draftShortlistSize: Int? { nil }
+    public func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
         requestStates: [any CBv2MTPRequestState]
@@ -1172,4 +1200,21 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         guard head > 0 else { return storage }
         return Array(storage[head...]) + Array(storage[..<head])
     }
+}
+
+
+/// The verify window's live-row count while the engine builds a one-request
+/// round's target graph (`CBv2MTPRequestStatefulDrafter.verifyLiveRows`).
+/// A model may read it to skip work for rows at or past the count; `width` is
+/// the window's row count (a call with another row count must ignore it).
+public enum CBv2MTPVerifyLiveRows {
+    public struct Rows: @unchecked Sendable {
+        public let live: MLXArray
+        public let width: Int
+        public init(live: MLXArray, width: Int) {
+            self.live = live
+            self.width = width
+        }
+    }
+    @TaskLocal public static var current: Rows?
 }

@@ -868,6 +868,18 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             && PagedCoveringRangeGather.accepts(group: pool.group(groupKey))
     }
 
+    /// Cached `PagedSelectedGather.Plan` keyed by `tableVersion` so repeated
+    /// decode/verify steps within the same page do not rebuild the page-table
+    /// `MLXArray`.
+    func cachedSelectedGatherPlan() -> PagedSelectedGather.Plan {
+        let group = pool.group(groupKey)
+        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
+            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
+            selectedGatherPlanVersion = tableVersion
+        }
+        return selectedGatherPlan!
+    }
+
     /// `gatherRange(start:count:)` of a windowless, unquantized row of a
     /// segmented pool, read by `PagedCoveringRangeGather` (no zero-filled
     /// destination; K and V views of one output; the same rows, witness and
@@ -878,12 +890,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         guard count > 0, supportsRangeCovering,
             start >= baseOffset, start >= oldestValidPosition, start + count <= absoluteOffset
         else { return nil }
-        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
-            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
-            selectedGatherPlanVersion = tableVersion
-        }
+        let plan = cachedSelectedGatherPlan()
         return PagedCoveringRangeGather.gather(
-            group: group, plan: selectedGatherPlan!, start: start, count: count,
+            group: group, plan: plan, start: start, count: count,
             length: absoluteOffset)
     }
 

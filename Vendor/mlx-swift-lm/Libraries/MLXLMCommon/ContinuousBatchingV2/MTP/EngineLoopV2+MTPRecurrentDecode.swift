@@ -50,6 +50,7 @@ extension EngineLoopV2 {
         logits: MLXArray, lastHidden: MLXArray,
         evaluations: [CBv2RecurrentStateEvaluation], innerState: [MLXArray]
     ) {
+        flushDeferredRecurrentCommits()
         let evaluations = ids.map { id -> CBv2RecurrentStateEvaluation in
             guard let state = recurrentStates[id] else {
                 preconditionFailure("CBv2 recurrent MTP state missing for \(id)")

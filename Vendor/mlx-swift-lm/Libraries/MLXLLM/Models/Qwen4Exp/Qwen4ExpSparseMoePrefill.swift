@@ -311,6 +311,15 @@ enum Qwen4ExpMoESortTail {
         return (out[0], out[1], out[2])
     }
 
+    static func warmUp() {
+        guard enabled else { return }
+        let probe = MLXArray(
+            [UInt32(0), UInt32(1), UInt32(2), UInt32(3), UInt32(4), UInt32(5), UInt32(6), UInt32(7)])
+        if let out = apply(flat: probe, order: probe, topK: 8) {
+            eval(out.ids, out.inverse, out.rowMap)
+        }
+    }
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_moe_sort_tail",
         inputNames: ["flat", "order"],

@@ -284,6 +284,15 @@ enum Qwen4ExpRouterGEMV {
             inputs < 16 * outputs
         else { return nil }
         let rows = x.dim(1)
+        // A verify window under a row skip: dead rows read row 0's vector, so
+        // they route to row 0's experts and add no expert reads.
+        if let skip = CBv2MTPVerifyLiveRows.current, skip.width == rows, rows > 1 {
+            return liveKernel(
+                [x, weight, skip.live.asType(.int32).reshaped([1])],
+                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])[0]
+        }
         let result = kernel(
             [x, weight],
             template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
@@ -305,6 +314,44 @@ enum Qwen4ExpRouterGEMV {
             const uint row = g % uint(R);
             const device T* mat = w + size_t(n) * K;
             const device T* in_vec = x + size_t(row) * K;
+            float result = 0.0f;
+            thread T inter[TN];
+            thread float v_coeff[TN];
+            int bn = int(lane) * TN;
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              for (int tn = 0; tn < TN; tn++) {
+                v_coeff[tn] = static_cast<float>(in_vec[bn + tn]);
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                inter[tn] = mat[bn + tn];
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                result += inter[tn] * v_coeff[tn];
+              }
+              bn += BLOCK_N;
+            }
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+              result += simd_shuffle_down(result, sn);
+            }
+            if (lane == 0) {
+              y[size_t(row) * N + n] = static_cast<T>(result);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static let liveKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_sg_live",
+        inputNames: ["x", "w", "live"],
+        outputNames: ["y"],
+        source: """
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+            const uint n = g / uint(R);
+            const uint row = g % uint(R);
+            const device T* mat = w + size_t(n) * K;
+            const device T* in_vec = x + size_t(row < uint(live[0]) ? row : 0u) * K;
             float result = 0.0f;
             thread T inter[TN];
             thread float v_coeff[TN];

@@ -5,6 +5,12 @@ import MLXFast
 /// Bounded page transfers. A dispatch binds one segment and the request's input
 /// or final output, never a concatenation of the pool's native backing.
 enum PagedSegmentTransfers {
+    private static let stridedWriteEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STRIDED_SEGMENT_WRITE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     private static let writeBody = """
         const int h = int(thread_position_in_grid.y);
         const int d = int(thread_position_in_grid.x);
@@ -19,6 +25,26 @@ enum PagedSegmentTransfers {
             device T* destination = storage;
             destination[target] = keys[source];
             destination[VBASE + target] = values[source];
+        }
+        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static let stridedWriteBody = """
+        const int h = int(thread_position_in_grid.y);
+        const int d = int(thread_position_in_grid.x);
+        const int r = int(thread_position_in_grid.z);
+        const int token = records[r * 3];
+        const int page = records[r * 3 + 1];
+        const int slot = records[r * 3 + 2];
+        if (page > 0) {
+            const int64_t k_src = (int64_t)h * keys_strides[0]
+                + (int64_t)token * keys_strides[1] + (int64_t)d * keys_strides[2];
+            const int64_t v_src = (int64_t)h * values_strides[0]
+                + (int64_t)token * values_strides[1] + (int64_t)d * values_strides[2];
+            const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
+            device T* destination = storage;
+            destination[target] = keys[k_src];
+            destination[VBASE + target] = values[v_src];
         }
         if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         """
@@ -55,8 +81,9 @@ enum PagedSegmentTransfers {
         reading: Bool, dtype: DType,
         quantization: PagedKVQuantizationConfig? = nil
     ) -> MLXFast.MLXFastKernel {
+        let stridedWrite = !reading && quantization == nil && stridedWriteEnabled
         let key =
-            "cbv2_segment_\(reading ? "read" : "write")_\(dtype)"
+            "cbv2_segment_\(reading ? "read" : (stridedWrite ? "write_strided" : "write"))_\(dtype)"
             + (quantization.map {
                 "_k\($0.keyBits)v\($0.valueBits)g\($0.groupSize)r\($0.rotationBlockSize)"
             } ?? "")
@@ -70,11 +97,11 @@ enum PagedSegmentTransfers {
                     + (quantization == nil ? [] : ["value_base"]),
                 outputNames: ["fence"],
                 source: quantization == nil
-                    ? (reading ? readBody : writeBody)
+                    ? (reading ? readBody : (stridedWrite ? stridedWriteBody : writeBody))
                     : (reading
                         ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody),
                 header: quantization == nil ? "" : PagedQuantizedMetal.header,
-                ensureRowContiguous: quantization == nil,
+                ensureRowContiguous: quantization == nil && !stridedWrite,
                 mutableInputs: [reading ? "output" : "storage"])
             kernels[key] = made
             return made

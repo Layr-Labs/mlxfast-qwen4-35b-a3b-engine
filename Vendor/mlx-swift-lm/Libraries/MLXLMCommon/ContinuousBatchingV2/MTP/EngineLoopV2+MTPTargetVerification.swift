@@ -2,9 +2,76 @@
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
+import Foundation
 import MLX
+import MLXFast
+
+/// `DARKBLOOM_CBV2_MTP_FUSED_JOINS=0` keeps the separate concatenations.
+private let cbv2MTPFusedJoinsEnabled: Bool = {
+    let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FUSED_JOINS"]?.lowercased()
+    return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+}()
+
+/// The seed token and the draft tokens (batch one, int32) as the verify
+/// window `[1, 1 + k]` and the draft row `[1, k]`: integer copies in one
+/// launch instead of `k` for the stack and `1 + k` for the concatenation.
+private func cbv2MTPJoinKernel(count: Int) -> MLXFast.MLXFastKernel {
+    let names = (0 ..< count).map { "c\($0)" }
+    var body = "const uint i = thread_position_in_grid.x;\n"
+    for (index, name) in names.enumerated() {
+        body += "if (i == \(index)u) { tokens[i] = \(name)[0]; "
+        if index > 0 { body += "drafts[i - 1u] = \(name)[0]; " }
+        body += "}\n"
+    }
+    return MLXFast.metalKernel(
+        name: "cbv2_mtp_join_window_\(count)", inputNames: names,
+        outputNames: ["tokens", "drafts"], source: body)
+}
+
+private let cbv2MTPJoinKernels: [Int: MLXFast.MLXFastKernel] = {
+    var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    for count in 2 ... 4 { kernels[count] = cbv2MTPJoinKernel(count: count) }
+    return kernels
+}()
+
+/// `[drafts, targets]` as the acceptance packet, and the targets with every
+/// flagged position set to `invalidTarget` (`CBv2NonFiniteLogits`): the
+/// `which` and the concatenation in one launch, the same integers.
+private let cbv2MTPPacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_fused_packet",
+    inputNames: ["drafts", "targets", "flags"],
+    outputNames: ["packet", "invalidated"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]) * uint(targets_shape[1]);
+        if (i < d) {
+            packet[i] = drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            const int value = flags[j] != 0 ? -1 : int(targets[j]);
+            packet[i] = value;
+            invalidated[j] = value;
+        }
+        """)
 
 extension EngineLoopV2 {
+
+    /// The window and draft row of one batch-one round, nil where the
+    /// separate ops stay (batch above one, other dtypes, other depths).
+    static func mtpJoinWindow(
+        seed: MLXArray, drafts: [MLXArray]
+    ) -> (tokens: MLXArray, drafts: MLXArray)? {
+        guard cbv2MTPFusedJoinsEnabled, let kernel = cbv2MTPJoinKernels[1 + drafts.count],
+            seed.dtype == .int32, seed.size == 1,
+            drafts.allSatisfy({ $0.dtype == .int32 && $0.size == 1 })
+        else { return nil }
+        let width = 1 + drafts.count
+        let out = kernel(
+            [seed] + drafts, grid: (width, 1, 1), threadGroup: (width, 1, 1),
+            outputShapes: [[1, width], [1, drafts.count]], outputDTypes: [.int32, .int32])
+        return (out[0], out[1])
+    }
 
     /// Serial mode is the chip-independent authority path: every column
     /// executes the same `[B, 1]` eager forward used by ordinary decode,
@@ -37,7 +104,8 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
+        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
+        joined: (tokens: MLXArray, drafts: MLXArray)? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -45,7 +113,8 @@ extension EngineLoopV2 {
         cacheInnerState: [MLXArray],
         diagnostics: [CBv2LogitDiagnosticPacket],
         recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
-        logprobs: CBv2Logprobs.Gathered?
+        logprobs: CBv2Logprobs.Gathered?,
+        packet: MLXArray?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
@@ -278,6 +347,7 @@ extension EngineLoopV2 {
                 let output: (logits: MLXArray, lastHidden: MLXArray)
                 var recurrentArrays: [MLXArray] = []
                 if let recurrentModel {
+                    flushDeferredRecurrentCommits()
                     let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
                         guard let state = recurrentStates[row.rec.id] else {
                             preconditionFailure(
@@ -376,7 +446,7 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularColumnsAsRows = false
                 }
             }
-            let tokens = concatenated(columns, axis: 1)
+            let tokens = joined?.tokens ?? concatenated(columns, axis: 1)
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
@@ -402,6 +472,7 @@ extension EngineLoopV2 {
                 // recurrent layer. Finalize commits the accepted position
                 // (device-side slice) or rolls the transaction back — no
                 // repair forward on either path.
+                flushDeferredRecurrentCommits()
                 let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
                     guard let state = recurrentStates[row.rec.id] else {
                         preconditionFailure(
@@ -528,11 +599,25 @@ extension EngineLoopV2 {
         let logprobs = windowLogits.map {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
-        scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        var packet: MLXArray?
+        if let drafts = joined?.drafts, shortlist == nil, accept == nil, scores.ndim == 2,
+            scores.dim(0) == 1, nonFinite.size == scores.size, drafts.ndim == 2,
+            drafts.dim(0) == 1, drafts.dtype == .int32
+        {
+            let total = drafts.dim(1) + scores.size
+            let out = cbv2MTPPacketKernel(
+                [drafts, scores, nonFinite], grid: (total, 1, 1),
+                threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total], scores.shape], outputDTypes: [.int32, .int32])
+            packet = out[0]
+            scores = out[1]
+        } else {
+            scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        }
         return (
             scores, accept, hidden, constraintLogits, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
-            logprobs
+            logprobs, packet
         )
     }
 

@@ -177,7 +177,7 @@ extension EngineLoopV2 {
                 let prefoldStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
                 if let targets = stateful.prefoldVerifyWindow(
                     targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                    draftTokens: verify.draftIDs, requestState: state)
+                    draftTokens: verify.walkDraftIDs, requestState: state)
                 {
                     // The round is already submitted: never unwind it from
                     // here. Unsubmitted, the fold runs with the next round.
