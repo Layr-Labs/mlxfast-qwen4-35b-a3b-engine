@@ -20,15 +20,15 @@ enum Qwen4ExpLayerSubmission {
     }
 
     /// `DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY=<n>`: submit after every n-th layer
-    /// instead of every layer (default 1). Each submission is one MLX
-    /// evaluation with its own fixed host cost (events, commit, graph walk);
-    /// evaluation order only, never the arithmetic.
+    /// instead of every layer (default 4, aligning with QSA boundaries). Each
+    /// submission is one MLX evaluation with its own fixed host cost (events,
+    /// commit, graph walk); evaluation order only, never the arithmetic.
     static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
 
     static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
         guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
             let value = Int(raw), value >= 1
-        else { return 1 }
+        else { return 4 }
         return value
     }
 
