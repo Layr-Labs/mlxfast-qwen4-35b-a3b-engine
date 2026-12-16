@@ -3257,6 +3257,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             FileHandle.standardError.write(Data(msg.utf8))
         }
         prepareTileSelfChecks()
+        preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
@@ -4142,4 +4143,39 @@ enum Qwen4ExpStageRepeat {
         }
         return input
     }
+}
+
+extension Qwen4ExpTextModel {
+    /// Load-time run of the prompt MoE on this checkpoint's first MoE layer for
+    /// both prefill schedules (512 tokens: the small-window kernels; 1024: the
+    /// standard ones), so the first-use bit checks of the shared NAX kernels
+    /// and of the Qwen4-owned GEMMs (`Qwen4ExpNAXGateUp.checked`: kernel against
+    /// the stock graph) settle here, not in the first timed prefill, and a
+    /// launch that fails to compile is caught: the owned GEMMs then stay off.
+    func preparePromptMoEChecks() {
+        guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let start = DispatchTime.now().uptimeNanoseconds
+        let ok: Bool =
+            (try? withError { _ -> Bool in
+                for tokens in [512, 1024] {
+                    let values: [Float] = (0 ..< tokens * 2048).map { _ in
+                        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                        return Float(Int((state >> 33) % 2001) - 1000) / 500
+                    }
+                    let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
+                    guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
+                    try checkedEval(y)
+                }
+                return true
+            }) ?? false
+        if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024 tokens): "
+                    + (ok ? "ok" : "ERROR: owned GEMMs off") + String(format: ", %.0f ms\n", ms))
+                    .utf8))
+    }
+
 }

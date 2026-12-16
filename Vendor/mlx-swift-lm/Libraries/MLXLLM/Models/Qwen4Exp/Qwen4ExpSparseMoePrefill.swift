@@ -182,28 +182,45 @@ enum Qwen4ExpSparseMoePrefill {
         // Route sort (stable by expert, then route), its inverse, and the
         // replicated token rows (or, row-mapped, each sorted row's token row:
         // the replicated copy is then only built by the self-check).
+        // Row-mapped, the counting sort (Qwen4ExpPrefillMoE.sort) writes the
+        // same integers plus the NAX GEMMs' tile descriptors in one launch.
         let sorted = P.substage(
             "moe.sort",
-            { () -> (rows: MLXArray?, ids: MLXArray, inverse: MLXArray, rowMap: MLXArray?) in
+            {
+                () -> (
+                    rows: MLXArray?, ids: MLXArray, inverse: MLXArray, rowMap: MLXArray?,
+                    counted: Qwen4ExpPrefillMoE.Sorted?
+                ) in
                 if rowMapped {
                     let flat = flatIndices.flattened()
-                    if let counted = Qwen4ExpMoECountSort.apply(
+                    func stockSort() -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray) {
+                        let order = argSort(flat)
+                        if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
+                            return (tail.ids, tail.inverse, tail.rowMap)
+                        }
+                        return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                    }
+                    // The record's multi-threadgroup counting sort first, unless
+                    // the Qwen4-owned NAX GEMMs run (they need our sort's tile
+                    // descriptors); ours (one threadgroup) also where it declines.
+                    if !Qwen4ExpPrefillMoENax.gemmEnabled,
+                        let counted = Qwen4ExpMoECountSort.apply(
                         flat: flat, experts: block.numExperts, topK: 8)
                     {
-                        return (nil, counted.ids, counted.inverse, counted.rowMap)
+                        return (nil, counted.ids, counted.inverse, counted.rowMap, nil)
                     }
-                    let order = argSort(flat)
-                    if let tail = Qwen4ExpMoESortTail.apply(flat: flat, order: order, topK: 8) {
-                        return (nil, tail.ids, tail.inverse, tail.rowMap)
+                    if let counted = Qwen4ExpPrefillMoE.sort(
+                        flat: flat, tileRows: Qwen4ExpPrefillMoENax.tileRows(tokens: x.dim(1)),
+                        reference: stockSort)
+                    {
+                        return (nil, counted.ids, counted.inverse, counted.rowMap, counted)
                     }
-                    return (
-                        nil, flat[order], argSort(order),
-                        order.floorDivide(8).asType(.uint32)
-                    )
+                    let stock = stockSort()
+                    return (nil, stock.ids, stock.inverse, stock.rowMap, nil)
                 }
                 let (rows, ids, inverse) = gatherSort(
                     x: MLX.expandedDimensions(flatX, axes: [-2, -3]), indices: flatIndices)
-                return (rows, ids, inverse, nil)
+                return (rows, ids, inverse, nil, nil)
             },
             arrays: { sort in
                 [sort.ids, sort.inverse] + [sort.rows, sort.rowMap].compactMap { $0 }
@@ -243,16 +260,46 @@ enum Qwen4ExpSparseMoePrefill {
                 biases: bank.biases, swiGLU: swiGLU, options: nax!)
         }
 
+        // The Qwen4-owned GEMMs on the counting sort's shared tile descriptors
+        // (Qwen4ExpPrefillMoENax), each checked against the path it replaces
+        // (the shared NAX kernel, itself checked against the stock graph).
+        let owned = sorted.counted
+        let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: x.dim(1))
+        func ownedChecked(
+            _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
+            fallback: () -> MLXArray
+        ) -> MLXArray {
+            guard let owned,
+                Qwen4ExpPrefillMoENax.supports(
+                    x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                    scales: bank.scales, biases: bank.biases, swiGLU: swiGLU, schedule: schedule)
+            else { return fallback() }
+            return Qwen4ExpNAXGateUp.checked(
+                "pfmoe \(kind) \(schedule)", rows: owned.ids.size, experts: block.numExperts,
+                kernel: {
+                    Qwen4ExpPrefillMoENax.launch(
+                        x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                        scales: bank.scales, biases: bank.biases, swiGLU: swiGLU,
+                        schedule: schedule)
+                },
+                stock: fallback)
+        }
+
         let activated: MLXArray
         if let nax, naxGateUp, nax.swiGLU {
             activated = P.substage("moe.gateup") {
-                Qwen4ExpNAXGateUp.checked(
-                    "gateup+swiglu \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: {
-                        naxProject(
-                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true)
-                    },
-                    stock: { swiGLU(gatherQMM(rows(), banks.gateUp)) })
+                ownedChecked(
+                    "gateup+swiglu", naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap,
+                    swiGLU: true
+                ) {
+                    Qwen4ExpNAXGateUp.checked(
+                        "gateup+swiglu \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                        kernel: {
+                            naxProject(
+                                naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true)
+                        },
+                        stock: { swiGLU(gatherQMM(rows(), banks.gateUp)) })
+                }
             }
         } else if let nax, naxGateUp {
             let gateUp = P.substage("moe.gateup") {
@@ -276,10 +323,12 @@ enum Qwen4ExpSparseMoePrefill {
                 scales: banks.down.scales, biases: banks.down.biases)
         {
             down = P.substage("moe.down") {
-                Qwen4ExpNAXGateUp.checked(
-                    "down \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: { naxProject(activated, banks.down, rowMap: nil, swiGLU: false) },
-                    stock: { gatherQMM(activated, banks.down) })
+                ownedChecked("down", activated, banks.down, rowMap: nil, swiGLU: false) {
+                    Qwen4ExpNAXGateUp.checked(
+                        "down \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                        kernel: { naxProject(activated, banks.down, rowMap: nil, swiGLU: false) },
+                        stock: { gatherQMM(activated, banks.down) })
+                }
             }
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
