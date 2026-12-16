@@ -95,6 +95,75 @@ public enum CBv2ParallelArgMax {
         }
         """
 
+    /// Single-request proposal selection only. Keep the two projections
+    /// separate and fold the 128 gathered rows directly into the final SIMD
+    /// reduction. The target picker and its non-finite checks stay separate.
+    public static func pickProposal(
+        _ prefix: MLXArray, extra: MLXArray, ids: MLXArray
+    ) -> MLXArray? {
+        guard Device.defaultDevice().deviceType == .gpu,
+            prefix.shape == [1, 32_768], extra.shape == [128], ids.shape == [128],
+            [.bfloat16, .float16, .float32].contains(prefix.dtype),
+            extra.dtype == prefix.dtype, ids.dtype == .int32
+        else { return nil }
+        let partial = proposalPartial(
+            [prefix], template: [("T", prefix.dtype)],
+            grid: (128, 32, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[32], [32]], outputDTypes: [.uint32, .float32])
+        return proposalFinal(
+            [partial[0], partial[1], extra, ids], template: [("T", extra.dtype)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.int32])[0]
+    }
+
+    private static let proposalPartial = MLXFast.metalKernel(
+        name: "qwen4_mtp_prefix_32k",
+        inputNames: ["scores"], outputNames: ["pidx", "pval"],
+        source: """
+            const uint part = threadgroup_position_in_grid.y;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            threadgroup float v[4];
+            threadgroup uint ix[4];
+            uint bi = part * 1024u + tid;
+            float bv = float(scores[bi]);
+            for (uint k = 1; k < 8; ++k) {
+              const uint i = part * 1024u + tid + 128u * k;
+              const float cv = float(scores[i]);
+              if (qwen4_pick_takes(bv, bi, cv, i)) { bv = cv; bi = i; }
+            }
+            qwen4_pick_simd(bv, bi);
+            if (!lane) { v[sg] = bv; ix[sg] = bi; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!sg) {
+              bv = v[lane & 3u];
+              bi = ix[lane & 3u];
+              qwen4_pick_simd(bv, bi);
+              if (!lane) { pidx[part] = bi; pval[part] = bv; }
+            }
+            """,
+        header: header,
+        ensureRowContiguous: true)
+
+    private static let proposalFinal = MLXFast.metalKernel(
+        name: "qwen4_mtp_join_128",
+        inputNames: ["pidx", "pval", "extra", "ids"], outputNames: ["tokens"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            float bv = pval[lane];
+            uint bi = pidx[lane];
+            for (uint i = lane; i < 128; i += 32) {
+              const float cv = float(extra[i]);
+              const uint ci = uint(ids[i]);
+              if (qwen4_pick_takes(bv, bi, cv, ci)) { bv = cv; bi = ci; }
+            }
+            qwen4_pick_simd(bv, bi);
+            if (!lane) { tokens[0] = int(bi); }
+            """,
+        header: header,
+        ensureRowContiguous: true)
+
     private static let partialKernel = MLXFast.metalKernel(
         name: "qwen4_greedy_pick_partial",
         inputNames: ["x", "dims"],

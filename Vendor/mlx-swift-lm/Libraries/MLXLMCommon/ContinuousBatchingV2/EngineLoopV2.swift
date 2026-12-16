@@ -1218,6 +1218,24 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// Sole writer: `mtpFinalize` in EngineLoopV2+MTPFinalize.swift.
     var eagerCompositionStale = false
 
+    /// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
+    /// MTP round's captured recurrent commits (device-side slices of the
+    /// accepted position) are queued at finalize and run just before the next
+    /// verify binds its recurrent transaction, so the next round's draft work
+    /// is submitted to the GPU first. Engine-queue only. Always flushed before
+    /// any new transaction is bound, any recurrent release, any preemption and
+    /// at the end of the engine step.
+    var deferredRecurrentCommits: [() -> Void] = []
+    static let defersRecurrentCommits =
+        ProcessInfo.processInfo.environment["DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT"] != "0"
+
+    func flushDeferredRecurrentCommits() {
+        guard !deferredRecurrentCommits.isEmpty else { return }
+        let pending = deferredRecurrentCommits
+        deferredRecurrentCommits.removeAll(keepingCapacity: true)
+        for commit in pending { commit() }
+    }
+
     /// Telemetry / test hooks.
     // Engine-queue-only. Opt-in observation, never a stream/device override.
     private var reportedFirstCheckedForwardStream = false
@@ -3169,6 +3187,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
+        defer { flushDeferredRecurrentCommits() }
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
@@ -4064,6 +4083,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 [:], []
             )
         }
+        flushDeferredRecurrentCommits()
         let evaluations = ids.map { id -> CBv2RecurrentStateEvaluation in
             guard let state = recurrentStates[id] else {
                 preconditionFailure("CBv2 recurrent state missing for \(id)")
@@ -6766,6 +6786,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     private func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
+        flushDeferredRecurrentCommits()
         if let tracking = nativeShutdownState { guard tracking.beginCommit() else { return } }
         defer { nativeShutdownState?.endCommit() }
         // Preemption only happens on the non-chained path, where the
@@ -7016,6 +7037,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     private func releaseRecurrentState(_ state: CBv2RecurrentRequestState?) {
         guard let state else { return }
+        flushDeferredRecurrentCommits()
         do { try state.release() } catch {
             preconditionFailure("CBv2 recurrent release failed: \(error)")
         }

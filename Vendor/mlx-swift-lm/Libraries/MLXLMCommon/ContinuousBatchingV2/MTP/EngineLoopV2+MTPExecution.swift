@@ -476,6 +476,7 @@ extension EngineLoopV2 {
                 let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
                 recurrentModel.recurrentStateSpec != nil
             {
+                flushDeferredRecurrentCommits()
                 guard let recurrentState = recurrentStates[rec.id] else {
                     preconditionFailure("CBv2 recurrent MTP prefill state missing")
                 }
@@ -748,7 +749,8 @@ extension EngineLoopV2 {
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
         precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
-        let k = depths.first!
+        let offeredDepth = depths.first!
+        var k = offeredDepth
         let batch = verifyRows.count
         var captures: [CBv2MTPRowCapture] = []
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
@@ -927,10 +929,22 @@ extension EngineLoopV2 {
                     mtp.recordEarlyDraftSubmission()
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
-                let stepTokens = concatenated(nextRows, axis: 0)
+                let stepTokens = batch == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
+                // The first token was prepared behind the previous verify.
+                // Overlap its confidence read with the second submission.
+                if batch == 1, draftIndex == 1, offeredDepth == 3,
+                    let limit = stateful.proposalLimit(afterSecond: requestStates[0]),
+                    limit == 1 || limit == 2
+                {
+                    k = limit
+                    if limit == 1 { draftSteps.removeLast() }
+                    scheduler.rollbackComputed(id: verifyRows[0].rec.id, tokens: offeredDepth - k)
+                    mtp.markRound(verifyRows[0].rec.id, k: k)
+                    break
+                }
             }
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
@@ -965,7 +979,8 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let joined = batch == 1 ? Self.mtpJoinWindow(seed: seedColumn, drafts: draftSteps) : nil
+        let draftIDs = joined?.drafts ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
@@ -981,7 +996,7 @@ extension EngineLoopV2 {
         let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
 
         let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+            columns: targetColumns, rows: verifyRows, driver: mtp, joined: joined)
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -995,7 +1010,7 @@ extension EngineLoopV2 {
         if let accept = target.accept {
             packetParts.append(accept.asType(.int32).reshaped([-1]))
         }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
+        let acceptancePacket = target.packet ?? concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
