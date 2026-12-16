@@ -217,13 +217,97 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    /// Kill: `DARKBLOOM_QWEN4_GDN_FOLD_VEC=0`.
+    static let foldVecEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_VEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Tuning: `DARKBLOOM_QWEN4_GDN_FOLD_RPS=4|8` (default `8`).
+    static let foldRPS: Int = {
+        if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_RPS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v == 4 || v == 8
+        {
+            return v
+        }
+        return 8
+    }()
+
+    private static let foldVecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_fold_vec",
+        inputNames: ["base", "tape", "gb"],
+        outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              const float4 sv = *(const device float4*)(
+                  base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx);
+              state[r][0] = sv.x;
+              state[r][1] = sv.y;
+              state[r][2] = sv.z;
+              state[r][3] = sv.w;
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)(k_ + 4 * dk_idx);
+              const T k_reg[4] = {kv[0], kv[1], kv[2], kv[3]};
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              *(device float4*)(o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx) = float4(
+                  state[r][0], state[r][1], state[r][2], state[r][3]);
+            }
+            """,
+        ensureRowContiguous: true)
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
-        let rps = 4
-        return foldKernel(
+        let rps = foldRPS
+        let k = foldVecEnabled ? foldVecKernel : foldKernel
+        return k(
             [base.reshaped(valueHeads, 128, 128), tape, tapeGB],
             template: [
                 ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
