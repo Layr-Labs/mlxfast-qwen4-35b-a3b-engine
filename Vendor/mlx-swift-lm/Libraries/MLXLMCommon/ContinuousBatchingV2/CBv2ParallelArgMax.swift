@@ -30,10 +30,29 @@ public enum CBv2ParallelArgMax {
     public static let chunk = 8_192
     public static let maxRows = 65_535
 
+    /// Scoped opt-in for callers whose returned logits are strictly internal
+    /// and immediately reduced by `CBv2ParallelArgMax.pick` (never exposed to
+    /// diagnostics, constraints, logprobs, or external samplers). When set by a
+    /// model whose reserved tail slots would otherwise be overwritten with
+    /// lowest-finite, `pick` scans only `0 ..< limit` without copying the full
+    /// vocabulary.
+    public final class DeferredValidVocab: @unchecked Sendable {
+        public var limit: Int?
+        public init() {}
+    }
+
+    @TaskLocal public static var deferredValidVocab: DeferredValidVocab?
+
     /// `(argMax(logits.asType(.float32), axis: -1).asType(.int32),
     /// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
-    /// where not covered.
-    public static func pick(_ logits: MLXArray) -> (tokens: MLXArray, nonFinite: MLXArray)? {
+    /// where not covered. When `validVocab` is provided (`1 ... vocab`), scans
+    /// only columns `0 ..< validVocab` while preserving the full row stride
+    /// `vocab` — mathematically bit-identical to overwriting columns
+    /// `validVocab ..< vocab` with lowest-finite before greedy argmax and
+    /// non-finite checking.
+    public static func pick(
+        _ logits: MLXArray, validVocab: Int? = nil
+    ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
         guard Device.defaultDevice().deviceType == .gpu, logits.ndim == 2,
             [.bfloat16, .float16, .float32].contains(logits.dtype),
             logits.dim(0) >= 1, logits.dim(0) <= maxRows,
@@ -41,9 +60,11 @@ public enum CBv2ParallelArgMax {
         else { return nil }
         let rows = logits.dim(0)
         let vocab = logits.dim(1)
-        let parts = (vocab + chunk - 1) / chunk
+        let limit = validVocab ?? vocab
+        guard limit >= 1, limit <= vocab else { return nil }
+        let parts = (limit + chunk - 1) / chunk
         let partial = partialKernel(
-            [logits, MLXArray([Int32(vocab)])],
+            [logits, MLXArray([Int32(vocab), Int32(limit)])],
             template: [("T", logits.dtype), ("TPB", threads), ("CHUNK", chunk)],
             grid: (threads, parts, rows), threadGroup: (threads, 1, 1),
             outputShapes: [[rows, parts], [rows, parts], [rows, parts]],
@@ -90,12 +111,13 @@ public enum CBv2ParallelArgMax {
             const uint part = threadgroup_position_in_grid.y;
             const uint parts = threadgroups_per_grid.y;
             const uint row = threadgroup_position_in_grid.z;
-            const uint vocab = uint(dims[0]);
+            const uint stride = uint(dims[0]);
+            const uint limit = uint(dims[1]);
             const uint start = part * uint(CHUNK);
-            const uint stop = metal::min(vocab, start + uint(CHUNK));
+            const uint stop = metal::min(limit, start + uint(CHUNK));
             // `auto`: logits of fewer than eight values are bound in the
             // constant address space.
-            auto xr = x + size_t(row) * size_t(vocab);
+            auto xr = x + size_t(row) * size_t(stride);
             float bv = -metal::numeric_limits<float>::infinity();
             uint bi = EMPTY;
             int bad = 0;
