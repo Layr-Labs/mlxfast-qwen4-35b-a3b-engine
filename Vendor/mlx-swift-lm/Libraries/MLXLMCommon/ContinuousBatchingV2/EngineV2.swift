@@ -7,6 +7,7 @@
 // ids per the contract); the engine thread only ever does graph-build +
 // asyncEval. Cancellation drops the row at the next step boundary, O(1).
 
+import Cmlx
 import CryptoKit
 import Foundation
 import MLX
@@ -304,6 +305,40 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// keeps the row-and-context bound.
     public let glm5NextAdmittedBytesPerContextToken: Int?
 
+    private static let wiredLimitLock = NSLock()
+    nonisolated(unsafe) private static var wiredLimitApplied = false
+
+    /// Wires the weights once per process (`DARKBLOOM_CBV2_WIRED_RESIDENCY=0`
+    /// turns it off). The bench path never sets MLX's wired limit, so no buffer
+    /// is in a Metal residency set. The limit becomes the memory active at the
+    /// first engine build, at most min(64 GiB, 80% of the recommended working
+    /// set); later buffers past it stay out of the sets and skip the per-buffer
+    /// set commit. Never lowers a higher limit. Residency only, no values change.
+    /// From the Inkling 2 Mini engine (GordoAR 3bd5e4e9, ercumentyildirim 5c7d73b5).
+    private static func ensureMetalWiredResidency() {
+        wiredLimitLock.lock()
+        defer { wiredLimitLock.unlock() }
+        guard !wiredLimitApplied else { return }
+        wiredLimitApplied = true
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_WIRED_RESIDENCY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return }
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let maxRec = GPU.deviceInfo().maxRecommendedWorkingSetSize
+        guard maxRec > 0 else { return }
+        let ceiling = UInt64(64) * 1024 * 1024 * 1024
+        let fraction = UInt64(Double(maxRec) * 0.80)
+        let active = UInt64(max(0, Memory.activeMemory))
+        let desired = min(min(ceiling, fraction), active)
+        guard desired > 0, desired <= maxRec else { return }
+        var previous: size_t = 0
+        let status = mlx_set_wired_limit(&previous, size_t(desired))
+        if status == 0 && previous > size_t(desired) {
+            var ignored: size_t = 0
+            _ = mlx_set_wired_limit(&ignored, previous)
+        }
+    }
+
     public init(
         model: CBv2SteppableModel,
         layerKinds: [CBv2LayerKind],
@@ -329,6 +364,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         reasoningBudgetsEnabled: Bool = CBv2ReasoningBudget.enabled(),
         glm5NextAdmittedBytesPerContextToken: Int? = nil
     ) {
+        Self.ensureMetalWiredResidency()
         self.glm5NextAdmittedBytesPerContextToken = glm5NextAdmittedBytesPerContextToken
         // Explicit SDK scheduler choices stay unchanged unless the native
         // factory requests this optional default profile. Commit a wider copy
