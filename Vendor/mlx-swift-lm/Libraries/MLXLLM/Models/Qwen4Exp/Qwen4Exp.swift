@@ -2414,6 +2414,14 @@ final class Qwen4ExpDecoderLayer: Module {
         return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
+    /// The one-layer assistant caches the entire attention window; only the
+    /// requested row feeds the next proposal after that cache update
+    /// (Mahmoud514, Yukon submission 54b2953b-1f3b-422b-b22b-fcac0b8e33e5).
+    enum DraftOutput {
+        case last
+        case selected(MLXArray)
+    }
+
     func cbv2Forward(
         _ x: MLXArray,
         inputIds: MLXArray,
@@ -2421,14 +2429,16 @@ final class Qwen4ExpDecoderLayer: Module {
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?,
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        draftOutput: DraftOutput? = nil
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         let output = cbv2ForwardDeferred(
             .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
             attentionCache: attentionCache, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            draftOutput: draftOutput)
         let out = materialize(output)
         Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
         return out
@@ -2465,7 +2475,8 @@ final class Qwen4ExpDecoderLayer: Module {
         positionIds: MLXArray?,
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
-        decodePLE: Bool = false
+        decodePLE: Bool = false,
+        draftOutput: DraftOutput? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2566,6 +2577,23 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
+        if let draftOutput {
+            // Keep the complete QSA write and every sidecar. After injection
+            // the remaining operations are token local in this terminal layer.
+            precondition(!isLinear && ple == nil && !captureRecurrentWindow)
+            let all = applyHyperInjection(
+                branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            let row: MLXArray
+            switch draftOutput {
+            case .last:
+                row = all[0..., (all.dim(1) - 1)..., 0...]
+            case .selected(let index):
+                row = take(all, index, axis: 1)
+            }
+            let (mixed, hyper, injection) = mlpHyperConnection(row)
+            let branch = P.stage("moe") { routedMLP(mixed) }
+            return .pending(branch: branch, hyper: hyper, injection: injection)
+        }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
         let mlpInject: MLXArray
@@ -2613,13 +2641,27 @@ final class Qwen4ExpDecoderLayer: Module {
     /// one-request call use. Unsorted, each (row, expert) pair stays its own
     /// M = 1 gathered product and per-assignment down-projection QMV.
     func routedMLP(_ x: MLXArray) -> MLXArray {
-        guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
-            // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
-            // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
-            return Qwen4ExpSparseMoePrefill.apply(mlp, x) ?? mlp(x)
+        Qwen4ExpAffineQMV.$frontPairedOverride.withValue(
+            Self.moeFrontPairedDefault ? true : nil
+        ) { () -> MLXArray in
+            guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
+                // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
+                // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
+                return Qwen4ExpSparseMoePrefill.apply(mlp, x) ?? mlp(x)
+            }
+            return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
         }
-        return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
+
+    /// Split MoE fronts run each routed SIMD group's two gate rows and their
+    /// two up rows paired, sharing the x loads (`Qwen4ExpAffineQMV`'s PAIRED
+    /// template; each row keeps `stock_qmv_fast_rows`' per-lane accumulation,
+    /// so the same values). On unless `DARKBLOOM_QWEN4_MOE_FRONT_PAIRED=0`.
+    /// Shared patch set FRIEND 3 (desk-003).
+    static let moeFrontPairedDefault: Bool =
+        !["0", "false", "no", "off"].contains(
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FRONT_PAIRED"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
 
     private func applyHyperInjection(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
@@ -2940,6 +2982,13 @@ public class Qwen4ExpTextModel:
         return model.embedTokens.asLinear(hidden)
     }
 
+    /// `DARKBLOOM_QWEN4_PROMPT_LAST_MASK=0` masks before slicing, as before.
+    private static let promptLastMaskEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_LAST_MASK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Reserved special-token slots at the dtype's lowest finite value for
     /// `qwen4_moe` (`Qwen4ExpReservedTokenMask`); other heads unchanged.
     func maskReserved(_ logits: MLXArray) -> MLXArray {
@@ -3125,6 +3174,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpMoEPrefillCombine.preCheck()
         prepareTileSelfChecks()
+        preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
@@ -3538,7 +3588,19 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                 width: inputs.dim(1), batch: inputs.dim(0)),
             decodePLE: inputs.dim(1) == 1 && inputEmbedding == nil)
-        let logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        // The prompt's last row is sliced out before the reserved-token mask, not
+        // after it: the same row, 63 fewer masked (after dadon's e1fd9252).
+        let logits: MLXArray
+        if Self.promptLastMaskEnabled, Qwen4ExpPromptTailHead.enabledInProcess,
+            hidden.ndim == 3, hidden.dim(1) > Qwen4ExpPromptTailHead.rows,
+            CBv2CertifiedTokenRequest.current == nil, Qwen4ExpStageRepeat.spec == nil,
+            P.dumpDirectory == nil
+        {
+            logits = maskReserved(
+                Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
+        } else {
+            logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
+        }
         P.endDump(logits: logits)
         // A greedy decode step's tokens and non-finite flags from these
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.
@@ -3931,4 +3993,39 @@ enum Qwen4ExpStageRepeat {
         }
         return input
     }
+}
+
+extension Qwen4ExpTextModel {
+    /// Load-time run of the prompt MoE on this checkpoint's first MoE layer for
+    /// both prefill schedules (512 tokens: the small-window kernels; 1024: the
+    /// standard ones), so the first-use bit checks of the shared NAX kernels
+    /// and of the Qwen4-owned GEMMs (`Qwen4ExpNAXGateUp.checked`: kernel against
+    /// the stock graph) settle here, not in the first timed prefill, and a
+    /// launch that fails to compile is caught: the owned GEMMs then stay off.
+    func preparePromptMoEChecks() {
+        guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let start = DispatchTime.now().uptimeNanoseconds
+        let ok: Bool =
+            (try? withError { _ -> Bool in
+                for tokens in [512, 1024] {
+                    let values: [Float] = (0 ..< tokens * 2048).map { _ in
+                        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                        return Float(Int((state >> 33) % 2001) - 1000) / 500
+                    }
+                    let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
+                    guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
+                    try checkedEval(y)
+                }
+                return true
+            }) ?? false
+        if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024 tokens): "
+                    + (ok ? "ok" : "ERROR: owned GEMMs off") + String(format: ", %.0f ms\n", ms))
+                    .utf8))
+    }
+
 }

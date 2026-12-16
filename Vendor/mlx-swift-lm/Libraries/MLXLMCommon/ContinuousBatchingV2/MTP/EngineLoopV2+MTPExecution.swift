@@ -892,6 +892,7 @@ extension EngineLoopV2 {
                         tokens: currentTokens, hiddens: currentHidden,
                         shortlists: shortlists, requestStates: requestStates)
                     : nil
+                var pureCopyStep = batch == 1 && draftIndex > 0
                 for index in 0 ..< batch {
                     let result: (tokens: MLXArray, hidden: MLXArray)
                     if let rowsStep {
@@ -908,16 +909,22 @@ extension EngineLoopV2 {
                     nextHiddens.append(result.hidden)
                     stepEvalTargets.append(next)
                     stepEvalTargets.append(result.hidden)
-                    stepEvalTargets.append(
-                        contentsOf: stateful.evaluationTargets(for: requestStates[index]))
+                    if pureCopyStep {
+                        pureCopyStep = stateful.lastDraftStepWasPureCopy(requestStates[index])
+                    }
+                    if !pureCopyStep {
+                        stepEvalTargets.append(
+                            contentsOf: stateful.evaluationTargets(for: requestStates[index]))
+                    }
                 }
                 if rowsStep != nil { mtp.recordBatchedDraftStep() }
                 // Publish the first mutable head-cache generation before
                 // constructing a deeper generation, and every generation for a
                 // drafter that opts in, so its steps run while the target graph
                 // is built. This is nonblocking and joins the round's sole
-                // finalize fence.
-                if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
+                // finalize fence. A copied draft after the first changes no device
+                // state and needs no submission of its own.
+                if draftIndex == 0 || (stateful.submitsEveryDraftStepEarly && !pureCopyStep) {
                     retainNativeWork(
                         stepEvalTargets,
                         owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
