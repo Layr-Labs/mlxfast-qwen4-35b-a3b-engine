@@ -279,9 +279,16 @@ enum Qwen4ExpAffineQMM: Sendable {
             quantized.bias == nil, quantized.mode == .affine,
             let affineBiases = quantized.biases
         else { return (0, 0) }
-        return Qwen4ExpAffineQMV.preCheckTiles(
+        let stock = Qwen4ExpAffineQMV.preCheckTiles(
             weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
             bits: quantized.bits, groupSize: quantized.groupSize)
+        // The R=4 tile's kinds of the same bank (own log line; stock counts only).
+        if Qwen4ExpTileQMV.enabledInProcess {
+            _ = Qwen4ExpTileR4.preCheck(
+                weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
+                bits: quantized.bits, groupSize: quantized.groupSize)
+        }
+        return stock
     }
 
     static func applyMLP(gate: Linear, up: Linear, down: Linear, x: MLXArray) -> MLXArray {
@@ -330,6 +337,14 @@ enum Qwen4ExpAffineQMM: Sendable {
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
         let outputDim = quantized.shape.0
+        if tile == true, tokens < tokenFloor(bits: quantized.bits, environment: environment),
+            Qwen4ExpTileQMV.enabledInProcess,
+            let y = Qwen4ExpTileR4.apply(
+                x: xCompute, weight: packedWeight, scales: packedScales, biases: affineBiases,
+                bits: quantized.bits, groupSize: quantized.groupSize)
+        {
+            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+        }
         if tokens < tokenFloor(bits: quantized.bits, environment: environment),
             let y = Qwen4ExpAffineQMV.tryMatmul(
                 x: xCompute,

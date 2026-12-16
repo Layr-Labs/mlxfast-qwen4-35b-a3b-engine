@@ -3257,6 +3257,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             FileHandle.standardError.write(Data(msg.utf8))
         }
         prepareTileSelfChecks()
+        preparePromptMoEChecks()
+        prepareMoEFrontDedupSelfChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckMixer(model.hyperConnectionMixer)
         prepareGDNDeferredSelfCheck()
@@ -3275,6 +3277,44 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             "[mlxfast-router] load-time self-check: \(result.checked) probes, "
             + "\(result.checked - result.failed) ok, \(result.failed) failed\n"
         FileHandle.standardError.write(Data(msg.utf8))
+    }
+
+    func prepareMoEFrontDedupSelfChecks() {
+        guard let mlp = model.layers.first?.mlp else { return }
+        Qwen4ExpMoEFrontDedup.preCheck(
+            gate: mlp.sharedExpert.gateProj,
+            up: mlp.sharedExpert.upProj,
+            sharedGate: mlp.sharedExpertGate,
+            switchMLP: mlp.switchMLP)
+    }
+
+    /// Load-time run of the Qwen4-owned prompt MoE kernels on layer 0 for 512,
+    /// 1024, and 128 (last-layer routed tail) tokens so self-checks settle at
+    /// load instead of during timed prefill.
+    func preparePromptMoEChecks() {
+        guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let start = DispatchTime.now().uptimeNanoseconds
+        let ok: Bool =
+            (try? withError { _ -> Bool in
+                for tokens in [512, 1024, 128] {
+                    let values: [Float] = (0 ..< tokens * 2048).map { _ in
+                        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                        return Float(Int((state >> 33) % 2001) - 1000) / 500
+                    }
+                    let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
+                    guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
+                    try checkedEval(y)
+                }
+                return true
+            }) ?? false
+        if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024, 128 tokens): "
+                    + (ok ? "ok" : "ERROR: owned GEMMs off") + String(format: ", %.0f ms\n", ms))
+                    .utf8))
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one

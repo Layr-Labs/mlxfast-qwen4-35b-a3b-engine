@@ -891,8 +891,15 @@ final class Qwen4ExpNGramEmbedding: Module {
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
         if !mmap {
-            // lit-fuse-002: the dequant and `* weightScale` inside the gather.
+            // lit-fuse-002 + 1-launch parallel grouped gather on decode/verify windows.
             if decode, let scaled = shardGather?.scaledValues(
+                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return scaled.reshaped(rows, heads * tables.headEmbedDim)
+            }
+            // 1-launch parallel grouped gather on prefill windows (replaces 16 gathers + stack + dequant + mul).
+            if !decode, let scaled = shardGather?.groupedPrefillScaledValues(
                 ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
             {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()

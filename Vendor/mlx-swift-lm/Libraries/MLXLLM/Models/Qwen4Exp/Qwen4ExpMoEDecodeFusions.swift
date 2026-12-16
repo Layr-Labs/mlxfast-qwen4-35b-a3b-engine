@@ -175,6 +175,22 @@ enum Qwen4ExpMoEDecodeFolds {
     /// the front (router softmax/top-8 recomputed per routed threadgroup,
     /// routed and shared gate/up/SwiGLU, shared gate logit) and the tail.
     /// Nil where any part is not covered.
+    private static let dummyIndicesLock = NSLock()
+    nonisolated(unsafe) private static var dummyIndicesCache: [Int: MLXArray] = [:]
+
+    private static func cachedDummyIndices(rows: Int) -> MLXArray {
+        if let existing = dummyIndicesLock.withLock({ dummyIndicesCache[rows] }) {
+            return existing
+        }
+        let fresh = MLXArray.zeros([rows, 8], dtype: .uint32)
+        dummyIndicesLock.withLock {
+            if dummyIndicesCache.count < 32 {
+                dummyIndicesCache[rows] = fresh
+            }
+        }
+        return fresh
+    }
+
     static func routedBlock(
         _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
         sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int], multirow: Bool = false
@@ -189,20 +205,32 @@ enum Qwen4ExpMoEDecodeFolds {
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
             let shared = qmvPacking(sharedDown, rows: rows),
-            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32))
+            let banks = switchMLP.qwen4DecodeBanks(cachedDummyIndices(rows: rows))
         else { return nil }
-        let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
-            Qwen4ExpAffineQMV.tryMoEFrontRouted(
-                x: $0, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256),
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow))?.routed ?? $0
+        let flatLogits = routerLogits.reshaped(rows, 256)
+        func runFront(_ input: MLXArray) -> (
+            swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
+            ids: MLXArray, scores: MLXArray
+        )? {
+            if let deduped = Qwen4ExpMoEFrontDedup.apply(
+                x: input, gate: g, up: u, gateLogit: l,
+                routedGateUp: banks.gateUp, routerLogits: flatLogits)
+            {
+                return deduped
+            }
+            return Qwen4ExpAffineQMV.$frontPairedOverride.withValue(
+                Qwen4ExpMoEFrontDedup.pairedSingleEnabled ? true : nil
+            ) {
+                Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                    x: input, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                    routerLogits: flatLogits,
+                    rowsAdjacent: moeRowsAdjacent(multirow: multirow))
+            }
         }
-        guard
-            let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
-                x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256),
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow))
-        else { return nil }
+        let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
+            runFront($0)?.routed ?? $0
+        }
+        guard let front = runFront(frontInput) else { return nil }
         let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
             Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: $0, shared: shared, routedX: front.routed,
