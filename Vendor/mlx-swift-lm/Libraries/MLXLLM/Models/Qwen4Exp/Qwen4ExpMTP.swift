@@ -2601,34 +2601,34 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return made
     }
 
+    private static let draftListDefaultRows = 24_576
+
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
-    /// low-bit draft rows' first 49,152 rows plus the rows of
-    /// every id the request has committed (prompt and output) at or past
-    /// them, instead of the whole head-row prefix, whenever that list is the
-    /// smaller. Each listed row is the same QMV as in the prefix and the
-    /// columns keep ascending id order, so the draft equals the prefix draft
-    /// whenever that id is listed; ids outside the list cannot be proposed.
+    /// first 24,576 low-bit rows plus up to 256 distinct committed ids
+    /// (prompt and output) in the rest of the low-bit bank, whenever the
+    /// padded list is smaller than the head-row prefix. Listed rows use the
+    /// same QMV and preserve id order for ties. Only listed ids can win.
     /// Committed tokens remain target tokens. `0/off/false/no` keeps the
     /// prefix. Read once.
     static let draftListLeadingRows: Int? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return 49_152
+        return draftListDefaultRows
     }()
 
-    /// Committed ids past the leading rows a request may list (one 64-row
-    /// block); beyond that its drafts score the head-row prefix.
-    static let draftListMaximumIDs = 64
+    /// Committed ids past the leading rows a request may list (up to four
+    /// 64-row blocks). Beyond that its drafts score the head-row prefix.
+    static let draftListMaximumIDs = 256
 
-    private nonisolated(unsafe) static let draftListBase49152: MLXArray = {
-        let base = MLXArray(Array(Int32(0) ..< Int32(49_152)))
+    private nonisolated(unsafe) static let draftListDefaultBase: MLXArray = {
+        let base = MLXArray(Array(Int32(0) ..< Int32(draftListDefaultRows)))
         eval(base)
         return base
     }()
 
     private static func draftListBase(_ leading: Int) -> MLXArray {
-        if leading == 49_152 { return draftListBase49152 }
+        if leading == draftListDefaultRows { return draftListDefaultBase }
         return MLXArray(Array(Int32(0) ..< Int32(leading)))
     }
 
