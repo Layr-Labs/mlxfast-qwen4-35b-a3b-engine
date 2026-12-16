@@ -408,12 +408,6 @@ enum Qwen4ExpIndexQueryKernel {
 enum Qwen4ExpQSAQKKernel {
     static let enabledByEnvironment =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_KERNEL"] != "0"
-    static let prefillWideEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_PREFILL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    static let prefillMaxRows = 16_384
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
@@ -437,7 +431,6 @@ enum Qwen4ExpQSAQKKernel {
         let dimensions = q.dim(3)
         let queryHeads = q.dim(2)
         let keyHeads = k.dim(2)
-        let rowCap = prefillWideEnabled ? prefillMaxRows : Qwen4ExpRMSNormKernel.maxRows
         guard [128, 256].contains(dimensions), k.dim(0) == batch, k.dim(1) == length,
             k.dim(3) == dimensions, qWeight.shape == [dimensions],
             kWeight.shape == [dimensions], offsets.ndim == 1,
@@ -445,7 +438,7 @@ enum Qwen4ExpQSAQKKernel {
             [.int32, .int64, .uint32].contains(offsets.dtype),
             rotaryDim % 2 == 0, rotaryDim >= 2, rotaryDim <= dimensions,
             (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
-            batch * length * (queryHeads + keyHeads) <= rowCap
+            batch * length * (queryHeads + keyHeads) <= Qwen4ExpRMSNormKernel.maxRows
         else { return nil }
         let outputs = kernel(
             [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
