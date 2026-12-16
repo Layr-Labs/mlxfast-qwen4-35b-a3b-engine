@@ -113,6 +113,7 @@ final class Qwen4ExpPLEShardGather {
     }
 
     let shardOffsets: [Int]
+    let columnRanges: [Range<Int>]
     let headEmbedDim: Int
     /// nil when a column spans more than `maxWindow` shards.
     let windows: [Window]?
@@ -125,9 +126,21 @@ final class Qwen4ExpPLEShardGather {
     /// Shards that could not be bound, so a declined table is not rechecked.
     private var declined: [Token]?
 
+    struct Grouped {
+        let groups: Int
+        let tokens: [Token]
+        /// `[meta, w0..., s0..., b0...]`, each group bound via `boundRows`.
+        let operands: [MLXArray]
+        /// Retaining full group arrays keeps `boundRows` base pointers alive.
+        let backing: [(weight: MLXArray, scales: MLXArray, biases: MLXArray)]
+    }
+    private var grouped: Grouped?
+    private(set) var groupedScaledChecked = false
+
     /// `columnRanges[c]` holds every row id column `c` can produce.
     init(shardOffsets: [Int], columnRanges: [Range<Int>], headEmbedDim: Int) {
         self.shardOffsets = shardOffsets
+        self.columnRanges = columnRanges
         self.headEmbedDim = headEmbedDim
         self.windows = Self.makeWindows(shardOffsets: shardOffsets, columnRanges: columnRanges)
     }
@@ -179,6 +192,21 @@ final class Qwen4ExpPLEShardGather {
             shards.compactMap { $0 as? QuantizedEmbedding }.flatMap {
                 [$0.weight, $0.scales] + ($0.biases.map { [$0] } ?? [])
             })
+        if Qwen4ExpPLEGroupedGather.enabledByEnvironment, grouped == nil,
+            let groups = consolidate(shards)
+        {
+            let ranges = Qwen4ExpPLEGroupedGather.partition(
+                shards: shards.count, groups: Qwen4ExpPLEGroupedGather.maxGroups)
+            if let operands = Self.groupedOperands(
+                groups: groups, shardOffsets: shardOffsets, ranges: ranges)
+            {
+                grouped = Grouped(
+                    groups: groups.count,
+                    tokens: shards.map(Token.init),
+                    operands: operands,
+                    backing: groups)
+            }
+        }
         return bindings(shards) != nil
     }
 
@@ -247,7 +275,53 @@ final class Qwen4ExpPLEShardGather {
     /// probe did not pass or the layout is not 4-bit bf16.
     func scaledValues(_ ids: MLXArray, shards: [Embedding], weightScale: MLXArray) -> MLXArray? {
         guard scaledChecked else { return nil }
+        if groupedScaledChecked,
+            let fast = groupedScaledValues(ids, shards: shards, weightScale: weightScale)
+        {
+            return fast
+        }
         return scaledValuesUnchecked(ids, shards: shards, weightScale: weightScale, probing: false)
+    }
+
+    /// One-launch grouped scaled gather for prefill windows when verified.
+    func groupedPrefillScaledValues(
+        _ ids: MLXArray, shards: [Embedding], weightScale: MLXArray
+    ) -> MLXArray? {
+        guard scaledChecked, groupedScaledChecked,
+            Qwen4ExpPLEGroupedGather.prefillEnabledByEnvironment
+        else { return nil }
+        return groupedScaledValues(ids, shards: shards, weightScale: weightScale)
+    }
+
+    /// Parallel WORDS-strided 1-launch gather over the 9 consolidated groups.
+    private func groupedScaledValues(
+        _ ids: MLXArray, shards: [Embedding], weightScale: MLXArray
+    ) -> MLXArray? {
+        guard let grouped, let windows, ids.ndim >= 1, ids.dim(-1) == windows.count,
+            ids.size > 0, Device.defaultDevice().deviceType == .gpu,
+            weightScale.dtype == .bfloat16, weightScale.size == 1,
+            let binding = bindings(shards), grouped.tokens.count == bound.count,
+            zip(grouped.tokens, bound).allSatisfy({ $0 == $1.token })
+        else { return nil }
+        let layout = binding.0
+        guard layout.bits == 4, layout.scalesDType == .bfloat16,
+            layout.groupSize % 8 == 0,
+            layout.words * 32 / layout.bits == headEmbedDim,
+            layout.groups * layout.groupSize == headEmbedDim
+        else { return nil }
+        let flat = ids.reshaped(ids.size)
+        let n = flat.dim(0)
+        var inputs: [MLXArray] = []
+        inputs.reserveCapacity(grouped.operands.count + 2)
+        inputs.append(flat)
+        inputs.append(grouped.operands[0])
+        inputs.append(weightScale.reshaped(1))
+        inputs.append(contentsOf: grouped.operands[1...])
+        let launch = Qwen4ExpPLEGroupedGather.preparedLaunch(
+            groups: grouped.groups, scalesDType: layout.scalesDType,
+            words: layout.words, groupsCount: layout.groups, groupSize: layout.groupSize,
+            n: n, headEmbedDim: headEmbedDim)
+        return launch(inputs)[0]
     }
 
     private struct ScaledLaunchKey: Hashable {
@@ -330,6 +404,7 @@ final class Qwen4ExpPLEShardGather {
     @discardableResult
     func prepareScaled(shards: [Embedding], weightScale: MLXArray) -> Bool {
         scaledChecked = false
+        groupedScaledChecked = false
         guard Self.scaledEnabledByEnvironment, let windows, !windows.isEmpty else { return false }
         let columns = windows.count
         var probe: [Int64] = []
@@ -350,7 +425,48 @@ final class Qwen4ExpPLEShardGather {
             .view(dtype: .uint16)
         let same = all(expected .== candidate.view(dtype: .uint16)).item(Bool.self)
         scaledChecked = same
+        if same, grouped != nil {
+            groupedScaledChecked = groupedMatchesScaled(
+                probe: probe, shards: shards, weightScale: weightScale)
+            let message =
+                "[qwen4-ple-grouped-gather] load-time self-check: "
+                + (groupedScaledChecked ? "ok" : "mismatched (per-column launches kept)")
+                + ", \(grouped?.groups ?? 0) groups\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
         return same
+    }
+
+    private func groupedMatchesScaled(
+        probe: [Int64], shards: [Embedding], weightScale: MLXArray
+    ) -> Bool {
+        let columns = columnRanges.count
+        guard columns > 0, probe.count % columns == 0 else { return false }
+        var rows: [Int64] = probe
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0 ..< 48 {
+            rows += columnRanges.map { Int64(Int.random(in: $0, using: &generator)) }
+        }
+        for shard in 0 ..< (shardOffsets.count - 1) {
+            for id in [shardOffsets[shard], shardOffsets[shard + 1] - 1] {
+                guard let column = columnRanges.firstIndex(where: { $0.contains(id) }) else {
+                    continue
+                }
+                var row = columnRanges.map { Int64($0.lowerBound) }
+                row[column] = Int64(id)
+                rows += row
+            }
+        }
+        let ids = MLXArray(rows).reshaped(rows.count / columns, columns)
+        guard
+            let reference = scaledValuesUnchecked(
+                ids, shards: shards, weightScale: weightScale, probing: true),
+            let candidate = groupedScaledValues(ids, shards: shards, weightScale: weightScale)
+        else { return false }
+        eval(reference, candidate)
+        return reference.shape == candidate.shape
+            && all(reference.view(dtype: .uint16) .== candidate.view(dtype: .uint16))
+                .item(Bool.self)
     }
 
     nonisolated(unsafe) private static var scaledKernels: [Int: MLXFast.MLXFastKernel] = [:]
@@ -429,6 +545,7 @@ final class Qwen4ExpPLEShardGather {
         let tokens = shards.map(Token.init)
         if declined == tokens { return nil }
         scaledChecked = false
+        groupedScaledChecked = false
         layout = nil
         bound = []
         windowOperandPrefixes = []
