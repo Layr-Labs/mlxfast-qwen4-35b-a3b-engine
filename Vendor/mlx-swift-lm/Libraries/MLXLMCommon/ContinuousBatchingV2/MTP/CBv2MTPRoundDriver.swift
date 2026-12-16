@@ -570,6 +570,7 @@ final class CBv2MTPRoundDriver {
         plannedDecodeRows: Int, canSpeculate: Bool,
         rowIDs: [CBv2RequestID]? = nil
     ) {
+        if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
             let changedCohort = Set(rowIDs) != Set(goodputPlanRows)
             if changedCohort {
@@ -604,12 +605,33 @@ final class CBv2MTPRoundDriver {
         metricsLock.unlock()
     }
 
+    /// A round the acceptance gate narrowed goes back to the fixed depth when
+    /// its drafts will be copied from the request's own tokens: those are
+    /// accepted far more often than the head's drafts the gate learned from,
+    /// and cost no draft step. Drafts only; changes nothing but the depth.
+    private func keepingCopyDepth(_ decision: CBv2MTPDepthDecision) -> CBv2MTPDepthDecision {
+        guard decision.reason == "fixed_acceptance_gate", let fixed = config.fixedDraftTokens,
+            assistantStates.count == 1, let (id, state) = assistantStates.first,
+            let carry = carries[id],
+            let stateful = drafter as? any CBv2MTPRequestStatefulDrafter
+        else { return decision }
+        stateful.observeCommittedHostTokens(
+            [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        guard stateful.copiedDraftCount(requestState: state, limit: fixed) > 0 else {
+            return decision
+        }
+        return CBv2MTPDepthDecision(
+            depth: fixed, decodeRowBucket: decision.decodeRowBucket,
+            reason: "fixed_context_copy", isExploration: false)
+    }
+
     /// The plan decision before the engine's per-row clamps: the marginal
     /// policy's offer (or the controller's own choice) under the automatic
     /// rectangular cap and serial/suppression limits.
     private func offeredPlanDecision(
         _ controller: CBv2MTPDepthDecision, plannedDecodeRows: Int, canSpeculate: Bool
     ) -> CBv2MTPDepthDecision {
+        let controller = keepingCopyDepth(controller)
         let offered =
             usesMarginalPolicy && canSpeculate && !controller.isExploration
             ? CBv2MTPDepthDecision(
