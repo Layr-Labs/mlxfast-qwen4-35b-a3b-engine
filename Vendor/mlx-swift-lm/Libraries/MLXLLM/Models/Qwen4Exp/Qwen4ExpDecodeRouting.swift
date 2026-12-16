@@ -360,10 +360,6 @@ enum Qwen4ExpRouterGEMV {
         guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
             inputs < 16 * outputs
         else { return (0, 0) }
-        let key = MultiTokenKey(dtype: weight.dtype, inputs: inputs, outputs: outputs)
-        if multiTokenLock.withLock({ multiTokenVerifiedShapes[key] != nil }) {
-            return (0, 0)
-        }
         var checked = 0
         var failed = 0
         for rows in 1 ... multiTokenMaxRows {
@@ -393,9 +389,8 @@ enum Qwen4ExpRouterGEMV {
             }
             if !ok { failed += 1 }
         }
-        multiTokenLock.withLock {
-            multiTokenVerifiedShapes[key] = failed == 0 && multiTokenVerifiedShapes[key] != false
-        }
+        let key = MultiTokenKey(dtype: weight.dtype, inputs: inputs, outputs: outputs)
+        multiTokenLock.withLock { multiTokenVerifiedShapes[key] = (failed == 0) }
         return (checked, failed)
     }
 

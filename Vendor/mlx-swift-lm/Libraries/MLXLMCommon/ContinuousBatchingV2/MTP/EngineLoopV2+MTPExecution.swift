@@ -476,6 +476,7 @@ extension EngineLoopV2 {
                 let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
                 recurrentModel.recurrentStateSpec != nil
             {
+                flushDeferredRecurrentCommits()
                 guard let recurrentState = recurrentStates[rec.id] else {
                     preconditionFailure("CBv2 recurrent MTP prefill state missing")
                 }

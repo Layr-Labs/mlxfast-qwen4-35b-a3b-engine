@@ -135,12 +135,9 @@ enum Qwen4ExpGDNPrefill {
         let (out, newSsmState) = P.substage(
             "gdn.recur",
             {
-                Qwen4ExpGDNPrefillSeq.update(
+                gatedDeltaUpdate(
                     q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
-                    state: ssmState)
-                    ?? gatedDeltaUpdate(
-                        q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
-                        state: ssmState, mask: nil, useBlockedSeq: true)
+                    state: ssmState, mask: nil, useBlockedSeq: true)
             }, arrays: { [$0.0, $0.1] })
         // As the shared prompt path: a one-request window drops the last
         // multirow step's batched states (they would stay resident).
