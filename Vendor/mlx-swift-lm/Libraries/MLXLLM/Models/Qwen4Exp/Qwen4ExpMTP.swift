@@ -2521,7 +2521,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return isMoETarget(modelType: modelType) ? 4 : nil
     }
 
-    static let draftHeadBits: Int? = draftHeadBitsOverride ?? nil
+    /// The draft rows' bit width as built (`resolvedDraftHeadBits`): 4 for
+    /// `qwen4_moe` targets unless `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS`
+    /// overrides it. The draft list reads the same rows, so it uses this too.
+    static let draftHeadBits: Int? = draftHeadBitsOverride ?? 4
     static let draftHeadGroupSize = 64
 
     /// The draft-only low-bit head rows (`draftHeadBits`), built eagerly at
@@ -2615,12 +2618,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
+        if let raw, let rows = Int(raw), rows >= 1024 { return rows }
         return 49_152
     }()
 
     /// Committed ids past the leading rows a request may list (one 64-row
     /// block); beyond that its drafts score the head-row prefix.
-    static let draftListMaximumIDs = 64
+    static let draftListMaximumIDs: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_LIST_IDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, let ids = Int(raw), ids >= 1 { return ids }
+        return 64
+    }()
 
     private func draftListLogits(_ state: RequestState, hidden: MLXArray, prefixRows: Int)
         -> (logits: MLXArray, ids: MLXArray)?
