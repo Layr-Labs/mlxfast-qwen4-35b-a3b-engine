@@ -52,11 +52,22 @@ enum Qwen4ExpPrefillDense {
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
     nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
-    nonisolated(unsafe) private static var capturing = false
+    /// Capture state for the load-time bank discovery: only the thread that
+    /// called `prepare` sees `capturing`; every other thread (concurrent
+    /// inference) takes the ordinary hook path.
+    private static let captureLock = NSLock()
+    nonisolated(unsafe) private static var captureOwner: pthread_t?
     nonisolated(unsafe) private static var captured: [Linear] = []
 
     private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear)? {
         lock.withLock { table[ObjectIdentifier(bank)] }
+    }
+
+    private static func isCapturing() -> Bool {
+        captureLock.withLock {
+            guard let owner = captureOwner else { return false }
+            return pthread_equal(owner, pthread_self()) != 0
+        }
     }
 
     // MARK: Hooks (called only when `active`)
@@ -65,8 +76,8 @@ enum Qwen4ExpPrefillDense {
     /// out-projection of a part is MLX's split-K product there (other bits), so
     /// only its whole window is served here and the parts in `applyGDNOut`.
     static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
-        if capturing {
-            captured.append(linear)
+        if isCapturing() {
+            captureLock.withLock { captured.append(linear) }
             return nil
         }
         guard x.dtype == .bfloat16, x.ndim == 2 || (x.ndim == 3 && x.dim(0) == 1),
@@ -74,8 +85,8 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]))
-            .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
+        guard let y = run(e.kind, e.bank, x.reshaped([rows, e.kind.k])) else { return nil }
+        return y.reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
     /// First statement of `Qwen4ExpGDNHalfOut.launch`: `x` `[rows, 4096]`.
@@ -86,17 +97,22 @@ enum Qwen4ExpPrefillDense {
         return run(e.kind, e.bank, x)
     }
 
-    /// `x` `[rows, K]` bf16 -> `[rows, N]`.
-    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
+    /// `x` `[rows, K]` bf16 -> `[rows, N]`; nil if the launch returned no output
+    /// (the caller then keeps today's path instead of indexing an empty array).
+    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
         let rows = x.dim(0)
-        return kernel(
-            [x, bank.weight, bank.scales, bank.biases!],
-            template: [
-                ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
-            ],
-            grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
-            threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
-            outputDTypes: [x.dtype])[0]
+        return (try? withError { error -> MLXArray? in
+            let out = kernel(
+                [x, bank.weight, bank.scales, bank.biases!],
+                template: [
+                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                ],
+                grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
+                threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
+                outputDTypes: [x.dtype])
+            try error.check()
+            return out.count == 1 ? out[0] : nil
+        }) ?? nil
     }
 
     // MARK: Load
@@ -108,14 +124,20 @@ enum Qwen4ExpPrefillDense {
         // `projectInputs` passes it through `apply`. Nothing is evaluated.
         var jobs = [(Kind, Linear)]()
         for layer in gdn {
-            capturing = true
-            captured = []
+            captureLock.withLock {
+                captureOwner = pthread_self()
+                captured = []
+            }
             _ = layer.projectInputs(
                 MLXArray.zeros([1, 512, Kind.gdnIn.k], dtype: .bfloat16), B: 1, S: 512)
-            capturing = false
-            if captured.count == 1 { jobs.append((.gdnIn, captured[0])) }
+            let got = captureLock.withLock { () -> [Linear] in
+                captureOwner = nil
+                let g = captured
+                captured = []
+                return g
+            }
+            if got.count == 1 { jobs.append((.gdnIn, got[0])) }
         }
-        captured = []
         jobs += gdn.map { (.gdnOut, $0.outProj) }
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
@@ -157,13 +179,18 @@ enum Qwen4ExpPrefillDense {
             for seed in 0 ..< 2 {
                 let flat = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8300 + seed)))
                     * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
-                let stock = Qwen4ExpAffineQMM.apply(linear, flat.reshaped([1, 512, kind.k]))
-                    .reshaped([512, kind.n])
+                let xb = flat.reshaped([1, 512, kind.k])
+                // Today's path without the hook: the same call `Qwen4ExpAffineQMM.apply`
+                // makes when `apply` returns nil. Never route the reference through the
+                // candidate (a second preparation would otherwise compare it with itself).
+                let stockRaw: MLXArray = Qwen4ExpAffineQMM.tryMatmul(xb, linear)
+                    ?? Qwen4ExpActivation.keep(linear(xb))
+                let stock = stockRaw.reshaped([512, kind.n])
+                guard let r0 = run(kind, q, flat),
+                    let ra = run(kind, q, flat[..<h]), let rb = run(kind, q, flat[h...])
+                else { return false }
                 want += [stock, stock]
-                got += [
-                    run(kind, q, flat),
-                    concatenated([run(kind, q, flat[..<h]), run(kind, q, flat[h...])], axis: 0),
-                ]
+                got += [r0, concatenated([ra, rb], axis: 0)]
             }
             try error.check()
             return try Qwen4ExpGDNPrefill.sameBits(got, want)

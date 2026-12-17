@@ -104,92 +104,12 @@ enum Qwen4ExpPrefillMoE {
         }
     }
 
-    static let routerSGByEnvironment =
-        routerByEnvironment && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER_SG")
-    nonisolated(unsafe) private static var routerSGSelected = false
-
-    /// Load-time bit-exact verification and timing race of the 0-TG-mem,
-    /// 0-barrier 1-simdgroup-per-row `routerSGKernel` against `routerKernel`
-    /// and `stock`. Kill: `DARKBLOOM_QWEN4_PFMOE_ROUTER_SG=0`.
-    static func preCheckRouter() {
-        guard routerSGByEnvironment, Device.defaultDevice().deviceType == .gpu else { return }
-        if lock.withLock({ verdicts["router-sg"] != nil }) { return }
-        let okAndFast: Bool = (try? withError { fault -> Bool in
-            var probes: [MLXArray] = []
-            for (idx, (rows, scale)) in [(512, Float(1.0)), (512, Float(3.0)), (512, Float(0.2)), (17, Float(1.5))].enumerated() {
-                let x = (MLXRandom.normal([1, rows, 256], key: MLXRandom.key(UInt64(0x5254_5300 + idx)))
-                    * scale).asType(.bfloat16)
-                let got = fusedRouteSG(x)
-                let refK = fusedRouteBase(x)
-                let refS = qwen35A3BStockRoute(
-                    MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                try fault.check()
-                try checkedEval(got.expertIDs, got.routeScores, refK.expertIDs, refK.routeScores, refS.expertIDs, refS.routeScores)
-                guard sameBits(got.expertIDs, refK.expertIDs),
-                    sameBits(got.routeScores, refK.routeScores),
-                    sameBits(got.expertIDs, refS.expertIDs),
-                    sameBits(got.routeScores, refS.routeScores)
-                else { return false }
-                if rows == 512 { probes.append(x) }
-            }
-            // Exact and BF16-rounded ties.
-            for first: Float in [0, 0.001] {
-                var ties = [Float](repeating: 0, count: 16 * 256)
-                ties[0] = first
-                let x = MLXArray(ties).reshaped([1, 16, 256]).asType(.bfloat16)
-                let got = fusedRouteSG(x)
-                let refS = qwen35A3BStockRoute(
-                    MLX.softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
-                try fault.check()
-                try checkedEval(got.expertIDs, got.routeScores, refS.expertIDs, refS.routeScores)
-                guard sameBits(got.expertIDs, refS.expertIDs),
-                    sameBits(got.routeScores, refS.routeScores)
-                else { return false }
-            }
-            guard probes.count == 3 else { return false }
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "pfmoe router sg vs 64t rows=512", outputs: 2
-            ) { alt, i in
-                let r = alt ? fusedRouteSG(probes[i]) : fusedRouteBase(probes[i])
-                return [r.expertIDs, r.routeScores]
-            }
-        }) ?? false
-        lock.withLock {
-            verdicts["router-sg"] = okAndFast
-            routerSGSelected = okAndFast
-        }
-        FileHandle.standardError.write(
-            Data("[qwen4-pfmoe] router-sg (0-barrier) \(okAndFast ? "selected" : "kept 64t")\n".utf8))
-    }
-
     static func fusedRoute(_ logits: MLXArray) -> Route {
-        if routerSGByEnvironment && lock.withLock({ routerSGSelected }) {
-            return fusedRouteSG(logits)
-        }
-        return fusedRouteBase(logits)
-    }
-
-    private static func fusedRouteBase(_ logits: MLXArray) -> Route {
         let rows = logits.size / 256
         let outputs = routerKernel(
             [logits],
             grid: (rows * 64, 1, 1),
             threadGroup: (64, 1, 1),
-            outputShapes: [[rows, 8], [rows, 8]],
-            outputDTypes: [.uint32, .bfloat16])
-        let shape = Array(logits.shape.dropLast()) + [8]
-        return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
-    }
-
-    static func fusedRouteSG(_ logits: MLXArray) -> Route {
-        let rows = logits.size / 256
-        let gridY = ((rows + 3) / 4) * 4
-        let outputs = routerSGKernel(
-            [logits],
-            template: [("R", rows)],
-            grid: (32, gridY, 1),
-            threadGroup: (32, 4, 1),
             outputShapes: [[rows, 8], [rows, 8]],
             outputDTypes: [.uint32, .bfloat16])
         let shape = Array(logits.shape.dropLast()) + [8]
@@ -315,96 +235,6 @@ enum Qwen4ExpPrefillMoE {
                       merged_probabilities[source] / float(rounded_denominator));
                 }
               }
-            }
-            """,
-        ensureRowContiguous: true)
-
-    /// 4 simdgroups/TG, 1 simdgroup/row, 0 TG memory, 0 barriers, coalesced uint2 loads.
-    private static let routerSGKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_softmax_top8_bf16_sg",
-        inputNames: ["logits"],
-        outputNames: ["expert_ids", "route_scores"],
-        source: """
-            const uint row = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup;
-            if (row >= uint(R)) {
-              return;
-            }
-            const uint lane = thread_index_in_simdgroup;
-            const device bfloat* in = logits + size_t(row) * 256u + lane * 4u;
-            const uint2 v_lo = *((const device uint2*)in);
-            const uint2 v_hi = *((const device uint2*)(in + 128u));
-            const ushort2 lo0 = as_type<ushort2>(v_lo.x);
-            const ushort2 lo1 = as_type<ushort2>(v_lo.y);
-            const ushort2 hi0 = as_type<ushort2>(v_hi.x);
-            const ushort2 hi1 = as_type<ushort2>(v_hi.y);
-            float lo[4] = {
-              float(as_type<bfloat>(lo0.x)), float(as_type<bfloat>(lo0.y)),
-              float(as_type<bfloat>(lo1.x)), float(as_type<bfloat>(lo1.y))
-            };
-            float hi[4] = {
-              float(as_type<bfloat>(hi0.x)), float(as_type<bfloat>(hi0.y)),
-              float(as_type<bfloat>(hi1.x)), float(as_type<bfloat>(hi1.y))
-            };
-            float m0 = -metal::numeric_limits<float>::max();
-            float m1 = -metal::numeric_limits<float>::max();
-            _Pragma("unroll")
-            for (int i = 0; i < 4; ++i) {
-              m0 = m0 < lo[i] ? lo[i] : m0;
-              m1 = m1 < hi[i] ? hi[i] : m1;
-            }
-            m0 = simd_max(m0);
-            m1 = simd_max(m1);
-            const float m = simd_max(
-                lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
-            float n0 = 0.0f, n1 = 0.0f;
-            _Pragma("unroll")
-            for (int i = 0; i < 4; ++i) {
-              lo[i] = metal::fast::exp(lo[i] - m);
-              n0 += lo[i];
-              hi[i] = metal::fast::exp(hi[i] - m);
-              n1 += hi[i];
-            }
-            n0 = simd_sum(n0);
-            n1 = simd_sum(n1);
-            const float inv = 1.0f / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
-            uint keys[8];
-            _Pragma("unroll")
-            for (uint i = 0; i < 4; ++i) {
-              const uint id = lane * 4u + i;
-              keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
-              keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
-            }
-            float p[8];
-            uint mine = 0u;
-            #pragma unroll
-            for (int slot = 7; slot >= 0; --slot) {
-              uint best = 0u;
-              _Pragma("unroll")
-              for (int j = 0; j < 8; ++j) {
-                best = keys[j] > best ? keys[j] : best;
-              }
-              const uint winner = simd_max(best);
-              const uint w = winner - 1u;
-              p[slot] = as_type<float>(w & 0xffff0000u);
-              if (lane == uint(slot)) {
-                mine = w;
-              }
-              _Pragma("unroll")
-              for (int j = 0; j < 8; ++j) {
-                if (keys[j] == winner) {
-                  keys[j] = 0u;
-                }
-              }
-            }
-            bfloat total = bfloat(0.0f);
-            _Pragma("unroll")
-            for (int k = 0; k < 8; ++k) {
-              total = bfloat(float(total) + p[k]);
-            }
-            if (lane < 8u) {
-              const size_t dst = size_t(row) * 8u + lane;
-              expert_ids[dst] = mine & 0xffffu;
-              route_scores[dst] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
             }
             """,
         ensureRowContiguous: true)

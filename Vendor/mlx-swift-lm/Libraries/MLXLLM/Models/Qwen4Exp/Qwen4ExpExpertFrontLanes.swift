@@ -209,7 +209,13 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(of: "/*EXPERT*/", with: route)
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
         guard !text.contains("/*") else { return nil }
+        // Four rows per group only when every source substitution matches;
+        // a source that does not carry those exact lines keeps the two-row form.
         let tall = pairFrontRows == 4
+            && text.contains("constexpr int QR = 2;")
+            && text.contains("float v4[4] = {gate[0], gate[1], up[0], up[1]};")
+            && text.contains("qwen4_lane_sum<4>(v4, lane)")
+            && text.contains("simd_shuffle_down(s4, ushort(2))")
         let text4 = text
             .replacingOccurrences(of: "constexpr int QR = 2;", with: "constexpr int QR = 4;")
             .replacingOccurrences(

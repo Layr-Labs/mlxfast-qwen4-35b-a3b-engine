@@ -502,6 +502,7 @@ extension EngineLoopV2 {
                     let kv = kvStates[rows[0].rec.id]
                 {
                     adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
+                    adjacent.leadMatchLength = predictor.copySuffixLength(requestState: state)
                     // The lead's windows, for a lead woven into this round: the
                     // same predictions and limits the lead takes after the round.
                     if CBv2MTPCopyPrefixScope.pairLeadWeave,

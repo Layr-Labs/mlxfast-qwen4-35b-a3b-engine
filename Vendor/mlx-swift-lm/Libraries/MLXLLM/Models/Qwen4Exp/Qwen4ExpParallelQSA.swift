@@ -104,17 +104,10 @@ enum Qwen4ExpParallelQSA {
                 && [1, 2, 4].contains(outputPartitions) && qwen4SparseGQAGroups.contains(gqa))
         let scores = gqa == 8 ? scoresGQA8 : scoresGQA12
         let values = gqa == 8 ? valuesGQA8 : valuesGQA12
-        let tuned = compactKV && dtype == .bfloat16
-            ? Qwen4ExpDecodePV.tunedConfig(gqa: gqa, queryTokens: queryTokens)
-            : nil
-        let allowTunedPartitions =
-            requestedPartitions == nil && Qwen4ExpEnvironment.snapshot[valuePartitionsFlag] == nil
-            && pipelinedValues
-        let partitions = (allowTunedPartitions ? tuned?.valuePartitions : nil) ?? valuePartitions(
+        let partitions = valuePartitions(
             requested: requestedPartitions, fallback: outputPartitions,
             compactKV: compactKV)
         let valueTile = min(64, 256 / partitions)
-        let scoresDimChunk = (pipelinedScores && compactKV ? tuned?.scoresDimChunk : nil) ?? 64
         let keyTiles = (Qwen4ExpCompactQSA.slotsPerQuery + 63) / 64
         let simdWidth = 32
         let warps = 2
@@ -128,7 +121,7 @@ enum Qwen4ExpParallelQSA {
             pipelinedScores && compactKV
             ? Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
                 [inputs[0], inputs[1], inputs[3], inputs[4]],
-                template: [("T", dtype), ("BK", 64), ("DC", scoresDimChunk)],
+                template: [("T", dtype), ("BK", 64), ("DC", 64)],
                 grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
                 threadGroup: (simdWidth, warps, 1),
                 outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
@@ -144,11 +137,7 @@ enum Qwen4ExpParallelQSA {
                 valueTile: valueTile, partitions: partitions, compactKV: compactKV)
         {
             // `Qwen4ExpDecodePV`: the same values kernel, software-pipelined.
-            let useTilePos = allowTunedPartitions && (tuned?.useTilePosValues ?? false)
-            let pvKernel = useTilePos
-                ? Qwen4ExpDecodePV.valuesTilePosKernel(gqa: gqa)
-                : Qwen4ExpDecodePV.valuesKernel(gqa: gqa)
-            let output = pvKernel(
+            let output = Qwen4ExpDecodePV.valuesKernel(gqa: gqa)(
                 [inputs[0], inputs[2], inputs[3], inputs[4], bank],
                 template: [("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions)],
                 grid: (queryTokens * simdWidth, kvHeads * warps, partitions),

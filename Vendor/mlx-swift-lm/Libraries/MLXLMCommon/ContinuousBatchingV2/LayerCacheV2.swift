@@ -159,6 +159,45 @@ public final class CBv2LayerCache: CBv2AttendingLayerCache {
         return output
     }
 
+    /// The Qwen4 MTP drafter's `updateAndAttend` with its output gate
+    /// (`CBv2MTPDirectSDPA`): the stock row update, then one gated launch over
+    /// the views it returns, `[1, L, HQ * D]` (`gated`). A row whose stored
+    /// dtype differs takes MLX's SDPA as `updateAndAttend` does (not gated).
+    /// nil, before any state change, outside the one-row dense case it serves.
+    package func qwen4UpdateAndAttendGated(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        selectedRow: MLXArray?
+    ) -> (output: MLXArray, gated: Bool)? {
+        guard rows.count == 1, kind.sharesKVWithLayer == nil, !kind.isBidirectional,
+            !kind.hasSinks, attentionSoftcap == nil, attentionMetadata == nil,
+            attentionPacket == nil, boundSpanContexts == nil,
+            !mtpSerializesRectangularAttention, !mimoV26NAXAttention,
+            case .full = kind.attention,
+            let row = rows[0] as? CBv2FullSequenceKV,
+            CBv2MTPDirectSDPA.covers(
+                queries: queries, keys: keys, values: values, gate: gate,
+                history: row.absoluteOffset)
+        else { return nil }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        let (cachedKeys, cachedValues) = row.update(keys: keys, values: values)
+        cachedPositionOffsets = cachedPositionOffsets + Int32(queries.dim(2))
+        if cachedKeys.dtype == queries.dtype, cachedValues.dtype == queries.dtype,
+            cachedKeys.dim(2) <= CBv2MTPDirectSDPA.maximumKeys,
+            let output = CBv2MTPDirectSDPA.launch(
+                queries: queries, keys: cachedKeys, values: cachedValues, gate: gate, scale: scale,
+                selectedRow: selectedRow)
+        {
+            return (output, true)
+        } else {
+            let mask: MLXFast.ScaledDotProductAttentionMaskMode =
+                queries.dim(2) == 1 ? .none : .causal
+            let output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: cachedKeys.asType(queries.dtype),
+                values: cachedValues.asType(queries.dtype), scale: scale, mask: mask, sinks: nil)
+            return (output, false)
+        }
+    }
+
     /// Write K/V and advance RoPE offsets without running dense SDPA.
     /// Qwen4 gathered-QSA uses this so 50K prefills do not pay leftover dense
     /// attention after the indexer has already selected blocks.

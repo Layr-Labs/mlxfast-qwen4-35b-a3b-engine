@@ -1327,6 +1327,7 @@ extension CBv2MTPCopyPrefixTargetProviding {
 /// and reporting the current round's exact host copied draft tokens without
 /// GPU readback.
 package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
+    func copySuffixLength(requestState: any CBv2MTPRequestState) -> Int
     func predictNextCopyVerifyWindow(
         requestState: any CBv2MTPRequestState,
         depth: Int
@@ -1367,6 +1368,7 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
 }
 
 extension CBv2MTPCopyPrefixPredicting {
+    package func copySuffixLength(requestState: any CBv2MTPRequestState) -> Int { 0 }
     package func predictCopyVerifyWindow(
         requestState: any CBv2MTPRequestState, depth: Int, ahead: Int
     ) -> [Int]? {
@@ -1419,6 +1421,8 @@ package enum CBv2MTPCopyPrefixScope {
 
     package final class Adjacent: @unchecked Sendable {
         package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        /// Depth selection uses this match even when all lead work runs after the pass.
+        package var leadMatchLength: Int = 0
         /// The two copied windows after the paired one (the pair lead's), when
         /// the lead may be woven into this round (`pairLeadWeave`).
         package var leadWindows: (first: [Int], second: [Int])?

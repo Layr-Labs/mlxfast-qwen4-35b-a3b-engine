@@ -40,9 +40,9 @@ final class CBv2EngineWorkInterval: @unchecked Sendable {
     private let start: StartFn
     private let finish: FinishFn
     private let periodTicks: UInt64
-    // Engine-thread state (one step at a time on the serial engine queue).
+    private let lock = NSLock()
     private let token = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 16)
-    private var joined = false
+    private var activeThread: pthread_t?
     private var periodOpen = false
 
     private init(
@@ -91,36 +91,46 @@ final class CBv2EngineWorkInterval: @unchecked Sendable {
             finish: unsafeBitCast(finish, to: FinishFn.self), periodTicks: max(ticks, 1))
     }
 
-    /// Top of an engine step: join and open a work period.
-    func enterStep() {
-        guard !joined else { return }
+    /// Top of an engine step: join and open a work period. Only one thread
+    /// may own the shared work interval at a time; overlapping loops skip
+    /// cleanly instead of calling `finish` on a non-member thread.
+    func enterStep() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeThread == nil else { return false }
         token.initializeMemory(as: UInt8.self, repeating: 0, count: 64)
-        guard join(group, token) == 0 else { return }
-        joined = true
-        openPeriod()
+        guard join(group, token) == 0 else { return false }
+        activeThread = pthread_self()
+        openPeriodLocked()
+        return true
     }
 
     /// The host phase starts again (after the round's acceptance readback).
     func restartPeriod() {
-        guard joined else { return }
-        closePeriod()
-        openPeriod()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let activeThread, pthread_equal(activeThread, pthread_self()) != 0 else { return }
+        closePeriodLocked()
+        openPeriodLocked()
     }
 
-    /// End of the engine step: close the period and leave.
-    func exitStep() {
-        guard joined else { return }
-        closePeriod()
+    /// End of the engine step: close the period and leave on the owning thread.
+    func exitStep(entered: Bool) {
+        guard entered else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let activeThread, pthread_equal(activeThread, pthread_self()) != 0 else { return }
+        closePeriodLocked()
         leave(group, token)
-        joined = false
+        self.activeThread = nil
     }
 
-    private func openPeriod() {
+    private func openPeriodLocked() {
         let now = mach_absolute_time()
         periodOpen = start(group, now, now &+ periodTicks, nil) == 0
     }
 
-    private func closePeriod() {
+    private func closePeriodLocked() {
         if periodOpen { _ = finish(group, nil) }
         periodOpen = false
     }
