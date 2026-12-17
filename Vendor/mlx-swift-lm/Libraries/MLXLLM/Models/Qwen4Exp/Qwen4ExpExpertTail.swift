@@ -261,6 +261,26 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
+    /// `.parallelR2` over the eight rows of two windows, one output a window.
+    static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        let store = "y[t * N + n + lane] = "
+        // Only beside the same schedule for four rows.
+        guard allowed, lock.withLock({ selected[4]?.method }) == .parallelR2,
+            parallelSource.components(separatedBy: store).count == 2
+        else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_windows", inputNames: names + ["scores", "gate"],
+            outputNames: ["y", "y2"],
+            source: parallelSource.replacingOccurrences(
+                of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+            ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 2)],
+            grid: (32, 9 * 8, 1024), threadGroup: (32, 9, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     private static func makePlan(_ method: Method, rows: Int) -> Plan {
         var compact: Launch?
         let launch: Launch

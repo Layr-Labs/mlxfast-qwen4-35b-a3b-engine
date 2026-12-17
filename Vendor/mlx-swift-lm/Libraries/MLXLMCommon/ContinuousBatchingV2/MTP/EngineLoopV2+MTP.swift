@@ -229,6 +229,22 @@ extension EngineLoopV2 {
                         "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
                 }
             }
+            // If the next round is expected to pair, start only its first
+            // recurrent layers: it can adopt those and still pair. Nothing is
+            // started in a round that computed a paired window itself, so at most
+            // one window is ever ahead of the one being verified.
+            let pairFill: Int? = {
+                guard !adjacent.started, CBv2MTPCopyPrefixScope.pairFillLayers > 0,
+                    let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
+                    let state = verify.rows[0].assistantState,
+                    let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                    predictor.copyPairingArmsNext(requestState: state),
+                    let record = scheduler.record(for: verify.rows[0].id),
+                    // This round's four tokens, then the paired round's eight.
+                    record.generatedTokenCount + 12 <= record.request.maxTokens
+                else { return nil }
+                return CBv2MTPCopyPrefixScope.pairFillLayers
+            }()
             // Speculatively pre-run target leading recurrent layers (0..1,
             // including layer 1's resident PLE recurrent state) of the
             // predicted next long-match copy window while the host reads
@@ -238,7 +254,7 @@ extension EngineLoopV2 {
             // flight, through views that leave every row cursor where it is.
             // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
-                !adjacent.started, !consumingPair,
+                !adjacent.started, pairFill != nil || !consumingPair,
                 verify.constraintLogits == nil, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,
@@ -249,8 +265,9 @@ extension EngineLoopV2 {
                 targetProvider.cbv2MTPCopyPrefixEnabled,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
                 let assistantState = verify.rows[0].assistantState,
-                // A staged single prefix would keep the next round from pairing.
-                !predictor.copyPairingArmsNext(requestState: assistantState),
+                // A staged single prefix would keep the next round from pairing,
+                // except the short one (`pairFill`).
+                pairFill != nil || !predictor.copyPairingArmsNext(requestState: assistantState),
                 let record = scheduler.record(for: verify.rows[0].id),
                 record.generatedTokenCount + 1 + verify.k < record.request.maxTokens,
                 record.request.tokenConstraint == nil,
@@ -266,24 +283,31 @@ extension EngineLoopV2 {
                 !record.request.stopTokens.contains(nextTokens[0]),
                 let kvState = kvStates[verify.rows[0].id],
                 let recurrentState = recurrentStates[verify.rows[0].id],
-                let stateIndices = Optional(targetProvider.cbv2MTPCopyPrefixStateIndices),
+                let stateIndices = Optional(
+                    CBv2MTPCopyPrefixScope.$fillLayers.withValue(pairFill) {
+                        targetProvider.cbv2MTPCopyPrefixStateIndices
+                    }),
                 !stateIndices.isEmpty,
                 let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
                     layerIndices: stateIndices)
             {
                 let expectedPosition = Self.positionOffset(kvState)
-                if let prefix = targetProvider.cbv2BuildMTPCopyVerifyPrefix(
-                    requestID: verify.rows[0].id,
-                    tokens: nextTokens,
-                    expectedPosition: expectedPosition,
-                    detachedEvaluation: detachedEvaluation,
-                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
-                    after: verify.targetTokens,
-                    // The bank is still bound to this round's rows.
-                    caches: targetProvider.cbv2MTPCopyPrefixAttends
+                // The bank is still bound to this round's rows.
+                let prefixCaches: [any CBv2AttendingLayerCache] =
+                    pairFill == nil && targetProvider.cbv2MTPCopyPrefixAttends
                         && !eagerCompositionStale && (try? requireNativeWork()) != nil
-                        ? eagerCaches(rowStates: [kvState]) : [])
-                {
+                    ? eagerCaches(rowStates: [kvState]) : []
+                let built = CBv2MTPCopyPrefixScope.$fillLayers.withValue(pairFill) {
+                    targetProvider.cbv2BuildMTPCopyVerifyPrefix(
+                        requestID: verify.rows[0].id,
+                        tokens: nextTokens,
+                        expectedPosition: expectedPosition,
+                        detachedEvaluation: detachedEvaluation,
+                        sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
+                        after: verify.targetTokens,
+                        caches: prefixCaches)
+                }
+                if let prefix = built {
                     if (try? requireNativeWork()) != nil {
                         if let handle = retainNativeWork(
                             prefix.evaluationRoots, owners: [prefix])

@@ -1,0 +1,307 @@
+// Copyright © 2026 Eigen Labs / Darkbloom.
+//
+// The sparse block of two adjacent verify windows in one front and one tail.
+//
+// In gunjoh001's pair of copied windows (27e16b69) the DeltaNet inputs of both
+// are one launch of eight rows, the experts two launches of four. Here the
+// kernels the four-row windows use take the eight rows of both: their bands put
+// the readers of one expert beside each other whatever their window. No expert
+// is de-duplicated and nothing is sorted: each row keeps its own products,
+// roundings and order of additions. Nothing but the launches changes: the pair
+// loop, both windows' states and what the second window may not do stay as they
+// are.
+//
+// The launches are compared at load with two four-row launches of the routes in
+// use, every output, on real banks; a difference or an error keeps two
+// launches. `DARKBLOOM_QWEN4_MTP_PAIR_EXPERTS=0` keeps them too.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+enum Qwen4ExpPairExperts {
+    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_EXPERTS")
+    /// What serving takes now, always within what passed at load. A lab process
+    /// may change it between requests.
+    nonisolated(unsafe) static var live = enabled
+    /// Joint blocks built (the lab's proof that the switch acts).
+    nonisolated(unsafe) static var served = 0
+
+    /// One window's input of its sparse block, handed out by
+    /// `Qwen4ExpDecoderLayer.cbv2ForwardDeferred` instead of the block's result.
+    final class Held {
+        var rows: MLXArray?
+    }
+
+    typealias Launch = MLXFast.MLXFastKernel.Launch
+    typealias Packed = Qwen4ExpMoEDecodeFolds.Packed
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var selected: (stream: StreamOrDevice, front: Launch, tail: Launch)?
+
+    private static func current() -> (front: Launch, tail: Launch)? {
+        guard live, let found = lock.withLock({ selected }), found.stream == .default
+        else { return nil }
+        return (found.front, found.tail)
+    }
+    static var isServed: Bool { current() != nil }
+
+    private struct ExpertBanks {
+        let gate: Packed
+        let up: Packed
+        let gateLogit: Packed
+        let down: Packed
+        let routed: (gateUp: Packed, down: Packed)
+
+        init?(_ block: Qwen35SparseMoeBlock) {
+            typealias Folds = Qwen4ExpMoEDecodeFolds
+            guard block.numExperts == 256, block.topK == 8, block.normTopkProb,
+                let gate = Folds.qmvPacking(block.sharedExpert.gateProj, rows: 4),
+                let up = Folds.qmvPacking(block.sharedExpert.upProj, rows: 4),
+                let gateLogit = Folds.qmvPacking(block.sharedExpertGate, rows: 4),
+                let down = Folds.qmvPacking(block.sharedExpert.downProj, rows: 4),
+                let banks = block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([4, 8], dtype: .uint32))
+            else { return nil }
+            let shapes: Bool =
+                gate.weight.shape == [512, 512] && up.weight.shape == [512, 512]
+                && gateLogit.weight.shape == [1, 512] && down.weight.shape == [2048, 128]
+            let groups: Bool =
+                gate.groupSize == 128 && up.groupSize == 128 && gateLogit.groupSize == 64
+                && down.groupSize == 128
+            let bits: Bool =
+                gate.bits == 8 && up.bits == 8 && gateLogit.bits == 8 && down.bits == 8
+            let routed: Bool =
+                banks.gateUp.bits == 4 && banks.gateUp.groupSize == 64
+                && banks.gateUp.weight.shape == [256, 1024, 256]
+                && banks.down.bits == 4 && banks.down.groupSize == 64
+                && banks.down.weight.shape == [256, 2048, 64]
+            guard shapes, groups, bits, routed else { return nil }
+            self.gate = gate
+            self.up = up
+            self.gateLogit = gateLogit
+            self.down = down
+            self.routed = (banks.gateUp, banks.down)
+        }
+    }
+
+    private static func front(
+        _ launch: Launch, _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
+        _ logits: (MLXArray, MLXArray)
+    ) -> [MLXArray]? {
+        guard first.shape == [1, 4, 2048], second.shape == [1, 4, 2048],
+            first.dtype == .bfloat16, second.dtype == .bfloat16,
+            logits.0.size == 4 * 256, logits.1.size == 4 * 256,
+            logits.0.dtype == .bfloat16, logits.1.dtype == .bfloat16
+        else { return nil }
+        let weights = [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp]
+        var inputs = [first, second]
+        for q in weights { inputs += [q.weight, q.scales, q.biases] }
+        inputs += [logits.0.reshaped(4, 256), logits.1.reshaped(4, 256)]
+        let out = launch(inputs)
+        return out.count == 5 ? out : nil
+    }
+
+    private static func tail(
+        _ launch: Launch, _ banks: ExpertBanks, _ front: [MLXArray]
+    ) -> (MLXArray, MLXArray)? {
+        let out = launch([
+            front[0], banks.down.weight, banks.down.scales, banks.down.biases, front[2], front[3],
+            banks.routed.down.weight, banks.routed.down.scales, banks.routed.down.biases,
+            front[4], front[1],
+        ])
+        return out.count == 2 ? (out[0], out[1]) : nil
+    }
+
+    /// Each window's router launch, then one front and one tail over eight
+    /// rows. Nil: the block runs once a window.
+    static func experts(
+        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard let found = current(), let banks = ExpertBanks(block),
+            let logitsA = Qwen4ExpRouterGEMV.apply(block.gate, first),
+            let logitsB = Qwen4ExpRouterGEMV.apply(block.gate, second),
+            let products = front(found.front, banks, first, second, (logitsA, logitsB))
+        else { return nil }
+        return tail(found.tail, banks, products)
+    }
+
+    // MARK: - Load-time comparison
+
+    /// Real banks of the first, a middle and the last layer, three input
+    /// scales, all five front outputs and the block's result, tied router
+    /// scores, experts shared by all eight rows and the contraction case; then
+    /// the compiled trace the layers replay against the block alone.
+    static func prepare(_ model: Qwen4ExpTextModelInner) {
+        lock.withLock { selected = nil }
+        guard Qwen4ExpCopyPrefix.adjacentLayers > 0, enabled,
+            Device.defaultDevice().deviceType == .gpu, Qwen4ExpAffineQMV.isEnabled()
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        let layers = spread(model.layers)
+        if let pair = attempt({ try expertLaunches(layers.map(\.mlp)) }) {
+            lock.withLock { selected = (.default, pair.front, pair.tail) }
+            let same = attempt { try replayMatches(layers) ? true : nil }
+            if same != true { lock.withLock { selected = nil } }
+        }
+        served = 0
+        let ok = lock.withLock { selected != nil }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let message =
+            "[qwen4-pair-experts] load-time self-check: "
+            + "\(ok ? "bit-exact" : "kept two launches"), \(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
+    }
+
+    private static func attempt<T>(_ body: () throws -> T?) -> T? {
+        let result = try? withError { error -> T? in
+            let value = try body()
+            try error.check()
+            return value
+        }
+        return result ?? nil
+    }
+
+    private static func spread<T>(_ items: [T]) -> [T] {
+        guard items.count > 2 else { return items }
+        return [items[0], items[items.count / 2], items[items.count - 1]]
+    }
+
+    private static func half(_ x: MLXArray, _ window: Int) -> MLXArray {
+        contiguous(x[0..., (window * 4) ..< (window * 4 + 4), 0...])
+    }
+
+    private static func expertLaunches(_ blocks: [Qwen35SparseMoeBlock]) throws
+        -> (front: Launch, tail: Launch)?
+    {
+        guard blocks.count == 3, let frontLaunch = Qwen4ExpExpertFront.pairedWindowsLaunch(),
+            let tailLaunch = Qwen4ExpExpertTail.pairedWindowsLaunch()
+        else { return nil }
+        for (i, block) in blocks.enumerated() {
+            guard let banks = ExpertBanks(block) else { return nil }
+            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                let key = MLXRandom.key(UInt64(0x5041_4500 + 8 * i + j))
+                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
+                else { return nil }
+                var routes = [(la, lb)]
+                if i == 0, j == 0 { routes += syntheticLogits() }
+                for logits in routes {
+                    guard try matches(frontLaunch, tailLaunch, banks, a, b, logits) else { return nil }
+                }
+            }
+        }
+        guard try Qwen4ExpExpertFront.pairedContractionMatches(frontLaunch) else { return nil }
+        return (frontLaunch, tailLaunch)
+    }
+
+    /// Scores of eight rows: tied, and four experts shared by every row at
+    /// changing ranks beside four of its own.
+    private static func syntheticLogits() -> [(MLXArray, MLXArray)] {
+        var ties = [Float](repeating: 0, count: 4 * 256)
+        ties[0] = 0.001
+        var shared = [Float](repeating: 0, count: 8 * 256)
+        for t in 0 ..< 8 {
+            for slot in 0 ..< 8 {
+                let expert = slot < 4 ? [0, 255, 1, 254][slot] : 8 * t + slot
+                shared[t * 256 + expert] = 4 + Float((slot + 3 * t) % 8) * 0.5
+            }
+        }
+        let tie = MLXArray(ties).reshaped(1, 4, 256).asType(.bfloat16)
+        let both = MLXArray(shared).reshaped(1, 8, 256).asType(.bfloat16)
+        return [(tie, tie), (half(both, 0), half(both, 1))]
+    }
+
+    /// One case against the four-row front and tail in use, every output.
+    private static func matches(
+        _ frontLaunch: Launch, _ tailLaunch: Launch, _ banks: ExpertBanks,
+        _ a: MLXArray, _ b: MLXArray, _ logits: (MLXArray, MLXArray)
+    ) throws -> Bool {
+        guard let joint = front(frontLaunch, banks, a, b, logits),
+            let combined = tail(tailLaunch, banks, joint)
+        else { return false }
+        var fronts = [Qwen4ExpExpertFront.Output]()
+        var tails = [MLXArray]()
+        for (x, scores) in [(a, logits.0), (b, logits.1)] {
+            let problem = Qwen4ExpExpertFront(
+                gate: banks.gate, up: banks.up, gateLogit: banks.gateLogit,
+                routed: banks.routed.gateUp, logits: scores.reshaped(1, 4, 256), adjacent: true)
+            guard let one = problem.run(problem.method(for: x), x) else { return false }
+            let alone = Qwen4ExpExpertTail(shared: banks.down, routed: banks.routed.down, rows: 4)
+            guard
+                let y = alone.apply(one.swiglu, front: one)
+                    ?? Qwen4ExpAffineQMV.tryMoETail(
+                        sharedX: one.swiglu, shared: banks.down, routedX: one.routed,
+                        indices: one.ids, routed: banks.routed.down, scores: one.scores,
+                        gate: one.gateLogit, rows: 4, topK: 8, rowsAdjacent: true)
+            else { return false }
+            fronts.append(one)
+            tails.append(y.reshaped(1, 4, 2048))
+        }
+        let (p, q) = (fronts[0], fronts[1])
+        let reference = [
+            concatenated([p.swiglu, q.swiglu], axis: 1),
+            concatenated([p.gateLogit, q.gateLogit], axis: 1),
+            concatenated([p.routed, q.routed], axis: 0),
+            concatenated([p.ids, q.ids], axis: 0),
+            concatenated([p.scores, q.scores], axis: 0),
+        ]
+        return try Qwen4ExpExpertFront.matches(
+            reference + tails, joint + [combined.0, combined.1])
+    }
+
+    private static func replayMatches(_ layers: [Qwen4ExpDecoderLayer]) throws -> Bool {
+        for (i, layer) in layers.enumerated() {
+            for j in 0 ..< 2 {  // the second call replays the trace
+                let key = MLXRandom.key(UInt64(0x5041_5200 + 8 * i + j))
+                let x = MLXRandom.normal([1, 8, 2048], key: key).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let joint = layer.pairedExperts.run(layer.mlp, a, b),
+                    try Qwen4ExpExpertFront.matches(
+                        [layer.mlp(a), layer.mlp(b)], [joint.0, joint.1])
+                else { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// A layer's sparse block over two windows, replayed as one compiled trace
+/// like the one-window block (`Qwen35SparseMoeBlock.qwen4CompiledDecode`), with
+/// that trace's conditions. The trace holds the checkpoint banks as constants.
+final class Qwen4ExpPairedBlock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var compiled: (@Sendable ([MLXArray]) -> [MLXArray])?
+
+    /// Nil where the joint launches are not selected or decline.
+    func run(
+        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard Qwen4ExpPairExperts.isServed, Qwen4ExpCompiledMoE.isEnabled,
+            Qwen4ExpFusions.isEnabled, SwitchGLUSortScope.minimumAssignments == nil,
+            !CBv2ForwardShapeObservation.isActive, first.shape == [1, 4, 2048],
+            second.shape == first.shape, first.dtype == .bfloat16, second.dtype == .bfloat16
+        else { return nil }
+        let out = trace(block)([first, second])
+        guard out.count == 2 else { return nil }
+        Qwen4ExpPairExperts.served += 1
+        return (out[0], out[1])
+    }
+
+    private func trace(_ block: Qwen35SparseMoeBlock) -> @Sendable ([MLXArray]) -> [MLXArray] {
+        lock.withLock {
+            if let compiled { return compiled }
+            // The layer owns both the block and this trace.
+            nonisolated(unsafe) let body = compile(inputs: [], outputs: []) {
+                [unowned block] (args: [MLXArray]) -> [MLXArray] in
+                Qwen4ExpPairExperts.experts(block, args[0], args[1]).map { [$0.0, $0.1] } ?? []
+            }
+            let run: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }
+            compiled = run
+            return run
+        }
+    }
+}

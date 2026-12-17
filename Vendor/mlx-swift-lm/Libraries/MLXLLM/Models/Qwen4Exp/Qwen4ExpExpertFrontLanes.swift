@@ -121,6 +121,40 @@ extension Qwen4ExpExpertFront {
             outputShapes: shapes, outputDTypes: types)
     }
 
+    /// The one-group front over two windows of four rows: eight rows side by
+    /// side in the same bands, so that the readers of one expert run beside
+    /// each other across both windows. Only the row's input and logits pointers
+    /// know the two windows. Inputs `x, x2`, the banks, `logits, logits2`;
+    /// outputs as `lanes` gives them for eight rows.
+    static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        let row = "const device T* x_row = x + int(b_idx) * K_SIZE;"
+        let select = "const device T* in = logits + size_t(b_idx) * 256;"
+        guard lanesEnabled, bandFolded, oneGroup,
+            oneGroupSource.components(separatedBy: row).count == 2,
+            lanesRouteSource.components(separatedBy: select).count == 2
+        else { return nil }
+        let route = lanesRouteSource.replacingOccurrences(
+            of: select,
+            with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
+        let text = oneGroupSource
+            .replacingOccurrences(
+                of: row, with: "const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;")
+            .replacingOccurrences(of: "/*EXPERT*/", with: route)
+        guard !text.contains("/*") else { return nil }  // a placeholder this does not know
+        let names = ["x", "x2"] + lanesInputs.dropFirst() + ["logits", "logits2"]
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_windows", inputNames: names,
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"], source: text,
+            header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", band), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, 8, 256 + 1 + 8 * 256), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512], [8, 8], [8, 8]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+    }
+
     /// `contractionMatches` for these kernels: the bank where a different
     /// contraction in the row loops would change the result. Eight equal
     /// synthetic experts, so that the routing form can select them.
@@ -158,6 +192,52 @@ extension Qwen4ExpExpertFront {
         let got = lanes(x, g, u, l, r, select: select, routes: !routeOnce)
         guard got.count >= 3 else { return false }
         return try matches([ref.swiglu, ref.gateLogit, ref.routed], Array(got.prefix(3)))
+    }
+
+    /// `lanesContractionMatches` for the launch over two windows: its eight
+    /// rows against two four-row launches of the one-group front.
+    static func pairedContractionMatches(_ launch: MLXFast.MLXFastKernel.Launch) throws -> Bool {
+        var values = [Float](repeating: 0, count: 8 * 2048)
+        var scores = [Float](repeating: 0, count: 8 * 256)
+        for t in 0 ..< 8 {
+            let i = t * 2048 + (t % 2) * 2
+            values[i] = 1
+            values[i + 1] = 0x1p-23
+            for k in 0 ..< 8 { scores[t * 256 + k] = 4 + Float(k) * 0.5 }
+        }
+        let x = MLXArray(values).reshaped(2, 4, 2048).asType(.bfloat16)
+        let logits = MLXArray(scores).reshaped(2, 4, 256).asType(.bfloat16)
+        func bank(_ shape: [Int], _ pattern: MLXArray, _ bits: Int, _ gs: Int) -> Packed {
+            let groups = Array(shape.dropLast()) + [2048 / gs]
+            return (
+                MLXArray.full(shape, values: pattern, dtype: .uint32),
+                MLXArray.full(groups, values: MLXArray(Float(1.5)), dtype: .bfloat16),
+                MLXArray.full(groups, values: MLXArray(Float(-1.5)), dtype: .bfloat16), bits, gs
+            )
+        }
+        let g = bank([512, 512], MLXArray(UInt32(0x0202_0101)), 8, 128)
+        let u = bank([512, 512], MLXArray(UInt32(0x0101_0202)), 8, 128)
+        let l = bank([1, 512], MLXArray(UInt32(0x0101_0101)), 8, 64)
+        let pattern = (0 ..< 1024).map { UInt32($0 < 512 ? 0x2211_2211 : 0x1122_1122) }
+        let r = bank([8, 1024, 256], MLXArray(pattern).reshaped(1, 1024, 1), 4, 64)
+        let window = { (a: MLXArray, i: Int) in contiguous(a[i ..< i + 1]) }
+        var reference = [[MLXArray]]()
+        for i in 0 ..< 2 {
+            let select = window(logits, i).reshaped(4, 256)
+            let one = lanes(window(x, i), g, u, l, r, select: select, routes: true)
+            guard one.count == 5 else { return false }
+            reference.append(one)
+        }
+        var inputs = [window(x, 0), window(x, 1)]
+        for q in [g, u, l, r] { inputs += [q.weight, q.scales, q.biases] }
+        inputs += [window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)]
+        let got = launch(inputs)
+        guard got.count == 5 else { return false }
+        let axes = [1, 1, 0, 0, 0]
+        let joined = axes.enumerated().map { i, axis in
+            concatenated([reference[0][i], reference[1][i]], axis: axis)
+        }
+        return try matches(joined, got)
     }
 
     private static let lanesInputs = [
