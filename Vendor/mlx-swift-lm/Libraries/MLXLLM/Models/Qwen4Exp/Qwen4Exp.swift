@@ -4315,7 +4315,7 @@ final class Qwen4ExpTextModelInner: Module {
         }
         // The last `pairLeadLate` layers wait for the next round (`finishPairLead`);
         // recurrent ones only, else none waits.
-        let late = Qwen4ExpCopyPrefix.pairLeadLate
+        let late = Qwen4ExpCopyPrefix.pairLeadLateLayers(total: total)
         let count =
             late > 0 && late < total && layers[(total - late) ..< total].allSatisfy({ $0.isLinear })
             ? total - late : total
@@ -4676,7 +4676,7 @@ final class Qwen4ExpTextModelInner: Module {
                 else { return nil }
             }
         }
-        let late = Qwen4ExpCopyPrefix.pairLeadLate
+        let late = Qwen4ExpCopyPrefix.pairLeadLateLayers(total: total)
         let count =
             late > 0 && late < total && layers[(total - late) ..< total].allSatisfy({ $0.isLinear })
             ? total - late : total
@@ -6559,11 +6559,41 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 2) }
+        else {
+            // One layer in the gap after the long round, the deep lead's late
+            // layers in the gap after the short one, the rest beside.
+            let late = pairLeadLateDeep ?? 1
+            return max(0, pairLeadLayers - 1 - (pairLeadLayers > recurrentOnlyLayers ? late : 1))
+        }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()
     static var pairLeadBeside: Bool { pairLeadBesideLayers > 0 }
+
+    /// The deep lead's late layers: how many of its last layers wait for the
+    /// short round's result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE_DEEP`, 1 to 3;
+    /// default 2, was 1). The gap after the short round holds the host's
+    /// finalize and the build of the next long round, so a second layer
+    /// parked there leaves the long round one lead layer shorter. Order of
+    /// submission only. Nil (the fixed `pairLeadLate` applies to every lead)
+    /// when `..._PAIR_LEAD_LATE` or `..._PAIR_LEAD_BESIDE` is set. A shallow
+    /// lead (`recurrentOnlyLayers`) keeps `pairLeadLate`.
+    static let pairLeadLateDeep: Int? = {
+        let env = Qwen4ExpEnvironment.snapshot
+        guard env["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE"] == nil,
+            env["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"] == nil,
+            pairLeadLayers > recurrentOnlyLayers + 3
+        else { return nil }
+        guard let raw = env["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE_DEEP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return 2 }
+        guard let count = Int(raw), (1 ... 3).contains(count) else { return 1 }
+        return count
+    }()
+    static func pairLeadLateLayers(total: Int) -> Int {
+        guard total > recurrentOnlyLayers, let deep = pairLeadLateDeep else { return pairLeadLate }
+        return deep
+    }
 
     /// Woven lead (`CBv2MTPCopyPrefixScope.pairLeadWeave`): the round's layer
     /// after which the lead's layer 0 is built
