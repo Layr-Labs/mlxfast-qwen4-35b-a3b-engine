@@ -122,6 +122,14 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // The plane head (V3) against the full 6-bit head: the candidate won all 117 of
+        // 117 M5 Max loads (ratios 0.73 to 0.84, research5/load-choices.md), so no trial
+        // decides it at load. The comparison of winners and flags against the full head
+        // still comes first, and a width that fails it keeps the full head. Drop with
+        // `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS=0`.
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,
@@ -144,6 +152,19 @@ enum Qwen4ExpKernelChoice {
         "expert front words vs deduplicated rows=3": false,
         "expert front shuffled vs deduplicated rows=3": false,
         "expert front deduplicated vs folded rows=4": false,
+        // The balanced tail is for the eight rows of a pair. Forced on for one
+        // window too, drafted text was 0.2 to 0.3 % slower (spariev, dd7e51a1);
+        // a short trial at load took it or not from start to start.
+        "expert tail balanced4 vs parallelR2 rows=2": false,
+        "expert tail balanced4 vs parallelR2 rows=3": false,
+        "expert tail balanced4 vs parallelR2 rows=4": false,
+        // One launch for both windows' routers; its bits are still compared.
+        "pair router two inputs": true,
+        // The joint mixers of a pair lost this trial on several M5 Max machines,
+        // and the attention mixer's form, forced on, made copied text about 1 %
+        // slower (spariev, 3c6a9d5a). A start that took them by chance would pay.
+        "HC window pair rows=8": false,
+        "HC upmix pair rows=8": false,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
