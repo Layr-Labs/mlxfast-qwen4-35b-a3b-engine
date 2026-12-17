@@ -152,15 +152,20 @@ extension EngineLoopV2 {
         let penaltyDrafts: MLXArray? =
             penaltyOutputs != nil && columns.count > 1
             ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
-        let verifyParams = rows.map(\.rec.request.sampling)
-        let verifyIDs = rows.map(\.rec.id)
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
             ? sampler as? any CBv2FreeSpanSampler : nil
+        let verifyParams: [CBv2SamplingParams] =
+            useTargetPrefix ? rows.map(\.rec.request.sampling) : []
+        let verifyIDs: [CBv2RequestID] =
+            useTargetPrefix || spanSampler != nil
+            ? rows.map(\.rec.id) : []
         // Per-request output-step index of window position 0: the seed token
         // (already confirmed output) was drawn at index base-1, so position j
         // of the window is output index base + j.
-        let verifyStepBases = rows.map(\.rec.generatedTokenCount)
+        let verifyStepBases: [Int] =
+            useTargetPrefix || logitDiagnostic != nil
+            ? rows.map(\.rec.generatedTokenCount) : []
         // Typical acceptance rides the target-prefix path only: an all-greedy
         // batch keeps the argmax packet, and rounds without drafts have no
         // position to decide.
