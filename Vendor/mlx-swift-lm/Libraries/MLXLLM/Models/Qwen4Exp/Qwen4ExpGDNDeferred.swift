@@ -26,6 +26,13 @@ import MLXLMCommon
 import MLXNN
 
 enum Qwen4ExpGDNDeferred {
+    static let pricedReplay =
+        Qwen4ExpLayerSubmission.enabled()
+        && Qwen4ExpEnvironment.snapshot[Qwen4ExpLayerSubmission.everyFlag] == nil
+        && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
+        && Qwen4ExpDecodeProfile.dumpDirectory == nil && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        && Qwen4ExpStageRepeat.spec == nil && !Qwen4ExpMTPDraftProfile.enabled
+
     static let envFlag = "DARKBLOOM_QWEN4_GDN_DEFERRED_STATE"
     static let enabledByEnvironment: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
@@ -57,13 +64,13 @@ enum Qwen4ExpGDNDeferred {
     }
 
     fileprivate static func options(hk: Int, hv: Int, channels: Int, steps: Int)
-        -> (replay: Bool, packed: Set<Int>)
+        -> (replay: Bool, packed: Set<Int>, matched: Bool)
     {
         let key = ReplayKey(hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         return lock.withLock {
-            guard let selection, selection.key == key else { return (false, []) }
-            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
+            guard let selection, selection.key == key else { return (false, [], false) }
+            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [], true)
         }
     }
 
@@ -81,6 +88,8 @@ enum Qwen4ExpGDNDeferred {
     /// One mode for every recurrent layer of a verify transaction.
     static func active(positions: Int) -> Bool {
         enabledByEnvironment && verified && positions >= 2 && positions <= 16
+            && Qwen4ExpGDNStackedVerify.isEnabled() && Qwen4ExpGDNFusedStep.isVerifyEnabled
+            && Qwen4ExpFusions.isEnabled
     }
 
     // MARK: kernels
@@ -581,6 +590,12 @@ enum Qwen4ExpGDNDeferred {
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
+        foldOutputs(base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads)[0]
+    }
+
+    fileprivate static func foldOutputs(
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+    ) -> [MLXArray] {
         let rps = foldRPS
         let k = foldVecEnabled ? foldVecKernel : foldKernel
         let launch = cachedFoldLaunch(
@@ -597,7 +612,7 @@ enum Qwen4ExpGDNDeferred {
                 outputShapes: [[1, valueHeads, 128, 128]],
                 outputDTypes: [.float32])
         }
-        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
+        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])
     }
 
     // MARK: staging
@@ -625,13 +640,14 @@ enum Qwen4ExpGDNDeferred {
                 CBv2RecurrentLayerState(
                     conv: convStack[(keep - 1) ..< keep], ssm: ssmStack[(keep - 1) ..< keep])
             })
+        if pricedReplay { evaluation.noteDirectReplayLayer() }
     }
 
     // MARK: load-time self-check
 
     // Compare every element as an integer word. Schedule the predicates
     // together so a probe needs one GPU wait instead of one per array.
-    private static func bitEqual(_ lhs: [MLXArray], _ rhs: [MLXArray]) -> Bool {
+    static func bitEqual(_ lhs: [MLXArray], _ rhs: [MLXArray]) -> Bool {
         guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
         return (try? withError { error -> Bool in
             var checks = [MLXArray]()
@@ -641,6 +657,7 @@ enum Qwen4ExpGDNDeferred {
                 checks.append(arrayEqual(x.view(dtype: word), y.view(dtype: word)))
             }
             try error.check()
+            guard checks.allSatisfy({ $0.dtype == .bool && $0.size == 1 }) else { return false }
             try checkedEval(checks)
             return checks.allSatisfy { $0.item(Bool.self) }
         }) ?? false
@@ -918,6 +935,7 @@ extension Qwen35GatedDeltaNet {
         _ inputs: MLXArray, modelLayerIndex: Int,
         recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray? {
+        guard inputs.ndim == 3 else { return nil }
         let B = inputs.dim(0)
         let S = inputs.dim(1)
         guard B == 1, recurrentState.count == 1, Qwen4ExpGDNDeferred.active(positions: S),
@@ -926,53 +944,34 @@ extension Qwen35GatedDeltaNet {
             case .sigmoid = norm.gateActivation, conv1d.bias == nil,
             !(inProjQKV is HadamardQuantizedLinear)
         else { return nil }
-        let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
-            self.projectInputs($0, B: B, S: S).qkv
-        }
-        let (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
         let state = recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
         let convState =
             state?.conv
             ?? MLXArray.zeros([1, convKernelSize - 1, convDim], dtype: inputs.dtype)
         let ssmState =
             state?.ssm ?? MLXArray.zeros([1, numVHeads, headVDim, headKDim], dtype: .float32)
-        let qScale = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k
         let vec = Qwen4ExpGDNVecState.scope
         let options = vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
-            : (replay: false, packed: Set<Int>())
+            : (replay: false, packed: Set<Int>(), matched: false)
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
-        var fused: Qwen4ExpGDNDeferred.Step?
-        if let pending = candidate {
-            func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
-                Qwen4ExpGDNDeferred.stepWithPrevReplay(
-                    qkv: qkv, z: z, a: a, b: b, convState: convState,
-                    convWeight: conv1d.weight, baseSSM: pending.base,
-                    prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
-                    aLog: aLog, dtBias: dtBias, qScale: qScale,
-                    normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed)
-            }
-            if options.packed.contains(pending.keep) { fused = replay(true) }
-            if fused == nil { fused = replay(false) }
+        let fused: Qwen4ExpGDNVerifyTrace.Result
+        let pending: CBv2RecurrentLayerState.PendingReplay?
+        if candidate == nil, options.matched, let trace = Qwen4ExpVerifyTile8.window?.gdn,
+            let result = trace.apply(self, inputs, convState, ssmState,
+                vec: vec, packed: options.packed.contains(0))
+        {
+            fused = result
+            pending = nil
+        } else {
+            guard let result = qwen4DeferredBlock(
+                inputs, convState, ssmState, vec: vec, packed: options.packed, candidate: candidate)
+            else { return nil }
+            (fused, pending) = result
         }
-        // A replay guard miss must use the committed lazy fold for both step and commit.
-        let pending = fused == nil ? nil : candidate
-        if fused == nil {
-            func ordinary(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
-                Qwen4ExpGDNDeferred.step(
-                    qkv: qkv, z: z, a: a, b: b, convState: convState,
-                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
-                    qScale: qScale, normWeight: norm.weight, eps: norm.eps,
-                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
-            }
-            if options.packed.contains(0) { fused = ordinary(true) }
-            if fused == nil { fused = ordinary(false) }
-        }
-        guard let fused else { return nil }
-        let convStack = fused.convStack.reshaped(S, convKernelSize - 1, convDim)
+        let convStack = fused.convStack
         let tape = fused.tape
         let tapeGB = fused.tapeGB
         let carried = pending != nil && tape.dim(1) > S
@@ -1031,10 +1030,57 @@ extension Qwen35GatedDeltaNet {
                         conv: convStack[(keep - 1) ..< keep],
                         ssm: nextSSM, pendingReplay: nextReplay)
                 })
+            if Qwen4ExpGDNDeferred.pricedReplay { recurrentState[0].noteDirectReplayLayer() }
         } catch {
             preconditionFailure(
                 "Qwen4 deferred GDN replay stage failed at layer \(modelLayerIndex): \(error)")
         }
+        return fused.branch
+    }
+
+    // Uncompiled serving path and qualification reference. Only this path
+    // consumes a pending prefix. Staging and ownership remain in the caller.
+    fileprivate func qwen4DeferredBlock(
+        _ inputs: MLXArray, _ convState: MLXArray, _ ssmState: MLXArray,
+        vec: Bool, packed: Set<Int>, candidate: CBv2RecurrentLayerState.PendingReplay?
+    ) -> (Qwen4ExpGDNVerifyTrace.Result, CBv2RecurrentLayerState.PendingReplay?)? {
+        let B = inputs.dim(0)
+        let S = inputs.dim(1)
+        let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
+            self.projectInputs($0, B: B, S: S).qkv
+        }
+        let (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k
+        var fused: Qwen4ExpGDNDeferred.Step?
+        if let pending = candidate {
+            func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
+                Qwen4ExpGDNDeferred.stepWithPrevReplay(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, baseSSM: pending.base,
+                    prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
+                    aLog: aLog, dtBias: dtBias, qScale: qScale,
+                    normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
+                    valueHeads: numVHeads, vec: vec, packed: packed)
+            }
+            if packed.contains(pending.keep) { fused = replay(true) }
+            if fused == nil { fused = replay(false) }
+        }
+        // A replay guard miss must use the committed lazy fold for both step and commit.
+        let pending = fused == nil ? nil : candidate
+        if fused == nil {
+            func ordinary(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
+                Qwen4ExpGDNDeferred.step(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    qScale: qScale, normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
+            }
+            if packed.contains(0) { fused = ordinary(true) }
+            if fused == nil { fused = ordinary(false) }
+        }
+        guard let fused else { return nil }
+        let convStack = fused.convStack.reshaped(S, convKernelSize - 1, convDim)
+        let branch: MLXArray
         // `out_proj`'s first weights, read beside the window step.
         let projectionOutInput = Qwen4ExpWeightWarm.before(
             fused.normed.reshaped(B, S, -1), .recurrentOut, weights: [outProj.weight],
@@ -1043,8 +1089,320 @@ extension Qwen35GatedDeltaNet {
             let narrow = Qwen4ExpNarrowProjection.apply(
                 outProj, projectionOutInput, role: .outProjection)
         {
-            return narrow
+            branch = narrow
+        } else {
+            branch = Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
         }
-        return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
+        return (.init(branch: branch, convStack: convStack, stateFinal: fused.stateFinal,
+            tape: fused.tape, tapeGB: fused.tapeGB), pending)
+    }
+}
+
+/// Ordinary verify graph and five-output/fold qualification after dadon's
+/// 89f94a85 (PR 103). Share the tested function across layers instead of
+/// tracing each module's weights. Prefix replay never enters this graph.
+/// Kill: DARKBLOOM_QWEN4_GDN_VERIFY_TRACE=0.
+struct Qwen4ExpGDNVerifyTrace: Sendable {
+    private typealias Tile = Qwen4ExpVerifyTile8
+    private typealias Deferred = Qwen4ExpGDNDeferred
+    private typealias Launch = MLXFast.MLXFastKernel.Launch
+    private typealias Run = @Sendable ([MLXArray]) -> [MLXArray]
+
+    struct Result {
+        let branch: MLXArray
+        let convStack: MLXArray
+        let stateFinal: MLXArray
+        let tape: MLXArray
+        let tapeGB: MLXArray
+
+        var outputs: [MLXArray] { [branch, convStack, stateFinal, tape, tapeGB] }
+    }
+
+    /// Run the already selected ordinary graph on synthetic state. The
+    /// warm-read comparison owns no request and stages no recurrent commit.
+    static func probeConsumer(
+        _ gdn: Qwen35GatedDeltaNet, _ x: MLXArray, _ conv: MLXArray, _ state: MLXArray
+    ) -> [MLXArray]? {
+        let n = x.dim(1)
+        guard gdn.hasFusedInputProjection, Deferred.active(positions: n),
+            gdn.qkNormalization == .qwen4L2, case .sigmoid = gdn.norm.gateActivation,
+            gdn.conv1d.bias == nil, gdn.numKHeads == 16, gdn.numVHeads == 32,
+            gdn.convDim == 8192, gdn.headVDim == 128, gdn.headKDim == 128
+        else { return nil }
+        let options = Deferred.options(hk: 16, hv: 32, channels: 8192, steps: n)
+        guard options.matched else { return nil }
+        return Qwen4ExpGDNVecState.$scope.withValue(true) {
+            if let trace = Tile.window?.gdn {
+                return trace.apply(gdn, x, conv, state, vec: true, packed: options.packed.contains(0))?
+                    .outputs
+            }
+            return gdn.qwen4DeferredBlock(
+                x, conv, state, vec: true, packed: options.packed, candidate: nil)?.0.outputs
+        }
+    }
+
+    // qwen4PreCheckTiles exposes the private fused allocation to a scoped
+    // probe. Its four named banks are views, including the leading QKV view
+    // already warmed beside HC. Never concatenate them into a second bank.
+    private struct Bank: @unchecked Sendable {
+        weak var leading: Linear?
+        weak var fused: QuantizedLinear?
+    }
+
+    private var banks: [ObjectIdentifier: Bank]
+    private let width: Int
+    private let packed: Bool
+    private let eps: Float
+    private let warm: Launch?
+    private let run: Run
+
+    private static var standard: Bool {
+        Qwen4ExpStageRepeat.spec == nil && !CBv2ForwardShapeObservation.isActive
+            && !Qwen4ExpDecodeProfile.evaluatingHooksArmed
+            && Qwen4ExpCompiledGDN.enabledOverride == nil
+            && Qwen4ExpGDNFusedStep.enabledOverride == nil
+            && Qwen4ExpGDNFusedStep.verifyOverride == nil
+            && Qwen4ExpGDNFusedStep.rowsOverride == nil
+            && Qwen4ExpGDNL2QK.enabledOverride == nil && Qwen4ExpGDNL2QK.gatesOverride == nil
+            && Qwen4ExpGDNGatedNorm.enabledOverride == nil
+            && GatedDeltaConvolution.enabledOverride == nil && Qwen35DecodeFusions.v2Override == nil
+            && !Qwen4ExpTileQMV.failSelfCheckForTesting
+    }
+
+    private static func affine(_ linear: Linear, k: Int, n: Int)
+        -> (MLXArray, MLXArray, MLXArray)?
+    {
+        guard let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.bias == nil, q.mode == .affine
+        else { return nil }
+        return Tile.packed(q, k: k, n: n)
+    }
+
+    private static func bind(_ gdn: Qwen35GatedDeltaNet) -> Bank? {
+        guard gdn.qkNormalization == .qwen4L2, case .sigmoid = gdn.norm.gateActivation,
+            gdn.conv1d.bias == nil, gdn.qwen4Tile, gdn.hiddenSize == 2048,
+            gdn.numKHeads == 16, gdn.numVHeads == 32, gdn.convKernelSize == 4,
+            gdn.headKDim == 128, gdn.headVDim == 128, gdn.convDim == 8192,
+            affine(gdn.inProjQKV, k: 2048, n: 8192) != nil,
+            affine(gdn.inProjZ, k: 2048, n: 4096) != nil,
+            affine(gdn.inProjB, k: 2048, n: 32) != nil,
+            affine(gdn.inProjA, k: 2048, n: 32) != nil,
+            affine(gdn.outProj, k: 4096, n: 2048) != nil
+        else { return nil }
+        let probes = Tile.Probes()
+        let check = Tile.$probes.withValue(probes) { gdn.qwen4PreCheckTiles() }
+        guard check.failed == 0, gdn.hasFusedInputProjection,
+            let bank = probes.matching(k: 2048, n: 12_352).first
+        else { return nil }
+        return Bank(leading: gdn.inProjQKV, fused: bank)
+    }
+
+    // A module update invalidates the fused bank before it can throw.
+    // Re-fusion replaces every named view. Require both the original leading
+    // view and the normal frozen/source checks, then pass all live parameters.
+    fileprivate func apply(
+        _ gdn: Qwen35GatedDeltaNet, _ x: MLXArray, _ conv: MLXArray, _ state: MLXArray,
+        vec: Bool, packed: Bool
+    ) -> Result? {
+        guard vec, packed == self.packed, Self.standard,
+            x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, width, 2048),
+            conv.dtype == .bfloat16, conv.ndim == 3, conv.shape3 == (1, 3, 8192),
+            state.dtype == .float32, state.ndim == 4, state.shape4 == (1, 32, 128, 128),
+            let bank = banks[ObjectIdentifier(gdn)], bank.leading === gdn.inProjQKV,
+            let fused = bank.fused, gdn.hasFusedInputProjection, gdn.prepareFusedInputProjection(),
+            let source = Tile.packed(fused, k: 2048, n: 12_352),
+            let out = Self.affine(gdn.outProj, k: 4096, n: 2048),
+            gdn.norm.eps.bitPattern == eps.bitPattern,
+            Qwen4ExpWeightWarm.plan(.recurrentOut, rows: width, weights: [out.0]) === warm
+        else { return nil }
+        let cw = gdn.conv1d.weight, a = gdn.aLog, dt = gdn.dtBias, nw = gdn.norm.weight
+        guard cw.dtype == .bfloat16, cw.ndim == 3, cw.shape3 == (8192, 4, 1),
+            a.dtype == .bfloat16, a.ndim == 1, a.dim(0) == 32,
+            dt.dtype == .bfloat16, dt.ndim == 1, dt.dim(0) == 32,
+            nw.dtype == .bfloat16, nw.ndim == 1, nw.dim(0) == 128
+        else { return nil }
+        guard let y = try? withError({
+            run([x, conv, state, source.0, source.1, source.2, out.0, out.1, out.2, cw, a, dt, nw])
+        }), y.count == 5,
+            y[0].dtype == .bfloat16, y[0].ndim == 3, y[0].shape3 == (1, width, 2048),
+            y[1].dtype == .bfloat16, y[1].ndim == 3, y[1].shape3 == (width, 3, 8192),
+            y[2].dtype == .float32, y[2].ndim == 4, y[2].shape4 == (1, 32, 128, 128),
+            y[3].dtype == .bfloat16, y[3].shape == [1, width, 3, 32, 128],
+            y[4].dtype == .float32, y[4].ndim == 4, y[4].shape4 == (1, width, 32, 2)
+        else { return nil }
+        return Result(branch: y[0], convStack: y[1], stateFinal: y[2], tape: y[3], tapeGB: y[4])
+    }
+
+    // MLX traces lazily on each thread. Both initial trace and retraces run
+    // inside the same model's Tile.window. The wrappers bind existing packed
+    // arrays, with no quantization, trainable state or captured layer weights.
+    private static func graph(width: Int, packed: Bool, eps: Float, warm: Launch?) -> Run {
+        compile(shapeless: false) { (args: [MLXArray]) -> [MLXArray] in
+            func project(_ x: MLXArray, at i: Int) -> MLXArray? {
+                let bank = QuantizedLinear(
+                    weight: args[i], scales: args[i + 1], biases: args[i + 2], groupSize: 64, bits: 8)
+                return Qwen4ExpAffineQMM.tryMatmul(x, bank, tile: true)
+            }
+            guard args.count == 13, let p = project(args[0], at: 3),
+                p.ndim == 3, p.shape3 == (1, width, 12_352), p.dtype == .bfloat16
+            else { return [] }
+            let qkv = p[0..., 0..., 0 ..< 8192]
+            let z = p[0..., 0..., 8192 ..< 12_288].reshaped(1, width, 32, 128)
+            let b = p[0..., 0..., 12_288 ..< 12_320]
+            let a = p[0..., 0..., 12_320 ..< 12_352]
+            let scale = Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k
+            guard let step = Deferred.step(
+                qkv: qkv, z: z, a: a, b: b, convState: args[1], convWeight: args[9],
+                ssm: args[2], aLog: args[10], dtBias: args[11], qScale: scale,
+                normWeight: args[12], eps: eps, keyHeads: 16, valueHeads: 32,
+                vec: true, packed: packed)
+            else { return [] }
+            var input = step.normed.reshaped(1, width, 4096)
+            if let warm {
+                let touch = warm([args[6], qkv])
+                guard touch.count == 1 else { return [] }
+                input = depends(input: input, dependencies: touch)
+            }
+            guard let branch = project(input, at: 6) else { return [] }
+            return [branch, step.convStack.reshaped(width, 3, 8192),
+                step.stateFinal, step.tape, step.tapeGB]
+        }
+    }
+
+    static func prepare(
+        _ layers: [Qwen4ExpDecoderLayer], windows: inout [Int: Qwen4ExpVerifyTile8.Window]
+    ) {
+        for width in windows.keys { windows[width]?.gdn = nil }
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_VERIFY_TRACE"), standard,
+            Qwen4ExpCompiledGDN.isEnabled, Qwen4ExpGDNStackedVerify.isEnabled(),
+            Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
+            Device.defaultDevice().deviceType == .gpu,
+            !Qwen4ExpTileR4.enabledBanks.contains(.inproj),
+            !Qwen4ExpTileR4.enabledBanks.contains(.outproj)
+        else { return }
+        let widths = (2 ... 4).filter {
+            $0 < Qwen4ExpAffineQMM.tokenFloor(bits: 8) && Deferred.active(positions: $0)
+                && Deferred.options(hk: 16, hv: 32, channels: 8192, steps: $0).matched
+        }
+        let gdns = layers.filter { $0.isLinear && $0.vecGDNState }.compactMap(\.linearAttn)
+        guard !widths.isEmpty, gdns.count >= 3 else { return }
+        let sample = [gdns[0], gdns[gdns.count / 2], gdns[gdns.count - 1]]
+        let eps = sample[0].norm.eps
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        var banks = [ObjectIdentifier: Bank]()
+        banks.reserveCapacity(gdns.count)
+        // Native fusion may update the model. Keep it in the model's normal
+        // error scope, separate from the optional, read-only qualification.
+        for gdn in sample { banks[ObjectIdentifier(gdn)] = bind(gdn) }
+        guard banks.count == 3 else { return }
+        // Resolve constants and actual output weights before the first trace.
+        _ = Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16)
+        Qwen4ExpGDNFusedStep.prepare(eps: eps)
+        do {
+            try checkedEval(sample.map { $0.outProj.weight })
+        } catch { return }
+
+        var winners = [Int: Self]()
+        for width in widths {
+            let options = Deferred.options(hk: 16, hv: 32, channels: 8192, steps: width)
+            guard options.matched else { continue }
+            let packed = options.packed.contains(0)
+            let warm = Qwen4ExpWeightWarm.plan(
+                .recurrentOut, rows: width, weights: [sample[0].outProj.weight])
+            let trace = Self(banks: banks, width: width, packed: packed, eps: eps, warm: warm,
+                run: graph(width: width, packed: packed, eps: eps, warm: warm))
+            var window = windows[width] ?? Tile.Window(rows: width)
+            window.gdn = trace
+            let passed = try? Qwen4ExpGDNVecState.$scope.withValue(true) {
+                try Tile.$window.withValue(window) {
+                    try withError { try trace.qualify(sample, choices: options.packed, fault: $0) }
+                }
+            }
+            if passed == true { winners[width] = trace }
+        }
+        // Do not prepare the rest of the model on a loss. Each layer has
+        // only a weak binding. Missing banks keep the original serving path.
+        guard !winners.isEmpty else { return }
+        for gdn in gdns where banks[ObjectIdentifier(gdn)] == nil {
+            banks[ObjectIdentifier(gdn)] = bind(gdn)
+        }
+        for (width, var trace) in winners {
+            trace.banks = banks
+            windows[width, default: Tile.Window(rows: width)].gdn = trace
+        }
+    }
+
+    private func qualify(_ sample: [Qwen35GatedDeltaNet], choices: Set<Int>, fault: ErrorBox)
+        throws -> Bool
+    {
+        typealias Inputs = (MLXArray, MLXArray, MLXArray)
+        var cases = [Inputs]()
+        func evaluate(_ compiled: Bool, _ i: Int) -> Result? {
+            let (raw, conv, state) = cases[i]
+            let gdn = sample[i % sample.count]
+            // Both arms read the leading view, as in the decoder. The
+            // synthetic anchor is ready, so this measures no mixer overlap.
+            let x = Qwen4ExpWeightWarm.before(
+                raw, .inProjection, weights: [gdn.inProjQKV.weight], anchor: raw)
+            if compiled {
+                return Tile.window?.gdn?.apply(
+                    gdn, x, conv, state, vec: true, packed: choices.contains(0))
+            }
+            return gdn.qwen4DeferredBlock(
+                x, conv, state, vec: true, packed: choices, candidate: nil)?.0
+        }
+
+        // Reuse the same function on distinct live banks and again on the
+        // first bank with changed inputs. Check every strict commit boundary.
+        for i in 0 ... 3 {
+            let seed = UInt64(0x4744_4E00 + 16 * width + 3 * i)
+            // The cache keys on shape and dtype. Also replay it on offset,
+            // strided inputs with those same shapes before selecting it.
+            let pad = i == 3 ? 1 : 0
+            let raw = MLXRandom.normal(
+                [1, width, 2048 + pad], key: MLXRandom.key(seed)).asType(.bfloat16)
+            let history = MLXRandom.normal(
+                [1, 3, 8192 + pad], key: MLXRandom.key(seed + 1)).asType(.bfloat16)
+            let state = MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1
+            try fault.check()
+            let x = pad == 0 ? raw : raw[0..., 0..., 1 ..< 2049]
+            let conv = pad == 0 ? history : history[0..., 0..., 1 ..< 8193]
+            try fault.check()
+            try checkedEval([x, conv, state])
+            cases.append((x, conv, state))
+            guard let reference = evaluate(false, i), let candidate = evaluate(true, i) else {
+                return false
+            }
+            try fault.check()
+            guard Deferred.bitEqual(reference.outputs, candidate.outputs) else { return false }
+            var expected = [MLXArray]()
+            var actual = [MLXArray]()
+            for keep in 1 ..< width {
+                func fold(_ result: Result) -> MLXArray? {
+                    let y = Deferred.foldOutputs(
+                        base: state, tape: result.tape, tapeGB: result.tapeGB,
+                        keep: keep, valueHeads: 32)
+                    guard y.count == 1, y[0].dtype == .float32, y[0].shape == state.shape
+                    else { return nil }
+                    return y[0]
+                }
+                guard let a = fold(reference), let b = fold(candidate) else { return false }
+                expected.append(a)
+                actual.append(b)
+            }
+            try fault.check()
+            guard Deferred.bitEqual(expected, actual) else { return false }
+        }
+        // Three independent layers per sample. Include all candidate guards,
+        // dispatch and graph construction on the actual serving entry points.
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "GDN verify trace width=\(width) packed=\(packed)", outputs: 5,
+            timeGraphConstruction: true
+        ) { compiled, i in
+            let result = evaluate(compiled, i)
+            try fault.check()
+            return result?.outputs ?? []
+        }
     }
 }

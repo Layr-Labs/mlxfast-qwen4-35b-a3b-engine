@@ -538,6 +538,16 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             }
             let (bytes, byteOverflow) = perGeneration.multipliedReportingOverflow(by: generations)
             admissionConfig.fixedBytesPerRequest = countOverflow || byteOverflow ? Int.max : bytes
+            // A copied verify can submit behind two compact, fully accepted
+            // windows only if both fit in ONE of the prepaid stack windows.
+            // Keep the entire second window available for a stacked fallback.
+            if capturedContinuationHeadroom, !ownerWideWindows, boundedDrafter == nil,
+                !countOverflow, !byteOverflow, bytes < Int.max,
+                let extra = allocationPolicy?.maximumExtraBytes
+            {
+                mtpDriver?.replayRetirementLimit = recurrent.replayRetirementLimit(
+                    window: bytes / 2, extraPerBuffer: extra)
+            }
             if boundedDrafter != nil {
                 // Keep caller-owned fixed state as well as the resolved target
                 // recurrence generations. No old-drafter behavior changes.

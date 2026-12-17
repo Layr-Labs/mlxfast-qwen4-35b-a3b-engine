@@ -214,6 +214,16 @@ public struct CBv2RecurrentStateSpec: Sendable, Equatable {
         return total
     }
 
+    /// Qwen4 compact replay per layer uses a stack, a final state and
+    /// two tapes at most. Price two such windows, including cache reuse.
+    func replayRetirementLimit(window: Int, extraPerBuffer: Int) -> Int {
+        guard window > 0, extraPerBuffer >= 0 else { return 0 }
+        let (buffers, overflow) = layers.count.multipliedReportingOverflow(by: 8)
+        let (padding, tooLarge) = buffers.multipliedReportingOverflow(by: extraPerBuffer)
+        guard !overflow, !tooLarge, padding < window else { return 0 }
+        return window - padding
+    }
+
     public var modelLayerIndices: [Int] { layers.map(\.modelLayerIndex) }
 
     private static func byteCount(shape: [Int], dtype: DType) throws -> Int {
@@ -347,7 +357,9 @@ public final class CBv2RecurrentRequestState {
         let (retainedTotal, retainedOverflow) = total.addingReportingOverflow(
             committedTransitionRetainedByteCount)
         if retainedOverflow { return Int.max }
-        total = retainedTotal
+        // The retiring state and the accepted window still own their
+        // pre-commit outputs. Charge those once, plus any new successor.
+        total = retiringReplay?.combinedBytes ?? retainedTotal
         for generation in pending {
             let generationBytes: Int
             if let replay = generation.prefixReplay {
@@ -382,6 +394,39 @@ public final class CBv2RecurrentRequestState {
         /// exclusive with `capturedPositions`; `layers` contains its final
         /// full-window states.
         let prefixReplay: [Int: CBv2RecurrentPrefixReplayStage]?
+        let directReplay: Bool
+    }
+
+    // After akki-rock05's 6ec6e613. Only the synchronous copied-verify
+    // scope may keep the preceding compact generation through the forward.
+    // No replay closures, snapshots or extra evaluations enter this slot.
+    private static let overlapsReplayRelease =
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_REPLAY_RETIREMENT"] != "0"
+    private struct RetiringReplay {
+        let layers: [Int: CBv2RecurrentLayerState]
+        let roots: [MLXArray]
+        let evaluationRoots: [[MLXArray]]
+        let combinedBytes: Int
+    }
+    private var retiringReplay: RetiringReplay?
+    private var armedReplay: (generation: UInt64, limit: Int)?
+    private var committedDirectReplay = false
+
+    public var holdsReleasedArrays: Bool { retiringReplay != nil }
+
+    public func releaseHeldArrays() { retiringReplay = nil }
+
+    func armReplayRetirement(limit: Int) {
+        guard CBv2MTPGapReorder.enabled, Self.overlapsReplayRelease, limit > 0, limit < Int.max, committedDirectReplay,
+            !bindingOpen, !isReleased, pending.count == 1,
+            let next = pending.first, next.directReplay, retiringReplay == nil
+        else { return }
+        armedReplay = (next.id, limit)
+    }
+
+    func finishReplayRetirement() {
+        armedReplay = nil
+        retiringReplay = nil
     }
 
     private var committed: [Int: CBv2RecurrentLayerState] = [:]
@@ -397,17 +442,6 @@ public final class CBv2RecurrentRequestState {
     private var nextGeneration: UInt64 = 0
     private var bindingOpen = false
     public private(set) var isReleased = false
-
-    /// What verify-window commits dropped while `CBv2MTPGapReorder` is on:
-    /// freeing it is host work that no launch waits for, so the engine frees
-    /// it after its step submitted (`releaseHeldArrays`). Never read.
-    private var held: [Any] = []
-    public var holdsReleasedArrays: Bool { !held.isEmpty }
-
-    fileprivate func hold(_ object: Any) { held.append(object) }
-
-    /// Frees what commits dropped since the last call.
-    public func releaseHeldArrays() { held.removeAll(keepingCapacity: true) }
 
     public init(spec: CBv2RecurrentStateSpec) throws {
         self.spec = spec
@@ -513,7 +547,8 @@ public final class CBv2RecurrentRequestState {
     fileprivate func evaluate(
         generation: UInt64, layers: [Int: CBv2RecurrentLayerState],
         capturedPositions: Int?,
-        prefixReplay: [Int: CBv2RecurrentPrefixReplayStage]?
+        prefixReplay: [Int: CBv2RecurrentPrefixReplayStage]?,
+        directReplay: Bool = false
     ) throws {
         guard bindingOpen, !isReleased else {
             throw CBv2RecurrentStateError.lifecycleViolation("evaluate without an active binding")
@@ -525,7 +560,8 @@ public final class CBv2RecurrentRequestState {
         pending.append(
             Generation(
                 id: generation, layers: layers,
-                capturedPositions: capturedPositions, prefixReplay: prefixReplay))
+                capturedPositions: capturedPositions, prefixReplay: prefixReplay,
+                directReplay: directReplay))
         bindingOpen = false
     }
 
@@ -538,18 +574,12 @@ public final class CBv2RecurrentRequestState {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "recurrent commits must follow evaluation order")
         }
-        let holds =
-            CBv2MTPGapReorder.enabled
-            && (first.capturedPositions != nil || first.prefixReplay != nil)
-        if holds {
-            hold(first)
-            hold(committed)
-        }
         func clearOlderTransitionRetention() {
+            armedReplay = nil
+            committedDirectReplay = false
             guard let retainedGeneration = committedTransitionGeneration,
                 generation > retainedGeneration
             else { return }
-            if holds { hold(committedTransitionRetainedRoots) }
             committedTransitionGeneration = nil
             committedTransitionRetainedByteCount = 0
             committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
@@ -585,8 +615,22 @@ public final class CBv2RecurrentRequestState {
                 throw CBv2RecurrentStateError.lifecycleViolation(
                     "prefix replay commit requires a valid keepPositions")
             }
-            clearOlderTransitionRetention()
             let fullAcceptance = keep == positions
+            if let armedReplay, armedReplay.generation == generation, fullAcceptance,
+                first.directReplay, committedDirectReplay
+            {
+                let combined = materializedByteCount
+                if combined <= armedReplay.limit {
+                    // Share the per-layer arrays only for this commit.
+                    // These roots include the now-unused GDN tapes.
+                    retiringReplay = RetiringReplay(
+                        layers: committed, roots: committedTransitionRetainedRoots,
+                        evaluationRoots: replay.values.map { $0.evaluationRoots },
+                        combinedBytes: combined)
+                }
+            }
+            clearOlderTransitionRetention()
+            committedDirectReplay = fullAcceptance && first.directReplay
             if fullAcceptance {
                 committed = replay.mapValues { stage in
                     stage.fullAcceptance?() ?? stage.finalState
@@ -664,11 +708,12 @@ public final class CBv2RecurrentRequestState {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "release with recurrent work still in flight")
         }
+        finishReplayRetirement()
+        committedDirectReplay = false
         committed.removeAll(keepingCapacity: false)
         committedTransitionGeneration = nil
         committedTransitionRetainedByteCount = 0
         committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
-        held.removeAll(keepingCapacity: false)
         isReleased = true
     }
 }
@@ -686,6 +731,13 @@ public final class CBv2RecurrentStateEvaluation {
     private var staged: [Int: CBv2RecurrentLayerState] = [:]
     private var stagedCapturedPositions: Int?
     private var stagedPrefixReplay: [Int: CBv2RecurrentPrefixReplayStage] = [:]
+    /// Producer opt-in for one row's materialized compact states. A full
+    /// commit must use only the declared final arrays and priced backing.
+    /// Call once after a successful stage, with at most four allocations
+    /// per layer including all backing arrays. Other producers opt out.
+    private var directReplayLayers = 0
+    package func noteDirectReplayLayer() { directReplayLayers += 1 }
+
     private var evaluated = false
     private var finalized = false
 
@@ -736,6 +788,20 @@ public final class CBv2RecurrentStateEvaluation {
         staged[modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
     }
 
+    // A compact verification can still need the ordinary stack producer
+    // for an individual layer. Scope that conversion to just this layer
+    // and width so unrelated stages keep their lifecycle checks.
+    private var stackReplay: (layer: Int, positions: Int)?
+
+    package func withStackReplay<R>(
+        layer: Int, positions: Int, _ build: () throws -> R
+    ) rethrows -> R {
+        let saved = stackReplay
+        stackReplay = (layer, positions)
+        defer { stackReplay = saved }
+        return try build()
+    }
+
     /// Stage one layer's CAPTURED per-position states for an MTP verify
     /// window: `conv`/`ssm` carry a leading position axis of length
     /// `positions` (`[S, ...]`) where index `s` is the state after consuming
@@ -748,6 +814,35 @@ public final class CBv2RecurrentStateEvaluation {
         guard positions >= 1 else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "captured stage requires at least one position")
+        }
+        if let request = stackReplay {
+            guard request.layer == modelLayerIndex, request.positions == positions,
+                positions >= 2, conv.ndim > 0, ssm.ndim > 0,
+                conv.dim(0) == positions, ssm.dim(0) == positions
+            else {
+                throw CBv2RecurrentStateError.lifecycleViolation(
+                    "captured replay fallback requires the expected layer and position axis")
+            }
+            let (bytes, overflow) = conv.nbytes.addingReportingOverflow(ssm.nbytes)
+            guard !overflow else {
+                throw CBv2RecurrentStateError.lifecycleViolation("captured replay size overflow")
+            }
+            // Both the last row and a strict prefix are views into the same
+            // two stacks. The normal committed-state charge covers one row.
+            let extra = bytes - bytes / positions
+            let roots = [conv, ssm]
+            try stagePrefixReplay(
+                modelLayerIndex: modelLayerIndex, positions: positions,
+                finalConv: conv[(positions - 1) ..< positions],
+                finalSSM: ssm[(positions - 1) ..< positions],
+                materializedByteCount: bytes, evaluationRoots: roots,
+                strictReplayRetainedByteCount: extra, strictReplayRetainedRoots: roots,
+                fullAcceptanceRetainedByteCount: extra, fullAcceptanceRetainedRoots: roots,
+                replay: { keep in
+                    CBv2RecurrentLayerState(
+                        conv: conv[(keep - 1) ..< keep], ssm: ssm[(keep - 1) ..< keep])
+                })
+            return
         }
         if let existing = stagedCapturedPositions, existing != positions {
             throw CBv2RecurrentStateError.lifecycleViolation(
@@ -832,7 +927,8 @@ public final class CBv2RecurrentStateEvaluation {
             try owner.evaluate(
                 generation: generation, layers: stagedLayers,
                 capturedPositions: stagedCapturedPositions,
-                prefixReplay: replayMode ? stagedPrefixReplay : nil)
+                prefixReplay: replayMode ? stagedPrefixReplay : nil,
+                directReplay: replayMode && directReplayLayers == stagedPrefixReplay.count)
             evaluated = true
             var capacity = ordered.count * 2
             if replayMode {
@@ -900,9 +996,6 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.commit(generation: generation, keepPositions: keepPositions)
         finalized = true
-        if CBv2MTPGapReorder.enabled {
-            owner.hold((input, staged, stagedPrefixReplay))
-        }
         input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
         stagedPrefixReplay.removeAll(keepingCapacity: false)

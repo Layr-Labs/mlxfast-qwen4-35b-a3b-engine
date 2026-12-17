@@ -19,6 +19,12 @@ extension CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
 }
 
+/// Only the synchronous speculative body may use choices qualified under
+/// these limits. A short verification can share a plan with a long prompt.
+package enum CBv2SpeculativeCommandBuffers {
+    @TaskLocal package static var current: GPU.CommandBufferLimits?
+}
+
 extension EngineLoopV2 {
     /// Longest row of a speculative round that takes the speculative limits.
     static let speculativeCommandBufferRowTokens = 8
@@ -45,6 +51,11 @@ extension EngineLoopV2 {
                 ? provider.decodeCommandBufferLimits : nil
         }
         guard let limits else { return try body() }
+        if speculative {
+            return try GPU.withCommandBufferLimits(limits) {
+                try CBv2SpeculativeCommandBuffers.$current.withValue(limits, operation: body)
+            }
+        }
         return try GPU.withCommandBufferLimits(limits, body)
     }
 }

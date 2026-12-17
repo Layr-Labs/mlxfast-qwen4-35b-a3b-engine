@@ -287,6 +287,8 @@ struct CBv2MTPSeedCostLedger {
 
 /// Engine-side MTP state: drafter binding, carries, plan marks, metrics.
 final class CBv2MTPRoundDriver {
+    /// Set only when EngineV2 reserved two independent per-request windows.
+    var replayRetirementLimit = 0
 
     let config: CBv2MTPConfig
     let drafter: any CBv2MTPDrafter

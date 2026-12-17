@@ -1516,6 +1516,7 @@ final class Qwen4ExpPLELayer: Module {
     /// (`Qwen4ExpNGramIDKernel`, `qwen4_moe`).
     let ngramIDKernel: Bool
     private var chainsChecked = false
+    private var verifyTail: Qwen4ExpPLEVerifyTail?
 
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpNGramEmbedding
     @ModuleInfo(key: "key_proj") var keyProj: Linear
@@ -1849,6 +1850,13 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+        if fused, addResidual, batch == 1,
+            let output = verifyTail?.apply(
+                hidden: hidden, gated: gated, normed: normed, state: convState,
+                history: history, conv1d: conv1d, evaluation: recurrentState[0], layer: pleIndex)
+        {
+            return output
+        }
         if let fast = Qwen4ExpPLEConvKernel.applyCaptured(
             hidden: hidden, gated: gated, normed: normed, convState: convState,
             conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
@@ -2076,9 +2084,10 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpPLEMixKernel.preCheck(
             normKey: normKey, normQuery: normQuery, normConv: normConv,
             hcCount: hcCount, hiddenSize: hiddenSize)
-        Qwen4ExpPLEConvKernel.preCheck(
+        let promoted = Qwen4ExpPLEConvKernel.preCheck(
             conv1d: conv1d, shortConvStateLen: shortConvStateLen,
             convDilation: convDilation, channels: hcCount * hiddenSize)
+        verifyTail = chainsChecked ? Qwen4ExpPLEVerifyTail.prepare(self, promoted: promoted) : nil
     }
 
     /// Called after the engine drains, before the model container is dropped.

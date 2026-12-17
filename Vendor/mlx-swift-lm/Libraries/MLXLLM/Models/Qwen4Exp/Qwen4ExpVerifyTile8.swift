@@ -23,6 +23,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    private static let stagingEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_STAGING"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return shuffleEnabled && !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     // Only the representative banks already visited by prepareTileSelfChecks.
     // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
     final class Probes: @unchecked Sendable {
@@ -47,7 +53,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     private var plan: (stream: StreamOrDevice, windows: [Int: Window])?
 
     // The caller has already checked exact QuantizedLinear type, affine, no bias.
-    private static func packed(_ q: QuantizedLinear, k: Int, n: Int)
+    static func packed(_ q: QuantizedLinear, k: Int, n: Int)
         -> (MLXArray, MLXArray, MLXArray)?
     {
         guard q.bits == 8, q.groupSize == 64, q.globalScale == nil,
@@ -71,6 +77,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     struct Window: Sendable {
         let rows: Int
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
+        var gdn: Qwen4ExpGDNVerifyTrace?
 
         func apply(
             _ q: QuantizedLinear, _ x: MLXArray,
@@ -98,11 +105,15 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
 
     func prepare(_ config: Qwen4ExpTextConfiguration, _ original: () -> Void) {
         // A later prepare, even one that disables the route, supersedes this one.
-        let current = lock.withLock {
+        let (current, retired) = lock.withLock {
+            let previous = plan
             plan = nil
             generation &+= 1
-            return generation
+            return (generation, previous)
         }
+        // Releasing a compiled function acquires MLX's evaluation lock.
+        // Keep the old plan alive until after dropping the model lock.
+        withExtendedLifetime(retired) {}
         guard Self.enabled, Qwen4ExpTileQMV.applies(modelType: config.modelType),
             Qwen4ExpAffineQMM.isEnabled(), Qwen4ExpAffineQMV.isEnabled(),
             Device.defaultDevice().deviceType == .gpu,
@@ -134,6 +145,18 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
         lock.withLock {
             if current == generation { plan = (stream, windows) }
+        }
+    }
+
+    // Publish the graph with the exact projection choices it was traced
+    // under. A new prepare, even a failed one, retires both together.
+    func prepareGDN(_ layers: [Qwen4ExpDecoderLayer]) {
+        let (version, current) = lock.withLock { (generation, plan) }
+        guard var current, current.stream == .default else { return }
+        Qwen4ExpGDNVerifyTrace.prepare(layers, windows: &current.windows)
+        guard current.stream == .default else { return }
+        lock.withLock {
+            if version == generation { plan = current }
         }
     }
 
@@ -222,20 +245,158 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             }
             let faster = try wins(trial, over: nil, label, error)
             try error.check()
-            let incumbent = faster ? launch : nil
-            guard let shuffle else { return incumbent }
-            // A narrow loss to stock does not remove W8 as an opponent.
-            let won = try? withError { probe -> Bool in
-                for vsW8 in [faster, !faster] {
-                    let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
-                    guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
-                    else { return false }
+            var incumbent = faster ? trial : nil
+            var opponent = faster ? "W8" : "stock"
+            if let shuffle {
+                // A narrow loss to stock does not remove W8 as an opponent.
+                let won = try? withError { probe -> Bool in
+                    for vsW8 in [faster, !faster] {
+                        let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
+                        guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
+                        else { return false }
+                    }
+                    return true
                 }
-                return true
+                if won == true {
+                    incumbent = shuffle
+                    opponent = "shuffle"
+                }
             }
-            return won == true ? shuffle.launches[k] : incumbent
+
+            // Resolve the original races first. The winner already matched
+            // stock and all singleton rows on every input and bank above.
+            guard stagingEnabled else { return incumbent?.launches[k] }
+            let staged = try? withError { probe -> MLXFast.MLXFastKernel.Launch? in
+                let groups = k == 2048 ? 8 : 4
+                let launch = stagingKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
+                        ("GROUPS", groups),
+                    ],
+                    grid: (32, groups, n / (2 * groups)), threadGroup: (32, groups, 1),
+                    outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
+                try probe.check()
+                let candidate = Window(rows: rows, launches: [k: launch])
+                for x in inputs {
+                    for q in banks {
+                        let reference: MLXArray?
+                        if let incumbent {
+                            reference = incumbent.apply(q, x)
+                        } else {
+                            reference = stock(q, x, tile: true)
+                        }
+                        guard let reference, let y = candidate.apply(q, x) else { return nil }
+                        try probe.check()
+                        let same = all(y.view(dtype: .uint16) .== reference.view(dtype: .uint16))
+                        try probe.check()
+                        try checkedEval([same])
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                }
+                let name = label + " staged vs " + opponent
+                return try wins(candidate, over: incumbent, name, probe) ? launch : nil
+            }
+            return staged ?? incumbent?.launches[k]
         }
     }
+
+    private static let stagingKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_q8_staged",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: stagingSource, ensureRowContiguous: true)
+
+    // Each SIMD group stages one 256-column block for all tokens. Share
+    // raw BF16 bits and the ordered sum, keeping two output rows per group.
+    // The wide input takes a single barrier. Halve the scratch footprint
+    // for the smaller output grid and fence each reuse of the same storage.
+    private static let stagingSource = """
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert((GROUPS == 4 || GROUPS == 8) && K_SIZE % 2048 == 0 &&
+                      N_SIZE % (2 * GROUPS) == 0 && TC >= 2 && TC <= 4, "whole tiles only");
+        constexpr int SLOTS = TC * GROUPS * 32;
+        threadgroup ushort4 samples[2 * SLOTS];
+        threadgroup float sums[SLOTS];
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint row = (threadgroup_position_in_grid.z * GROUPS + sg) * 2;
+        float result[TC][2] = {};
+        for (uint strip = 0; strip < K_SIZE; strip += 2048) {
+          uint factors[2];
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const uint gi = (row + r) * (K_SIZE / 64) + strip / 64 + lane;
+            factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+          }
+          for (uint part = 0; part < 8; part += GROUPS) {
+            const uint first = strip + part * 256;
+            uint2 packed[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              const uint wi = (row + r) * (K_SIZE / 4) + first / 4 + lane * 2;
+              packed[r] = uint2(*(const device packed_uint2*)(w + wi));
+            }
+            if (first != 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              const uint slot = (t * GROUPS + sg) * 32 + lane;
+              const device packed_ushort4* a = (const device packed_ushort4*)(
+                  x + t * K_SIZE + first + sg * 256 + lane * 8);
+              const ushort4 lo = ushort4(a[0]), hi = ushort4(a[1]);
+              samples[slot] = lo;
+              samples[slot + SLOTS] = hi;
+              const float4 u = float4(as_type<vec<T, 4>>(lo));
+              const float4 v = float4(as_type<vec<T, 4>>(hi));
+              float sum = 0.0f;
+              for (int j = 0; j < 4; ++j) sum += u[j];
+              for (int j = 0; j < 4; ++j) sum += v[j];
+              sums[slot] = sum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint step = 0; step < GROUPS; ++step) {
+              const ushort owner = ushort((part + step) * 4 + lane / 8);
+              half4 lo[2], hi[2];
+              float s[2], b[2];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 2; ++r) {
+                const uint2 p = packed[r];
+                if (step + 1 < GROUPS) {
+                  const uint wi = (row + r) * (K_SIZE / 4) + first / 4 + (step + 1) * 64 + lane * 2;
+                  packed[r] = uint2(*(const device packed_uint2*)(w + wi));
+                }
+                lo[r] = half4(as_type<uchar4>(p.x));
+                hi[r] = half4(as_type<uchar4>(p.y));
+                const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                s[r] = float(as_type<T>(sb.x));
+                b[r] = float(as_type<T>(sb.y));
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                const uint slot = (t * GROUPS + step) * 32 + lane;
+                const float4 u = float4(as_type<vec<T, 4>>(samples[slot]));
+                const float4 v = float4(as_type<vec<T, 4>>(samples[slot + SLOTS]));
+                const float sum = sums[slot];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; ++r) {
+                  float dot8 = 0.0f;
+                  for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+                  for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+                  const float term = s[r] * dot8 + sum * b[r];
+                  result[t][r] += term;
+                }
+              }
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + row + r] = T(value);
+          }
+        }
+        """
 
     private static func makeShuffle(k: Int, n: Int, rows: Int) -> Window? {
         try? withError { probe in

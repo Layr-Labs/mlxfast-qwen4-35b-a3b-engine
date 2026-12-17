@@ -35,7 +35,7 @@ struct Qwen4ExpExpertFront {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = Choices()
 
-    private func eligible(_ x: MLXArray) -> Bool {
+    func eligible(_ x: MLXArray) -> Bool {
         guard x.ndim == 3, x.dim(0) == 1,
             x.dim(1) == 1 || (adjacent && (2 ... 4).contains(x.dim(1))),
             x.dim(2) == 2048, x.dtype == .bfloat16,
@@ -55,6 +55,15 @@ struct Qwen4ExpExpertFront {
             && Qwen4ExpAffineQMV.expertOrderOverride == nil
     }
 
+    static var standardWindow: Bool {
+        standardFront && standardAssistant && Qwen4ExpAffineQMV.frontSplitEnabled
+            && !Qwen4ExpAffineQMV.frontPairedEnabled && !Qwen4ExpAffineQMV.multirowExpertOrder
+    }
+
+    static func preparedMethod(_ width: Int) -> Method? {
+        lock.withLock { selected[width] }
+    }
+
     func method(for x: MLXArray) -> Method {
         guard eligible(x), Self.standardFront else { return .folded }
         let width = x.dim(1)
@@ -64,7 +73,7 @@ struct Qwen4ExpExpertFront {
             else { return .folded }
             return .separate
         }
-        return Self.lock.withLock { Self.selected[width] ?? .folded }
+        return Self.preparedMethod(width) ?? .folded
     }
 
     func run(_ method: Method, _ input: MLXArray) -> Output? {

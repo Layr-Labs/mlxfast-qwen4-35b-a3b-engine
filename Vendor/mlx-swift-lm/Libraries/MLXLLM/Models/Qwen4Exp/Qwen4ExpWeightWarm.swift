@@ -69,25 +69,65 @@ enum Qwen4ExpWeightWarm {
     // The configuration depends on the number of lines, never on a buffer,
     // a request, or the execution stream. The launch resolves its stream
     // when it is called. Retain only the small number of active geometries.
-    private struct Span: Hashable {
+    struct Span: Hashable, Sendable {
         let first: Int
         let second: Int
         let checkLayoutOnDevice: Bool
+        var mixer = false
+
+        var counts: [Int] {
+            if second == 0 { return [first] }
+            return mixer ? [first, second, second] : [first, second]
+        }
     }
+
+    /// The descriptor is reusable. The actual views and anchor are bound
+    /// on each call, both for the sibling HC read and the separate launch.
+    struct Read {
+        let span: Span
+        let banks: [MLXArray]
+
+        func touch(_ anchor: MLXArray) -> [MLXArray] {
+            guard let plan = launch(span) else { return [] }
+            switch banks.count {
+            case 1: return plan([banks[0], anchor])
+            case 2: return plan([banks[0], banks[1], anchor])
+            case 3: return plan([banks[0], banks[1], banks[2], anchor])
+            default: return []
+            }
+        }
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var launches: [Span: MLXFast.MLXFastKernel.Launch] = [:]
 
-    private static func launch(_ span: Span) -> MLXFast.MLXFastKernel.Launch {
+    private static func launch(_ span: Span) -> MLXFast.MLXFastKernel.Launch? {
         lock.withLock {
             if let hit = launches[span] { return hit }
-            var template: [(String, any KernelTemplateArg)] = [("LINES0", span.first)]
-            if span.second > 0 { template.append(("LINES1", span.second)) }
-            let threads = groups * threadsPerGroup
-            let source = span.checkLayoutOnDevice ? viewKernel : (span.second > 0 ? pairKernel : kernel)
-            let built = source.prepare(
-                template: template, grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
-                outputShapes: [[threads / 32]], outputDTypes: [.uint32])
-            if launches.count < 8 { launches[span] = built }
+            // Calibration can be the first call. A failed descriptor must
+            // never poison the ordinary serving path or its next attempt.
+            let built = try? withError { fault in
+                let name: String
+                if span.mixer {
+                    name = span.second > 0 ? "qwen4_weight_warm_hc_up_shared" : "qwen4_weight_warm_hc_up"
+                } else if span.checkLayoutOnDevice {
+                    name = "qwen4_weight_warm_projection"
+                } else {
+                    name = span.second > 0 ? "qwen4_weight_warm_pair" : "qwen4_weight_warm"
+                }
+                let lines = span.counts
+                let threads = groups * threadsPerGroup
+                let kernel = MLXFast.metalKernel(
+                    name: name, inputNames: lines.indices.map { "weight\($0)" } + ["anchor"],
+                    outputNames: ["sink"], source: source(banks: lines.count),
+                    ensureRowContiguous: span.checkLayoutOnDevice)
+                try fault.check()
+                return kernel.prepare(
+                    template: lines.enumerated().map { ("LINES\($0)", $1 as any KernelTemplateArg) },
+                    grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+                    outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+            }
+            if let built, launches.count < 8 { launches[span] = built }
             return built
         }
     }
@@ -111,22 +151,30 @@ enum Qwen4ExpWeightWarm {
     static func beforeMLP(
         _ input: MLXArray, mixerUp: MLXArray?, weights: [MLXArray], anchor: MLXArray
     ) -> MLXArray {
-        func original() -> MLXArray {
-            before(input, .sharedExpert, weights: weights, anchor: anchor)
-        }
+        guard let read = mixerRead(input, mixerUp: mixerUp, weights: weights, anchor: anchor),
+            let touch = read.touch(anchor).first
+        else { return before(input, .sharedExpert, weights: weights, anchor: anchor) }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    static func mixerRead(
+        _ input: MLXArray, mixerUp: MLXArray?, weights: [MLXArray], anchor: MLXArray
+    ) -> Read? {
         guard let mixerUp, input.ndim == 3, input.dim(0) == 1, input.dim(2) == 2048,
             (2 ... 4).contains(input.dim(1)), input.dtype == .bfloat16,
             anchor.ndim == 3, anchor.shape3 == input.shape3, anchor.dtype == input.dtype
-        else { return original() }
+        else { return nil }
         let mask = input.dim(1) == 4 ? fourRowWindows : windows
         let shared = mask.contains(.sharedExpert)
         guard mask.contains(.mixerUp), maximumBytes >= (shared ? 4 : 2) * 1_048_576,
             Device.defaultDevice().deviceType == .gpu, ready(mixerUp, 8192, 64),
             !shared || (weights.count == 2 && weights.allSatisfy { ready($0, 512, 512) })
-        else { return original() }
-        let args = shared ? [mixerUp, weights[0], weights[1], anchor] : [mixerUp, anchor]
-        guard let touch = (shared ? jointMixer : soloMixer)(args).first else { return original() }
-        return depends(input: input, dependencies: [touch])
+        else { return nil }
+        return Read(span: mixerSpan(shared), banks: shared ? [mixerUp] + weights : [mixerUp])
+    }
+
+    private static func mixerSpan(_ shared: Bool) -> Span {
+        Span(first: 16384, second: shared ? 8192 : 0, checkLayoutOnDevice: false, mixer: true)
     }
 
     // Never force an eval or a contiguous copy for a speculative read.
@@ -138,31 +186,35 @@ enum Qwen4ExpWeightWarm {
             && _mlx_array_is_row_contiguous(&contiguous, weight.ctx) == 0 && contiguous
     }
 
-    private static let soloMixer = mixerLaunch(shared: false)
-    private static let jointMixer = mixerLaunch(shared: true)
-
-    private static func mixerLaunch(shared: Bool) -> MLXFast.MLXFastKernel.Launch {
-        let lines = shared ? [16384, 8192, 8192] : [16384]
-        let threads = groups * threadsPerGroup
-        return MLXFast.metalKernel(
-            name: shared ? "qwen4_weight_warm_hc_up_shared" : "qwen4_weight_warm_hc_up",
-            inputNames: lines.indices.map { "weight\($0)" } + ["anchor"],
-            outputNames: ["sink"], source: source(banks: lines.count), ensureRowContiguous: false
-        ).prepare(
-            template: lines.enumerated().map { ("LINES\($0)", $1 as any KernelTemplateArg) },
-            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
-            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
-    }
-
     /// `input`, ordered after a read of the first bytes of `weights` that may
     /// start as soon as `anchor` exists. `input` itself where not covered.
     static func before(
         _ input: MLXArray, _ window: Window, weights: [MLXArray], anchor: MLXArray
     ) -> MLXArray {
-        guard input.ndim == 3, input.dim(0) == 1, (1 ... 4).contains(input.dim(1)),
-            (input.dim(1) < 4 ? windows : fourRowWindows).contains(window),
+        guard let read = read(input, window, weights: weights) else { return input }
+        let outputs = read.touch(anchor)
+        guard outputs.count == 1 else { return input }
+        return depends(input: input, dependencies: outputs)
+    }
+
+    // Resolve layout and readiness on the live weights. Tracers cannot
+    // provide these. Compiled GDN retains only the selected launch.
+    static func plan(_ window: Window, rows: Int, weights: [MLXArray])
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        read(window, rows: rows, weights: weights).flatMap { launch($0.span) }
+    }
+
+    static func read(_ input: MLXArray, _ window: Window, weights: [MLXArray]) -> Read? {
+        guard input.ndim == 3, input.dim(0) == 1 else { return nil }
+        return read(window, rows: input.dim(1), weights: weights)
+    }
+
+    private static func read(_ window: Window, rows: Int, weights: [MLXArray]) -> Read? {
+        guard (1 ... 4).contains(rows),
+            (rows < 4 ? windows : fourRowWindows).contains(window),
             (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
-        else { return input }
+        else { return nil }
         let threads = groups * threadsPerGroup
         let budget = maximumBytes / weights.count
         // The named QKV bank is a lazy leading view of the fused allocation.
@@ -171,18 +223,21 @@ enum Qwen4ExpWeightWarm {
         let view = weights.count == 1 && window == .inProjection
         let first = lines(weights[0], budget: budget, checkedByKernel: view)
         let second = weights.count == 2 ? lines(weights[1], budget: budget) : 0
-        guard first >= threads, weights.count == 1 || second >= threads else { return input }
-        let plan = launch(Span(first: first, second: second, checkLayoutOnDevice: view))
-        let outputs = weights.count == 1
-            ? plan([weights[0], anchor]) : plan([weights[0], weights[1], anchor])
-        guard outputs.count == 1 else { return input }
-        return depends(input: input, dependencies: outputs)
+        guard first >= threads, weights.count == 1 || second >= threads else { return nil }
+        return Read(
+            span: Span(first: first, second: second, checkLayoutOnDevice: view), banks: weights)
     }
 
     private static func source(banks: Int) -> String {
         """
         const uint threads = threads_per_grid.x;
         const uint tid = thread_position_in_grid.x;
+
+        """ + checksum(banks: banks)
+    }
+
+    static func checksum(banks: Int) -> String {
+        """
         uint folded = 0;
         """
             + (0 ..< banks).map { bank in
@@ -202,14 +257,4 @@ enum Qwen4ExpWeightWarm {
             }
             """
     }
-
-    private static let viewKernel = MLXFast.metalKernel(
-        name: "qwen4_weight_warm_projection", inputNames: ["weight0", "anchor"],
-        outputNames: ["sink"], source: source(banks: 1), ensureRowContiguous: true)
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_weight_warm", inputNames: ["weight0", "anchor"], outputNames: ["sink"],
-        source: source(banks: 1), ensureRowContiguous: false)
-    private static let pairKernel = MLXFast.metalKernel(
-        name: "qwen4_weight_warm_pair", inputNames: ["weight0", "weight1", "anchor"],
-        outputNames: ["sink"], source: source(banks: 2), ensureRowContiguous: false)
 }

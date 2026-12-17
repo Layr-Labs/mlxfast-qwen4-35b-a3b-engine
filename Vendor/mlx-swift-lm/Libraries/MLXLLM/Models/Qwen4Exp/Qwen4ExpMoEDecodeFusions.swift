@@ -313,8 +313,10 @@ enum Qwen4ExpMoEDecodeFolds {
             grid: (rows * 2_048, 1, 1),
             threadGroup: (rows == 1 ? 128 : 64, 1, 1),
             outputShapes: [[rows, 2_048]],
-            outputDTypes: [.bfloat16]).first
-        return output?.reshaped(outputShape)
+            outputDTypes: [.bfloat16])
+        guard output.count == 1, output[0].shape == [rows, 2048], output[0].dtype == .bfloat16
+        else { return nil }
+        return output[0].reshaped(outputShape)
     }
 
     private static let combineKernel = MLXFast.metalKernel(

@@ -413,6 +413,12 @@ extension EngineLoopV2 {
                 // recurrent layer. Finalize commits the accepted position
                 // (device-side slice) or rolls the transaction back — no
                 // repair forward on either path.
+                let predecessor =
+                    mtp.replayRetirementLimit > 0 && rows.count == 1
+                    && deferredRecurrentCommits.count == 1 && CBv2CopiedVerify.matches(tokens)
+                    ? recurrentStates[rows[0].rec.id] : nil
+                predecessor?.armReplayRetirement(limit: mtp.replayRetirementLimit)
+                defer { predecessor?.finishReplayRetirement() }
                 flushDeferredRecurrentCommits()
                 let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
                     guard let state = recurrentStates[row.rec.id] else {

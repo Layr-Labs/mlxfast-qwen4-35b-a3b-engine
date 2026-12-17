@@ -13,10 +13,10 @@ import Foundation
 /// When on, arrays dropped on that path are freed after the round is
 /// submitted instead (freeing a stale MLX graph costs host time, and no launch
 /// reads it):
-/// - a verify-window recurrent commit keeps what it drops (the previous
-///   transaction's input, staged stacks and replay closures, the older
-///   retained window) until the engine step ends
-///   (`CBv2RecurrentRequestState.releaseHeldArrays`);
+/// - a copied verification can retain the previous compact recurrent
+///   state and its evaluation roots through the synchronous forward,
+///   subject to the per-request bound. The engine step also drains
+///   any leftover roots (`CBv2RecurrentRequestState.releaseHeldArrays`);
 /// - Qwen4's first copied draft step keeps the consumed cache-only prefold and
 ///   its lazy head tail until `prefoldVerifyWindow` (`heldPrefold`).
 public enum CBv2MTPGapReorder {
