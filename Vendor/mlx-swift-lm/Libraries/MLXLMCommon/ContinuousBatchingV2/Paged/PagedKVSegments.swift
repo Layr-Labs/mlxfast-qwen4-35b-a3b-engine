@@ -244,11 +244,14 @@ final class PagedKVSegment {
     /// (`cbv2HostZeros`) for an evaluator that skips available arrays.
     /// `hostZeroed` wraps zero-fill-on-demand pages without a copy and skips
     /// the evaluator and fence; a size that is not page-granular falls back.
+    /// `prefilled`: a zero fill already encoded for this segment
+    /// (`PagedKVPool.prefillLazyStepperSegments`), used in place of a new
+    /// device fill when its shape and dtype match.
     init(
         index: Int, layout: PagedKVSegmentLayout, key: PagedKVGroupKey,
         pageSize: Int, dtype: DType, evaluate: (MLXArray) throws -> Void,
         admission: AdmissionV2? = nil, hostMaterialized: Bool = false,
-        hostZeroed: Bool = false
+        hostZeroed: Bool = false, prefilled: MLXArray? = nil
     ) throws {
         self.index = index
         let pages = layout.range(index)
@@ -283,12 +286,16 @@ final class PagedKVSegment {
                 try fault.check()
                 return array
             }
+            let reused =
+                hostMaterialized ? nil
+                : prefilled.flatMap { $0.shape == shape && $0.dtype == storageType ? $0 : nil }
             let array =
-                try hostMaterialized
-                ? MLXArray.cbv2HostZeros(shape, dtype: storageType)
-                : MLXArray.zeros(shape, dtype: storageType, stream: allocationStream)
+                try reused
+                ?? (hostMaterialized
+                    ? MLXArray.cbv2HostZeros(shape, dtype: storageType)
+                    : MLXArray.zeros(shape, dtype: storageType, stream: allocationStream))
             // Only device work needs a completion fence; host data has none.
-            let fenced = !hostMaterialized
+            let fenced = !hostMaterialized && reused == nil
             CBv2NativePagedOperation.constructing?.retain(array)
             do {
                 try fault.check()
