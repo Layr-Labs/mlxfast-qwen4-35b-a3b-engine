@@ -1234,6 +1234,28 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// any new transaction is bound, any recurrent release, any preemption and
     /// at the end of the engine step.
     var deferredRecurrentCommits: [() -> Void] = []
+
+    /// The next verify window's leading layers, run ahead behind the round
+    /// in flight (`CBv2MTPRunAhead`). Engine-queue only; offered once, to
+    /// the next verify build, and dropped on any other step or finish.
+    var runAhead: (id: CBv2RequestID, prefix: any CBv2MTPRunAheadPrefix)?
+    /// Fully accepted full-copy rounds in a row, for one request.
+    var runAheadStreak: (id: CBv2RequestID, rounds: Int)?
+    /// The request whose verify window in flight adopted a run-ahead.
+    var runAheadAdopted: CBv2RequestID?
+
+    func forgetRunAhead(_ id: CBv2RequestID) {
+        if runAhead?.id == id { dropRunAhead() }
+        if runAheadStreak?.id == id { runAheadStreak = nil }
+        if runAheadAdopted == id { runAheadAdopted = nil }
+    }
+
+    /// Drops a pending run-ahead (counted as a miss).
+    func dropRunAhead() {
+        guard runAhead != nil else { return }
+        runAhead = nil
+        CBv2MTPRunAhead.recordOutcome(hit: false)
+    }
     static let defersRecurrentCommits =
         ProcessInfo.processInfo.environment["DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT"] != "0"
 
@@ -1896,6 +1918,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     private func completeStop() {
+        dropRunAhead()
+        runAheadStreak = nil
         mtp?.removeAllRequestState()
         logitDiagnostic = nil
         attentionMetadata?.discardPendingForward()
@@ -2936,6 +2960,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         residentPrefixCursorByID.removeValue(forKey: id)
         recurrentCheckpointGeometry.removeValue(forKey: id)
         discardHybridCheckpoints(id)
+        forgetRunAhead(id)
         mtp?.requestDidFinish(id)
     }
 
@@ -4573,6 +4598,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     private func launchChainedDecode(
         _ plan: CBv2StepPlan, feeding lazyTokens: MLXArray
     ) throws -> CBv2InFlightStep {
+        dropRunAhead()
         try requireNativeWork()
         let nativeMark = nativeShutdownState?.rootMark ?? 0
         let shapes = beginForwardShapeStep()
@@ -4771,6 +4797,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// `executeMTPRound` (this function's `rec.tokens` slicing and
     /// `samples` predicate are structurally wrong for speculative tokens).
     func executeMixed(_ plan: CBv2StepPlan) throws -> CBv2InFlightStep? {
+        dropRunAhead()
         try requireNativeWork()
         let nativeMark = nativeShutdownState?.rootMark ?? 0
         let shapes = beginForwardShapeStep()
@@ -6068,6 +6095,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         clearUsageSnapshot(id)
         // MTP: ids are reusable, so every per-id trace (carry, marks) must
         // go on every finish path.
+        forgetRunAhead(id)
         mtp?.requestDidFinish(id)
         guard let rec = scheduler.finish(id: id, reason: reason) else {
             // A duplicate finish can arrive after the scheduler row was
@@ -6818,6 +6846,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // flush then would run the deferred commits before the next round's
         // drafts are submitted, which is what deferring them avoids.
         if !ids.isEmpty { flushDeferredRecurrentCommits() }
+        for id in ids { forgetRunAhead(id) }
         if let tracking = nativeShutdownState { guard tracking.beginCommit() else { return } }
         defer { nativeShutdownState?.endCommit() }
         // Preemption only happens on the non-chained path, where the

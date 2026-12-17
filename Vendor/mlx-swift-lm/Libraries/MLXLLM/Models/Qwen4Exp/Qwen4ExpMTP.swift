@@ -3553,3 +3553,15 @@ public enum Qwen4ExpPrefoldInvocation {
         lock.withLock { (consumed, reverted) }
     }
 }
+
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPRunAheadPredicting {
+    package func runAheadWindow(
+        requestState: any CBv2MTPRequestState, currentDrafts: [Int]
+    ) -> [Int]? {
+        guard let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            !state.roundCopyShort, state.roundCopy.starts(with: currentDrafts),
+            let copy = state.contextCopy
+        else { return nil }
+        return copy.runAheadWindow(currentDrafts: currentDrafts)
+    }
+}

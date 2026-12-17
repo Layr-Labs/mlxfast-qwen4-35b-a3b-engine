@@ -645,6 +645,34 @@ public final class CBv2RecurrentRequestState {
         pending.removeLast()
     }
 
+    /// A scratch transaction over the full-acceptance states of the one
+    /// pending verify window, for `layers` (`CBv2MTPRunAhead`). It reads the
+    /// window's staged final arrays themselves, the arrays a full commit makes
+    /// `committed`, and never binds, evaluates or commits this state. Nil
+    /// unless exactly one prefix-replay window is pending and each of those
+    /// layers commits its final state as is on full acceptance.
+    package func makeRunAheadInput(layers: [Int], states: [Int]) -> CBv2RecurrentRunAheadInput? {
+        guard !isReleased, !bindingOpen, !layers.isEmpty, !states.isEmpty, pending.count == 1,
+            let replay = pending[0].prefixReplay
+        else { return nil }
+        var inputs: [Int: CBv2RecurrentLayerState] = [:]
+        for index in states {
+            guard requiredLayers.contains(index), let stage = replay[index],
+                stage.fullAcceptance == nil, stage.finalState.pendingReplay == nil,
+                let conv = stage.finalState.conv, let ssm = stage.finalState.ssm
+            else { return nil }
+            inputs[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        }
+        let specs = spec.layers.filter { inputs[$0.modelLayerIndex] != nil }
+        guard specs.count == states.count,
+            let scratch = try? CBv2RecurrentRequestState(
+                spec: CBv2RecurrentStateSpec(layers: specs), adoptedCommitted: inputs),
+            let evaluation = try? scratch.bind()
+        else { return nil }
+        return CBv2RecurrentRunAheadInput(
+            owner: scratch, evaluation: evaluation, layers: layers, states: states)
+    }
+
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         let layer = pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]
@@ -710,6 +738,70 @@ public final class CBv2RecurrentStateEvaluation {
 
     deinit {
         if !evaluated { owner.abandonBinding() }
+    }
+
+    /// Lab check (`CBv2MTPRunAhead.checksAdoption`): a scratch transaction
+    /// over this one's own inputs for `layers`.
+    package func runAheadReference(
+        layers: [Int], states: [Int]
+    ) -> CBv2RecurrentRunAheadInput? {
+        var inputs: [Int: CBv2RecurrentLayerState] = [:]
+        for index in states {
+            guard let state = input[index], state.pendingReplay == nil,
+                let conv = state.conv, let ssm = state.ssm
+            else { return nil }
+            inputs[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        }
+        let specs = owner.spec.layers.filter { inputs[$0.modelLayerIndex] != nil }
+        guard specs.count == states.count,
+            let scratch = try? CBv2RecurrentRequestState(
+                spec: CBv2RecurrentStateSpec(layers: specs), adoptedCommitted: inputs),
+            let evaluation = try? scratch.bind()
+        else { return nil }
+        return CBv2RecurrentRunAheadInput(
+            owner: scratch, evaluation: evaluation, layers: layers, states: states)
+    }
+
+    /// Staged outputs of a run-ahead's layers, to submit.
+    fileprivate func runAheadRoots(states: [Int]) -> [MLXArray]? {
+        guard !evaluated, staged.isEmpty, stagedCapturedPositions == nil,
+            stagedPrefixReplay.count == states.count
+        else { return nil }
+        var roots: [MLXArray] = []
+        for index in states {
+            guard let stage = stagedPrefixReplay[index],
+                let conv = stage.finalState.conv, let ssm = stage.finalState.ssm
+            else { return nil }
+            roots += [conv, ssm] + stage.evaluationRoots
+        }
+        return roots
+    }
+
+    /// Takes a run-ahead's staged layers as this transaction's own, before
+    /// the forward reaches them. Only when, for every one of those layers,
+    /// this transaction's input is the very conv and SSM arrays the run-ahead
+    /// read (so the same window was fully committed) and the run-ahead staged
+    /// it. All or nothing: false leaves this transaction untouched.
+    package func adoptRunAhead(_ runAhead: CBv2RecurrentRunAheadInput) -> Bool {
+        guard !evaluated, !finalized, staged.isEmpty, stagedCapturedPositions == nil,
+            stagedPrefixReplay.isEmpty, let source = runAhead.evaluation, !source.evaluated
+        else { return false }
+        var positions: Int?
+        for index in runAhead.states {
+            guard requiredLayers.contains(index),
+                let mine = input[index], let theirs = source.input[index],
+                mine.pendingReplay == nil, theirs.pendingReplay == nil,
+                let myConv = mine.conv, let theirConv = theirs.conv, myConv === theirConv,
+                let mySSM = mine.ssm, let theirSSM = theirs.ssm, mySSM === theirSSM,
+                let stage = source.stagedPrefixReplay[index],
+                positions == nil || positions == stage.positions
+            else { return false }
+            positions = stage.positions
+        }
+        for index in runAhead.states {
+            stagedPrefixReplay[index] = source.stagedPrefixReplay[index]
+        }
+        return true
     }
 
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
@@ -956,4 +1048,32 @@ public protocol CBv2PositionedRecurrentSteppableModel:
         tokens: MLXArray, caches: [CBv2AttendingLayerCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
     ) -> MLXArray
+}
+
+/// A scratch recurrent transaction for a run-ahead (`CBv2MTPRunAhead`): its
+/// own request state over copies of the input arrays, bound once and never
+/// evaluated or committed. The target stages the run-ahead layers into it.
+package final class CBv2RecurrentRunAheadInput {
+    private let owner: CBv2RecurrentRequestState
+    /// Dropped before `owner` (its deinit reaches the owner).
+    package private(set) var evaluation: CBv2RecurrentStateEvaluation?
+    /// Model layers run, in order.
+    package let layers: [Int]
+    /// Recurrent state indices those layers stage (a PLE state included).
+    package let states: [Int]
+
+    fileprivate init(
+        owner: CBv2RecurrentRequestState, evaluation: CBv2RecurrentStateEvaluation,
+        layers: [Int], states: [Int]
+    ) {
+        self.owner = owner
+        self.evaluation = evaluation
+        self.layers = layers
+        self.states = states
+    }
+
+    deinit { evaluation = nil }
+
+    /// What the target staged for every layer, or nil if any is missing.
+    package var stagedRoots: [MLXArray]? { evaluation?.runAheadRoots(states: states) }
 }

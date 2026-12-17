@@ -131,12 +131,34 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func proposal(limit: Int, enter: Int) -> [Int] {
-        guard limit >= Self.minimumCopy, tokens.count > enter else {
-            return []
-        }
+        guard limit >= Self.minimumCopy, let bestEnd = matchEnd(enter: enter) else { return [] }
+        let first = bestEnd + 1
+        let last = min(tokens.count, first + limit)
+        guard last - first >= Self.minimumCopy else { return [] }
+        return tokens[first ..< last].map(Int.init)
+    }
+
+    /// The next round's window `[bonus, drafts...]` when the 12-token source
+    /// of the current round's `currentDrafts` (the window in flight) continues
+    /// through it: the tokens after the drafts in that source. Pure.
+    func runAheadWindow(currentDrafts: [Int]) -> [Int]? {
+        let k = currentDrafts.count
+        guard quiet == 0, k >= Self.minimumCopy, let end = matchEnd(enter: Self.enterMatch)
+        else { return nil }
+        let first = end + 1
+        guard first + 2 * k + 1 <= tokens.count,
+            zip(tokens[first ..< first + k], currentDrafts).allSatisfy({ Int($0) == $1 })
+        else { return nil }
+        return tokens[(first + k) ..< (first + 2 * k + 1)].map(Int.init)
+    }
+
+    /// End of the longest earlier match of the newest tokens, if it reaches
+    /// `enter` tokens.
+    private func matchEnd(enter: Int) -> Int? {
+        guard tokens.count > enter else { return nil }
         let tail = tokens.count - 1
         guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return [] }
+        else { return nil }
         var bestEnd = -1
         var bestLength = 0
         var examined = 0
@@ -156,11 +178,8 @@ final class Qwen4ExpMTPContextCopy {
                 if length == Self.maximumMatch { break }
             }
         }
-        guard bestLength >= enter else { return [] }
-        let first = bestEnd + 1
-        let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return [] }
-        return tokens[first ..< last].map(Int.init)
+        guard bestLength >= enter else { return nil }
+        return bestEnd
     }
 
     /// A proposal was skipped because proposals are paused.

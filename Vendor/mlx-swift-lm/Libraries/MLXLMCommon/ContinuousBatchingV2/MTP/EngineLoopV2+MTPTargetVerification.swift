@@ -38,7 +38,7 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
-        packedTokens: MLXArray? = nil
+        packedTokens: MLXArray? = nil, copiedTokens: [Int]? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -50,6 +50,23 @@ extension EngineLoopV2 {
         joined: CBv2ParallelArgMax.Window?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
+        // A run-ahead is offered to this window only: same request, same host
+        // tokens. The target checks the recurrent inputs before adopting it.
+        let carried = runAhead
+        runAhead = nil
+        let runAheadOffer: CBv2MTPRunAhead.Offer? =
+            if let carried, let copiedTokens, rows.count == 1, rows[0].rec.id == carried.id,
+                copiedTokens == carried.prefix.tokens
+            {
+                CBv2MTPRunAhead.Offer(prefix: carried.prefix, tokens: copiedTokens)
+            } else { nil }
+        defer {
+            if runAheadOffer?.adopted == true { runAheadAdopted = carried?.id }
+            if carried != nil {
+                CBv2MTPRunAhead.recordOutcome(
+                    hit: runAheadOffer?.adopted == true, offered: runAheadOffer != nil)
+            }
+        }
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
         // opted-in free span are scored on the masked window below.
@@ -436,10 +453,14 @@ extension EngineLoopV2 {
                             try self.withQwen4PositionScope(
                                 ids: rows.map(\.rec.id), positionIds: positionIds
                             ) {
-                                try self.checkedModelForward(phase: .mtpVerification) {
-                                    recurrentModel.forwardWithHiddenCaptured(
-                                        tokens: tokens, caches: caches, recurrentState: evaluations,
-                                        positionIds: positionIds)
+                                try CBv2MTPRunAhead.$offer.withValue(
+                                    positionIds == nil ? runAheadOffer : nil
+                                ) {
+                                    try self.checkedModelForward(phase: .mtpVerification) {
+                                        recurrentModel.forwardWithHiddenCaptured(
+                                            tokens: tokens, caches: caches,
+                                            recurrentState: evaluations, positionIds: positionIds)
+                                    }
                                 }
                             }
                         }

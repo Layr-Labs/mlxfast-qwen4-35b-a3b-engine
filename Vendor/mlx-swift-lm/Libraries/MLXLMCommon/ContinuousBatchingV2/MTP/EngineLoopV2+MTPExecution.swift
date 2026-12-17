@@ -41,9 +41,9 @@ package enum CBv2CopiedVerify {
     /// Direct-copy draft steps already returned one host-created Int32 each.
     /// Read only available backing, never evaluate a lazy view or wait on a
     /// proposal. A miss keeps the original concatenation and submission order.
-    static func pack(seed: Int32, drafts: [MLXArray]) throws -> MLXArray? {
+    static func pack(seed: Int32, drafts: [MLXArray]) throws -> (window: MLXArray, ids: [Int])? {
         guard (1 ... 3).contains(drafts.count) else { return nil }
-        return try withError { fault -> MLXArray? in
+        return try withError { fault -> (window: MLXArray, ids: [Int])? in
             var ids = [seed]
             ids.reserveCapacity(1 + drafts.count)
             for token in drafts {
@@ -58,7 +58,7 @@ package enum CBv2CopiedVerify {
             try fault.check()
             guard packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == ids.count,
                 packed.dtype == .int32 else { return nil }
-            return packed
+            return (packed, ids.map(Int.init))
         }
     }
 }
@@ -912,6 +912,7 @@ extension EngineLoopV2 {
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
         var copiedWindow: MLXArray?
+        var copiedTokens: [Int]?
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
@@ -1052,7 +1053,10 @@ extension EngineLoopV2 {
                 !pool.usesStepOwnedAttention, pool.nativeModelBinding == nil,
                 !pool.writeValidation.isFaulted, Device.defaultDevice().deviceType == .gpu
             {
-                copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
+                if let packed = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps) {
+                    copiedWindow = packed.window
+                    copiedTokens = packed.ids
+                }
             }
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
@@ -1126,7 +1130,8 @@ extension EngineLoopV2 {
 
         let target = try CBv2CopiedVerify.withWindow(copiedWindow, roots: assistantEvalTargets) {
             try mtpBuildTargetVerification(
-                columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
+                columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens,
+                copiedTokens: copiedTokens)
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
@@ -1168,6 +1173,7 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = includesAssistantPrefill
+        result.copiedTokens = copiedTokens
         return result
     }
 

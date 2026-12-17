@@ -2948,13 +2948,31 @@ final class Qwen4ExpTextModelInner: Module {
         precondition(
             caches.count == attentionLayerCount,
             "Qwen4 CBv2 requires only QSA caches")
-        var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
-        }
+        // A layer's MLP injection runs inside the next layer's attention mixer
+        // call unless stage dumps need each layer's stream. Early submission
+        // enqueues the MLP branch instead of the stream: the branch's call
+        // also computes the stream's other two inputs.
+        let deferInjection =
+            Qwen4ExpDecodeProfile.dumpDirectory == nil
+            || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        // A verify window whose leading layers already ran ahead (`CBv2MTPRunAhead`).
+        let adopted = adoptRunAhead(
+            inputs, inputEmbeddings: inputEmbeddings, recurrentState: recurrentState,
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow,
+            deferInjection: deferInjection, lastLayerTailRows: lastLayerTailRows,
+            decodePLE: decodePLE)
+        let startLayer = adopted?.layers ?? 0
+        // Unread when adopted: only the deferred loop runs, from `adopted.residual`.
+        var hiddenStates =
+            adopted != nil
+            ? inputs
+            : Qwen4ExpDecodeProfile.stage("embed+mask") {
+                embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            }
         let layers = self.layers
         let verifyLayers =
             captureRecurrentWindow && configuration.modelType.hasPrefix("qwen4_moe")
-            ? layers.count : 0
+            ? layers.count - startLayer : 0
         var layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
@@ -2966,16 +2984,9 @@ final class Qwen4ExpTextModelInner: Module {
                 && inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
                 && inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
             ? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
-        // A layer's MLP injection runs inside the next layer's attention mixer
-        // call unless stage dumps need each layer's stream. Early submission
-        // enqueues the MLP branch instead of the stream: the branch's call
-        // also computes the stream's other two inputs.
-        let deferInjection =
-            Qwen4ExpDecodeProfile.dumpDirectory == nil
-            || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
-        var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
+        var residual = adopted?.residual ?? Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
         var submitFirstMixer: ((MLXArray) -> Void)?
-        if verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
+        if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
             (2 ... 4).contains(plan.sequenceWidth), plan.every == 1, recurrentState.count == 1,
             CBv2CopiedVerify.matches(inputs), Self.earlyCopyMixer,
             let first = layers.first, first.isLinear, !first.hasPLE,
@@ -2991,7 +3002,7 @@ final class Qwen4ExpTextModelInner: Module {
                 if !mixer.submit(branch) { layerSubmission = nil }
             }
         }
-        for (modelLayerIndex, layer) in layers.enumerated() {
+        for (modelLayerIndex, layer) in layers.enumerated() where modelLayerIndex >= startLayer {
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
                 attentionCache = nil
@@ -3442,6 +3453,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
@@ -4401,5 +4413,51 @@ extension Qwen4ExpTextModel {
                 ("[qwen4-pfmoe] load-time prompt MoE run (512, 1024, 128 tokens): "
                     + (ok ? "ok" : "ERROR: owned GEMMs off") + String(format: ", %.0f ms\n", ms))
                     .utf8))
+    }
+}
+
+extension Qwen4ExpTextModel: CBv2MTPRunAheadTarget {
+    /// A PLE layer only with its table resident (no host row fills).
+    package func cbv2RunAheadPlan(limit: Int, includesPLE: Bool) -> (layers: [Int], states: [Int]) {
+        guard configuration.modelType.hasPrefix("qwen4_moe") else { return ([], []) }
+        return model.runAheadPlan(
+            limit: limit, includesPLE: includesPLE && pleResidency == .memory)
+    }
+
+    /// The verify forward's own scopes (`cbv2ForwardWithHiddenCaptured`) and
+    /// token array form (`CBv2CopiedVerify.pack`).
+    package func cbv2RunAhead(
+        tokens: [Int], recurrent: CBv2RecurrentRunAheadInput, sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPRunAheadPrefix)? {
+        guard configuration.modelType.hasPrefix("qwen4_moe"), (2 ... 4).contains(tokens.count)
+        else { return nil }
+        var ids: [Int32] = []
+        for token in tokens {
+            guard let id = Int32(exactly: token), id >= 0 else { return nil }
+            ids.append(id)
+        }
+        let window = MLXArray(ids, [1, ids.count])
+        return hcWindow.withWindow(window) {
+            verifyTile8.withWindow(window) {
+                SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
+                    model.runAhead(
+                        ids: window, tokens: tokens, recurrent: recurrent,
+                        sortMinimumAssignments: sortMinimumAssignments)
+                }
+            }
+        }
+    }
+}
+
+extension Qwen4ExpModel: CBv2MTPRunAheadTarget {
+    package func cbv2RunAheadPlan(limit: Int, includesPLE: Bool) -> (layers: [Int], states: [Int]) {
+        languageModel.cbv2RunAheadPlan(limit: limit, includesPLE: includesPLE)
+    }
+
+    package func cbv2RunAhead(
+        tokens: [Int], recurrent: CBv2RecurrentRunAheadInput, sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPRunAheadPrefix)? {
+        languageModel.cbv2RunAhead(
+            tokens: tokens, recurrent: recurrent, sortMinimumAssignments: sortMinimumAssignments)
     }
 }

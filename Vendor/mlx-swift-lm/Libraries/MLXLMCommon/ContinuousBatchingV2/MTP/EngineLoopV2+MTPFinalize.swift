@@ -734,6 +734,18 @@ extension EngineLoopV2 {
             // readback-done instant (already read by `finalize`).
             rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
             rec.recordMTPRound(drafted: k, accepted: observedAccepted)
+            if runAheadAdopted == id {
+                runAheadAdopted = nil
+                if confirmed < 1 + k { CBv2MTPRunAhead.recordPartialAfterHit() }
+            }
+            if verify.copiedTokens != nil, verify.rows.count == 1, accepted == k,
+                confirmed == 1 + k
+            {
+                let before = runAheadStreak?.id == id ? runAheadStreak!.rounds : 0
+                runAheadStreak = (id, before + 1)
+            } else if runAheadStreak?.id == id {
+                runAheadStreak = nil
+            }
             if confirmed > 0 {
                 rec.stampTokenConfirmation(readbackDoneNanos: step.readbackDoneNanos)
                 step.forwardShapes?.confirmTokens(

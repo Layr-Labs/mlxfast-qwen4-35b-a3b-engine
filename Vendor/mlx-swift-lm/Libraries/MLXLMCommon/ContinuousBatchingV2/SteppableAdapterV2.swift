@@ -618,3 +618,17 @@ extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
         (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false
     }
 }
+
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPRunAheadTarget {
+    package func cbv2RunAheadPlan(limit: Int, includesPLE: Bool) -> (layers: [Int], states: [Int]) {
+        (model as? any CBv2MTPRunAheadTarget)?.cbv2RunAheadPlan(
+            limit: limit, includesPLE: includesPLE) ?? ([], [])
+    }
+
+    package func cbv2RunAhead(
+        tokens: [Int], recurrent: CBv2RecurrentRunAheadInput, sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPRunAheadPrefix)? {
+        (model as? any CBv2MTPRunAheadTarget)?.cbv2RunAhead(
+            tokens: tokens, recurrent: recurrent, sortMinimumAssignments: sortMinimumAssignments)
+    }
+}

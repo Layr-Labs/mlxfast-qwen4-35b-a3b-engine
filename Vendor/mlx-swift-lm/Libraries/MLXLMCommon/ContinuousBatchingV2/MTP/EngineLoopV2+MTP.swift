@@ -202,6 +202,11 @@ extension EngineLoopV2 {
                         "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
                 }
             }
+            if let verify = graph.verify {
+                mtpStartRunAhead(verify, driver: mtp)
+            } else {
+                dropRunAhead()
+            }
             shapes?.attach()
             return step
         } catch {
@@ -210,5 +215,53 @@ extension EngineLoopV2 {
             pagedMTPWork?.discardAfterBuildFailure()
             throw error
         }
+    }
+
+    /// After round N is submitted: run the next window's leading layers
+    /// ahead (`CBv2MTPRunAhead`). Never throws and never touches round N.
+    func mtpStartRunAhead(_ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver) {
+        // Guards after dadon's 9cdfb99c as well: no deferred host fill, no
+        // diagnostics, rectangular verification only.
+        guard CBv2MTPRunAhead.enabled, runAhead == nil, nativeShutdownState == nil,
+            CBv2DeferredHostFill.current == nil, logitDiagnostic == nil,
+            mtp.config.verificationMode != .serialTarget,
+            verify.rows.count == 1, let tokens = verify.copiedTokens,
+            tokens.count == 1 + verify.k, !verify.hasAcceptMask,
+            verify.constraintLogits == nil, verify.logprobs == nil, verify.diagnostics.isEmpty,
+            mtp.config.acceptance == .exact
+        else { return }
+        let id = verify.rows[0].id
+        guard let streak = runAheadStreak, streak.id == id,
+            streak.rounds >= CBv2MTPRunAhead.streak,
+            let record = scheduler.record(for: id),
+            // Round N and the predicted window must both fit.
+            record.generatedTokenCount + 2 * (1 + verify.k) <= record.request.maxTokens,
+            let state = verify.rows[0].assistantState,
+            let predictor = mtp.drafter as? any CBv2MTPRunAheadPredicting,
+            let next = predictor.runAheadWindow(
+                requestState: state, currentDrafts: Array(tokens.dropFirst())),
+            next.count == tokens.count,
+            !(tokens.dropFirst() + next).contains(where: { record.request.stopTokens.contains($0) }),
+            let target = mtp.model as? any CBv2MTPRunAheadTarget,
+            let recurrent = recurrentStates[id]
+        else { return }
+        let plan = target.cbv2RunAheadPlan(
+            limit: CBv2MTPRunAhead.layers, includesPLE: CBv2MTPRunAhead.includesPLE)
+        guard !plan.layers.isEmpty,
+            let input = recurrent.makeRunAheadInput(layers: plan.layers, states: plan.states),
+            let prefix = target.cbv2RunAhead(
+                tokens: next, recurrent: input,
+                sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments)
+        else { return }
+        do {
+            try withError { fault in
+                asyncEval(prefix.roots)
+                try fault.check()
+            }
+        } catch {
+            return
+        }
+        runAhead = (id, prefix)
+        CBv2MTPRunAhead.recordStart()
     }
 }

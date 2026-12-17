@@ -164,7 +164,9 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
-
+        /// The window's host tokens when it was packed from copied drafts
+        /// (`CBv2CopiedVerify`): `[carry, drafts...]`.
+        var copiedTokens: [Int]? = nil
     }
 
     /// nil when this round only seeded (no row had a valid carry yet).
