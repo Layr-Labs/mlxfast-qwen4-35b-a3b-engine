@@ -1,6 +1,9 @@
 // Copyright © 2026 Eigen Labs / Darkbloom.
 //
-// Zero-barrier, zero-threadgroup-memory multi-projection 8-bit group-64 affine
+// Baseline and direct variants use no barriers or shared storage. An optional
+// load-time trial shares BF16 inputs and FP32 sums across eight SIMD groups.
+// Kill both trials with DARKBLOOM_QWEN4_FOLD8_EIGHT=0.
+// Multi-projection 8-bit group-64 affine
 // QMV fold for K = 2048 decode/verify windows:
 //   - USED = 2 (`[8192, 2048]` PLE `keyProj` + `valueProj`, W = 1...4)
 //   - USED = 4 (`[8192, 512, 512, 128]` / `[8192, 512, 512, 640]` QSA, W = 2...4)
@@ -119,8 +122,14 @@ enum Qwen4ExpVerifyFold8 {
         guard validate(projections, minRows: r) else { return nil }
         let sizes = projections.map { $0.weight.dim(0) }
         let vKey = VerdictKey(sizes: sizes, tokenRows: rows, rowsPerSG: r)
-        guard ensureVerdict(key: vKey, projections: projections, when: "first use") else {
+        switch ensureVerdict(key: vKey, projections: projections, atLoad: false) {
+        case .rejected:
             return nil
+        case .eight(let launch) where x.shape == [1, rows, supportedInputDim]:
+            let out = launch(eightInputs(x, projections))
+            if out.count == used { return out }
+        default:
+            break
         }
         let leading = Array(x.shape.dropLast())
         return dispatch(
@@ -169,7 +178,7 @@ enum Qwen4ExpVerifyFold8 {
             let key = VerdictKey(sizes: sizes, tokenRows: rows, rowsPerSG: r)
             if lock.withLock({ verdicts[key] }) != nil { continue }
             checked += 1
-            if !ensureVerdict(key: key, projections: projections, when: "load") {
+            if case .rejected = ensureVerdict(key: key, projections: projections, atLoad: true) {
                 failed += 1
             }
         }
@@ -191,16 +200,53 @@ enum Qwen4ExpVerifyFold8 {
         return true
     }
 
+    // Eight SIMD groups cover a complete power-of-two tile. The fixed bank
+    // boundaries replace the metadata buffer only on exact covered shapes.
+    // The existing 2-SG verdict is still required before either load trial.
+    private enum Verdict {
+        case rejected
+        case stock
+        case eight(MLXFast.MLXFastKernel.Launch)
+    }
+
+    nonisolated(unsafe) private static var eightLaunches: [VerdictKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    // Called with lock held. Publish a tested descriptor and its validity
+    // together, leaving the original Bool cache available to load prechecks.
+    private static func cachedVerdict(_ key: VerdictKey) -> Verdict? {
+        guard let valid = verdicts[key] else { return nil }
+        guard valid else { return .rejected }
+        if let launch = eightLaunches[key] { return .eight(launch) }
+        return .stock
+    }
+
+    private static let eightEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FOLD8_EIGHT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static func ensureVerdict(
-        key: VerdictKey, projections: [Qwen4ExpTileProjection], when: String
-    ) -> Bool {
-        if let known = lock.withLock({ verdicts[key] }) { return known }
+        key: VerdictKey, projections: [Qwen4ExpTileProjection], atLoad: Bool
+    ) -> Verdict {
+        if let known = lock.withLock({ cachedVerdict(key) }) { return known }
         let ok = selfCheck(
             projections: projections, sizes: key.sizes,
             tokenRows: key.tokenRows, rowsPerSG: key.rowsPerSG)
-        lock.withLock {
-            if verdicts.count < 64 { verdicts[key] = ok }
+        var decision: Verdict = ok ? .stock : .rejected
+        if ok, atLoad, eightEnabled, rowsOverride == nil,
+            let launch = chooseEight(key, projections)
+        {
+            decision = .eight(launch)
         }
+        let result = lock.withLock {
+            if let known = cachedVerdict(key) { return known }
+            guard verdicts.count < 64 else { return ok ? Verdict.stock : Verdict.rejected }
+            if case .eight(let launch) = decision { eightLaunches[key] = launch }
+            verdicts[key] = ok
+            return decision
+        }
+        let when = atLoad ? "load" : "first use"
         let label =
             "b8 g64 k2048 n\(key.sizes.map(String.init).joined(separator: "/")) "
             + "rows\(key.tokenRows) r\(key.rowsPerSG)"
@@ -209,7 +255,96 @@ enum Qwen4ExpVerifyFold8 {
             + (ok ? "self-check ok (\(when)) \(label)\n"
                 : "self-check MISMATCH (\(when)) \(label): keeps fallback\n")
         FileHandle.standardError.write(Data(msg.utf8))
-        return ok
+        return result
+    }
+
+    private static func eightInputs(_ x: MLXArray, _ projections: [Qwen4ExpTileProjection])
+        -> [MLXArray]
+    {
+        var inputs = [x]
+        inputs.reserveCapacity(1 + 3 * projections.count)
+        for p in projections {
+            inputs.append(p.weight)
+            inputs.append(p.scales)
+            inputs.append(p.biases)
+        }
+        return inputs
+    }
+
+    // Only the preCheckPacked path calls this. The published launch retains
+    // its configuration, never the probes, weights or outputs. No lock spans
+    // evaluation or a timing trial. An error keeps the previous winner.
+    private static func chooseEight(_ key: VerdictKey, _ projections: [Qwen4ExpTileProjection])
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        let tc = key.tokenRows, sizes = key.sizes
+        guard sizes == [8192, 2048] || sizes == [8192, 512, 512, 128]
+            || sizes == [8192, 512, 512, 640] else { return nil }
+        let rows = tc == 8 ? 2 : 4
+        let span = 8 * rows
+        guard sizes.allSatisfy({ $0.isMultiple(of: span) }), let last = sizes.last else { return nil }
+        let tiles = sizes.reduce(0, +) / span
+        let label = "fold8 eight n\(sizes.map(String.init).joined(separator: "/")) TC=\(tc)"
+        var winner: MLXFast.MLXFastKernel.Launch?
+        var incumbent = "stock"
+        for staged in [false, true] {
+            let mode = staged ? "shared" : "direct"
+            let candidate = eightKernel(quad: sizes.count == 4, staged: staged).prepare(
+                template: [
+                    ("T", DType.bfloat16), ("TC", tc), ("ROWS", rows), ("LAST", last),
+                ],
+                grid: (32, 8, tiles), threadGroup: (32, 8, 1),
+                outputShapes: sizes.map { [1, tc, $0] },
+                outputDTypes: Array(repeating: DType.bfloat16, count: sizes.count))
+            let won = (try? withError { error -> Bool in
+                var xs = [MLXArray]()
+                for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
+                    let seed = UInt64(0x5646_3800 + tc * 16 + i)
+                    let x = MLXRandom.normal([1, tc, supportedInputDim], key: MLXRandom.key(seed))
+                    xs.append((x * scale).asType(.bfloat16))
+                }
+                xs.append(makeEdgeProbe(rows: tc))
+                let inputs = xs.map { eightInputs($0, projections) }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try error.check()
+                try checkedEval(xs)
+                func stock(_ i: Int) -> [MLXArray] {
+                    dispatch(
+                        x: xs[i], projections: projections, sizes: sizes, tokenRows: tc,
+                        rowsPerSG: key.rowsPerSG, leading: [1, tc]) ?? []
+                }
+                var checks = [MLXArray]()
+                for i in xs.indices {
+                    let expected = stock(i)
+                    let got = candidate(inputs[i])
+                    try error.check()
+                    guard expected.count == sizes.count, got.count == sizes.count else { return false }
+                    for j in sizes.indices {
+                        let lhs = expected[j], rhs = got[j]
+                        guard lhs.shape == [1, tc, sizes[j]], rhs.shape == lhs.shape,
+                            lhs.dtype == .bfloat16, rhs.dtype == .bfloat16 else { return false }
+                        checks.append(arrayEqual(lhs.view(dtype: .uint16), rhs.view(dtype: .uint16)))
+                    }
+                }
+                try error.check()
+                try checkedEval(checks)
+                guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "\(label) \(mode) vs \(incumbent)", outputs: sizes.count,
+                    timeGraphConstruction: false, trials: 10, cutoff: 0.98
+                ) { alternative, i in
+                    let launch = alternative ? candidate : winner
+                    let out = launch.map { $0(inputs[i]) } ?? stock(i)
+                    try error.check()
+                    return out
+                }
+            }) ?? false
+            if won {
+                winner = candidate
+                incumbent = mode
+            }
+        }
+        return winner
     }
 
     private static func selfCheck(
@@ -430,12 +565,99 @@ enum Qwen4ExpVerifyFold8 {
             }
             """
 
-    private static let kernelHeader = """
+    // Pack eight BF16 activations and their ordered FP32 sum as five
+    // 32-lane planes. At most 24 (token, step) blocks, 15,360 bytes.
+    // All eight SIMD groups reach one barrier, including the tail banks.
+    private static let shareX = """
+        static_assert(TC >= 1 && (TC <= 4 || TC == 8), "Fold8 width");
+        constexpr uint steps = TC <= 3 ? 8u : (TC == 4 ? 6u : 3u);
+        threadgroup uint shared_x[TC * steps * 160u];
+        for (uint block = sg; block < TC * steps; block += 8u) {
+            const uint t = block / steps;
+            const uint step = block % steps;
+            const uint col = step * 256u + lane * 8u;
+            const device packed_ushort4* a =
+                (const device packed_ushort4*)(x + ulong(t) * 2048ul + col);
+            const uint dst = block * 160u + lane;
+            float sum = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+                const ushort4 raw = ushort4(a[h]);
+                const uint2 pair = as_type<uint2>(raw);
+                shared_x[dst + 64u * h] = pair.x;
+                shared_x[dst + 64u * h + 32u] = pair.y;
+                const float4 v = float4(as_type<vec<T, 4>>(raw));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) sum += v[j];
+            }
+            shared_x[dst + 128u] = as_type<uint>(sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
+    private static let sharedStart = """
+        constexpr uint steps = TC <= 3 ? 8u : (TC == 4 ? 6u : 3u);
+        const uint src = (uint(t) * steps + step) * 160u + lane;
+        float sum = step < steps ? as_type<float>(shared_x[src + 128u]) : 0.0f;
+        """
+    private static let sharedRead = """
+        float4 v;
+        if (step < steps) {
+            const uint off = src + 64u * h;
+            const uint2 pair = uint2(shared_x[off], shared_x[off + 32u]);
+            v = float4(as_type<vec<T, 4>>(pair));
+        } else {
+            v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+        }
+        """
+
+    private static func eightKernel(quad: Bool, staged: Bool) -> MLXFast.MLXFastKernel {
+        let count = quad ? 4 : 2
+        let names = ["x"] + (0 ..< count).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] }
+        let layout = quad ? [8192, 512, 512, 0] : [8192, 0]
+        var source = """
+            const uint z = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            constexpr uint span = 8u * ROWS;
+            \(staged ? shareX : "")
+
+            """
+        let shared = staged ? "shared_x, " : ""
+        var start = 0
+        for (i, n) in layout.enumerated() {
+            if i != 0 { source += "else " }
+            if n != 0 { source += "if (z < \(start + n)u / span) " }
+            let size = n == 0 ? "uint(LAST)" : "\(n)u"
+            source += """
+                {
+                    vf8_project_bank<T, TC, ROWS>(\(shared)x, w\(i), scales\(i), biases\(i),
+                        y\(i), \(size), z - \(start)u / span, sg, lane);
+                }
+
+                """
+            start += n
+        }
+        let mode = staged ? "shared" : "direct"
+        return MLXFast.metalKernel(
+            name: "qwen4_vf8_eight_\(count)_\(mode)", inputNames: names,
+            outputNames: (0 ..< count).map { "y\($0)" },
+            source: source, header: bankHeader(eight: true, staged: staged),
+            ensureRowContiguous: true)
+    }
+
+    private static let kernelHeader = bankHeader(eight: false, staged: false)
+
+    private static func bankHeader(eight: Bool, staged: Bool) -> String {
+        let start = staged ? sharedStart : "float sum = 0.0f;"
+        let read = staged ? sharedRead : "const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));"
+        let add = staged ? "if (step >= steps) sum += v[j];" : "sum += v[j];"
+        return """
         using namespace metal;
         \(useLaneSums ? Qwen4ExpLaneSums.header : "")
         template <typename T, int TC, int ROWS>
         inline void vf8_project_bank(
-            const device T* x,
+            \(staged ? "const threadgroup uint* shared_x, " : "")const device T* x,
             const device uint* w,
             const device T* scales,
             const device T* biases,
@@ -446,8 +668,8 @@ enum Qwen4ExpVerifyFold8 {
             uint lane) {
             static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                           "packed loads need only scalar alignment");
-            const uint start = (n_tile * 2u + sg) * uint(ROWS);
-            const uint base = min(start, n_size - uint(ROWS));
+            const uint start = (n_tile * \(eight ? 8 : 2)u + sg) * uint(ROWS);
+            const uint base = \(eight ? "start" : "min(start, n_size - uint(ROWS))");
             uint factors[ROWS];
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < ROWS; ++r) {
@@ -479,14 +701,14 @@ enum Qwen4ExpVerifyFold8 {
                 for (int t = 0; t < TC; ++t) {
                     const device packed_ushort4* a =
                         (const device packed_ushort4*)(x + ulong(t) * 2048ul + col);
-                    float sum = 0.0f;
+                    \(start)
                     float dots[ROWS] = {};
                     _Pragma("clang loop unroll(full)")
                     for (int h = 0; h < 2; ++h) {
-                        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                        \(read)
                         _Pragma("clang loop unroll(full)")
                         for (int j = 0; j < 4; ++j) {
-                            sum += v[j];
+                            \(add)
                             _Pragma("clang loop unroll(full)")
                             for (int r = 0; r < ROWS; ++r) {
                                 dots[r] += v[j] * float(bytes[r][h][j]);
@@ -503,6 +725,7 @@ enum Qwen4ExpVerifyFold8 {
             \(closingReduction)
         }
         """
+    }
 
     private static let pairKernel = MLXFast.metalKernel(
         name: "qwen4_verify_fold8_pair",

@@ -2,6 +2,10 @@
 //
 // A3B short windows. Both schedules use the original slots from any front.
 // DARKBLOOM_QWEN4_MOE_PACKED_TAIL=0 keeps tryMoETail at every width.
+// Rows 1 races the same schedules as rows 2...4, behind uint16
+// `sameBits` and `preferAlternative`. A miss keeps tryMoETail.
+// `DARKBLOOM_QWEN4_TAIL_ROWS1=0` skips that race. The eight-row
+// `pairBalanced` launch is not part of it.
 
 import Foundation
 import MLX
@@ -34,6 +38,14 @@ struct Qwen4ExpExpertTail {
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
         && Qwen4ExpAffineQMV.tailParallelEnabled
 
+    /// Rows 1 only. `0` / `false` / `off` / `no` keeps `tryMoETail` there.
+    /// Rows 2...4 and the paired eight-row launch ignore this switch.
+    private static let rows1: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_ROWS1"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PICK"] else { return nil }
@@ -58,7 +70,9 @@ struct Qwen4ExpExpertTail {
     }
 
     func apply(_ xs: MLXArray, front: Qwen4ExpExpertFront.Output) -> MLXArray? {
-        guard (2 ... 4).contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
+        // Rows 1 is the single drafted token. Rows 2...4 stay the
+        // short window. The eight-row pair launch is a different function.
+        guard (1 ... 4).contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
             Self.allowed, plan.stream == .default,
             validBanks, xs.dtype == .bfloat16, xs.shape == [1, rows, 512],
             front.routed.dtype == .bfloat16, front.routed.shape == [rows * 8, 512],
@@ -113,7 +127,10 @@ struct Qwen4ExpExpertTail {
             Qwen4ExpFusedRouter.isEnabled
         else { return }
         let blocks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
-        for rows in 2 ... 4 {
+        // Rows 1 was stock `tryMoETail`. Race the same packed schedules
+        // there. `pairBalanced` and `pairedWindowsLaunch` are not read.
+        for rows in 1 ... 4 {
+            if rows == 1, !rows1 { continue }
             let plan = try? withError { _ in try select(blocks, rows: rows) }
             lock.withLock { selected[rows] = plan }
             let name = plan?.method.rawValue ?? "stock"

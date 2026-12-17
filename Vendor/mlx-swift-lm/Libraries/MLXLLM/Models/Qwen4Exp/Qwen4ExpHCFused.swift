@@ -3036,6 +3036,38 @@ private let windowProjectionHeader =
     ? Qwen4ExpHCWindowHoist.source(windowProjectionStockHeader) ?? windowProjectionStockHeader
     : windowProjectionStockHeader
 
+// Two down rows and up to two tokens per group. Adjacent groups use
+// the same weight rows. Stage at most 4 * (32 - 4 + 1) down or
+// 2 * (64 - 8 + 1) inject terms per lane, with one barrier in either case.
+private let compactProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint tiles = TOKENS == 2 ? 1 : 2;
+    const uint first = 2 * (tg % tiles);
+    const uint group = tg / tiles;
+    const bool tail = TOKENS == 3 && first == 2;
+    threadgroup float partial[116 * 32];
+    if (group < 4) {
+        if (tail) {
+            hc_window_project<T, 1, 4, 1>(x + first * 8192, inject_w, inject_s, inject_b,
+                combined + first * 260, act, partial, group, sg, lane);
+        } else {
+            hc_window_project<T, 2, 4, 1>(x + first * 8192, inject_w, inject_s, inject_b,
+                combined + first * 260, act, partial, group, sg, lane);
+        }
+    } else {
+        const uint row = 2 * (group - 4);
+        if (tail) {
+            hc_window_project<T, 1, 8, 2>(x + first * 8192, down_w, down_s, down_b,
+                combined + first * 260, act + first * 256, partial, row, sg, lane);
+        } else {
+            hc_window_project<T, 2, 8, 2>(x + first * 8192, down_w, down_s, down_b,
+                combined + first * 260, act + first * 256, partial, row, sg, lane);
+        }
+    }
+    """
+
 /// Only target verification may use a measured projection. The model retains
 /// prepared launches for its device, never checkpoint tensors or probe inputs.
 final class Qwen4ExpHCWindow: @unchecked Sendable {
@@ -3119,12 +3151,94 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         header: qwen4HCActHeader + windowProjectionHeader,
         ensureRowContiguous: true)
 
+    // Restrict the rewrite to geometry. Keep the hoisted loads, lane dot,
+    // ordered K additions, final simd_sum and BF16 activation shared.
+    private static let compactKernel: MLXFast.MLXFastKernel? = {
+        let step = "constexpr int step = blocks / 16;"
+        let bound = "W >= 2 && W <= 4 && R * pitch <= 62"
+        guard let hoisted = Qwen4ExpHCWindowHoist.source(windowProjectionStockHeader),
+            hoisted.components(separatedBy: step).count == 2,
+            hoisted.components(separatedBy: bound).count == 2
+        else { return nil }
+        let header = hoisted
+            .replacingOccurrences(of: step, with: "constexpr int step = blocks / 8;")
+            .replacingOccurrences(of: bound, with: "W >= 1 && W <= 4 && W * R * pitch <= 116")
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_window_projection_compact8",
+            inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+            outputNames: ["combined", "act"], source: compactProjectionSource,
+            header: qwen4HCActHeader + header, ensureRowContiguous: true, mathMode: .safe)
+    }()
+
+    // Run only for an already checked, selected window. A failed trial must
+    // leave the original prepared launches available on the first request.
+    private static func tuneCompact(_ base: Window, _ samples: [[MLXArray]]) -> Window {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_COMPACT8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !["0", "false", "no", "off"].contains(raw ?? ""),
+            Qwen4ExpHCWindowHoist.enabled, samples.count == 3,
+            samples.allSatisfy({ $0.count == 12 })
+        else { return base }
+        let width = base.tokens
+        let shapes = [[1, width, 8192], [1, width, 8192], [1, width, 260], [1, width, 256]]
+        let winner = try? withError { fault -> Window? in
+            guard let kernel = compactKernel else { return nil }
+            let candidate = Window(
+                tokens: width, weightType: base.weightType, norm: base.norm,
+                project: kernel.prepare(
+                    template: [("T", DType.bfloat16), ("TOKENS", width)],
+                    grid: (256, width == 2 ? 132 : 264, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [shapes[2], shapes[3]], outputDTypes: [.bfloat16, .bfloat16]))
+            try fault.check()
+            // Materialize each specialization on three real banks before
+            // consulting even an explicit kernel-choice pin.
+            // Also exercise cancellation across K blocks with a wide range
+            // of magnitudes. Keep this fourth probe out of the timing set.
+            var stress = samples[0]
+            let values = (0 ..< width * 8192).map { i -> Float in
+                let magnitude = Float(1 << ((i / 2) % 17)) / 256
+                return i.isMultiple(of: 2) ? magnitude : -magnitude
+            }
+            stress[0] = MLXArray(values, shapes[0]).asType(.bfloat16)
+            try fault.check()
+            for inputs in samples + [stress] {
+                let ref = base(inputs)
+                let got = candidate(inputs)
+                try fault.check()
+                guard ref.count == 4, got.count == 4 else { return nil }
+                try checkedEval(ref, got)
+                for j in 0 ..< 4 {
+                    guard ref[j].shape == shapes[j], got[j].shape == shapes[j],
+                        ref[j].dtype == .bfloat16, got[j].dtype == .bfloat16
+                    else { return nil }
+                    let same = arrayEqual(ref[j].view(dtype: .uint16), got[j].view(dtype: .uint16))
+                    try fault.check()
+                    try checkedEval(same)
+                    guard same.item(Bool.self) else { return nil }
+                }
+            }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "HC compact8 2x2 rows=\(width)", outputs: 4, timeGraphConstruction: false
+            ) { alternative, i in
+                let result = (alternative ? candidate : base)(samples[i])
+                try fault.check()
+                return result
+            }
+            try fault.check()
+            return faster ? candidate : base
+        }
+        if let winner { return winner }
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-compact8] rows=\(width) check failed, kept window\n".utf8))
+        return base
+    }
+
     private static func choose(_ mixers: [Qwen4ExpGatedResidual], _ width: Int) -> Window? {
         try? withError { error -> Window? in
             let wt = mixers[0].hcNorm.weight.dtype
             let x = [1, width, 8192]
             let shapes = [x, x, [1, width, 260], [1, width, 256]]
-            let trial = Window(
+            var trial = Window(
                 tokens: width, weightType: wt,
                 norm: Qwen4ExpHCFused.normKernel.prepare(
                     template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
@@ -3184,6 +3298,10 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 let result = alternative ? trial(inputs) : reference(inputs)
                 try error.check()
                 return result
+            }
+            if faster {
+                try error.check()
+                trial = tuneCompact(trial, samples.map { $0.1 })
             }
             try error.check()
             guard faster else { return nil }
@@ -3300,6 +3418,110 @@ private let windowPairProjectionSource = """
     }
     """
 
+/// Hoisted-weight, reduced-simdgroup (`NSG` in {8, 4}) pair projection preserving
+/// the exact left-associative K-block addition order `b = 0 ..< blocks`.
+/// - `NSG = 8` (256 threads): `step = 4`, `pitch = 29`, `MAX_SLOTS = 232` (29,696 B TG),
+///   all 8 simdgroups active during reduction (0 idle simdgroups).
+/// - `NSG = 4` (128 threads): `step = 8`, `pitch = 25`, `MAX_SLOTS = 200` (25,600 B TG).
+private let windowPairHoistedProjectionHeader = """
+
+    using namespace metal;
+    template <typename T, int W, int N, int R>
+    inline void hc_window_project_pair_hoisted(
+        const device T* x, const device T* x2, const device uint* w,
+        const device T* scales, const device T* biases, device T* combined,
+        device T* combined2, device T* act, device T* act2,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int step = blocks / NSG;
+        constexpr int pitch = blocks - step + 1;
+        static_assert(W >= 2 && W <= 8 && W * R * pitch <= MAX_SLOTS, "HC pair hoisted staging");
+        static_assert(alignof(packed_ushort4) == 2 && alignof(packed_uint2) == 4, "packed alignment");
+        float lead[W * R] = {};
+        uchar4 qa[step][R][N / 4];
+        float sa[step][R], ba[step][R];
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < step; ++u) {
+            const uint col = ((sg * step + u) * 32 + lane) * N;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+                const uint p = (row0 + r) * 8192 + col;
+                if constexpr (N == 8) {
+                    const uint2 pw = uint2(*(const device packed_uint2*)(w + p / 4));
+                    qa[u][r][0] = as_type<uchar4>(pw.x);
+                    qa[u][r][1] = as_type<uchar4>(pw.y);
+                } else {
+                    for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
+                }
+                sa[u][r] = float(scales[p / 64]);
+                ba[u][r] = float(biases[p / 64]);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < step; ++u) {
+            const uint b = sg * step + u;
+            const uint col = (b * 32 + lane) * N;
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < W; ++t) {
+                const device T* xt = t < 4 ? x + t * 8192 : x2 + (t - 4) * 8192;
+                const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                float4 xv[N / 4];
+                float sum = 0.0f;
+                for (int j = 0; j < N / 4; ++j) {
+                    xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                    for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                }
+                for (int r = 0; r < R; ++r) {
+                    float dot = 0.0f;
+                    for (int j = 0; j < N / 4; ++j) {
+                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * qa[u][r][j][k];
+                    }
+                    const float value = sa[u][r] * dot + sum * ba[u][r];
+                    const int output = t * R + r;
+                    if (sg == 0) lead[output] += value;
+                    else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+                }
+            }
+        }
+        if (sg == 0) {
+            for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= uint(W * R)) return;
+        float acc = partial[sg * pitch * 32 + lane];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+        acc = simd_sum(acc);
+        if (lane == 0) {
+            const uint token = sg / R;
+            const uint row = row0 + sg % R;
+            const T value = T(acc);
+            device T* c = token < 4 ? combined : combined2;
+            device T* o = token < 4 ? act : act2;
+            const uint tk = token % 4;
+            c[tk * 260 + (N == 8 ? 0 : 256) + row] = value;
+            if (N == 8) o[tk * 256 + row] = hca_activate(value);
+        }
+    }
+    """
+
+private let windowPairHoistedProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[MAX_SLOTS * 32];
+    if (tg < 4) {
+        hc_window_project_pair_hoisted<T, 4, 4, 1>(x, x, inject_w, inject_s, inject_b,
+            combined, combined, act, act, partial, tg, sg, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hc_window_project_pair_hoisted<T, 4, 4, 1>(x2, x2, inject_w, inject_s, inject_b,
+            combined2, combined2, act2, act2, partial, tg, sg, lane);
+    } else {
+        hc_window_project_pair_hoisted<T, 8, 8, 1>(x, x2, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, tg - 4, sg, lane);
+    }
+    """
+
 /// `normSource` over eight tokens, 0-3 from window A's arrays and 4-7 from
 /// window B's; nil if the stock text changed shape.
 private let windowPairNormSource: String? = {
@@ -3338,6 +3560,14 @@ extension Qwen4ExpHCWindow {
     /// Kill for the `mlp_hc` pair only: `DARKBLOOM_QWEN4_MTP_PAIR_HC_MLP=0`.
     static let pairMLPEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_MLP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return pairEnabled && !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Kill for the hoisted reduced-simdgroup `pairProjectKernel` (`256` / `128`
+    /// threads): `DARKBLOOM_QWEN4_MTP_PAIR_HC_COMPACT=0`.
+    static let pairCompactEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_COMPACT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return pairEnabled && !["0", "false", "no", "off"].contains(raw ?? "")
     }()
@@ -3469,6 +3699,14 @@ extension Qwen4ExpHCWindow {
         header: qwen4HCActHeader + windowPairProjectionHeader,
         ensureRowContiguous: true)
 
+    private static let pairHoistedProjectKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8_hoisted",
+        inputNames: ["x", "x2", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined", "act", "combined2", "act2"],
+        source: windowPairHoistedProjectionSource,
+        header: qwen4HCActHeader + windowPairHoistedProjectionHeader,
+        ensureRowContiguous: true)
+
     /// The pair launches beside the checked four-row `trial`, kept only where
     /// every output equals two `trial` launches bit for bit on each sample
     /// bank and the pair is faster (`preferAlternative`). Compile errors land
@@ -3480,12 +3718,13 @@ extension Qwen4ExpHCWindow {
             !samples.isEmpty
         else { return nil }
         let x = [1, 4, 8192]
-        let pair = Pair(
-            norm: normKernel.prepare(
-                template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
-                    ("RESIDUAL", true)],
-                grid: (512, 4, 8), threadGroup: (512, 1, 1),
-                outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
+        let norm = normKernel.prepare(
+            template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
+                ("RESIDUAL", true)],
+            grid: (512, 4, 8), threadGroup: (512, 1, 1),
+            outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+        var bestPair = Pair(
+            norm: norm,
             project: pairProjectKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (512, 260, 1), threadGroup: (512, 1, 1),
@@ -3503,7 +3742,7 @@ extension Qwen4ExpHCWindow {
                 + Array(a[3...])
             try error.check()
             let ref = trial(a) + trial(b)
-            guard ref.count == 8, let out = pair(a, b) else { return nil }
+            guard ref.count == 8, let out = bestPair(a, b) else { return nil }
             let got = out.0 + out.1
             try error.check()
             guard got.count == 8 else { return nil }
@@ -3519,12 +3758,53 @@ extension Qwen4ExpHCWindow {
             }
             inputs.append((a, b))
         }
+        if pairCompactEnabled {
+            for (nsg, maxSlots) in [(8, 232), (4, 200)] {
+                let candidateOpt = try? withError { candError -> Pair? in
+                    let cand = Pair(
+                        norm: norm,
+                        project: pairHoistedProjectKernel.prepare(
+                            template: [("T", DType.bfloat16), ("NSG", nsg), ("MAX_SLOTS", maxSlots)],
+                            grid: (nsg * 32, 260, 1), threadGroup: (nsg * 32, 1, 1),
+                            outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+                    try candError.check()
+                    for (a, b) in inputs {
+                        let ref = trial(a) + trial(b)
+                        guard ref.count == 8, let out = cand(a, b) else { return nil }
+                        let got = out.0 + out.1
+                        try candError.check()
+                        guard got.count == 8 else { return nil }
+                        try checkedEval(ref, got)
+                        for j in 0 ..< 8 {
+                            let same = arrayEqual(
+                                ref[j].view(dtype: .uint16), got[j].view(dtype: .uint16))
+                            try candError.check()
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
+                    }
+                    let beats = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC window pair rows=8 nsg=\(nsg) hoisted", outputs: 8
+                    ) { alternative, i in
+                        let (a, b) = inputs[i % inputs.count]
+                        let out = (alternative ? cand : bestPair)(a, b)
+                        try candError.check()
+                        guard let out else { throw MLXError.caught("Invalid HC pair probe") }
+                        return out.0 + out.1
+                    }
+                    try candError.check()
+                    return beats ? cand : nil
+                }
+                if let winner = candidateOpt { bestPair = winner }
+            }
+        }
         let faster = try Qwen4ExpKernelChoice.preferAlternative(
             "HC window pair rows=8", outputs: 8
         ) { alternative, i in
             let (a, b) = inputs[i % inputs.count]
             let result: [MLXArray]
-            if alternative, let out = pair(a, b) {
+            if alternative, let out = bestPair(a, b) {
                 result = out.0 + out.1
             } else {
                 result = trial(a) + trial(b)
@@ -3533,7 +3813,7 @@ extension Qwen4ExpHCWindow {
             return result
         }
         try error.check()
-        return faster ? pair : nil
+        return faster ? bestPair : nil
     }
 }
 

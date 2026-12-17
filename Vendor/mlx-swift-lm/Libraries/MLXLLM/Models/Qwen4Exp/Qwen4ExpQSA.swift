@@ -280,6 +280,13 @@ enum Qwen4ExpGatheredQSA {
         return sum(maximum(scores, 0), axis: -2) / sqrt(Float(headDim))
     }
 
+    static let fastPoolPosFlag = "DARKBLOOM_QWEN4_QSA_FAST_POOL_POS"
+    static let fastPoolPosEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[fastPoolPosFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static func poolCompletedIndexKeys(
         indexKeys: MLXArray,
         indexPositionIds: MLXArray,
@@ -301,14 +308,22 @@ enum Qwen4ExpGatheredQSA {
         ])
         pooled = mean(pooled.asType(.float32), axis: -2).asType(indexKeys.dtype)
         pooled = indexKeyNorm(pooled)
-        let blockStarts = int32Range(rawStart, rawStop, step: compressRatio)
         let pooledPositions: MLXArray
-        if indexPositionIds.ndim == 3 {
-            pooledPositions = takeAlong(
-                indexPositionIds, blockStarts.reshaped([1, 1, blockCount]), axis: -1)
+        if fastPoolPosEnabled, blockCount == 1 {
+            if indexPositionIds.ndim == 3 {
+                pooledPositions = indexPositionIds[0..., 0..., rawStart ..< (rawStart + 1)]
+            } else {
+                pooledPositions = indexPositionIds[0..., rawStart ..< (rawStart + 1)]
+            }
         } else {
-            pooledPositions = takeAlong(
-                indexPositionIds, blockStarts.reshaped([1, blockCount]), axis: -1)
+            let blockStarts = int32Range(rawStart, rawStop, step: compressRatio)
+            if indexPositionIds.ndim == 3 {
+                pooledPositions = takeAlong(
+                    indexPositionIds, blockStarts.reshaped([1, 1, blockCount]), axis: -1)
+            } else {
+                pooledPositions = takeAlong(
+                    indexPositionIds, blockStarts.reshaped([1, blockCount]), axis: -1)
+            }
         }
         return applyIndexRope(pooled[0..., .newAxis, 0..., 0...], pooledPositions)[
             0..., 0, 0..., 0...]
@@ -646,6 +661,13 @@ enum Qwen4ExpGatheredQSA {
         return selectedBlocks
     }
 
+    static let skipFullMaskFlag = "DARKBLOOM_QWEN4_QSA_SKIP_FULL_MASK"
+    static let skipFullMaskEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[skipFullMaskFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Canonical rectangular selector: compact storage changes no score,
     /// top-k tie handling, causal block count, or chronological sort.
     /// `decodeSelector` (`Qwen4ExpDecodeSelector`, `qwen4_moe`): the same
@@ -657,9 +679,10 @@ enum Qwen4ExpGatheredQSA {
     ) -> MLXArray {
         let queryTokens = indexQueries.dim(1)
         let queryStart = keyTokens - queryTokens
-        let completeCounts = floorDivide(
-            int32Range(queryStart, keyTokens) + 1, ratio
-        ).reshaped([1, queryTokens])
+        let allRowsExceedBudget = skipFullMaskEnabled && (queryStart + 1) / ratio > blockBudget
+        func makeCompleteCounts() -> MLXArray {
+            floorDivide(int32Range(queryStart, keyTokens) + 1, ratio).reshaped([1, queryTokens])
+        }
         var blockScores: MLXArray
         if decodeSelector,
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
@@ -680,22 +703,25 @@ enum Qwen4ExpGatheredQSA {
             let blockIds = int32Range(maxBlocks).reshaped([1, 1, maxBlocks])
             let validBlocks =
                 broadcast(blockIds, to: [1, queryTokens, maxBlocks])
-                .< completeCounts.reshaped([1, queryTokens, 1])
+                .< makeCompleteCounts().reshaped([1, queryTokens, 1])
             blockScores = MLX.where(
                 validBlocks, blockScores, MLXArray(-Float.greatestFiniteMagnitude))
         }
         let selectedWidth = min(maxBlocks, blockBudget)
-        var selectedBlockRows = broadcast(
-            int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
-            to: [1, queryTokens, selectedWidth])
         if maxBlocks > blockBudget {
             // Rows still inside the budget keep `0 ..< budget` (ascending),
             // the others their ascending top-k: already sorted, already int32.
             if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
                 let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
             {
+                if allRowsExceedBudget {
+                    return ascending
+                }
+                let selectedBlockRows = broadcast(
+                    int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
+                    to: [1, queryTokens, selectedWidth])
                 return MLX.where(
-                    (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
+                    (makeCompleteCounts() .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows, ascending)
             }
             let ranked: MLXArray
@@ -707,13 +733,22 @@ enum Qwen4ExpGatheredQSA {
                     0..., 0..., kth...
                 ].asType(.int32)
             }
-            selectedBlockRows = MLX.where(
-                (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
+            if allRowsExceedBudget {
+                return sorted(ranked, axis: -1).asType(.int32)
+            }
+            let selectedBlockRows = broadcast(
+                int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
+                to: [1, queryTokens, selectedWidth])
+            let combined = MLX.where(
+                (makeCompleteCounts() .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                 selectedBlockRows.asType(ranked.dtype),
                 ranked)
+            return sorted(combined, axis: -1).asType(.int32)
         }
-        selectedBlockRows = sorted(selectedBlockRows, axis: -1).asType(.int32)
-        return selectedBlockRows
+        let selectedBlockRows = broadcast(
+            int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
+            to: [1, queryTokens, selectedWidth])
+        return sorted(selectedBlockRows, axis: -1).asType(.int32)
     }
 
     /// Fusion `contiguous_causal_gathered_qsa_decode`: singleton exact QSA

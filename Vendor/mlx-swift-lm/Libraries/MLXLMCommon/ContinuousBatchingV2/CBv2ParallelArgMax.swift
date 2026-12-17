@@ -54,6 +54,14 @@ public enum CBv2ParallelArgMax {
     /// `vocab` — mathematically bit-identical to overwriting columns
     /// `validVocab ..< vocab` with lowest-finite before greedy argmax and
     /// non-finite checking.
+    /// Kill: `DARKBLOOM_QWEN4_PICK_STAMP=0` keeps the separate
+    /// `invalidatingTargets` pass after a verify pick. Default on.
+    public static let stampEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PICK_STAMP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     public static func pick(
         _ logits: MLXArray, validVocab: Int? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
@@ -75,6 +83,31 @@ public enum CBv2ParallelArgMax {
         return (final[0], final[1])
     }
 
+
+    /// `pick` with a bad row already written as `invalidTarget`. nil keeps
+    /// the caller on the two-array pick plus `invalidatingTargets`.
+    public static func pickStamped(
+        _ logits: MLXArray, validVocab: Int? = nil
+    ) -> MLXArray? {
+        guard stampEnabled, Device.defaultDevice().deviceType == .gpu,
+            logits.ndim == 2,
+            [.bfloat16, .float16, .float32].contains(logits.dtype),
+            logits.dim(0) >= 1, logits.dim(0) <= maxRows,
+            logits.dim(1) >= 1, logits.dim(1) < Int(Int32.max) - chunk
+        else { return nil }
+        let rows = logits.dim(0)
+        let vocab = logits.dim(1)
+        let limit = validVocab ?? vocab
+        guard limit >= 1, limit <= vocab else { return nil }
+        let key = PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype)
+        let plan = prepared(key)
+        let partial = plan.reduce([logits, plan.bounds])
+        guard partial.count == 3 else { return nil }
+        let stamped = plan.stamp([partial[0], partial[1], partial[2], plan.parts])
+        guard stamped.count == 1 else { return nil }
+        return stamped[0]
+    }
+
     /// The width is the source stride. The valid limit can be smaller.
     /// Cache only dispatch configuration and these integer constants.
     private struct PickKey: Hashable {
@@ -89,6 +122,7 @@ public enum CBv2ParallelArgMax {
     private struct PickPlan {
         let reduce: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
+        let stamp: MLXFast.MLXFastKernel.Launch
         let bounds: MLXArray
         let parts: MLXArray
     }
@@ -115,11 +149,14 @@ public enum CBv2ParallelArgMax {
         let merge = finalKernel.prepare(
             grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
             outputShapes: [[key.rows], [key.rows]], outputDTypes: [.int32, .int32])
+        let stamp = stampKernel.prepare(
+            grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
+            outputShapes: [[key.rows]], outputDTypes: [.int32])
         let bounds = MLXArray([Int32(key.width), Int32(key.limit)])
         let parts = MLXArray([Int32(count)])
         eval(bounds, parts)
         let plan = PickPlan(
-            reduce: reduce, merge: merge,
+            reduce: reduce, merge: merge, stamp: stamp,
             bounds: bounds,
             parts: parts)
         return planLock.withLock {
@@ -353,6 +390,38 @@ public enum CBv2ParallelArgMax {
             if (lane == 0) {
               tokens[row] = int(bi);
               flags[row] = bad;
+            }
+            """,
+        header: header,
+        ensureRowContiguous: true)
+
+    /// Stock final reduction, with a bad row written as `invalidTarget`
+    /// instead of a separate `which` over the token and flag arrays.
+    /// Same comparator, same partials, no threadgroup memory.
+    private static let stampKernel = MLXFast.metalKernel(
+        name: "qwen4_greedy_pick_final_stamp",
+        inputNames: ["pidx", "pval", "pbad", "dims"],
+        outputNames: ["tokens"],
+        source: """
+            constexpr uint EMPTY = 0xFFFFFFFFu;
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = threadgroup_position_in_grid.z;
+            const uint parts = uint(dims[0]);
+            float bv = -metal::numeric_limits<float>::infinity();
+            uint bi = EMPTY;
+            int bad = 0;
+            for (uint p = lane; p < parts; p += 32) {
+              const size_t at = size_t(row) * parts + p;
+              bad |= pbad[at];
+              if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
+                bv = pval[at];
+                bi = pidx[at];
+              }
+            }
+            qwen4_pick_simd(bv, bi);
+            bad = simd_max(bad);
+            if (lane == 0) {
+              tokens[row] = bad ? \(CBv2NonFiniteLogits.invalidTarget) : int(bi);
             }
             """,
         header: header,

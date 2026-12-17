@@ -71,7 +71,14 @@ enum Qwen4ExpCompiledMoE {
 /// then takes the 8 largest probabilities (ties to the larger expert id,
 /// MLX argPartition's stable order) and the BF16 denominator and scores of
 /// `qwen35A3BRowOwnedRoute`. Two launches become one, the same ids, order
-/// and scores. Diagnostic only: `DARKBLOOM_QWEN4_FUSED_ROUTER=0`.
+/// and scores. Widths 2 and 4 that passed the load-time uint16 compare and
+/// the unpinned timing race share that 64-thread group
+/// (`qwen4_a3b_softmax_top8_bf16_shared`): each lane keeps its four experts
+/// and walks the rows in order, so the per-row max, exp, cast, top-8 and
+/// denominator are the one-row kernel's. Threadgroup is 2,304 bytes at two
+/// rows and 4,352 at four (`float probs[R][256]` plus the two 32-float
+/// reductions). Kill: `DARKBLOOM_QWEN4_FUSED_ROUTER=0` drops both;
+/// `DARKBLOOM_QWEN4_FUSED_ROUTER_SHARED=0` keeps the one-row launch.
 enum Qwen4ExpFusedRouter {
     static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
 
@@ -87,20 +94,358 @@ enum Qwen4ExpFusedRouter {
 
     /// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
     /// not covered.
+    /// Widths whose shared-row launch matched the one-row kernel bit for bit
+    /// and won the unpinned timing race. Empty until `preCheckShared` runs
+    /// on a GPU; a CPU prepare never fills it.
+    private static let sharedLock = NSLock()
+    nonisolated(unsafe) private static var sharedRows: Set<Int> = []
+
+    static let sharedFlag = "DARKBLOOM_QWEN4_FUSED_ROUTER_SHARED"
+    static let sharedByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[sharedFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Rows the shared launch covers. Eight rows would be 8,448 bytes and
+    /// still under 16 KB, but the serving window that misses the folded
+    /// front is the 2- and 4-row verify, so the race stops there.
+    static let sharedCandidates = [2, 4]
+    /// `32 * 4` reduction scratch plus `R * 256` staged probabilities.
+    static func sharedThreadgroupBytes(rows: Int) -> Int { (64 + rows * 256) * 4 }
+
+    static let sg32Flag = "DARKBLOOM_QWEN4_FUSED_ROUTER_SG32"
+    static let sg32EnabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[sg32Flag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var sg32Override: Bool?
+    static var isSg32Enabled: Bool { sg32Override ?? sg32EnabledByEnvironment }
+    private static let sg32Lock = NSLock()
+    nonisolated(unsafe) private static var sg32PreCheckAttempted = false
+    nonisolated(unsafe) private static var sg32AllowedByBucket: [Int: Bool] = [:]
+
     static func apply(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
         guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
         else { return nil }
         let rows = logits.size / 256
         guard rows >= 1, rows <= 16 else { return nil }
-        let outputs = kernel(
-            [logits],
-            grid: (rows * 64, 1, 1),
-            threadGroup: (64, 1, 1),
-            outputShapes: [[rows, 8], [rows, 8]],
-            outputDTypes: [.uint32, .bfloat16])
+        let bucket = rows <= 4 ? rows : 8
+        let useSg32 =
+            isSg32Enabled
+            && (sg32Override == true
+                || sg32Lock.withLock { sg32AllowedByBucket[bucket] == true })
+        let outputs: [MLXArray]
+        if useSg32 {
+            outputs = sg32Kernel(
+                [logits],
+                grid: (rows * 32, 1, 1),
+                threadGroup: (32, 1, 1),
+                outputShapes: [[rows, 8], [rows, 8]],
+                outputDTypes: [.uint32, .bfloat16])
+        } else {
+            let shared = sharedLaunch(rows: rows)
+            outputs = shared?(
+                [logits],
+                template: [("R", rows)],
+                grid: (64, 1, 1),
+                threadGroup: (64, 1, 1),
+                outputShapes: [[rows, 8], [rows, 8]],
+                outputDTypes: [.uint32, .bfloat16])
+                ?? kernel(
+                    [logits],
+                    grid: (rows * 64, 1, 1),
+                    threadGroup: (64, 1, 1),
+                    outputShapes: [[rows, 8], [rows, 8]],
+                    outputDTypes: [.uint32, .bfloat16])
+        }
         guard outputs.count == 2 else { return nil }
         let shape = Array(logits.shape.dropLast()) + [8]
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+    }
+
+    /// Load-time bit-exact check and timing gate for `sg32Kernel` against the
+    /// active 64-thread baseline (`sharedKernel` where won, else `kernel`)
+    /// across row buckets `[1, 2, 3, 4, 8]`.
+    static func preCheckSg32() -> (checked: Int, failed: Int) {
+        guard isEnabled, isSg32Enabled, Device.defaultDevice().deviceType == .gpu else {
+            return (0, 0)
+        }
+        let shouldRun = sg32Lock.withLock { () -> Bool in
+            if sg32PreCheckAttempted { return false }
+            sg32PreCheckAttempted = true
+            return true
+        }
+        guard shouldRun else { return (0, 0) }
+        var checked = 0
+        var failed = 0
+        for bucket in [1, 2, 3, 4, 8] {
+            checked += 1
+            let exact = (try? withError { fault -> Bool in
+                for probe in 0 ..< 3 {
+                    let scale = [Float(0.7), Float(2.5), Float(0.02)][probe]
+                    let logits =
+                        (MLXRandom.normal(
+                            [1, bucket, 256],
+                            key: MLXRandom.key(UInt64(0x5231_7000 + bucket * 8 + probe)))
+                        * scale).asType(.bfloat16)
+                    let got = sg32Kernel(
+                        [logits],
+                        grid: (bucket * 32, 1, 1),
+                        threadGroup: (32, 1, 1),
+                        outputShapes: [[bucket, 8], [bucket, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    let want = kernel(
+                        [logits],
+                        grid: (bucket * 64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[bucket, 8], [bucket, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    try fault.check()
+                    guard got.count == 2, want.count == 2 else { return false }
+                    try checkedEval(got[0], got[1], want[0], want[1])
+                    try fault.check()
+                    if !Qwen4ExpPrefillMoE.sameBits(got[0], want[0]) { return false }
+                    if !Qwen4ExpPrefillMoE.sameBits(
+                        got[1].view(dtype: .uint16), want[1].view(dtype: .uint16))
+                    {
+                        return false
+                    }
+                }
+                return true
+            }) ?? false
+            if !exact {
+                failed += 1
+                sg32Lock.withLock { sg32AllowedByBucket[bucket] = false }
+                continue
+            }
+            let opponentShared = sharedLaunch(rows: bucket)
+            let sampleInputs = (0 ..< 3).map { idx in
+                (MLXRandom.normal(
+                    [1, bucket, 256], key: MLXRandom.key(UInt64(0x5231_7100 + bucket * 8 + idx)))
+                * Float(1.1)).asType(.bfloat16)
+            }
+            let won = (try? Qwen4ExpKernelChoice.preferAlternative(
+                "fused router sg32 rows=\(bucket)", outputs: 2, cutoff: 0.96
+            ) { alternative, i in
+                if alternative {
+                    return sg32Kernel(
+                        [sampleInputs[i]],
+                        grid: (bucket * 32, 1, 1),
+                        threadGroup: (32, 1, 1),
+                        outputShapes: [[bucket, 8], [bucket, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                } else if let opponentShared {
+                    return opponentShared(
+                        [sampleInputs[i]],
+                        template: [("R", bucket)],
+                        grid: (64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[bucket, 8], [bucket, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                } else {
+                    return kernel(
+                        [sampleInputs[i]],
+                        grid: (bucket * 64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[bucket, 8], [bucket, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                }
+            }) ?? false
+            sg32Lock.withLock { sg32AllowedByBucket[bucket] = won }
+        }
+        return (checked, failed)
+    }
+
+    /// 1-SIMD-group (32 threads, zero threadgroup memory, zero barriers)
+    /// fused BF16 softmax + top-8 selection. Preserves `kernel`'s exact
+    /// per-half `simd_sum` order (`norm0 + norm1`), `fast::exp`, BF16
+    /// probability rounding, `(prob desc, id desc)` tie-breaking, and
+    /// sequential BF16 denominator accumulation.
+    private static let sg32Kernel = MLXFast.metalKernel(
+        name: "qwen4_a3b_softmax_top8_bf16_sg32_exact",
+        inputNames: ["logits"],
+        outputNames: ["expert_ids", "route_scores"],
+        source: """
+            constexpr int N = 256;
+            constexpr int TOPK = 8;
+            static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 router logits");
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+
+            const device packed_ushort4* in =
+                (const device packed_ushort4*)(logits + size_t(row) * N);
+            const metal::vec<bfloat, 4> b0 = as_type<metal::vec<bfloat, 4>>(ushort4(in[lane]));
+            const metal::vec<bfloat, 4> b1 = as_type<metal::vec<bfloat, 4>>(ushort4(in[32 + lane]));
+
+            float ld0[4];
+            float ld1[4];
+            float m0 = -metal::numeric_limits<float>::max();
+            float m1 = -metal::numeric_limits<float>::max();
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              ld0[i] = float(b0[i]);
+              ld1[i] = float(b1[i]);
+              m0 = (m0 < ld0[i]) ? ld0[i] : m0;
+              m1 = (m1 < ld1[i]) ? ld1[i] : m1;
+            }
+            const float maxval0 = simd_max(m0);
+            const float maxval1 = simd_max(m1);
+            const float maxval = (maxval0 < maxval1) ? maxval1 : maxval0;
+
+            float n0 = 0.0f;
+            float n1 = 0.0f;
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              const float e0 = metal::fast::exp(ld0[i] - maxval);
+              const float e1 = metal::fast::exp(ld1[i] - maxval);
+              ld0[i] = e0;
+              ld1[i] = e1;
+              n0 += e0;
+              n1 += e1;
+            }
+            const float norm0 = simd_sum(n0);
+            const float norm1 = simd_sum(n1);
+            const float normalizer = 1.0f / (norm0 + norm1);
+
+            float cand[8];
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              cand[i] = float(bfloat(ld0[i] * normalizer));
+              cand[4 + i] = float(bfloat(ld1[i] * normalizer));
+            }
+
+            float merged_probabilities[TOPK];
+            int merged_indices[TOPK];
+            _Pragma("unroll")
+            for (int rank = 0; rank < TOPK; ++rank) {
+              float best = -INFINITY;
+              int best_index = -1;
+              _Pragma("unroll")
+              for (int i = 0; i < 4; ++i) {
+                const int idx0 = int(lane) * 4 + i;
+                if (cand[i] > best || (cand[i] == best && idx0 > best_index)) {
+                  best = cand[i];
+                  best_index = idx0;
+                }
+                const int idx1 = 128 + int(lane) * 4 + i;
+                if (cand[4 + i] > best || (cand[4 + i] == best && idx1 > best_index)) {
+                  best = cand[4 + i];
+                  best_index = idx1;
+                }
+              }
+              const float winner_probability = simd_max(best);
+              const float winner_index_value = simd_max(
+                  best == winner_probability ? float(best_index) : -1.0f);
+              const int winner_index = int(winner_index_value);
+              merged_probabilities[rank] = winner_probability;
+              merged_indices[rank] = winner_index;
+              if (best_index == winner_index) {
+                _Pragma("unroll")
+                for (int i = 0; i < 4; ++i) {
+                  if (int(lane) * 4 + i == winner_index) { cand[i] = -INFINITY; }
+                  if (128 + int(lane) * 4 + i == winner_index) { cand[4 + i] = -INFINITY; }
+                }
+              }
+            }
+
+            float denom_f = 0.0f;
+            if (lane == 0) {
+              bfloat rounded_denominator = bfloat(0.0f);
+              _Pragma("unroll")
+              for (int output = 0; output < TOPK; ++output) {
+                rounded_denominator = bfloat(
+                    float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+              }
+              denom_f = float(rounded_denominator);
+            }
+            denom_f = simd_broadcast_first(denom_f);
+            if (lane < TOPK) {
+              const int source = TOPK - 1 - int(lane);
+              const int destination = int(row) * TOPK + int(lane);
+              expert_ids[destination] = uint(merged_indices[source]);
+              route_scores[destination] = bfloat(merged_probabilities[source] / denom_f);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// The shared launch for a width that passed both gates, or nil.
+    private static func sharedLaunch(rows: Int) -> MLXFast.MLXFastKernel? {
+        guard sharedByEnvironment, sharedCandidates.contains(rows) else { return nil }
+        let won = sharedLock.withLock { sharedRows.contains(rows) }
+        return won ? sharedKernel : nil
+    }
+
+    /// Three probes per width against the one-row kernel, then an unpinned
+    /// `preferAlternative`. A miss, a CPU device, or a lost race leaves that
+    /// width on the one-row launch. Does not touch `applyPair`.
+    static func preCheckShared() {
+        guard isEnabled, sharedByEnvironment, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        var won: Set<Int> = []
+        for rows in sharedCandidates {
+            guard sharedThreadgroupBytes(rows: rows) < 16_384 else { continue }
+            let matched = (try? withError { fault -> Bool in
+                for probe in 0 ..< 3 {
+                    let scale = [Float(0.7), Float(2.5), Float(0.02)][probe]
+                    let logits = (
+                        MLXRandom.normal(
+                            [1, rows, 256], key: MLXRandom.key(UInt64(0x5231_6000 + probe)))
+                        * scale
+                    ).asType(.bfloat16)
+                    let cand = sharedKernel(
+                        [logits],
+                        template: [("R", rows)],
+                        grid: (64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[rows, 8], [rows, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    let want = kernel(
+                        [logits],
+                        grid: (rows * 64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[rows, 8], [rows, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    try fault.check()
+                    guard cand.count == 2, want.count == 2 else { return false }
+                    try checkedEval(cand[0], cand[1], want[0], want[1])
+                    if !Qwen4ExpPrefillMoE.sameBits(cand[0], want[0]) { return false }
+                    if !Qwen4ExpPrefillMoE.sameBits(
+                        cand[1].view(dtype: .uint16), want[1].view(dtype: .uint16))
+                    {
+                        return false
+                    }
+                }
+                return true
+            }) ?? false
+            guard matched else { continue }
+            let faster = (try? Qwen4ExpKernelChoice.preferAlternative(
+                "fused router shared rows=\(rows)", outputs: 2
+            ) { alternative, trial -> [MLXArray] in
+                let logits = (
+                    MLXRandom.normal(
+                        [1, rows, 256], key: MLXRandom.key(UInt64(0x5231_6100 + trial)))
+                    * Float(1.1)
+                ).asType(.bfloat16)
+                let launch = alternative ? sharedKernel : kernel
+                let gridX = alternative ? 64 : rows * 64
+                let out = launch(
+                    [logits],
+                    template: alternative ? [("R", rows)] : [],
+                    grid: (gridX, 1, 1),
+                    threadGroup: (64, 1, 1),
+                    outputShapes: [[rows, 8], [rows, 8]],
+                    outputDTypes: [.uint32, .bfloat16])
+                guard out.count == 2 else { return [] }
+                return out
+            }) ?? false
+            if faster { won.insert(rows) }
+        }
+        sharedLock.withLock { sharedRows = won }
+        let ids = won.sorted().map(String.init).joined(separator: ",")
+        FileHandle.standardError.write(
+            Data("[qwen4-fused-router-shared] rows \(ids)\n".utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -222,6 +567,135 @@ enum Qwen4ExpFusedRouter {
                       merged_probabilities[source] / float(rounded_denominator));
                 }
               }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// One 64-thread group for `R` logit rows. Lane `lid` still owns experts
+    /// `lid*4 ..< lid*4+4` of every row, and the top-8 still runs in SIMD
+    /// group 0 after that row's probabilities are staged. `R` is 2 or 4.
+    /// Threadgroup: `float local_max[32]`, `float local_normalizer[32]`,
+    /// `float probs[R][256]` — 2,304 bytes at R=2, 4,352 at R=4.
+    private static let sharedKernel = MLXFast.metalKernel(
+        name: "qwen4_a3b_softmax_top8_bf16_shared",
+        inputNames: ["logits"],
+        outputNames: ["expert_ids", "route_scores"],
+        source: """
+            constexpr int N = 256;
+            constexpr int N_READS = 4;
+            constexpr int TOPK = 8;
+            constexpr int R = {{R}};
+            uint lid = thread_position_in_threadgroup.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+
+            threadgroup float local_max[32];
+            threadgroup float local_normalizer[32];
+            threadgroup float probs[R][N];
+
+            for (int row = 0; row < R; ++row) {
+              float ld[N_READS];
+              const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
+              for (int i = 0; i < N_READS; i++) {
+                ld[i] = float(in[i]);
+              }
+              if (simd_gid == 0) {
+                local_max[lane] = -metal::numeric_limits<float>::infinity();
+                local_normalizer[lane] = 0;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float maxval = -metal::numeric_limits<float>::max();
+              for (int i = 0; i < N_READS; i++) {
+                maxval = (maxval < ld[i]) ? ld[i] : maxval;
+              }
+              maxval = simd_max(maxval);
+              if (lane == 0) {
+                local_max[simd_gid] = maxval;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (simd_gid == 0) {
+                maxval = simd_max(local_max[lane]);
+                if (lane == 0) {
+                  local_max[0] = maxval;
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              maxval = local_max[0];
+              float normalizer = 0;
+              for (int i = 0; i < N_READS; i++) {
+                float exp_x = metal::fast::exp(ld[i] - maxval);
+                ld[i] = exp_x;
+                normalizer += exp_x;
+              }
+              normalizer = simd_sum(normalizer);
+              if (lane == 0) {
+                local_normalizer[simd_gid] = normalizer;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (simd_gid == 0) {
+                normalizer = simd_sum(local_normalizer[lane]);
+                if (lane == 0) {
+                  local_normalizer[0] = normalizer;
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              normalizer = 1 / local_normalizer[0];
+              for (int i = 0; i < N_READS; i++) {
+                probs[row][lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+
+              if (simd_gid == 0) {
+                float cand[8];
+                _Pragma("unroll")
+                for (int j = 0; j < 8; ++j) {
+                  cand[j] = probs[row][j * 32 + int(lane)];
+                }
+                float merged_probabilities[TOPK];
+                int merged_indices[TOPK];
+                _Pragma("unroll")
+                for (int rank = 0; rank < TOPK; ++rank) {
+                  float best = -INFINITY;
+                  int best_index = -1;
+                  _Pragma("unroll")
+                  for (int j = 0; j < 8; ++j) {
+                    int index = j * 32 + int(lane);
+                    if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                      best = cand[j];
+                      best_index = index;
+                    }
+                  }
+                  float winner_probability = simd_max(best);
+                  float winner_index_value = simd_max(
+                      best == winner_probability ? float(best_index) : -1.0f);
+                  int winner_index = int(winner_index_value);
+                  merged_probabilities[rank] = winner_probability;
+                  merged_indices[rank] = winner_index;
+                  if (best_index == winner_index) {
+                    _Pragma("unroll")
+                    for (int j = 0; j < 8; ++j) {
+                      if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                    }
+                  }
+                }
+                if (lane == 0) {
+                  bfloat rounded_denominator = bfloat(0.0f);
+                  _Pragma("unroll")
+                  for (int output = 0; output < TOPK; ++output) {
+                    rounded_denominator = bfloat(
+                        float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+                  }
+                  _Pragma("unroll")
+                  for (int output = 0; output < TOPK; ++output) {
+                    int source = TOPK - 1 - output;
+                    int destination = row * TOPK + output;
+                    expert_ids[destination] = uint(merged_indices[source]);
+                    route_scores[destination] = bfloat(
+                        merged_probabilities[source] / float(rounded_denominator));
+                  }
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
         ensureRowContiguous: true)
@@ -348,6 +822,12 @@ enum Qwen4ExpRouterGEMV {
     /// every row count up to `multiTokenMaxRows` on `linear`. Unchecked, or
     /// any mismatch, keeps `kernel`.
     static func preCheck(_ linear: Linear) -> (checked: Int, failed: Int) {
+        // Widths 2 and 4 of the fused softmax/top-8. Its own GPU and flag
+        // guards leave the one-row launch on a CPU prepare or a lost race.
+        // Independent of the GEMV multi-token check below.
+        Qwen4ExpFusedRouter.preCheckShared()
+        let _ = Qwen4ExpFusedRouter.preCheckSg32()
+        Qwen4ExpDecodePV.preCheckWM1(dtype: linear.weight.dtype)
         guard isEnabled, multiTokenEnabledByEnvironment,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu
