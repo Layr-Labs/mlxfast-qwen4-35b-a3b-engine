@@ -956,6 +956,33 @@ enum Qwen4ExpHCFused {
         header: "",
         ensureRowContiguous: true)
 
+    /// Window norm (`qwen4_hc_norm` of `Qwen4ExpHCWindow`): every hyper, branch,
+    /// inject and norm-weight read of a thread issued before the first use
+    /// (the stock text stores `hidden` between its loads, which cannot move
+    /// above that store, so its four reads of a thread run one after the
+    /// other). The same values in the same order. Off by default;
+    /// `DARKBLOOM_QWEN4_RF_HC_NORM=0` turns it off. The window's load-time bit
+    /// comparison with the folded launch covers it.
+    static let readsFirstNorm: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RF_HC_NORM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `normKernel`, or its reads-first text where the switch is on (window only).
+    static let windowNormKernel: MLXFast.MLXFastKernel = {
+        guard readsFirstNorm, normSource.components(separatedBy: hcNormRFLoadsOld).count == 2,
+            normSource.components(separatedBy: hcNormRFWeightOld).count == 2
+        else { return normKernel }
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_norm_rf",
+            inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+            outputNames: ["hidden", "normed"],
+            source: normSource.replacingOccurrences(of: hcNormRFLoadsOld, with: hcNormRFLoadsNew)
+                .replacingOccurrences(of: hcNormRFWeightOld, with: hcNormRFWeightNew),
+            header: "", ensureRowContiguous: true)
+    }()
+
     private static let sharedBranchKernel = MLXFast.metalKernel(
         name: "qwen4_hc_prefill_shared_branch",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -1229,6 +1256,57 @@ private let normSource = """
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
     }
+    """
+
+private let hcNormRFLoadsOld = """
+    float xs[4];
+    float total = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        T h;
+        if (RESIDUAL) {
+            T b = branch[branch_base + i];
+            T g = inject[tok * 4 + stream];
+            T weighted = b * g;
+            h = hyper[base + i] + weighted;
+            hidden[base + i] = h;
+        } else {
+            h = hyper[base + i];
+        }
+    """
+
+private let hcNormRFLoadsNew = """
+    // Every read first: hyper, branch, inject and the norm weight.
+    T hv[4];
+    T bv[4];
+    T gv = T(0);
+    WT wv[4];
+    for (int i = 0; i < 4; ++i) hv[i] = hyper[base + i];
+    if (RESIDUAL) {
+        for (int i = 0; i < 4; ++i) bv[i] = branch[branch_base + i];
+        gv = inject[tok * 4 + stream];
+    }
+    for (int i = 0; i < 4; ++i) wv[i] = weight[stream * H + lid * 4 + i];
+    float xs[4];
+    float total = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        T h;
+        if (RESIDUAL) {
+            T b = bv[i];
+            T g = gv;
+            T weighted = b * g;
+            h = hv[i] + weighted;
+            hidden[base + i] = h;
+        } else {
+            h = hv[i];
+        }
+    """
+
+private let hcNormRFWeightOld = """
+        float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+    """
+
+private let hcNormRFWeightNew = """
+        float factor = 1.0f + static_cast<float>(wv[i]);
     """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
@@ -3120,7 +3198,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             let shapes = [x, x, [1, width, 260], [1, width, 256]]
             let trial = Window(
                 tokens: width, weightType: wt,
-                norm: Qwen4ExpHCFused.normKernel.prepare(
+                norm: Qwen4ExpHCFused.windowNormKernel.prepare(
                     template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
                     grid: (512, 4, width), threadGroup: (512, 1, 1),
                     outputShapes: [x, x], outputDTypes: [.bfloat16, .bfloat16]),

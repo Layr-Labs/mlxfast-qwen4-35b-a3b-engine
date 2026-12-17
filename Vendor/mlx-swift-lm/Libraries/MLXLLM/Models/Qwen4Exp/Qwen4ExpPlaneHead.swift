@@ -354,6 +354,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return out
     }
 
+    /// The scan issues step k + 1's weight and factor loads before step k's math
+    /// (`DARKBLOOM_QWEN4_RF_PLANE_SCAN=1` turns it on; default off until measured).
+    private static let readsFirstScanEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RF_PLANE_SCAN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
     private static let pack = MLXFast.metalKernel(
         name: "qwen4_plane_head_pack",
         inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
@@ -365,7 +373,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     private static let scanKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_scan",
         inputNames: ["terms", "norms", "bank"], outputNames: ["limits"],
-        source: scanSource, header: header, ensureRowContiguous: true)
+        source: readsFirstScanEnabled ? readsFirstScanSource : scanSource,
+        header: header, ensureRowContiguous: true)
     private static let topKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_top",
         inputNames: ["limits"], outputNames: ["best"],
@@ -638,6 +647,30 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           limits[tile * TC + t] = ushort(most);
         }
         """
+
+    /// `scanSource` with the next step's `codes` and `f` loaded before this step's
+    /// terms loads and math. Same products and sums in the same k, t, r order.
+    /// A text mismatch keeps `scanSource`.
+    private static let readsFirstScanSource: String = {
+        let scanFrom = """
+            for (uint k = 0; k < 8; ++k) {
+              const uint4 codes = ((const device uint4*)(upper + k * 128))[lane];
+              const uint4 f = factors[k * 4 + lane / 8];
+            """
+        let scanTo = """
+            uint4 next_codes = ((const device uint4*)upper)[lane];
+            uint4 next_f = factors[lane / 8];
+            for (uint k = 0; k < 8; ++k) {
+              const uint4 codes = next_codes;
+              const uint4 f = next_f;
+              if (k + 1 < 8) {
+                next_codes = ((const device uint4*)(upper + (k + 1) * 128))[lane];
+                next_f = factors[(k + 1) * 4 + lane / 8];
+              }
+            """
+        guard scanSource.components(separatedBy: scanFrom).count == 2 else { return scanSource }
+        return scanSource.replacingOccurrences(of: scanFrom, with: scanTo)
+    }()
 
     /// The tile with the highest limit, the lowest one on a tie.
     static let topSource = """

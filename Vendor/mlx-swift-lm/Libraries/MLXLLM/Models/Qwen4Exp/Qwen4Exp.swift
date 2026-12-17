@@ -4746,6 +4746,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             Qwen4ExpExpertTail.prepare(model.layers)
         }
         prepareNarrowTileSelfChecks()
+        // Opt-in prompt projections: copies, bit comparison (switches off: nothing).
+        preparePrefillDenseBanks()
         prepareSparseRowsSelfChecks()
         // GDN prompt windows: the gated output norm in one launch.
         if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn,

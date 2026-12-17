@@ -152,7 +152,106 @@ enum Qwen4ExpGDNPackedWindow {
         return laneSummed(text)
     }
 
+    /// Reads first in the conv, gate and decay producers: the conv taps, conv
+    /// weights and q scale are all loaded before the first product, and the
+    /// conv-state stores that sat between the tap loads (a store the compiler
+    /// must assume may alias the next load) follow them; the decay group
+    /// loads its four scalars before the first use. The same values in the
+    /// same order; the state rows stay late (`stateLate`). The load-time
+    /// packed check and pair check compare the launch with the stock step bit
+    /// for bit. `DARKBLOOM_QWEN4_RF_GDN_STEP=0` turns it off.
+    static let readsFirst: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RF_GDN_STEP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let rfConvOld = """
+          V rows[4];
+          for (int tap = 0; tap < 4; ++tap) {
+            const int j = s + tap;
+            rows[tap] = j < 3
+                ? qwen4_gdn_read4(st + j * st_strides[1] + channel * st_strides[2], st_strides[2])
+                : qwen4_gdn_read4(qkv + (j - 3) * qkv_strides[1] + channel * qkv_strides[2],
+                                  qkv_strides[2]);
+            // Taps 1, 2 and 3 are exactly the next conv state.
+            if (write_conv && tap != 0) {
+              *(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];
+            }
+          }
+          V x;
+          for (int i = 0; i < 4; ++i) {
+            const V w = qwen4_gdn_read4(cw + (channel + uint(i)) * cw_strides[0], cw_strides[1]);
+        """
+
+    private static let rfConvNew = """
+          // Every read first (taps, conv weights, q scale); the conv-state
+          // stores come after them, as stores they would hold back later loads.
+          V rows[4];
+          V wv[4];
+          T scale_in = static_cast<T>(0);
+          for (int tap = 0; tap < 4; ++tap) {
+            const int j = s + tap;
+            rows[tap] = j < 3
+                ? qwen4_gdn_read4(st + j * st_strides[1] + channel * st_strides[2], st_strides[2])
+                : qwen4_gdn_read4(qkv + (j - 3) * qkv_strides[1] + channel * qkv_strides[2],
+                                  qkv_strides[2]);
+          }
+          for (int i = 0; i < 4; ++i) {
+            wv[i] = qwen4_gdn_read4(cw + (channel + uint(i)) * cw_strides[0], cw_strides[1]);
+          }
+          if (which != 2) scale_in = qs[0];
+          for (int tap = 1; tap < 4; ++tap) {
+            // Taps 1, 2 and 3 are exactly the next conv state.
+            if (write_conv) {
+              *(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];
+            }
+          }
+          V x;
+          for (int i = 0; i < 4; ++i) {
+            const V w = wv[i];
+        """
+
+    private static let rfScaleOld = """
+            const T scale = qs[0];
+        """
+
+    private static let rfScaleNew = """
+            const T scale = scale_in;
+        """
+
+    private static let rfDecayOld = """
+          const T av = ga[s * ga_strides[1] + hv * ga_strides[2]];
+          const T bv = gb[s * gb_strides[1] + hv * gb_strides[2]];
+          const T sum = av + dtb[hv * dtb_strides[0]];
+          const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
+          const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
+        """
+
+    private static let rfDecayNew = """
+          const T av = ga[s * ga_strides[1] + hv * ga_strides[2]];
+          const T bv = gb[s * gb_strides[1] + hv * gb_strides[2]];
+          const auto dtbv = dtb[hv * dtb_strides[0]];
+          const auto alogv = alog[hv * alog_strides[0]];
+          const T sum = av + dtbv;
+          const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
+          const float decay = -metal::precise::exp(static_cast<float>(alogv));
+        """
+
     static func source(carry: Bool) -> String {
+        let stock = stockSource(carry: carry)
+        guard readsFirst else { return stock }
+        var text = stock
+        for (old, new) in [
+            (rfConvOld, rfConvNew), (rfScaleOld, rfScaleNew), (rfDecayOld, rfDecayNew),
+        ] {
+            guard text.components(separatedBy: old).count == 2 else { return stock }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }
+
+    static func stockSource(carry: Bool) -> String {
         """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");
         constexpr int D = 128;

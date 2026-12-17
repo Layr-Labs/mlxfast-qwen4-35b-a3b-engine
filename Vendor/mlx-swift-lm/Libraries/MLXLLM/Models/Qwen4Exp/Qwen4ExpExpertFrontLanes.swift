@@ -87,6 +87,17 @@ extension Qwen4ExpExpertFront {
     /// `DARKBLOOM_QWEN4_EXPERT_FRONT_ONE_GROUP=0`.
     static let oneGroup = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_ONE_GROUP")
 
+    /// `DARKBLOOM_QWEN4_RF_FRONT=1`: the one-group front issues every weight, scale,
+    /// bias and activation load of a block (gate and up, both rows) before it unpacks
+    /// or multiplies any of them, with whole-word loads for the weights and the
+    /// activations. The same products, sums and roundings in the same order. Off by
+    /// default: whether the compiler already does this is not known on the M5.
+    static let readsFirstFront: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RF_FRONT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
@@ -368,8 +379,10 @@ extension Qwen4ExpExpertFront {
         if Qwen4ExpLaneSums.on("front") {
             Qwen4ExpLaneSums.report("qwen4_moe_front_one_group", applied: summed != nil)
         }
+        let chosen = summed ?? oneGroupSource
         return (
-            source: summed ?? oneGroupSource,
+            source: readsFirstFront
+                ? chosen.replacingOccurrences(of: "pair_rows<T,", with: "pair_rows_rf<T,") : chosen,
             header: summed == nil ? baseHeader : baseHeader + "\n" + Qwen4ExpLaneSums.header
         )
     }()
@@ -426,10 +439,14 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: prepXRoutedPairSource),
         header: oneGroupKernelSpec.header, ensureRowContiguous: true)
 
-    private static let stockRoutedPairSource = """
+    private static let stockRoutedPairSource: String = {
+        let text = """
           pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
               we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
         """
+        return readsFirstFront
+            ? text.replacingOccurrences(of: "pair_rows<T,", with: "pair_rows_rf<T,") : text
+    }()
     private static let sumsRoutedPairSource = """
           const device float* sums_row = sums + size_t(b_idx) * 128u;
           pair_rows_sums<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, sums_row, we, se, be,
@@ -559,6 +576,82 @@ extension Qwen4ExpExpertFront {
               const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
               gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
               up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+            }
+          }
+        }
+
+        // `qmv_qdot` over weight bytes already in registers (same expressions).
+        template <int N, int bits>
+        inline float qmv_qdot(
+            const thread uint8_t* w, const thread float* xt, float scale, float bias, float sum) {
+            float accum = 0.0f;
+            if (bits == 4) {
+                const thread uint16_t* ws = (const thread uint16_t*)w;
+                for (int i = 0; i < N / 4; ++i) {
+                    accum +=
+                        (xt[4 * i] * (ws[i] & 0x000f)
+                         + xt[4 * i + 1] * (ws[i] & 0x00f0)
+                         + xt[4 * i + 2] * (ws[i] & 0x0f00)
+                         + xt[4 * i + 3] * (ws[i] & 0xf000));
+                }
+            } else if (bits == 8) {
+                for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
+            }
+            return scale * accum + sum * bias;
+        }
+
+        // `pair_rows` with every read of a block issued first: both rows of gate and up
+        // as whole 64-bit words, their scales and biases, and the block's activations as
+        // 64-bit vectors; then the unpacking and the products, in `pair_rows`' order.
+        template <typename T, int BITS, int GS, int PPT, int K, int RR>
+        inline void pair_rows_rf(const device T* x_row, const device uint32_t* wg, const device T* sg_, const device T* bg_,
+            const device uint32_t* wu, const device T* su_, const device T* bu_, int out_row, uint lane,
+            thread float* gate, thread float* up) {
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int STEP = GS / VPT;
+          constexpr int WB = K * BP / PF, WG = K / GS;
+          static_assert(PPT * BP == 8 && VPT % 4 == 0, "whole 64-bit weight words");
+          static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "scalar alignment");
+          const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+          const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+          const int gi = out_row * WG + int(lane) / STEP;
+          const device T* xp = x_row + int(lane) * VPT;
+          for (int k = 0; k < K; k += BLOCK) {
+            uint2 gw[RR], uw[RR];
+            T gs[RR], gb[RR], us[RR], ub[RR];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RR; ++r) {
+              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+              gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+              uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+              gs[r] = sg_[q]; gb[r] = bg_[q]; us[r] = su_[q]; ub[r] = bu_[q];
+            }
+            float xl[VPT];
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < VPT / 4; ++j) {
+              const float4 v = float4(as_type<vec<T, 4>>(ushort4(((const device packed_ushort4*)(xp + k))[j])));
+              xl[4 * j] = v[0]; xl[4 * j + 1] = v[1]; xl[4 * j + 2] = v[2]; xl[4 * j + 3] = v[3];
+            }
+            float xv[VPT];
+            float sum = 0.0f;
+            if (BITS == 4) {
+              for (int i = 0; i < VPT; i += 4) {
+                sum += xl[i] + xl[i + 1] + xl[i + 2] + xl[i + 3];
+                xv[i] = xl[i];
+                xv[i + 1] = xl[i + 1] / 16.0f;
+                xv[i + 2] = xl[i + 2] / 256.0f;
+                xv[i + 3] = xl[i + 3] / 4096.0f;
+              }
+            } else {
+              for (int i = 0; i < VPT; i++) { sum += xl[i]; xv[i] = xl[i]; }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RR; ++r) {
+              gate[r] += qmv_qdot<VPT, BITS>((const thread uint8_t*)&gw[r], xv, float(gs[r]), float(gb[r]), sum);
+              up[r] += qmv_qdot<VPT, BITS>((const thread uint8_t*)&uw[r], xv, float(us[r]), float(ub[r]), sum);
             }
           }
         }

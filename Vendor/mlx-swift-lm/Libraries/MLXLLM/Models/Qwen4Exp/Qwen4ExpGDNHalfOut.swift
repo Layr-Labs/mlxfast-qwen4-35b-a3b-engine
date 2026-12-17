@@ -29,6 +29,7 @@ enum Qwen4ExpGDNHalfOut {
 
     /// `x` `[M, K]` bf16 -> `[M, N]`.
     static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
+        if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
@@ -83,7 +84,7 @@ enum Qwen4ExpGDNHalfOut {
     // MLX quantized_nax.h (Apple, MIT): pack helpers, dequantize, the staged
     // loader and qmm_t_nax_staged_impl, unchanged except that K, N and M are
     // passed by value.
-    private static let staged = #"""
+    static let staged = #"""
         using namespace metal;
 
         #define MLX_MTL_CONST static constant constexpr const
