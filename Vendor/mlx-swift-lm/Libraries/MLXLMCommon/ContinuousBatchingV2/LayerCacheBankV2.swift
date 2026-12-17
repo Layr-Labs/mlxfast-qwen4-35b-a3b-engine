@@ -240,12 +240,35 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
             && serializing.allSatisfy { $0.mtpSerializesRectangularAttention }
     }
 
+    /// First non-nil storage owner in `row`, without allocating a compacted
+    /// copy of the row's per-layer states.
+    private static func firstStorageOwner(
+        in row: [CBv2SequenceKV?]
+    ) -> CBv2SequenceKV? {
+        for state in row {
+            if let state { return state }
+        }
+        return nil
+    }
+
     public func layerCaches(rowStates: [[CBv2SequenceKV?]]) -> [CBv2AttendingLayerCache] {
-        let identity = rowStates.map { row -> ObjectIdentifier in
-            guard let anchor = row.compactMap({ $0 }).first else {
+        // Batch-one fast path: the composition key is just the sole row's
+        // first storage owner, so a matching bound fingerprint needs no
+        // identity array rebuild and no invalidation/flush/rebind checks.
+        if hasBound && rowStates.count == 1 && boundRowIdentity.count == 1 {
+            if let anchor = Self.firstStorageOwner(in: rowStates[0]),
+                ObjectIdentifier(anchor) == boundRowIdentity[0]
+            {
+                return caches
+            }
+        }
+        var identity: [ObjectIdentifier] = []
+        identity.reserveCapacity(rowStates.count)
+        for row in rowStates {
+            guard let anchor = Self.firstStorageOwner(in: row) else {
                 preconditionFailure("CBv2LayerCacheBank: row owns no storage at any layer")
             }
-            return ObjectIdentifier(anchor)
+            identity.append(ObjectIdentifier(anchor))
         }
         if !hasBound || identity != boundRowIdentity {
             // A standalone stepper pool's deferred segment prefill, encoded

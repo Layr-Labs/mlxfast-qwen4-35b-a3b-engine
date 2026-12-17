@@ -122,6 +122,14 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // The plane head (V3) against the full 6-bit head: the candidate won all 117 of
+        // 117 M5 Max loads (ratios 0.73 to 0.84, research5/load-choices.md), so no trial
+        // decides it at load. The comparison of winners and flags against the full head
+        // still comes first, and a width that fails it keeps the full head. Drop with
+        // `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS=0`.
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,
@@ -166,9 +174,11 @@ enum Qwen4ExpKernelChoice {
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
         trials customTrials: Int? = nil, cutoff: Double = 0.98,
+        // A caller reporting its own final decision needs an actual trial, even with pins.
+        reportRatio: ((Double) -> Void)? = nil,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
-        if let pinned = pins[label] {
+        if reportRatio == nil, let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
@@ -202,6 +212,10 @@ enum Qwen4ExpKernelChoice {
         }
         let ratio = ratios.sorted()[pairCount / 2]
         let chosen = ratio < cutoff
+        if let reportRatio {
+            reportRatio(ratio)
+            return chosen
+        }
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))

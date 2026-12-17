@@ -574,7 +574,12 @@ final class CBv2MTPRoundDriver {
     ) {
         if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
-            let changedCohort = Set(rowIDs) != Set(goodputPlanRows)
+            let changedCohort: Bool
+            if rowIDs.count == 1, goodputPlanRows.count == 1 {
+                changedCohort = rowIDs[0] != goodputPlanRows[0]
+            } else {
+                changedCohort = Set(rowIDs) != Set(goodputPlanRows)
+            }
             if changedCohort {
                 workloadGeneration &+= 1
                 committedDecodeClock = CBv2MTPCommittedDecodeClock()
@@ -589,8 +594,8 @@ final class CBv2MTPRoundDriver {
             workloadInvalidated = false
             depthController.beginWorkload(rowIDs: rowIDs)
         }
-        if !roundMarks.isEmpty { roundMarks = [:] }
-        if !seedMarks.isEmpty { seedMarks = [] }
+        roundMarks.removeAll(keepingCapacity: true)
+        seedMarks.removeAll(keepingCapacity: true)
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
         controllerDecision = depthController.select(

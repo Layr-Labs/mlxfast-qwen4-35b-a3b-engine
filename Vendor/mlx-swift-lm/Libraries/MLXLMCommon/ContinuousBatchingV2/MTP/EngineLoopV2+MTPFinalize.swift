@@ -349,7 +349,6 @@ extension EngineLoopV2 {
                 finishRequest(id, reason: .error(failure))
                 continue
             }
-            let drafts = (0 ..< k).map { Int(host[batchIndex * k + $0]) }
             let targets = (0 ..< targetWidth).map {
                 Int(host[draftCount + batchIndex * targetWidth + $0])
             }
@@ -366,21 +365,35 @@ extension EngineLoopV2 {
                 continue
             }
 
+            let draftBase = batchIndex * k
             var accepted = 0
+            let committed: [Int]
             if let span = metadata.freeSpan {
+                let drafts: [Int] = (0 ..< k).map { Int(host[draftBase + $0]) }
                 while accepted < k, targets[accepted] == drafts[accepted],
                     span.continues(with: drafts[accepted])
                 {
                     accepted += 1
                 }
+                committed = (0 ..< targetWidth).map {
+                    $0 < accepted ? drafts[$0] : targets[$0]
+                }
             } else if let acceptBase {
+                let drafts: [Int] = (0 ..< k).map { Int(host[draftBase + $0]) }
                 while accepted < k, host[acceptBase + batchIndex * k + accepted] != 0 {
                     accepted += 1
                 }
+                committed = (0 ..< targetWidth).map {
+                    $0 < accepted ? drafts[$0] : targets[$0]
+                }
             } else {
-                while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
+                while accepted < k, Int(host[draftBase + accepted]) == targets[accepted] {
+                    accepted += 1
+                }
+                // Exact acceptance commits the target tokens verbatim: the
+                // accepted prefix already equals its drafts position-for-position.
+                committed = targets
             }
-            let committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             var naturalEmitted = accepted + 1
             naturalEmitted = min(
                 naturalEmitted,

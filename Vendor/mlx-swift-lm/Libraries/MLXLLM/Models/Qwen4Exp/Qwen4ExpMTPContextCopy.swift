@@ -120,6 +120,31 @@ final class Qwen4ExpMTPContextCopy {
     static let resumeMinimum = 28
     static let resumeSpacing = 64
 
+    /// Generalized resumed match after a break (`DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME`,
+    /// on by default; `=0/off/false/no` restores the base single-token-realign-only rule).
+    /// Needs `resumeEnabled`. Read once.
+    nonisolated(unsafe) static var generalResumeEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME")
+    /// Maximum non-matching target tokens between a verified `>= resumeMinimum`
+    /// verbatim copy and the resumed match (`generalResumeEnabled`).
+    static let generalResumeMaxTargetGap = 12
+    /// Target- and source-gap bounds for local edit confirmation tiers; wider
+    /// source jumps require `confirm = 7` consecutive verified tokens.
+    static let generalResumeTightTargetGap = 4
+    static let generalResumeTightSourceRange = -2 ... 16
+    static let generalResumeLocalSourceRange = -4 ... 48
+
+    /// The newest verified raw (un-carried) verbatim copy of at least
+    /// `resumeMinimum` tokens: `targetEnd` matched `sourceEnd` over `length`
+    /// consecutive tokens.
+    private struct Anchor {
+        let targetEnd: Int
+        let sourceEnd: Int
+        let length: Int
+    }
+    private var lastLongAnchor: Anchor?
+    private var lastConfirmedResumeStart = Int.min / 2
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed
@@ -163,26 +188,113 @@ final class Qwen4ExpMTPContextCopy {
         }
         let run = tail + 1 - r.start
         guard run >= r.confirm, length >= run else { return length }
+        if Self.generalResumeEnabled, r.start > lastConfirmedResumeStart {
+            lastConfirmedResumeStart = r.start
+        }
         return min(Self.maximumMatch, length + r.carry)
+    }
+
+    private func updateLongAnchor(targetEnd: Int, sourceEnd: Int, length: Int) {
+        guard Self.generalResumeEnabled, length >= Self.resumeMinimum else { return }
+        if let a = lastLongAnchor,
+            targetEnd < a.targetEnd || (targetEnd == a.targetEnd && length <= a.length)
+        {
+            return
+        }
+        lastLongAnchor = Anchor(targetEnd: targetEnd, sourceEnd: sourceEnd, length: length)
+    }
+
+    private func canResumeAgain(start: Int, anchorEnd: Int) -> Bool {
+        guard lastConfirmedResumeStart > Int.min / 4 else { return true }
+        return start - lastConfirmedResumeStart >= Self.resumeSpacing
+            || anchorEnd >= lastConfirmedResumeStart + Self.resumeMinimum
+    }
+
+    /// Evaluate whether a raw (un-carried) backward match of `rawLength` tokens
+    /// ending at `(tail, end)` resumes the most recent `>= resumeMinimum` verbatim
+    /// copy (`lastLongAnchor`) across a short break (multi-token edit, deletion,
+    /// missed realignment, or prompt jump). Pure; never mutates `resume`.
+    private func anchorResumeCandidate(
+        rawLength: Int, end: Int, tail: Int
+    ) -> (resume: Resume, rank: (Int, Int, Int))? {
+        guard Self.generalResumeEnabled, Self.resumeEnabled,
+            rawLength >= 3, rawLength < Self.resumeMinimum,
+            let a = lastLongAnchor, a.length >= Self.resumeMinimum
+        else { return nil }
+        let runStartTarget = tail - rawLength + 1
+        let runStartSource = end - rawLength + 1
+        let targetGap = runStartTarget - (a.targetEnd + 1)
+        guard targetGap >= 0, targetGap <= Self.generalResumeMaxTargetGap else { return nil }
+        let delta = tail - end
+        guard delta > 0, runStartTarget >= delta else { return nil }
+        if let r = resume, r.start == runStartTarget, r.delta == delta { return nil }
+        guard canResumeAgain(start: runStartTarget, anchorEnd: a.targetEnd) else { return nil }
+        let sourceGap = runStartSource - (a.sourceEnd + 1)
+        let tier: Int
+        let confirm: Int
+        if targetGap <= Self.generalResumeTightTargetGap,
+            Self.generalResumeTightSourceRange.contains(sourceGap)
+        {
+            tier = 0
+            confirm = 4
+        } else if Self.generalResumeLocalSourceRange.contains(sourceGap) {
+            tier = 1
+            confirm = 6
+        } else {
+            tier = 2
+            confirm = 7
+        }
+        let cand = Resume(start: runStartTarget, delta: delta, confirm: confirm, carry: a.length)
+        return (cand, (tier, -rawLength, abs(sourceGap)))
     }
 
     /// Note a realigned proposal (`realignedProposal`): `start` the target
     /// position of its first draft, `source` the source position of it,
     /// `drafts` its length, `before` the match that ended at the break,
     /// `single` whether the break was a one-token edit.
-    private func noteRealigned(start: Int, source: Int, drafts: Int, before: Int, single: Bool) {
+    private func noteRealigned(
+        start: Int, source: Int, drafts: Int, before: Int, single: Bool,
+        prefixEnd: Int, hitEnd: Int, back: Int
+    ) {
         guard Self.resumeEnabled else { return }
-        if let r = resume, r.start == start, r.delta == start - source { return }
-        guard single, before >= Self.resumeMinimum,
-            start - lastResumeStart >= Self.resumeSpacing
+        if !Self.generalResumeEnabled {
+            if let r = resume, r.start == start, r.delta == start - source { return }
+            guard single, before >= Self.resumeMinimum,
+                start - lastResumeStart >= Self.resumeSpacing
+            else {
+                // A break too close to the last resume, or not a clean one-token
+                // edit: no carry, and the last resume (if any) is over.
+                resume = nil
+                return
+            }
+            resume = Resume(start: start, delta: start - source, confirm: drafts, carry: before)
+            lastResumeStart = start
+            return
+        }
+        let runStart = single ? start : start - back
+        let delta = start - source
+        if let r = resume, r.start == runStart, r.delta == delta { return }
+        guard before >= Self.resumeMinimum, delta > 0, runStart >= delta,
+            canResumeAgain(start: runStart, anchorEnd: prefixEnd)
         else {
-            // A break too close to the last resume, or not a clean one-token
-            // edit: no carry, and the last resume (if any) is over.
             resume = nil
             return
         }
-        resume = Resume(start: start, delta: start - source, confirm: drafts, carry: before)
-        lastResumeStart = start
+        let confirm: Int
+        if single {
+            confirm = drafts
+        } else {
+            let targetGap = runStart - (prefixEnd + 1)
+            let sourceGap = (source - back) - (hitEnd + 1)
+            if targetGap >= 0, targetGap <= Self.generalResumeTightTargetGap,
+                Self.generalResumeTightSourceRange.contains(sourceGap)
+            {
+                confirm = max(4, drafts + back)
+            } else {
+                confirm = 6
+            }
+        }
+        resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
     }
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
@@ -218,12 +330,21 @@ final class Qwen4ExpMTPContextCopy {
                 index[Self.key(tokens[end - 2], tokens[end - 1], token), default: []]
                     .append(Int32(end))
             }
+            if Self.generalResumeEnabled, let a = lastLongAnchor, end == a.targetEnd + 1 {
+                let nextSource = a.sourceEnd + 1
+                if nextSource < end, tokens[nextSource] == token {
+                    lastLongAnchor = Anchor(
+                        targetEnd: end, sourceEnd: nextSource,
+                        length: min(Self.maximumMatch, a.length + 1))
+                }
+            }
         }
     }
 
     private func truncate(to length: Int) {
         tokens.removeSubrange(length...)
         resume = nil
+        lastLongAnchor = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -272,13 +393,15 @@ final class Qwen4ExpMTPContextCopy {
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
-        let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
+        guard Self.shortEnterMatch > 0, shortQuiet == 0 else {
+            let long = proposal(limit: limit, enter: Self.enterMatch)
+            return (long, false, false)
+        }
         let tinyEnter = Self.tinyEnterMatch
         let tinyOn = head != nil && tinyEnter >= 3 && tinyEnter < Self.shortEnterMatch
         let (drafts, length) = proposalWithLength(
             limit: limit, enter: tinyOn ? tinyEnter : Self.shortEnterMatch)
+        if length >= Self.enterMatch { return (drafts, false, false) }
         guard let first = drafts.first else { return ([], false, false) }
         if length >= Self.shortEnterMatch {
             if Self.shortNeedsAgreement, let known = head?(), known.token != first {
@@ -371,7 +494,8 @@ final class Qwen4ExpMTPContextCopy {
         noteRealigned(
             start: tokens.count, source: bestStart, drafts: last - bestStart,
             before: hit.length,
-            single: abs(bestStart - nominal) <= 1 && bestBack == hit.since)
+            single: abs(bestStart - nominal) <= 1 && bestBack == hit.since,
+            prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack)
         return tokens[bestStart ..< last].map(Int.init)
     }
 
@@ -394,22 +518,38 @@ final class Qwen4ExpMTPContextCopy {
         else { return ([], 0) }
         var bestEnd = -1
         var bestLength = 0
+        var bestAnchor: (resume: Resume, rank: (Int, Int, Int), end: Int, raw: Int)?
         var examined = 0
         for rawEnd in ends.reversed() {
             let end = Int(rawEnd)
             if end >= tail { continue }
             examined += 1
             if examined > Self.candidates { break }
-            var length = 3
+            var raw = 3
             let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
+            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                raw += 1
             }
-            length = carried(length: length, end: end, tail: tail)
+            if raw >= Self.resumeMinimum {
+                updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
+            } else if let cand = anchorResumeCandidate(rawLength: raw, end: end, tail: tail) {
+                if bestAnchor == nil || cand.rank < bestAnchor!.rank {
+                    bestAnchor = (cand.resume, cand.rank, end, raw)
+                }
+            }
+            let length = carried(length: raw, end: end, tail: tail)
             if length > bestLength {
                 bestEnd = end
                 bestLength = length
                 if length == Self.maximumMatch { break }
+            }
+        }
+        if bestLength < Self.resumeMinimum, let cand = bestAnchor {
+            resume = cand.resume
+            let length = carried(length: cand.raw, end: cand.end, tail: tail)
+            if length > bestLength {
+                bestEnd = cand.end
+                bestLength = length
             }
         }
         guard bestLength >= enter else { return ([], 0) }
@@ -450,12 +590,15 @@ final class Qwen4ExpMTPContextCopy {
             if end >= tail { continue }
             examined += 1
             if examined > Self.candidates { break }
-            var length = 3
+            var raw = 3
             let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
+            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                raw += 1
             }
-            length = carried(length: length, end: end, tail: tail)
+            if raw >= Self.resumeMinimum {
+                updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
+            }
+            let length = carried(length: raw, end: end, tail: tail)
             if length > bestLength {
                 bestEnd = end
                 bestLength = length
