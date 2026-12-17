@@ -947,6 +947,16 @@ extension Qwen35GatedDeltaNet {
         return (left, right)
     }
 
+    /// The output projection `qwen4DeferredVerify` ends with.
+    func qwen4VerifyOutput(_ normed: MLXArray) -> MLXArray {
+        if qwen4NarrowTile,
+            let narrow = Qwen4ExpNarrowProjection.apply(outProj, normed, role: .outProjection)
+        {
+            return narrow
+        }
+        return Qwen4ExpAffineQMM.apply(outProj, normed, tile: qwen4Tile ? true : nil)
+    }
+
     /// The MTP verify window of one row with the deferred state stack: the
     /// stacked verify launch's values (`cbv2ForwardCaptured`'s fused branch),
     /// staged as a compact prefix replay. nil (nothing staged) where the mode
@@ -954,7 +964,8 @@ extension Qwen35GatedDeltaNet {
     func qwen4DeferredVerify(
         _ inputs: MLXArray, modelLayerIndex: Int,
         recurrentState: [CBv2RecurrentStateEvaluation],
-        projected: PairedProjection? = nil
+        projected: PairedProjection? = nil,
+        beforeOutput: Bool = false
     ) -> MLXArray? {
         let B = inputs.dim(0)
         let S = inputs.dim(1)
@@ -1073,6 +1084,8 @@ extension Qwen35GatedDeltaNet {
             preconditionFailure(
                 "Qwen4 deferred GDN replay stage failed at layer \(modelLayerIndex): \(error)")
         }
+        // The caller projects this window together with the next one.
+        if beforeOutput { return fused.normed.reshaped(B, S, -1) }
         // `out_proj`'s first weights, read beside the window step.
         let projectionOutInput = Qwen4ExpWeightWarm.before(
             fused.normed.reshaped(B, S, -1), .recurrentOut, weights: [outProj.weight],
