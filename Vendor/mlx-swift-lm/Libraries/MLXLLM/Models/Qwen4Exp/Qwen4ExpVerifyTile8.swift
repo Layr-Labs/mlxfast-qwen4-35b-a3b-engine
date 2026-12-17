@@ -3,6 +3,9 @@
 // Exact 8-bit group-64 verify projections. The half conversion follows 77e17e24.
 // Inspired by akki-rock05's dcdb138e, pair scale and bias in registers here
 // so the original banks and their views remain the only source of weights.
+// Neon Strike 1: add cooperative 8-simdgroup TG-staged kernels (<= 9 KB TG memory,
+// 0 bank conflicts, coalesced factor shuffle, 1-row weight unpack) for widths 2..4
+// and paired TC=8 (joined + split). DARKBLOOM_QWEN4_VERIFY_TILE8_STAGED=0 disables.
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
 
 import Foundation
@@ -26,6 +29,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// Issue all row weight/factor loads before unpacking (`DARKBLOOM_QWEN4_VERIFY_TILE8_RF=0` restores interleaved loads).
     private static let readsFirstEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_RF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let stagedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_STAGED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
@@ -219,6 +228,21 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     (four.pairedOutput, four.pairedOutputSplit) = (wide.joined, wide.split)
                 }
             }
+            if Self.stagedEnabled {
+                if let joined = four.pairedInput,
+                    let staged = Self.preferStagedPair(
+                        inputs, joined: joined, split: four.pairedInputSplit, k: 2048, n: 12_352)
+                {
+                    (four.pairedInput, four.pairedInputSplit) = (staged.joined, staged.split)
+                }
+                if let joined = four.pairedOutput,
+                    let staged = Self.preferStagedPair(
+                        probes.matching(k: 4096, n: 2048), joined: joined,
+                        split: four.pairedOutputSplit, k: 4096, n: 2048)
+                {
+                    (four.pairedOutput, four.pairedOutputSplit) = (staged.joined, staged.split)
+                }
+            }
             if four.pairedInput != nil { windows[4] = four }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
                 let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) split=\(four.pairedInputSplit != nil),\(four.pairedOutputSplit != nil) banks=\(inputs.count)\n"
@@ -400,6 +424,21 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             try error.check()
             let trial = Window(rows: rows, launches: [k: launch])
             var shuffle = shuffleEnabled ? makeShuffle(k: k, n: n, rows: rows) : nil
+            struct StagedOption {
+                let name: String
+                let window: Window
+            }
+            var stagedOptions = [StagedOption]()
+            if stagedEnabled {
+                let chunks = rows == 2 ? [4, 1] : [2, 1]
+                for rowCount in [2, 4] {
+                    for chunk in chunks {
+                        if let w = makeStaged(k: k, n: n, rows: rows, outRows: rowCount, chunk: chunk) {
+                            stagedOptions.append(StagedOption(name: "r\(rowCount)-c\(chunk)", window: w))
+                        }
+                    }
+                }
+            }
             func stock(_ q: QuantizedLinear, _ x: MLXArray, tile: Bool) -> MLXArray? {
                 guard let biases = q.biases else { return nil }
                 let y = Qwen4ExpAffineQMV.tryMatmul(
@@ -447,6 +486,20 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                         }
                         if passed != true { shuffle = nil }
                     }
+                    if !stagedOptions.isEmpty {
+                        stagedOptions = stagedOptions.filter { option in
+                            let passed = try? withError { probe -> Bool in
+                                guard let y = option.window.apply(q, x) else { return false }
+                                try probe.check()
+                                let got = y.view(dtype: .uint16)
+                                let matches = [bits, tileBits, rowBits].map { all(got .== $0) }
+                                try probe.check()
+                                try checkedEval(matches)
+                                return matches.allSatisfy { $0.item(Bool.self) }
+                            }
+                            return passed == true
+                        }
+                    }
                 }
                 inputs.append(x)
             }
@@ -471,18 +524,57 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             }
             let faster = try wins(trial, over: nil, label, error)
             try error.check()
-            let incumbent = faster ? launch : nil
-            guard let shuffle else { return incumbent }
-            // A narrow loss to stock does not remove W8 as an opponent.
-            let won = try? withError { probe -> Bool in
-                for vsW8 in [faster, !faster] {
-                    let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
-                    guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
-                    else { return false }
+            var incumbentWindow: Window? = faster ? trial : nil
+            var incumbentName = faster ? "W8" : "stock"
+            if let shuffle {
+                // A narrow loss to stock does not remove W8 as an opponent.
+                let won = try? withError { probe -> Bool in
+                    for vsW8 in [faster, !faster] {
+                        let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
+                        guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
+                        else { return false }
+                    }
+                    return true
                 }
-                return true
+                if won == true {
+                    incumbentWindow = shuffle
+                    incumbentName = "shuffle"
+                }
             }
-            return won == true ? shuffle.launches[k] : incumbent
+            for option in stagedOptions {
+                let wonIncumbent = (try? withError { probe in
+                    try wins(
+                        option.window, over: incumbentWindow,
+                        "\(label) staged-\(option.name) vs \(incumbentName)", probe)
+                }) ?? false
+                guard wonIncumbent else { continue }
+                if incumbentWindow != nil {
+                    let wonStock = (try? withError { probe in
+                        try wins(
+                            option.window, over: nil,
+                            "\(label) staged-\(option.name) vs stock", probe)
+                    }) ?? false
+                    guard wonStock else { continue }
+                }
+                incumbentWindow = option.window
+                incumbentName = "staged-\(option.name)"
+            }
+            return incumbentWindow?.launches[k]
+        }
+    }
+
+    private static func makeStaged(k: Int, n: Int, rows: Int, outRows: Int, chunk: Int) -> Window? {
+        try? withError { probe in
+            let span = 8 * outRows
+            let launch = stagedKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n),
+                    ("TC", rows), ("ROWS", outRows), ("CHUNK", chunk),
+                ],
+                grid: (32, 8, (n + span - 1) / span), threadGroup: (32, 8, 1),
+                outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
+            try probe.check()
+            return Window(rows: rows, launches: [k: launch])
         }
     }
 
@@ -582,8 +674,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         """
 
     private static let kernel = laneSummed(
-        use: "v8", name: "qwen4_verify_q8_packed_load",
-        source: readsFirstEnabled ? readsFirstSource : source, rows: "2",
+        use: "v8", name: "qwen4_verify_q8_packed_load", source: source, rows: "2",
         store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
         laneStore: """
             if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
@@ -659,11 +750,239 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
     }
 
+    /// Cooperative 8-simdgroup TG-staged 8-row pair route (<= 9 KB TG memory),
+    /// racing ROWS=2 and ROWS=4 against the incumbent (including split inputs).
+    private static func preferStagedPair(
+        _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch,
+        split: MLXFast.MLXFastKernel.Launch?, k: Int, n: Int
+    ) -> (joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? {
+        guard !banks.isEmpty else { return nil }
+        return try? withError { fault -> (
+            joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?
+        )? in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var inputs: [(a: MLXArray, b: MLXArray, both: MLXArray)] = []
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                func probe(_ window: Int) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5144_0B00 + i * 2 + window))
+                    let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
+                    return (noise * factor).asType(.bfloat16)
+                }
+                let a = probe(0)
+                let b = probe(1)
+                let both = concatenated([a, b], axis: 1)
+                try checkedEval([a, b, both])
+                inputs.append((a, b, both))
+            }
+            var bestJoined = joined
+            var bestSplit = split
+            var wonAny = false
+            for outRows in [2, 4] {
+                let span = 8 * outRows
+                let prepareStaged: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch = { kernel in
+                    kernel.prepare(
+                        template: [
+                            ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n),
+                            ("TC", 8), ("ROWS", outRows), ("CHUNK", 1),
+                        ],
+                        grid: (32, 8, (n + span - 1) / span), threadGroup: (32, 8, 1),
+                        outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+                }
+                let candJoined = prepareStaged(stagedKernel)
+                let candSplit = split == nil ? nil : prepareStaged(stagedSplitKernel)
+                try fault.check()
+                var verified = true
+                for x in inputs {
+                    for q in banks {
+                        guard let (w, scales, biases) = packed(q, k: k, n: n) else {
+                            verified = false
+                            break
+                        }
+                        let want = joined([x.both, w, scales, biases])
+                        var got = candJoined([x.both, w, scales, biases])
+                        if let candSplit { got += candSplit([x.a, x.b, w, scales, biases]) }
+                        try fault.check()
+                        guard want.count == 1, got.count == (candSplit == nil ? 1 : 2) else {
+                            verified = false
+                            break
+                        }
+                        let words: MLXArray = want[0].view(dtype: .uint16)
+                        let same = got.map { all($0.view(dtype: .uint16) .== words) }
+                        try checkedEval(same)
+                        try fault.check()
+                        if !same.allSatisfy({ $0.item(Bool.self) }) {
+                            verified = false
+                            break
+                        }
+                    }
+                    if !verified { break }
+                }
+                guard verified else { continue }
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "8-bit pair K=\(k) N=\(n) staged r\(outRows)", outputs: 1
+                ) { alternative, i in
+                    guard let (w, scales, biases) = packed(banks[i % banks.count], k: k, n: n)
+                    else { return [] }
+                    let x = inputs[i % inputs.count]
+                    let y: [MLXArray]
+                    if let curSplit = bestSplit, let candSplit {
+                        y = (alternative ? candSplit : curSplit)([x.a, x.b, w, scales, biases])
+                    } else {
+                        y = (alternative ? candJoined : bestJoined)([x.both, w, scales, biases])
+                    }
+                    try fault.check()
+                    return y
+                }
+                if faster {
+                    bestJoined = candJoined
+                    bestSplit = candSplit
+                    wonAny = true
+                }
+            }
+            return wonAny ? (bestJoined, bestSplit) : nil
+        }
+    }
+
     private static let fourRowKernel = fourRows(
         name: "qwen4_verify_q8_pair_rows4", inputs: ["x"], token: "x + t * K_SIZE")
     private static let fourRowSplitKernel = fourRows(
         name: "qwen4_verify_q8_pair_rows4_split", inputs: ["x", "x2"],
         token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE")
+
+    private static let stagedKernel = makeStagedKernel(
+        name: "qwen4_verify_q8_staged", inputs: ["x"], token: "x + t * K_SIZE")
+    private static let stagedSplitKernel = makeStagedKernel(
+        name: "qwen4_verify_q8_staged_split", inputs: ["x", "x2"],
+        token: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE)")
+
+    private static func makeStagedKernel(
+        name: String, inputs: [String], token: String
+    ) -> MLXFast.MLXFastKernel {
+        let useLaneSum = Qwen4ExpLaneSums.on("v8s")
+        let closing = useLaneSum
+            ? """
+            if (TC * ROWS <= 16) {
+              constexpr int NV = TC * ROWS;
+              constexpr int NP = NV <= 4 ? 4 : (NV <= 8 ? 8 : 16);
+              float flat[NP];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / ROWS][i % ROWS] : 0.0f;
+              const float value = qwen4_lane_sum<NP>(flat, lane);
+              if (lane < uint(NV)) {
+                const uint t = lane / uint(ROWS);
+                const uint r = lane % uint(ROWS);
+                if (base + r >= start) y[t * N_SIZE + base + r] = T(value);
+              }
+            } else {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                constexpr int HALF_T = TC / 2;
+                constexpr int HNV = HALF_T * ROWS;
+                float flat[16];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 16; ++i) flat[i] = i < HNV ? result[h * HALF_T + i / ROWS][i % ROWS] : 0.0f;
+                const float value = qwen4_lane_sum<16>(flat, lane);
+                if (lane < uint(HNV)) {
+                  const uint t = uint(h * HALF_T) + lane / uint(ROWS);
+                  const uint r = lane % uint(ROWS);
+                  if (base + r >= start) y[t * N_SIZE + base + r] = T(value);
+                }
+              }
+            }
+            """
+            : """
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < ROWS; ++r) {
+                const float value = simd_sum(result[t][r]);
+                if (lane == 0 && base + r >= start) y[t * N_SIZE + base + r] = T(value);
+              }
+            }
+            """
+        return MLXFast.metalKernel(
+            name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
+            source: """
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 2048 == 0 && N_SIZE >= ROWS && TC * ROWS <= 32,
+                              "whole factor strips");
+                const uint lane = thread_index_in_simdgroup;
+                const uint simd = simdgroup_index_in_threadgroup;
+                const uint start = (threadgroup_position_in_grid.z * 8 + simd) * uint(ROWS);
+                const uint base = min(start, uint(N_SIZE - ROWS));
+                threadgroup float tg_x[CHUNK * TC][9][32];
+                float result[TC][ROWS] = {};
+                for (uint strip = 0; strip < K_SIZE; strip += 2048) {
+                  uint factors[ROWS];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < ROWS; ++r) {
+                    const uint gi = (base + r) * (K_SIZE / 64) + strip / 64 + lane;
+                    factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+                  }
+                  for (uint step = 0; step < 8; step += uint(CHUNK)) {
+                    if (strip > 0 || step > 0) {
+                      threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    for (uint s = simd; s < uint(CHUNK * TC); s += 8) {
+                      const uint c = s / uint(TC);
+                      const int t = int(s % uint(TC));
+                      const uint col = strip + (step + c) * 256 + lane * 8;
+                      const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+                      const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                      const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                      float sum = 0.0f;
+                      _Pragma("clang loop unroll(full)")
+                      for (int j = 0; j < 4; ++j) {
+                        sum += u[j];
+                        tg_x[s][j][lane] = u[j];
+                      }
+                      _Pragma("clang loop unroll(full)")
+                      for (int j = 0; j < 4; ++j) {
+                        sum += v[j];
+                        tg_x[s][4 + j][lane] = v[j];
+                      }
+                      tg_x[s][8][lane] = sum;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int c = 0; c < CHUNK; ++c) {
+                      const uint s_step = step + uint(c);
+                      const uint col = strip + s_step * 256 + lane * 8;
+                      const ushort owner = ushort(s_step * 4 + lane / 8);
+                      uint2 pw[ROWS];
+                      _Pragma("clang loop unroll(full)")
+                      for (int r = 0; r < ROWS; ++r) {
+                        const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
+                        pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                      }
+                      _Pragma("clang loop unroll(full)")
+                      for (int r = 0; r < ROWS; ++r) {
+                        const half4 lo = half4(as_type<uchar4>(pw[r].x));
+                        const half4 hi = half4(as_type<uchar4>(pw[r].y));
+                        const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                        const float s = float(as_type<T>(sb.x));
+                        const float b = float(as_type<T>(sb.y));
+                        const float4 wlo = float4(lo);
+                        const float4 whi = float4(hi);
+                        _Pragma("clang loop unroll(full)")
+                        for (int t = 0; t < TC; ++t) {
+                          const uint slice = uint(c * TC + t);
+                          float dot8 = 0.0f;
+                          _Pragma("clang loop unroll(full)")
+                          for (int j = 0; j < 4; ++j) dot8 += tg_x[slice][j][lane] * wlo[j];
+                          _Pragma("clang loop unroll(full)")
+                          for (int j = 0; j < 4; ++j) dot8 += tg_x[slice][4 + j][lane] * whi[j];
+                          const float term = s * dot8 + tg_x[slice][8][lane] * b;
+                          result[t][r] += term;
+                        }
+                      }
+                    }
+                  }
+                }
+                \(closing)
+                """,
+            header: useLaneSum ? Qwen4ExpLaneSums.header : "", ensureRowContiguous: true)
+    }
 
     /// `source` for eight tokens with four output rows in one SIMD group. Eight
     /// rows of activations make these launches arithmetic bound: each token's

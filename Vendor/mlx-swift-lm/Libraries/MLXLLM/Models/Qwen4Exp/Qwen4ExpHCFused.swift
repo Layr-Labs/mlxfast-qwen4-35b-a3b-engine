@@ -595,12 +595,33 @@ enum Qwen4ExpHCFused {
                 && plan.rows == 256 && plan.packsPerThread == 2 && plan.up.bits == 8
                 && plan.up.groupSize == 64 && hyper.dtype == .bfloat16
             ? quadUpmixLaunch(tokens: tokens) : nil
+        // Shared weights only where quad did not take this width. The launch
+        // is the lanes kernel with one staged load of the column tile.
+        let shared =
+            quad == nil && grouped && plan.up.bits == 8
+            && Qwen4ExpHCUpmixLanes.verified
+            && plan.windowLimit == maxTokens && tokenGrouped == nil
+            && plan.hidden == 2048 && plan.hcCount == 4 && plan.rows == 256
+            && plan.packsPerThread == 2 && plan.up.groupSize == 64
+            && hyper.dtype == .bfloat16
+            ? Qwen4ExpHCUpmixShared.launch(
+                tokens: tokens, act: actKernel != nil, hidden: plan.hidden, rows: plan.rows,
+                bits: plan.up.bits, groupSize: plan.up.groupSize, packs: plan.packsPerThread,
+                dtype: hyper.dtype) : nil
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if let quad, let activated {
                 let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed, activated]
                 // Both copied windows' up-mix in one launch (`preCheckPairUpmix8`).
                 if let out = Qwen4ExpHCWindow.pairedUpmix(inputs) { return out }
                 return quad(inputs)
+            }
+            if let shared {
+                if actKernel != nil, let activated {
+                    return shared([
+                        combined, plan.up.weight, plan.up.scales, upBiases, normed, activated,
+                    ])
+                }
+                return shared([combined, plan.up.weight, plan.up.scales, upBiases, normed])
             }
             if actKernel != nil, let activated {
                 return upmixLaunch([
