@@ -3547,10 +3547,6 @@ final class Qwen4ExpTextModelInner: Module {
                 residual = staged.residual
                 startLayer = staged.layerCount
                 adoptedLead = staged.lead
-                if staged.isAdjacent, startLayer == layers.count {
-                    Qwen4ExpCopyPrefix.noteWholeAdopted(
-                        layers: startLayer, attention: adoptedAttentionLayers)
-                }
             }
         } else {
             if let current = CBv2MTPCopyPrefixScope.current {
@@ -6238,17 +6234,50 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
-        let mixed = model.hyperConnectionMixer.mix(residual)
-        // Only a greedy verify window offers this scope, and it reads nothing
-        // of the logits but their first maximum and the non-finite flag.
-        if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
-            P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+        // Keep the entire prefix adoption (including replay and KV handoff)
+        // ahead of any read of the second window's speculative picks.
+        let greedy = masksReservedTokens && P.dumpDirectory == nil
+            && Qwen4ExpStageRepeat.spec == nil && !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
+        let mask = greedy ? CBv2ParallelArgMax.deferredValidVocab : nil
+        if let adoption = CBv2MTPCopyPrefixScope.current, adoption.adopted,
+            !Qwen4ExpCopyPrefix.checkEnabled,
+            let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            staged.isAdjacent, staged.layerCount == model.layers.count
         {
-            deferredMask.picked = picked
-            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            if let mask, let picked = staged.pickedHead,
+                case .hidden(let cached) = staged.residual, cached === residual
+            {
+                mask.picked = picked
+                Qwen4ExpCopyPrefix.noteWholeAdopted(staged, cached: true)
+                return (MLXArray.zeros([1, 4, 1], dtype: .bfloat16), residual)
+            }
+            Qwen4ExpCopyPrefix.noteWholeAdopted(staged, cached: false)
+        }
+
+        let mixed = model.hyperConnectionMixer.mix(residual)
+        if let mask {
+            let limit = Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+            // Only the adjacent window finished beside this one qualifies.
+            // A future pair lead never supplies head inputs.
+            if !Qwen4ExpCopyPrefix.checkEnabled,
+                let next = CBv2MTPCopyPrefixScope.adjacent?.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+                next.isAdjacent, next.owner === model, next.layerCount == model.layers.count,
+                let last = model.layers.last
+            {
+                lazy var second: MLXArray = last.materialize(next.residual)
+                let mixSecond: () -> MLXArray = { self.model.hyperConnectionMixer.mix(second) }
+                if let pair = planeHead.pickPair(lmHead, xA: mixed, xB: mixSecond, limit: limit) {
+                    next.residual = .hidden(second)
+                    next.pickedHead = pair.second
+                    next.evaluationRoots += [second, pair.second.tokens, pair.second.nonFinite]
+                    mask.picked = pair.first
+                    return (MLXArray.zeros([1, 4, 1], dtype: .bfloat16), residual)
+                }
+            }
+            if let picked = planeHead.pick(lmHead, x: mixed, limit: limit) {
+                mask.picked = picked
+                return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
         }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
@@ -6259,12 +6288,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             headInput = mixed
         }
         let logits: MLXArray
-        if masksReservedTokens,
-            let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
-            P.dumpDirectory == nil,
-            Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
-        {
+        if let deferredMask = mask {
             let raw = unmaskedHeadLogits(headInput)
             if raw.ndim > 0, raw.dim(-1) == Qwen4ExpReservedTokenMask.vocabularySize,
                 Qwen4ExpReservedTokenMask.lowestFinite(raw.dtype) != nil
@@ -6445,7 +6469,7 @@ enum Qwen4ExpCopyPrefix {
         if enabledByEnvironment, adjacentLayers > 0 {
             let msg =
                 on
-                ? "[qwen4-pair] last layer paired: the short round is the head alone\n"
+                ? "[qwen4-pair] last layer paired: the short round skips the decoder layers\n"
                 : "[qwen4-pair] last layer not paired (DARKBLOOM_QWEN4_MTP_PAIR_LAST=0)\n"
             FileHandle.standardError.write(Data(msg.utf8))
         }
@@ -6454,13 +6478,15 @@ enum Qwen4ExpCopyPrefix {
     nonisolated(unsafe) private static var wholeNoted = false
 
     /// One line the first time a paired window of all `layers` layers is adopted.
-    static func noteWholeAdopted(layers: Int, attention: Int) {
+    static func noteWholeAdopted(_ staged: Qwen4ExpSpeculativeVerifyPrefix, cached: Bool) {
         guard !wholeNoted else { return }
         wholeNoted = true
+        let layers = staged.layerCount, attention = staged.attentionViews.count
+        let action = cached ? "reused paired head picks" : "head only"
         FileHandle.standardError.write(
             Data(
                 ("[qwen4-pair] adopted a paired window of all \(layers) layers "
-                    + "(\(attention) attention views): the round ran its head alone (first use)\n").utf8))
+                    + "(\(attention) attention views): \(action) (first use)\n").utf8))
     }
 
     /// The paired window's last layer (38) runs behind the round's result, in
@@ -7010,13 +7036,14 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let expectedPosition: Int
     let layerIndices: [Int]
     let stateIndices: [Int]
-    let residual: Qwen4ExpDecoderLayer.Residual
+    var residual: Qwen4ExpDecoderLayer.Residual
+    var pickedHead: Qwen4ExpPlaneHead.Pick?
     let detachedEvaluation: CBv2RecurrentStateEvaluation
     let sortMinimumAssignments: Int?
     let hcWindowActive: Bool
     let verifyTile8Active: Bool
     let stream: MLX.Stream
-    let evaluationRoots: [MLXArray]
+    var evaluationRoots: [MLXArray]
     /// The caches the prefix's attention layers ran on, in layer order.
     let attentionViews: [PagedLayerCache]
     let attentionChain: PagedLayerCache.AheadChain?

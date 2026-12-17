@@ -166,9 +166,11 @@ enum Qwen4ExpKernelChoice {
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
         trials customTrials: Int? = nil, cutoff: Double = 0.98,
+        // A caller reporting its own final decision needs an actual trial, even with pins.
+        reportRatio: ((Double) -> Void)? = nil,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
-        if let pinned = pins[label] {
+        if reportRatio == nil, let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
@@ -202,6 +204,10 @@ enum Qwen4ExpKernelChoice {
         }
         let ratio = ratios.sorted()[pairCount / 2]
         let chosen = ratio < cutoff
+        if let reportRatio {
+            reportRatio(ratio)
+            return chosen
+        }
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))
