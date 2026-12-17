@@ -1392,7 +1392,9 @@ final class Qwen4ExpAttention: Module {
         batchedQSAEnabled: Bool? = nil,
         promptTail: Bool = false, assistantRow: MLXArray? = nil,
         deferCopyQuery: Bool = false,
-        projected: [MLXArray]? = nil, beforeOutput: Bool = false
+        projected: [MLXArray]? = nil,
+        preparedQK: (queries: MLXArray, keys: MLXArray)? = nil,
+        beforeOutput: Bool = false
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -1477,14 +1479,21 @@ final class Qwen4ExpAttention: Module {
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
-        let prepared =
-            (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
-            ? Qwen4ExpQSAQKKernel.apply(
-                q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
-                qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
-                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
-                base: ropeBase)
-            : nil
+        let prepared: (queries: MLXArray, keys: MLXArray)?
+        if let preparedQK, localDenseFold != nil, B == 1, positionIds == nil, qsaType == x.dtype,
+            rope is RoPE, !queryFree
+        {
+            prepared = preparedQK
+        } else {
+            prepared =
+                (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
+                ? Qwen4ExpQSAQKKernel.apply(
+                    q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
+                    qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
+                    eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
+                    base: ropeBase)
+                : nil
+        }
         if queryFree, prepared != nil { Qwen4ExpPrimeQueryFree.record() }
         let queries: MLXArray =
             queryFree
@@ -2282,9 +2291,9 @@ final class Qwen4ExpAttention: Module {
     }
 
     /// The input projections of two four-row windows in one eight-row launch
-    /// (`Qwen4ExpLocalTileFold`, checked at load), split by window.
+    /// (`Qwen4ExpLocalTileFold`, checked at load), split by window plus joined.
     func pairedProjections(_ first: MLXArray, _ second: MLXArray)
-        -> ([MLXArray], [MLXArray])?
+        -> (left: [MLXArray], right: [MLXArray], joined: [MLXArray])?
     {
         guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
             let key = indexer.denseKeyOnlyLinear(),
@@ -2295,7 +2304,32 @@ final class Qwen4ExpAttention: Module {
         else { return nil }
         let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
         let right: [MLXArray] = folded.map { $0[0..., 4 ..< 8, 0...] }
-        return (left, right)
+        return (left, right, folded)
+    }
+
+    /// Single 8-row Q/K norm + RoPE launch for both four-row windows before
+    /// either attention runs (`row 4 + l` uses `offset + 4`).
+    func pairedQK(
+        joined: [MLXArray], cache: PagedLayerCache, expectedSecondOffset: Int
+    ) -> (first: (queries: MLXArray, keys: MLXArray), second: (queries: MLXArray, keys: MLXArray))? {
+        guard Qwen4ExpQSAQKKernel.pairActive,
+            Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
+            !cache.qwen4HasWriteFault,
+            cache.offset + 4 == expectedSecondOffset,
+            Qwen4ExpDenseIndexKeyOnly.isEnabled,
+            !Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                offset: cache.offset, compressRatio: indexer.compressRatio,
+                tokenBudget: indexer.tokenBudget),
+            cache.offset + 8 <= indexer.tokenBudget,
+            rope is RoPE, joined.count >= 2
+        else { return nil }
+        let qsaType = Qwen4ExpNativeSparseGQA.activationType(joined[0].dtype)
+        guard qsaType == joined[0].dtype else { return nil }
+        let q = joined[0].reshaped(1, 8, attentionHeads, -1).split(parts: 2, axis: -1)[0]
+        let k = joined[1].reshaped(1, 8, kvHeads, -1)
+        return Qwen4ExpQSAQKKernel.applyPair(
+            q: q, k: k, qWeight: qNorm.weight, kWeight: kNorm.weight,
+            eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase)
     }
 
     /// The output projection of two windows, together where the eight-row
@@ -2886,7 +2920,10 @@ final class Qwen4ExpDecoderLayer: Module {
 
     /// An attention layer's mixers and input projections for both windows.
     func pairedAttentionInput(_ current: Residual, _ next: Residual)
-        -> (left: PreparedInput, right: PreparedInput, projected: ([MLXArray], [MLXArray]))?
+        -> (
+            left: PreparedInput, right: PreparedInput,
+            projected: ([MLXArray], [MLXArray]), joined: [MLXArray]
+        )?
     {
         guard Self.pairsAttention, !isLinear, !hasPLE, ple == nil, let selfAttn,
             Qwen4ExpVerifyTile8.window?.pairedOutput != nil,
@@ -2908,7 +2945,8 @@ final class Qwen4ExpDecoderLayer: Module {
         guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
-            PreparedInput(mixer: right, projection: nil), projected
+            PreparedInput(mixer: right, projection: nil),
+            (projected.left, projected.right), projected.joined
         )
     }
 
@@ -4001,15 +4039,21 @@ final class Qwen4ExpTextModelInner: Module {
                 let input = layer.pairedAttentionInput(current, residual)
             else { return nil }
             let prepared = (input.left, input.right)
+            let pairedQK = Qwen4ExpQSAQKKernel.pairActive
+                ? attention.pairedQK(
+                    joined: input.joined, cache: owner, expectedSecondOffset: position)
+                : nil
             let first: MLXArray = attention.cbv2Forward(
-                input.left.mixer.1, cache: owner, projected: input.projected.0, beforeOutput: true)
+                input.left.mixer.1, cache: owner, projected: input.projected.0,
+                preparedQK: pairedQK?.first, beforeOutput: true)
             // Only the current window's real write opens the next one's view.
             guard !owner.qwen4HasWriteFault, owner.offset == position,
                 let view = owner.speculativeWindowView(width: 4)
             else { return (prepared, (attention.verifyOutput(first), nil)) }
             scope.views.append(view)
             let second: MLXArray = attention.cbv2Forward(
-                input.right.mixer.1, cache: view, projected: input.projected.1, beforeOutput: true)
+                input.right.mixer.1, cache: view, projected: input.projected.1,
+                preparedQK: pairedQK?.second, beforeOutput: true)
             guard let w = view.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
                 !view.qwen4HasWriteFault
             else { return (prepared, (attention.verifyOutput(first), nil)) }
@@ -4557,11 +4601,18 @@ final class Qwen4ExpTextModelInner: Module {
                     viewA = first
                     if let input = layer.pairedAttentionInput(a, b) {
                         // As `AdjacentLane.attend`: one launch for both input
-                        // projections, each window's write and read, one launch
-                        // for both output projections.
+                        // projections, one 8-row Q/K norm+RoPE launch when
+                        // active, each window's write and read, one launch for
+                        // both output projections.
+                        let pairedQK =
+                            (Qwen4ExpQSAQKKernel.pairActive && Qwen4ExpQSAQKKernel.pairLeadEnabled)
+                            ? attention.pairedQK(
+                                joined: input.joined, cache: first,
+                                expectedSecondOffset: first.offset + 4)
+                            : nil
                         let outA: MLXArray = attention.cbv2Forward(
                             input.left.mixer.1, cache: first, projected: input.projected.0,
-                            beforeOutput: true)
+                            preparedQK: pairedQK?.first, beforeOutput: true)
                         guard Self.leadWindowBuilt(first),
                             let next = first.speculativeWindowViewAfter(width: 4)
                         else { return false }
@@ -4569,7 +4620,7 @@ final class Qwen4ExpTextModelInner: Module {
                         viewB = next
                         let outB: MLXArray = attention.cbv2Forward(
                             input.right.mixer.1, cache: next, projected: input.projected.1,
-                            beforeOutput: true)
+                            preparedQK: pairedQK?.second, beforeOutput: true)
                         guard Self.leadWindowBuilt(next) else { return false }
                         let pair = attention.pairedOutput(outA, outB)
                         prepared = (input.left, input.right)
@@ -5441,7 +5492,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
         Qwen4ExpPromptTailHead.prepare(lmHead)
-        Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
+        let firstAttention = model.layers.lazy.compactMap { $0.selfAttn }.first
+        Qwen4ExpQSAQKLanes.preCheck(firstAttention)
+        Qwen4ExpQSAQKKernel.preCheckPair(firstAttention)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
