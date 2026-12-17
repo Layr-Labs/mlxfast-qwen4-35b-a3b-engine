@@ -42,6 +42,12 @@ final class Qwen4ExpMTPContextCopy {
     private var quiet = 0
     private var shortMisses = 0
     private var shortQuiet = 0
+    // Search once for a committed token suffix. The long threshold, the
+    // fallback threshold, and the next-window lookup share the same ranking.
+    private var suffixMatch: (end: Int, length: Int)?
+    // Several stages query the same committed prefix before the next record.
+    // Key by policy state and invalidate on any mutation to the token index.
+    private var cached: (limit: Int, allowShort: Bool, tokens: [Int], short: Bool)?
 
     static let shortMissesBeforeQuiet = 2
     static let shortQuietRounds = 16
@@ -83,6 +89,8 @@ final class Qwen4ExpMTPContextCopy {
                 truncate(to: position)
             }
             guard position == tokens.count else { return }
+            cached = nil
+            suffixMatch = nil
             tokens.append(token)
             let end = tokens.count - 1
             if end >= 2 {
@@ -93,6 +101,8 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func truncate(to length: Int) {
+        cached = nil
+        suffixMatch = nil
         tokens.removeSubrange(length...)
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
@@ -117,11 +127,15 @@ final class Qwen4ExpMTPContextCopy {
     /// `short` tells `observe` which source the round used. Pure.
     func proposeRound(limit: Int) -> (drafts: [Int], short: Bool) {
         guard quiet == 0 else { return ([], false) }
+        let allowShort = Self.shortEnterMatch > 0 && shortQuiet == 0
+        if let cached, cached.limit == limit, cached.allowShort == allowShort {
+            return (cached.tokens, cached.short)
+        }
         let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false) }
-        let short = proposal(limit: limit, enter: Self.shortEnterMatch)
-        return (short, !short.isEmpty)
+        let short = long.isEmpty && allowShort ? proposal(limit: limit, enter: Self.shortEnterMatch) : []
+        let result = short.isEmpty ? long : short
+        cached = (limit, allowShort, result, !short.isEmpty)
+        return (result, !short.isEmpty)
     }
 
     /// A round began with no copied drafts while the short source was
@@ -130,13 +144,12 @@ final class Qwen4ExpMTPContextCopy {
         if shortQuiet > 0 { shortQuiet -= 1 }
     }
 
-    private func proposal(limit: Int, enter: Int) -> [Int] {
-        guard limit >= Self.minimumCopy, tokens.count > enter else {
-            return []
-        }
+    private func bestSuffix() -> (end: Int, length: Int) {
+        if let suffixMatch { return suffixMatch }
+        guard tokens.count >= 3 else { return (-1, 0) }
         let tail = tokens.count - 1
         guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return [] }
+        else { return (-1, 0) }
         var bestEnd = -1
         var bestLength = 0
         var examined = 0
@@ -156,6 +169,15 @@ final class Qwen4ExpMTPContextCopy {
                 if length == Self.maximumMatch { break }
             }
         }
+        suffixMatch = (bestEnd, bestLength)
+        return (bestEnd, bestLength)
+    }
+
+    private func proposal(limit: Int, enter: Int) -> [Int] {
+        guard limit >= Self.minimumCopy, tokens.count > enter else {
+            return []
+        }
+        let (bestEnd, bestLength) = bestSuffix()
         guard bestLength >= enter else { return [] }
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
@@ -179,29 +201,7 @@ final class Qwen4ExpMTPContextCopy {
             currentDrafts.count >= depth,
             tokens.count > minimumMatch
         else { return nil }
-        let tail = tokens.count - 1
-        guard tail >= 2,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
-        var bestEnd = -1
-        var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var length = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
-            }
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
-            }
-        }
+        let (bestEnd, bestLength) = bestSuffix()
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
         let nextFirst = currentFirst + depth

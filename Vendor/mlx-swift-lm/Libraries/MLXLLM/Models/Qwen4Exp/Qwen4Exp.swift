@@ -2599,12 +2599,12 @@ final class Qwen4ExpDecoderLayer: Module {
             (mlpHyper, mlpMixed, mlpInject) = mlpHyperConnection.injectThenProject(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
         } else {
-            hiddenStates = applyHyperInjection(
+            hiddenStates = Self.applyHyperInjection(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
             (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
         }
         let mlpBranch = Qwen4ExpSparseMoePrefill.apply(mlp, mlpMixed) ?? mlp(mlpMixed)
-        return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+        return Self.applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
     func cbv2Forward(
@@ -2643,7 +2643,7 @@ final class Qwen4ExpDecoderLayer: Module {
             return hidden
         case .pending(let branch, let hyper, let injection):
             return Qwen4ExpDecodeProfile.stage("mlp_residual") {
-                applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
+                Self.applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
             }
         }
     }
@@ -2849,7 +2849,8 @@ final class Qwen4ExpDecoderLayer: Module {
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
         } else {
             hiddenStates = P.stage("attn_residual") {
-                applyHyperInjection(branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
+                Self.applyHyperInjection(
+                    branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
             }
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
             hiddenStates = Qwen4ExpStageRepeat.chained("hc", hiddenStates) {
@@ -2899,7 +2900,7 @@ final class Qwen4ExpDecoderLayer: Module {
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 
-    private func applyHyperInjection(
+    static func applyHyperInjection(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
     ) -> MLXArray {
         if Qwen4ExpFusions.isEnabled {
@@ -3010,6 +3011,23 @@ final class Qwen4ExpTextModelInner: Module {
         lastLayerTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
+        cbv2Tail(
+            inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+            recurrentState: recurrentState, positionIds: positionIds,
+            captureRecurrentWindow: captureRecurrentWindow,
+            lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE, fuse: false).hidden
+    }
+
+    func cbv2Tail(
+        _ inputs: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        caches: [any CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray? = nil,
+        captureRecurrentWindow: Bool = false,
+        lastLayerTailRows: Int = 0,
+        decodePLE: Bool = false, fuse: Bool = true
+    ) -> (hidden: MLXArray, mixed: MLXArray?) {
         // The engine's step forward (`cbv2Forward` and MTP verify enter here).
         cpuPreramp?.forwardBegan()
         defer { cpuPreramp?.forwardEnded() }
@@ -3169,9 +3187,16 @@ final class Qwen4ExpTextModelInner: Module {
             }
         }
         guard let last = layers.last else {
-            return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            return (embedAndTile(inputs, inputEmbeddings: inputEmbeddings), nil)
         }
-        return last.materialize(residual)
+        if fuse, lastLayerTailRows == 0,
+            case .pending(let b, let h, let g) = residual,
+            let out = Qwen4ExpFinalHCFused.applyPending(
+                hyperConnectionMixer, branch: b, hyper: h, injection: g)
+        {
+            return (out.hidden, out.mixed)
+        }
+        return (last.materialize(residual), nil)
     }
 
     func copyPrefixLayerIndices() -> [Int] {
@@ -3285,11 +3310,12 @@ final class Qwen4ExpTextModelInner: Module {
         lastLayerTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
-        let residual = cbv2ForwardResidual(
+        let (residual, fused) = cbv2Tail(
             inputs, inputEmbeddings: inputEmbeddings, caches: caches,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE)
+        if let fused { return fused }
         return Qwen4ExpDecodeProfile.stage("final_hc") {
             // The stepper's long forward reads one row: mix the kept tail only.
             if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
@@ -4372,11 +4398,11 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             P.endDump(logits: logits)
             return (logits, residual)
         }
-        let residual = model.cbv2ForwardResidual(
+        let (residual, fused) = model.cbv2Tail(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
-        let mixed = model.hyperConnectionMixer.mix(residual)
+        let mixed = fused ?? model.hyperConnectionMixer.mix(residual)
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
             let payload = packedHead.warmablePayload(for: lmHead, rows: mixed.dim(1))
@@ -4553,11 +4579,13 @@ enum Qwen4ExpCopyPrefix {
     static let layerCount: Int = {
         if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-            let parsed = Int(raw), parsed == 3
+            let parsed = Int(raw), (2 ... 3).contains(parsed)
         {
-            return 3
+            return parsed
         }
-        return 2
+        // A third consecutive linear layer may run before the next host decision.
+        // The geometry and identity checks remain mandatory at adoption.
+        return 3
     }()
 
     static let logEnabled: Bool = {
