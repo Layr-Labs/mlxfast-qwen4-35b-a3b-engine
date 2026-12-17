@@ -12,15 +12,15 @@ enum Qwen4ExpDraftListPick {
     static let enabled = Qwen4ExpInlineMTPAssistant.draftPickEnabled
         && Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LIST_PICK")
 
-    private nonisolated(unsafe) static let empty = MLXArray([Int32](repeating: 0, count: 65))
+    private nonisolated(unsafe) static let empty = MLXArray([Int32](repeating: 0, count: 129))
 
     static func apply(
         _ prefix: MLXArray, tail: MLXArray?, entries: MLXArray?, confidence: Bool
     ) -> (token: MLXArray, confidence: MLXArray?)? {
-        guard enabled, prefix.size == 49_152, prefix.dtype == .bfloat16,
+        guard enabled, prefix.size == 32_768, prefix.dtype == .bfloat16,
             (tail == nil && entries == nil)
-                || (tail?.size == 64 && tail?.dtype == .bfloat16
-                    && entries?.size == 65 && entries?.dtype == .int32),
+                || (tail?.size == 128 && tail?.dtype == .bfloat16
+                    && entries?.size == 129 && entries?.dtype == .int32),
             Device.defaultDevice().deviceType == .gpu, verified
         else { return nil }
         return try? withError {
@@ -80,19 +80,19 @@ enum Qwen4ExpDraftListPick {
     private static let verified: Bool = (try? withError { _ in try checkPlans() }) ?? false
 
     private static func checkPlans() throws -> Bool {
-        var values = (0 ..< 49_152).map { Float(($0 * 191) % 1021 - 510) / 128 }
+        var values = (0 ..< 32_768).map { Float(($0 * 191) % 1021 - 510) / 128 }
         values[127] = 12
-        values[49_151] = 12
+        values[32767] = 12
         let prefix = MLXArray(values).asType(.bfloat16)
-        for n in [0, 1, 11, 64] {
-            var extras = [Float](repeating: n == 11 ? 12 : 14, count: 64)
+        for n in [0, 1, 11, 128] {
+            var extras = [Float](repeating: n == 11 ? 12 : 14, count: 128)
             for i in 0 ..< max(0, n - 1) { extras[i] = -3 }
             let tail = n == 0 ? nil : MLXArray(extras).asType(.bfloat16)
-            let ids = (0 ..< 64).map { Int32(70_000 + 5 * min($0, n - 1)) }
+            let ids = (0 ..< 128).map { Int32(70_000 + 5 * min($0, n - 1)) }
             let entries = n == 0 ? empty : MLXArray([Int32(n)] + ids)
             let row = (tail.map { concatenated([prefix, $0]) } ?? prefix).reshaped([1, -1])
             let index = argMax(row, axis: -1).asType(.int32)
-            let x = row[0..., 0 ..< (49_152 + n)].asType(.float32)
+            let x = row[0..., 0 ..< (32_768 + n)].asType(.float32)
             let reference = exp(x.max(axis: -1) - logSumExp(x, axis: -1))
             guard let simple = plain.run(prefix, tail: tail, entries: entries),
                 let result = gated.run(prefix, tail: tail, entries: entries),
@@ -101,7 +101,7 @@ enum Qwen4ExpDraftListPick {
             try checkedEval([index, reference, simple.token, result.token, p])
             let i = Int(index.item(Int32.self))
             guard (0 ..< row.size).contains(i) else { return false }
-            let expected = i < 49_152 ? Int32(i) : ids[i - 49_152]
+            let expected = i < 32_768 ? Int32(i) : ids[i - 32_768]
             guard simple.token.item(Int32.self) == expected, result.token.item(Int32.self) == expected,
                 p.item(Float.self).bitPattern == reference.item(Float.self).bitPattern
             else { return false }
@@ -117,7 +117,7 @@ enum Qwen4ExpDraftListPick {
         const uint lane = thread_index_in_simdgroup;
         const uint group = threadgroup_position_in_grid.x;
         const uint first = thread_position_in_grid.x * 4;
-        const uint end = 49152u + uint(entries[0]);
+        const uint end = 32768u + uint(entries[0]);
         float peak = -metal::numeric_limits<float>::max();
         float sum = 0;
         uint column = first;
@@ -131,8 +131,8 @@ enum Qwen4ExpDraftListPick {
           float v[4];
           for (uint i = 0; i < 4; ++i) {
             const uint j = offset + i;
-            v[i] = base < 49152u ? float(prefix[j])
-                : (j < end ? float(tail[j - 49152u]) : -metal::numeric_limits<float>::infinity());
+            v[i] = base < 32768u ? float(prefix[j])
+                : (j < end ? float(tail[j - 32768u]) : -metal::numeric_limits<float>::infinity());
             if (metal::isnan(v[i])) firstNan = metal::min(firstNan, j);
             if (peak < v[i]) { peak = v[i]; column = j; }
           }
@@ -170,7 +170,7 @@ enum Qwen4ExpDraftListPick {
         winner = simd_min(winner);
         if (lane == 0) {
           const uint c = winner & 65535u;
-          token[0] = c < 49152u ? int(c) : entries[1 + c - 49152u];
+          token[0] = c < 32768u ? int(c) : entries[1 + c - 32768u];
         }
         """
 

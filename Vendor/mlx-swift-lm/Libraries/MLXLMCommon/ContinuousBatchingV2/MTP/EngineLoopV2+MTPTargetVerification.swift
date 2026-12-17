@@ -523,7 +523,10 @@ extension EngineLoopV2 {
             }
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
-            if let fusedTopTwoProvider {
+            if let picked = deferredTailMask?.picked {
+                scores = picked.tokens.reshaped([rows.count, columns.count])
+                nonFinite = picked.nonFinite.reshaped([rows.count, columns.count])
+            } else if let fusedTopTwoProvider {
                 let batch = output.logits.dim(0)
                 let width = output.logits.dim(1)
                 let vocabulary = output.logits.dim(2)

@@ -49,10 +49,10 @@ struct Qwen4ExpDraftListQMV {
         }
         guard let outputs, outputs.count == (entries == nil ? 1 : 2),
             outputs[0].dtype == .bfloat16, outputs[0].ndim == 3,
-            outputs[0].shape3 == (1, 1, 49_152),
+            outputs[0].shape3 == (1, 1, 32_768),
             entries == nil
                 || (outputs[1].dtype == .bfloat16 && outputs[1].ndim == 3
-                    && outputs[1].shape3 == (1, 1, 64))
+                    && outputs[1].shape3 == (1, 1, 128))
         else { return nil }
         return (outputs[0], entries == nil ? nil : outputs[1])
     }
@@ -70,15 +70,15 @@ struct Qwen4ExpDraftListQMV {
 
         return try? withError { error -> Self? in
             let prefix = Bank(
-                weight: low.weight[0 ..< 49_152], scales: low.scales[0 ..< 49_152],
-                biases: biases[0 ..< 49_152])
+                weight: low.weight[0 ..< 32_768], scales: low.scales[0 ..< 32_768],
+                biases: biases[0 ..< 32_768])
             // One uint4 per group of four adjacent rows. Preserve both BF16 bit patterns.
             let pairs = stacked([prefix.scales, prefix.biases], axis: 2).view(dtype: .uint32)
-                .reshaped(12_288, 4, 32).transposed(0, 2, 1).contiguous()
+                .reshaped(8_192, 4, 32).transposed(0, 2, 1).contiguous()
             try error.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(pairs)
-            guard pairs.dtype == .uint32, pairs.shape == [12_288, 32, 4] else { return nil }
+            guard pairs.dtype == .uint32, pairs.shape == [8_192, 32, 4] else { return nil }
             let bank = Bank(weight: low.weight, scales: low.scales, biases: biases)
             var plan = Self(
                 stream: .default, bank: bank, prefixWeight: prefix.weight, factors: pairs)
@@ -92,7 +92,7 @@ struct Qwen4ExpDraftListQMV {
                             [1, 1, 2048], key: MLXRandom.key(UInt64(0x5144_0000 + i)))
                         * scale).asType(.bfloat16)
                     let probe = Probe(
-                        x: x, bank: bank, count: listed ? [1, 11, 64][i] : 0)
+                        x: x, bank: bank, count: listed ? [1, 11, 128][i] : 0)
                     try error.check()
                     let stock = probe.stock(prefix)
                     try error.check()
@@ -163,9 +163,9 @@ struct Qwen4ExpDraftListQMV {
                 tail = nil
                 return
             }
-            let ids = (0 ..< 64).map { i in
+            let ids = (0 ..< 128).map { i in
                 Int32(
-                    49_152 + min(i, count - 1) * (bank.weight.dim(0) - 49_153) / max(1, count - 1))
+                    32_768 + min(i, count - 1) * (bank.weight.dim(0) - 32_769) / max(1, count - 1))
             }
             let values = MLXArray([Int32(count)] + ids)
             let index = values[1...]
@@ -219,9 +219,9 @@ struct Qwen4ExpDraftListQMV {
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
             source: source, ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)], grid: (32, 2, listed ? 6152 : 6144),
+            template: [("T", DType.bfloat16)], grid: (32, 2, listed ? 4112 : 4096),
             threadGroup: (32, 2, 1),
-            outputShapes: listed ? [[1, 1, 49_152], [1, 1, 64]] : [[1, 1, 49_152]],
+            outputShapes: listed ? [[1, 1, 32_768], [1, 1, 128]] : [[1, 1, 32_768]],
             outputDTypes: listed ? [.bfloat16, .bfloat16] : [.bfloat16])
     }
 
@@ -234,9 +234,9 @@ struct Qwen4ExpDraftListQMV {
         """
 
     private static let selectRows = """
-        if (first >= 49152u) {
+        if (first >= 32768u) {
           dst = tail;
-          offset -= 49152u;
+          offset -= 32768u;
           for (uint r = 0; r < 4; ++r) {
             rows[r] = metal::min(uint(entries[1 + offset + r]), 151679u);
           }
@@ -255,7 +255,7 @@ struct Qwen4ExpDraftListQMV {
 
     private static let listedFactors = """
           uint4 sb;
-          if (first < 49152u) {
+          if (first < 32768u) {
             sb = ((const device uint4*)pairs)[first / 4 * 32 + group];
           } else {
             _Pragma("clang loop unroll(full)")

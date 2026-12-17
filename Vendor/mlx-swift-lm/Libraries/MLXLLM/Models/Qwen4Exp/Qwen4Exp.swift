@@ -3626,6 +3626,7 @@ public class Qwen4ExpTextModel:
     /// Verify windows score on the multi-token head (`Qwen4ExpMultirowHead`).
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
+    private let planeHead = Qwen4ExpPlaneHead()
     private let verifyTile8 = Qwen4ExpVerifyTile8()
     private let hcWindow = Qwen4ExpHCWindow()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
@@ -4138,6 +4139,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             let result = Qwen4ExpAffineQMM.preCheckTiles(lmHead)
             packedHead.prepare(lmHead)
+            if masksReservedTokens, !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction {
+                planeHead.prepare(
+                    lmHead, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                    full: unmaskedHeadLogits)
+            }
             checked += result.checked
             failed += result.failed
         }
@@ -4689,6 +4695,17 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
         let mixed = model.hyperConnectionMixer.mix(residual)
+        // Only a greedy verify window offers this scope, and it reads nothing
+        // of the logits but their first maximum and the non-finite flag.
+        if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
+            P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
+            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
+            let picked = planeHead.pick(
+                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+        {
+            deferredMask.picked = picked
+            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+        }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
             let payload = packedHead.warmablePayload(for: lmHead, rows: mixed.dim(1))
