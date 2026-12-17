@@ -9,7 +9,7 @@ import MLXLMCommon
 
 struct Qwen4ExpExpertTail {
     typealias Packed = Qwen4ExpMoEDecodeFolds.Packed
-    private typealias Launch = MLXFast.MLXFastKernel.Launch
+    typealias Launch = MLXFast.MLXFastKernel.Launch
     private typealias Run = ([MLXArray]) -> [MLXArray]
 
     let shared: Packed
@@ -17,7 +17,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
+        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4, parallelR2Shared
     }
 
     private struct Plan {
@@ -33,6 +33,7 @@ struct Qwen4ExpExpertTail {
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_PACKED_TAIL")
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
         && Qwen4ExpAffineQMV.tailParallelEnabled
+    private static let sharedRowsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_TAIL_SHARED")
 
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
@@ -90,7 +91,7 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 {
+        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 || plan.method == .parallelR2Shared {
             inputs.append(contentsOf: [scores, gate])
             return plan.launch(inputs).first
         }
@@ -184,7 +185,10 @@ struct Qwen4ExpExpertTail {
         }
 
         let forced = pick(rows: rows)
-        let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2, .balanced4]
+        var candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2, .balanced4]
+        if forced == nil && Self.sharedRowsEnabled {
+            candidates.append(.parallelR2Shared)
+        }
         var winner: Plan?
         for method in candidates {
             let trial = try? withError { error -> (Plan, [Run])? in
@@ -278,22 +282,21 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
-    /// The tail of two windows takes the `.balanced4` schedule whatever won for
-    /// one window: on an M5 Max it was 1 % faster on copied text for eight rows
-    /// and slower for four. `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED=0` follows
-    /// the four-row choice.
-    private static let pairBalanced =
-        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED")
+    private static let parallelShared = MLXFast.metalKernel(
+        name: "qwen4_tail_packed_parallel_shared", inputNames: names + ["scores", "gate"],
+        outputNames: ["y"], source: parallelSharedSource,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+        ensureRowContiguous: true)
 
-    /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
+    /// `.parallelR2`, `.balanced4`, or `.parallelR2Shared` over the eight rows of two windows, one output a window.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
-        else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
         let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
             + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
-        if method == .balanced4 || pairBalanced {
+        guard allowed, let method4 = lock.withLock({ selected[4]?.method }),
+            method4 == .parallelR2 || method4 == .parallelR2Shared || method4 == .balanced4
+        else { return nil }
+        if method4 == .balanced4 {
             let store = "y[t * N + n + channel] = "
             let src = laneSum ? balancedLaneSource : balancedSource
             guard src.components(separatedBy: store).count == 2 else { return nil }
@@ -323,6 +326,59 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
+    /// 2-tokens-per-TG `.parallelR2` over the eight rows of two windows (4x `w_s` reads, 4,096 TGs).
+    static func pairedWindows2RowLaunch() -> Launch? {
+        let store = "y[(baseT + dt) * N + n + lane] = "
+        guard allowed, parallelSharedSource.components(separatedBy: store).count == 2 else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_2row", inputNames: names + ["scores", "gate"],
+            outputNames: ["y", "y2"],
+            source: parallelSharedSource.replacingOccurrences(
+                of: store, with: "((baseT + dt) < 4u ? y : y2)[((baseT + dt) % 4u) * N + n + lane] = "),
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+            ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("G", 2)],
+            grid: (32, 4, 1024), threadGroup: (32, 17, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    /// 8-row deduplicated tail (`compact8` + `dedup8` + `combine8`) for two windows.
+    static func pairedWindowsDedupLaunches(r: Int = 2) -> (compact: Launch, dedup: Launch, combine: Launch)? {
+        guard allowed, r == 2 || r == 4 else { return nil }
+        let compactK = MLXFast.metalKernel(
+            name: "qwen4_moe_tail_compact8", inputNames: ["idx"],
+            outputNames: ["u_expert", "u_mask_lo", "u_mask_hi", "u_count"],
+            source: compact8Source, header: "using namespace metal;\n", ensureRowContiguous: true)
+        let dedupK = MLXFast.metalKernel(
+            name: "qwen4_moe_tail_dedup8",
+            inputNames: [
+                "xs", "w_s", "s_s", "b_s", "xr", "u_expert", "u_mask_lo", "u_mask_hi", "u_count",
+                "w_r", "s_r", "b_r",
+            ],
+            outputNames: ["ys", "yr"], source: dedup8Source,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+            ensureRowContiguous: true)
+        let combineK = MLXFast.metalKernel(
+            name: "qwen4_moe_tail_combine8",
+            inputNames: ["ys", "yr", "scores", "gate"], outputNames: ["y", "y2"],
+            source: combine8Source, header: Qwen4ExpMoEFrontDedup.frontDedupHeader,
+            ensureRowContiguous: true)
+        let compact = compactK.prepare(
+            grid: (64, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[64], [64], [64], [1]],
+            outputDTypes: [.uint32, .uint32, .uint32, .uint32])
+        let dedup = dedupK.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("W", 8), ("R", r)],
+            grid: (32, 2 * (1 + 64), 2048 / (2 * r)), threadGroup: (32, 2, 1),
+            outputShapes: [[8, 2048], [64, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        let combine = combineK.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048)],
+            grid: (32, 8, 64), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        return (compact, dedup, combine)
+    }
+
     private static func makePlan(_ method: Method, rows: Int) -> Plan {
         var compact: Launch?
         let launch: Launch
@@ -337,6 +393,12 @@ struct Qwen4ExpExpertTail {
             launch = parallel.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
                 grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .parallelR2Shared:
+            let g = rows == 3 ? 3 : 2
+            launch = parallelShared.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("G", g)],
+                grid: (32, rows / g, 1024), threadGroup: (32, g * 8 + 1, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         case .split, .splitR2:
             let r = method == .splitR2 ? 2 : 4
@@ -644,5 +706,154 @@ struct Qwen4ExpExpertTail {
           }
           if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;
         }
+        """
+
+    private static let parallelSharedSource = """
+        const uint baseT = threadgroup_position_in_grid.y * uint(G);
+        const uint n = threadgroup_position_in_grid.z * R;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[G * 8 * R];
+        vec<T, R> shared[G];
+        if (sg < uint(G * 8)) {
+          const uint dt = sg / 8u;
+          const uint k = sg % 8u;
+          const uint slot = (baseT + dt) * 8u + k;
+          const uint first = idx[slot] * N + n;
+          vec<T, R> quad;
+          tail_down<T, 4, 1, R>(xr + slot * 512u, w_r, s_r, b_r, first, lane, &quad);
+          if (lane < R) products[(dt * 8u + k) * R + lane] = T(float(quad[lane]) * float(scores[slot]));
+        } else {
+          tail_down<T, 8, G, R>(xs + baseT * 512u, w_s, s_s, b_s, n, lane, shared);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= uint(G * 8) && lane < R) {
+          #pragma unroll
+          for (uint dt = 0; dt < uint(G); ++dt) {
+            T acc = T(0.0f);
+            #pragma unroll
+            for (uint k = 0; k < 8u; ++k) acc = T(float(acc) + float(products[(dt * 8u + k) * R + lane]));
+            const T s = DedupSharedSigmoid()(gate[baseT + dt]);
+            const T weighted = s * shared[dt][lane];
+            y[(baseT + dt) * N + n + lane] = acc + weighted;
+          }
+        }
+        """
+
+    private static let compact8Source = """
+        const uint lane = thread_position_in_threadgroup.x;
+        const uint e = idx[lane];
+        threadgroup uint shared_e[64];
+        threadgroup uint shared_first[64];
+        shared_e[lane] = e;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint mask_lo = 0u, mask_hi = 0u;
+        bool is_first = true;
+        #pragma unroll
+        for (uint j = 0u; j < 32u; ++j) {
+          if (shared_e[j] == e) {
+            mask_lo |= 1u << j;
+            if (j < lane) is_first = false;
+          }
+        }
+        #pragma unroll
+        for (uint j = 32u; j < 64u; ++j) {
+          if (shared_e[j] == e) {
+            mask_hi |= 1u << (j - 32u);
+            if (j < lane) is_first = false;
+          }
+        }
+        shared_first[lane] = is_first ? 1u : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_first) {
+          uint index = 0u;
+          for (uint j = 0u; j < lane; ++j) index += shared_first[j];
+          u_expert[index] = e;
+          u_mask_lo[index] = mask_lo;
+          u_mask_hi[index] = mask_hi;
+        }
+        if (lane == 63u) {
+          uint total_u = 0u;
+          for (uint j = 0u; j < 64u; ++j) total_u += shared_first[j];
+          u_count[0] = total_u;
+        }
+        """
+
+    private static let dedup8Source = """
+        const uint job = threadgroup_position_in_grid.y;
+        const uint n = threadgroup_position_in_grid.z * (2 * R)
+            + simdgroup_index_in_threadgroup * R;
+        const uint lane = thread_index_in_simdgroup;
+        if (job == 0) {
+          vec<T, R> shared[W];
+          tail_down<T, 8, W, R>(xs, w_s, s_s, b_s, n, lane, shared);
+          if (lane == 0) {
+            #pragma unroll
+            for (uint t = 0; t < W; ++t) *(device vec<T, R>*)(ys + t * N + n) = shared[t];
+          }
+          return;
+        }
+        const uint u = job - 1;
+        if (u >= u_count[0]) return;
+        const uint first = u_expert[u] * N + n;
+        uint2 words[R];
+        float s[R], b[R];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+          const uint p = (first + r) * 64 + lane * 2;
+          const uint g = (first + r) * 8 + lane / 4;
+          words[r] = uint2(*(const device packed_uint2*)(w_r + p));
+          s[r] = float(s_r[g]);
+          b[r] = float(b_r[g]);
+        }
+        uint mask_lo = u_mask_lo[u];
+        while (mask_lo != 0u) {
+          const uint slot = ctz(mask_lo);
+          mask_lo &= mask_lo - 1u;
+          float xv[16];
+          const float sum = dedup_qmv_load_vector<T, 16, 4>(
+              xr + slot * 512 + lane * 16, xv);
+          vec<T, R> out;
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            acc += dedup_qmv_qdot_bytes<16, 4>(
+                (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+            out[r] = T(simd_sum(acc));
+          }
+          if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;
+        }
+        uint mask_hi = u_mask_hi[u];
+        while (mask_hi != 0u) {
+          const uint slot = 32u + ctz(mask_hi);
+          mask_hi &= mask_hi - 1u;
+          float xv[16];
+          const float sum = dedup_qmv_load_vector<T, 16, 4>(
+              xr + slot * 512 + lane * 16, xv);
+          vec<T, R> out;
+          #pragma unroll
+          for (uint r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            acc += dedup_qmv_qdot_bytes<16, 4>(
+                (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+            out[r] = T(simd_sum(acc));
+          }
+          if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;
+        }
+        """
+
+    private static let combine8Source = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint c = threadgroup_position_in_grid.z * 32u + thread_index_in_simdgroup;
+        T acc = T(0.0f);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+          const uint slot = t * 8u + k;
+          const T prod = T(float(yr[slot * uint(N) + c]) * float(scores[slot]));
+          acc = T(float(acc) + float(prod));
+        }
+        const T s = DedupSharedSigmoid()(gate[t]);
+        const T weighted = s * ys[t * uint(N) + c];
+        (t < 4u ? y : y2)[(t % 4u) * uint(N) + c] = acc + weighted;
         """
 }

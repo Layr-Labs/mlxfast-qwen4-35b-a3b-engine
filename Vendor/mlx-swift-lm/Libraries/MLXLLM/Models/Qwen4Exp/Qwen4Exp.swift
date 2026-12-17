@@ -4112,7 +4112,7 @@ final class Qwen4ExpTextModelInner: Module {
     /// share the launches a paired pass shares (`pairedRecurrent`,
     /// `pairedBranches`, one weight read), and each layer is its own submission,
     /// so that the next round's work is not queued behind all of them.
-    /// Split (`Qwen4ExpCopyPrefix.pairLeadSplit`): only the first part is built here,
+    /// Split (`Qwen4ExpCopyPrefix.pairLeadSplit`): only layer 0 is built here,
     /// behind the long round's result. The prefix returned then only carries
     /// the build (`continuation`), is never staged, and `continuePairLead`
     /// runs the other layers behind the short round's result.
@@ -4151,8 +4151,7 @@ final class Qwen4ExpTextModelInner: Module {
             sortMinimumAssignments: sortMinimumAssignments, firstState: firstState,
             secondState: secondState, leadIndices: leadIndices, laneIndices: laneIndices,
             a: .hidden(embedAndTile(firstIds)), b: .hidden(embedAndTile(secondIds)))
-        let end = Qwen4ExpCopyPrefix.pairLeadSplit && count > 1
-            ? min(Qwen4ExpCopyPrefix.pairLeadFirst, count - 1) : count
+        let end = Qwen4ExpCopyPrefix.pairLeadSplit && count > 1 ? 1 : count
         guard runPairLead(build, to: end, firstIds: firstIds, secondIds: secondIds) else {
             return nil
         }
@@ -5662,7 +5661,8 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
             let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                tokens: tokens)
         {
             deferredMask.picked = picked
             return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
@@ -5917,16 +5917,9 @@ enum Qwen4ExpCopyPrefix {
         guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 0 }
         return count
     }()
-    /// Layers of a split pair lead that run behind the long round's result.
-    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_FIRST` (1 or 2).
-    static let pairLeadFirst: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_FIRST"]
-        return raw.flatMap { Int($0) } == 1 ? 1 : 2
-    }()
-
-    /// The pair lead in two parts: the first `pairLeadFirst` layers of both
-    /// windows behind the long round's result, the other layers behind the short
-    /// round's, which otherwise leaves the GPU idle while the host reads it back.
+    /// The pair lead in two parts: layer 0 of both windows behind the long
+    /// round's result, the other layers behind the short round's, which
+    /// otherwise leaves the GPU idle while the host reads it back.
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SPLIT=0`.
     static let pairLeadSplit: Bool = {
         let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SPLIT")
@@ -5934,7 +5927,7 @@ enum Qwen4ExpCopyPrefix {
         if enabledByEnvironment, adjacentLayers > 0, pairLeadLayers > 0 {
             let msg =
                 on
-                ? "[qwen4-pair] lead split: \(min(pairLeadFirst, pairLeadLayers - 1)) of \(pairLeadLayers) layers behind the long round, the others behind the short round\n"
+                ? "[qwen4-pair] lead split: layer 0 behind the long round, 1..<\(pairLeadLayers) behind the short round\n"
                 : "[qwen4-pair] lead split off: \(pairLeadLayers) lead layers behind the long round\n"
             FileHandle.standardError.write(Data(msg.utf8))
         }
