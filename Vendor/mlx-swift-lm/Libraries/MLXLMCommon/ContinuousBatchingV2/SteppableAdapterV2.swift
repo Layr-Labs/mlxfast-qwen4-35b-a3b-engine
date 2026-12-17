@@ -664,4 +664,11 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
             requestID: requestID, first: first, second: second, source: source,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
+
+    package func cbv2ContinueMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2ContinueMTPPairLead(
+            lead, after: after)
+    }
 }
