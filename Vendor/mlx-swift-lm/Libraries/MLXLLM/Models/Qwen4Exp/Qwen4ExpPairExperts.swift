@@ -218,9 +218,17 @@ enum Qwen4ExpPairExperts {
     private static func expertLaunches(_ blocks: [Qwen35SparseMoeBlock]) throws
         -> (front: Launch, tail: Launch)?
     {
-        guard blocks.count == 3, let frontLaunch = Qwen4ExpExpertFront.pairedWindowsLaunch(),
-            let tailLaunch = Qwen4ExpExpertTail.pairedWindowsLaunch()
+        guard blocks.count == 3, var frontLaunch = Qwen4ExpExpertFront.pairedWindowsLaunch(),
+            var tailLaunch = Qwen4ExpExpertTail.pairedWindowsLaunch()
         else { return nil }
+        struct CaseData {
+            let banks: ExpertBanks
+            let a: MLXArray
+            let b: MLXArray
+            let logits: (MLXArray, MLXArray)
+        }
+        var realCases = [CaseData]()
+        let synth = syntheticLogits()
         for (i, block) in blocks.enumerated() {
             guard let banks = ExpertBanks(block) else { return nil }
             for (j, factor) in [Float(1), 4, 0.05].enumerated() {
@@ -230,14 +238,94 @@ enum Qwen4ExpPairExperts {
                 guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
                     let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
                 else { return nil }
+                try checkedEval([a, b, la, lb])
+                realCases.append(CaseData(banks: banks, a: a, b: b, logits: (la, lb)))
                 var routes = [(la, lb)]
-                if i == 0, j == 0 { routes += syntheticLogits() }
+                if i == 0, j == 0 { routes += synth }
                 for logits in routes {
                     guard try matches(frontLaunch, tailLaunch, banks, a, b, logits) else { return nil }
                 }
             }
         }
         guard try Qwen4ExpExpertFront.pairedContractionMatches(frontLaunch) else { return nil }
+
+        // Test QR=8, BAND=2 paired front vs incumbent (QR=4, BAND=1): bit-exact + timed on real banks.
+        var frontLabel = "r4"
+        if Qwen4ExpExpertFront.pairFrontR8Enabled,
+            let frontR8 = Qwen4ExpExpertFront.pairedWindowsLaunch(groupRows: 8, bandOverride: 2)
+        {
+            let r8Wins = try? withError { error -> Bool in
+                for (idx, c) in realCases.enumerated() {
+                    var routes = [c.logits]
+                    if idx == 0 { routes += synth }
+                    for logits in routes {
+                        guard let ref = front(frontLaunch, c.banks, c.a, c.b, logits),
+                            let got = front(frontR8, c.banks, c.a, c.b, logits)
+                        else { return false }
+                        try error.check()
+                        guard try Qwen4ExpExpertFront.matches(ref, got) else { return false }
+                    }
+                }
+                guard try Qwen4ExpExpertFront.pairedContractionMatches(frontR8) else { return false }
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "pair expert front r8 vs r4", outputs: 5, timeGraphConstruction: false,
+                    trials: 24, cutoff: 0.985
+                ) { useCandidate, i in
+                    let c = realCases[(i * 3) % realCases.count]
+                    return front(useCandidate ? frontR8 : frontLaunch, c.banks, c.a, c.b, c.logits) ?? []
+                }
+                try error.check()
+                return faster
+            }
+            if r8Wins == true {
+                frontLaunch = frontR8
+                frontLabel = "r8"
+            }
+        }
+
+        // Test balanced8 paired tail vs incumbent (balanced4): bit-exact + timed on real banks.
+        var tailLabel = "balanced4"
+        if Qwen4ExpExpertTail.pairBalanced8Enabled,
+            let tailB8 = Qwen4ExpExpertTail.pairedWindowsLaunchBalanced8()
+        {
+            let b8Wins = try? withError { error -> Bool in
+                var frontOuts = [(ExpertBanks, [MLXArray])]()
+                frontOuts.reserveCapacity(realCases.count)
+                for (idx, c) in realCases.enumerated() {
+                    var routes = [c.logits]
+                    if idx == 0 { routes += synth }
+                    for (rIdx, logits) in routes.enumerated() {
+                        guard let f = front(frontLaunch, c.banks, c.a, c.b, logits),
+                            let ref = tail(tailLaunch, c.banks, f),
+                            let got = tail(tailB8, c.banks, f)
+                        else { return false }
+                        try error.check()
+                        guard try Qwen4ExpExpertFront.matches([ref.0, ref.1], [got.0, got.1])
+                        else { return false }
+                        if rIdx == 0 {
+                            try checkedEval(f)
+                            frontOuts.append((c.banks, f))
+                        }
+                    }
+                }
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "pair expert tail balanced8 vs balanced4", outputs: 2,
+                    timeGraphConstruction: false, trials: 24, cutoff: 0.985
+                ) { useCandidate, i in
+                    let (banks, f) = frontOuts[(i * 3) % frontOuts.count]
+                    guard let out = tail(useCandidate ? tailB8 : tailLaunch, banks, f) else { return [] }
+                    return [out.0, out.1]
+                }
+                try error.check()
+                return faster
+            }
+            if b8Wins == true {
+                tailLaunch = tailB8
+                tailLabel = "balanced8"
+            }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-pair-experts] selected front=\(frontLabel) tail=\(tailLabel)\n".utf8))
         return (frontLaunch, tailLaunch)
     }
 

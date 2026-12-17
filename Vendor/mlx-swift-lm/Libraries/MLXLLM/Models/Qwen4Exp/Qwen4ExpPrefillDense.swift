@@ -26,7 +26,7 @@ enum Qwen4ExpPrefillDense {
     static let band: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BAND"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap { Int($0) }.flatMap { (0 ... 1024).contains($0) ? $0 : nil } ?? 2
+        return raw.flatMap { Int($0) }.flatMap { (0 ... 1024).contains($0) ? $0 : nil } ?? 0
     }()
     /// False with `BAND=0`: the only cost of the hooks then.
     static let active = band > 0

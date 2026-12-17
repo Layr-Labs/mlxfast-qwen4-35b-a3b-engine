@@ -17,8 +17,13 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
+        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4, balanced8
     }
+
+    static let balanced8Enabled =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_TAIL_BALANCED8")
+    static let pairBalanced8Enabled =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED8")
 
     private struct Plan {
         let method: Method
@@ -90,7 +95,9 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 {
+        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4
+            || plan.method == .balanced8
+        {
             inputs.append(contentsOf: [scores, gate])
             return plan.launch(inputs).first
         }
@@ -184,7 +191,11 @@ struct Qwen4ExpExpertTail {
         }
 
         let forced = pick(rows: rows)
-        let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2, .balanced4]
+        var defaultCandidates: [Method] = [.parallel, .split, .parallelR2, .balanced4]
+        if balanced8Enabled, Qwen4ExpLaneSums.on("tail") {
+            defaultCandidates.append(.balanced8)
+        }
+        let candidates: [Method] = forced.map { [$0] } ?? defaultCandidates
         var winner: Plan?
         for method in candidates {
             let trial = try? withError { error -> (Plan, [Run])? in
@@ -252,6 +263,15 @@ struct Qwen4ExpExpertTail {
                 + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader),
             ensureRowContiguous: true)
     }()
+    private static let balanced8Kernel: MLXFast.MLXFastKernel = {
+        return MLXFast.metalKernel(
+            name: "qwen4_tail_balanced8_packed_parallel", inputNames: names + ["scores", "gate"],
+            outputNames: ["y"],
+            source: balanced8LaneSource,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader
+                + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader,
+            ensureRowContiguous: true)
+    }()
     private static let parallel: MLXFast.MLXFastKernel = {
         let laneSum = Qwen4ExpLaneSums.on("tail")
         if laneSum { Qwen4ExpLaneSums.report("qwen4_tail_packed_parallel", applied: true) }
@@ -278,22 +298,22 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
-    /// spariev (dd7e51a1): the tail of two windows takes the `.balanced4` schedule whatever won for
+    /// The tail of two windows takes the `.balanced4` schedule whatever won for
     /// one window: on an M5 Max it was 1 % faster on copied text for eight rows
     /// and slower for four. `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED=0` follows
     /// the four-row choice.
     private static let pairBalanced =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED")
 
-    /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
+    /// `.parallelR2`, `.balanced4` or `.balanced8` over the eight rows of two windows, one output a window.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
+            method == .parallelR2 || method == .balanced4 || method == .balanced8
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
         let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
             + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
-        if method == .balanced4 || pairBalanced {
+        if method == .balanced4 || method == .balanced8 || pairBalanced {
             let store = "y[t * N + n + channel] = "
             let src = laneSum ? balancedLaneSource : balancedSource
             guard src.components(separatedBy: store).count == 2 else { return nil }
@@ -323,6 +343,27 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
+    /// Byte-balanced `R = 8` (8 routed 4-bit rows per SG, 4 shared 8-bit rows per SG, 256 TGs/row)
+    /// over the eight rows of two windows.
+    static func pairedWindowsLaunchBalanced8() -> MLXFast.MLXFastKernel.Launch? {
+        guard allowed, pairBalanced8Enabled, Qwen4ExpLaneSums.on("tail") else { return nil }
+        let store = "y[t * N + n + channel] = "
+        let src = balanced8LaneSource
+        guard src.components(separatedBy: store).count == 2 else { return nil }
+        let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
+            + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_balanced8", inputNames: names + ["scores", "gate"],
+            outputNames: ["y", "y2"],
+            source: src.replacingOccurrences(
+                of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = "),
+            header: hdr, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 8), ("SR", 4)],
+            grid: (32, 10 * 8, 256), threadGroup: (32, 10, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     private static func makePlan(_ method: Method, rows: Int) -> Plan {
         var compact: Launch?
         let launch: Launch
@@ -331,6 +372,11 @@ struct Qwen4ExpExpertTail {
             launch = balanced.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
                 grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .balanced8:
+            launch = balanced8Kernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", 8), ("SR", 4)],
+                grid: (32, 10 * rows, 256), threadGroup: (32, 10, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         case .parallel, .parallelR2:
             let r = method == .parallelR2 ? 2 : 4
@@ -485,6 +531,33 @@ struct Qwen4ExpExpertTail {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg >= 8 && lane < 2) {
           const uint channel = 2 * (sg - 8) + lane;
+          T acc = T(0.0f);
+          #pragma unroll
+          for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + channel]));
+          const T s = DedupSharedSigmoid()(gate[t]);
+          const T weighted = s * value;
+          y[t * N + n + channel] = acc + weighted;
+        }
+        """
+
+    private static let balanced8LaneSource = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint n = threadgroup_position_in_grid.z * R;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[8 * R];
+        T value;
+        if (sg < 8) {
+          const uint slot = t * 8 + sg;
+          const uint first = idx[slot] * N + n;
+          value = tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);
+          if (lane < R) products[sg * R + lane] = T(float(value) * float(scores[slot]));
+        } else {
+          value = tail_down_lane<T, 8, SR>(xs + t * 512, w_s, s_s, b_s, n + SR * (sg - 8), lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= 8 && lane < SR) {
+          const uint channel = SR * (sg - 8) + lane;
           T acc = T(0.0f);
           #pragma unroll
           for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + channel]));
