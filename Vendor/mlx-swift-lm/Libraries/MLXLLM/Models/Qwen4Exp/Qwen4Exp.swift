@@ -3911,6 +3911,13 @@ final class Qwen4ExpTextModelInner: Module {
                     hyper: hyper[0..., start..., 0...],
                     injection: injection[0..., start..., 0...]))
         }
+        if startLayer == layers.count,
+            let current = CBv2MTPCopyPrefixScope.current, current.adopted,
+            let staged = current.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            let finalResidual = staged.finalResidual
+        {
+            return finalResidual
+        }
         return last.materialize(residual)
     }
 
@@ -4059,6 +4066,8 @@ final class Qwen4ExpTextModelInner: Module {
                 scope.extraRoots = roots
                 return
             }
+            let finalResidual =
+                depth == owner.layers.count ? owner.layers.last?.materialize(residual) : nil
             let prefix = Qwen4ExpSpeculativeVerifyPrefix(
                 owner: owner, requestID: prediction.id, expectedTokens: prediction.tokens,
                 expectedPosition: position, layerIndices: Array(0 ..< depth),
@@ -4066,8 +4075,10 @@ final class Qwen4ExpTextModelInner: Module {
                 sortMinimumAssignments: SwitchGLUSortScope.minimumAssignments,
                 hcWindowActive: Qwen4ExpHCWindow.current != nil,
                 verifyTile8Active: Qwen4ExpVerifyTile8.window != nil,
-                stream: MLX.Stream.defaultStream, evaluationRoots: roots + staged,
-                attentionViews: scope.views, attentionChain: chain)
+                stream: MLX.Stream.defaultStream,
+                evaluationRoots: (finalResidual.map { [$0] } ?? roots) + staged,
+                attentionViews: scope.views, attentionChain: chain,
+                finalResidual: finalResidual)
             prefix.isAdjacent = true
             scope.prefix = prefix
             Qwen4ExpCopyPrefix.recordBuilt(layers: depth, attentionLayers: scope.views.count)
@@ -6238,17 +6249,75 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
+        let validLimit = Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+        let canUsePlaneHead =
+            masksReservedTokens && P.dumpDirectory == nil && Qwen4ExpStageRepeat.spec == nil
+            && !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
+        if canUsePlaneHead, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
+            let current = CBv2MTPCopyPrefixScope.current, current.adopted,
+            let staged = current.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            let prePicked = staged.pickedHead,
+            prePicked.width == tokens.dim(1), prePicked.limit == validLimit,
+            prePicked.stream == MLX.Stream.defaultStream,
+            planeHead.headIdentities(lmHead) == prePicked.headIdentities
+        {
+            deferredMask.picked = (prePicked.tokens, prePicked.nonFinite)
+            return (MLXArray.zeros([1, prePicked.width, 1], dtype: .bfloat16), residual)
+        }
         let mixed = model.hyperConnectionMixer.mix(residual)
         // Only a greedy verify window offers this scope, and it reads nothing
         // of the logits but their first maximum and the non-finite flag.
-        if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
-            P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
-        {
-            deferredMask.picked = picked
-            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+        if canUsePlaneHead, let deferredMask = CBv2ParallelArgMax.deferredValidVocab {
+            func verifyDrafts(_ ids: MLXArray, nextBonus: Int32 = -1) -> MLXArray? {
+                guard Qwen4ExpPlaneHead.draftSeedEnabled, ids.ndim == 2, ids.dim(0) == 1,
+                    ids.dim(1) >= 2, ids.dtype == .int32
+                else { return nil }
+                return concatenated([ids[0, 1...], MLXArray([nextBonus])], axis: 0)
+            }
+            if Qwen4ExpCopyPrefix.pairHeadEnabled, !Qwen4ExpCopyPrefix.checkEnabled,
+                let adjacent = CBv2MTPCopyPrefixScope.adjacent,
+                let stagedB = adjacent.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+                stagedB.layerCount == model.layers.count,
+                let residualB = stagedB.finalResidual,
+                mixed.shape == [1, 4, 2048], residualB.shape == residual.shape,
+                stagedB.expectedTokens.count == 4,
+                planeHead.supportsWidth(8),
+                let headIds = planeHead.headIdentities(lmHead)
+            {
+                let mixedB = model.hyperConnectionMixer.mix(residualB)
+                let joined = concatenated([mixed, mixedB], axis: 1)
+                let joinedDrafts: MLXArray?
+                if Qwen4ExpPlaneHead.draftSeedEnabled,
+                    let draftsA = verifyDrafts(tokens, nextBonus: Int32(stagedB.expectedTokens[0]))
+                {
+                    let b = stagedB.expectedTokens
+                    let nextBonusB = Int32(adjacent.leadWindows?.first.first ?? -1)
+                    let draftsB = MLXArray([Int32(b[1]), Int32(b[2]), Int32(b[3]), nextBonusB])
+                    joinedDrafts = concatenated([draftsA, draftsB], axis: 0)
+                } else {
+                    joinedDrafts = nil
+                }
+                if let picked8 = planeHead.pick(
+                    lmHead, x: joined, limit: validLimit, drafts: joinedDrafts)
+                {
+                    let tokensA = picked8.tokens[0 ..< 4]
+                    let nonFiniteA = picked8.nonFinite[0 ..< 4]
+                    let tokensB = picked8.tokens[4 ..< 8]
+                    let nonFiniteB = picked8.nonFinite[4 ..< 8]
+                    stagedB.pickedHead = Qwen4ExpSpeculativeVerifyPrefix.PickedHead(
+                        tokens: tokensB, nonFinite: nonFiniteB, limit: validLimit,
+                        headIdentities: headIds, stream: MLX.Stream.defaultStream, width: 4)
+                    stagedB.evaluationRoots.append(contentsOf: [tokensB, nonFiniteB])
+                    deferredMask.picked = (tokensA, nonFiniteA)
+                    return (MLXArray.zeros([1, 4, 1], dtype: .bfloat16), residual)
+                }
+            }
+            if let picked = planeHead.pick(
+                lmHead, x: mixed, limit: validLimit, drafts: verifyDrafts(tokens))
+            {
+                deferredMask.picked = picked
+                return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
         }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
@@ -6432,6 +6501,11 @@ enum Qwen4ExpCopyPrefix {
         guard let count = Int(raw), (4 ... 39).contains(count) else { return 0 }
         return count
     }()
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_HEAD=0` keeps two separate 4-row PlaneHead
+    /// scans instead of one shared 8-row PlaneHead v3 scan over the paired
+    /// windows when `pairLast` completes layer 39.
+    static let pairHeadEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_HEAD")
 
     /// The paired window runs the model's last layer (39, attention) in step
     /// with the current window as well, as it runs 3..38 (`pairDepth`): one
@@ -7004,6 +7078,15 @@ final class Qwen4ExpPairLeadBuild {
 }
 
 final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
+    struct PickedHead {
+        let tokens: MLXArray
+        let nonFinite: MLXArray
+        let limit: Int
+        let headIdentities: [UInt]
+        let stream: MLX.Stream
+        let width: Int
+    }
+
     let owner: Qwen4ExpTextModelInner
     let requestID: CBv2RequestID
     let expectedTokens: [Int]
@@ -7016,10 +7099,12 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let hcWindowActive: Bool
     let verifyTile8Active: Bool
     let stream: MLX.Stream
-    let evaluationRoots: [MLXArray]
+    var evaluationRoots: [MLXArray]
     /// The caches the prefix's attention layers ran on, in layer order.
     let attentionViews: [PagedLayerCache]
     let attentionChain: PagedLayerCache.AheadChain?
+    let finalResidual: MLXArray?
+    var pickedHead: PickedHead?
 
     var isAdjacent = false
     var opensPair = false
@@ -7050,7 +7135,8 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
         stream: MLX.Stream,
         evaluationRoots: [MLXArray],
         attentionViews: [PagedLayerCache] = [],
-        attentionChain: PagedLayerCache.AheadChain? = nil
+        attentionChain: PagedLayerCache.AheadChain? = nil,
+        finalResidual: MLXArray? = nil
     ) {
         self.owner = owner
         self.requestID = requestID
@@ -7067,6 +7153,7 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
         self.evaluationRoots = evaluationRoots
         self.attentionViews = attentionViews
         self.attentionChain = attentionChain
+        self.finalResidual = finalResidual
     }
 }
 
