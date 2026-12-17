@@ -5,7 +5,7 @@ import MLX
 import MLXLMCommon
 
 /// Other forms of the prompt's routed expert launches (`Qwen4ExpPrefillMoERegFast`,
-/// 32-row tiles). Off by default:
+/// 32-row tiles). On by default as `1w`, `2w` and `SHARED_LAST=1`; `0` turns each off:
 ///
 /// - `DARKBLOOM_QWEN4_PFMOE_FORM_UP`, `.._FORM_DOWN`: `1`, `2` or `4`, with or
 ///   without a `w`. The number is how many neighbouring blocks of 64 weight rows a
@@ -29,13 +29,14 @@ enum Qwen4ExpPromptExpertForms {
         var name: String { "\(chain)\(wide ? "w" : "")" }
     }
 
-    private static func value(_ key: String) -> String? {
+    private static func value(_ key: String, _ standard: String) -> String? {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw == nil || raw == "" || raw == "0" ? nil : raw
+        guard let raw, !raw.isEmpty else { return standard }
+        return raw == "0" ? nil : raw
     }
-    private static func form(_ key: String) -> Form? {
-        guard var raw = value(key) else { return nil }
+    private static func form(_ key: String, _ standard: String) -> Form? {
+        guard var raw = value(key, standard) else { return nil }
         let wide = raw.hasSuffix("w")
         if wide { raw.removeLast() }
         guard let chain = Int(raw), [1, 2, 4].contains(chain) else {
@@ -44,9 +45,9 @@ enum Qwen4ExpPromptExpertForms {
         }
         return Form(chain: chain, wide: wide)
     }
-    private static let up = form("PFMOE_FORM_UP")
-    private static let down = form("PFMOE_FORM_DOWN")
-    static let sharedLast = value("SHARED_LAST") == "1"
+    private static let up = form("PFMOE_FORM_UP", "1w")
+    private static let down = form("PFMOE_FORM_DOWN", "2w")
+    static let sharedLast = value("SHARED_LAST", "1") == "1"
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var served: (up: Bool, down: Bool) = (false, false)

@@ -2523,8 +2523,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         "Lightning MTP exceeded its five-step draft chain")
                     output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
                 }
-                let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-                let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+                let lastResidual =
+                    output.residual.dim(1) == 1
+                    ? output.residual : output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+                let lastMixed =
+                    output.mixed.dim(1) == 1
+                    ? output.mixed : output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
                 let draft =
                     isFirstStep && !state.roundCopy.isEmpty
                     ? MLXArray([Int32(state.roundCopy[0])])
@@ -3298,10 +3302,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
-        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
-            + state.backlogHidden + state.backlogTokens
-            + [state.targetHiddenFrontier].compactMap { $0 }
-            + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
+        var targets: [MLXArray] = []
+        targets.reserveCapacity(
+            state.caches.count * 2 + state.qwen4Sidecars.count
+                + state.backlogHidden.count + state.backlogTokens.count
+                + (state.targetHiddenFrontier == nil ? 0 : 1)
+                + state.roundTrustedHidden.count + state.roundTrustedTokens.count
+                + state.roundRoots.count)
+        for cache in state.caches {
+            targets.append(contentsOf: cache.innerState())
+        }
+        targets.append(contentsOf: state.qwen4Sidecars)
+        targets.append(contentsOf: state.backlogHidden)
+        targets.append(contentsOf: state.backlogTokens)
+        if let frontier = state.targetHiddenFrontier {
+            targets.append(frontier)
+        }
+        targets.append(contentsOf: state.roundTrustedHidden)
+        targets.append(contentsOf: state.roundTrustedTokens)
+        targets.append(contentsOf: state.roundRoots)
+        return targets
     }
 
     public func finalizeRound(

@@ -263,14 +263,16 @@ struct Qwen4ExpDraftListQMV {
     }
 
     private static func makeLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
-        let source = [
+        let magic = Qwen4ExpMagicDecodeExt.draftList
+        let source = Qwen4ExpMagicDecodeExt.draftListText([
             setup, listed ? selectRows : "", loop, listed ? listedFactors : prefixFactors, dot,
-        ].joined(separator: "\n")
+        ].joined(separator: "\n"), on: magic)
         let kernel = MLXFast.metalKernel(
             name: listed ? "qwen4_draft_list_q4_tail" : "qwen4_draft_list_q4",
             inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
-            source: source, ensureRowContiguous: true)
+            source: source, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
+            ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
             grid: (32, 2, listed ? 6152 : 6144),
@@ -280,15 +282,17 @@ struct Qwen4ExpDraftListQMV {
     }
 
     private static func makeStagedLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
-        let source = [
+        let magic = Qwen4ExpMagicDecodeExt.draftList
+        let source = Qwen4ExpMagicDecodeExt.draftListText([
             stagedSetup, listed ? selectRows : "", stagedLoop,
             listed ? listedFactors : prefixFactors, stagedDot,
-        ].joined(separator: "\n")
+        ].joined(separator: "\n"), on: magic)
         let kernel = MLXFast.metalKernel(
             name: listed ? "qwen4_draft_list_q4_tail_staged" : "qwen4_draft_list_q4_staged",
             inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
-            source: source, ensureRowContiguous: true)
+            source: source, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
+            ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
             grid: (32, 8, listed ? 1538 : 1536),
