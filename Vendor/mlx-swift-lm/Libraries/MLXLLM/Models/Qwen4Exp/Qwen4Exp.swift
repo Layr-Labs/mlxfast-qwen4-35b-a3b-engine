@@ -3380,8 +3380,13 @@ final class Qwen4ExpTextModelInner: Module {
             residual = .hidden(embedded)
         }
         let adjacent: AdjacentLane?
-        if captureRecurrentWindow, startLayer == 0, deferInjection,
-            CBv2MTPCopyPrefixScope.current == nil, inputEmbeddings == nil, positionIds == nil,
+        // A short adopted prefix (recurrent layers only) leaves room for a pair.
+        let mayPair =
+            CBv2MTPCopyPrefixScope.current.map {
+                $0.adopted && $0.prefix.opensPair && adoptedAttentionLayers == 0
+            } ?? (startLayer == 0)
+        if captureRecurrentWindow, mayPair, deferInjection,
+            inputEmbeddings == nil, positionIds == nil,
             lastLayerTailRows == 0, !decodePLE, recurrentState.count == 1,
             inputs.shape == [1, 4], inputs.dtype == .int32,
             let scope = CBv2MTPCopyPrefixScope.adjacent, let prediction = scope.prediction
@@ -3399,7 +3404,20 @@ final class Qwen4ExpTextModelInner: Module {
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
             caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1,
-            verifyLayers: verifyLayers)
+            // The second window's catch-up layers below are submitted as well.
+            verifyLayers: verifyLayers > 0 && adjacent != nil
+                ? verifyLayers + startLayer : verifyLayers)
+        if let adjacent, startLayer > 0 {
+            // This window is `startLayer` layers ahead: the next one runs those
+            // layers alone, from the adopted states, then both advance together.
+            for index in 0 ..< startLayer where adjacent.alive {
+                adjacent.advance(
+                    layers[index], at: index, first: recurrentState[0], cache: nil, prepared: nil)
+                if adjacent.alive, case .pending(let branch, _, _) = adjacent.residual {
+                    layerSubmission?.submit(branch)
+                }
+            }
+        }
         var attentionIndex = adoptedAttentionLayers
         let earlyPromptLayers =
             layerSubmission == nil && inputs.dim(0) == 1
@@ -3745,7 +3763,8 @@ final class Qwen4ExpTextModelInner: Module {
 
     func copyPrefixLayerIndices() -> [Int] {
         // Never the last layers: the next window's pass may not finish early.
-        let count = min(Qwen4ExpCopyPrefix.layerCount, layers.count / 2)
+        let count = min(
+            CBv2MTPCopyPrefixScope.fillLayers ?? Qwen4ExpCopyPrefix.layerCount, layers.count / 2)
         guard count >= 2 else { return [] }
         for idx in 0 ..< count {
             if layers[idx].isLinear {
@@ -3847,7 +3866,10 @@ final class Qwen4ExpTextModelInner: Module {
         let stream = MLX.Stream.defaultStream
         let hcWindowActive = Qwen4ExpHCWindow.current != nil
         let verifyTile8Active = Qwen4ExpVerifyTile8.window != nil
-        let stride = attentionViews.isEmpty ? 0 : Qwen4ExpCopyPrefix.submitStride
+        // A short prefix submits each layer: the window after it waits for the
+        // same layer's state only, not for the whole prefix.
+        let opensPair = CBv2MTPCopyPrefixScope.fillLayers != nil
+        let stride = opensPair ? 1 : attentionViews.isEmpty ? 0 : Qwen4ExpCopyPrefix.submitStride
         let built = SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
             () -> Qwen4ExpDecoderLayer.Residual? in
             var current = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(resolvedInputIds))
@@ -3908,7 +3930,7 @@ final class Qwen4ExpTextModelInner: Module {
             }
         Qwen4ExpCopyPrefix.recordBuilt(
             layers: layerIndices.count, attentionLayers: attentionViews.count)
-        return Qwen4ExpSpeculativeVerifyPrefix(
+        let prefix = Qwen4ExpSpeculativeVerifyPrefix(
             owner: self,
             requestID: requestID,
             expectedTokens: tokens,
@@ -3924,6 +3946,8 @@ final class Qwen4ExpTextModelInner: Module {
             evaluationRoots: residualRoots + stagedRoots,
             attentionViews: attentionViews,
             attentionChain: attentionChain)
+        prefix.opensPair = opensPair
+        return prefix
     }
 
     func cbv2Forward(
@@ -4327,6 +4351,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        Qwen4ExpCopyPrefix.warmPairFill()
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
@@ -5271,6 +5296,29 @@ enum Qwen4ExpCopyPrefix {
         return count
     }()
 
+    /// The same ids, ready only once `root` is.
+    static func ids(_ ids: MLXArray, behind root: MLXArray) -> MLXArray {
+        ids + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+    }
+
+    /// Run `ids(_:behind:)` once at load: with the default twenty early layers
+    /// nothing else builds its small integer kernels before the first use.
+    static func warmPairFill() {
+        guard enabledByEnvironment, adjacentLayers > 0,
+            CBv2MTPCopyPrefixScope.pairFillLayers > 0,
+            CBv2MTPCopyPrefixScope.pairFillAfterVerify
+        else { return }
+        let tokens = MLXArray([Int32(1), 2, 3, 4]).reshaped([1, 4])
+        try? withError { fault in
+            for type in [DType.int32, .uint32] {
+                let root = MLXArray([Int32(5), 6, 7, 8]).asType(type)
+                eval(root)
+                eval(ids(tokens, behind: root))
+            }
+            try fault.check()
+        }
+    }
+
     /// Longest prefix without an attention layer.
     static let recurrentOnlyLayers = 3
     /// Half of the model's 40 layers, the limit set for this work.
@@ -5371,7 +5419,7 @@ enum Qwen4ExpCopyPrefix {
     static func recordBuilt(layers: Int = 2, attentionLayers: Int = 0) {
         let snap = statsLock.withLock { () -> (Int, Int, Int) in
             builtCount += 1
-            if layers < layerCount { shortCount += 1 }
+            if layers < (CBv2MTPCopyPrefixScope.fillLayers ?? layerCount) { shortCount += 1 }
             return (builtCount, adoptedCount, missedCount)
         }
         if logEnabled {
@@ -5438,6 +5486,7 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let attentionChain: PagedLayerCache.AheadChain?
 
     var isAdjacent = false
+    var opensPair = false
     var layerCount: Int { layerIndices.count }
 
     init(
@@ -5679,8 +5728,11 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         // of the verify pass in flight, and still idles while the host reads
         // that pass back. Adding zero times its last output keeps the ids and
         // makes the layers start when that pass ends, inside the idle time.
-        if Qwen4ExpCopyPrefix.afterVerify, let after {
-            inputIds = inputIds + after.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+        let behind =
+            CBv2MTPCopyPrefixScope.fillLayers == nil
+            ? Qwen4ExpCopyPrefix.afterVerify : CBv2MTPCopyPrefixScope.pairFillAfterVerify
+        if behind, let after {
+            inputIds = Qwen4ExpCopyPrefix.ids(inputIds, behind: after)
         }
         return hcWindow.withWindow(inputIds) {
             verifyTile8.withWindow(inputIds) {

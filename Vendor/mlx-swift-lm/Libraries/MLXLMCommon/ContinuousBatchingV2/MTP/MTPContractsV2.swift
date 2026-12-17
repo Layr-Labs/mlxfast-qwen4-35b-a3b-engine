@@ -1237,10 +1237,13 @@ package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
 
 extension CBv2MTPSpeculativeVerifyPrefix {
     package var isAdjacent: Bool { false }
+    package var opensPair: Bool { false }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     var isAdjacent: Bool { get }
+    /// A short prefix (`pairFillLayers`): the round that adopts it may pair.
+    var opensPair: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1315,6 +1318,27 @@ extension CBv2MTPCopyPrefixPredicting {
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into
 /// the target's captured verify forward for strict bit-exact adoption checks.
 package enum CBv2MTPCopyPrefixScope {
+    /// Layers (2 or 3, all recurrent) of the next window that are started in a
+    /// round after which a paired round is expected, mostly the short round that
+    /// only finishes a paired window. They fill the time in which the host reads
+    /// that round back. The next round adopts them, lets the window after it
+    /// catch up alone, and pairs from there on.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_FILL=0` (or any other value): no such start.
+    package static let pairFillLayers: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_FILL"]
+        else { return 2 }
+        guard let count = Int(raw), (2 ... 3).contains(count) else { return 0 }
+        return count
+    }()
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_FILL_AFTER=0`: start beside the pass in
+    /// flight instead of behind its result.
+    package static let pairFillAfterVerify: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_FILL_AFTER"] != "0"
+
+    /// Set while such a short prefix is built.
+    @TaskLocal package static var fillLayers: Int?
+
     /// Lives only during one synchronous graph build. Publish the detached
     /// prefix to the engine only once the graph has been submitted successfully.
     package final class Adjacent: @unchecked Sendable {

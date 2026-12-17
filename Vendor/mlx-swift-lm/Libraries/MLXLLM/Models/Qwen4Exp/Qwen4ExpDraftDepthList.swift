@@ -81,4 +81,5 @@ final class Qwen4ExpDraftListCache {
     var rows: (weight: MLXArray, scales: MLXArray, biases: MLXArray, entries: MLXArray)?
     var columns: MLXArray?
     var distinctColumns = 0
+    var exceededCap = false
 }
