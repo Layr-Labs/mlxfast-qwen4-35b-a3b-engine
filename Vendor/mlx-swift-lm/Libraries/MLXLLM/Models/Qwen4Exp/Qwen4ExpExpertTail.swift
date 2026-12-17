@@ -364,8 +364,28 @@ struct Qwen4ExpExpertTail {
     // Two packed words per lane. Reuse dec6306d's exact QMV helpers for both
     // projections. In particular the 4-bit down path keeps four-term BF16
     // sums before widening, unlike the routed gate/up projection.
-    private static let downHeader = """
+    private static let downHeader = Qwen4ExpMagicDecode.define + """
         static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
+
+        #if QWEN4_MAGIC_DECODE
+        // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
+        // the byte form built them), masks, products and sums; the decode is exact
+        // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
+        inline float tail_qdot4(
+            const thread uint2& packed, const thread float* xt, float scale, float bias,
+            float sum) {
+          const ushort4 ws = as_type<ushort4>(packed);
+          float accum = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            accum +=
+                (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                 + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                 + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                 + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+          }
+          return scale * accum + sum * bias;
+        }
+        #endif
 
         template <typename T, int BITS, int ROWS, int R>
         inline void tail_down(
@@ -393,8 +413,17 @@ struct Qwen4ExpExpertTail {
                   x + t * 512 + col + lane * VPT, xv);
               #pragma unroll
               for (uint r = 0; r < R; ++r) {
+        #if QWEN4_MAGIC_DECODE
+                if constexpr (BITS == 4) {
+                  acc[t][r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+                } else {
+                  acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                      (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+                }
+        #else
                 acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
                     (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+        #endif
               }
             }
           }
@@ -406,8 +435,28 @@ struct Qwen4ExpExpertTail {
         }
         """
 
-    private static let downLaneHeader = """
+    private static let downLaneHeader = Qwen4ExpMagicDecode.define + """
         static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
+
+        #if QWEN4_MAGIC_DECODE
+        // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
+        // the byte form built them), masks, products and sums; the decode is exact
+        // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
+        inline float tail_qdot4(
+            const thread uint2& packed, const thread float* xt, float scale, float bias,
+            float sum) {
+          const ushort4 ws = as_type<ushort4>(packed);
+          float accum = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            accum +=
+                (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                 + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                 + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                 + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+          }
+          return scale * accum + sum * bias;
+        }
+        #endif
 
         template <typename T, int BITS, int R>
         inline T tail_down_lane(
@@ -433,8 +482,17 @@ struct Qwen4ExpExpertTail {
                 x + col + lane * VPT, xv);
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
+        #if QWEN4_MAGIC_DECODE
+              if constexpr (BITS == 4) {
+                acc[r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+              } else {
+                acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                    (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+              }
+        #else
               acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
                   (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+        #endif
             }
           }
           return T(qwen4_lane_sum<R>(acc, lane));
@@ -638,8 +696,12 @@ struct Qwen4ExpExpertTail {
           #pragma unroll
           for (uint r = 0; r < R; ++r) {
             float acc = 0.0f;
+        #if QWEN4_MAGIC_DECODE
+            acc += tail_qdot4(words[r], xv, s[r], b[r], sum);
+        #else
             acc += dedup_qmv_qdot_bytes<16, 4>(
                 (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+        #endif
             out[r] = T(simd_sum(acc));
           }
           if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;

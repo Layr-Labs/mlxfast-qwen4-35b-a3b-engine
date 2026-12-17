@@ -49,8 +49,18 @@ enum Qwen4ExpVerifyFold8 {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledInProcess }
 
+    /// Weight rows per SIMD group for the paired eight-row launch: 3 reads
+    /// each eight-token activation strip for three rows instead of two (the
+    /// same per-row arithmetic). `DARKBLOOM_QWEN4_VERIFY_FOLD8_PAIR_ROWS=2`
+    /// keeps two rows.
+    static let pairRows: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_FOLD8_PAIR_ROWS"]?
+            .trimmingCharacters(in: .whitespaces)
+        return raw == "2" ? 2 : 3
+    }()
+
     static func rowsPerSimdgroup(for tokenRows: Int) -> Int {
-        if tokenRows == 8 { return 2 }
+        if tokenRows == 8 { return pairRows }
         return rowsOverride ?? (tokenRows <= 2 ? 4 : 3)
     }
 
@@ -209,6 +219,10 @@ enum Qwen4ExpVerifyFold8 {
             + (ok ? "self-check ok (\(when)) \(label)\n"
                 : "self-check MISMATCH (\(when)) \(label): keeps fallback\n")
         FileHandle.standardError.write(Data(msg.utf8))
+        if ok, key.tokenRows == 8, key.rowsPerSG == 3 {
+            FileHandle.standardError.write(
+                Data("[qwen4-fold8-pair-rows] rows8 r3 on (\(when))\n".utf8))
+        }
         return ok
     }
 
@@ -385,6 +399,10 @@ enum Qwen4ExpVerifyFold8 {
             return kernel.prepare(
                 template: [("T", DType.bfloat16), ("TC", 8), ("ROWS", 2)],
                 grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
+        case (8, 3):
+            return kernel.prepare(
+                template: [("T", DType.bfloat16), ("TC", 8), ("ROWS", 3)],
+                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
         default:
             return nil
         }
@@ -400,19 +418,39 @@ enum Qwen4ExpVerifyFold8 {
         ? """
             {
                 constexpr int NV = TC * ROWS;
-                constexpr int NP = NV <= 2 ? 2 : (NV <= 4 ? 4 : (NV <= 8 ? 8 : 16));
-                static_assert(NV <= 16, "lane sums: at most 16 values");
+                static_assert(NV <= 32, "lane sums: at most 32 values");
+                constexpr int NA0 = NV < 16 ? NV : 16;
+                constexpr int NP = NA0 <= 2 ? 2 : (NA0 <= 4 ? 4 : (NA0 <= 8 ? 8 : 16));
+                constexpr int NR = NV > 16 ? NV - 16 : 0;
+                constexpr int NQ = NR <= 2 ? 2 : (NR <= 4 ? 4 : (NR <= 8 ? 8 : 16));
                 float flat[NP];
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < NP; ++i) {
-                    flat[i] = i < NV ? result[i / ROWS][i % ROWS] : 0.0f;
+                    flat[i] = i < NA0 ? result[i / ROWS][i % ROWS] : 0.0f;
                 }
                 const float value = qwen4_lane_sum<NP>(flat, lane);
-                if (lane < uint(NV)) {
+                if (lane < uint(NA0)) {
                     const uint t = lane / uint(ROWS);
                     const uint r = lane % uint(ROWS);
                     if (base + r >= start) {
                         y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(value);
+                    }
+                }
+                // Values 16 and up (more than 16 per SIMD group): a second
+                // closing sum, again simd_sum's bits for each value.
+                if (NR > 0) {
+                    float rest[NQ];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < NQ; ++i) {
+                        rest[i] = i < NR ? result[(16 + i) / ROWS][(16 + i) % ROWS] : 0.0f;
+                    }
+                    const float tail = qwen4_lane_sum<NQ>(rest, lane);
+                    if (lane < uint(NR)) {
+                        const uint t = (16u + lane) / uint(ROWS);
+                        const uint r = (16u + lane) % uint(ROWS);
+                        if (base + r >= start) {
+                            y[ulong(t) * ulong(n_size) + ulong(base + r)] = T(tail);
+                        }
                     }
                 }
             }
