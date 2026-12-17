@@ -153,6 +153,7 @@ enum Qwen4ExpKernelChoice {
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
+        trials customTrials: Int? = nil, cutoff: Double = 0.98,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
         if let pinned = pins[label] {
@@ -160,6 +161,7 @@ enum Qwen4ExpKernelChoice {
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
         }
+        let pairCount = customTrials.map { max(trials, min($0, 400)) } ?? trials
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
@@ -177,17 +179,17 @@ enum Qwen4ExpKernelChoice {
             return elapsed == 0 ? nil : Double(elapsed)
         }
 
-        // Balance ordering and require a margin in at least four of six pairs.
+        // Balance ordering and require a margin in at least half of pairs.
         var ratios = [Double]()
-        for trial in 0 ..< trials {
+        for trial in 0 ..< pairCount {
             let alternativeFirst = trial % 2 == 1
             guard let first = try sample(alternativeFirst),
                 let second = try sample(!alternativeFirst)
             else { return false }
             ratios.append(alternativeFirst ? first / second : second / first)
         }
-        let ratio = ratios.sorted()[trials / 2]
-        let chosen = ratio < 0.98
+        let ratio = ratios.sorted()[pairCount / 2]
+        let chosen = ratio < cutoff
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))

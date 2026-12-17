@@ -62,6 +62,11 @@ extension EngineLoopV2 {
             {
                 let adopted: Bool = copyPrefixAdoption?.adopted == true
                 predictor.recordCopyPrefixOutcome(requestState: state, hit: adopted)
+                // A dropped filler cost two layers: it counts as a break but does
+                // not hold back the next pair.
+                if !adopted, stagedCopyPrefix?.isFiller == true {
+                    predictor.releaseCopyPrefixHold(requestState: state)
+                }
                 if stagedCopyPrefix?.isAdjacent == true {
                     predictor.recordCopyPairOutcome(requestState: state, hit: adopted)
                 }

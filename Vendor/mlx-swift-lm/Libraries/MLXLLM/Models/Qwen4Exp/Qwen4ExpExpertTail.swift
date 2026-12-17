@@ -241,11 +241,17 @@ struct Qwen4ExpExpertTail {
         "xs", "w_s", "s_s", "b_s", "xr", "u_expert", "u_slot_mask", "u_count",
         "w_r", "s_r", "b_r",
     ]
-    private static let parallel = MLXFast.metalKernel(
-        name: "qwen4_tail_packed_parallel", inputNames: names + ["scores", "gate"],
-        outputNames: ["y"], source: parallelSource,
-        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
-        ensureRowContiguous: true)
+    private static let parallel: MLXFast.MLXFastKernel = {
+        let laneSum = Qwen4ExpLaneSums.on("tail")
+        if laneSum { Qwen4ExpLaneSums.report("qwen4_tail_packed_parallel", applied: true) }
+        return MLXFast.metalKernel(
+            name: "qwen4_tail_packed_parallel", inputNames: names + ["scores", "gate"],
+            outputNames: ["y"],
+            source: laneSum ? parallelLaneSource : parallelSource,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader
+                + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader),
+            ensureRowContiguous: true)
+    }()
     private static let split = MLXFast.metalKernel(
         name: "qwen4_tail_packed_split", inputNames: names,
         outputNames: ["ys", "yr"], source: splitSource,
@@ -264,16 +270,19 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` over the eight rows of two windows, one output a window.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
         let store = "y[t * N + n + lane] = "
+        let laneSum = Qwen4ExpLaneSums.on("tail")
+        let src = laneSum ? parallelLaneSource : parallelSource
         // Only beside the same schedule for four rows.
         guard allowed, lock.withLock({ selected[4]?.method }) == .parallelR2,
-            parallelSource.components(separatedBy: store).count == 2
+            src.components(separatedBy: store).count == 2
         else { return nil }
         let kernel = MLXFast.metalKernel(
             name: "qwen4_tail_paired_windows", inputNames: names + ["scores", "gate"],
             outputNames: ["y", "y2"],
-            source: parallelSource.replacingOccurrences(
+            source: src.replacingOccurrences(
                 of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
-            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader
+                + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader),
             ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("N", 2048), ("R", 2)],
@@ -356,6 +365,67 @@ struct Qwen4ExpExpertTail {
             #pragma unroll
             for (uint r = 0; r < R; ++r) out[t][r] = T(simd_sum(acc[t][r]));
           }
+        }
+        """
+
+    private static let downLaneHeader = """
+        static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
+
+        template <typename T, int BITS, int R>
+        inline T tail_down_lane(
+            const device T* x, const device uint* w, const device T* scales,
+            const device T* biases, uint first, uint lane) {
+          constexpr int VPT = 64 / BITS;
+          constexpr int GS = BITS == 4 ? 64 : 128;
+          float acc[R] = {};
+          #pragma unroll
+          for (uint col = 0; col < 512; col += 32 * VPT) {
+            uint2 words[R];
+            float s[R], b[R];
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+              const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
+              const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
+              words[r] = uint2(*(const device packed_uint2*)(w + p));
+              s[r] = float(scales[g]);
+              b[r] = float(biases[g]);
+            }
+            float xv[VPT];
+            const float sum = dedup_qmv_load_vector<T, VPT, BITS>(
+                x + col + lane * VPT, xv);
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+              acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                  (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+            }
+          }
+          return T(qwen4_lane_sum<R>(acc, lane));
+        }
+        """
+
+    private static let parallelLaneSource = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint n = threadgroup_position_in_grid.z * R;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[8 * R];
+        T value;
+        if (sg < 8) {
+          const uint slot = t * 8 + sg;
+          const uint first = idx[slot] * N + n;
+          value = tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);
+          if (lane < R) products[sg * R + lane] = T(float(value) * float(scores[slot]));
+        } else {
+          value = tail_down_lane<T, 8, R>(xs + t * 512, w_s, s_s, b_s, n, lane);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 8 && lane < R) {
+          T acc = T(0.0f);
+          #pragma unroll
+          for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + lane]));
+          const T s = DedupSharedSigmoid()(gate[t]);
+          const T weighted = s * value;
+          y[t * N + n + lane] = acc + weighted;
         }
         """
 

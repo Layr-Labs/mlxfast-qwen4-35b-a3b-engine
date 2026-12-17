@@ -57,25 +57,49 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD"] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let enabled = !["0", "false", "off", "no"].contains(mode)
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_DRAFT_SEED=0` skips seeding the pruning bar
+    /// with each position's draft token tile (exact either way).
+    static let draftSeedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_DRAFT_SEED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_BLOCK_BOUND=0` disables the per-256-block
+    /// Cauchy-Schwarz bound packed into the tile's unused padding words.
+    static let blockBoundEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_BLOCK_BOUND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     private static let logRounds: Bool =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_LOG"] == "1"
 
     private struct Route {
+        let rows: Int
         let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
         let top: MLXFast.MLXFastKernel.Launch
         let seeds: MLXFast.MLXFastKernel.Launch
         let rescue: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
+        let emptyDrafts: MLXArray
 
         /// `[tokens, flags, state]`, or empty when a launch is unavailable.
-        func run(_ x: MLXArray, _ planes: MLXArray) -> [MLXArray] {
+        func run(_ x: MLXArray, _ planes: MLXArray, drafts: MLXArray? = nil) -> [MLXArray] {
+            let draftInput: MLXArray
+            if Qwen4ExpPlaneHead.draftSeedEnabled, let drafts,
+                drafts.shape == [rows], drafts.dtype == .int32
+            {
+                draftInput = drafts
+            } else {
+                draftInput = emptyDrafts
+            }
             let prepared = terms([x])
             guard prepared.count == 2,
                 case let scanned = scan([prepared[0], prepared[1], planes]),
                 let limits = scanned.first, let guess = scanned.last,
                 let best = top([guess]).first,
-                let bar = seeds([prepared[0], best, planes]).first,
+                let bar = seeds([prepared[0], best, draftInput, planes]).first,
                 let state = rescue([prepared[0], limits, bar, planes]).first
             else { return [] }
             let out = merge([state])
@@ -114,7 +138,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// Greedy tokens and non-finite flags (`[W]` int32 each) of a verify
     /// window `x [1, W, 2048]`: the values of `CBv2ParallelArgMax.pick` on the full head's logits below
     /// `limit`. nil where the full head must run.
-    func pick(_ linear: Linear?, x: MLXArray, limit: Int)
+    func pick(_ linear: Linear?, x: MLXArray, limit: Int, drafts: MLXArray? = nil)
         -> (tokens: MLXArray, nonFinite: MLXArray)?
     {
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
@@ -124,7 +148,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             Self.identities([head.weight, head.scales, biases]) == bank.identities,
             admitted()
         else { return nil }
-        let out = route.run(x, bank.planes)
+        let out = route.run(x, bank.planes, drafts: drafts)
         guard out.count == 3 else { return nil }
         lock.withLock { last = (out[2], x.dim(1)) }
         return (out[0], out[1])
@@ -199,8 +223,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 var same = true
-                for x in probes {
-                    let out = route.run(x, planes)
+                for (probeIdx, x) in probes.enumerated() {
+                    let seedDrafts: MLXArray? =
+                        Self.draftSeedEnabled && probeIdx % 2 == 0
+                        ? MLXArray((0 ..< rows).map { Int32((probeIdx * 7_919 + $0 * 60_013 + 11) % limit) })
+                        : nil
+                    let out = route.run(x, planes, drafts: seedDrafts)
                     guard out.count == 3,
                         let reference = CBv2ParallelArgMax.pick(
                             full(x).reshaped([rows, Self.n]), validVocab: limit)
@@ -252,13 +280,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let shape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("TILES", tiles),
         ]
+        let emptyDrafts = MLXArray([Int32](repeating: -1, count: rows))
+        eval(emptyDrafts)
         return Route(
+            rows: rows,
             terms: termsKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[rows, 8, 288], [rows]], outputDTypes: [.float32, .float32]),
+                outputShapes: [[rows, 8, 288], [rows, 9]], outputDTypes: [.float32, .float32]),
             scan: scanKernel.prepare(
-                template: shape, grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
+                template: shape + [("BLOCK_BOUND", blockBoundEnabled)],
+                grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
                 outputShapes: [[(limit + 7) / 8 * 2, rows]], outputDTypes: [.uint16]),
             top: topKernel.prepare(
                 template: shape, grid: (32, 1, (limit + 127) / 128), threadGroup: (32, 1, 1),
@@ -272,7 +304,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
                 grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
-                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            emptyDrafts: emptyDrafts)
     }
 
     private static func route3(rows: Int, limit: Int) -> Route {
@@ -280,13 +313,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("TILES", tiles),
         ]
         let groups = ((limit + 3) / 4 + rescueSpan3 - 1) / rescueSpan3
+        let emptyDrafts = MLXArray([Int32](repeating: -1, count: rows))
+        eval(emptyDrafts)
         return Route(
+            rows: rows,
             terms: termsKernel3.prepare(
                 template: [("T", DType.bfloat16), ("TC", rows)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[2, rows, 8, 288], [rows]], outputDTypes: [.float32, .float32]),
+                outputShapes: [[2, rows, 8, 288], [rows, 9]], outputDTypes: [.float32, .float32]),
             scan: scanKernel3.prepare(
-                template: shape, grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
+                template: shape + [("BLOCK_BOUND", blockBoundEnabled)],
+                grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
                 outputShapes: [[(limit + 7) / 8 * 2, rows], [(limit + 7) / 8 * 2, rows]],
                 outputDTypes: [.uint16, .uint16]),
             top: topKernel.prepare(
@@ -302,7 +339,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
                 grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
-                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            emptyDrafts: emptyDrafts)
     }
 
     /// Synthetic windows: clear winners, near ties between two real rows,
@@ -372,7 +410,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         source: topSource, header: header, ensureRowContiguous: true, atomicOutputs: true)
     private static let seedKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed",
-        inputNames: ["terms", "best", "bank"], outputNames: ["seeds"],
+        inputNames: ["terms", "best", "drafts", "bank"], outputNames: ["seeds"],
         source: seedSource, header: header, ensureRowContiguous: true)
     private static let rescueKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_rescue",
@@ -444,6 +482,30 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float4 limit =
               (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
           *(device float4*)(upper + 1152) = limit;
+          // Pack per-256-block Cauchy-Schwarz ratios into unused padding words
+          // `upper[1156..1163]` (32 bytes = 4 rows x 8 blocks, rounded up).
+          for (uint r = 0; r < 4; ++r) {
+            const float er = limit[r];
+            uchar4 q03 = uchar4(0), q47 = uchar4(0);
+            if (!metal::isfinite(er)) {
+              q03 = uchar4(255);
+              q47 = uchar4(255);
+            } else if (er > 0.0f) {
+              for (uint k = 0; k < 8; ++k) {
+                const float erk =
+                    (metal::sqrt(parts[k][r]) + metal::sqrt(sizes[k][r]) * 0x1p-15f)
+                    * (1.0f + 0x1p-10f);
+                uint q = 0u;
+                if (erk > 0.0f) {
+                  const float ratio = metal::clamp((erk / er) * (1.0f + 0x1p-12f), 0.0f, 1.0f);
+                  q = metal::min(255u, metal::max(1u, uint(metal::ceil(ratio * 255.0f))));
+                }
+                if (k < 4) q03[k] = uchar(q); else q47[k - 4] = uchar(q);
+              }
+            }
+            upper[1156 + r * 2] = as_type<uint>(q03);
+            upper[1156 + r * 2 + 1] = as_type<uint>(q47);
+          }
         }
         """
 
@@ -566,23 +628,50 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
           // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
           // have been flushed, so keep a floor far below any useful norm.
-          norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+          const float gnorm = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+          norms[t * 9] = gnorm;
+          const float inv255 = (1.0f / 255.0f) * (1.0f + 0x1p-12f);
+          for (uint k = 0; k < 8; ++k) {
+            if (!metal::isfinite(gnorm)) {
+              norms[t * 9 + 1 + k] = INFINITY;
+            } else {
+              const float bk = metal::sqrt(parts[k]) * (1.0f + 0x1p-10f);
+              const float safe_bk = bk < 1.0e15f ? metal::max(bk, 1.0e-15f) : INFINITY;
+              norms[t * 9 + 1 + k] = safe_bk * inv255;
+            }
+          }
         }
         """
 
-    /// The best exact logit of the four rows with the highest limit.
+    /// The best exact logit of the four rows with the highest limit, plus the
+    /// draft token's tile when supplied (always sound: any finite exact logit
+    /// is at most the true maximum).
     static let seedSource = """
         const uint t = threadgroup_position_in_grid.z;
         const uint lane = thread_index_in_simdgroup;
         const uint tile = 65535u - (best[t] & 65535u);
+        const device float* row_terms = terms + uint(t) * 8u * 288u;
         uint key = 0;
         if (tile * 4 < uint(LIMIT)) {
-          float result[TC][4] = {};
-          plane_exact<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
+          float result[1][4] = {};
+          plane_exact<T, 1, TILES>(bank, row_terms, tile, 1u, lane, result);
           const int ids = metal::min(4, LIMIT - int(tile) * 4);
           for (int r = 0; r < ids; ++r) {
-            const T value = T(simd_sum(result[t][r]));
+            const T value = T(simd_sum(result[0][r]));
             if (plane_finite(value)) key = metal::max(key, plane_key(value));
+          }
+        }
+        const int draft_id = drafts[t];
+        if (draft_id >= 0 && uint(draft_id) < uint(LIMIT)) {
+          const uint draft_tile = uint(draft_id) >> 2;
+          if (draft_tile != tile) {
+            float result[1][4] = {};
+            plane_exact<T, 1, TILES>(bank, row_terms, draft_tile, 1u, lane, result);
+            const int ids = metal::min(4, LIMIT - int(draft_tile) * 4);
+            for (int r = 0; r < ids; ++r) {
+              const T value = T(simd_sum(result[0][r]));
+              if (plane_finite(value)) key = metal::max(key, plane_key(value));
+            }
           }
         }
         if (lane == 0) seeds[t] = key;
@@ -626,10 +715,32 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         const float4 reach = *(const device float4*)(upper + 1152);
         const int ids = metal::min(4, LIMIT - int(tile) * 4);
+        uint2 qwords[4];
+        if (BLOCK_BOUND && lane == 0) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            qwords[r] = uint2(upper[1156 + r * 2], upper[1156 + r * 2 + 1]);
+          }
+        }
         _Pragma("clang loop unroll(full)")
         for (int t = 0; t < TC; ++t) {
-          const float4 top = simd_sum(partial[t]) + reach * norms[t];
+          const float4 sums = simd_sum(partial[t]);
           if (lane != 0) continue;
+          const float gnorm = norms[t * 9];
+          float4 eff = float4(gnorm);
+          if (BLOCK_BOUND && metal::isfinite(gnorm)) {
+            const float4 bn03 = float4(
+                norms[t * 9 + 1], norms[t * 9 + 2], norms[t * 9 + 3], norms[t * 9 + 4]);
+            const float4 bn47 = float4(
+                norms[t * 9 + 5], norms[t * 9 + 6], norms[t * 9 + 7], norms[t * 9 + 8]);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const float b = dot(float4(as_type<uchar4>(qwords[r].x)), bn03)
+                  + dot(float4(as_type<uchar4>(qwords[r].y)), bn47);
+              eff[r] = metal::min(gnorm, b);
+            }
+          }
+          const float4 top = sums + reach * eff;
           uint most = 0;
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < 4; ++r) {
@@ -723,7 +834,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         source: scanSource3, header: header3, ensureRowContiguous: true)
     private static let seedKernel3 = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed3",
-        inputNames: ["terms", "best", "bank"], outputNames: ["seeds"],
+        inputNames: ["terms", "best", "drafts", "bank"], outputNames: ["seeds"],
         source: seedSource3, header: header3, ensureRowContiguous: true)
     private static let rescueKernel3 = MLXFast.metalKernel(
         name: "qwen4_plane_head_rescue3",
@@ -844,6 +955,28 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float4 limit =
               (metal::sqrt(rest) + metal::sqrt(size) * 0x1p-15f) * (1.0f + 0x1p-10f);
           *(device float4*)(upper + 896) = limit;
+          for (uint r = 0; r < 4; ++r) {
+            const float er = limit[r];
+            uchar4 q03 = uchar4(0), q47 = uchar4(0);
+            if (!metal::isfinite(er)) {
+              q03 = uchar4(255);
+              q47 = uchar4(255);
+            } else if (er > 0.0f) {
+              for (uint k = 0; k < 8; ++k) {
+                const float erk =
+                    (metal::sqrt(parts[k][r]) + metal::sqrt(sizes[k][r]) * 0x1p-15f)
+                    * (1.0f + 0x1p-10f);
+                uint q = 0u;
+                if (erk > 0.0f) {
+                  const float ratio = metal::clamp((erk / er) * (1.0f + 0x1p-12f), 0.0f, 1.0f);
+                  q = metal::min(255u, metal::max(1u, uint(metal::ceil(ratio * 255.0f))));
+                }
+                if (k < 4) q03[k] = uchar(q); else q47[k - 4] = uchar(q);
+              }
+            }
+            upper[900 + r * 2] = as_type<uint>(q03);
+            upper[900 + r * 2 + 1] = as_type<uint>(q47);
+          }
         }
         """
 
@@ -868,7 +1001,18 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
           // Huge, infinite or NaN: no row may be dropped. Tiny: squares may
           // have been flushed, so keep a floor far below any useful norm.
-          norms[t] = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+          const float gnorm = norm < 1.0e15f ? metal::max(norm, 1.0e-15f) : INFINITY;
+          norms[t * 9] = gnorm;
+          const float inv255 = (1.0f / 255.0f) * (1.0f + 0x1p-12f);
+          for (uint k = 0; k < 8; ++k) {
+            if (!metal::isfinite(gnorm)) {
+              norms[t * 9 + 1 + k] = INFINITY;
+            } else {
+              const float bk = metal::sqrt(parts[k]) * (1.0f + 0x1p-10f);
+              const float safe_bk = bk < 1.0e15f ? metal::max(bk, 1.0e-15f) : INFINITY;
+              norms[t * 9 + 1 + k] = safe_bk * inv255;
+            }
+          }
         }
         // The same for the 3-bit scan: element i of eight divided by 8^i, exactly.
         device float4* scaled = (device float4*)(terms + ((TC + t) * 8 + block) * 288);
@@ -915,11 +1059,32 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         const float4 reach = *(const device float4*)(upper + 896);
         const int ids = metal::min(4, LIMIT - int(tile) * 4);
+        uint2 qwords[4];
+        if (BLOCK_BOUND && lane == 0) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            qwords[r] = uint2(upper[900 + r * 2], upper[900 + r * 2 + 1]);
+          }
+        }
         _Pragma("clang loop unroll(full)")
         for (int t = 0; t < TC; ++t) {
           const float4 sums = simd_sum(partial[t]);
-          const float4 top = sums + reach * norms[t];
           if (lane != 0) continue;
+          const float gnorm = norms[t * 9];
+          float4 eff = float4(gnorm);
+          if (BLOCK_BOUND && metal::isfinite(gnorm)) {
+            const float4 bn03 = float4(
+                norms[t * 9 + 1], norms[t * 9 + 2], norms[t * 9 + 3], norms[t * 9 + 4]);
+            const float4 bn47 = float4(
+                norms[t * 9 + 5], norms[t * 9 + 6], norms[t * 9 + 7], norms[t * 9 + 8]);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const float b = dot(float4(as_type<uchar4>(qwords[r].x)), bn03)
+                  + dot(float4(as_type<uchar4>(qwords[r].y)), bn47);
+              eff[r] = metal::min(gnorm, b);
+            }
+          }
+          const float4 top = sums + reach * eff;
           uint most = 0, likely = 0;
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < 4; ++r) {
@@ -937,14 +1102,28 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const uint t = threadgroup_position_in_grid.z;
         const uint lane = thread_index_in_simdgroup;
         const uint tile = 65535u - (best[t] & 65535u);
+        const device float* row_terms = terms + uint(t) * 8u * 288u;
         uint key = 0;
         if (tile * 4 < uint(LIMIT)) {
-          float result[TC][4] = {};
-          plane_exact3<T, TC, TILES>(bank, terms, tile, 1u << t, lane, result);
+          float result[1][4] = {};
+          plane_exact3<T, 1, TILES>(bank, row_terms, tile, 1u, lane, result);
           const int ids = metal::min(4, LIMIT - int(tile) * 4);
           for (int r = 0; r < ids; ++r) {
-            const T value = T(simd_sum(result[t][r]));
+            const T value = T(simd_sum(result[0][r]));
             if (plane_finite(value)) key = metal::max(key, plane_key(value));
+          }
+        }
+        const int draft_id = drafts[t];
+        if (draft_id >= 0 && uint(draft_id) < uint(LIMIT)) {
+          const uint draft_tile = uint(draft_id) >> 2;
+          if (draft_tile != tile) {
+            float result[1][4] = {};
+            plane_exact3<T, 1, TILES>(bank, row_terms, draft_tile, 1u, lane, result);
+            const int ids = metal::min(4, LIMIT - int(draft_tile) * 4);
+            for (int r = 0; r < ids; ++r) {
+              const T value = T(simd_sum(result[0][r]));
+              if (plane_finite(value)) key = metal::max(key, plane_key(value));
+            }
           }
         }
         if (lane == 0) seeds[t] = key;

@@ -2855,8 +2855,14 @@ final class Qwen4ExpDecoderLayer: Module {
             attnHyperConnection.canInjectThenProject(branch: ab, hyper: ah, injection: ai),
             attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
         else { return nil }
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        // Where checked at load, A's and B's norm and window projection run
+        // in one launch each (`Qwen4ExpHCWindow.Pair`).
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
@@ -2877,8 +2883,12 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
@@ -4564,6 +4574,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            // After every selection: the first decode's own pipelines.
+            Qwen4ExpFirstUse.prepare(model.layers)
         }
     }
 
@@ -5273,12 +5285,27 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         // of the logits but their first maximum and the non-finite flag.
         if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
             P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
         {
-            deferredMask.picked = picked
-            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            let draftTokens: MLXArray?
+            if Qwen4ExpPlaneHead.draftSeedEnabled, tokens.ndim == 2, tokens.dim(0) == 1,
+                tokens.dim(1) == mixed.dim(1), tokens.dim(1) >= 2
+            {
+                draftTokens = concatenated(
+                    [
+                        tokens[0, 1...].asType(.int32),
+                        MLXArray([Int32(-1)]),
+                    ], axis: 0)
+            } else {
+                draftTokens = nil
+            }
+            if let picked = planeHead.pick(
+                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                drafts: draftTokens)
+            {
+                deferredMask.picked = picked
+                return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
         }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
@@ -5668,6 +5695,11 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var isAdjacent = false
     var opensPair = false
     var layerCount: Int { layerIndices.count }
+    static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
+    var isFiller: Bool {
+        !Self.fillerMissHolds && !isAdjacent
+            && layerCount <= CBv2MTPCopyPrefixScope.pairFillLayers
+    }
 
     init(
         owner: Qwen4ExpTextModelInner,

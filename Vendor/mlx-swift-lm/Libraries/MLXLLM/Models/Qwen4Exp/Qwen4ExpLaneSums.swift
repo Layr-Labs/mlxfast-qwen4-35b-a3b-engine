@@ -24,10 +24,14 @@ import MLXLMCommon
 /// alone was a slower decode elsewhere): `DARKBLOOM_QWEN4_LANE_SUMS` is `0`
 /// (none), `1` (all) or a comma list of `gdn` (packed GDN window), `upmix`
 /// (stream-gate up-mix), `quad` (reads-first quad up-mix), `head` (packed
-/// head tile), `v8s` (8-bit verify, shuffle) and `v8` (8-bit verify, packed
-/// load). Unset: `defaultUses`. Read once: every use is a kernel text.
+/// head tile), `v8s` (8-bit verify, shuffle), `v8` (8-bit verify, packed
+/// load), `tail` (parallel expert tail down), `front` (expert front lanes),
+/// and `fold8` (multi-bank 8-bit QSA/PLE verify fold). Unset: `defaultUses`.
+/// Read once: every use is a kernel text.
 enum Qwen4ExpLaneSums {
-    static let allUses: Set<String> = ["gdn", "upmix", "quad", "head", "v8s", "v8"]
+    static let allUses: Set<String> = [
+        "gdn", "upmix", "quad", "head", "v8s", "v8", "tail", "front", "fold8",
+    ]
     static let defaultUses: Set<String> = allUses
     static let uses: Set<String> = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LANE_SUMS"]?

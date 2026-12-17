@@ -1237,11 +1237,14 @@ package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
 
 extension CBv2MTPSpeculativeVerifyPrefix {
     package var isAdjacent: Bool { false }
+    package var isFiller: Bool { false }
     package var opensPair: Bool { false }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     var isAdjacent: Bool { get }
+    /// Only the first layers of a window that is about to pair.
+    var isFiller: Bool { get }
     /// A short prefix (`pairFillLayers`): the round that adopts it may pair.
     var opensPair: Bool { get }
     var requestID: CBv2RequestID { get }
@@ -1299,6 +1302,9 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
     /// Whether pairing is armed next round if this round is accepted in full.
     func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool
 
+    /// Lets the next copied round start a window although the last one was dropped.
+    func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState)
+
     /// Outcome of a staged paired next window (adopted or discarded).
     func recordCopyPairOutcome(
         requestState: any CBv2MTPRequestState,
@@ -1309,6 +1315,7 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
 extension CBv2MTPCopyPrefixPredicting {
     package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
     package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
+    package func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState) {}
     package func recordCopyPairOutcome(
         requestState: any CBv2MTPRequestState,
         hit: Bool
