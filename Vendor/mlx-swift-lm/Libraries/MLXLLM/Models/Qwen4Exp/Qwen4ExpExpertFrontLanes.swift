@@ -62,13 +62,14 @@ extension Qwen4ExpExpertFront {
     /// window share experts (28 % of the routed reads of three tokens, 31 % of
     /// four), usually at different ranks. Slot by slot (128, the front's own
     /// order) the second read of a shared expert came up to eight experts,
-    /// 9 MB a token, after the first. In bands of eight tiles the readers of one
-    /// expert run beside each other and share its cache lines. Only the order
+    /// 9 MB a token, after the first. In bands of four tiles the readers of one
+    /// expert run beside each other and share its cache lines. With the eight
+    /// rows of two windows four tiles beat eight; two and one add nothing. Only the order
     /// of the threadgroups changes; each computes what it did.
     /// `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND=128` restores the slot order.
     static let band: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXPERT_FRONT_BAND"].flatMap { Int($0) }
-        return raw.flatMap { [1, 2, 4, 8, 16, 32, 64, 128].contains($0) ? $0 : nil } ?? 8
+        return raw.flatMap { [1, 2, 4, 8, 16, 32, 64, 128].contains($0) ? $0 : nil } ?? 4
     }()
 
     /// In bands the folded lanes form is the fastest at every width in the whole

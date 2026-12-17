@@ -287,6 +287,9 @@ public struct CBv2RecurrentPrefixReplayStage {
     /// Optional commit-time materialization for full acceptance. This keeps
     /// rejectable exact-tail copies out of the verify graph.
     fileprivate let fullAcceptance: (() -> CBv2RecurrentLayerState)?
+    /// When true, `finalState.ssm` is a lazy fallback graph (e.g. a paired
+    /// window's seam state) and is skipped from eager forward evaluation roots.
+    public let deferFinalSSM: Bool
     fileprivate let replay: (Int) -> CBv2RecurrentLayerState
 
     public init(
@@ -300,6 +303,7 @@ public struct CBv2RecurrentPrefixReplayStage {
         fullAcceptanceRetainedByteCount: Int = 0,
         fullAcceptanceRetainedRoots: [MLXArray] = [],
         fullAcceptance: (() -> CBv2RecurrentLayerState)? = nil,
+        deferFinalSSM: Bool = false,
         replay: @escaping (Int) -> CBv2RecurrentLayerState
     ) throws {
         guard positions >= 2 else {
@@ -322,6 +326,7 @@ public struct CBv2RecurrentPrefixReplayStage {
         self.fullAcceptanceRetainedByteCount = fullAcceptanceRetainedByteCount
         self.fullAcceptanceRetainedRoots = fullAcceptanceRetainedRoots
         self.fullAcceptance = fullAcceptance
+        self.deferFinalSSM = deferFinalSSM
         self.replay = replay
     }
 }
@@ -804,7 +809,7 @@ public final class CBv2RecurrentStateEvaluation {
         for index in layerIndices {
             guard let stage = stagedPrefixReplay[index] else { return nil }
             if let finalConv = stage.finalState.conv { roots.append(finalConv) }
-            if let finalSSM = stage.finalState.ssm { roots.append(finalSSM) }
+            if !stage.deferFinalSSM, let finalSSM = stage.finalState.ssm { roots.append(finalSSM) }
             roots.append(contentsOf: stage.evaluationRoots)
         }
         return roots
@@ -943,6 +948,7 @@ public final class CBv2RecurrentStateEvaluation {
         fullAcceptanceRetainedByteCount: Int = 0,
         fullAcceptanceRetainedRoots: [MLXArray] = [],
         fullAcceptance: (() -> CBv2RecurrentLayerState)? = nil,
+        deferFinalSSM: Bool = false,
         replay: @escaping (Int) -> CBv2RecurrentLayerState
     ) throws {
         guard !evaluated, stagedCapturedPositions == nil, staged.isEmpty else {
@@ -972,6 +978,7 @@ public final class CBv2RecurrentStateEvaluation {
             fullAcceptanceRetainedByteCount: fullAcceptanceRetainedByteCount,
             fullAcceptanceRetainedRoots: fullAcceptanceRetainedRoots,
             fullAcceptance: fullAcceptance,
+            deferFinalSSM: deferFinalSSM,
             replay: replay)
     }
 
@@ -1009,7 +1016,11 @@ public final class CBv2RecurrentStateEvaluation {
             for index in ordered {
                 let layer = stagedLayers[index]!
                 if let conv = layer.conv { roots.append(conv) }
-                if let ssm = layer.ssm { roots.append(ssm) }
+                if !(replayMode && stagedPrefixReplay[index]?.deferFinalSSM == true),
+                    let ssm = layer.ssm
+                {
+                    roots.append(ssm)
+                }
             }
             if replayMode {
                 for index in ordered {
@@ -1032,7 +1043,8 @@ public final class CBv2RecurrentStateEvaluation {
             prefixReplay: replayMode ? stagedPrefixReplay : nil)
         evaluated = true
         var roots = stagedLayers.keys.sorted().flatMap { index in
-            [stagedLayers[index]!.conv, stagedLayers[index]!.ssm].compactMap { $0 }
+            let deferSSM = replayMode && stagedPrefixReplay[index]?.deferFinalSSM == true
+            return [stagedLayers[index]!.conv, deferSSM ? nil : stagedLayers[index]!.ssm].compactMap { $0 }
         }
         for index in stagedPrefixReplay.keys.sorted() {
             roots.append(contentsOf: stagedPrefixReplay[index]!.evaluationRoots)

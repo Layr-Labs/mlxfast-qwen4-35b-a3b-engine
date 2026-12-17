@@ -99,6 +99,10 @@ enum Qwen4ExpGDNDeferred {
         let tape: MLXArray
         /// [1, P+S, HV, 2] fp32: decay, beta.
         let tapeGB: MLXArray
+        /// Lazy seam state from a paired 8-step launch: skip from eager roots.
+        var deferFinalSSM: Bool = false
+        /// Paired 8-step window B folds strict prefixes directly from step-0 `base + tape8`.
+        var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
     }
@@ -624,14 +628,14 @@ enum Qwen4ExpGDNDeferred {
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
             ],
-            outputNames: ["y", "conv_stack", "state_mid", "state_final", "tape", "tape_gb"],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
             source: source, header: Qwen4ExpGDNPackedWindow.header,
             ensureRowContiguous: false)
     }()
 
-    /// Eight rows as two four-row windows, the second starting from the first
-    /// one's final state: each window's `Step` as its own launch would give it.
-    /// nil where not covered. The caller checks `pairVerified`.
+    /// Eight rows as two four-row windows: only `state_final` (after step 8)
+    /// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
+    /// skipped from eager roots (`deferFinalSSM = true`).
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
         convState: MLXArray, ssm: MLXArray
@@ -664,23 +668,27 @@ enum Qwen4ExpGDNDeferred {
                 grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
                 outputShapes: [
                     [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
-                    [1, hv, 128, 128], [1, 8, 3, hv, 128], [1, 8, hv, 2],
+                    [1, 8, 3, hv, 128], [1, 8, hv, 2],
                 ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .float32, .bfloat16, .float32])
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
         let o = launch([
             qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
             qScale.reshaped([1]), gdn.norm.weight,
             ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
         ])
-        guard o.count == 6 else { return nil }
-        func window(_ rows: Range<Int>, _ state: MLXArray) -> Step {
-            Step(
-                normed: o[0][0..., rows], convStack: o[1][0..., rows], stateFinal: state,
-                tape: o[4][0..., rows], tapeGB: o[5][0..., rows])
-        }
-        return PairStep(
-            normed: o[0], first: window(0 ..< 4, o[2]), second: window(4 ..< 8, o[3]))
+        guard o.count == 5 else { return nil }
+        let tapeA = o[3][0..., 0 ..< 4]
+        let tapeGBA = o[4][0..., 0 ..< 4]
+        let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
+        let first = Step(
+            normed: o[0][0..., 0 ..< 4], convStack: o[1][0..., 0 ..< 4], stateFinal: lazyMid,
+            tape: tapeA, tapeGB: tapeGBA, deferFinalSSM: true)
+        let second = Step(
+            normed: o[0][0..., 4 ..< 8], convStack: o[1][0..., 4 ..< 8], stateFinal: o[2],
+            tape: o[3][0..., 4 ..< 8], tapeGB: o[4][0..., 4 ..< 8],
+            pairBase: (ssm, o[3], o[4]))
+        return PairStep(normed: o[0], first: first, second: second)
     }
 
     /// Every output of `pairStep`, bit for bit, against two ordinary four-row
@@ -723,9 +731,19 @@ enum Qwen4ExpGDNDeferred {
                         gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
                 else { return false }
                 try error.check()
-                guard bitEqual(
-                    first.outputs + second.outputs, pair.first.outputs + pair.second.outputs)
-                else { return false }
+                var expected = first.outputs + second.outputs
+                var actual = pair.first.outputs + pair.second.outputs
+                if let pb = pair.second.pairBase {
+                    for keep in 1 ... 3 {
+                        expected.append(
+                            fold(base: first.stateFinal, tape: second.tape,
+                                tapeGB: second.tapeGB, keep: keep, valueHeads: hv))
+                        actual.append(
+                            fold(base: pb.base, tape: pb.tape8,
+                                tapeGB: pb.tapeGB8, keep: 4 + keep, valueHeads: hv))
+                    }
+                }
+                guard bitEqual(expected, actual) else { return false }
             }
             return true
         }) ?? false
@@ -1184,13 +1202,17 @@ extension Qwen35GatedDeltaNet {
         let tapeGB = fused.tapeGB
         let carried = pending != nil && tape.dim(1) > S
         let valueHeads = numVHeads
-        let kept = [convStack, tape, tapeGB]
-        let materialized = ([convStack, fused.stateFinal, tape, tapeGB]).reduce(0) {
+        let pairBase = fused.pairBase
+        let deferSSM = fused.deferFinalSSM
+        let kept = pairBase.map { [convStack, $0.tape8, $0.tapeGB8] } ?? [convStack, tape, tapeGB]
+        let materialized = (deferSSM ? kept : [fused.stateFinal] + kept).reduce(0) {
             $0 + $1.nbytes
         }
         let strictRoots: [MLXArray] =
             if let pending {
                 kept + [pending.base, pending.tape, pending.tapeGB, ssmState]
+            } else if let pairBase {
+                kept + [pairBase.base]
             } else {
                 kept + [ssmState]
             }
@@ -1200,6 +1222,8 @@ extension Qwen35GatedDeltaNet {
                 ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
         } ?? 0
         let strictBytes = strictRoots.reduce(prefixBytes) { $0 + $1.nbytes }
+        let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
+        let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
         do {
             try recurrentState[0].stagePrefixReplay(
                 modelLayerIndex: modelLayerIndex, positions: S,
@@ -1207,12 +1231,23 @@ extension Qwen35GatedDeltaNet {
                 materializedByteCount: materialized, evaluationRoots: kept,
                 strictReplayRetainedByteCount: strictBytes,
                 strictReplayRetainedRoots: strictRoots,
-                fullAcceptanceRetainedByteCount: convStack.nbytes,
-                fullAcceptanceRetainedRoots: [convStack],
+                fullAcceptanceRetainedByteCount: fullRetainedBytes,
+                fullAcceptanceRetainedRoots: fullRetainedRoots,
+                deferFinalSSM: deferSSM,
                 replay: { keep in
                     var nextReplay: CBv2RecurrentLayerState.PendingReplay?
                     let nextSSM: MLXArray
-                    if useFusedReplay, let pending,
+                    if let pairBase {
+                        let totalKeep = 4 + keep
+                        nextSSM = Qwen4ExpGDNDeferred.fold(
+                            base: pairBase.base, tape: pairBase.tape8, tapeGB: pairBase.tapeGB8,
+                            keep: totalKeep, valueHeads: valueHeads)
+                        if useFusedReplay, totalKeep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
+                            nextReplay = .init(
+                                base: pairBase.base, tape: pairBase.tape8,
+                                tapeGB: pairBase.tapeGB8, keep: totalKeep)
+                        }
+                    } else if useFusedReplay, let pending,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
                         let combinedTape = carried ? tape : contiguous(
