@@ -170,6 +170,22 @@ enum Qwen4ExpPrefillMoERegFast {
                 header = header.replacingOccurrences(of: c, with: earlyLoads + c)
             }
         }
+        // Optional fourth change (`DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT`, off): the
+        // nibble `q` (below 16) reaches the multiply as the exact float
+        // `as_type<float>(0x4B000000u | q) - 2^23` instead of an integer-to-float
+        // conversion. The same float, so the same product, fused add and rounding
+        // to bf16; the load check below compares with the record's kernel as before.
+        if Qwen4ExpMagicDecodeExt.promptExpert {
+            let old = "scale[r] * float(q) + bias[r]"
+            if header.components(separatedBy: old).count == 2 {
+                header =
+                    Qwen4ExpMagicDecodeExt.function
+                    + header.replacingOccurrences(
+                        of: old, with: "scale[r] * qwen4_magic_u(q) + bias[r]")
+            } else {
+                log("magic nibble: kernel text changed, pattern not found once: kept")
+            }
+        }
         if packed {
             // The same text with the loader's scale and bias rebuilt from the
             // packed copy: `scales` is the u16 array, `biases` the nibble words.
