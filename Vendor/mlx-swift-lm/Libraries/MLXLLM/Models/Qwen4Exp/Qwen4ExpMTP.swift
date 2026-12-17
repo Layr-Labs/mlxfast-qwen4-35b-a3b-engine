@@ -808,7 +808,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// the head because the next round was predicted to copy its drafts
         /// (`prefoldSkipsHeadOnCopy`); `mixed` then holds the head input so
         /// `consumePrefold` can score it if no copy comes.
-        let draft: MLXArray?
+        var draft: MLXArray?
         let mixed: MLXArray?
         let residual: MLXArray
         /// Only cache writes were submitted. The unchanged output graph is
@@ -2289,12 +2289,37 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let p = copy.proposeRound(limit: limit)
             return (p.drafts, p.short, false)
         }
-        return copy.proposeRound(limit: limit) { [self] in
-            if let cached = state.copyHead, cached.count == copy.count { return cached.head }
-            let head = prefoldedHead(state)
-            state.copyHead = (copy.count, head)
-            return head
+        return copy.proposeRound(
+            limit: limit,
+            head: { [self] in
+                if let cached = state.copyHead, cached.count == copy.count { return cached.head }
+                let head = prefoldedHead(state)
+                state.copyHead = (copy.count, head)
+                return head
+            },
+            consult: { [self] in consultedHead(state) })
+    }
+
+    /// The head's first draft for a realigned copy (`realignedProposal`).
+    /// After a full long copy the fold skipped the head (`Prefold.draft` is
+    /// nil, `mixed` holds its input): score it now, as `consumePrefold` would
+    /// if no copy came, and keep the result on the prefold so that it is not
+    /// scored twice and the width gate sees its confidence. The host waits for
+    /// the result (the cost of this source).
+    private func consultedHead(_ state: RequestState) -> (token: Int, probability: Float)? {
+        guard let prefold = state.prefold, prefold.keptRows != nil else { return nil }
+        if prefold.draft == nil {
+            guard let mixed = prefold.mixed else { return nil }
+            let (draft, confidence) = draftToken(
+                hidden: mixed, shortlist: nil, chained: true,
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens, requestState: state,
+                captureConfidence: Self.draftWidthGate != nil)
+            eval([draft] + [confidence].compactMap { $0 })
+            prefold.draft = draft
+            prefold.confidence = confidence
         }
+        return prefoldedHead(state)
     }
 
     /// The prefolded first draft and its probability, read on the host.

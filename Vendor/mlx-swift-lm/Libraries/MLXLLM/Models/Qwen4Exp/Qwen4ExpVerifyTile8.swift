@@ -472,7 +472,30 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             let faster = try wins(trial, over: nil, label, error)
             try error.check()
             let incumbent = faster ? launch : nil
-            guard let shuffle else { return incumbent }
+            // An opt-in shape for two or three rows (`Qwen4ExpSmallRows`), never timed:
+            // taken over whatever was chosen, on a bit match with the stock tile launch
+            // on every probe.
+            func finish(_ chosen: MLXFast.MLXFastKernel.Launch?) -> MLXFast.MLXFastKernel.Launch? {
+                guard let shape = Qwen4ExpSmallRows.projectionShape(k: k, rows: rows) else {
+                    return chosen
+                }
+                let option = Window(
+                    rows: rows,
+                    launches: [k: Qwen4ExpSmallRows.projection(k: k, n: n, rows: rows, shape: shape)])
+                let same = Qwen4ExpSmallRows.passes {
+                    for x in inputs {
+                        for q in banks {
+                            guard let y = option.apply(q, x), let want = stock(q, x, tile: true),
+                                try Qwen4ExpSmallRows.same([y], [want])
+                            else { return false }
+                        }
+                    }
+                    return true
+                }
+                Qwen4ExpSmallRows.report("\(label) \(shape.rows)x\(shape.groups)", same)
+                return same ? option.launches[k] : chosen
+            }
+            guard let shuffle else { return finish(incumbent) }
             // A narrow loss to stock does not remove W8 as an opponent.
             let won = try? withError { probe -> Bool in
                 for vsW8 in [faster, !faster] {
@@ -482,7 +505,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 }
                 return true
             }
-            return won == true ? shuffle.launches[k] : incumbent
+            return finish(won == true ? shuffle.launches[k] : incumbent)
         }
     }
 

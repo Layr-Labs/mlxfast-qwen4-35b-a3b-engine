@@ -3119,6 +3119,46 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         header: qwen4HCActHeader + windowProjectionHeader,
         ensureRowContiguous: true)
 
+    /// The window projection with `downRows` down rows a threadgroup. One row
+    /// stages 31 vectors a token, less than an inject row's 61, so there an inject
+    /// threadgroup takes one token and the threadgroup memory is halved.
+    private static func smallProjection(tokens: Int, downRows: Int, shapes: [[Int]])
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        let limit =
+            "static_assert(W >= 2 && W <= 4 && R * pitch <= 62, \"HC window staging\");"
+        guard windowProjectionHeader.components(separatedBy: limit).count == 2 else { return nil }
+        let per = downRows == 1 ? 1 : tokens
+        let injects = 4 * tokens / per
+        let source = """
+            const uint tg = threadgroup_position_in_grid.y;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup float partial[\(tokens * downRows * 31) * 32];
+            if (tg < \(injects)) {
+                const uint token = tg / 4;
+                hc_window_project<T, \(per), 4, 1>(x + token * 8192, inject_w, inject_s, inject_b,
+                    combined + token * 260, act + token * 256, partial, tg % 4, sg, lane);
+            } else {
+                hc_window_project<T, \(tokens), 8, \(downRows)>(x, down_w, down_s, down_b,
+                    combined, act, partial, \(downRows) * (tg - \(injects)), sg, lane);
+            }
+            """
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_window_projection_t\(tokens)_r\(downRows)",
+            inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+            outputNames: ["combined", "act"], source: source,
+            header: qwen4HCActHeader
+                + windowProjectionHeader.replacingOccurrences(
+                    of: limit,
+                    with: "static_assert(W >= 1 && W <= 4 && W * R * pitch <= 248, \"HC window staging\");"),
+            ensureRowContiguous: true
+        ).prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (512, injects + 256 / downRows, 1), threadGroup: (512, 1, 1),
+            outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     private static func choose(_ mixers: [Qwen4ExpGatedResidual], _ width: Int) -> Window? {
         try? withError { error -> Window? in
             let wt = mixers[0].hcNorm.weight.dtype
@@ -3188,6 +3228,22 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             try error.check()
             guard faster else { return nil }
             var chosen = trial
+            // An opt-in shape for two or three rows (`Qwen4ExpSmallRows`), against
+            // the launch checked above and without a trial.
+            if let downRows = Qwen4ExpSmallRows.mixerRows(rows: width) {
+                let shaped = smallProjection(
+                    tokens: width, downRows: downRows, shapes: [shapes[2], shapes[3]]
+                ).map { Window(tokens: width, weightType: wt, norm: trial.norm, project: $0) }
+                let same = Qwen4ExpSmallRows.passes {
+                    guard let shaped else { return false }
+                    for (_, x) in samples {
+                        guard try Qwen4ExpSmallRows.same(shaped(x), trial(x)) else { return false }
+                    }
+                    return true
+                }
+                if same, let shaped { chosen = shaped }
+                Qwen4ExpSmallRows.report("mixer projection rows=\(width) \(downRows)", same)
+            }
             if width == 4 {
                 // Its own error scope: a pair failure leaves the window on.
                 chosen.pair = (try? withError { pairError in

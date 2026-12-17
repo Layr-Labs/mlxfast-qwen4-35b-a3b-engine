@@ -136,6 +136,57 @@ struct Qwen4ExpDraftListQMV {
                     try error.check()
                     if !faster { plan.launches[mode] = nil }
                 }
+
+                let stagedEnabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+                    "DARKBLOOM_QWEN4_MTP_LIST_QMV_STAGED")
+                if stagedEnabled,
+                    let staged = try? withError({ probeErr -> MLXFast.MLXFastKernel.Launch? in
+                        let cand = makeStagedLaunch(listed: listed, maxRow: low.rows - 1)
+                        try probeErr.check()
+                        for probe in probes {
+                            let stock = probe.stock(prefix)
+                            try probeErr.check()
+                            guard let result = plan.project(cand, probe.x, probe.entries),
+                                try probe.check(stock, result)
+                            else { return nil }
+                        }
+                        return cand
+                    })
+                {
+                    for confidence in [false, true] where !confidence || confidenceGate {
+                        let mode = Mode(tail: listed, confidence: confidence)
+                        let incumbent = plan.launches[mode]
+                        var trialPlan = plan
+                        trialPlan.launches[mode] = staged
+                        let label = "draft Q4 staged tail=\(listed) confidence=\(confidence) vs "
+                            + (incumbent != nil ? "unstaged" : "stock")
+                        let won = try Qwen4ExpKernelChoice.preferAlternative(
+                            label, outputs: confidence ? 2 : 1
+                        ) { alternative, i in
+                            let probe = probes[i]
+                            let pick: Pick?
+                            if alternative {
+                                pick = trialPlan.apply(
+                                    probe.x, entries: probe.entries, confidence: confidence)
+                                try error.check()
+                            } else if incumbent != nil {
+                                pick = plan.apply(
+                                    probe.x, entries: probe.entries, confidence: confidence)
+                                try error.check()
+                            } else {
+                                let p = probe.stock(prefix)
+                                try error.check()
+                                pick = Qwen4ExpDraftListPick.apply(
+                                    p.prefix, tail: p.tail, entries: probe.entries,
+                                    confidence: confidence)
+                            }
+                            guard let pick else { return [] }
+                            return [pick.token] + [pick.confidence].compactMap { $0 }
+                        }
+                        try error.check()
+                        if won { plan.launches[mode] = staged }
+                    }
+                }
             }
             return plan.launches.isEmpty ? nil : plan
         }
@@ -227,6 +278,81 @@ struct Qwen4ExpDraftListQMV {
             outputShapes: listed ? [[1, 1, 49_152], [1, 1, 64]] : [[1, 1, 49_152]],
             outputDTypes: listed ? [.bfloat16, .bfloat16] : [.bfloat16])
     }
+
+    private static func makeStagedLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
+        let source = [
+            stagedSetup, listed ? selectRows : "", stagedLoop,
+            listed ? listedFactors : prefixFactors, stagedDot,
+        ].joined(separator: "\n")
+        let kernel = MLXFast.metalKernel(
+            name: listed ? "qwen4_draft_list_q4_tail_staged" : "qwen4_draft_list_q4_staged",
+            inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
+            outputNames: listed ? ["prefix", "tail"] : ["prefix"],
+            source: source, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
+            grid: (32, 8, listed ? 1538 : 1536),
+            threadGroup: (32, 8, 1),
+            outputShapes: listed ? [[1, 1, 49_152], [1, 1, 64]] : [[1, 1, 49_152]],
+            outputDTypes: listed ? [.bfloat16, .bfloat16] : [.bfloat16])
+    }
+
+    private static let stagedSetup = """
+        threadgroup float tg_x[4][17][32];
+        const uint lane = thread_index_in_simdgroup;
+        const uint simd = simdgroup_index_in_threadgroup;
+        if (simd < 4u) {
+          const device T* v = x + simd * 512 + lane * 16;
+          float sum = 0;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 16; i += 4) {
+            sum += float(v[i]) + float(v[i + 1]) + float(v[i + 2]) + float(v[i + 3]);
+            tg_x[simd][i][lane] = v[i];
+            tg_x[simd][i + 1][lane] = v[i + 1] / 16.0f;
+            tg_x[simd][i + 2][lane] = v[i + 2] / 256.0f;
+            tg_x[simd][i + 3][lane] = v[i + 3] / 4096.0f;
+          }
+          tg_x[simd][16][lane] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint first = threadgroup_position_in_grid.z * 32 + simd * 4;
+        uint4 rows = uint4(first, first + 1, first + 2, first + 3);
+        device T* dst = prefix;
+        uint offset = first;
+        """
+
+    private static let stagedLoop = """
+        float result[4] = {};
+        for (uint k = 0; k < 4; ++k) {
+          const uint group = k * 8 + lane / 4;
+        """
+
+    private static let stagedDot = """
+          const float sum = tg_x[k][16][lane];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < 4; ++r) {
+            const uint wi = rows[r] * 256 + k * 64 + lane * 2;
+            const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + wi)));
+            const ushort2 pair = as_type<ushort2>(sb[r]);
+            const float s = float(as_type<T>(pair.x));
+            const float b = float(as_type<T>(pair.y));
+            float accum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i) {
+              accum += (tg_x[k][4*i][lane] * (ws[i] & 0x000f)
+                    + tg_x[k][4*i+1][lane] * (ws[i] & 0x00f0)
+                    + tg_x[k][4*i+2][lane] * (ws[i] & 0x0f00)
+                    + tg_x[k][4*i+3][lane] * (ws[i] & 0xf000));
+            }
+            result[r] += s * accum + sum * b;
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0; r < 4; ++r) {
+          const float value = simd_sum(result[r]);
+          if (lane == 0) dst[offset + r] = T(value);
+        }
+        """
 
     private static let setup = """
         const uint lane = thread_index_in_simdgroup;
