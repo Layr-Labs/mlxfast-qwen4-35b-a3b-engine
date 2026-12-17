@@ -116,8 +116,15 @@ enum Qwen4ExpSparseMoePrefill {
     /// shared expert still run on the full window (keeping identical split-K
     /// reduction order on M5 Max), while routed MoE sort/GEMMs/combine run on
     /// only the last `tailRows` rows and leading unread rows are zero-padded.
+    /// `replicateLastRow` (narrow tail only): the routed rows are the last row
+    /// `tailRows` times (its input, expert ids and scores), so the window keeps
+    /// its row count, schedule and kernels, but streams only that row's eight
+    /// experts. Only the last output row is then meaningful
+    /// (`Qwen4ExpLastLayerTail.preCheckOneRowMoE`).
     static func apply(
-        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
+        replicateLastRow: Bool = false,
+        extraGateUpDependencies: [MLXArray] = []
     ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
@@ -184,9 +191,33 @@ enum Qwen4ExpSparseMoePrefill {
                 }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
-        let routedX = narrowTail ? x[0..., tailStart..., 0...] : x
-        let routedIDs = narrowTail ? route.expertIDs[0..., tailStart..., 0...] : route.expertIDs
-        let routedScores = narrowTail ? route.routeScores[0..., tailStart..., 0...] : route.routeScores
+        let routedX: MLXArray
+        let routedIDs: MLXArray
+        let routedScores: MLXArray
+        if narrowTail && replicateLastRow {
+            let lastRow: Int = length - 1
+            let xShape: [Int] = [x.dim(0), tailRows, x.dim(2)]
+            let idShape: [Int] = [x.dim(0), tailRows, route.expertIDs.dim(2)]
+            let scoreShape: [Int] = [x.dim(0), tailRows, route.routeScores.dim(2)]
+            let lastX: MLXArray = x[0..., lastRow..., 0...]
+            let lastIDs: MLXArray = route.expertIDs[0..., lastRow..., 0...]
+            let lastScores: MLXArray = route.routeScores[0..., lastRow..., 0...]
+            // Materialized rows (no stride-0 views reach the custom kernels).
+            let repeatedX: MLXArray = broadcast(lastX, to: xShape)
+            let repeatedIDs: MLXArray = broadcast(lastIDs, to: idShape)
+            let repeatedScores: MLXArray = broadcast(lastScores, to: scoreShape)
+            routedX = contiguous(repeatedX)
+            routedIDs = contiguous(repeatedIDs)
+            routedScores = contiguous(repeatedScores)
+        } else if narrowTail {
+            routedX = x[0..., tailStart..., 0...]
+            routedIDs = route.expertIDs[0..., tailStart..., 0...]
+            routedScores = route.routeScores[0..., tailStart..., 0...]
+        } else {
+            routedX = x
+            routedIDs = route.expertIDs
+            routedScores = route.routeScores
+        }
         let flatX = routedX.reshaped([-1, routedX.dim(-1)])
         let flatIndices = routedIDs.reshaped([-1, 8])
         let weights = routedScores.reshaped([-1, 8]).asType(x.dtype)
@@ -275,10 +306,18 @@ enum Qwen4ExpSparseMoePrefill {
         let naxGateUpInputPlain = rowMapped ? flatX : (sorted.rows ?? flatX)
         // Beside the experts: the shared gate/up and gate are encoded just before
         // the routed gate/up, in its epoch (no buffer of theirs is read by it).
+        var gateUpDeps: [MLXArray] = []
+        if besideExperts && routerEarly == nil, let early {
+            gateUpDeps.append(early.act)
+            gateUpDeps.append(early.gate)
+        }
+        if !extraGateUpDependencies.isEmpty {
+            gateUpDeps.append(contentsOf: extraGateUpDependencies)
+        }
         let naxGateUpInput =
-            besideExperts && routerEarly == nil && early != nil
-            ? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
-            : naxGateUpInputPlain
+            gateUpDeps.isEmpty
+            ? naxGateUpInputPlain
+            : depends(input: naxGateUpInputPlain, dependencies: gateUpDeps)
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(

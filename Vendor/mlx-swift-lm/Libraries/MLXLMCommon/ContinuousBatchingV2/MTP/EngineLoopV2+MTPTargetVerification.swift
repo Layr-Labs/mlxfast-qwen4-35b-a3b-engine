@@ -60,8 +60,15 @@ extension EngineLoopV2 {
                 let state = copyPrefixAssistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
             {
-                predictor.recordCopyPrefixOutcome(
-                    requestState: state, hit: copyPrefixAdoption?.adopted == true)
+                let hit: Bool = copyPrefixAdoption?.adopted == true
+                predictor.recordCopyPrefixOutcome(requestState: state, hit: hit)
+                // A paired window of this request that was not adopted ends
+                // pairing for the request (the drafter's rule).
+                if !hit, let staged = stagedCopyPrefix, staged.isAdjacent, rows.count == 1,
+                    staged.requestID == rows[0].rec.id
+                {
+                    predictor.recordCopyPairDropped(requestState: state)
+                }
             }
         }
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
@@ -457,6 +464,32 @@ extension EngineLoopV2 {
                             actualTokens: hostVerifyTokens,
                             actualPosition: actualPosition)
                     }
+                }
+                if let adjacent = CBv2MTPCopyPrefixScope.adjacent,
+                    stagedCopyPrefix == nil, rows.count == 1, columns.count == 4,
+                    hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
+                    !useTargetPrefix, !hasConstraints, spanSampler == nil,
+                    logprobK == 0, logitDiagnostic == nil, positionIds == nil,
+                    CBv2DeferredHostFill.current == nil, !eagerCompositionStale,
+                    mtp.config.acceptance == .exact, mtp.config.verificationMode != .serialTarget,
+                    let provider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                    provider.cbv2MTPCopyPrefixAttends, provider.cbv2MTPCopyPrefixEnabled,
+                    let state = copyPrefixAssistantState,
+                    let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                    predictor.copyPairAllowed(requestState: state),
+                    rows[0].rec.request.tokenConstraint == nil,
+                    rows[0].rec.request.multimodal == nil,
+                    rows[0].rec.request.positionState == nil,
+                    rows[0].rec.request.sampling.temperature == 0,
+                    rows[0].rec.request.sampling.topLogprobs == 0,
+                    rows[0].rec.request.sampling.logitBias.isEmpty,
+                    !CBv2MTPVerifyPenalties.appliesAny(rows[0].rec.request.sampling),
+                    rows[0].rec.generatedTokenCount + 8 <= rows[0].rec.request.maxTokens,
+                    let next = predictor.predictNextCopyVerifyWindow(requestState: state, depth: 3),
+                    next.count == 4, !rows[0].rec.request.stopTokens.contains(next[0]),
+                    let kv = kvStates[rows[0].rec.id]
+                {
+                    adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
                 }
                 let activeCopyPrefixAdoption = copyPrefixAdoption
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {

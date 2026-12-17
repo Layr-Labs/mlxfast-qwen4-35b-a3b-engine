@@ -41,7 +41,32 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     @TaskLocal static var probes: Probes?
     @TaskLocal static var window: Window?
 
-    // At most six prepared launches per model. Never retain weights or probes.
+    // A ticket applies only to the exact input of projectInputs(B:1,S:8).
+    // If a non-fused or generic path runs instead, its outputs are discarded.
+    final class PairTicket: @unchecked Sendable {
+        let input: MLXArray
+        let launch: MLXFast.MLXFastKernel.Launch
+        var used = false
+        init(_ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch) {
+            self.input = input
+            self.launch = launch
+        }
+
+        func apply(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
+            guard !used, x === input, x.dtype == .bfloat16, x.shape == [1, 8, 2048],
+                let (w, scales, biases) = packed(q, k: 2048, n: 12_352)
+            else { return nil }
+            let outputs = launch([x, w, scales, biases])
+            guard outputs.count == 1, let y = checked(outputs[0], rows: 8, n: 12_352)
+            else { return nil }
+            used = true
+            return y
+        }
+    }
+
+    @TaskLocal static var pair: PairTicket?
+
+    // At most seven prepared launches per model. Never retain weights or probes.
     private let lock = NSLock()
     private var generation: UInt = 0
     private var plan: (stream: StreamOrDevice, windows: [Int: Window])?
@@ -70,6 +95,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
 
     struct Window: Sendable {
         let rows: Int
+        var pairedInput: MLXFast.MLXFastKernel.Launch? = nil
+        /// Eight-row `K 4096, N 2048` launch (`pairOutput`), checked at load.
+        var pairedOutput: MLXFast.MLXFastKernel.Launch? = nil
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
 
         func apply(
@@ -132,8 +160,131 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 windows[rows, default: Window(rows: rows)].launches[k] = launch
             }
         }
+        if Qwen4ExpCopyPrefix.adjacentLayers > 0, Qwen4ExpCopyPrefix.enabledByEnvironment,
+            Qwen4ExpTileQMV.enabledInProcess, !Qwen4ExpTileR4.enabledBanks.contains(.inproj),
+            4 < Qwen4ExpAffineQMM.tokenFloor(bits: 8)
+        {
+            var four = windows[4] ?? Window(rows: 4)
+            let inputs = probes.matching(k: 2048, n: 12_352)
+            four.pairedInput = Self.qualifyPair(inputs, four: four)
+            if four.pairedInput != nil, Self.pairOutputEnabled {
+                four.pairedOutput = Self.qualifyPairOutput(
+                    probes.matching(k: 4096, n: 2048), four: four)
+            }
+            if four.pairedInput != nil { windows[4] = four }
+            if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
+                let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) banks=\(inputs.count)\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
+        }
         lock.withLock {
             if current == generation { plan = (stream, windows) }
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT=0` keeps one output projection per window.
+    private static let pairOutputEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT")
+
+    /// One output projection (`K 4096, N 2048`) for two four-row windows, or
+    /// nil where the eight-row launch was not qualified at load.
+    static func pairOutput(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
+        -> (MLXArray, MLXArray)?
+    {
+        guard let launch = window?.pairedOutput, let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.bias == nil, q.mode == .affine,
+            first.shape == [1, 4, 4096], second.shape == first.shape,
+            first.dtype == .bfloat16, second.dtype == .bfloat16,
+            let (w, scales, biases) = packed(q, k: 4096, n: 2048)
+        else { return nil }
+        let joined = concatenated([first, second], axis: 1)
+        let outputs = launch([joined, w, scales, biases])
+        guard outputs.count == 1, let y = checked(outputs[0], rows: 8, n: 2048) else { return nil }
+        return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
+    }
+
+    private static func qualifyPairOutput(_ banks: [QuantizedLinear], four: Window)
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        guard !banks.isEmpty, four.rows == 4 else { return nil }
+        return try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+            let launch = kernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("K_SIZE", 4096), ("N_SIZE", 2048), ("TC", 8),
+                ],
+                grid: (32, 2, 512), threadGroup: (32, 2, 1),
+                outputShapes: [[1, 8, 2048]], outputDTypes: [.bfloat16])
+            try fault.check()
+            var trial = four
+            trial.pairedOutput = launch
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                let key: MLXArray = MLXRandom.key(UInt64(0x5144_0900 + i))
+                let noise: MLXArray = MLXRandom.normal([1, 8, 4096], key: key)
+                let x: MLXArray = (noise * factor).asType(.bfloat16)
+                let a: MLXArray = contiguous(x[0..., 0 ..< 4, 0...])
+                let b: MLXArray = contiguous(x[0..., 4 ..< 8, 0...])
+                for q in banks {
+                    let got = Self.$window.withValue(trial) { pairOutput(q, a, b) }
+                    guard let got else { return nil }
+                    let want = Self.$window.withValue(four) {
+                        [
+                            Qwen4ExpAffineQMM.apply(q, a, tile: true),
+                            Qwen4ExpAffineQMM.apply(q, b, tile: true),
+                        ]
+                    }
+                    try fault.check()
+                    for (y, ref) in zip([got.0, got.1], want) {
+                        guard ref.shape == y.shape, ref.dtype == y.dtype else { return nil }
+                        let same: MLXArray = all(
+                            y.view(dtype: .uint16) .== ref.view(dtype: .uint16))
+                        try checkedEval([same])
+                        try fault.check()
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                }
+            }
+            return launch
+        }
+    }
+
+    // One TC=8 loop consumes both windows from the same packed weights.
+    // Qualify against the two actual width-four routes, including the
+    // selected shuffle/stock alternative, on the fused GDN bank at load.
+    private static func qualifyPair(_ banks: [QuantizedLinear], four: Window)
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        guard !banks.isEmpty, four.rows == 4 else { return nil }
+        return try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+            let launch = kernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("K_SIZE", 2048), ("N_SIZE", 12_352), ("TC", 8),
+                ],
+                grid: (32, 2, 3088), threadGroup: (32, 2, 1),
+                outputShapes: [[1, 8, 12_352]], outputDTypes: [.bfloat16])
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                let x = (MLXRandom.normal(
+                    [1, 8, 2048], key: MLXRandom.key(UInt64(0x5144_0800 + i)))
+                    * factor).asType(.bfloat16)
+                for q in banks {
+                    guard let y = PairTicket(x, launch).apply(q, x) else { return nil }
+                    let ref = Self.$window.withValue(four) {
+                        concatenated([
+                            Qwen4ExpAffineQMM.apply(q, x[0..., 0 ..< 4, 0...], tile: true),
+                            Qwen4ExpAffineQMM.apply(q, x[0..., 4 ..< 8, 0...], tile: true),
+                        ], axis: 1)
+                    }
+                    try fault.check()
+                    guard ref.shape == y.shape, ref.dtype == y.dtype else { return nil }
+                    let ok = all(y.view(dtype: .uint16) .== ref.view(dtype: .uint16))
+                    try checkedEval([ok])
+                    try fault.check()
+                    guard ok.item(Bool.self) else { return nil }
+                }
+            }
+            return launch
         }
     }
 

@@ -339,6 +339,13 @@ enum Qwen4ExpAffineQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
+        if tokens == 8, inputDim == 2048, tile == true, quantized.bits == 8,
+            packedHead == nil, multiToken == nil, multiTokenRows == nil,
+            let ticket = Qwen4ExpVerifyTile8.pair,
+            let y = ticket.apply(quantized, x)
+        {
+            return y
+        }
         // Only ordinary BF16 projections in a captured target window. The
         // checked launch returns BF16, so nativeOutput would be the identity.
         if tile == true, quantized.bits == 8, packedHead == nil,

@@ -102,7 +102,7 @@ enum Qwen4ExpLayerSubmission {
         /// engine continues to own final evaluation roots, recurrent commit,
         /// page fences and retirement.
         @discardableResult
-        func submit(_ hidden: MLXArray) -> Bool {
+        func submit(_ hidden: MLXArray, paired: MLXArray? = nil) -> Bool {
             guard !failed else { return false }
             layersSinceSubmit += 1
             guard layersSinceSubmit >= every else { return false }
@@ -128,7 +128,14 @@ enum Qwen4ExpLayerSubmission {
             guard healthy else { return false }
             do {
                 try withError { error in
-                    asyncEval([hidden])
+                    if let paired, paired.ndim == 3, paired.shape3 == hidden.shape3,
+                        paired.dtype == hidden.dtype
+                    {
+                        // Both independent four-row MoEs enter the same command buffer.
+                        asyncEval([hidden, paired])
+                    } else {
+                        asyncEval([hidden])
+                    }
                     try error.check()
                 }
             } catch {

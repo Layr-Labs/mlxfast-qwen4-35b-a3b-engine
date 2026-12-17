@@ -754,6 +754,27 @@ public final class CBv2RecurrentStateEvaluation {
         if !isDetached && !evaluated { owner?.abandonBinding() }
     }
 
+
+    /// A sibling of makeDetachedFullAcceptPrefixEvaluation for an interleaved
+    /// forward. Each input is bound once, immediately after its source layer.
+    package func makeAdjacentEvaluation(_ indices: [Int]) -> CBv2RecurrentStateEvaluation? {
+        guard !isDetached, !evaluated, !finalized, !indices.isEmpty,
+            Set(indices).isSubset(of: requiredLayers)
+        else { return nil }
+        return CBv2RecurrentStateEvaluation(detachedInput: [:], requiredLayers: Set(indices))
+    }
+
+    package func seedAdjacent(_ index: Int, from first: CBv2RecurrentStateEvaluation) -> Bool {
+        guard isDetached, !evaluated, !finalized, input[index] == nil,
+            !first.isDetached, !first.evaluated, !first.finalized,
+            requiredLayers.contains(index), let stage = first.stagedPrefixReplay[index],
+            stage.positions == 4, let conv = stage.finalState.conv, let ssm = stage.finalState.ssm
+        else { return false }
+        // Keep the actual objects for matchesInputIdentity on the next step.
+        input[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        return true
+    }
+
     /// Collect the exact arrays that must be asynchronously evaluated for a
     /// detached speculative prefix over `layerIndices`. Returns `nil` unless
     /// every layer in `layerIndices` staged a compact prefix replay.
