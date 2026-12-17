@@ -25,15 +25,6 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Preparation only (nil: `enabled`).
     @TaskLocal static var prepareOverride: Bool?
     nonisolated(unsafe) private static var verified = false
-    /// Tile-major launch order (the kernel's GX = 0 mapping): neighbouring
-    /// threadgroups take neighbouring column blocks of one tile instead of the
-    /// same column block of 32 tiles. Same threadgroups, same bits. M5 Max
-    /// bench, gate/up at 512 tokens: 735 -> 710 us (random route), 728 -> 721
-    /// (skewed). Read per window; checked at load whatever it says.
-    /// `DARKBLOOM_QWEN4_PFMOE_REG_FAST_TILE_MAJOR`.
-    nonisolated(unsafe) static var tileMajor = Qwen4ExpPrefillMoE.flag(
-        "DARKBLOOM_QWEN4_PFMOE_REG_FAST_TILE_MAJOR")
-    nonisolated(unsafe) private static var tileMajorVerified = false
     static let tileRows = 32
 
     private static func log(_ message: String) {
@@ -116,17 +107,11 @@ enum Qwen4ExpPrefillMoERegFast {
 
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
-        let byTile = major ?? (tileMajor && tileMajorVerified)
-        let gx = byTile ? 0 : 32
-        let grid =
-            byTile
-            ? (n / 64 * 32, sorted.maxTiles * 2, 1)
-            : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
+        let gx = 32
         return kernel!(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
@@ -136,7 +121,7 @@ enum Qwen4ExpPrefillMoERegFast {
                 ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
                 ("GX", gx),
             ],
-            grid: grid,
+            grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
             threadGroup: (32, 2, 1),
             outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
     }
@@ -225,7 +210,6 @@ enum Qwen4ExpPrefillMoERegFast {
             ("boundary", 128, boundaryRoute()),
         ]
         var lines = [String]()
-        var tileMajorOK = true
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -264,21 +248,13 @@ enum Qwen4ExpPrefillMoERegFast {
                         let got = launch(
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: false)
-                        let byTile = launch(
-                            x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
-                            weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: true)
+                            swiGLU: gateUp)
                         try error.check()
                         CBv2DeferredHostFill.resolveBeforeEvaluation()
-                        try checkedEval(want, got, byTile, s64.ids, s32.ids)
+                        try checkedEval(want, got, s64.ids, s32.ids)
                         let same =
                             Qwen4ExpPrefillMoE.sameBits(s64.ids, s32.ids)
                             && Qwen4ExpPrefillMoE.sameBits(want, got)
-                        if !Qwen4ExpPrefillMoE.sameBits(want, byTile) {
-                            tileMajorOK = false
-                            lines.append("\(name) \(gateUp ? "gateup" : "down") tile-major: DIFFERENT")
-                        }
                         lines.append(
                             "\(name) \(gateUp ? "gateup" : "down") \(got.shape): "
                                 + (same ? "same" : "DIFFERENT"))
@@ -289,10 +265,8 @@ enum Qwen4ExpPrefillMoERegFast {
             }) ?? false
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
-        tileMajorVerified = ok && tileMajorOK
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
-                + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
                 + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)
                 + "; switch \(enabled ? "on" : "off")")
         return ok

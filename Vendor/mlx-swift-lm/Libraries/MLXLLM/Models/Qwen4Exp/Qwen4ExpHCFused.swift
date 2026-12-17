@@ -2591,7 +2591,7 @@ private let pairedUpmixSource = """
 // W8 g64. Split each row over 16 SIMD groups. For each token, two
 // down rows stage 2 x 31 lane vectors and one inject row stages 61.
 // Reuse each packed weight fragment across tokens before advancing K.
-private let windowProjectionStockHeader = """
+private let windowProjectionHeader = """
 
     using namespace metal;
     template <typename T, int W, int N, int R>
@@ -2672,86 +2672,6 @@ private let windowProjectionSource = """
             combined, act, partial, 2 * (tg - 4), sg, lane);
     }
     """
-
-/// `windowProjectionStockHeader` with each SIMD group's weight words, scales
-/// and biases for all its blocks loaded before any block's arithmetic (one
-/// memory round trip instead of `step`), and the staged reduction unrolled so
-/// its threadgroup reads issue together. The same values in the same order.
-/// Bench (us a launch, hc_norm, projection + 4 MB warm, up-mix):
-/// 2 / 3 / 4 rows 16.99 / 18.08 / 19.76 -> 16.60 / 17.78 / 19.48; without
-/// the warm 14.11 / 15.76 / 18.14 -> 13.45 / 15.20 / 17.26; outputs equal on
-/// 80 banks. `Qwen4ExpHCWindow.choose` still compares every output with the
-/// folded launch at load. Kill: `DARKBLOOM_QWEN4_HC_WINDOW_HOIST=0`.
-enum Qwen4ExpHCWindowHoist {
-    static let enabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_WINDOW_HOIST"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-
-    static func source(_ stock: String) -> String? {
-        let loads = """
-                float lead[W * R] = {};
-                for (int u = 0; u < step; ++u) {
-                    const uint b = sg * step + u;
-                    const uint col = (b * 32 + lane) * N;
-                    uchar4 q[R][N / 4];
-                    float s[R], bias[R];
-                    for (int r = 0; r < R; ++r) {
-                        const uint p = (row0 + r) * 8192 + col;
-                        for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
-                        s[r] = float(scales[p / 64]);
-                        bias[r] = float(biases[p / 64]);
-                    }
-            """
-        let reduction = """
-                for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-            """
-        guard stock.components(separatedBy: loads).count == 2,
-            stock.components(separatedBy: reduction).count == 2
-        else { return nil }
-        return stock.replacingOccurrences(
-            of: loads,
-            with: """
-                    float lead[W * R] = {};
-                    // Every block's weight words, scales and biases first: one memory round trip, not `step`.
-                    uchar4 qa[step][R][N / 4];
-                    float sa[step][R], ba[step][R];
-                    _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < step; ++u) {
-                        const uint col = ((sg * step + u) * 32 + lane) * N;
-                        for (int r = 0; r < R; ++r) {
-                            const uint p = (row0 + r) * 8192 + col;
-                            for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
-                            sa[u][r] = float(scales[p / 64]);
-                            ba[u][r] = float(biases[p / 64]);
-                        }
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < step; ++u) {
-                        const uint b = sg * step + u;
-                        const uint col = (b * 32 + lane) * N;
-                        uchar4 q[R][N / 4];
-                        float s[R], bias[R];
-                        for (int r = 0; r < R; ++r) {
-                            for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
-                            s[r] = sa[u][r];
-                            bias[r] = ba[u][r];
-                        }
-                """
-        ).replacingOccurrences(
-            of: reduction,
-            with: """
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-                """)
-    }
-}
-
-private let windowProjectionHeader =
-    Qwen4ExpHCWindowHoist.enabled
-    ? Qwen4ExpHCWindowHoist.source(windowProjectionStockHeader) ?? windowProjectionStockHeader
-    : windowProjectionStockHeader
 
 /// Only target verification may use a measured projection. The model retains
 /// prepared launches for its device, never checkpoint tensors or probe inputs.
