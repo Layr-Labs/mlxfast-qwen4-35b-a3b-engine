@@ -1230,6 +1230,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// predicted long-match copy verify window. Engine-queue only. Single-use:
     /// popped at the next verify or cleared on non-MTP steps / request finish.
     var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// A pair lead built beside a paired pass, for the pass after next.
+    var pendingMTPPairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
 
     /// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
     /// MTP round's captured recurrent commits (device-side slices of the
@@ -4777,6 +4779,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// `samples` predicate are structurally wrong for speculative tokens).
     func executeMixed(_ plan: CBv2StepPlan) throws -> CBv2InFlightStep? {
         pendingMTPCopyPrefix = nil
+        pendingMTPPairLead = nil
         try requireNativeWork()
         let nativeMark = nativeShutdownState?.rootMark ?? 0
         let shapes = beginForwardShapeStep()
@@ -6076,6 +6079,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         // go on every finish path.
         if pendingMTPCopyPrefix?.requestID == id {
             pendingMTPCopyPrefix = nil
+        }
+        if pendingMTPPairLead?.requestID == id {
+            pendingMTPPairLead = nil
         }
         mtp?.requestDidFinish(id)
         guard let rec = scheduler.finish(id: id, reason: reason) else {
