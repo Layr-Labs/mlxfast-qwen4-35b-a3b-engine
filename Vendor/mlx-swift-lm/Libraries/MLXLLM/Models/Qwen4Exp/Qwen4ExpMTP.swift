@@ -904,11 +904,31 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
         var pairMisses = 0
+        /// This request's full-depth long-copy windows that held, and those
+        /// that broke (`pairPays`). `copyBreakCounted`: the newest finalized
+        /// round is already counted as broken.
+        var copyWindowsHeld = 0
+        var copyWindowsBroken = 0
+        var copyBreakCounted = false
+        /// Whether a paired window is expected to pay (`pairRate`). A pair
+        /// saves time when the next four tokens follow the copy and wastes up
+        /// to 39 layers when they do not; with the estimated costs it beats
+        /// the ordinary early start from a chance of about 0.7 to 0.8 on. The
+        /// chance is estimated from this request's own long-copy windows,
+        /// starting from nine in ten:
+        /// `(4.5 + held) / (5 + held + broken) >= 0.8`, in integers. So a
+        /// request pairs from its first long copy, and each broken window has
+        /// to be outweighed by about four that held. `ahead`: windows in
+        /// flight that are taken to hold.
+        func pairPays(ahead: Int = 0) -> Bool {
+            2 * (copyWindowsHeld + ahead) + 5 >= 8 * copyWindowsBroken
+        }
         /// Pairing (and the head work it defers) runs only inside a run of
         /// confirmed full copies, and much later again after a paired miss.
         var pairingArmed: Bool {
             let arm: Int = Qwen4ExpInlineMTPAssistant.pairArmStreak
             guard arm > 0 else { return true }
+            if Qwen4ExpInlineMTPAssistant.pairRate { return pairPays() }
             let needed: Int = pairMisses == 0 ? arm : Qwen4ExpInlineMTPAssistant.pairRearmStreak
             return fullCopyStreak >= needed
         }
@@ -1082,6 +1102,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             copyPrefixMissCooldown = 0
             fullCopyStreak = 0
             pairMisses = 0
+            copyWindowsHeld = 0
+            copyWindowsBroken = 0
+            copyBreakCounted = false
             roundLogTokens.removeAll(keepingCapacity: false)
             draftListIDs.removeAll(keepingCapacity: false)
             draftListStale = false
@@ -2412,37 +2435,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
-        // A whole context-copy round consumes no head proposals. Keep the
-        // ordinary trusted carry in the backlog until a head round needs it.
-        // Cold priming and shorter copies still take the standard path.
-        // Only with `copyHeadDeferral`, and only while pairing is armed
-        // (`pairingArmed`): elsewhere the head follows a copied round as the
-        // record's does (cache-only fold ahead).
-        if Self.copyHeadDeferral, state.pairingArmed,
-            isFirstStep, state.prefold == nil, !state.coldPromptReplayEligible,
-            state.primedPrompt == nil, state.cacheOffset > 0,
-            state.copiesFullLongWindow, state.copyPrefixMissCooldown == 0,
-            let depth = state.singleRequestCopyDepth, state.backlogInputCount < 96,
-            let copy = state.contextCopy,
-            copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth) != nil
-        {
-            state.roundBaseOffset = state.cacheOffset
-            state.roundValidHistoryOffset = state.cacheOffset
-            state.roundDraftSteps = 1
-            state.roundSkippedColdInputCount = 0
-            state.roundInFlight = true
-            state.targetHiddenFrontier = nil
-            state.backlogHidden.append(hidden)
-            state.backlogTokens.append(tokens)
-            let draft = MLXArray([Int32(state.roundCopy[0])])
-            state.roundRoots.append(draft)
-            if Self.roundLog {
-                state.roundLogTokens.append(tokens.reshaped([-1]))
-                state.roundLogTokens.append(draft)
-            }
-            state.roundStepCopied = true
-            return (draft, hidden)
-        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -2497,30 +2489,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         let feed = beginRound(
                             tokens: tokens, hidden: hidden, state: state,
                             skipColdPromptReplay: skipsColdHistory)
-                        let feedRows: Int = feed.tokens.dim(1)
-                        let pieceRows: Int = Self.deferredReplayPieceRows
-                        if Self.copyHeadDeferral, state.roundBaseOffset > 0, feedRows > pieceRows {
-                            // A deferred backlog: fold it in windows of the
-                            // width every round already folds, oldest first,
-                            // instead of one forward over all its rows. Only
-                            // the last piece's output row is used.
-                            var start: Int = 0
-                            while feedRows - start > pieceRows {
-                                let stop: Int = start + pieceRows
-                                let pieceHidden: MLXArray = feed.hidden[0..., start ..< stop, 0...]
-                                let pieceTokens: MLXArray = feed.tokens[0..., start ..< stop]
-                                _ = moduleForwardLast(
-                                    hidden: pieceHidden, tokens: pieceTokens, cache: state.caches)
-                                start = stop
-                            }
-                            let lastHidden: MLXArray = feed.hidden[0..., start..., 0...]
-                            let lastTokens: MLXArray = feed.tokens[0..., start...]
-                            output = moduleForwardLast(
-                                hidden: lastHidden, tokens: lastTokens, cache: state.caches)
-                        } else {
-                            output = moduleForwardLast(
-                                hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
-                        }
+                        output = moduleForwardLast(
+                            hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
                     }
                 } else {
                     precondition(
@@ -3364,6 +3334,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             && state.singleRequestCopyDepth == state.roundDraftSteps
             && committedDraftCount == state.roundDraftSteps
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
+        state.copyBreakCounted = false
+        if fullLongCopy {
+            state.copyWindowsHeld += 1
+        } else if state.copiesFullLongWindow, state.roundDraftSteps > 0,
+            state.singleRequestCopyDepth == state.roundDraftSteps
+        {
+            state.copyWindowsBroken += 1
+            state.copyBreakCounted = true
+        }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
             if !state.roundCopyShort, state.roundDraftSteps > 0,
@@ -3449,7 +3428,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_SKIP_SHORT"])
         ?? false
 
-    /// Lockstep gate (`DARKBLOOM_QWEN4_MTP_PAIR_GATE`, default 0; 0 leaves
+    /// Lockstep gate (`DARKBLOOM_QWEN4_MTP_PAIR_GATE`, default 2; 0 leaves
     /// pairing ungated): a paired next window, and the head work deferred
     /// for it, only after this many confirmed full-depth long-copy rounds in
     /// a row; after a paired window is discarded, `pairRearmStreak`.
@@ -3457,24 +3436,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// start behind readback). Changes no target value.
     static let pairArmStreak: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_GATE"]
-        else { return 0 }
-        guard let count = Int(raw), (0 ... 64).contains(count) else { return 0 }
+        else { return 2 }
+        guard let count = Int(raw), (0 ... 64).contains(count) else { return 2 }
         return count
     }()
     static let pairRearmStreak: Int = 8
-
-    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_DEFER=0/false/no/off`: the head folds
-    /// every copied round ahead. Unset: gunjoh001 `27e16b69`'s head that
-    /// leaves copied rounds in its backlog, only while pairing is armed
-    /// (`pairingArmed`), with the backlog folded `deferredReplayPieceRows`
-    /// rows at a time. Read once.
-    static let copyHeadDeferral: Bool =
-        ["1", "true", "on", "yes"].contains(
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_HEAD_DEFER"] ?? "")
-
-    /// Rows of one head forward when a deferred backlog is folded: a verify
-    /// window's width, the widest forward the head runs in any other round.
-    static let deferredReplayPieceRows = 4
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_RATE=0/false/no/off`: the fixed streaks above.
+    /// Unset: pair by expected value (`RequestState.pairPays`). With
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_GATE=0` pairing stays ungated. Read once.
+    static let pairRate: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PAIR_RATE")
 
     static let prefoldSkipsHeadOnCopy: Bool =
         parseSwitch(
@@ -3564,18 +3534,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
-        // A prefold can only start from a fully current head cache.
-        // Consecutive predicted copies can share the next batched catch-up.
-        // Only with `copyHeadDeferral`; otherwise every round folds ahead.
-        if Self.copyHeadDeferral,
-            !state.backlogTokens.isEmpty
-                || (state.pairingArmed && state.copiesFullLongWindow
-                    && state.copyPrefixMissCooldown == 0
-                    && predictNextCopyVerifyWindow(
-                        requestState: state, depth: draftTokens.dim(1)) != nil)
-        {
-            return nil
-        }
         let width = targetHidden.dim(1)
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
@@ -3845,6 +3803,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     ) {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
         state.copyPrefixMissCooldown = hit ? 0 : 1
+        if !hit, !state.copyBreakCounted {
+            // Every draft was accepted but the predicted bonus token was not
+            // the target's: that window did not hold either.
+            state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
+            state.copyWindowsBroken += 1
+            state.copyBreakCounted = true
+        }
     }
 
     package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool {
@@ -3853,9 +3818,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     }
 
     package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool {
-        guard Self.pairArmStreak > 0, Qwen4ExpCopyPrefix.adjacentLayers > 0,
-            let state = requestState as? RequestState
+        guard Qwen4ExpCopyPrefix.adjacentLayers > 0,
+            let state = requestState as? RequestState, !state.isReleased
         else { return false }
+        // Ungated: the next round may always pair; only the short fill may precede it.
+        if Self.pairArmStreak == 0 { return CBv2MTPCopyPrefixScope.pairFillLayers > 0 }
+        if Self.pairRate { return state.pairPays(ahead: 1) }
         let needed: Int = state.pairMisses == 0 ? Self.pairArmStreak : Self.pairRearmStreak
         return state.fullCopyStreak + 1 >= needed
     }

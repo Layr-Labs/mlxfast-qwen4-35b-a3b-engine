@@ -172,25 +172,23 @@ extension Qwen4ExpExpertFront {
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
         let row = "const device T* x_row = x + int(b_idx) * K_SIZE;"
         let select = "const device T* in = logits + size_t(b_idx) * 256;"
-        let baseSrc = oneGroupKernelSpec.source
         guard lanesEnabled, bandFolded, oneGroup,
-            baseSrc.components(separatedBy: row).count == 2,
+            oneGroupSource.components(separatedBy: row).count == 2,
             lanesRouteSource.components(separatedBy: select).count == 2
         else { return nil }
         let route = lanesRouteSource.replacingOccurrences(
             of: select,
             with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
-        let text = baseSrc
+        let text = oneGroupSource
             .replacingOccurrences(
                 of: row, with: "const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;")
             .replacingOccurrences(of: "/*EXPERT*/", with: route)
-            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
-        guard !text.contains("/*") else { return nil }
+        guard !text.contains("/*") else { return nil }  // a placeholder this does not know
         let names = ["x", "x2"] + lanesInputs.dropFirst() + ["logits", "logits2"]
         let kernel = MLXFast.metalKernel(
             name: "qwen4_moe_front_paired_windows", inputNames: names,
             outputNames: ["y", "yl", "yr", "ids_out", "scores_out"], source: text,
-            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+            header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
@@ -321,102 +319,58 @@ extension Qwen4ExpExpertFront {
             for (int i = 0; i < 16; ++i) { dst[i] = xv[i]; }
             """,
         header: lanesHeader, ensureRowContiguous: true)
-    private static let lanesKernelSpec: (source: String, header: String) = {
-        let pattern =
-            #"T value = T\(0\);\s*#pragma clang loop unroll\(full\)\s*"#
-            + #"for \(int row = 0; row < 4; \+\+row\) \{\s*"#
-            + #"const T reduced = T\(simd_sum\(sg == 0 \? gate\[row\] : up\[row\]\)\);\s*"#
-            + #"if \(int\(lane\) == row\) \{ value = reduced; \}\s*\}"#
-        let summed = Qwen4ExpLaneSums.on("front")
-            ? Qwen4ExpLaneSums.replacingMatches(
-                lanesSource, pattern,
-                "T value = T(qwen4_lane_sum<4>(sg == 0 ? &gate[0] : &up[0], lane));",
-                count: 2) : nil
-        if Qwen4ExpLaneSums.on("front") {
-            Qwen4ExpLaneSums.report("qwen4_moe_front_lanes", applied: summed != nil)
-        }
-        return (
-            source: summed ?? lanesSource,
-            header: summed == nil ? lanesHeader : lanesHeader + "\n" + Qwen4ExpLaneSums.header
-        )
-    }()
-    private static let oneGroupKernelSpec: (source: String, header: String) = {
-        let baseHeader = lanesHeader + "\n" + pairHeader
-        let pattern =
-            #"T g = T\(0\), u = T\(0\);\s*_Pragma\("clang loop unroll\(full\)"\)\s*"#
-            + #"for \(int r = 0; r < QR; \+\+r\) \{\s*"#
-            + #"const T a = T\(simd_sum\(gate\[r\]\)\); const T b = T\(simd_sum\(up\[r\]\)\);\s*"#
-            + #"if \(int\(lane\) == r\) \{ g = a; u = b; \}\s*\}"#
-        let summed = Qwen4ExpLaneSums.on("front")
-            ? Qwen4ExpLaneSums.replacingMatches(
-                oneGroupSource, pattern,
-                """
-                float v4[4] = {gate[0], gate[1], up[0], up[1]};
-                const float s4 = qwen4_lane_sum<4>(v4, lane);
-                const T g = T(s4);
-                const T u = T(simd_shuffle_down(s4, ushort(2)));
-                """,
-                count: 2) : nil
-        if Qwen4ExpLaneSums.on("front") {
-            Qwen4ExpLaneSums.report("qwen4_moe_front_one_group", applied: summed != nil)
-        }
-        return (
-            source: summed ?? oneGroupSource,
-            header: summed == nil ? baseHeader : baseHeader + "\n" + Qwen4ExpLaneSums.header
-        )
-    }()
     private static let indexedLanesKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes", inputNames: lanesInputs + ["idx"],
         outputNames: ["y", "yl", "yr"],
-        source: lanesKernelSpec.source
+        source: lanesSource
             .replacingOccurrences(of: "/*EXPERT*/", with: "const uint expert = idx[slot];")
             .replacingOccurrences(of: "/*ROUTED_QMV*/", with: stockRoutedQMVSource),
-        header: lanesKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader, ensureRowContiguous: true)
     private static let routingLanesKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes_routed", inputNames: lanesInputs + ["logits"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: lanesKernelSpec.source
+        source: lanesSource
             .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
             .replacingOccurrences(of: "/*ROUTED_QMV*/", with: stockRoutedQMVSource),
-        header: lanesKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader, ensureRowContiguous: true)
     private static let routingLanesSumsKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes_routed_sums", inputNames: lanesInputs + ["logits", "sums"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: lanesKernelSpec.source
+        source: lanesSource
             .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
             .replacingOccurrences(of: "/*ROUTED_QMV*/", with: sumsRoutedQMVSource),
-        header: lanesKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader, ensureRowContiguous: true)
     private static let routingLanesPrepXKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes_routed_prepx",
         inputNames: lanesInputs + ["logits", "sums", "prep"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: lanesKernelSpec.source
+        source: lanesSource
             .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
             .replacingOccurrences(of: "/*ROUTED_QMV*/", with: prepXRoutedQMVSource),
-        header: lanesKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader, ensureRowContiguous: true)
 
     private static let oneGroupKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_one_group", inputNames: lanesInputs + ["logits"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: oneGroupKernelSpec.source
+        source: oneGroupSource
             .replacingOccurrences(of: "/*EXPERT*/", with: scalarLaneRoute)
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource),
-        header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
     private static let oneGroupSumsKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_one_group_sums", inputNames: lanesInputs + ["logits", "sums"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: oneGroupKernelSpec.source
+        source: oneGroupSource
             .replacingOccurrences(of: "/*EXPERT*/", with: scalarLaneRoute)
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: sumsRoutedPairSource),
-        header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
     private static let oneGroupPrepXKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_one_group_prepx",
         inputNames: lanesInputs + ["logits", "sums", "prep"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: oneGroupKernelSpec.source
+        source: oneGroupSource
             .replacingOccurrences(of: "/*EXPERT*/", with: scalarLaneRoute)
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: prepXRoutedPairSource),
-        header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
 
     private static let stockRoutedPairSource = """
           pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
