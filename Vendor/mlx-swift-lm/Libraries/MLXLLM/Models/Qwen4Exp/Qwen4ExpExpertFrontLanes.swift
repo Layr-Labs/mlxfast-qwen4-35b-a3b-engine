@@ -467,7 +467,7 @@ extension Qwen4ExpExpertFront {
         """
 
     // The row loops of `Qwen4ExpAffineQMV`'s front for 4- and 8-bit banks.
-    private static let lanesHeader = """
+    private static let lanesHeader = Qwen4ExpMagicDecode.define + """
         using namespace metal;
 
         template <int bits>
@@ -512,11 +512,19 @@ extension Qwen4ExpExpertFront {
             if (bits == 4) {
                 const device uint16_t* ws = (const device uint16_t*)w;
                 for (int i = 0; i < N / 4; ++i) {
+        #if QWEN4_MAGIC_DECODE
+                    accum +=
+                        (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                         + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                         + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                         + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+        #else
                     accum +=
                         (xt[4 * i] * (ws[i] & 0x000f)
                          + xt[4 * i + 1] * (ws[i] & 0x00f0)
                          + xt[4 * i + 2] * (ws[i] & 0x0f00)
                          + xt[4 * i + 3] * (ws[i] & 0xf000));
+        #endif
                 }
             } else if (bits == 8) {
                 for (int i = 0; i < N; ++i) accum += xt[i] * w[i];

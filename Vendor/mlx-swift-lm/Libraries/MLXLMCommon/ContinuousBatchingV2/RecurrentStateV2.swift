@@ -754,6 +754,33 @@ public final class CBv2RecurrentStateEvaluation {
         if !isDetached && !evaluated { owner?.abandonBinding() }
     }
 
+    /// `makeDetachedFullAcceptPrefixEvaluation` for a prefix built while the
+    /// verify pass is still being built: the inputs arrive one layer at a time
+    /// (`seedDetachedInput`), each after that pass staged the layer.
+    package static func detachedPrefix(layerIndices: [Int]) -> CBv2RecurrentStateEvaluation {
+        CBv2RecurrentStateEvaluation(detachedInput: [:], requiredLayers: Set(layerIndices))
+    }
+
+    /// The state after all of `verify`'s window as this layer's input: the
+    /// same two array objects that a full acceptance commits, which is what
+    /// `matchesInputIdentity` later asks for.
+    package func seedDetachedInput(
+        from verify: CBv2RecurrentStateEvaluation, layerIndex: Int
+    ) -> Bool {
+        guard !verify.isDetached, let stage = verify.stagedPrefixReplay[layerIndex],
+            let conv = stage.finalState.conv, let ssm = stage.finalState.ssm
+        else { return false }
+        return seedDetachedInput(layerIndex: layerIndex, conv: conv, ssm: ssm)
+    }
+
+    package func seedDetachedInput(layerIndex: Int, conv: MLXArray, ssm: MLXArray) -> Bool {
+        guard isDetached, requiredLayers.contains(layerIndex), input[layerIndex] == nil,
+            stagedPrefixReplay[layerIndex] == nil
+        else { return false }
+        input[layerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        return true
+    }
+
     /// Collect the exact arrays that must be asynchronously evaluated for a
     /// detached speculative prefix over `layerIndices`. Returns `nil` unless
     /// every layer in `layerIndices` staged a compact prefix replay.

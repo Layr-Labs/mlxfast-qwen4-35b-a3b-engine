@@ -3288,6 +3288,17 @@ final class Qwen4ExpTextModelInner: Module {
                 CBv2LayerSubmission.modelBoundary([branch])
             }
         }
+        // The next copied window, built between the layers of this one.
+        let interleaved: Qwen4ExpCopyPrefixInterleave? = {
+            guard captureRecurrentWindow, deferInjection, inputEmbeddings == nil,
+                positionIds == nil, lastLayerTailRows == 0, !decodePLE,
+                recurrentState.count == 1, inputs.ndim == 2, inputs.dim(0) == 1,
+                CBv2MTPCopyPrefixScope.current?.adopted ?? true,
+                let next = CBv2MTPCopyPrefixScope.next as? Qwen4ExpCopyPrefixInterleave,
+                next.owner === self, next.width == inputs.dim(1)
+            else { return nil }
+            return next
+        }()
         for modelLayerIndex in startLayer ..< layers.count {
             let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
@@ -3353,6 +3364,8 @@ final class Qwen4ExpTextModelInner: Module {
                 }
                 residual = .hidden(hiddenStates)
             }
+            interleaved?.verifyBuilt(
+                layer: modelLayerIndex, evaluation: recurrentState[0], caches: caches)
             if let check = prefixCheck, modelLayerIndex + 1 == check.staged.layerCount {
                 check.compare(residual: residual, recurrentState: recurrentState[0], caches: caches)
                 prefixCheck = nil
@@ -4009,6 +4022,12 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 pleLayer: model.layers.first(where: { $0.ple != nil }))
         }
         prepareVerifySDPASelfCheck()
+        // Last: it runs whole layers on the kernels chosen above.
+        if cbv2MTPCopyPrefixEnabled {
+            Qwen4ExpCopyPrefixInterleave.preCheck(model) { [hcWindow, verifyTile8] ids, body in
+                hcWindow.withWindow(ids) { verifyTile8.withWindow(ids) { body() } }
+            }
+        }
     }
 
     /// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
@@ -5285,6 +5304,32 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
                     after: after, caches: caches)
             }
         }
+    }
+}
+
+extension Qwen4ExpTextModel: CBv2MTPCopyPrefixInterleaving {
+    package func cbv2BeginInterleavedMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID, tokens: [Int], expectedPosition: Int,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPInterleavedVerifyPrefix)? {
+        guard cbv2MTPCopyPrefixEnabled else { return nil }
+        return Qwen4ExpCopyPrefixInterleave(
+            owner: model, requestID: requestID, tokens: tokens,
+            expectedPosition: expectedPosition, sortMinimumAssignments: sortMinimumAssignments
+        ) { [hcWindow, verifyTile8] ids, body in
+            hcWindow.withWindow(ids) { verifyTile8.withWindow(ids) { body() } }
+        }
+    }
+}
+
+extension Qwen4ExpModel: CBv2MTPCopyPrefixInterleaving {
+    package func cbv2BeginInterleavedMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID, tokens: [Int], expectedPosition: Int,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPInterleavedVerifyPrefix)? {
+        languageModel.cbv2BeginInterleavedMTPCopyVerifyPrefix(
+            requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            sortMinimumAssignments: sortMinimumAssignments)
     }
 }
 

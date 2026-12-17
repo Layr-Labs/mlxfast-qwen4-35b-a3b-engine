@@ -1231,6 +1231,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// popped at the next verify or cleared on non-MTP steps / request finish.
     var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
 
+    /// The next copy window being built between the layers of the verify pass
+    /// under construction. Lives within one `executeMTPRound`: that function
+    /// finishes it into `pendingMTPCopyPrefix` or abandons it, also on a throw.
+    var buildingMTPCopyPrefix: (any CBv2MTPInterleavedVerifyPrefix)?
+
     /// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
     /// MTP round's captured recurrent commits (device-side slices of the
     /// accepted position) are queued at finalize and run just before the next

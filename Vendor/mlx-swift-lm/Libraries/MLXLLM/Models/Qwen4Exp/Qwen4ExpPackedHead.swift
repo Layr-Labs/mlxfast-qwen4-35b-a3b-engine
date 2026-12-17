@@ -125,10 +125,16 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
             }
             var launches: [Int: Route] = [:]
             for rows in 2 ... 4 {
-                let tile = Self.tile.prepare(
-                    template: [("T", DType.bfloat16), ("TC", rows), ("N_SIZE", Self.n)],
-                    grid: (32, 2, Self.n / 8), threadGroup: (32, 2, 1),
-                    outputShapes: [[1, rows, Self.n]], outputDTypes: [.bfloat16])
+                func headTile(lookahead: Bool) -> MLXFast.MLXFastKernel.Launch {
+                    Self.tile.prepare(
+                        template: [
+                            ("T", DType.bfloat16), ("TC", rows), ("N_SIZE", Self.n),
+                            ("LOOKAHEAD", lookahead),
+                        ],
+                        grid: (32, 2, Self.n / 8), threadGroup: (32, 2, 1),
+                        outputShapes: [[1, rows, Self.n]], outputDTypes: [.bfloat16])
+                }
+                let tile = headTile(lookahead: false)
                 try error.check()
                 let direct = Route(tile: tile, prep: nil)
                 var inputs = [MLXArray]()
@@ -206,6 +212,30 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                     return candidate
                 }
                 if let selected { launches[rows] = selected }
+
+                // Preserve the existing activation path and packed bytes. Race only
+                // the weight-read schedule against the exact route selected above.
+                if let incumbent = launches[rows],
+                    Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HEAD_LOOKAHEAD")
+                {
+                    let improved = try? withError { probe -> Route? in
+                        let candidate = Route(tile: headTile(lookahead: true), prep: incumbent.prep)
+                        try probe.check()
+                        for x in inputs {
+                            guard let lhs = candidate.run(x, payload).first,
+                                let rhs = stock(x), lhs.shape == rhs.shape, lhs.dtype == rhs.dtype
+                            else { return nil }
+                            try probe.check()
+                            let equal = all(lhs.view(dtype: .uint16) .== rhs.view(dtype: .uint16))
+                            try checkedEval(equal)
+                            guard equal.item(Bool.self) else { return nil }
+                        }
+                        let faster = try wins(candidate, over: incumbent, "\(label) lookahead")
+                        try probe.check()
+                        return faster ? candidate : nil
+                    }
+                    if let improved { launches[rows] = improved }
+                }
             }
             guard !launches.isEmpty else { return nil }
             return Bank(
@@ -355,11 +385,34 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         const uint lane = thread_index_in_simdgroup;
         const device uint* base = bank + tile * 1664;
         float result[TC][4] = {};
+        const device uint4* sb = (const device uint4*)(base + 1536);
+        uint4 nextFirst;
+        ushort4 nextLast;
+        uint4 nextFactors;
+        if constexpr (LOOKAHEAD) {
+          nextFirst = ((const device uint4*)base)[lane];
+          nextLast = ((const device ushort4*)(base + 128))[lane];
+          nextFactors = sb[lane / 8];
+        }
         for (int k = 0; k < 8; ++k) {
-          const device uint* p = base + k * 192;
-          const uint4 first = ((const device uint4*)p)[lane];
-          const ushort4 last = ((const device ushort4*)(p + 128))[lane];
-          const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
+          uint4 first, factors;
+          ushort4 last;
+          if constexpr (LOOKAHEAD) {
+            first = nextFirst;
+            last = nextLast;
+            factors = nextFactors;
+            if (k < 7) {
+              const device uint* p = base + (k + 1) * 192;
+              nextFirst = ((const device uint4*)p)[lane];
+              nextLast = ((const device ushort4*)(p + 128))[lane];
+              nextFactors = sb[(k + 1) * 4 + lane / 8];
+            }
+          } else {
+            const device uint* p = base + k * 192;
+            first = ((const device uint4*)p)[lane];
+            last = ((const device ushort4*)(p + 128))[lane];
+            factors = sb[k * 4 + lane / 8];
+          }
           float xv[TC][8];
           float sums[TC];
           _Pragma("clang loop unroll(full)")

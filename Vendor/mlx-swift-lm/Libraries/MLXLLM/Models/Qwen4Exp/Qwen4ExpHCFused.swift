@@ -3041,8 +3041,14 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let weightType: DType
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
+        /// Both launches in one (`Qwen4ExpHCWindowFold`), where its check passed.
+        var fold: MLXFast.MLXFastKernel.Launch? = nil
 
         func callAsFunction(_ x: [MLXArray]) -> [MLXArray] {
+            if let fold {
+                let out = fold(x)
+                if out.count == 4 { return out }
+            }
             let n = norm([x[0], x[1], x[2], x[3], x[4], x[5]])
             guard n.count == 2 else { return [] }
             let p = project([n[1], x[6], x[7], x[8], x[9], x[10], x[11]])
@@ -3180,7 +3186,12 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 return result
             }
             try error.check()
-            return faster ? trial : nil
+            guard faster else { return nil }
+            var selected = trial
+            selected.fold = Qwen4ExpHCWindowFold.verified(
+                tokens: width, weightType: wt, samples: samples.map { $0.1 },
+                reference: { trial($0) })
+            return selected
         }
     }
 }

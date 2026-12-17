@@ -213,7 +213,23 @@ extension EngineLoopV2 {
             // included: they write K/V past the frontier of the window in
             // flight, through views that leave every row cursor where it is.
             // On any mismatch the next round discards it with zero rollback.
-            if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
+            let interleaved = buildingMTPCopyPrefix
+            buildingMTPCopyPrefix = nil
+            if let interleaved, interleaved.hasStarted {
+                // Most of it already runs beside this pass. Only the last two
+                // layers are built here; they wait for the pass to end.
+                if let verify = graph.verify, verify.rows.count == 1,
+                    verify.rows[0].id == interleaved.requestID, !verify.hasAcceptMask,
+                    verify.constraintLogits == nil, verify.logprobs == nil,
+                    verify.diagnostics.isEmpty, (try? requireNativeWork()) != nil
+                {
+                    if let prefix = interleaved.finish(after: verify.targetTokens) {
+                        submitMTPCopyPrefix(prefix, step: step)
+                    }
+                } else {
+                    interleaved.abandon()
+                }
+            } else if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
                 verify.constraintLogits == nil, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,
@@ -257,36 +273,37 @@ extension EngineLoopV2 {
                         && !eagerCompositionStale && (try? requireNativeWork()) != nil
                         ? eagerCaches(rowStates: [kvState]) : [])
                 {
-                    if (try? requireNativeWork()) != nil {
-                        if let handle = retainNativeWork(
-                            prefix.evaluationRoots, owners: [prefix])
-                        {
-                            step.nativeRootIDs.append(handle)
-                        }
-                        var submitted = false
-                        do {
-                            try withError { fault in
-                                asyncEval(prefix.evaluationRoots)
-                                try fault.check()
-                            }
-                            submitted = true
-                        } catch {
-                            submitted = false
-                        }
-                        if submitted {
-                            _ = try? nativeWorkSubmitted()
-                            pendingMTPCopyPrefix = prefix
-                        }
-                    }
+                    submitMTPCopyPrefix(prefix, step: step)
                 }
             }
             shapes?.attach()
             return step
         } catch {
+            buildingMTPCopyPrefix?.abandon()
+            buildingMTPCopyPrefix = nil
             // The graph-build/submission scope has unwound. Retire only after
             // actual drain; a failed required fence keeps all native owners.
             pagedMTPWork?.discardAfterBuildFailure()
             throw error
         }
+    }
+
+    /// Submit an early window behind the round's own work and keep it for the
+    /// next verify.
+    private func submitMTPCopyPrefix(
+        _ prefix: any CBv2MTPSpeculativeVerifyPrefix, step: CBv2InFlightStep
+    ) {
+        guard (try? requireNativeWork()) != nil else { return }
+        if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
+            step.nativeRootIDs.append(handle)
+        }
+        do {
+            try withError { fault in
+                asyncEval(prefix.evaluationRoots)
+                try fault.check()
+            }
+        } catch { return }
+        _ = try? nativeWorkSubmitted()
+        pendingMTPCopyPrefix = prefix
     }
 }

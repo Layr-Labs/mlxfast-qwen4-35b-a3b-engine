@@ -241,6 +241,7 @@ struct Qwen4ExpExpertTail {
         "xs", "w_s", "s_s", "b_s", "xr", "u_expert", "u_slot_mask", "u_count",
         "w_r", "s_r", "b_r",
     ]
+    private static let earlyCombine = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EARLY_COMBINE")
     private static let parallel = MLXFast.metalKernel(
         name: "qwen4_tail_packed_parallel", inputNames: names + ["scores", "gate"],
         outputNames: ["y"], source: parallelSource,
@@ -268,7 +269,7 @@ struct Qwen4ExpExpertTail {
         case .parallel, .parallelR2:
             let r = method == .parallelR2 ? 2 : 4
             launch = parallel.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", r), ("EARLY", earlyCombine)],
                 grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         case .split, .splitR2:
@@ -297,8 +298,28 @@ struct Qwen4ExpExpertTail {
     // Two packed words per lane. Reuse dec6306d's exact QMV helpers for both
     // projections. In particular the 4-bit down path keeps four-term BF16
     // sums before widening, unlike the routed gate/up projection.
-    private static let downHeader = """
+    private static let downHeader = Qwen4ExpMagicDecode.define + """
         static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
+
+        #if QWEN4_MAGIC_DECODE
+        // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
+        // the byte form built them), masks, products and sums; the decode is exact
+        // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
+        inline float tail_qdot4(
+            const thread uint2& packed, const thread float* xt, float scale, float bias,
+            float sum) {
+          const ushort4 ws = as_type<ushort4>(packed);
+          float accum = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            accum +=
+                (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                 + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                 + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                 + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+          }
+          return scale * accum + sum * bias;
+        }
+        #endif
 
         template <typename T, int BITS, int ROWS, int R>
         inline void tail_down(
@@ -326,8 +347,17 @@ struct Qwen4ExpExpertTail {
                   x + t * 512 + col + lane * VPT, xv);
               #pragma unroll
               for (uint r = 0; r < R; ++r) {
+        #if QWEN4_MAGIC_DECODE
+                if constexpr (BITS == 4) {
+                  acc[t][r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+                } else {
+                  acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                      (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+                }
+        #else
                 acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>(
                     (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+        #endif
               }
             }
           }
@@ -348,12 +378,21 @@ struct Qwen4ExpExpertTail {
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         threadgroup T products[8 * R];
+        // Read the independent combine factors before the projection. The
+        // routed lanes never read outside scores, including on the last row.
+        T early = T(0);
+        if constexpr (EARLY) {
+          if (lane < R) {
+            if (sg < 8) early = scores[t * 8 + sg];
+            else early = DedupSharedSigmoid()(gate[t]);
+          }
+        }
         vec<T, R> quad;
         if (sg < 8) {
           const uint slot = t * 8 + sg;
           const uint first = idx[slot] * N + n;
           tail_down<T, 4, 1, R>(xr + slot * 512, w_r, s_r, b_r, first, lane, &quad);
-          if (lane < R) products[sg * R + lane] = T(float(quad[lane]) * float(scores[slot]));
+          if (lane < R) products[sg * R + lane] = T(float(quad[lane]) * float(EARLY ? early : scores[slot]));
         } else {
           tail_down<T, 8, 1, R>(xs + t * 512, w_s, s_s, b_s, n, lane, &quad);
         }
@@ -362,7 +401,7 @@ struct Qwen4ExpExpertTail {
           T acc = T(0.0f);
           #pragma unroll
           for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + lane]));
-          const T s = DedupSharedSigmoid()(gate[t]);
+          const T s = EARLY ? early : DedupSharedSigmoid()(gate[t]);
           const T weighted = s * quad[lane];
           y[t * N + n + lane] = acc + weighted;
         }
@@ -455,8 +494,12 @@ struct Qwen4ExpExpertTail {
           #pragma unroll
           for (uint r = 0; r < R; ++r) {
             float acc = 0.0f;
+        #if QWEN4_MAGIC_DECODE
+            acc += tail_qdot4(words[r], xv, s[r], b[r], sum);
+        #else
             acc += dedup_qmv_qdot_bytes<16, 4>(
                 (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+        #endif
             out[r] = T(simd_sum(acc));
           }
           if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;

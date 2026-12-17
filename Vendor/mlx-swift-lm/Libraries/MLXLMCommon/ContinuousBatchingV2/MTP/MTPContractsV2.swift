@@ -1265,6 +1265,31 @@ extension CBv2MTPCopyPrefixTargetProviding {
     package var cbv2MTPCopyPrefixAttends: Bool { false }
 }
 
+/// A next copy window whose early layers are built between the layers of the
+/// verify pass in flight, so that both run side by side from that pass's first
+/// layers on and the early ones are done before its output head. The model
+/// drives it from inside its captured verify forward
+/// (`CBv2MTPCopyPrefixScope.next`); the engine finishes or drops it afterwards.
+package protocol CBv2MTPInterleavedVerifyPrefix: AnyObject, Sendable {
+    var requestID: CBv2RequestID { get }
+    /// Layers were built: their writes must be closed by `finish` or `abandon`.
+    var hasStarted: Bool { get }
+    /// Builds the last layers behind `after` and returns the whole prefix,
+    /// not yet submitted. Nil where a layer could not run ahead; then nothing
+    /// of it is used and its writes are already closed.
+    func finish(after: MLXArray) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// Orders later K/V writes behind whatever was built, and drops it.
+    func abandon()
+}
+
+package protocol CBv2MTPCopyPrefixInterleaving: AnyObject {
+    /// Nil where the model keeps to `cbv2BuildMTPCopyVerifyPrefix`. Builds nothing.
+    func cbv2BeginInterleavedMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID, tokens: [Int], expectedPosition: Int,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPInterleavedVerifyPrefix)?
+}
+
 /// Drafter seam for predicting the next long-match copy verify window on host
 /// and reporting the current round's exact host copied draft tokens without
 /// GPU readback.
@@ -1306,4 +1331,6 @@ package enum CBv2MTPCopyPrefixScope {
     }
 
     @TaskLocal package static var current: Adoption?
+    /// The window after this one, built layer by layer inside this forward.
+    @TaskLocal package static var next: (any CBv2MTPInterleavedVerifyPrefix)?
 }

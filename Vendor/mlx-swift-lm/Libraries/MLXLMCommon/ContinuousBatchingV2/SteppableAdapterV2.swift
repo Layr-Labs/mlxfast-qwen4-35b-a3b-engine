@@ -619,6 +619,17 @@ extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixInterleaving {
+    package func cbv2BeginInterleavedMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID, tokens: [Int], expectedPosition: Int,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPInterleavedVerifyPrefix)? {
+        (model as? any CBv2MTPCopyPrefixInterleaving)?.cbv2BeginInterleavedMTPCopyVerifyPrefix(
+            requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            sortMinimumAssignments: sortMinimumAssignments)
+    }
+}
+
 extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
     package var cbv2MTPCopyPrefixEnabled: Bool {
         (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPCopyPrefixEnabled ?? false

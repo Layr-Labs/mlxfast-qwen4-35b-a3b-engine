@@ -459,6 +459,18 @@ extension EngineLoopV2 {
                     }
                 }
                 let activeCopyPrefixAdoption = copyPrefixAdoption
+                // The window after this one, built between this pass's layers.
+                // Not in a round whose own early window already missed.
+                let interleaved: (any CBv2MTPInterleavedVerifyPrefix)? =
+                    (stagedCopyPrefix == nil || copyPrefixAdoption != nil)
+                        && rows.count == 1 && positionIds == nil && nativePagedWork == nil
+                        && hostVerifyTokens?.count == tokens.dim(1)
+                    ? copyPrefixAssistantState.flatMap {
+                        mtpBeginInterleavedCopyPrefix(
+                            id: rows[0].rec.id, width: tokens.dim(1), driver: mtp,
+                            assistantState: $0)
+                    } : nil
+                buildingMTPCopyPrefix = interleaved
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
@@ -470,11 +482,13 @@ extension EngineLoopV2 {
                                 try CBv2MTPCopyPrefixScope.$current.withValue(
                                     activeCopyPrefixAdoption
                                 ) {
-                                    try self.checkedModelForward(phase: .mtpVerification) {
-                                        recurrentModel.forwardWithHiddenCaptured(
-                                            tokens: tokens, caches: caches,
-                                            recurrentState: evaluations,
-                                            positionIds: positionIds)
+                                    try CBv2MTPCopyPrefixScope.$next.withValue(interleaved) {
+                                        try self.checkedModelForward(phase: .mtpVerification) {
+                                            recurrentModel.forwardWithHiddenCaptured(
+                                                tokens: tokens, caches: caches,
+                                                recurrentState: evaluations,
+                                                positionIds: positionIds)
+                                        }
                                     }
                                 }
                             }
@@ -623,6 +637,40 @@ extension EngineLoopV2 {
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs, joined
         )
+    }
+
+    /// The request and engine conditions of the late build in
+    /// `executeMTPRound`, as far as they are known before the pass is built;
+    /// that function checks the rest before it uses the result.
+    private func mtpBeginInterleavedCopyPrefix(
+        id: CBv2RequestID, width: Int, driver mtp: CBv2MTPRoundDriver,
+        assistantState: any CBv2MTPRequestState
+    ) -> (any CBv2MTPInterleavedVerifyPrefix)? {
+        guard width >= 2, CBv2DeferredHostFill.current == nil,
+            mtp.config.acceptance == .exact, mtp.config.verificationMode != .serialTarget,
+            logitDiagnostic == nil,
+            let provider = mtp.model as? any CBv2MTPCopyPrefixInterleaving,
+            let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+            let record = scheduler.record(for: id),
+            record.generatedTokenCount + width < record.request.maxTokens,
+            record.request.tokenConstraint == nil,
+            record.request.multimodal == nil,
+            record.request.positionState == nil,
+            record.request.sampling.temperature == 0,
+            record.request.sampling.topLogprobs == 0,
+            record.request.sampling.logitBias.isEmpty,
+            !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
+            let kvState = kvStates[id],
+            let nextTokens = predictor.predictNextCopyVerifyWindow(
+                requestState: assistantState, depth: width - 1),
+            nextTokens.count == width,
+            !record.request.stopTokens.contains(nextTokens[0]),
+            (try? requireNativeWork()) != nil
+        else { return nil }
+        return provider.cbv2BeginInterleavedMTPCopyVerifyPrefix(
+            requestID: id, tokens: nextTokens,
+            expectedPosition: Self.positionOffset(kvState) + width,
+            sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments)
     }
 
     /// The logprob gather of ordinary decode (`LogitsPipelineV2.process`
