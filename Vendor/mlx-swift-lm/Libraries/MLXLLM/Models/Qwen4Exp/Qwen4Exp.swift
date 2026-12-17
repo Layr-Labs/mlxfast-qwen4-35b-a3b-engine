@@ -2938,6 +2938,40 @@ final class Qwen4ExpDecoderLayer: Module {
         )
     }
 
+    /// `pairedInput` for residuals that are already hidden states (the pair
+    /// lead's layer 0, whose inputs are the two windows' embeddings): each
+    /// window's `attn_hc` mixer exactly as the plain branch of
+    /// `cbv2ForwardDeferred` makes it (`keep(materialize(input))`, then
+    /// `attnHyperConnection`), then one input projection for both
+    /// (`pairedInputs`, checked at load). Not for a PLE layer, whose addition
+    /// comes before the mixer, unless `pleHidden` gives both windows'
+    /// `hiddenStates + ple(...)` as that branch makes them (the lead's layer 1).
+    /// Nil: nothing is kept and the caller runs today's path.
+    /// `PreparedInput.mixer` is `(hyper, mixed, inject)`.
+    func pairedHiddenInput(
+        _ current: Residual, _ next: Residual, pleHidden: (MLXArray, MLXArray)? = nil
+    ) -> (PreparedInput, PreparedInput)? {
+        guard isLinear, let gdn = linearAttn else { return nil }
+        let first: MLXArray
+        let second: MLXArray
+        if let pleHidden {
+            guard hasPLE, ple != nil else { return nil }
+            (first, second) = pleHidden
+        } else {
+            guard !hasPLE, ple == nil, case .hidden(let x) = current, case .hidden(let y) = next
+            else { return nil }
+            first = Qwen4ExpActivation.keep(x)
+            second = Qwen4ExpActivation.keep(y)
+        }
+        let (mixedA, hyperA, injectA) = attnHyperConnection(first)
+        let (mixedB, hyperB, injectB) = attnHyperConnection(second)
+        guard let pair = gdn.pairedInputs(mixedA, mixedB) else { return nil }
+        return (
+            PreparedInput(mixer: (hyperA, mixedA, injectA), projection: pair.0, both: pair.both),
+            PreparedInput(mixer: (hyperB, mixedB, injectB), projection: pair.1)
+        )
+    }
+
     /// Both windows' DeltaNet steps, the second from the state the first one
     /// staged (`seed`), and one output projection for the two. Where the
     /// eight-row step was checked at load both steps are one launch, whose
@@ -2998,7 +3032,8 @@ final class Qwen4ExpDecoderLayer: Module {
         preparedInput: PreparedInput? = nil,
         attentionBranch: MLXArray? = nil,
         expertsInput: Qwen4ExpPairExperts.Held? = nil,
-        mixerHold: Qwen4ExpHCWindow.MixerHold? = nil
+        mixerHold: Qwen4ExpHCWindow.MixerHold? = nil,
+        pleHidden: MLXArray? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -3035,6 +3070,14 @@ final class Qwen4ExpDecoderLayer: Module {
                 }
                 hiddenStates = attnHyper
                 P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
+            }
+        } else if let pleHidden, ple != nil {
+            // This layer's `hiddenStates + ple(...)`, made by the caller with the
+            // call and arguments of the branch below (the pair lead's layer 1).
+            hiddenStates = pleHidden
+            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
+            (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
+                attnHyperConnection(hiddenStates)
             }
         } else {
             hiddenStates = Qwen4ExpActivation.keep(materialize(input))
@@ -3313,6 +3356,23 @@ final class Qwen4ExpTextModelInner: Module {
         && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
         && Qwen4ExpDecodeProfile.dumpDirectory == nil && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         && Qwen4ExpStageRepeat.spec == nil
+
+    /// Kill switch (`DARKBLOOM_QWEN4_LAYER_ASYNC_COALESCE_PLE=0`): folds PLE
+    /// early-state `asyncEval` roots into `layerSubmission.submit` instead of
+    /// issuing a second `asyncEval` per PLE layer in the copy prefix.
+    private static let coalescePLEStates: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAYER_ASYNC_COALESCE_PLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Kill switch (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HC_MLP=0`): pairs both lead
+    /// windows' `mlp_hc` norm+down+inject and up-mix via `Qwen4ExpHCWindow.Pair`.
+    private static let pairLeadHCMlpEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HC_MLP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 
     let configuration: Qwen4ExpTextConfiguration
     /// `Qwen4ExpCPUPreramp` (`DARKBLOOM_QWEN4_CPU_PRERAMP`, off: nil): a helper
@@ -3720,21 +3780,39 @@ final class Qwen4ExpTextModelInner: Module {
                     if let active, active.alive, case .pending(let next, _, _) = active.residual {
                         pairedBranch = next
                     }
-                    Qwen4ExpDecodeProfile.timed("submit") {
-                        layerSubmission.submit(branch, paired: pairedBranch)
-                    }
                     // The next window's early layers start from this one's states.
-                    if verifyLayers > 0, layer.hasPLE, recurrentState.count == 1,
-                        cbv2AttendsEarly, Qwen4ExpCopyPrefix.earlyStates,
-                        modelLayerIndex < Qwen4ExpCopyPrefix.layerCount,
-                        let states = recurrentState[0].replayStageArrays(
+                    let earlyStateRoots: [MLXArray] =
+                        verifyLayers > 0 && layer.hasPLE && recurrentState.count == 1
+                            && cbv2AttendsEarly && Qwen4ExpCopyPrefix.earlyStates
+                            && modelLayerIndex < Qwen4ExpCopyPrefix.layerCount
+                        ? (recurrentState[0].replayStageArrays(
                             modelLayerIndex: Qwen4ExpNGramGeometry.recurrentLayerIndex(
-                                modelLayerIndex))
-                    {
-                        // The window's final evaluation holds these roots as well.
-                        try? withError { fault in
-                            asyncEval(states)
-                            try fault.check()
+                                modelLayerIndex)) ?? [])
+                        : []
+                    if Self.coalescePLEStates && !earlyStateRoots.isEmpty {
+                        var submitted = false
+                        Qwen4ExpDecodeProfile.timed("submit") {
+                            submitted = layerSubmission.submit(
+                                branch, paired: pairedBranch, extraRoots: earlyStateRoots)
+                        }
+                        if !submitted {
+                            // Layer coalescing deferred this boundary; evaluate early PLE
+                            // states independently so the next prefix is never blocked.
+                            try? withError { fault in
+                                asyncEval(earlyStateRoots)
+                                try fault.check()
+                            }
+                        }
+                    } else {
+                        Qwen4ExpDecodeProfile.timed("submit") {
+                            layerSubmission.submit(branch, paired: pairedBranch)
+                        }
+                        if !earlyStateRoots.isEmpty {
+                            // The window's final evaluation holds these roots as well.
+                            try? withError { fault in
+                                asyncEval(earlyStateRoots)
+                                try fault.check()
+                            }
                         }
                     }
                 } else if earlyPromptLayers > modelLayerIndex,
@@ -4039,12 +4117,34 @@ final class Qwen4ExpTextModelInner: Module {
         }
     }
 
+    /// How many layers the paired window runs beside the current one: all of
+    /// them where the last layer is an attention layer whose ahead window
+    /// opens (`Qwen4ExpCopyPrefix.pairLast`), so that the short round is the
+    /// head alone; else `Qwen4ExpCopyPrefix.adjacentLayers`. The last layer
+    /// holds no recurrent state, so the state indices (and a pair lead's
+    /// `laneIndices`) are those of the shorter depth.
+    private func pairDepth(position: Int, caches: [any CBv2AttendingLayerCache]) -> Int {
+        let depth = Qwen4ExpCopyPrefix.adjacentLayers
+        let attention = layers.filter({ !$0.isLinear }).count
+        guard Qwen4ExpCopyPrefix.pairLast, depth > 0, depth == layers.count - 1,
+            let last = layers.last, !last.isLinear, !last.hasPLE, last.ple == nil,
+            attention > 0, attention <= caches.count,
+            let cache = caches[attention - 1] as? PagedLayerCache,
+            cache.kind.modelLayerIndex == nil || cache.kind.modelLayerIndex == layers.count - 1,
+            !cache.qwen4HasWriteFault, cache.offset == position - 4,
+            last.selfAttn?.supportsAheadWindow(offset: position, length: 4) == true,
+            copyPrefixStateIndices(Array(0 ..< depth))
+                == copyPrefixStateIndices(Array(0 ..< layers.count))
+        else { return depth }
+        return layers.count
+    }
+
     private func makeAdjacentLane(
         _ scope: CBv2MTPCopyPrefixScope.Adjacent, tokens: [Int], position: Int,
         first: CBv2RecurrentStateEvaluation, caches: [any CBv2AttendingLayerCache]
     ) -> AdjacentLane? {
-        let depth = Qwen4ExpCopyPrefix.adjacentLayers
-        guard depth > 0, depth < layers.count, !scope.started,
+        let depth = pairDepth(position: position, caches: caches)
+        guard depth > 0, depth <= layers.count, !scope.started,
             Qwen4ExpCopyPrefix.enabledByEnvironment, configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
@@ -4088,8 +4188,8 @@ final class Qwen4ExpTextModelInner: Module {
         _ scope: CBv2MTPCopyPrefixScope.Adjacent, lead: Qwen4ExpPairLeadLane,
         caches: [any CBv2AttendingLayerCache]
     ) -> AdjacentLane? {
-        let depth = Qwen4ExpCopyPrefix.adjacentLayers
-        guard depth > lead.completed + 1, depth < layers.count, !scope.started,
+        let depth = pairDepth(position: lead.position, caches: caches)
+        guard depth > lead.completed + 1, depth <= layers.count, !scope.started,
             Qwen4ExpCopyPrefix.enabledByEnvironment, configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
@@ -4375,8 +4475,33 @@ final class Qwen4ExpTextModelInner: Module {
                     }
                 }
                 let states = copyPrefixStateIndices([i])
+                // The PLE layer (1): both windows' `hiddenStates + ple(...)` first,
+                // with the call and arguments of `cbv2ForwardDeferred`'s own branch,
+                // the second window's PLE state seeded from the first's in between
+                // (staged by the first call, as when the forward makes it).
+                var pleHidden: (MLXArray, MLXArray)?
+                if Qwen4ExpCopyPrefix.pairLeadShare, layer.isLinear, layer.hasPLE,
+                    let ple = layer.ple, Qwen4ExpVerifyTile8.window?.pairedInput != nil
+                {
+                    let hiddenA = ple.cbv2Forward(
+                        Qwen4ExpActivation.keep(layer.materialize(a)), inputIds: firstIds,
+                        recurrentState: [firstState], captureRecurrentWindow: true,
+                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                    guard
+                        secondState.seedFromDetached(
+                            Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState)
+                    else { return false }
+                    let hiddenB = ple.cbv2Forward(
+                        Qwen4ExpActivation.keep(layer.materialize(b)), inputIds: secondIds,
+                        recurrentState: [secondState], captureRecurrentWindow: true,
+                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                    pleHidden = (hiddenA, hiddenB)
+                }
+                let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
                 func seed() -> Bool {
-                    states.allSatisfy { secondState.seedFromDetached($0, from: firstState) }
+                    states.allSatisfy {
+                        $0 == seededPLE || secondState.seedFromDetached($0, from: firstState)
+                    }
                 }
                 var prepared: (Qwen4ExpDecoderLayer.PreparedInput, Qwen4ExpDecoderLayer.PreparedInput)?
                 var branches: (MLXArray, MLXArray?)?
@@ -4385,8 +4510,11 @@ final class Qwen4ExpTextModelInner: Module {
                 var viewB: PagedLayerCache?
                 if layer.isLinear {
                     // As a paired pass runs a layer: shared input projection, step
-                    // and output projection where they apply (not in layers 0 and 1).
-                    prepared = layer.pairedInput(a, b)
+                    // and output projection (layers 0 and 1 too via `pairLeadShare`).
+                    prepared =
+                        layer.pairedInput(a, b)
+                        ?? (Qwen4ExpCopyPrefix.pairLeadShare
+                            ? layer.pairedHiddenInput(a, b, pleHidden: pleHidden) : nil)
                     if let prepared, Qwen4ExpVerifyTile8.window?.pairedOutput != nil {
                         branches = layer.pairedRecurrent(
                             prepared, modelLayerIndex: i, first: firstState, second: secondState,
@@ -4424,6 +4552,9 @@ final class Qwen4ExpTextModelInner: Module {
                 let held =
                     Qwen4ExpPairExperts.isServed
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
+                let holds =
+                    Self.pairLeadHCMlpEnabled && held != nil && Qwen4ExpHCWindow.pairsMLP
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
@@ -4432,7 +4563,7 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first)
+                        expertsInput: held?.first, mixerHold: holds?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
                     if let first = viewA, !shared {
                         // The second window's view opens after the first's write.
@@ -4447,11 +4578,24 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second)
+                        expertsInput: held?.second, mixerHold: holds?.second, pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
                     return true
                 }
                 guard seeded else { return false }
+                if let held, let holds {
+                    let mixed = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+                        layer.pairedMLPMixers(holds.first, holds.second)
+                    }
+                    if let first = mixed.first {
+                        held.first.rows = first.rows
+                        a = first.residual
+                    }
+                    if let second = mixed.second {
+                        held.second.rows = second.rows
+                        b = second.residual
+                    }
+                }
                 if let held {
                     guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
                     let out = layer.pairedBranches(rowsA, rowsB)
@@ -5141,6 +5285,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             return
         }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        if configuration.modelType.hasPrefix("qwen4_moe"), attention.kvHeads > 0 {
+            let gqa = attention.attentionHeads / attention.kvHeads
+            Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
+            Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -6029,6 +6178,24 @@ enum Qwen4ExpCopyPrefix {
         return count
     }()
 
+    /// The paired window runs the model's last layer (39, attention) in step
+    /// with the current window as well, as it runs 3..38: one read of its
+    /// weights for both, and the short round is the paired window's final
+    /// norm and head alone. Its K/V goes to an ahead view like every other
+    /// paired attention layer's, adopted only with the whole prefix.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LAST=0`.
+    static let pairLast: Bool = {
+        let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LAST")
+        if enabledByEnvironment, adjacentLayers > 0 {
+            let msg =
+                on
+                ? "[qwen4-pair] last layer paired: the short round is the head alone\n"
+                : "[qwen4-pair] last layer not paired (DARKBLOOM_QWEN4_MTP_PAIR_LAST=0)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        return on
+    }()
+
     /// The paired window's last layer (38) runs behind the round's result, in
     /// the time the host reads it back, and not beside the round.
     /// Off by default since the pair lead fills that gap;
@@ -6054,6 +6221,8 @@ enum Qwen4ExpCopyPrefix {
     /// Run `ids(_:behind:)` once at load: with the default twenty early layers
     /// nothing else builds its small integer kernels before the first use.
     static func warmPairFill() {
+        _ = pairLeadShare
+        _ = pairLast
         guard enabledByEnvironment, adjacentLayers > 0,
             pairTail || pairLeadLayers > 0
                 || (CBv2MTPCopyPrefixScope.pairFillLayers > 0
@@ -6197,6 +6366,24 @@ enum Qwen4ExpCopyPrefix {
                 "[qwen4-pair-lead-stats] request \(counts.request) \(parts.joined(separator: "; "))\n"
                     .utf8))
     }
+
+    /// The pair lead's layers 0 and 1 share the DeltaNet input projection, step
+    /// and output projection between its two windows, as layer 2 does: the same
+    /// paired launches (`pairedInputs`, `qwen4PairStep`, `pairOutput`, each
+    /// checked at load) on the mixers each window makes alone (layer 1: after
+    /// both windows' PLE additions).
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE=0`.
+    static let pairLeadShare: Bool = {
+        let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE")
+        if enabledByEnvironment, adjacentLayers > 0, pairLeadLayers > 0 {
+            let msg =
+                on
+                ? "[qwen4-pair] lead layers 0 and 1 share their DeltaNet projections and step\n"
+                : "[qwen4-pair] lead layers 0 and 1 per window (DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE=0)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+        return on
+    }()
 
     /// Half of the model's 40 layers, the limit set for this work.
     static let maximumLayers = 20
