@@ -23,13 +23,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    /// Issue all row weight/factor loads before unpacking (`DARKBLOOM_QWEN4_VERIFY_TILE8_RF=0` restores interleaved loads).
-    private static let readsFirstEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_RF"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-
     // Only the representative banks already visited by prepareTileSelfChecks.
     // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
     final class Probes: @unchecked Sendable {
@@ -53,17 +46,30 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     final class PairTicket: @unchecked Sendable {
         let input: MLXArray
         let launch: MLXFast.MLXFastKernel.Launch
+        /// The same launch reading the two windows where they are.
+        let split: MLXFast.MLXFastKernel.Launch?
+        let parts: (MLXArray, MLXArray)?
         var used = false
-        init(_ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch) {
+        init(
+            _ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch,
+            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil
+        ) {
             self.input = input
             self.launch = launch
+            self.split = split
+            self.parts = parts
         }
 
         func apply(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
             guard !used, x === input, x.dtype == .bfloat16, x.shape == [1, 8, 2048],
                 let (w, scales, biases) = packed(q, k: 2048, n: 12_352)
             else { return nil }
-            let outputs = launch([x, w, scales, biases])
+            let outputs: [MLXArray]
+            if let split, let parts {
+                outputs = split([parts.0, parts.1, w, scales, biases])
+            } else {
+                outputs = launch([x, w, scales, biases])
+            }
             guard outputs.count == 1, let y = checked(outputs[0], rows: 8, n: 12_352)
             else { return nil }
             used = true
@@ -105,6 +111,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         var pairedInput: MLXFast.MLXFastKernel.Launch? = nil
         /// Eight-row `K 4096, N 2048` launch (`pairOutput`), checked at load.
         var pairedOutput: MLXFast.MLXFastKernel.Launch? = nil
+        /// Both with one input per window instead of a joined copy.
+        var pairedInputSplit: MLXFast.MLXFastKernel.Launch? = nil
+        var pairedOutputSplit: MLXFast.MLXFastKernel.Launch? = nil
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
 
         func apply(
@@ -178,9 +187,34 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 four.pairedOutput = Self.qualifyPairOutput(
                     probes.matching(k: 4096, n: 2048), four: four)
             }
+            if Self.pairSplitEnabled {
+                if let joined = four.pairedInput {
+                    four.pairedInputSplit = Self.qualifySplit(
+                        inputs, joined: joined, k: 2048, n: 12_352)
+                }
+                if let joined = four.pairedOutput {
+                    four.pairedOutputSplit = Self.qualifySplit(
+                        probes.matching(k: 4096, n: 2048), joined: joined, k: 4096, n: 2048)
+                }
+            }
+            if Self.pairRowsEnabled {
+                if let joined = four.pairedInput,
+                    let wide = Self.preferFourRows(
+                        inputs, joined: joined, split: four.pairedInputSplit, k: 2048, n: 12_352)
+                {
+                    (four.pairedInput, four.pairedInputSplit) = (wide.joined, wide.split)
+                }
+                if let joined = four.pairedOutput,
+                    let wide = Self.preferFourRows(
+                        probes.matching(k: 4096, n: 2048), joined: joined,
+                        split: four.pairedOutputSplit, k: 4096, n: 2048)
+                {
+                    (four.pairedOutput, four.pairedOutputSplit) = (wide.joined, wide.split)
+                }
+            }
             if four.pairedInput != nil { windows[4] = four }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
-                let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) banks=\(inputs.count)\n"
+                let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) split=\(four.pairedInputSplit != nil),\(four.pairedOutputSplit != nil) banks=\(inputs.count)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
             }
         }
@@ -192,11 +226,16 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// `DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT=0` keeps one output projection per window.
     private static let pairOutputEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT")
 
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT=0` joins the two windows in one buffer
+    /// (a copy and a barrier) before each shared projection.
+    static let pairSplitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SPLIT")
+
     /// One output projection (`K 4096, N 2048`) for two four-row windows, or
-    /// nil where the eight-row launch was not qualified at load.
-    static func pairOutput(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
-        -> (MLXArray, MLXArray)?
-    {
+    /// nil where the eight-row launch was not qualified at load. `joined`:
+    /// both windows where they already share one buffer.
+    static func pairOutput(
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, joined: MLXArray? = nil
+    ) -> (MLXArray, MLXArray)? {
         guard let launch = window?.pairedOutput, let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
             q.bias == nil, q.mode == .affine,
@@ -204,10 +243,55 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             first.dtype == .bfloat16, second.dtype == .bfloat16,
             let (w, scales, biases) = packed(q, k: 4096, n: 2048)
         else { return nil }
-        let joined = concatenated([first, second], axis: 1)
-        let outputs = launch([joined, w, scales, biases])
+        let outputs: [MLXArray]
+        if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
+            outputs = launch([joined, w, scales, biases])
+        } else if let split = window?.pairedOutputSplit {
+            outputs = split([first, second, w, scales, biases])
+        } else {
+            outputs = launch([concatenated([first, second], axis: 1), w, scales, biases])
+        }
         guard outputs.count == 1, let y = checked(outputs[0], rows: 8, n: 2048) else { return nil }
         return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
+    }
+
+    /// The eight-row launch with one input per window, where it gives the bits
+    /// of the qualified joined one on every probe bank.
+    private static func qualifySplit(
+        _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch, k: Int, n: Int
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        guard !banks.isEmpty, let splitKernel else { return nil }
+        return try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+            let launch = splitKernel.prepare(
+                template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
+                grid: (32, 2, n / 4), threadGroup: (32, 2, 1),
+                outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                func probe(_ window: Int) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5144_0A00 + i * 2 + window))
+                    let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
+                    return (noise * factor).asType(.bfloat16)
+                }
+                let a = probe(0)
+                let b = probe(1)
+                for q in banks {
+                    guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
+                    let got = launch([a, b, w, scales, biases])
+                    let want = joined([concatenated([a, b], axis: 1), w, scales, biases])
+                    try fault.check()
+                    guard got.count == 1, want.count == 1, got[0].shape == want[0].shape
+                    else { return nil }
+                    let same: MLXArray = all(
+                        got[0].view(dtype: .uint16) .== want[0].view(dtype: .uint16))
+                    try checkedEval([same])
+                    try fault.check()
+                    guard same.item(Bool.self) else { return nil }
+                }
+            }
+            return launch
+        }
     }
 
     private static func qualifyPairOutput(_ banks: [QuantizedLinear], four: Window)
@@ -491,19 +575,110 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         """
 
     private static let kernel = laneSummed(
-        use: "v8", name: "qwen4_verify_q8_packed_load",
-        source: readsFirstEnabled ? readsFirstSource : source, rows: "2",
+        use: "v8", name: "qwen4_verify_q8_packed_load", source: source, rows: "2",
         store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
         laneStore: """
             if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
             """)
 
-    private static let readsFirstSource = source.replacingOccurrences(
-        of: """
-                  half4 lo[2], hi[2];
-                  float s[2], b[2];
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_ROWS=0` keeps two output rows per SIMD group
+    /// in the shared eight-row projections.
+    private static let pairRowsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ROWS")
+
+    /// The eight-row launches with four output rows per SIMD group, where they
+    /// give the bits of the qualified joined launch on every probe bank and
+    /// are faster. `split` is replaced only where there was one.
+    private static func preferFourRows(
+        _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch,
+        split: MLXFast.MLXFastKernel.Launch?, k: Int, n: Int
+    ) -> (joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? {
+        guard !banks.isEmpty else { return nil }
+        return try? withError { fault -> (
+            joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?
+        )? in
+            func prepare(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                kernel.prepare(
+                    template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
+                    grid: (32, 1, n / 4), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+            }
+            let wide = prepare(fourRowKernel)
+            let wideSplit = split == nil ? nil : prepare(fourRowSplitKernel)
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var inputs: [(a: MLXArray, b: MLXArray, both: MLXArray)] = []
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                func probe(_ window: Int) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5144_0B00 + i * 2 + window))
+                    let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
+                    return (noise * factor).asType(.bfloat16)
+                }
+                let a = probe(0)
+                let b = probe(1)
+                let both = concatenated([a, b], axis: 1)
+                try checkedEval([a, b, both])
+                inputs.append((a, b, both))
+                for q in banks {
+                    guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
+                    let want = joined([both, w, scales, biases])
+                    var got = wide([both, w, scales, biases])
+                    if let wideSplit { got += wideSplit([a, b, w, scales, biases]) }
+                    try fault.check()
+                    guard want.count == 1, got.count == (wideSplit == nil ? 1 : 2) else { return nil }
+                    let words: MLXArray = want[0].view(dtype: .uint16)
+                    let same = got.map { all($0.view(dtype: .uint16) .== words) }
+                    try checkedEval(same)
+                    try fault.check()
+                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "8-bit pair K=\(k) N=\(n) four rows", outputs: 1
+            ) { alternative, i in
+                guard let (w, scales, biases) = packed(banks[i % banks.count], k: k, n: n)
+                else { return [] }
+                let x = inputs[i % inputs.count]
+                let y: [MLXArray]
+                if let split, let wideSplit {
+                    y = (alternative ? wideSplit : split)([x.a, x.b, w, scales, biases])
+                } else {
+                    y = (alternative ? wide : joined)([x.both, w, scales, biases])
+                }
+                try fault.check()
+                return y
+            }
+            return faster ? (wide, wideSplit) : nil
+        }
+    }
+
+    private static let fourRowKernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4", inputs: ["x"], token: "x + t * K_SIZE")
+    private static let fourRowSplitKernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4_split", inputs: ["x", "x2"],
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE")
+
+    /// `source` for eight tokens with four output rows in one SIMD group. Eight
+    /// rows of activations make these launches arithmetic bound: each token's
+    /// loads and its running sum now serve four output rows, not two. Every
+    /// product, sum and reduction keeps its order.
+    private static func fourRows(
+        name: String, inputs: [String], token: String
+    ) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
+            source: """
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0 && TC == 8, "whole tiles only");
+                const uint lane = thread_index_in_simdgroup;
+                const uint row = threadgroup_position_in_grid.z * 4;
+                float result[TC][4] = {};
+                for (uint k = 0; k < K_SIZE; k += 256) {
+                  const uint col = k + lane * 8;
+                  half4 lo[4], hi[4];
+                  float s[4], b[4];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 2; ++r) {
+                  for (int r = 0; r < 4; ++r) {
                     const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
                     const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
                     const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
@@ -512,28 +687,52 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     s[r] = float(scales[gi]);
                     b[r] = float(biases[gi]);
                   }
-        """,
-        with: """
-                  uint2 pw[2];
-                  T sc_raw[2], bs_raw[2];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 2; ++r) {
-                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
-                    sc_raw[r] = scales[gi];
-                    bs_raw[r] = biases[gi];
+                  for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+                    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                    float sum = 0.0f;
+                    for (int j = 0; j < 4; ++j) sum += u[j];
+                    for (int j = 0; j < 4; ++j) sum += v[j];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 4; ++r) {
+                      float dot8 = 0.0f;
+                      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+                      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+                      const float term = s[r] * dot8 + sum * b[r];
+                      result[t][r] += term;
+                    }
                   }
-                  half4 lo[2], hi[2];
-                  float s[2], b[2];
+                }
+                // Two rounds of sixteen closing sums (`Qwen4ExpLaneSums`).
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < 2; ++h) {
+                  float flat[16];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 2; ++r) {
-                    lo[r] = half4(as_type<uchar4>(pw[r].x));
-                    hi[r] = half4(as_type<uchar4>(pw[r].y));
-                    s[r] = float(sc_raw[r]);
-                    b[r] = float(bs_raw[r]);
-                  }
-        """)
+                  for (int i = 0; i < 16; ++i) flat[i] = result[h * 4 + i / 4][i % 4];
+                  const float value = qwen4_lane_sum<16>(flat, lane);
+                  if (lane < 16u) y[(uint(h) * 4u + lane / 4u) * N_SIZE + row + lane % 4u] = T(value);
+                }
+                """,
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+    }
+
+    /// `kernel` reading rows `0 ..< TC / 2` from `x` and the others from `x2`.
+    private static let splitKernel: MLXFast.MLXFastKernel? = {
+        let row = "(x + t * K_SIZE + col)"
+        guard source.components(separatedBy: row).count == 2 else { return nil }
+        return laneSummed(
+            use: "v8", name: "qwen4_verify_q8_packed_load_split",
+            source: source.replacingOccurrences(
+                of: row, with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)"),
+            rows: "2",
+            store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
+            laneStore: """
+                if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+                """,
+            inputs: ["x", "x2"])
+    }()
 
     /// The launch with its `TC x rows` closing sums taken by
     /// `Qwen4ExpLaneSums` (`DARKBLOOM_QWEN4_LANE_SUMS`): lane i < TC x rows
@@ -541,7 +740,8 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// bits; `choose` compares every output with the stock and one-row routes
     /// at load. `source` unchanged where the closing loop is not found once.
     private static func laneSummed(
-        use: String, name: String, source: String, rows: String, store: String, laneStore: String
+        use: String, name: String, source: String, rows: String, store: String, laneStore: String,
+        inputs: [String] = ["x"]
     ) -> MLXFast.MLXFastKernel {
         let loop =
             #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int t = 0; t < TC; \+\+t\) \{\s*"#
@@ -566,7 +766,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 """, count: 1) : nil
         if Qwen4ExpLaneSums.on(use) { Qwen4ExpLaneSums.report(name, applied: summed != nil) }
         return MLXFast.metalKernel(
-            name: name, inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+            name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
             source: summed ?? source, header: summed == nil ? "" : Qwen4ExpLaneSums.header,
             ensureRowContiguous: true)
     }

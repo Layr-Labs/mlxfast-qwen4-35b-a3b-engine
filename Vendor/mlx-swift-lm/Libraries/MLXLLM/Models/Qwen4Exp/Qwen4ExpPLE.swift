@@ -2035,14 +2035,8 @@ final class Qwen4ExpPLELayer: Module {
         // QuantizedLinear switches kernels between one row and a verify
         // window (qmv vs qmv_wide), so MTP verify columns would score with
         // different key/value bits than serial decode.
-        let rawKeys: MLXArray
-        let values: MLXArray
-        if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) {
-            (rawKeys, values) = pair
-        } else {
-            rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
-            values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
-        }
+        let rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
+        let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
         if mask == nil,
             let fast = Qwen4ExpPLEMixKernel.apply(
                 hidden: hidden, rawKeys: rawKeys, values: values,
@@ -2135,7 +2129,6 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpPLEConvKernel.preCheck(
             conv1d: conv1d, shortConvStateLen: shortConvStateLen,
             convDilation: convDilation, channels: hcCount * hiddenSize)
-        Qwen4ExpVerifyFold8.preCheck([keyProj, valueProj], widths: [1, 2, 3, 4])
     }
 
     /// Called after the engine drains, before the model container is dropped.

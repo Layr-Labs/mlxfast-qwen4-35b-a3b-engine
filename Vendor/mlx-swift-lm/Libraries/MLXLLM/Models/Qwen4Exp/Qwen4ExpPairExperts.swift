@@ -144,6 +144,8 @@ enum Qwen4ExpPairExperts {
             lock.withLock { selected = (.default, pair.front, pair.tail) }
             let same = attempt { try replayMatches(layers) ? true : nil }
             if same != true { lock.withLock { selected = nil } }
+            // The other layers' traces would be built in the first paired round.
+            if same == true { _ = attempt { try warmTraces(model.layers) ? true : nil } }
         }
         served = 0
         let ok = lock.withLock { selected != nil }
@@ -251,6 +253,21 @@ enum Qwen4ExpPairExperts {
         ]
         return try Qwen4ExpExpertFront.matches(
             reference + tails, joint + [combined.0, combined.1])
+    }
+
+    /// Build and replay every layer's compiled trace once, so that no trace is
+    /// first built inside a timed paired round. Results are not compared here.
+    private static func warmTraces(_ layers: [Qwen4ExpDecoderLayer]) throws -> Bool {
+        for (i, layer) in layers.enumerated() {
+            for j in 0 ..< 2 {
+                let key = MLXRandom.key(UInt64(0x5041_5700 + 8 * i + j))
+                let x = MLXRandom.normal([1, 8, 2048], key: key).asType(.bfloat16)
+                guard let joint = layer.pairedExperts.run(layer.mlp, half(x, 0), half(x, 1))
+                else { continue }
+                try checkedEval([joint.0, joint.1])
+            }
+        }
+        return true
     }
 
     private static func replayMatches(_ layers: [Qwen4ExpDecoderLayer]) throws -> Bool {

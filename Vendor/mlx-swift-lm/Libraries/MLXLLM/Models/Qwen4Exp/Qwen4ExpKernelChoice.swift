@@ -144,6 +144,11 @@ enum Qwen4ExpKernelChoice {
         "expert front words vs deduplicated rows=3": false,
         "expert front shuffled vs deduplicated rows=3": false,
         "expert front deduplicated vs folded rows=4": false,
+        // Over 45 M5 Max loads the four-row form of the first won its trial in
+        // about four of ten loads, and those loads decoded fully copied text
+        // about 2 % slower.
+        "8-bit pair K=2048 N=12352 four rows": false,
+        "8-bit pair K=4096 N=2048 four rows": false,
     ]
 
     static func preferAlternative(
