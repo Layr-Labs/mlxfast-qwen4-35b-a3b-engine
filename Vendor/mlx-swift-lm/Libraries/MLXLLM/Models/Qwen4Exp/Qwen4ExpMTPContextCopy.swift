@@ -128,6 +128,15 @@ final class Qwen4ExpMTPContextCopy {
     /// Maximum non-matching target tokens between a verified `>= resumeMinimum`
     /// verbatim copy and the resumed match (`generalResumeEnabled`).
     static let generalResumeMaxTargetGap = 12
+    /// A realigned copy after a tight break (a one-token edit, or a deletion or
+    /// short edit within the tight bounds below) counts as a long copy at once:
+    /// its round may pair and lead at the carried match, before any of its
+    /// drafts is verified. A miss drops that window like any broken pair.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG=0/off` keeps the realigned round a
+    /// tiny copy that waits for `confirm` verified tokens. Needs
+    /// `generalResumeEnabled`. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -280,7 +289,8 @@ final class Qwen4ExpMTPContextCopy {
             resume = nil
             return
         }
-        let confirm: Int
+        var confirm: Int
+        var tight = single
         if single {
             confirm = drafts
         } else {
@@ -290,10 +300,12 @@ final class Qwen4ExpMTPContextCopy {
                 Self.generalResumeTightSourceRange.contains(sourceGap)
             {
                 confirm = max(4, drafts + back)
+                tight = true
             } else {
                 confirm = 6
             }
         }
+        if Self.realignLongEnabled, tight { confirm = 0 }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
     }
     /// Whether a round's proposal must know the head's first draft.
@@ -386,7 +398,14 @@ final class Qwen4ExpMTPContextCopy {
         if !base.drafts.isEmpty || quiet > 0 { return base }
         guard Self.realignEnabled, let consult else { return base }
         let drafts = realignedProposal(limit: limit, consult: consult)
-        return drafts.isEmpty ? base : (drafts, true, true)
+        if drafts.isEmpty { return base }
+        // A tight realignment (`realignLongEnabled`): a full window, as a long copy.
+        if Self.realignLongEnabled, Self.generalResumeEnabled, drafts.count >= limit,
+            let r = resume, r.confirm == 0, r.start <= tokens.count
+        {
+            return (drafts, false, false)
+        }
+        return (drafts, true, true)
     }
 
     private func proposeBase(
@@ -602,6 +621,14 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
                 if length == Self.maximumMatch { break }
             }
+        }
+        // A tight realignment has no 3-gram at its alignment yet: use the resume's.
+        if bestLength < minimumMatch, Self.realignLongEnabled, Self.generalResumeEnabled,
+            let r = resume, r.confirm == 0, r.delta > 0, r.start >= r.delta, tail >= r.delta,
+            (r.start ..< tokens.count).allSatisfy({ tokens[$0] == tokens[$0 - r.delta] })
+        {
+            bestEnd = tail - r.delta
+            bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
         }
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
