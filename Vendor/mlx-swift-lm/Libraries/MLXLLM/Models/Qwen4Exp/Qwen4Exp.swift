@@ -2835,6 +2835,8 @@ final class Qwen4ExpDecoderLayer: Module {
     struct PreparedInput {
         let mixer: (MLXArray, MLXArray, MLXArray)
         let projection: Qwen35GatedDeltaNet.PairedProjection?
+        /// Both paired windows' eight projected rows (the first window only).
+        var joined: Qwen35GatedDeltaNet.PairedProjection? = nil
     }
 
     private static let pairsAttention = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ATTENTION")
@@ -2878,7 +2880,7 @@ final class Qwen4ExpDecoderLayer: Module {
         let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
         guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
         return (
-            PreparedInput(mixer: left, projection: pair.0),
+            PreparedInput(mixer: left, projection: pair.0, joined: pair.joined),
             PreparedInput(mixer: right, projection: pair.1)
         )
     }
@@ -2900,8 +2902,19 @@ final class Qwen4ExpDecoderLayer: Module {
                     projected: input.projection, beforeOutput: true)
             }
         }
-        guard let a = step(prepared.0, first) else { return nil }
-        guard seed(), let b = step(prepared.1, second) else {
+        // One eight-step launch for both windows where verified at load.
+        let window = prepared.0.joined.flatMap { joined in
+            Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
+                gdn.qwen4PairedDeferredVerify(
+                    joined, modelLayerIndex: modelLayerIndex, first: first)
+            }
+        }
+        guard let a = window?.normed ?? step(prepared.0, first) else { return nil }
+        guard seed(),
+            let b = window.flatMap({
+                gdn.qwen4StagePairedSecond($0, modelLayerIndex: modelLayerIndex, second: second)
+            }) ?? step(prepared.1, second)
+        else {
             return (gdn.qwen4VerifyOutput(a), nil)
         }
         if let pair = Qwen4ExpVerifyTile8.pairOutput(gdn.outProj, a, b) { return pair }
