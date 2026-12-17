@@ -30,11 +30,19 @@ import MLXNN
 
 enum Qwen4ExpMTPFuseInputs {
     static let envFlag = "DARKBLOOM_QWEN4_MTP_FUSE_INPUTS"
+    static let optEnvFlag = "DARKBLOOM_QWEN4_MTP_FUSE_INPUTS_OPT"
     static let maxTokens = 8
+    static let maxFusedTokens = 4
     static let rowsPerSimdgroup = 2
 
     static let enabledByEnvironment: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static let optEnabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[optEnvFlag]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
@@ -51,11 +59,24 @@ enum Qwen4ExpMTPFuseInputs {
         let bucket: Int
         let batch: Int
         let tokens: Int
+        let staged: Bool
+    }
+
+    private enum SingleMode: Int {
+        case none = 0
+        case baseline = 1
+        case staged = 2
+    }
+
+    private enum MultiMode: Int {
+        case none = 0
+        case split = 1
+        case fusedStaged = 2
     }
 
     private struct Selection {
-        let single: Bool
-        let multi: Bool
+        let single: SingleMode
+        let multi: MultiMode
     }
 
     private static let lock = NSLock()
@@ -119,17 +140,17 @@ enum Qwen4ExpMTPFuseInputs {
             let totalTokens = Optional(tokenEmbeddings.dim(0) * tokenEmbeddings.dim(1)),
             (1 ... maxTokens).contains(totalTokens),
             let sel = lock.withLock({ verifiedModules[id] }),
-            totalTokens == 1 ? sel.single : sel.multi,
+            (totalTokens == 1 ? sel.single != .none : sel.multi != .none),
             let banks = compatible(module)
         else { return nil }
         return launchUnchecked(
-            module, banks: banks, tokenEmbeddings: tokenEmbeddings, hidden: hidden)
+            module, banks: banks, tokenEmbeddings: tokenEmbeddings, hidden: hidden, selection: sel)
     }
 
     private static func launchUnchecked(
         _ module: Qwen4ExpMTPModule,
         banks: (fcE: QuantizedLinear, bE: MLXArray, fcH: QuantizedLinear, bH: MLXArray),
-        tokenEmbeddings: MLXArray, hidden: MLXArray
+        tokenEmbeddings: MLXArray, hidden: MLXArray, selection: Selection
     ) -> MLXArray {
         let batch = tokenEmbeddings.dim(0)
         let tokens = tokenEmbeddings.dim(1)
@@ -140,9 +161,10 @@ enum Qwen4ExpMTPFuseInputs {
         let nKey = NormKey(
             dtype: .bfloat16, weightDType: module.preFcNormEmbedding.weight.dtype,
             batch: batch, tokens: tokens)
+        let activeNormsKernel = optEnabledByEnvironment ? normsKernel : normsScalarKernel
         let nLaunch: MLXFast.MLXFastKernel.Launch = lock.withLock {
             if let hit = normLaunches[nKey] { return hit }
-            let built = normsKernel.prepare(
+            let built = activeNormsKernel.prepare(
                 template: [
                     ("T", DType.bfloat16),
                     ("WT", module.preFcNormEmbedding.weight.dtype),
@@ -160,30 +182,35 @@ enum Qwen4ExpMTPFuseInputs {
             eps, countArr,
         ])
 
-        // For multi-token windows (`total >= 2`, i.e. `4 * total >= 8` stream rows),
-        // MLX dispatches hardware matrix `affine_qmm_t` on `fcHidden`, which beats
-        // scalar QMV while keeping the fused concurrent dual-RMSNorm launch above.
-        if total > 1 {
+        let useFusedStaged: Bool =
+            total == 1
+            ? (selection.single == .staged)
+            : (total <= maxFusedTokens && selection.multi == .fusedStaged)
+
+        if total > 1 && !useFusedStaged {
             let pe = module.fcEmbedding(normed[0].reshaped(batch, tokens, 2_048))
             let ph = module.fcHidden(normed[1].reshaped(batch, tokens, 4, 2_048))
             return (pe.expandedDimensions(axis: -2) + ph).reshaped(batch, tokens, 8_192)
         }
 
-        let fKey = FCKey(dtype: .bfloat16, bucket: 1, batch: batch, tokens: tokens)
+        let r = rowsPerSimdgroup
+        let groups = useFusedStaged ? 8 : 2
+        let fKey = FCKey(
+            dtype: .bfloat16, bucket: total, batch: batch, tokens: tokens, staged: useFusedStaged)
         let fLaunch: MLXFast.MLXFastKernel.Launch = lock.withLock {
             if let hit = fcLaunches[fKey] { return hit }
-            let r = rowsPerSimdgroup
-            let built = fcKernel.prepare(
+            let kernel = useFusedStaged ? fcStagedKernel : fcKernel
+            let built = kernel.prepare(
                 template: [
                     ("T", DType.bfloat16),
                     ("K_SIZE", 2_048),
                     ("N_SIZE", 2_048),
                     ("GS", 64),
                     ("ROWS", r),
-                    ("MAX_T", 1),
+                    ("MAX_T", useFusedStaged ? total : 1),
                 ],
-                grid: (32, 2, 2_048 / (2 * r)),
-                threadGroup: (32, 2, 1),
+                grid: (32, groups, 2_048 / (groups * r)),
+                threadGroup: (32, groups, 1),
                 outputShapes: [[batch, tokens, 8_192]],
                 outputDTypes: [.bfloat16])
             if fcLaunches.count < 32 { fcLaunches[fKey] = built }
@@ -202,10 +229,11 @@ enum Qwen4ExpMTPFuseInputs {
         guard let banks = compatible(module) else { return false }
         let id = ObjectIdentifier(module)
         if lock.withLock({ verifiedModules[id] != nil }) { return true }
-        var ok = true
+        var okBase = true
+        var okStaged = optEnabledByEnvironment
         for (probe, (tokens, scale)) in [(1, Float(0.8)), (2, Float(2.5)), (4, Float(0.05))]
             .enumerated()
-        where ok {
+        where okBase {
             let e = (MLXRandom.normal(
                 [1, tokens, 2_048], key: MLXRandom.key(UInt64(0x4D54_5030 + probe * 2))) * scale)
                 .asType(.bfloat16)
@@ -216,19 +244,37 @@ enum Qwen4ExpMTPFuseInputs {
                 module.fcEmbedding(module.preFcNormEmbedding(e)).expandedDimensions(axis: -2)
                 + module.fcHidden(module.preFcNormHidden(h).reshaped(1, tokens, 4, 2_048))
             ).reshaped(1, tokens, 8_192)
+            let baseSel = Selection(single: .baseline, multi: .split)
             let candidate = launchUnchecked(
-                module, banks: banks, tokenEmbeddings: e, hidden: h)
+                module, banks: banks, tokenEmbeddings: e, hidden: h, selection: baseSel)
             eval(stock, candidate)
             if !all(stock.view(dtype: .uint16) .== candidate.view(dtype: .uint16))
                 .item(Bool.self)
             {
-                ok = false
+                okBase = false
+            }
+            if okStaged {
+                let stagedSel = Selection(single: .staged, multi: .fusedStaged)
+                let stagedCand = launchUnchecked(
+                    module, banks: banks, tokenEmbeddings: e, hidden: h, selection: stagedSel)
+                eval(stagedCand)
+                if !all(stock.view(dtype: .uint16) .== stagedCand.view(dtype: .uint16))
+                    .item(Bool.self)
+                {
+                    okStaged = false
+                }
             }
         }
-        var useSingle = false
-        var useMulti = false
-        if ok {
-            func choose(tokens: Int, label: String) -> Bool {
+        var singleChoice: SingleMode = .none
+        var multiChoice: MultiMode = .none
+        if okBase {
+            func stockEval(_ e: MLXArray, _ h: MLXArray, _ tokens: Int) -> MLXArray {
+                (
+                    module.fcEmbedding(module.preFcNormEmbedding(e)).expandedDimensions(axis: -2)
+                    + module.fcHidden(module.preFcNormHidden(h).reshaped(1, tokens, 4, 2_048))
+                ).reshaped(1, tokens, 8_192)
+            }
+            func makeProbes(tokens: Int) -> (es: [MLXArray], hs: [MLXArray]) {
                 let es = (0 ..< 3).map { i in
                     MLXRandom.normal(
                         [1, tokens, 2_048], key: MLXRandom.key(UInt64(0x4D54_5100 + tokens * 8 + i))
@@ -240,36 +286,193 @@ enum Qwen4ExpMTPFuseInputs {
                     ).asType(.bfloat16)
                 }
                 eval(es + hs)
+                return (es, hs)
+            }
+            func raceSelection(
+                tokens: Int, label: String, altSel: Selection, baseSel: Selection?
+            ) -> Bool {
+                let (es, hs) = makeProbes(tokens: tokens)
                 return (try? Qwen4ExpKernelChoice.preferAlternative(label, outputs: 1) { alt, i in
                     if alt {
                         return [
                             launchUnchecked(
-                                module, banks: banks, tokenEmbeddings: es[i], hidden: hs[i])
+                                module, banks: banks, tokenEmbeddings: es[i], hidden: hs[i],
+                                selection: altSel)
                         ]
                     }
-                    let stock = (
-                        module.fcEmbedding(module.preFcNormEmbedding(es[i]))
-                            .expandedDimensions(axis: -2)
-                        + module.fcHidden(
-                            module.preFcNormHidden(hs[i]).reshaped(1, tokens, 4, 2_048))
-                    ).reshaped(1, tokens, 8_192)
-                    return [stock]
+                    if let baseSel {
+                        return [
+                            launchUnchecked(
+                                module, banks: banks, tokenEmbeddings: es[i], hidden: hs[i],
+                                selection: baseSel)
+                        ]
+                    }
+                    return [stockEval(es[i], hs[i], tokens)]
                 }) ?? false
             }
-            useSingle = choose(tokens: 1, label: "mtp fuse inputs T=1")
-            useMulti = choose(tokens: 4, label: "mtp fuse inputs T=4")
+
+            // T = 1: race staged 8-SG vs baseline 2-SG (if okStaged), then winner vs stock.
+            var t1Best: SingleMode = .baseline
+            if okStaged {
+                if raceSelection(
+                    tokens: 1, label: "mtp fuse inputs T=1 staged vs baseline",
+                    altSel: Selection(single: .staged, multi: .none),
+                    baseSel: Selection(single: .baseline, multi: .none))
+                {
+                    t1Best = .staged
+                }
+            }
+            if raceSelection(
+                tokens: 1, label: "mtp fuse inputs T=1",
+                altSel: Selection(single: t1Best, multi: .none), baseSel: nil)
+            {
+                singleChoice = t1Best
+            }
+
+            // T = 4: race fusedStaged 8-SG vs split qmv+qmm+add (if okStaged), then winner vs stock.
+            var t4Best: MultiMode = .split
+            if okStaged {
+                if raceSelection(
+                    tokens: 4, label: "mtp fuse inputs T=4 fused-staged vs split",
+                    altSel: Selection(single: .none, multi: .fusedStaged),
+                    baseSel: Selection(single: .none, multi: .split))
+                {
+                    t4Best = .fusedStaged
+                }
+            }
+            if raceSelection(
+                tokens: 4, label: "mtp fuse inputs T=4",
+                altSel: Selection(single: .none, multi: t4Best), baseSel: nil)
+            {
+                multiChoice = t4Best
+            }
+
             lock.withLock {
-                verifiedModules[id] = Selection(single: useSingle, multi: useMulti)
+                verifiedModules[id] = Selection(single: singleChoice, multi: multiChoice)
             }
         }
         FileHandle.standardError.write(
             Data(
-                "[qwen4-mtp-fuse-inputs] load-time self-check: \(ok ? "ok (single=\(useSingle), multi=\(useMulti))" : "mismatched (off)")\n"
+                "[qwen4-mtp-fuse-inputs] load-time self-check: \(okBase ? "ok (single=\(singleChoice), multi=\(multiChoice), staged=\(okStaged))" : "mismatched (off)")\n"
                     .utf8))
-        return ok
+        return okBase
     }
 
     private static let normsKernel = MLXFast.metalKernel(
+        name: "qwen4_mtp_fuse_norms_vec",
+        inputNames: ["e", "h", "we", "wh", "eps", "count"],
+        outputNames: ["ne", "nh"],
+        source: """
+            static_assert(alignof(packed_ushort4) == 2, "unaligned bf16 view");
+            constexpr int N_READS = 4;
+            threadgroup float partials[32];
+            const uint lane = thread_index_in_simdgroup;
+            const uint v = simdgroup_index_in_threadgroup;
+            const uint z = threadgroup_position_in_grid.z;
+            const uint total = uint(count[0]);
+            const int t = int(v) * 32 + int(lane);
+
+            if (z < total) {
+              // 8,192-wide hidden RMSNorm (TG = 1024, NS = 32, BLOCKS = 2).
+              constexpr int D = 8192;
+              constexpr int TG = 1024;
+              constexpr int BLOCKS = 2;
+              const device packed_ushort4* x_row = (const device packed_ushort4*)(h + size_t(z) * D);
+              const device packed_ushort4* wh4 = (const device packed_ushort4*)wh;
+              device packed_ushort4* y_row = (device packed_ushort4*)(nh + size_t(z) * D);
+              float vals[BLOCKS * N_READS];
+              float tot = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  const int idx4 = blk * TG + t;
+                  const ushort4 raw = ushort4(x_row[idx4]);
+                  const vec<T, 4> xv4 = as_type<vec<T, 4>>(raw);
+                  for (int i = 0; i < N_READS; ++i) {
+                    const float xv = static_cast<float>(xv4[i]);
+                    vals[blk * N_READS + i] = xv;
+                    tot = (xv * xv) + tot;
+                  }
+                }
+                tot = 0.0f + tot;
+              }
+              const float part = simd_sum(tot);
+              if (lane == 0) { partials[v] = part; }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              const float sum = simd_sum(partials[lane]);
+              float inv;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                inv = metal::precise::rsqrt(sum * (1.0f / float(D)) + eps[0]);
+              }
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  const int idx4 = blk * TG + t;
+                  const vec<T, 4> w4 = as_type<vec<T, 4>>(ushort4(wh4[idx4]));
+                  vec<T, 4> out4;
+                  for (int i = 0; i < N_READS; ++i) {
+                    const float sc = 1.0f + static_cast<float>(w4[i]);
+                    out4[i] = static_cast<T>((vals[blk * N_READS + i] * inv) * sc);
+                  }
+                  y_row[idx4] = packed_ushort4(as_type<ushort4>(out4));
+                }
+              }
+            } else {
+              // 2,048-wide embedding RMSNorm (active TG = 512, NS = 16, BLOCKS = 1).
+              constexpr int D = 2048;
+              constexpr int NS = 16;
+              const uint row = z - total;
+              float vals[N_READS];
+              float tot = 0.0f;
+              if (v < uint(NS)) {
+                const device packed_ushort4* x_row = (const device packed_ushort4*)(e + size_t(row) * D);
+                const ushort4 raw = ushort4(x_row[t]);
+                const vec<T, 4> xv4 = as_type<vec<T, 4>>(raw);
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int i = 0; i < N_READS; ++i) {
+                    const float xv = static_cast<float>(xv4[i]);
+                    vals[i] = xv;
+                    tot = (xv * xv) + tot;
+                  }
+                  tot = 0.0f + tot;
+                }
+                const float part = simd_sum(tot);
+                if (lane == 0) { partials[v] = part; }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (v < uint(NS)) {
+                const device packed_ushort4* we4 = (const device packed_ushort4*)we;
+                device packed_ushort4* y_row = (device packed_ushort4*)(ne + size_t(row) * D);
+                const float sum = simd_sum(int(lane) < NS ? partials[lane] : 0.0f);
+                float inv;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  inv = metal::precise::rsqrt(sum * (1.0f / float(D)) + eps[0]);
+                }
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  const vec<T, 4> w4 = as_type<vec<T, 4>>(ushort4(we4[t]));
+                  vec<T, 4> out4;
+                  for (int i = 0; i < N_READS; ++i) {
+                    const float sc = 1.0f + static_cast<float>(w4[i]);
+                    out4[i] = static_cast<T>((vals[i] * inv) * sc);
+                  }
+                  y_row[t] = packed_ushort4(as_type<ushort4>(out4));
+                }
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static let normsScalarKernel = MLXFast.metalKernel(
         name: "qwen4_mtp_fuse_norms",
         inputNames: ["e", "h", "we", "wh", "eps", "count"],
         outputNames: ["ne", "nh"],
@@ -492,5 +695,152 @@ enum Qwen4ExpMTPFuseInputs {
             }
             """,
         header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader,
+        ensureRowContiguous: true)
+
+    private static let fcStagedKernel = MLXFast.metalKernel(
+        name: "qwen4_mtp_fuse_fc_staged",
+        inputNames: ["ne", "nh", "we", "se", "be", "wh", "sh", "bh", "tokens"],
+        outputNames: ["y"],
+        source: """
+            constexpr int VPT = 8;
+            constexpr int BLOCK = VPT * 32;
+            constexpr int SCALE_STEP = GS / VPT;
+            constexpr int R = ROWS;
+            static_assert(R == 2, "fcStagedKernel assumes R == 2");
+            constexpr int BN = 8 * R;
+            const uint n_tile = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const int out_row = int(n_tile) * BN + int(sg) * R;
+            if (out_row >= N_SIZE) { return; }
+
+            // Stage ne and 4x nh into TG memory (3.1 KB for T=1, 12.5 KB for T=4 < 16 KB).
+            threadgroup ushort tg_x[MAX_T][5][32][VPT];
+            threadgroup float tg_sum[MAX_T][5][32];
+
+            const int count = min(MAX_T, int(tokens[0]));
+            const int in_vec_size_w = K_SIZE;
+            const int in_vec_size_g = K_SIZE / GS;
+
+            const device uint8_t* wse = (const device uint8_t*)we
+                + out_row * in_vec_size_w + int(lane) * VPT;
+            auto sce = se + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            auto bse = be + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+
+            const device uint8_t* wsh = (const device uint8_t*)wh
+                + out_row * in_vec_size_w + int(lane) * VPT;
+            auto sch = sh + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+            auto bsh = bh + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+
+            const device T* xpe = ne + int(lane) * VPT;
+            const device T* xph = nh + int(lane) * VPT;
+
+            float res_e[MAX_T][R];
+            float res_h[MAX_T][4][R];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < MAX_T; ++t) {
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                res_e[t][row] = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 4; ++s) {
+                  res_h[t][s][row] = 0.0f;
+                }
+              }
+            }
+
+            for (int k = 0; k < K_SIZE; k += BLOCK) {
+              if (sg < 5u) {
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < MAX_T; ++t) {
+                  if (MAX_T == 1 || t < count) {
+                    const device T* src = (sg == 0u)
+                        ? (xpe + t * K_SIZE)
+                        : (xph + (t * 4 + int(sg - 1u)) * K_SIZE);
+                    float xt_tmp[VPT];
+                    tg_sum[t][sg][lane] = qmv_load_vector<T, VPT, 8>(src, xt_tmp);
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < VPT; ++i) {
+                      tg_x[t][sg][lane][i] = as_type<ushort>(src[i]);
+                    }
+                  }
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                float wfe[VPT];
+                qmv_unpack_h<VPT, 8>(wse + row * in_vec_size_w, wfe);
+                const float se_v = float(sce[row * in_vec_size_g]);
+                const float be_v = float(bse[row * in_vec_size_g]);
+
+                float wfh[VPT];
+                qmv_unpack_h<VPT, 8>(wsh + row * in_vec_size_w, wfh);
+                const float sh_v = float(sch[row * in_vec_size_g]);
+                const float bh_v = float(bsh[row * in_vec_size_g]);
+
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < MAX_T; ++t) {
+                  if (MAX_T == 1 || t < count) {
+                    float xve[VPT];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < VPT; ++i) {
+                      xve[i] = float(as_type<T>(tg_x[t][0][lane][i]));
+                    }
+                    res_e[t][row] += qmv_qdot_unpacked<VPT, 8>(
+                        wfe, xve, se_v, be_v, tg_sum[t][0][lane]);
+                    _Pragma("clang loop unroll(full)")
+                    for (int s = 0; s < 4; ++s) {
+                      float xvh[VPT];
+                      _Pragma("clang loop unroll(full)")
+                      for (int i = 0; i < VPT; ++i) {
+                        xvh[i] = float(as_type<T>(tg_x[t][1 + s][lane][i]));
+                      }
+                      res_h[t][s][row] += qmv_qdot_unpacked<VPT, 8>(
+                          wfh, xvh, sh_v, bh_v, tg_sum[t][1 + s][lane]);
+                    }
+                  }
+                }
+              }
+
+              wse += BLOCK;
+              sce += BLOCK / GS;
+              bse += BLOCK / GS;
+              wsh += BLOCK;
+              sch += BLOCK / GS;
+              bsh += BLOCK / GS;
+              xpe += BLOCK;
+              xph += BLOCK;
+              if (k + BLOCK < K_SIZE) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+            }
+
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < MAX_T; ++t) {
+              if (MAX_T > 1 && t >= count) { break; }
+              float flat[16];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 16; ++i) flat[i] = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int row = 0; row < R; ++row) {
+                flat[row] = res_e[t][row];
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 4; ++s) {
+                  flat[4 + s * R + row] = res_h[t][s][row];
+                }
+              }
+              const float mine = qwen4_lane_sum<16>(flat, lane);
+              const T pe_row = T(simd_shuffle(mine, ushort(lane & 1u)));
+              if (lane >= 4u && lane < uint(4 + 4 * R)) {
+                const uint idx = lane - 4u;
+                const uint row = idx % uint(R);
+                const uint s = idx / uint(R);
+                y[(size_t(t) * 4 + size_t(s)) * N_SIZE + uint(out_row) + row] = pe_row + T(mine);
+              }
+            }
+            """,
+        header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader + Qwen4ExpLaneSums.header,
         ensureRowContiguous: true)
 }

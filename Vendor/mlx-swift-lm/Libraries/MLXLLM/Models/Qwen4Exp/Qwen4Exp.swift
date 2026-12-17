@@ -3355,6 +3355,23 @@ final class Qwen4ExpTextModelInner: Module {
         && Qwen4ExpDecodeProfile.dumpDirectory == nil && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         && Qwen4ExpStageRepeat.spec == nil
 
+    /// Kill switch (`DARKBLOOM_QWEN4_LAYER_ASYNC_COALESCE_PLE=0`): folds PLE
+    /// early-state `asyncEval` roots into `layerSubmission.submit` instead of
+    /// issuing a second `asyncEval` per PLE layer in the copy prefix.
+    private static let coalescePLEStates: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAYER_ASYNC_COALESCE_PLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Kill switch (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HC_MLP=0`): pairs both lead
+    /// windows' `mlp_hc` norm+down+inject and up-mix via `Qwen4ExpHCWindow.Pair`.
+    private static let pairLeadHCMlpEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HC_MLP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     let configuration: Qwen4ExpTextConfiguration
     /// `Qwen4ExpCPUPreramp` (`DARKBLOOM_QWEN4_CPU_PRERAMP`, off: nil): a helper
     /// core kept busy around the engine's idle gaps; the forward only reports
@@ -3799,21 +3816,39 @@ final class Qwen4ExpTextModelInner: Module {
                     if let active, active.alive, case .pending(let next, _, _) = active.residual {
                         pairedBranch = next
                     }
-                    Qwen4ExpDecodeProfile.timed("submit") {
-                        layerSubmission.submit(branch, paired: pairedBranch)
-                    }
                     // The next window's early layers start from this one's states.
-                    if verifyLayers > 0, layer.hasPLE, recurrentState.count == 1,
-                        cbv2AttendsEarly, Qwen4ExpCopyPrefix.earlyStates,
-                        modelLayerIndex < Qwen4ExpCopyPrefix.layerCount,
-                        let states = recurrentState[0].replayStageArrays(
+                    let earlyStateRoots: [MLXArray] =
+                        verifyLayers > 0 && layer.hasPLE && recurrentState.count == 1
+                            && cbv2AttendsEarly && Qwen4ExpCopyPrefix.earlyStates
+                            && modelLayerIndex < Qwen4ExpCopyPrefix.layerCount
+                        ? (recurrentState[0].replayStageArrays(
                             modelLayerIndex: Qwen4ExpNGramGeometry.recurrentLayerIndex(
-                                modelLayerIndex))
-                    {
-                        // The window's final evaluation holds these roots as well.
-                        try? withError { fault in
-                            asyncEval(states)
-                            try fault.check()
+                                modelLayerIndex)) ?? [])
+                        : []
+                    if Self.coalescePLEStates && !earlyStateRoots.isEmpty {
+                        var submitted = false
+                        Qwen4ExpDecodeProfile.timed("submit") {
+                            submitted = layerSubmission.submit(
+                                branch, paired: pairedBranch, extraRoots: earlyStateRoots)
+                        }
+                        if !submitted {
+                            // Layer coalescing deferred this boundary; evaluate early PLE
+                            // states independently so the next prefix is never blocked.
+                            try? withError { fault in
+                                asyncEval(earlyStateRoots)
+                                try fault.check()
+                            }
+                        }
+                    } else {
+                        Qwen4ExpDecodeProfile.timed("submit") {
+                            layerSubmission.submit(branch, paired: pairedBranch)
+                        }
+                        if !earlyStateRoots.isEmpty {
+                            // The window's final evaluation holds these roots as well.
+                            try? withError { fault in
+                                asyncEval(earlyStateRoots)
+                                try fault.check()
+                            }
                         }
                     }
                 } else if earlyPromptLayers > modelLayerIndex,
@@ -4479,6 +4514,9 @@ final class Qwen4ExpTextModelInner: Module {
         holdAt: (layer: Int, root: MLXArray)? = nil
     ) -> Bool {
         var submits = true
+        let submitStride = Qwen4ExpCopyPrefix.pairLeadSubmitStride
+        var unsubmittedStates: [Int] = []
+        unsubmittedStates.reserveCapacity(8)
         var firstIds = firstIds
         var secondIds = secondIds
         return SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
@@ -4580,6 +4618,9 @@ final class Qwen4ExpTextModelInner: Module {
                 let held =
                     Qwen4ExpPairExperts.isServed
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
+                let holds =
+                    Self.pairLeadHCMlpEnabled && held != nil && Qwen4ExpHCWindow.pairsMLP
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
@@ -4588,7 +4629,7 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first, pleHidden: pleHidden?.0)
+                        expertsInput: held?.first, mixerHold: holds?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
                     if let first = viewA, !shared {
                         // The second window's view opens after the first's write.
@@ -4603,11 +4644,24 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second, pleHidden: pleHidden?.1)
+                        expertsInput: held?.second, mixerHold: holds?.second, pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
                     return true
                 }
                 guard seeded else { return false }
+                if let held, let holds {
+                    let mixed = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+                        layer.pairedMLPMixers(holds.first, holds.second)
+                    }
+                    if let first = mixed.first {
+                        held.first.rows = first.rows
+                        a = first.residual
+                    }
+                    if let second = mixed.second {
+                        held.second.rows = second.rows
+                        b = second.residual
+                    }
+                }
                 if let held {
                     guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
                     let out = layer.pairedBranches(rowsA, rowsB)
@@ -4615,13 +4669,23 @@ final class Qwen4ExpTextModelInner: Module {
                     a = a.replacingBranch(out.0)
                     b = b.replacingBranch(branchB)
                 }
-                if submits, i + 1 < range.upperBound, case .pending(let branchA, _, _) = a,
+                if !states.isEmpty {
+                    unsubmittedStates.append(contentsOf: states)
+                }
+                let shouldSubmit =
+                    submitStride <= 1
+                    || ((i - range.lowerBound + 1) % submitStride == 0)
+                    || (holdAt != nil && i + 1 == holdAt!.layer)
+                    || !layer.isLinear
+                if submits, shouldSubmit, i + 1 < range.upperBound,
+                    case .pending(let branchA, _, _) = a,
                     case .pending(let branchB, _, _) = b,
-                    let statesA = states.isEmpty
-                        ? [] : firstState.detachedStagedEvaluationRoots(for: states),
-                    let statesB = states.isEmpty
-                        ? [] : secondState.detachedStagedEvaluationRoots(for: states)
+                    let statesA = unsubmittedStates.isEmpty
+                        ? [] : firstState.detachedStagedEvaluationRoots(for: unsubmittedStates),
+                    let statesB = unsubmittedStates.isEmpty
+                        ? [] : secondState.detachedStagedEvaluationRoots(for: unsubmittedStates)
                 {
+                    unsubmittedStates.removeAll(keepingCapacity: true)
                     do {
                         try withError { fault in
                             asyncEval(
@@ -5530,6 +5594,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             return
         }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        if configuration.modelType.hasPrefix("qwen4_moe"), attention.kvHeads > 0 {
+            let gqa = attention.attentionHeads / attention.kvHeads
+            Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
+            Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -6512,6 +6581,15 @@ enum Qwen4ExpCopyPrefix {
 
     /// The deepest pair lead: it never reaches the paired window's last layers.
     static let maximumPairLead = 30
+
+    /// Coalesced `asyncEval` stride across `runPairLead` layers (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_STRIDE`,
+    /// default 2; 1 keeps per-layer submissions).
+    static let pairLeadSubmitStride: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let parsed = Int(raw)
+        else { return 2 }
+        return max(1, parsed)
+    }()
 
     /// The last n layers of the pair lead start behind the result of the short
     /// round, in which the GPU otherwise waits for the host, and not beside that

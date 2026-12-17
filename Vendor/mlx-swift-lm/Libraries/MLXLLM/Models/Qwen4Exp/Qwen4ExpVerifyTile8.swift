@@ -593,6 +593,15 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// in the shared eight-row projections.
     private static let pairRowsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ROWS")
 
+    /// Issue all 4 weight/factor loads before unpacking in `fourRows` (`TC == 8`),
+    /// and race 2-simdgroup (`8` rows/TG) against 1-simdgroup (`4` rows/TG).
+    /// Kill: `DARKBLOOM_QWEN4_VERIFY_TILE8_PAIR_RF=0`.
+    private static let pairRowsRFEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_PAIR_RF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// The eight-row launches with four output rows per SIMD group, where they
     /// give the bits of the qualified joined launch on every probe bank and
     /// are faster. `split` is replaced only where there was one.
@@ -604,14 +613,17 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return try? withError { fault -> (
             joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?
         )? in
-            func prepare(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
-                kernel.prepare(
+            func prepare(_ kernel: MLXFast.MLXFastKernel, twoSG: Bool = false)
+                -> MLXFast.MLXFastKernel.Launch
+            {
+                let sg = twoSG ? 2 : 1
+                let rowsPerTG = 4 * sg
+                return kernel.prepare(
                     template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
-                    grid: (32, 1, n / 4), threadGroup: (32, 1, 1),
+                    grid: (32, sg, n / rowsPerTG), threadGroup: (32, sg, 1),
                     outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
             }
-            let wide = prepare(fourRowKernel)
-            let wideSplit = split == nil ? nil : prepare(fourRowSplitKernel)
+            var best = (joined: prepare(fourRowKernel), split: split.map { _ in prepare(fourRowSplitKernel) })
             try fault.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             var inputs: [(a: MLXArray, b: MLXArray, both: MLXArray)] = []
@@ -629,15 +641,65 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 for q in banks {
                     guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
                     let want = joined([both, w, scales, biases])
-                    var got = wide([both, w, scales, biases])
-                    if let wideSplit { got += wideSplit([a, b, w, scales, biases]) }
+                    var got = best.joined([both, w, scales, biases])
+                    if let s = best.split { got += s([a, b, w, scales, biases]) }
                     try fault.check()
-                    guard want.count == 1, got.count == (wideSplit == nil ? 1 : 2) else { return nil }
+                    guard want.count == 1, got.count == (best.split == nil ? 1 : 2) else { return nil }
                     let words: MLXArray = want[0].view(dtype: .uint16)
                     let same = got.map { all($0.view(dtype: .uint16) .== words) }
                     try checkedEval(same)
                     try fault.check()
                     guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+            if pairRowsRFEnabled && n % 8 == 0 {
+                let candidates: [(label: String, jK: MLXFast.MLXFastKernel, sK: MLXFast.MLXFastKernel, twoSG: Bool)] = [
+                    ("rf", fourRowRFKernel, fourRowRFSplitKernel, false),
+                    ("rf 2sg", fourRowRF2Kernel, fourRowRF2SplitKernel, true),
+                ]
+                for c in candidates {
+                    let won = try? withError { candFault -> (
+                        joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?
+                    )? in
+                        let candJoined = prepare(c.jK, twoSG: c.twoSG)
+                        let candSplit = split == nil ? nil : prepare(c.sK, twoSG: c.twoSG)
+                        try candFault.check()
+                        for x in inputs {
+                            for q in banks {
+                                guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
+                                let want = best.joined([x.both, w, scales, biases])
+                                var got = candJoined([x.both, w, scales, biases])
+                                if let candSplit { got += candSplit([x.a, x.b, w, scales, biases]) }
+                                try candFault.check()
+                                guard want.count == 1, got.count == (candSplit == nil ? 1 : 2) else {
+                                    return nil
+                                }
+                                let words = want[0].view(dtype: .uint16)
+                                let same = got.map { all($0.view(dtype: .uint16) .== words) }
+                                try checkedEval(same)
+                                try candFault.check()
+                                guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                            }
+                        }
+                        let beats = try Qwen4ExpKernelChoice.preferAlternative(
+                            "8-bit pair K=\(k) N=\(n) four rows \(c.label)", outputs: 1
+                        ) { alternative, i in
+                            guard let (w, scales, biases) = packed(banks[i % banks.count], k: k, n: n)
+                            else { return [] }
+                            let x = inputs[i % inputs.count]
+                            let y: [MLXArray]
+                            if let bSplit = best.split, let cSplit = candSplit {
+                                y = (alternative ? cSplit : bSplit)([x.a, x.b, w, scales, biases])
+                            } else {
+                                y = (alternative ? candJoined : best.joined)([x.both, w, scales, biases])
+                            }
+                            try candFault.check()
+                            return y
+                        }
+                        try candFault.check()
+                        return beats ? (candJoined, candSplit) : nil
+                    }
+                    if let winner = won ?? nil { best = winner }
                 }
             }
             let faster = try Qwen4ExpKernelChoice.preferAlternative(
@@ -647,15 +709,15 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 else { return [] }
                 let x = inputs[i % inputs.count]
                 let y: [MLXArray]
-                if let split, let wideSplit {
+                if let split, let wideSplit = best.split {
                     y = (alternative ? wideSplit : split)([x.a, x.b, w, scales, biases])
                 } else {
-                    y = (alternative ? wide : joined)([x.both, w, scales, biases])
+                    y = (alternative ? best.joined : joined)([x.both, w, scales, biases])
                 }
                 try fault.check()
                 return y
             }
-            return faster ? (wide, wideSplit) : nil
+            return faster ? best : nil
         }
     }
 
@@ -664,25 +726,53 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     private static let fourRowSplitKernel = fourRows(
         name: "qwen4_verify_q8_pair_rows4_split", inputs: ["x", "x2"],
         token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE")
+    private static let fourRowRFKernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4_rf", inputs: ["x"], token: "x + t * K_SIZE",
+        readsFirst: true, twoSG: false)
+    private static let fourRowRFSplitKernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4_rf_split", inputs: ["x", "x2"],
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE",
+        readsFirst: true, twoSG: false)
+    private static let fourRowRF2Kernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4_rf_2sg", inputs: ["x"], token: "x + t * K_SIZE",
+        readsFirst: true, twoSG: true)
+    private static let fourRowRF2SplitKernel = fourRows(
+        name: "qwen4_verify_q8_pair_rows4_rf_2sg_split", inputs: ["x", "x2"],
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE",
+        readsFirst: true, twoSG: true)
 
     /// `source` for eight tokens with four output rows in one SIMD group. Eight
     /// rows of activations make these launches arithmetic bound: each token's
     /// loads and its running sum now serve four output rows, not two. Every
     /// product, sum and reduction keeps its order.
     private static func fourRows(
-        name: String, inputs: [String], token: String
+        name: String, inputs: [String], token: String,
+        readsFirst: Bool = false, twoSG: Bool = false
     ) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-            name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
-            source: """
-                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                              "packed loads need only scalar alignment");
-                static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0 && TC == 8, "whole tiles only");
-                const uint lane = thread_index_in_simdgroup;
-                const uint row = threadgroup_position_in_grid.z * 4;
-                float result[TC][4] = {};
-                for (uint k = 0; k < K_SIZE; k += 256) {
-                  const uint col = k + lane * 8;
+        let rowExpr = twoSG
+            ? "(threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * 4"
+            : "threadgroup_position_in_grid.z * 4"
+        let weightBlock = readsFirst ? """
+                  uint2 pw[4];
+                  T sc_raw[4], bs_raw[4];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 4; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    sc_raw[r] = scales[gi];
+                    bs_raw[r] = biases[gi];
+                  }
+                  half4 lo[4], hi[4];
+                  float s[4], b[4];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 4; ++r) {
+                    lo[r] = half4(as_type<uchar4>(pw[r].x));
+                    hi[r] = half4(as_type<uchar4>(pw[r].y));
+                    s[r] = float(sc_raw[r]);
+                    b[r] = float(bs_raw[r]);
+                  }
+        """ : """
                   half4 lo[4], hi[4];
                   float s[4], b[4];
                   _Pragma("clang loop unroll(full)")
@@ -695,6 +785,19 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     s[r] = float(scales[gi]);
                     b[r] = float(biases[gi]);
                   }
+        """
+        return MLXFast.metalKernel(
+            name: name, inputNames: inputs + ["w", "scales", "biases"], outputNames: ["y"],
+            source: """
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 256 == 0 && N_SIZE % \(twoSG ? 8 : 4) == 0 && TC == 8, "whole tiles only");
+                const uint lane = thread_index_in_simdgroup;
+                const uint row = \(rowExpr);
+                float result[TC][4] = {};
+                for (uint k = 0; k < K_SIZE; k += 256) {
+                  const uint col = k + lane * 8;
+                \(weightBlock)
                   _Pragma("clang loop unroll(full)")
                   for (int t = 0; t < TC; ++t) {
                     const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
