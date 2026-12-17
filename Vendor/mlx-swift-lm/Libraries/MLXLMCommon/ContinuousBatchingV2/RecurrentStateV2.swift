@@ -967,6 +967,9 @@ public final class CBv2RecurrentStateEvaluation {
                 "compact replay position count changed mid-transaction "
                     + "(\(width) -> \(positions))")
         }
+        if stagedPrefixReplay.isEmpty {
+            stagedPrefixReplay.reserveCapacity(requiredLayers.count)
+        }
         stagedPrefixReplay[modelLayerIndex] = try CBv2RecurrentPrefixReplayStage(
             positions: positions,
             finalConv: finalConv,

@@ -122,6 +122,14 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // The plane head (V3) against the full 6-bit head: the candidate won all 117 of
+        // 117 M5 Max loads (ratios 0.73 to 0.84, research5/load-choices.md), so no trial
+        // decides it at load. The comparison of winners and flags against the full head
+        // still comes first, and a width that fails it keeps the full head. Drop with
+        // `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS=0`.
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,

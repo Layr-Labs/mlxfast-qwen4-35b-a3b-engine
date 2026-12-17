@@ -51,22 +51,31 @@ struct Qwen4ExpExpertTail {
 
     private var validBanks: Bool {
         shared.bits == 8 && shared.groupSize == 128 && routed.bits == 4 && routed.groupSize == 64
-            && shared.weight.dtype == .uint32 && shared.weight.shape == [2048, 128]
-            && shared.scales.dtype == .bfloat16 && shared.biases.dtype == .bfloat16
-            && shared.scales.shape == [2048, 4] && shared.biases.shape == shared.scales.shape
-            && routed.weight.dtype == .uint32 && routed.weight.shape == [256, 2048, 64]
-            && routed.scales.dtype == .bfloat16 && routed.biases.dtype == .bfloat16
-            && routed.scales.shape == [256, 2048, 8] && routed.biases.shape == routed.scales.shape
+            && shared.weight.dtype == .uint32 && shared.weight.ndim == 2
+            && shared.weight.shape2 == (2048, 128)
+            && shared.scales.dtype == .bfloat16 && shared.scales.ndim == 2
+            && shared.scales.shape2 == (2048, 4)
+            && shared.biases.dtype == .bfloat16 && shared.biases.ndim == 2
+            && shared.biases.shape2 == (2048, 4)
+            && routed.weight.dtype == .uint32 && routed.weight.ndim == 3
+            && routed.weight.shape3 == (256, 2048, 64)
+            && routed.scales.dtype == .bfloat16 && routed.scales.ndim == 3
+            && routed.scales.shape3 == (256, 2048, 8)
+            && routed.biases.dtype == .bfloat16 && routed.biases.ndim == 3
+            && routed.biases.shape3 == (256, 2048, 8)
     }
 
     func apply(_ xs: MLXArray, front: Qwen4ExpExpertFront.Output) -> MLXArray? {
         guard (2 ... 4).contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
             Self.allowed, plan.stream == .default,
-            validBanks, xs.dtype == .bfloat16, xs.shape == [1, rows, 512],
-            front.routed.dtype == .bfloat16, front.routed.shape == [rows * 8, 512],
-            front.ids.dtype == .uint32, front.ids.shape == [rows, 8],
-            front.scores.dtype == .bfloat16, front.scores.shape == [rows, 8],
-            front.gateLogit.dtype == .bfloat16, front.gateLogit.shape == [1, rows, 1]
+            validBanks, xs.dtype == .bfloat16, xs.ndim == 3, xs.shape3 == (1, rows, 512),
+            front.routed.dtype == .bfloat16, front.routed.ndim == 2,
+            front.routed.shape2 == (rows * 8, 512),
+            front.ids.dtype == .uint32, front.ids.ndim == 2, front.ids.shape2 == (rows, 8),
+            front.scores.dtype == .bfloat16, front.scores.ndim == 2,
+            front.scores.shape2 == (rows, 8),
+            front.gateLogit.dtype == .bfloat16, front.gateLogit.ndim == 3,
+            front.gateLogit.shape3 == (1, rows, 1)
         else { return nil }
         return run(plan, xs, front.routed, front.ids, front.scores, front.gateLogit)
     }
