@@ -1234,7 +1234,13 @@ package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
 
 /// Opaque handle holding pre-computed leading pure-DeltaNet layers (e.g.
 /// layers 0..1) of a predicted next long-match copy verify window.
+
+extension CBv2MTPSpeculativeVerifyPrefix {
+    package var isAdjacent: Bool { false }
+}
+
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
+    var isAdjacent: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1283,11 +1289,39 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         requestState: any CBv2MTPRequestState,
         hit: Bool
     )
+
+    /// Whether the round in construction may carry a paired next window.
+    func copyPairAllowed(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// Whether the next round may pair if the round in flight is accepted in
+    /// full; the ordinary early start is then left out for it.
+    func copyPairExpectedNext(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// A paired next window was dropped, abandoned or not built.
+    func recordCopyPairDropped(requestState: any CBv2MTPRequestState)
+}
+
+extension CBv2MTPCopyPrefixPredicting {
+    package func copyPairAllowed(requestState: any CBv2MTPRequestState) -> Bool { true }
+    package func copyPairExpectedNext(requestState: any CBv2MTPRequestState) -> Bool { false }
+    package func recordCopyPairDropped(requestState: any CBv2MTPRequestState) {}
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into
 /// the target's captured verify forward for strict bit-exact adoption checks.
 package enum CBv2MTPCopyPrefixScope {
+    /// Lives only during one synchronous graph build. Publish the detached
+    /// prefix to the engine only once the graph has been submitted successfully.
+    package final class Adjacent: @unchecked Sendable {
+        package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        package var started = false
+        package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+        package var views: [PagedLayerCache] = []
+        package var extraRoots: [MLXArray] = []
+    }
+
+    @TaskLocal package static var adjacent: Adjacent?
+
     package final class Adoption: @unchecked Sendable {
         package let prefix: any CBv2MTPSpeculativeVerifyPrefix
         package let actualTokens: [Int]

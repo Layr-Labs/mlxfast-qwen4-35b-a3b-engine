@@ -309,6 +309,29 @@ extension PagedKVPool {
         if !fills.isEmpty { asyncEval(fills) }
     }
 
+    /// Encode the lazy stepper prefill at the pool's first row bind instead of
+    /// at `makeSequenceState`. A harness that begins a new stepper before it
+    /// drops the old one (BenchWorker `beginStepper`: `begin()`, then the
+    /// assignment that releases the previous stepper) otherwise allocates the
+    /// new segment while the old one is still live, so it can never come from
+    /// the allocator's buffer cache and pays a fresh mmap + page faults (or a
+    /// new Metal buffer) on the CPU before the window's graph. Bound at the
+    /// forward, the old stepper's same-shape segment is already back in the
+    /// cache. The same zeros, shapes, grant checks and growth path; only when
+    /// the fill is encoded moves (still before the first page).
+    /// Kill: `DARKBLOOM_CBV2_STEPPER_SEGMENT_DEFER=0`.
+    static let deferLazyStepperPrefill: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_SEGMENT_DEFER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    func flushLazyStepperPrefill() {
+        guard lazyStepperPrefillPending else { return }
+        lazyStepperPrefillPending = false
+        prefillLazyStepperSegments()
+    }
+
     /// Materialize one segment chunk on demand for a standalone stepper pool
     /// whose reservation already passed `reserveSegments`.
     func materializeLazyStepperSegment(for key: PagedKVGroupKey) throws {

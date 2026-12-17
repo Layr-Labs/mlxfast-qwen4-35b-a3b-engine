@@ -81,8 +81,14 @@ extension EngineLoopV2 {
             }
 
             let graphStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-            let graph = try CBv2NativePagedMTPWork.withConstruction(pagedMTPWork) {
-                try mtpBuildRoundGraph(work, driver: mtp, launchNanos: wallStartedNanos)
+            let adjacent = CBv2MTPCopyPrefixScope.Adjacent()
+            // A consumed prefix (including a miss) leaves the next round free
+            // to pair again. Untouched models retain their normal prefetch.
+            let consumingPair = pendingMTPCopyPrefix?.isAdjacent == true
+            let graph = try CBv2MTPCopyPrefixScope.$adjacent.withValue(adjacent) {
+                try CBv2NativePagedMTPWork.withConstruction(pagedMTPWork) {
+                    try mtpBuildRoundGraph(work, driver: mtp, launchNanos: wallStartedNanos)
+                }
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
@@ -133,11 +139,19 @@ extension EngineLoopV2 {
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.
             let historicalRoots = try prepareHistoricalCheckpoints(step)
-            let evaluationTargets =
+            var evaluationTargets =
                 graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
+            var owners: [AnyObject] = [step]
+            if adjacent.started {
+                owners.append(adjacent)
+                evaluationTargets.append(contentsOf: adjacent.extraRoots)
+                if let prefix = adjacent.prefix {
+                    evaluationTargets.append(contentsOf: prefix.evaluationRoots)
+                }
+            }
             retainNativeWork(
                 evaluationTargets,
-                owners: [step]
+                owners: owners
                     + graph.committedObservationRows.map { $0.assistantState as AnyObject }
                     + (graph.verify?.rows.compactMap { $0.assistantState.map { $0 as AnyObject } }
                         ?? []))
@@ -160,6 +174,24 @@ extension EngineLoopV2 {
             step.nativeRootIDs = nativeShutdownState?.rootIDs(since: nativeMark) ?? []
             if graph.verify == nil {
                 pendingMTPCopyPrefix = nil
+            } else if let prefix = adjacent.prefix, let prediction = adjacent.prediction,
+                let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
+                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
+                prefix.requestID == prediction.id, prefix.expectedTokens == prediction.tokens,
+                prefix.expectedPosition == prediction.position,
+                let kvState = kvStates[prediction.id],
+                Self.positionOffset(kvState) == prediction.position
+            {
+                pendingMTPCopyPrefix = prefix
+            } else if adjacent.prediction != nil, let verify = graph.verify,
+                verify.rows.count == 1, let pairState = verify.rows[0].assistantState,
+                let pairPredictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
+            {
+                // A pair was asked for and none was published (not built,
+                // abandoned, or a check above failed): the request returns to
+                // the ordinary early start, from this round on.
+                pairPredictor.recordCopyPairDropped(requestState: pairState)
             }
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
@@ -214,6 +246,7 @@ extension EngineLoopV2 {
             // flight, through views that leave every row cursor where it is.
             // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
+                !adjacent.started, !consumingPair,
                 verify.constraintLogits == nil, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,
@@ -237,6 +270,10 @@ extension EngineLoopV2 {
                     requestState: assistantState, depth: verify.k),
                 nextTokens.count == 1 + verify.k,
                 !record.request.stopTokens.contains(nextTokens[0]),
+                // Asked last, only where an early start would be launched: the
+                // next round is to carry a paired window, which starts at
+                // layer 0 and so cannot consume one.
+                !predictor.copyPairExpectedNext(requestState: assistantState),
                 let kvState = kvStates[verify.rows[0].id],
                 let recurrentState = recurrentStates[verify.rows[0].id],
                 let stateIndices = Optional(targetProvider.cbv2MTPCopyPrefixStateIndices),
