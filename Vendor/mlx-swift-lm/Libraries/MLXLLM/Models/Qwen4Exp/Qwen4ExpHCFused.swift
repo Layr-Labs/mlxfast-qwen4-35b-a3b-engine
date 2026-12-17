@@ -3036,6 +3036,38 @@ private let windowProjectionHeader =
     ? Qwen4ExpHCWindowHoist.source(windowProjectionStockHeader) ?? windowProjectionStockHeader
     : windowProjectionStockHeader
 
+// Two down rows and up to two tokens per group. Adjacent groups use
+// the same weight rows. Stage at most 4 * (32 - 4 + 1) down or
+// 2 * (64 - 8 + 1) inject terms per lane, with one barrier in either case.
+private let compactProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint tiles = TOKENS == 2 ? 1 : 2;
+    const uint first = 2 * (tg % tiles);
+    const uint group = tg / tiles;
+    const bool tail = TOKENS == 3 && first == 2;
+    threadgroup float partial[116 * 32];
+    if (group < 4) {
+        if (tail) {
+            hc_window_project<T, 1, 4, 1>(x + first * 8192, inject_w, inject_s, inject_b,
+                combined + first * 260, act, partial, group, sg, lane);
+        } else {
+            hc_window_project<T, 2, 4, 1>(x + first * 8192, inject_w, inject_s, inject_b,
+                combined + first * 260, act, partial, group, sg, lane);
+        }
+    } else {
+        const uint row = 2 * (group - 4);
+        if (tail) {
+            hc_window_project<T, 1, 8, 2>(x + first * 8192, down_w, down_s, down_b,
+                combined + first * 260, act + first * 256, partial, row, sg, lane);
+        } else {
+            hc_window_project<T, 2, 8, 2>(x + first * 8192, down_w, down_s, down_b,
+                combined + first * 260, act + first * 256, partial, row, sg, lane);
+        }
+    }
+    """
+
 /// Only target verification may use a measured projection. The model retains
 /// prepared launches for its device, never checkpoint tensors or probe inputs.
 final class Qwen4ExpHCWindow: @unchecked Sendable {
@@ -3119,12 +3151,94 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         header: qwen4HCActHeader + windowProjectionHeader,
         ensureRowContiguous: true)
 
+    // Restrict the rewrite to geometry. Keep the hoisted loads, lane dot,
+    // ordered K additions, final simd_sum and BF16 activation shared.
+    private static let compactKernel: MLXFast.MLXFastKernel? = {
+        let step = "constexpr int step = blocks / 16;"
+        let bound = "W >= 2 && W <= 4 && R * pitch <= 62"
+        guard let hoisted = Qwen4ExpHCWindowHoist.source(windowProjectionStockHeader),
+            hoisted.components(separatedBy: step).count == 2,
+            hoisted.components(separatedBy: bound).count == 2
+        else { return nil }
+        let header = hoisted
+            .replacingOccurrences(of: step, with: "constexpr int step = blocks / 8;")
+            .replacingOccurrences(of: bound, with: "W >= 1 && W <= 4 && W * R * pitch <= 116")
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_window_projection_compact8",
+            inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+            outputNames: ["combined", "act"], source: compactProjectionSource,
+            header: qwen4HCActHeader + header, ensureRowContiguous: true, mathMode: .safe)
+    }()
+
+    // Run only for an already checked, selected window. A failed trial must
+    // leave the original prepared launches available on the first request.
+    private static func tuneCompact(_ base: Window, _ samples: [[MLXArray]]) -> Window {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_COMPACT8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !["0", "false", "no", "off"].contains(raw ?? ""),
+            Qwen4ExpHCWindowHoist.enabled, samples.count == 3,
+            samples.allSatisfy({ $0.count == 12 })
+        else { return base }
+        let width = base.tokens
+        let shapes = [[1, width, 8192], [1, width, 8192], [1, width, 260], [1, width, 256]]
+        let winner = try? withError { fault -> Window? in
+            guard let kernel = compactKernel else { return nil }
+            let candidate = Window(
+                tokens: width, weightType: base.weightType, norm: base.norm,
+                project: kernel.prepare(
+                    template: [("T", DType.bfloat16), ("TOKENS", width)],
+                    grid: (256, width == 2 ? 132 : 264, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [shapes[2], shapes[3]], outputDTypes: [.bfloat16, .bfloat16]))
+            try fault.check()
+            // Materialize each specialization on three real banks before
+            // consulting even an explicit kernel-choice pin.
+            // Also exercise cancellation across K blocks with a wide range
+            // of magnitudes. Keep this fourth probe out of the timing set.
+            var stress = samples[0]
+            let values = (0 ..< width * 8192).map { i -> Float in
+                let magnitude = Float(1 << ((i / 2) % 17)) / 256
+                return i.isMultiple(of: 2) ? magnitude : -magnitude
+            }
+            stress[0] = MLXArray(values, shapes[0]).asType(.bfloat16)
+            try fault.check()
+            for inputs in samples + [stress] {
+                let ref = base(inputs)
+                let got = candidate(inputs)
+                try fault.check()
+                guard ref.count == 4, got.count == 4 else { return nil }
+                try checkedEval(ref, got)
+                for j in 0 ..< 4 {
+                    guard ref[j].shape == shapes[j], got[j].shape == shapes[j],
+                        ref[j].dtype == .bfloat16, got[j].dtype == .bfloat16
+                    else { return nil }
+                    let same = arrayEqual(ref[j].view(dtype: .uint16), got[j].view(dtype: .uint16))
+                    try fault.check()
+                    try checkedEval(same)
+                    guard same.item(Bool.self) else { return nil }
+                }
+            }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "HC compact8 2x2 rows=\(width)", outputs: 4, timeGraphConstruction: false
+            ) { alternative, i in
+                let result = (alternative ? candidate : base)(samples[i])
+                try fault.check()
+                return result
+            }
+            try fault.check()
+            return faster ? candidate : base
+        }
+        if let winner { return winner }
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-compact8] rows=\(width) check failed, kept window\n".utf8))
+        return base
+    }
+
     private static func choose(_ mixers: [Qwen4ExpGatedResidual], _ width: Int) -> Window? {
         try? withError { error -> Window? in
             let wt = mixers[0].hcNorm.weight.dtype
             let x = [1, width, 8192]
             let shapes = [x, x, [1, width, 260], [1, width, 256]]
-            let trial = Window(
+            var trial = Window(
                 tokens: width, weightType: wt,
                 norm: Qwen4ExpHCFused.normKernel.prepare(
                     template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
@@ -3184,6 +3298,10 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 let result = alternative ? trial(inputs) : reference(inputs)
                 try error.check()
                 return result
+            }
+            if faster {
+                try error.check()
+                trial = tuneCompact(trial, samples.map { $0.1 })
             }
             try error.check()
             guard faster else { return nil }

@@ -47,14 +47,25 @@ enum Qwen4ExpPrefillMoERegFast {
         log("off: \(reason)")
     }
 
+    nonisolated(unsafe) static var gateUpEarlyXSelected = false
+    nonisolated(unsafe) static var wideTokensSelected = false
+    private static let gateUpEarlyXEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_REG_FAST_GATEUP_EX")
+    private static let wideTokensEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_REG_FAST_1024")
+
     /// Whether a window of `tokens` tokens takes the fast kernel.
     static func applies(tokens: Int) -> Bool {
         guard prepareOverride ?? enabled, verified, Qwen4ExpPrefillMoENax.gemmEnabled else {
             return false
         }
         let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: tokens)
-        return schedule.tileRows == 64 && schedule.depthK == 128
+        if schedule.tileRows == 64 && schedule.depthK == 128
             && Qwen4ExpPrefillMoENax.registersServe(rows: tokens * 8)
+        {
+            return true
+        }
+        return wideTokensEnabled && wideTokensSelected && tokens <= 2048
     }
 
     /// Launches walk eight tiles per column block, ahead of the tile-major
@@ -206,7 +217,7 @@ enum Qwen4ExpPrefillMoERegFast {
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil
+        tileMajor major: Bool? = nil, earlyXOverride: Bool? = nil
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
@@ -216,7 +227,8 @@ enum Qwen4ExpPrefillMoERegFast {
             byTile
             ? (n / 64 * 32, sorted.maxTiles * 2, 1)
             : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
-        let project = swiGLU ? kernel! : downKernel ?? kernel!
+        let useEarlyX = earlyXOverride ?? (swiGLU ? (gateUpEarlyXEnabled && gateUpEarlyXSelected) : true)
+        let project = (useEarlyX ? downKernel : nil) ?? kernel!
         return project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
@@ -380,9 +392,104 @@ enum Qwen4ExpPrefillMoERegFast {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
         tileMajorVerified = ok && tileMajorOK
+        var gateUpExWon = false
+        var wide1024Won = false
+        if ok, gateUpEarlyXEnabled, downKernel != nil {
+            gateUpExWon = (try? withError { fault -> Bool in
+                let flat = MLXArray(route(512, hot: false))
+                func reference() -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray) {
+                    let order = argSort(flat)
+                    return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                }
+                guard let s32 = Qwen4ExpPrefillMoE.sort(flat: flat, tileRows: tileRows, reference: reference)
+                else { return false }
+                let probes = (0 ..< 3).map { _ in bf16([512, 2048]) }
+                for x in probes {
+                    let ref = launch(
+                        x: x, sorted: s32, rowMap: s32.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true,
+                        earlyXOverride: false)
+                    let cand = launch(
+                        x: x, sorted: s32, rowMap: s32.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true,
+                        earlyXOverride: true)
+                    try fault.check()
+                    try checkedEval(ref, cand)
+                    guard Qwen4ExpPrefillMoE.sameBits(ref, cand) else { return false }
+                }
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "pfmoe regfast gateup earlyx", outputs: 1
+                ) { alt, i in
+                    [launch(
+                        x: probes[i], sorted: s32, rowMap: s32.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true,
+                        earlyXOverride: alt)]
+                }
+            }) ?? false
+        }
+        gateUpEarlyXSelected = gateUpExWon
+        if ok, wideTokensEnabled {
+            wide1024Won = (try? withError { fault -> Bool in
+                let flat = MLXArray(route(1024, hot: false))
+                func reference() -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray) {
+                    let order = argSort(flat)
+                    return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                }
+                guard let s64 = Qwen4ExpPrefillMoE.sort(flat: flat, tileRows: 64, reference: reference),
+                    let s32 = Qwen4ExpPrefillMoE.sort(flat: flat, tileRows: tileRows, reference: reference)
+                else { return false }
+                let probes = (0 ..< 3).map { _ in bf16([1024, 2048]) }
+                for x in probes {
+                    let refG = Qwen4ExpPrefillMoENax.launch(
+                        x: x, sorted: s64, rowMap: s64.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true,
+                        schedule: Qwen4ExpPrefillMoENax.standard)
+                    let refD = Qwen4ExpPrefillMoENax.launch(
+                        x: refG, sorted: s64, rowMap: nil, weight: banks.down.weight,
+                        scales: banks.down.scales, biases: banks.down.biases, swiGLU: false,
+                        schedule: Qwen4ExpPrefillMoENax.standard)
+                    let candG = launch(
+                        x: x, sorted: s32, rowMap: s32.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true)
+                    let candD = launch(
+                        x: candG, sorted: s32, rowMap: nil, weight: banks.down.weight,
+                        scales: banks.down.scales, biases: banks.down.biases, swiGLU: false)
+                    try fault.check()
+                    try checkedEval(refG, refD, candG, candD)
+                    guard Qwen4ExpPrefillMoE.sameBits(refG, candG),
+                        Qwen4ExpPrefillMoE.sameBits(refD, candD)
+                    else { return false }
+                }
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "pfmoe regfast tokens=1024 vs bm64 staged", outputs: 2
+                ) { alt, i in
+                    let x = probes[i]
+                    if alt {
+                        let g = launch(
+                            x: x, sorted: s32, rowMap: s32.rowMap, weight: banks.gateUp.weight,
+                            scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true)
+                        let d = launch(
+                            x: g, sorted: s32, rowMap: nil, weight: banks.down.weight,
+                            scales: banks.down.scales, biases: banks.down.biases, swiGLU: false)
+                        return [g, d]
+                    }
+                    let g = Qwen4ExpPrefillMoENax.launch(
+                        x: x, sorted: s64, rowMap: s64.rowMap, weight: banks.gateUp.weight,
+                        scales: banks.gateUp.scales, biases: banks.gateUp.biases, swiGLU: true,
+                        schedule: Qwen4ExpPrefillMoENax.standard)
+                    let d = Qwen4ExpPrefillMoENax.launch(
+                        x: g, sorted: s64, rowMap: nil, weight: banks.down.weight,
+                        scales: banks.down.scales, biases: banks.down.biases, swiGLU: false,
+                        schedule: Qwen4ExpPrefillMoENax.standard)
+                    return [g, d]
+                }
+            }) ?? false
+        }
+        wideTokensSelected = wide1024Won
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
+                + "gateup-ex \(gateUpExWon ? "on" : "off"); tokens1024 \(wide1024Won ? "on" : "off"); "
                 + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)
                 + "; switch \(enabled ? "on" : "off")")
         return ok

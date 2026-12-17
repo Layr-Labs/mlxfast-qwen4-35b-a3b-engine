@@ -30,14 +30,29 @@ enum Qwen4ExpFinalHCFused {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    static let planCacheEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FINAL_HC_PLAN_CACHE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     private struct Entry {
         let downPtr: UnsafeMutableRawPointer?
         let upPtr: UnsafeMutableRawPointer?
         let zeroInject: QuantizedLinear
     }
 
+    private struct PlanKey: Hashable {
+        let mixer: ObjectIdentifier
+        let downPtr: UnsafeMutableRawPointer?
+        let upPtr: UnsafeMutableRawPointer?
+        let tokens: Int
+        let dtype: DType
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified: [ObjectIdentifier: Entry] = [:]
+    nonisolated(unsafe) private static var planCache: [PlanKey: Qwen4ExpHCFused.Plan] = [:]
 
     static func verifiedInject(for mixer: Qwen4ExpGatedResidual) -> QuantizedLinear? {
         guard enabledByEnvironment, !mixer.useCombine, mixer.blockInjectWeight == nil,
@@ -56,12 +71,38 @@ enum Qwen4ExpFinalHCFused {
     }
 
     static func apply(_ mixer: Qwen4ExpGatedResidual, _ hyperInput: MLXArray) -> MLXArray? {
-        guard let zeroInject = verifiedInject(for: mixer),
-            let plan = Qwen4ExpHCFused.plan(
+        guard let zeroInject = verifiedInject(for: mixer) else { return nil }
+        let plan: Qwen4ExpHCFused.Plan?
+        if planCacheEnabled, hyperInput.ndim == 3, hyperInput.dim(0) == 1,
+            let down = mixer.inputMixWeightDown as? QuantizedLinear,
+            let up = mixer.inputMixWeightUp as? QuantizedLinear
+        {
+            let key = PlanKey(
+                mixer: ObjectIdentifier(mixer), downPtr: down.weight.ctx.ctx,
+                upPtr: up.weight.ctx.ctx, tokens: hyperInput.dim(1), dtype: hyperInput.dtype)
+            if let cached = lock.withLock({ planCache[key] }) {
+                plan = cached
+            } else if let built = Qwen4ExpHCFused.plan(
                 hyper: hyperInput, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
                 injection: zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
                 hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
-                actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+                actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8)
+            {
+                lock.withLock {
+                    if planCache.count < 32 { planCache[key] = built }
+                }
+                plan = built
+            } else {
+                plan = nil
+            }
+        } else {
+            plan = Qwen4ExpHCFused.plan(
+                hyper: hyperInput, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                injection: zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+                hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
+                actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8)
+        }
+        guard let plan,
             let out = Qwen4ExpHCFused.apply(
                 plan, hyper: hyperInput, pending: nil, norm: mixer.hcNorm,
                 down: mixer.inputMixWeightDown, injection: zeroInject)
@@ -71,6 +112,8 @@ enum Qwen4ExpFinalHCFused {
 
     @discardableResult
     static func preCheck(_ mixer: Qwen4ExpGatedResidual) -> Bool {
+        Qwen4ExpIndexQueryKernel.preCheck(eps: mixer.hcNorm.eps)
+        Qwen4ExpGatheredQSA.preCheckPrefillTopK()
         guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
             !mixer.useCombine, mixer.blockInjectWeight == nil,
             let down = mixer.inputMixWeightDown as? QuantizedLinear,
