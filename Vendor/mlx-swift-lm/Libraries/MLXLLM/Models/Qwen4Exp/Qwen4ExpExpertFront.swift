@@ -42,14 +42,20 @@ struct Qwen4ExpExpertFront {
     nonisolated(unsafe) private static var selected = Choices()
 
     private func eligible(_ x: MLXArray) -> Bool {
-        guard x.ndim == 3, x.dim(0) == 1,
-            x.dim(1) == 1 || (adjacent && (2 ... 4).contains(x.dim(1))),
-            x.dim(2) == 2048, x.dtype == .bfloat16,
-            logits.shape == [1, x.dim(1), 256], logits.dtype == .bfloat16,
-            gate.bits == 8, gate.groupSize == 128, gate.weight.shape == [512, 512],
-            up.bits == 8, up.groupSize == 128, up.weight.shape == [512, 512],
-            gateLogit.bits == 8, gateLogit.groupSize == 64, gateLogit.weight.shape == [1, 512],
-            routed.bits == 4, routed.groupSize == 64, routed.weight.shape == [256, 1024, 256]
+        guard x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16 else {
+            return false
+        }
+        let width = x.dim(1)
+        guard width == 1 || (adjacent && (2 ... 4).contains(width)),
+            logits.ndim == 3, logits.shape3 == (1, width, 256), logits.dtype == .bfloat16,
+            gate.bits == 8, gate.groupSize == 128,
+            gate.weight.ndim == 2, gate.weight.shape2 == (512, 512),
+            up.bits == 8, up.groupSize == 128,
+            up.weight.ndim == 2, up.weight.shape2 == (512, 512),
+            gateLogit.bits == 8, gateLogit.groupSize == 64,
+            gateLogit.weight.ndim == 2, gateLogit.weight.shape2 == (1, 512),
+            routed.bits == 4, routed.groupSize == 64,
+            routed.weight.ndim == 3, routed.weight.shape3 == (256, 1024, 256)
         else { return false }
         return true
     }

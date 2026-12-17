@@ -16,8 +16,8 @@ import MLXLMCommon
 ///   rows in one threadgroup (1, or all of them).
 /// - `TAIL`: `RxS`, R output rows a threadgroup (2 or 4) for S of the window's
 ///   rows (1, or all of them).
-/// - `MIXER`: down rows a threadgroup in the mixers' window projection: 1, or 4
-///   for two rows (now 2).
+/// - `MIXER`: down rows a threadgroup in the mixers' window projection: 1 (the
+///   default here), or 4 for two rows; `0` restores 2.
 ///
 /// Each shape is compared bit for bit at load with the launch it replaces, on
 /// real banks. A difference or an error keeps today's. None is timed.
@@ -55,6 +55,10 @@ enum Qwen4ExpSmallRows {
         return (n[0], n[1])
     }
     static func mixerRows(rows: Int) -> Int? {
+        guard rows == 2 || rows == 3 else { return nil }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(rows)"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return 1 }
         guard let n = numbers("MIXER", rows, count: 1)?.first, n == 1 || (n == 4 && rows == 2)
         else { return nil }
         return n
