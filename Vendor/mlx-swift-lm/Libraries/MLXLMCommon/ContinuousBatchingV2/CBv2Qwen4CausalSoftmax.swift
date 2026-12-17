@@ -27,12 +27,22 @@ public enum CBv2Qwen4CausalSoftmax {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Multiply all prompt query rows by `scale` once before the block loop
+    /// instead of once per 128-row block. Off: with the strided gate it made the
+    /// prompt pass 0.3 % slower on our box (`DARKBLOOM_QWEN4_PROMPT_Q_SCALE_ONCE=1`).
+    public static let prescaleEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PROMPT_Q_SCALE_ONCE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     /// Set by `preCheck` when every probe matched MLX's call bit for bit.
     nonisolated(unsafe) private static var verified = false
+    public static var isVerified: Bool { enabled && lock.withLock { verified } }
 
-    static let headDim = 256
-    static let maxKeys = 4096
+    public static let headDim = 256
+    public static let maxKeys = 4096
 
     /// MLX's call for these arrays takes the composed fallback (see
     /// `ScaledDotProductAttention::use_fallback`): head_dim 256, more than 8
@@ -52,25 +62,30 @@ public enum CBv2Qwen4CausalSoftmax {
 
     /// `MLXFast.scaledDotProductAttention(queries:keys:values:scale:mask: .causal)`
     /// for a covered call; nil otherwise (the caller then makes that call).
+    /// When `prescaled == true`, `queries` has already been multiplied by
+    /// `MLXArray(scale, dtype: queries.dtype)` across the full chunk.
     public static func attend(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        prescaled: Bool = false
     ) -> MLXArray? {
         guard enabled, lock.withLock({ verified }),
             covers(queries: queries, keys: keys, values: values)
         else { return nil }
-        return composed(queries: queries, keys: keys, values: values, scale: scale)
+        return composed(
+            queries: queries, keys: keys, values: values, scale: scale, prescaled: prescaled)
     }
 
     /// The fallback's ops (mlx/fast.cpp) with the mask and softmax fused.
     static func composed(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        prescaled: Bool = false
     ) -> MLXArray {
         let heads = queries.dim(1)
         let kvHeads = keys.dim(1)
         let repeats = heads / kvHeads
         let qL = queries.dim(2)
         let kL = keys.dim(2)
-        var q = multiply(MLXArray(scale, dtype: queries.dtype), queries)
+        var q = prescaled ? queries : multiply(MLXArray(scale, dtype: queries.dtype), queries)
         var k = keys
         var v = values
         if repeats > 1 {

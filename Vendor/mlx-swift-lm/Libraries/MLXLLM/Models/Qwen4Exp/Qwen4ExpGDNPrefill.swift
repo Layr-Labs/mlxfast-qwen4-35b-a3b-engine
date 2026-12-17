@@ -591,11 +591,18 @@ enum Qwen4ExpGDNPrefillPrework {
 
     // Four consecutive outputs share seven input rows and four weights.
     // The final tile saves raw QKV rows 4, 5 and 6 of its seven-row window.
-    private static let slidingKernel = MLXFast.metalKernel(
+    // `slidingVecEnabled` swaps in `slidingVecKernel`.
+    private static let slidingKernel =
+        (slidingVecEnabled ? slidingVecKernel : nil) ?? slidingScalarKernel
+
+    private static let slidingScalarKernel = MLXFast.metalKernel(
         name: "darkbloom_qwen4_gdn_prefill_slide4",
         inputNames: ["st", "xin", "w", "qs"],
         outputNames: ["qn", "kn", "vn", "cs"],
-        source: """
+        source: slidingSource,
+        header: csHeader, ensureRowContiguous: false)
+
+    private static let slidingSource = """
             constexpr int D = 128;
             const uint lane = thread_index_in_simdgroup;
             const uint t0 = 4 * threadgroup_position_in_grid.y;
@@ -641,8 +648,87 @@ enum Qwen4ExpGDNPrefillPrework {
                 }
                 \(qkStore)
             }
-            """,
-        header: csHeader, ensureRowContiguous: false)
+            """
+
+    /// VEC: tiles past the first (the only one that reads the conv state)
+    /// load each window row's four channels and each channel's four taps as
+    /// one vector where the views are unit-stride, instead of 28 + 16 scalar
+    /// loads; the stride test runs once per tile, not per load. The same
+    /// values reach the same fp32 conv sums, so the bits are the scalar
+    /// kernel's (`prepareSliding` checks them against the unfused prework).
+    /// M5 Max bench, 512 rows: 42.6 -> 30.1 us.
+    /// `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC=0` keeps the scalar loads.
+    private static let slidingVecEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let slidingVecKernel: MLXFast.MLXFastKernel? = {
+        let loads = """
+            T tile[4][4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                T rows[7], taps[4];
+                for (int j = 0; j < 4; ++j) {
+                    taps[j] = w[c * w_strides[0] + j * w_strides[1]];
+                }
+                for (int j = 0; j < 7; ++j) {
+                    const uint r = t0 + uint(j);
+                    rows[j] = r < 3
+                        ? st[r * st_strides[1] + c * st_strides[2]]
+                        : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+                }
+            """
+        let vecLoads = """
+            T tile[4][4];
+            T rows4[4][7], taps4[4][4];
+            if (t0 != 0 && xin_strides[2] == 1 && w_strides[1] == 1
+                && (xin_strides[1] & 3) == 0 && (w_strides[0] & 3) == 0) {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 7; ++j) {
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(
+                        xin + (t0 + uint(j) - 3) * xin_strides[1] + c0);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; ++i) rows4[i][j] = v[i];
+                }
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const vec<T, 4> v =
+                        *(const device vec<T, 4>*)(w + (c0 + uint(i)) * w_strides[0]);
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) taps4[i][j] = v[j];
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const uint c = c0 + uint(i);
+                    for (int j = 0; j < 4; ++j) {
+                        taps4[i][j] = w[c * w_strides[0] + j * w_strides[1]];
+                    }
+                    for (int j = 0; j < 7; ++j) {
+                        const uint r = t0 + uint(j);
+                        rows4[i][j] = r < 3
+                            ? st[r * st_strides[1] + c * st_strides[2]]
+                            : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                thread const T* rows = rows4[i];
+                thread const T* taps = taps4[i];
+            """
+        guard slidingSource.components(separatedBy: loads).count == 2 else { return nil }
+        return MLXFast.metalKernel(
+            name: "darkbloom_qwen4_gdn_prefill_slide4_vec",
+            inputNames: ["st", "xin", "w", "qs"],
+            outputNames: ["qn", "kn", "vn", "cs"],
+            source: slidingSource.replacingOccurrences(of: loads, with: vecLoads),
+            header: csHeader, ensureRowContiguous: false)
+    }()
 
     private static let csHeader = """
         struct Qwen4PreworkSigmoid {
