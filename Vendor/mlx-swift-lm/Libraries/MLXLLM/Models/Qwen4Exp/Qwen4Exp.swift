@@ -5530,6 +5530,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             return
         }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        if configuration.modelType.hasPrefix("qwen4_moe"), attention.kvHeads > 0 {
+            let gqa = attention.attentionHeads / attention.kvHeads
+            Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
+            Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
