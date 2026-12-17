@@ -693,6 +693,9 @@ extension EngineLoopV2 {
         }
         if let verify {
             asyncEvalTargets.append(verify.acceptancePacket)
+            // The joined kernel reads the parent directly. Schedule its
+            // draft view too, so it cannot retain the parent's event.
+            if verify.prefoldSelection != nil { asyncEvalTargets.append(verify.draftIDs) }
             asyncEvalTargets.append(verify.lastHidden)
             if let logits = verify.constraintLogits { asyncEvalTargets.append(logits) }
             if let logprobs = verify.logprobs {
@@ -1131,14 +1134,19 @@ extension EngineLoopV2 {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
-        var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
-        if let shortlist = target.shortlist {
-            packetParts.append(shortlist.massScaled.reshaped([-1]))
+        let acceptancePacket: MLXArray
+        if let joined = target.joined {
+            acceptancePacket = joined.packet
+        } else {
+            var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
+            if let shortlist = target.shortlist {
+                packetParts.append(shortlist.massScaled.reshaped([-1]))
+            }
+            if let accept = target.accept {
+                packetParts.append(accept.asType(.int32).reshaped([-1]))
+            }
+            acceptancePacket = concatenated(packetParts, axis: 0)
         }
-        if let accept = target.accept {
-            packetParts.append(accept.asType(.int32).reshaped([-1]))
-        }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
@@ -1151,6 +1159,11 @@ extension EngineLoopV2 {
             recurrentEvaluations: target.recurrent,
             policyTopTwoValues: target.policyTopTwo?.values,
             hasAcceptMask: target.accept != nil)
+        if let joined = target.joined {
+            result.prefoldSelection = CBv2MTPPrefoldSelection(
+                targets: joined.targets, drafts: draftIDs,
+                tokens: joined.tokens, position: joined.position)
+        }
         result.constraintLogits = target.constraintLogits
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics

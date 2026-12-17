@@ -794,7 +794,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 }
 
-extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSelectedPrefolding {
     /// A verify window's target rows folded into the head behind the
     /// verification (`prefoldVerifyWindow`).
     final class Prefold {
@@ -3216,6 +3216,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? {
+        prefoldSelectedVerifyWindow(
+            targetHidden: targetHidden, targetTokens: targetTokens, draftTokens: draftTokens,
+            requestState: requestState, selection: nil)
+    }
+
+    package func prefoldSelectedVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState, selection: CBv2MTPPrefoldSelection?
+    ) -> [MLXArray]? {
         guard
             prefoldStorage.forTesting
                 ?? Self.resolvedPrefold(
@@ -3245,18 +3254,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         trim(state: state, to: base)
         // An invalidated target column (non-finite logits) fails the step;
         // keep its embedding lookup in range regardless.
-        let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
+        let tokens: MLXArray
         let accepted: MLXArray
-        if width == 1 {
-            accepted = MLXArray([Int32(0)])
+        if Self.firstMismatchEnabled, width > 1,
+            let prepared = selection?.inputs(matching: targetTokens, drafts: draftTokens)
+        {
+            tokens = prepared.tokens
+            accepted = prepared.position
         } else {
-            let k = width - 1
-            let matches = draftTokens.asType(.int32) .== tokens[0..., 0 ..< k]
-            if Self.firstMismatchEnabled, k <= Self.maximumChainedDraftTokens {
-                let table = Self.firstMismatchTables[k]
-                accepted = MLX.where(matches, table.k, table.indices).min(axis: 1).asType(.int32)
+            tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
+            if width == 1 {
+                accepted = MLXArray([Int32(0)])
             } else {
-                accepted = cumprod(matches.asType(.int32), axis: 1).sum(axis: 1).asType(.int32)
+                let k = width - 1
+                let matches = draftTokens.asType(.int32) .== tokens[0..., 0 ..< k]
+                if Self.firstMismatchEnabled, k <= Self.maximumChainedDraftTokens {
+                    let table = Self.firstMismatchTables[k]
+                    accepted = MLX.where(matches, table.k, table.indices).min(axis: 1).asType(.int32)
+                } else {
+                    accepted = cumprod(matches.asType(.int32), axis: 1).sum(axis: 1).asType(.int32)
+                }
             }
         }
         let residual = mtp.forwardResidual(

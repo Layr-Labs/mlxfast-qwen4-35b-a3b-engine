@@ -46,7 +46,8 @@ extension EngineLoopV2 {
         cacheInnerState: [MLXArray],
         diagnostics: [CBv2LogitDiagnosticPacket],
         recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
-        logprobs: CBv2Logprobs.Gathered?
+        logprobs: CBv2Logprobs.Gathered?,
+        joined: CBv2ParallelArgMax.Window?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
@@ -64,7 +65,8 @@ extension EngineLoopV2 {
         var windowLogits: MLXArray?
         var scores: MLXArray
         var accept: MLXArray?
-        let nonFinite: MLXArray
+        let nonFinite: MLXArray?
+        var joined: CBv2ParallelArgMax.Window?
         let hidden: MLXArray
         var shortlist: (ids: MLXArray, massScaled: MLXArray)?
         var policyTopTwo: (ids: MLXArray, values: MLXArray)?
@@ -497,6 +499,17 @@ extension EngineLoopV2 {
                     fused.values.reshaped([batch, width, 2]).asType(.float32)
                 )
                 scores = policyTopTwo!.ids[0..., 0..., 0]
+            } else if let deferredTailMask, let packedTokens,
+                mtp.config.acceptance == .exact, mtp.drafter is any CBv2MTPSelectedPrefolding,
+                rows.count == 1, columns.count == packedTokens.size,
+                let picked = CBv2ParallelArgMax.greedyWindow(
+                    output.logits, packed: packedTokens, validVocab: deferredTailMask.limit)
+            {
+                // Same per-column maxima and invalid sentinel. The final
+                // reduction also emits the usual packet and assistant inputs.
+                scores = picked.targets
+                nonFinite = nil
+                joined = picked
             } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
                 useParallelArgMax, output.logits.ndim == 3,
                 let picked = CBv2ParallelArgMax.pick(
@@ -566,11 +579,13 @@ extension EngineLoopV2 {
         let logprobs = windowLogits.map {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
-        scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        if let nonFinite {
+            scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        }
         return (
             scores, accept, hidden, constraintLogits, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
-            logprobs
+            logprobs, joined
         )
     }
 
