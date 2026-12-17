@@ -256,8 +256,7 @@ enum Qwen4ExpPrefillMoENax {
             + "#undef QWEN4_PFMOE_REGISTERS\n"
             + tileHeader("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
 
-    static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
-    {
+    static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
             name: name,
             inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map"],
@@ -307,6 +306,7 @@ enum Qwen4ExpPrefillMoENax {
 
         #if QWEN4_PFMOE_REGISTERS
         static_assert(kWM == 1 && kBK == kGS && kTPR == 1, "one group per lane");
+        #ifndef QWEN4_PFMOE_DIRECT_CODES
         // The four lanes sharing sc.y differ in bits 3 and 0. Lane j holds
         // row sc.y + 8*j. Transpose their 4 x 4 packed halfwords so lane j
         // gets nibble columns 4*j .. 4*j+3 from each of the four rows.
@@ -320,6 +320,7 @@ enum Qwen4ExpPrefillMoENax {
           const ushort2 recv = as_type<ushort2>(simd_shuffle_xor(as_type<uint>(send), ushort(1)));
           return odd ? ushort4(recv.x, lo.y, recv.y, hi.y) : ushort4(lo.x, recv.x, hi.x, recv.y);
         }
+        #endif
         #endif
 
         // The pinned MLX functors of the compiled silu(gate) * up (our MLX fork
@@ -347,6 +348,10 @@ enum Qwen4ExpPrefillMoENax {
         template <typename T, bool EPI>
         struct AffineTileLoader {
           const device uint32_t* src;
+          #ifdef QWEN4_PFMOE_DIRECT_CODES
+          const device ushort* lane_src;
+          uint jump8, jump16;
+          #endif
           const device T* scales;
           const device T* biases;
           const short row;
@@ -375,16 +380,37 @@ enum Qwen4ExpPrefillMoENax {
             }
             const size_t wr = size_t(expert) * size_t(N) + size_t(r);
             src = w + wr * size_t(K / 8) + col / 8;
+            #ifdef QWEN4_PFMOE_DIRECT_CODES
+            // REG_FAST's lid = 32 * sg + sc.y + 8 * j, j = sc.x / 4.
+            // Keep the original factor owner. Back out its two row bits
+            // to get row sc.y, then take halfword j in every K16 part.
+            static_assert(kBM == 32 && kBN == 64 && kBK == 64 && kTPR == 1, "REG_FAST only");
+            const uint j = (lid >> 3) & 3u;
+            jump8 = uint(8 * (K / 4));
+            jump16 = uint((EPI ? N / 2 : 16) * (K / 4));
+            lane_src = (const device ushort*)src - (j & 1u) * jump8 - (j >> 1) * jump16 + j;
+            #endif
             scales = scales_ + wr * size_t(K / kGS);
             biases = biases_ + wr * size_t(K / kGS);
           }
 
           METAL_FUNC void fetch(const int kb) thread {
+            #ifdef QWEN4_PFMOE_DIRECT_CODES
+            // One aligned ushort per destination row and part. Across
+            // the four lanes these are the eight bytes of one K16 row.
+            STEEL_PRAGMA_UNROLL
+            for (short part = 0; part < 4; part++) {
+              const device ushort* p = lane_src + kb * 16 + part * 4;
+              raw[2 * part] = as_type<uint>(ushort2(p[0], p[jump8]));
+              raw[2 * part + 1] = as_type<uint>(ushort2(p[jump16], p[jump16 + jump8]));
+            }
+            #else
             const device uint32_t* p = src + kb * (kBK / 8);
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < kWords; i++) {
               raw[i] = p[i];
             }
+            #endif
             const int g = (kb * kBK + col) / kGS;
             s = float(scales[g]);
             b = float(biases[g]);
@@ -691,15 +717,19 @@ extension Qwen4ExpPrefillMoENax {
         }
     }
 
-    /// The record's register kernel on `sorted`'s 64-row tiles.
+    /// The BM64 register reference and the two BM32 loaders share the
+    /// argument layout, group shape and descriptor grid.
     static func launchRegisters(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
-    ) -> MLXArray {
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
+        kernel: MLXFast.MLXFastKernel? = nil
+    ) -> MLXArray? {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
         let gx = 32
-        return registerKernel(
+        let project = kernel ?? registerKernel
+        let shape = [sorted.ids.size, 1, swiGLU ? n / 2 : n]
+        let output = project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
                 MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
@@ -709,7 +739,9 @@ extension Qwen4ExpPrefillMoENax {
                 ("GX", gx),
             ],
             grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+            threadGroup: (32, 2, 1), outputShapes: [shape], outputDTypes: [x.dtype])
+        guard output.count == 1, output[0].shape == shape, output[0].dtype == x.dtype
+        else { return nil }
+        return output[0]
     }
 }

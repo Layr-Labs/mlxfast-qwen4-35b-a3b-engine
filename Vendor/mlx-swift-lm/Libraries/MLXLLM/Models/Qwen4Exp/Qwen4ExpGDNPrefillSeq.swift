@@ -63,7 +63,7 @@ enum Qwen4ExpGDNPrefillSeq {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
-        [Geometry: (variant: Variant?, paired: Bool)] = [:]
+        [Geometry: (variant: Variant?, paired: Bool, prepared: Prepared?)] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
 
     private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
@@ -152,6 +152,11 @@ enum Qwen4ExpGDNPrefillSeq {
         guard paired || plan.variant != nil else { return nil }
         let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
         let state = state.dtype == .float32 ? state : state.asType(.float32)
+        if let plan = plan.prepared, plan.steps == q.dim(1), Qwen4ExpGDNPromptPlan.enabled,
+            let result = plan.apply(q: q, k: k, v: v, g: g, beta: beta, state: state)
+        {
+            return result
+        }
         if paired {
             let outputs = pair(Window(q: q, k: k, v: v, g: g, beta: beta, state: state))
             if outputs.count == 2 { return (outputs[0], outputs[1]) }
@@ -350,7 +355,8 @@ enum Qwen4ExpGDNPrefillSeq {
             dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
             valueHeadDim: valueDim)
         let paired = choosePair(w, incumbent: candidates[winner].body)
-        lock.withLock { selected[geometry] = (chosen, paired) }
+        let prepared = choosePrepared(w, variant: chosen, paired: paired)
+        lock.withLock { selected[geometry] = (chosen, paired, prepared) }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let timings = candidates.indices.map {
             "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
@@ -614,25 +620,31 @@ private func gdnPrefillSeqDeferredSource(blockT: Int, valueBlock: Int) -> String
 
 /// Each SIMD group owns two adjacent value rows. A four-step tile delays
 /// only the independent y reductions. There is no threadgroup exchange.
-private let gdnPrefillPairSource = """
+private let gdnPrefillPairSource = gdnPrefillRegisterSource(rows: 2, steps: 4)
+
+/// Keep eight deferred partials in either schedule. Four adjacent value
+/// rows share each Q/K fragment, with twice the state per lane. Rows are
+/// independent. A step never crosses its own row's update or Kahan chain.
+private func gdnPrefillRegisterSource(rows: Int, steps: Int) -> String {
+    """
     using Four = metal::vec<InT, 4>;
-    using Two = metal::vec<InT, 2>;
+    using Two = metal::vec<InT, \(rows)>;
     const int lane = thread_index_in_simdgroup;
-    const int dv = 2 * thread_position_in_grid.y;
+    const int dv = \(rows) * thread_position_in_grid.y;
     const int hv = thread_position_in_grid.z;
     const int hk = hv / (Hv / Hk);
     const int T = q_shape[1];
     const int d0 = lane * 4;
     const size_t base = (hv * Dv + dv) * Dk + d0;
     const bool wide = ((reinterpret_cast<ulong>(q) | reinterpret_cast<ulong>(k)) & 7ul) == 0;
-    float st[2][4];
-    for (int j = 0; j < 2; ++j) {
+    float st[\(rows)][4];
+    for (int j = 0; j < \(rows); ++j) {
         for (int i = 0; i < 4; ++i) st[j][i] = state_in[base + j * Dk + i];
     }
-    for (int t0 = 0; t0 < T; t0 += 4) {
-        float pending[4][2];
+    for (int t0 = 0; t0 < T; t0 += \(steps)) {
+        float pending[\(steps)][\(rows)];
         #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < \(steps); ++r) {
             const size_t t = size_t(t0 + r);
             const size_t off = (t * Hk + hk) * Dk + d0;
             const size_t h = t * Hv + hv;
@@ -648,8 +660,8 @@ private let gdnPrefillPairSource = """
                 }
             }
 
-            float kv[2];
-            for (int j = 0; j < 2; ++j) {
+            float kv[\(rows)];
+            for (int j = 0; j < \(rows); ++j) {
                 #pragma clang fp reassociate(off)
                 #pragma clang fp contract(off)
                 float sum = 0.0f;
@@ -664,7 +676,7 @@ private let gdnPrefillPairSource = """
                 }
                 kv[j] = sum;
             }
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < \(rows); ++j) {
                 const float mem = simd_sum(kv[j]);
                 const float delta = ((float)v[h * Dv + dv + j] - mem) * bt;
                 float out = 0.0f;
@@ -676,16 +688,181 @@ private let gdnPrefillPairSource = """
             }
         }
         #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < \(steps); ++r) {
             Two pair;
-            for (int j = 0; j < 2; ++j) pair[j] = (InT)simd_sum(pending[r][j]);
+            for (int j = 0; j < \(rows); ++j) pair[j] = (InT)simd_sum(pending[r][j]);
             if (lane == 0) {
                 const size_t off = (size_t(t0 + r) * Hv + hv) * Dv + dv;
                 *(device Two*)(y + off) = pair;
             }
         }
     }
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < \(rows); ++j) {
         for (int i = 0; i < 4; ++i) state_out[base + j * Dk + i] = st[j][i];
     }
     """
+}
+
+extension Qwen4ExpGDNPrefillSeq {
+    private static let fourKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_four2",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"], source: gdnPrefillRegisterSource(rows: 4, steps: 2),
+        header: gdnPrefillSeqHeader)
+
+    /// Bind the current winner or its cold four-row challenger. Never
+    /// reuse a launch for a different length or tournament result.
+    private struct Prepared {
+        let stream = StreamOrDevice.default
+        let length: MaterializedArray?
+        let launch: MLXFast.MLXFastKernel.Launch
+        let steps: Int
+
+        func apply(
+            q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
+        ) -> (MLXArray, MLXArray)? {
+            guard stream == .default, Device.defaultDevice().deviceType == .gpu,
+                q.shape == [1, steps, 16, 128], k.shape == q.shape,
+                v.shape == [1, steps, 32, 128],
+                q.dtype == .bfloat16, k.dtype == .bfloat16, v.dtype == .bfloat16,
+                g.shape == [1, steps, 32], beta.shape == g.shape,
+                g.dtype == .float32, beta.dtype == .float32,
+                state.shape == [1, 32, 128, 128], state.dtype == .float32
+            else { return nil }
+            var args = [q, k, v, g, beta, state]
+            if let length { args.append(length) }
+            let out =
+                (try? withError { fault -> [MLXArray] in
+                    let result = launch(args)
+                    try fault.check()
+                    return result
+                }) ?? []
+            guard out.count == 2, out[0].shape == v.shape, out[0].dtype == .bfloat16,
+                out[1].shape == state.shape, out[1].dtype == .float32
+            else { return nil }
+            return (out[0], out[1])
+        }
+    }
+
+    private static func makePrepared(
+        steps: Int, variant: Variant?, paired: Bool, four: Bool, fault: ErrorBox
+    ) throws -> Prepared? {
+        let built: MLXFast.MLXFastKernel
+        let grid: (Int, Int, Int)
+        let group: (Int, Int, Int)
+        let scalar: MaterializedArray?
+        if four || paired {
+            built = four ? fourKernel : pairKernel
+            grid = (32, four ? 32 : 64, 32)
+            group = (32, 4, 1)
+            scalar = nil
+        } else if let variant {
+            built = kernel(
+                blockT: blockT(for: .bfloat16), valueBlock: variant.valueBlock,
+                deferY: variant.deferY)
+            grid = (threads * (128 / variant.valueBlock), 32, 1)
+            group = (threads, 1, 1)
+            let value = MLXArray(steps)
+            try fault.check()
+            try checkedEval(value)
+            let constant = value.materialized()
+            try fault.check()
+            guard constant.ndim == 0, constant.dtype == .int32,
+                constant.item(Int32.self) == Int32(steps)
+            else { return nil }
+            scalar = constant
+        } else {
+            return nil
+        }
+        try fault.check()
+        let launch = built.prepare(
+            template: [("InT", DType.bfloat16), ("Dk", 128), ("Dv", 128), ("Hk", 16), ("Hv", 32)],
+            grid: grid, threadGroup: group,
+            outputShapes: [[1, steps, 32, 128], [1, 32, 128, 128]],
+            outputDTypes: [.bfloat16, .float32])
+        try fault.check()
+        return Prepared(length: scalar, launch: launch, steps: steps)
+    }
+
+    // Reuse a launch only for the shape qualified in prepare. The first
+    // arm is the current blocked or paired winner with identical arguments.
+    // The four-row challenger uses the same Kahan dot and sequential state.
+    private static func choosePrepared(_ first: Window, variant: Variant?, paired: Bool) -> Prepared? {
+        let steps = first.q.dim(1)
+        guard Qwen4ExpGDNPromptPlan.enabled, paired || variant != nil, steps >= minT,
+            steps.isMultiple(of: 4), Device.defaultDevice().deviceType == .gpu,
+            first.q.dtype == .bfloat16, first.q.shape == [1, steps, 16, 128],
+            first.v.shape == [1, steps, 32, 128]
+        else { return nil }
+        return try? withError { fault -> Prepared? in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            guard let baseline = try makePrepared(
+                steps: steps, variant: variant, paired: paired, four: false, fault: fault)
+            else { return nil }
+            func outputs(_ plan: Prepared, _ w: Window) -> [MLXArray] {
+                guard let y = plan.apply(q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+                else { return [] }
+                return [y.0, y.1]
+            }
+            // Compare the prepared descriptor to the exact same grid used by
+            // the selected kernel. A short launch cannot qualify this route.
+            let expected: [MLXArray]
+            if paired {
+                expected = pair(first)
+            } else if let variant {
+                let built = kernel(
+                    blockT: blockT(for: .bfloat16), valueBlock: variant.valueBlock,
+                    deferY: variant.deferY)
+                let n = MLXArray(steps)
+                try fault.check()
+                expected = built(
+                    [first.q, first.k, first.v, first.g, first.beta, first.state, n],
+                    template: [("InT", DType.bfloat16), ("Dk", 128), ("Dv", 128), ("Hk", 16), ("Hv", 32)],
+                    grid: (threads * (128 / variant.valueBlock), 32, 1),
+                    threadGroup: (threads, 1, 1), outputShapes: [first.v.shape, first.state.shape],
+                    outputDTypes: [.bfloat16, .float32])
+            } else { return nil }
+            try fault.check()
+            let actual = outputs(baseline, first)
+            guard expected.count == 2, actual.count == 2,
+                try Qwen4ExpGDNPrefill.sameBits(expected, actual)
+            else { return nil }
+            guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PREFILL_FOUR") else { return baseline }
+            let faster = try? withError { challenge -> Prepared? in
+                guard let next = try makePrepared(
+                    steps: steps, variant: variant, paired: paired, four: true, fault: challenge)
+                else { return nil }
+                var cases = [first]
+                for i in 1 ... 2 {
+                    var w = randomWindow(
+                        seed: UInt64(9_230 + i), T: steps, keyHeads: 16, valueHeads: 32,
+                        keyDim: 128, valueDim: 128, dtype: .bfloat16)
+                    try challenge.check()
+                    if i == 1 {
+                        let zeros = MLXArray.zeros(w.state.shape, dtype: .float32)
+                        try challenge.check()
+                        try checkedEval(zeros)
+                        w = Window(q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: zeros)
+                    }
+                    cases.append(w)
+                }
+                for w in cases {
+                    let reference = outputs(baseline, w)
+                    let alternative = outputs(next, w)
+                    try challenge.check()
+                    guard reference.count == 2, alternative.count == 2,
+                        try Qwen4ExpGDNPrefill.sameBits(reference, alternative)
+                    else { return nil }
+                }
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN four value rows and prepared state", outputs: 2
+                ) { useNew, i in
+                    outputs(useNew ? next : baseline, cases[i])
+                }
+                try challenge.check()
+                return wins ? next : nil
+            }
+            return faster ?? baseline
+        }
+    }
+}

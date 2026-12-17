@@ -9,6 +9,13 @@
 
 import Foundation
 
+/// One draft costs one unit. Prices only apply to a three-draft cap.
+package typealias CBv2MTPFixedDepthCosts = (two: Double, three: Double)
+
+package protocol CBv2MTPFixedDepthPricing: CBv2MTPDrafter {
+    var fixedDepthCosts: CBv2MTPFixedDepthCosts? { get }
+}
+
 struct CBv2MTPDepthDecision: Equatable {
     let depth: Int
     let decodeRowBucket: Int
@@ -233,12 +240,20 @@ final class CBv2MTPDepthController {
         return bucket
     }
 
-    func preview(plannedDecodeRows: Int, canSpeculate: Bool) -> CBv2MTPDepthDecision {
-        decide(plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, mutate: false)
+    func preview(
+        plannedDecodeRows: Int, canSpeculate: Bool, fixedCosts: CBv2MTPFixedDepthCosts? = nil
+    ) -> CBv2MTPDepthDecision {
+        decide(
+            plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate,
+            fixedCosts: fixedCosts, mutate: false)
     }
 
-    func select(plannedDecodeRows: Int, canSpeculate: Bool) -> CBv2MTPDepthDecision {
-        decide(plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, mutate: true)
+    func select(
+        plannedDecodeRows: Int, canSpeculate: Bool, fixedCosts: CBv2MTPFixedDepthCosts? = nil
+    ) -> CBv2MTPDepthDecision {
+        decide(
+            plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate,
+            fixedCosts: fixedCosts, mutate: true)
     }
 
     /// Request membership changes require a fresh ordinary baseline and fresh
@@ -467,7 +482,7 @@ final class CBv2MTPDepthController {
     }
 
     private func decide(
-        plannedDecodeRows: Int, canSpeculate: Bool, mutate: Bool
+        plannedDecodeRows: Int, canSpeculate: Bool, fixedCosts: CBv2MTPFixedDepthCosts?, mutate: Bool
     ) -> CBv2MTPDepthDecision {
         let bucket = Self.decodeRowBucket(plannedDecodeRows)
         guard bucket > 0 else {
@@ -496,7 +511,8 @@ final class CBv2MTPDepthController {
             // One-row plans: the fixed depth is a cap; the gate picks 1...cap.
             let gated =
                 CBv2MTPFixedDepthGate.enabled && plannedDecodeRows == 1 && held > 1
-                ? (fixedGates[bucket] ?? CBv2MTPFixedDepthGate()).depth(cap: held) : held
+                ? (fixedGates[bucket] ?? CBv2MTPFixedDepthGate()).depth(cap: held, costs: fixedCosts)
+                : held
             return finish(
                 CBv2MTPDepthDecision(
                     depth: gated, decodeRowBucket: bucket,
@@ -1226,7 +1242,7 @@ struct CBv2MTPFixedDepthGate {
         }
     }
 
-    func depth(cap: Int) -> Int {
+    func depth(cap: Int, costs: CBv2MTPFixedDepthCosts? = nil) -> Int {
         let limit = min(cap, Self.maximumDepth)
         guard limit > 1 else { return max(limit, 0) }
         var reach = 1.0
@@ -1236,7 +1252,13 @@ struct CBv2MTPFixedDepthGate {
         for depth in 1 ... limit {
             reach *= probabilities[depth - 1]
             expected += reach
-            let value = expected / (1.0 + Self.stepCost * Double(depth - 1))
+            let cost: Double
+            if let costs, limit == 3 {
+                cost = depth == 1 ? 1 : (depth == 2 ? costs.two : costs.three)
+            } else {
+                cost = 1.0 + Self.stepCost * Double(depth - 1)
+            }
+            let value = expected / cost
             if value >= bestValue {
                 best = depth
                 bestValue = value

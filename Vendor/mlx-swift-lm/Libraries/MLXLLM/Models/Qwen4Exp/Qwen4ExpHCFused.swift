@@ -628,7 +628,13 @@ enum Qwen4ExpHCFused {
         else { return nil }
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
-        return launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse]).first
+        let outputs = try? withError {
+            launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse])
+        }
+        guard let outputs, outputs.count == 1, outputs[0].shape == hyper.shape,
+            outputs[0].dtype == hyper.dtype
+        else { return nil }
+        return outputs[0]
     }
 
     /// Prefill MLP-mixer double injection (`T(T(h + T(b1*i1)) + T(b2*i2))`)
@@ -648,11 +654,15 @@ enum Qwen4ExpHCFused {
         else { return nil }
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
-        let outputs = launch([
-            hyper, first.branch, first.injection, second.branch, second.injection,
-            norm.weight, eps, inverse,
-        ])
-        guard outputs.count == 2 else { return nil }
+        let outputs = try? withError {
+            launch([
+                hyper, first.branch, first.injection, second.branch, second.injection,
+                norm.weight, eps, inverse,
+            ])
+        }
+        guard let outputs, outputs.count == 2,
+            outputs.allSatisfy({ $0.shape == hyper.shape && $0.dtype == hyper.dtype })
+        else { return nil }
         return (outputs[0], outputs[1])
     }
 
@@ -2591,6 +2601,51 @@ private let pairedUpmixSource = """
 // W8 g64. Split each row over 16 SIMD groups. For each token, two
 // down rows stage 2 x 31 lane vectors and one inject row stages 61.
 // Reuse each packed weight fragment across tokens before advancing K.
+// After akki-rock05's c412de86. Keep the two or four K blocks in
+// registers before walking the token rows. Both paths use the same dot
+// products and the same ordered partial reduction.
+private let windowProjectionHoist = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WINDOW_HOIST")
+private let windowProjectionLoads =
+    windowProjectionHoist
+    ? """
+        uchar4 qa[step][R][N / 4];
+        float sa[step][R], ba[step][R];
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < step; ++u) {
+            const uint col = ((sg * step + u) * 32 + lane) * N;
+            for (int r = 0; r < R; ++r) {
+                const uint p = (row0 + r) * 8192 + col;
+                for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
+                sa[u][r] = float(scales[p / 64]);
+                ba[u][r] = float(biases[p / 64]);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int u = 0; u < step; ++u) {
+            const uint b = sg * step + u;
+            const uint col = (b * 32 + lane) * N;
+            uchar4 q[R][N / 4];
+            float s[R], bias[R];
+            for (int r = 0; r < R; ++r) {
+                for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                s[r] = sa[u][r];
+                bias[r] = ba[u][r];
+            }
+    """
+    : """
+        for (int u = 0; u < step; ++u) {
+            const uint b = sg * step + u;
+            const uint col = (b * 32 + lane) * N;
+            uchar4 q[R][N / 4];
+            float s[R], bias[R];
+            for (int r = 0; r < R; ++r) {
+                const uint p = (row0 + r) * 8192 + col;
+                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                s[r] = float(scales[p / 64]);
+                bias[r] = float(biases[p / 64]);
+            }
+    """
+
 private let windowProjectionHeader = """
 
     using namespace metal;
@@ -2605,17 +2660,7 @@ private let windowProjectionHeader = """
         static_assert(W >= 2 && W <= 4 && R * pitch <= 62, "HC window staging");
         static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
         float lead[W * R] = {};
-        for (int u = 0; u < step; ++u) {
-            const uint b = sg * step + u;
-            const uint col = (b * 32 + lane) * N;
-            uchar4 q[R][N / 4];
-            float s[R], bias[R];
-            for (int r = 0; r < R; ++r) {
-                const uint p = (row0 + r) * 8192 + col;
-                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
-                s[r] = float(scales[p / 64]);
-                bias[r] = float(biases[p / 64]);
-            }
+    \(windowProjectionLoads)
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < W; ++t) {
                 const device packed_ushort4* a =
@@ -2646,6 +2691,7 @@ private let windowProjectionHeader = """
         // The lead contains blocks [0, step). Append individual block terms
         // in increasing K order before the one lane reduction, as in the fold.
         float acc = partial[sg * pitch * 32 + lane];
+        \(windowProjectionHoist ? "_Pragma(\"clang loop unroll(full)\")" : "")
         for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
         acc = simd_sum(acc);
         if (lane == 0) {

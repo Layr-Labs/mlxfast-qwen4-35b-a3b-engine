@@ -247,6 +247,22 @@ extension EngineLoopV2 {
         }
     }
 
+    /// The same price hint must reach both previews and the definitive plan.
+    private func mtpFixedDepthCosts(
+        _ rows: [CBv2ScheduledRequest], driver mtp: CBv2MTPRoundDriver
+    ) -> CBv2MTPFixedDepthCosts? {
+        guard let costs = mtp.fixedDepthCosts, rows.count == 1,
+            logitDiagnostic == nil, attentionMetadata == nil, attentionPacket == nil,
+            forwardShapeRecorder == nil, !CBv2StepProfiler.enabled
+        else { return nil }
+        let request = rows[0].request
+        guard request.tokenConstraint == nil, request.multimodal == nil, request.positionState == nil,
+            request.sampling.temperature == 0, request.sampling.topLogprobs == 0,
+            request.sampling.logitBias.isEmpty, !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
+        else { return nil }
+        return costs
+    }
+
     /// Break the chained fast path when the next step must seed or verify.
     func mtpWantsStep(ids: [CBv2RequestID]) -> Bool {
         guard let mtp else { return false }
@@ -262,7 +278,8 @@ extension EngineLoopV2 {
             withinBatchGate && rows.count == ids.count
             && !mtpGrammarCohortHoldsPlain(rows) && mtpRowsCanSpeculate(batchRows)
         let decision = mtp.previewDecision(
-            plannedDecodeRows: ids.count, canSpeculate: canSpeculate)
+            plannedDecodeRows: ids.count, canSpeculate: canSpeculate,
+            fixedCosts: mtpFixedDepthCosts(rows, driver: mtp))
         let eligible = rows.filter { rec in
             guard mtpHistoryEligible(rec), let state = kvStates[rec.id] else { return false }
             return Self.mtpStorageEligible(state)
@@ -466,7 +483,8 @@ extension EngineLoopV2 {
             && !mtpGrammarCohortHoldsPlain(rows) && mtpRowsCanSpeculate(batchRows)
         guard canSpeculate else { return true }
         let decision = mtp.previewPlanDecision(
-            plannedDecodeRows: rows.count, canSpeculate: canSpeculate)
+            plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
+            fixedCosts: mtpFixedDepthCosts(rows, driver: mtp))
         let planned = mtpClampedPlanDecision(
             decision, rows: rows, eligibleRows: mtpPlanEligibleRows(rows), driver: mtp,
             clamp: nil)
@@ -488,7 +506,7 @@ extension EngineLoopV2 {
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
-                rowIDs: rows.map(\.id))
+                rowIDs: rows.map(\.id), fixedCosts: mtpFixedDepthCosts(rows, driver: mtp))
         }
         let eligibleRows = mtpPlanEligibleRows(rows)
         _ = mtpClampedPlanDecision(

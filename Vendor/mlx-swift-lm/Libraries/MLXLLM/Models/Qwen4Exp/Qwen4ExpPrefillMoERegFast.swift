@@ -1,5 +1,6 @@
 // Copyright © 2026 Eigen Labs.
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -24,7 +25,13 @@ enum Qwen4ExpPrefillMoERegFast {
     nonisolated(unsafe) static var enabled = Qwen4ExpPrefillMoE.flag(envFlag)
     /// Preparation only (nil: `enabled`).
     @TaskLocal static var prepareOverride: Bool?
-    nonisolated(unsafe) private static var verified = false
+    // On akki-rock05's b93e8265 BM32 schedule, try reading the packed
+    // halfwords in fragment order. No repacked weights or request state.
+    // nil means REG_FAST is unverified. A set contains the winning bank
+    // roles (true for fused gate/up) for regular windows only.
+    private static let allowDirect = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_DIRECT_CODES")
+    private static let choiceLock = NSLock()
+    nonisolated(unsafe) private static var directBanks: Set<Bool>?
     static let tileRows = 32
 
     private static func log(_ message: String) {
@@ -32,22 +39,31 @@ enum Qwen4ExpPrefillMoERegFast {
     }
 
     static func disable(_ reason: String) {
-        verified = false
+        choiceLock.withLock { directBanks = nil }
         log("off: \(reason)")
     }
 
     /// Whether a window of `tokens` tokens takes the fast kernel.
     static func applies(tokens: Int) -> Bool {
-        guard prepareOverride ?? enabled, verified, Qwen4ExpPrefillMoENax.gemmEnabled else {
+        guard prepareOverride ?? enabled, choiceLock.withLock({ directBanks != nil }),
+            Qwen4ExpPrefillMoENax.gemmEnabled
+        else {
             return false
         }
+        return usesRegisters(tokens: tokens)
+    }
+
+    private static func usesRegisters(tokens: Int) -> Bool {
         let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: tokens)
         return schedule.tileRows == 64 && schedule.depthK == 128
             && Qwen4ExpPrefillMoENax.registersServe(rows: tokens * 8)
     }
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
-    private static let kernel: MLXFast.MLXFastKernel? = {
+    private static let kernel = makeKernel(direct: false)
+    private static let directKernel = try? withError { _ in makeKernel(direct: true) }
+
+    private static func makeKernel(direct: Bool) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
         let edits = [
@@ -70,7 +86,9 @@ enum Qwen4ExpPrefillMoERegFast {
             ("bias[r] = simd_shuffle(loader.b, src);", "bias[r] = simd_shuffle(cur_b, src);"),
             (
                 "transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);",
-                "transpose_packs(uint2(cur[p], cur[p + 1]), lane);"
+                direct
+                    ? "as_type<ushort4>(uint2(cur[p], cur[p + 1]));"
+                    : "transpose_packs(uint2(cur[p], cur[p + 1]), lane);"
             ),
             (
                 "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);",
@@ -84,10 +102,12 @@ enum Qwen4ExpPrefillMoERegFast {
             }
             header = header.replacingOccurrences(of: old, with: new)
         }
+        if direct { header = "#define QWEN4_PFMOE_DIRECT_CODES 1\n" + header }
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf", source: Qwen4ExpPrefillMoENax.source,
+            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (direct ? "_direct" : ""),
+            source: Qwen4ExpPrefillMoENax.source,
             header: header)
-    }()
+    }
 
     static func supports(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
@@ -105,25 +125,26 @@ enum Qwen4ExpPrefillMoERegFast {
             || (!swiGLU && rowMap == nil && n == 2048 && k == 512)
     }
 
-    static func launch(
+    private static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
-        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
-    ) -> MLXArray {
-        let n = weight.dim(1)
-        let k = weight.dim(2) * 8
-        let gx = 32
-        return kernel!(
-            [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
-            ],
-            template: [
-                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                ("GX", gx),
-            ],
-            grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+        bank: Qwen4ExpSparseMoePrefill.Bank, swiGLU: Bool, direct: Bool
+    ) -> MLXArray? {
+        guard let project = direct ? directKernel : kernel else { return nil }
+        return try? withError { _ -> MLXArray? in
+            // MLX may make a contiguous copy for a custom kernel. Only
+            // compete on already materialized, contiguous expert banks.
+            if direct {
+                func ready(_ array: MLXArray) -> Bool {
+                    var value = false
+                    return _mlx_array_is_available(&value, array.ctx) == 0 && value
+                        && _mlx_array_is_row_contiguous(&value, array.ctx) == 0 && value
+                }
+                guard ready(bank.weight), ready(bank.scales), ready(bank.biases) else { return nil }
+            }
+            return Qwen4ExpPrefillMoENax.launchRegisters(
+                x: x, sorted: sorted, rowMap: rowMap, weight: bank.weight,
+                scales: bank.scales, biases: bank.biases, swiGLU: swiGLU, kernel: project)
+        }
     }
 
     /// One expert projection of a window on 32-row tiles, checked on first use
@@ -138,20 +159,33 @@ enum Qwen4ExpPrefillMoERegFast {
                 x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
                 scales: bank.scales, biases: bank.biases, swiGLU: swiGLU)
         else { return fallback() }
+        let rows = owned.ids.size
+        let name = "pfmoe-regfast \(kind) bm32"
+        func run(_ direct: Bool) -> MLXArray? {
+            launch(
+                x: input, sorted: owned, rowMap: rowMap, bank: bank, swiGLU: swiGLU, direct: direct)
+        }
+        func disabled(_ label: String) -> Bool {
+            Qwen4ExpNAXGateUp.isDisabled(Qwen4ExpNAXGateUp.key(label, rows: rows, experts: experts))
+        }
+        guard !disabled(name) else { return fallback() }
+        func original() -> MLXArray {
+            guard let result = run(false) else { return fallback() }
+            return Qwen4ExpNAXGateUp.checked(
+                name, rows: rows, experts: experts, kernel: { result }, stock: fallback)
+        }
+        let candidate = name + " direct"
+        guard rows > 8 * experts, choiceLock.withLock({ directBanks?.contains(swiGLU) == true }),
+            !disabled(candidate), let result = run(true)
+        else { return original() }
         return Qwen4ExpNAXGateUp.checked(
-            "pfmoe-regfast \(kind) bm32", rows: owned.ids.size, experts: experts,
-            kernel: {
-                launch(
-                    x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
-                    scales: bank.scales, biases: bank.biases, swiGLU: swiGLU)
-            },
-            stock: fallback)
+            candidate, rows: rows, experts: experts, kernel: { result }, stock: original)
     }
 
     /// The load-time bit check against the record's register kernel; true when
     /// the fast kernel may serve.
     static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
-        verified = false
+        choiceLock.withLock { directBanks = nil }
         guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
             let banks = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP)
         else {
@@ -210,6 +244,10 @@ enum Qwen4ExpPrefillMoERegFast {
             ("boundary", 128, boundaryRoute()),
         ]
         var lines = [String]()
+        var direct = Set<Bool>()
+        if allowDirect, enabled, usesRegisters(tokens: routes[0].1) {
+            direct = [true, false]
+        }
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -241,14 +279,18 @@ enum Qwen4ExpPrefillMoERegFast {
                             lines.append("\(name) \(gateUp ? "gateup" : "down"): unsupported")
                             return false
                         }
-                        let want = Qwen4ExpPrefillMoENax.launchRegisters(
-                            x: x, sorted: s64, rowMap: gateUp ? s64.rowMap : nil,
-                            weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp)
-                        let got = launch(
-                            x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
-                            weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp)
+                        guard
+                            let want = Qwen4ExpPrefillMoENax.launchRegisters(
+                                x: x, sorted: s64, rowMap: gateUp ? s64.rowMap : nil,
+                                weight: bank.weight, scales: bank.scales, biases: bank.biases,
+                                swiGLU: gateUp)
+                        else { return false }
+                        func run(_ direct: Bool) -> MLXArray? {
+                            launch(
+                                x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
+                                bank: bank, swiGLU: gateUp, direct: direct)
+                        }
+                        guard let got = run(false) else { return false }
                         try error.check()
                         CBv2DeferredHostFill.resolveBeforeEvaluation()
                         try checkedEval(want, got, s64.ids, s32.ids)
@@ -259,12 +301,32 @@ enum Qwen4ExpPrefillMoERegFast {
                             "\(name) \(gateUp ? "gateup" : "down") \(got.shape): "
                                 + (same ? "same" : "DIFFERENT"))
                         if !same { return false }
+                        // Reuse every REG_FAST parity fixture. Time the
+                        // skewed one, which also exercises repeated tiles.
+                        guard direct.contains(gateUp) else { continue }
+                        let wins = try? withError { trial -> Bool in
+                            guard let probe = run(true) else { return false }
+                            try checkedEval(probe)
+                            guard Qwen4ExpPrefillMoE.sameBits(got, probe) else { return false }
+                            try trial.check()
+                            guard name == "skewed" else { return true }
+                            return try Qwen4ExpKernelChoice.preferAlternative(
+                                "direct codes n\(bank.weight.dim(1)) vs regfast", outputs: 1
+                            ) { alternative, _ in
+                                guard let y = run(alternative) else { return [] }
+                                return [y]
+                            }
+                        }
+                        if wins != true { direct.remove(gateUp) }
                     }
                 }
                 return true
             }) ?? false
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        verified = ok
+        choiceLock.withLock { directBanks = ok ? direct : nil }
+        if ok, !direct.isEmpty {
+            log("direct codes gate/up=\(direct.contains(true)) down=\(direct.contains(false))")
+        }
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)

@@ -312,6 +312,7 @@ final class CBv2MTPRoundDriver {
     /// hidden-returning decode seam. Fixed at build.
     private let supportsOrdinaryDecodeHistory: Bool
     private let depthController: CBv2MTPDepthController
+    let fixedDepthCosts: CBv2MTPFixedDepthCosts?
     private var committedDecodeClock = CBv2MTPCommittedDecodeClock()
     private var committedGoodputClock = CBv2MTPCommittedGoodputClock()
     private var goodputPlanRows: [CBv2RequestID] = []
@@ -492,6 +493,15 @@ final class CBv2MTPRoundDriver {
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
         self.config = config
         self.drafter = drafter
+        if config.fixedDraftTokens == 3, config.maxDraftTokens == 3,
+            config.fixedDraftTokensByDecodeRows == nil, config.maxSpeculativeBatch == 1,
+            config.verificationMode == .rectangular, config.acceptance == .exact,
+            CBv2MTPFixedDepthGate.enabled
+        {
+            fixedDepthCosts = (drafter as? any CBv2MTPFixedDepthPricing)?.fixedDepthCosts
+        } else {
+            fixedDepthCosts = nil
+        }
         self.model = model
         self.captureLayers = captureLayers
         let requestScopedFallback = Self.requestScopedMediaFallback(model: model, drafter: drafter)
@@ -570,7 +580,7 @@ final class CBv2MTPRoundDriver {
     /// back plan's marks must not classify the next plan's rows).
     func beginPlan(
         plannedDecodeRows: Int, canSpeculate: Bool,
-        rowIDs: [CBv2RequestID]? = nil
+        rowIDs: [CBv2RequestID]? = nil, fixedCosts: CBv2MTPFixedDepthCosts? = nil
     ) {
         if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
@@ -594,7 +604,7 @@ final class CBv2MTPRoundDriver {
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
         controllerDecision = depthController.select(
-            plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
+            plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, fixedCosts: fixedCosts)
         planDecision = offeredPlanDecision(
             controllerDecision, plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
         guard plannedDecodeRows > 0 else { return }
@@ -654,11 +664,11 @@ final class CBv2MTPRoundDriver {
     /// advancing the controller (stateful drafters only: the committed-decode
     /// workload reset `beginPlan` may apply first is stateless-only).
     func previewPlanDecision(
-        plannedDecodeRows: Int, canSpeculate: Bool
+        plannedDecodeRows: Int, canSpeculate: Bool, fixedCosts: CBv2MTPFixedDepthCosts? = nil
     ) -> CBv2MTPDepthDecision {
         offeredPlanDecision(
             depthController.preview(
-                plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate),
+                plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, fixedCosts: fixedCosts),
             plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
     }
 
@@ -671,12 +681,12 @@ final class CBv2MTPRoundDriver {
     }
 
     func previewDecision(
-        plannedDecodeRows: Int, canSpeculate: Bool
+        plannedDecodeRows: Int, canSpeculate: Bool, fixedCosts: CBv2MTPFixedDepthCosts? = nil
     ) -> CBv2MTPDepthDecision {
         adaptiveSerialLimitedDecision(
             verificationLimitedDecision(
                 depthController.preview(
-                    plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate),
+                    plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, fixedCosts: fixedCosts),
                 plannedDecodeRows: plannedDecodeRows))
     }
 

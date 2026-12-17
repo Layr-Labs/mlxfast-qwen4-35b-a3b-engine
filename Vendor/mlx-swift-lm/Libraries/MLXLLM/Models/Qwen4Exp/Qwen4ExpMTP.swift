@@ -794,6 +794,27 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 }
 
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPFixedDepthPricing {
+    // @akki-rock05 d06665c8 (PR 119), M5 Max. Only the ordinary MoE head
+    // supplies these prices. Leave explicit depth and profiling runs alone.
+    package var fixedDepthCosts: CBv2MTPFixedDepthCosts? {
+        let c = target.configuration
+        guard Self.enabledUnlessOff("DARKBLOOM_CBV2_MTP_MEASURED_DEPTH_COSTS"),
+            Self.isMoETarget(modelType: c.modelType), c.hiddenSize == 2048,
+            c.hiddenLayers == 40, c.numExperts == 256, c.numExpertsPerTok == 8,
+            mtp.layers.count == 1, Self.maxDraftOverride == nil,
+            !Self.forceDoubleForward, Self.shortlistSize == nil,
+            prefoldStorage.forTesting == nil, Self.prefoldOverride != false,
+            Self.draftWidthGate != nil, Self.earlyWidthGateEnabled,
+            submitsEveryDraftStepEarly, !Self.roundLog, !Qwen4ExpMTPDraftProfile.enabled,
+            !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
+            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            Qwen4ExpStageRepeat.spec == nil, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        return (1.110, 1.337)
+    }
+}
+
 extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSelectedPrefolding {
     /// A verify window's target rows folded into the head behind the
     /// verification (`prefoldVerifyWindow`).

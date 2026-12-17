@@ -2804,7 +2804,7 @@ final class Qwen4ExpDecoderLayer: Module {
         // kept output row before both blocks (saving 3/4 MoE rows on prefold
         // and 511/512 rows on single-chunk cold priming).
         let hcAttnBranch: MLXArray
-        let hcAttnHyper: MLXArray
+        let branchBase: MLXArray
         let hcAttnInject: MLXArray
         if let row = selectOutputRow {
             precondition(
@@ -2812,23 +2812,36 @@ final class Qwen4ExpDecoderLayer: Module {
                 "selectOutputRow requires moeTailRows == 0 and a [1] index")
             // The checked assistant can gather before o_proj. Select only once.
             hcAttnBranch = attnBranch.dim(1) == 1 ? attnBranch : take(attnBranch, row, axis: 1)
-            hcAttnHyper = take(attnHyper, row, axis: 1)
+            branchBase = take(attnHyper, row, axis: 1)
             hcAttnInject = take(attnInject, row, axis: 1)
         } else {
             hcAttnBranch = attnBranch
-            hcAttnHyper = attnHyper
+            branchBase = attnHyper
             hcAttnInject = attnInject
         }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
         let mlpInject: MLXArray
         var fusedMixerUp: MLXArray?
-        if let first = deferredFirstInjection,
-            let doubleOut = mlpHyperConnection.injectTwoThenProject(
+        // The norm-only producer skipped the first residual write.
+        // If the double launch declines, restore that exact injection
+        // before the ordinary second stage. Never repeat the KV update.
+        let hcAttnHyper: MLXArray
+        let doubleOut: (MLXArray, MLXArray, MLXArray)?
+        if let first = deferredFirstInjection {
+            doubleOut = mlpHyperConnection.injectTwoThenProject(
                 firstBranch: first.branch, firstInjection: first.injection,
                 secondBranch: hcAttnBranch, secondInjection: hcAttnInject,
-                hyper: hcAttnHyper)
-        {
+                hyper: branchBase)
+            hcAttnHyper = doubleOut == nil
+                ? applyHyperInjection(
+                    branch: first.branch, hyper: branchBase, injection: first.injection)
+                : branchBase
+        } else {
+            doubleOut = nil
+            hcAttnHyper = branchBase
+        }
+        if let doubleOut {
             (mlpHyper, mlpMixed, mlpInject) = doubleOut
             hiddenStates = mlpHyper
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
@@ -3337,6 +3350,7 @@ public class Qwen4ExpTextModel:
     /// Verify windows score on the multi-token head (`Qwen4ExpMultirowHead`).
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
+    private let promptTailHead = Qwen4ExpPromptTailHead()
     private let verifyTile8 = Qwen4ExpVerifyTile8()
     private let hcWindow = Qwen4ExpHCWindow()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
@@ -3653,7 +3667,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
-        Qwen4ExpPromptTailHead.prepare(lmHead)
         Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
@@ -3662,6 +3675,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             FileHandle.standardError.write(Data(msg.utf8))
         }
         prepareTileSelfChecks()
+        if Self.promptLastMaskEnabled {
+            promptTailHead.prepare(lmHead, head: unmaskedHeadLogits)
+        }
         // Verify the kept suffix with the expert schedules used in serving.
         preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
@@ -4141,8 +4157,8 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             Qwen4ExpStageRepeat.spec == nil
         {
             logits = maskReserved(
-                Qwen4ExpPromptTailHead.logits(
-                    hidden, linear: lmHead as? QuantizedLinear, head: unmaskedHeadLogits))
+                promptTailHead.lastRow(hidden, linear: lmHead)
+                    ?? Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
         } else {
             logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
         }
