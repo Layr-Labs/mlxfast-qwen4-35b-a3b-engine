@@ -1509,6 +1509,13 @@ final class Qwen4ExpAttention: Module {
                 skipIndexQueries: denseIndexKeyOnly,
                 roped: prepared != nil,
                 fusedGate: fusedGate,
+                // A verify window's own attention launch can do the q/k norm
+                // and rope `prepared` would (the same values; checked at load).
+                prework: prepared != nil && copied == nil && (2 ... 4).contains(L)
+                    ? Qwen4QKPrework(
+                        rawQueries: qSplit[0], rawKeys: keyProjection, queryNorm: qNorm.weight,
+                        keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
+                        rotaryDim: ropeDims) : nil,
                 alreadyGated: &alreadyGated)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
@@ -1851,7 +1858,8 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
-        fusedGate: MLXArray? = nil, alreadyGated: inout Bool
+        fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
+        alreadyGated: inout Bool
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -2147,7 +2155,8 @@ final class Qwen4ExpAttention: Module {
                 "qsa.dense",
                 { () -> (output: MLXArray, gated: Bool) in
                     if let res = paged.qwen4AttendDenseGated(
-                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale)
+                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
+                        prework: roped && positionIds == nil ? prework : nil)
                     {
                         if res.gated {
                             return (res.output.asType(x.dtype), true)
@@ -3677,6 +3686,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCSelfChecks()
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -3715,6 +3725,45 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             Qwen4ExpWeightWarm.prepareWarmOnce(
                 packedHead: packedHead, lmHead: lmHead, mixer: model.hyperConnectionMixer,
                 pleLayer: model.layers.first(where: { $0.ple != nil }))
+        }
+        prepareVerifySDPASelfCheck()
+    }
+
+    /// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
+    /// one attention layer's dtype covers every layer), so serving never
+    /// syncs on a first-use check.
+    func prepareVerifySDPASelfCheck() {
+        guard let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn else {
+            return
+        }
+        let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        guard result.checked > 0 else { return }
+        let message: String =
+            "[qwen4-verify-sdpa] load-time self-check: \(result.checked) dtypes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
+            + "(those keep the verify launch), \(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
+        let preworkStart = DispatchTime.now().uptimeNanoseconds
+        let prework = Qwen4PagedVerifySDPA.preCheckPrework(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
+        }
+        if let prework {
+            let preworkMs = Double(DispatchTime.now().uptimeNanoseconds - preworkStart) / 1e6
+            let line =
+                "[qwen4-verify-sdpa] fused q/k load-time self-check: "
+                + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
+                + ", \(String(format: "%.0f", preworkMs)) ms\n"
+            FileHandle.standardError.write(Data(line.utf8))
         }
     }
 

@@ -25,10 +25,30 @@
 //
 // Kill switch: `DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA=0` (also `false/no/off`)
 // restores the existing `qwen4AttendDense` + `sigmoidGate` path.
+//
+// Verify windows (2 to 4 rows) take `fastVerifyKernel` once a load-time
+// self-check has matched it bit for bit against `verifyKernel`. Every score,
+// running max, exponential, sum and output element is the same expression on
+// the same operands in the same order. It reads the page table, the gate and
+// the newest key before the key loop, issues the key/value loads of `UNR`
+// keys before their scores, transposes the partial outputs through a padded
+// threadgroup buffer (no bank conflicts) six values per barrier, and sums each
+// output dimension over the 32 simdgroups with the butterfly `simd_sum`
+// performs (xor 1, 2, 4, 8, 16), exchanged so that lane j < 8 finishes
+// dimension j (one divide and gate per lane). Kill switch:
+// `DARKBLOOM_QWEN4_QSA_SDPA_FAST=0`.
+//
+// Given the raw q/k projections (`Qwen4QKPrework`), the same launch also does
+// the q/k norm and rope `qwen4_qsa_qk_norm_rope` would do for its own rows
+// (that kernel's per-row code; a separate launch otherwise), and one
+// threadgroup per kv head writes that head's window keys. Checked at load
+// against `qwen4_qsa_qk_norm_rope` + `verifyKernel`. Kill switch:
+// `DARKBLOOM_QWEN4_QSA_QK_PREWORK=0`.
 
 import Foundation
 import MLX
 import MLXFast
+import MLXRandom
 
 enum PagedDirectVectorSDPA {
     static let environmentKey = "DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA"
@@ -45,6 +65,55 @@ enum PagedDirectVectorSDPA {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabled }
 
+    static let fastEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SDPA_FAST"
+    static let fastEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment[fastEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// The self-check's verdict per dtype (nil: not checked in this process,
+    /// and serving never checks on first use).
+    nonisolated(unsafe) private static var fastVerdicts: [DType: Bool] = [:]
+
+    static func fastActive(_ dtype: DType) -> Bool {
+        fastEnabled && cacheLock.withLock { fastVerdicts[dtype] == true }
+    }
+
+    static let fastMaximumPages: Int32 = 1 << 18
+
+    static let preworkEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
+
+    static func preworkActive(_ dtype: DType) -> Bool {
+        preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
+    }
+
+    /// Whether `prework` describes this window's q/k projections in the
+    /// layout the fused launch reads.
+    static func preworkFits(
+        _ prework: Qwen4QKPrework, queries: MLXArray, keys: MLXArray
+    ) -> Bool {
+        let q = prework.rawQueries
+        let k = prework.rawKeys
+        return prework.rotaryDim == 64 && q.ndim == 4 && k.ndim == 4
+            && q.dim(0) == 1 && q.dim(1) == queries.dim(2) && q.dim(2) == queries.dim(1)
+            && q.dim(3) == headDim && q.dtype == queries.dtype
+            && k.dim(0) == 1 && k.dim(1) == keys.dim(2) && k.dim(2) == keys.dim(1)
+            && k.dim(3) == headDim && k.dtype == queries.dtype
+            && prework.queryNorm.ndim == 1 && prework.queryNorm.dim(0) == headDim
+            && prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
+    }
+
+    /// Query heads per threadgroup and keys per load batch of the fast launch.
+    static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
+        width >= 3 ? (2, 2) : (1, 1)
+    }
+
     /// Direct verify can use the current table for both reads and reserved
     /// writes, and publish the next RoPE offset alongside the write fence.
     private static let verifyPlanEnabled: Bool = {
@@ -59,6 +128,8 @@ enum PagedDirectVectorSDPA {
         let qH: Int
         let qL: Int
         let verifyPlan: Bool
+        let fast: Bool
+        let rotaryDim: Int
     }
 
     private static let launchCacheLimit = 64
@@ -153,7 +224,8 @@ enum PagedDirectVectorSDPA {
         offsets: MLXArray,
         writeSlots: [Int32],
         frontier: Int,
-        scale: Float
+        scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
         guard isEnabled,
             Device.defaultDevice().deviceType == .gpu,
@@ -210,10 +282,11 @@ enum PagedDirectVectorSDPA {
             }
         }
 
-        let gqa = qH / kvH
-        let hpt = (qL >= 3 && gqa % 2 == 0) ? 2 : 1
-        let headGroups = qH / hpt
-        let doCausal = qL > 1
+        // The fast launch addresses a page's rows with 32-bit offsets.
+        let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
+        let fused = fast ? prework.flatMap {
+            preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
+        } : nil
 
         let meta = verifyPlan
             ? windowMeta(frontier: frontier, width: qL, bound: bound0)
@@ -222,39 +295,64 @@ enum PagedDirectVectorSDPA {
         let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
         let scaleArray = cachedScale(scale)
 
-        let launch = cachedLaunch(
-            for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan)
-        ) {
-            let shape = [1, qL, qH * headDim]
-            let verifying =
-                (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
-            return (verifyPlan ? verifying : kernel).prepare(
-                template: [
-                    ("T", queries.dtype),
-                    ("KVH", kvH),
-                    ("HQ", qH),
-                    ("GQA", gqa),
-                    ("HPT", hpt),
-                    ("DO_CAUSAL", doCausal),
-                ],
-                grid: (1024 * headGroups, qL, 1),
-                threadGroup: (1024, 1, 1),
-                outputShapes: verifyPlan ? [shape, [1], [1]] : [shape, [1]],
-                outputDTypes: verifyPlan ? [queries.dtype, .int32, .int32] : [queries.dtype, .int32])
-        }
+        let launch = launch(
+            dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+            rotaryDim: fused?.rotaryDim ?? 0)
         // This only builds a lazy node. Decline before publishing the fence
         // if construction fails. Never retry a write after evaluation starts.
         guard let outputs = try? withError({
-            launch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, positionsOrSlots, meta, vbase,
-                group.writeFence, scaleArray,
-            ])
+            launch(
+                fused.map {
+                    [
+                        $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
+                        plan.table, positionsOrSlots, meta, vbase,
+                        group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
+                        cachedScale($0.eps), cachedScale($0.logBase),
+                    ]
+                } ?? [
+                    queries, keys, values, gate, segment.storage,
+                    plan.table, positionsOrSlots, meta, vbase,
+                    group.writeFence, scaleArray,
+                ])
         }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
 
         group.writeFence = outputs[1]
         record(width: qL)
         return (outputs[0], verifyPlan ? outputs[2] : nil)
+    }
+
+    private static func launch(
+        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
+        rotaryDim: Int = 0
+    ) -> MLXFast.MLXFastKernel.Launch {
+        cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+                rotaryDim: rotaryDim)
+        ) {
+            let gqa = qH / kvH
+            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+            let outputShape = [1, qL, qH * headDim]
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", dtype),
+                ("KVH", kvH),
+                ("HQ", qH),
+                ("GQA", gqa),
+                ("HPT", shape.hpt),
+                ("DO_CAUSAL", qL > 1),
+            ]
+            if fast { template.append(("UNR", shape.unr)) }
+            if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
+            let verifying =
+                (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
+            let fastKernel = rotaryDim > 0 ? preworkKernel : fastVerifyKernel
+            return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
+                template: template,
+                grid: (1024 * (qH / shape.hpt), qL, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
+                outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
+        }
     }
 
     private static let kernelHeader = """
@@ -643,6 +741,509 @@ enum PagedDirectVectorSDPA {
         return differing
     }
 
+    private static let fastHeader = kernelHeader + """
+
+        template <typename T>
+        inline void paged_direct_unpack8(uint4 packed, thread float* out) {
+          ushort2 a = as_type<ushort2>(packed.x);
+          ushort2 b = as_type<ushort2>(packed.y);
+          ushort2 c = as_type<ushort2>(packed.z);
+          ushort2 d = as_type<ushort2>(packed.w);
+          out[0] = float(as_type<T>(a.x));
+          out[1] = float(as_type<T>(a.y));
+          out[2] = float(as_type<T>(b.x));
+          out[3] = float(as_type<T>(b.y));
+          out[4] = float(as_type<T>(c.x));
+          out[5] = float(as_type<T>(c.y));
+          out[6] = float(as_type<T>(d.x));
+          out[7] = float(as_type<T>(d.y));
+        }
+        """
+
+    private static let fastVerifyKernel = MLXFast.metalKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_fast",
+        inputNames: [
+            "q", "k", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: fastKernelSource,
+        header: fastHeader,
+        ensureRowContiguous: false,
+        mutableInputs: ["segment"])
+
+    private static let preworkKernel = MLXFast.metalKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_qk",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: fastKernelSource,
+        header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n",
+        ensureRowContiguous: false,
+        mutableInputs: ["segment"])
+
+    private static let fastKernelSource = """
+            constexpr int BN = 32;
+            constexpr int BD = 32;
+            constexpr int D = 256;
+            constexpr int S = 16;
+
+            constexpr int BDP = BD + 1;
+            constexpr int RB = 6;
+            threadgroup float outputs[RB][BN * BDP];
+            threadgroup float max_scores[HPT][BN];
+            threadgroup float sum_exp_scores[HPT][BN];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup T qrow[HPT][D];
+            threadgroup T krow[4][D];
+            #endif
+
+            const int hg_idx = int(threadgroup_position_in_grid.x);
+            const int q_seq_idx = int(threadgroup_position_in_grid.y);
+            const uint lin = thread_index_in_threadgroup;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+
+            // Lane l holds the page of this simdgroup's key iteration l (bounded by the
+            // table's own length, so this read does not wait for meta).
+            const int pk = int(simdgroup_index_in_threadgroup) + 32 * int(thread_index_in_simdgroup);
+            const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+            const int N = meta[0];
+            const int frontier = meta[1];
+            const int qL = meta[2];
+            const int bound0 = meta[3];
+            const size_t v_offset = size_t(vbase[0]);
+
+            // Fused single-writer in-place KV write, as in the verify launch.
+            #ifndef CBV2_QK_PREWORK
+            if (hg_idx == 0 && q_seq_idx == 0) {
+              const int total_vecs = KVH * qL * 32;
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < total_vecs; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int row_t = vidx >> 5;
+                const int wh = row_t / qL;
+                const int wt = row_t % qL;
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t k_base =
+                    int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3;
+                const int64_t v_base =
+                    int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (lin == 0) {
+                fence[0] = previous[0] + 1;
+                next_offsets[0] = offsets[0] + qL;
+              }
+            }
+            #endif
+
+            const int q_head_base = hg_idx * HPT;
+            const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
+            const int hist_limit = min(frontier, limit);
+            const int my_page = page_raw - bound0;
+            const int jl = int(simd_lid & 7u);
+            T g_pre[HPT];
+            {
+              const int64_t g_s1 = gate_strides[1];
+              const int64_t g_s2 = gate_strides[2];
+              const int64_t g_s3 = gate_strides[3];
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                const int64_t gb = int64_t(q_seq_idx) * g_s1 + int64_t(q_head_base + h) * g_s2
+                    + int64_t(int(simd_gid) * 8 + jl) * g_s3;
+                g_pre[h] = gate[gb];
+              }
+            }
+            const int kv_head_idx = q_head_base / GQA;
+            const int d0 = int(simd_lid) * 8;
+            const float q_scale = scale[0];
+
+            #ifdef CBV2_QK_PREWORK
+            // q/k norm and rope of this threadgroup's rows (q_norm / k_norm, then the
+            // rope of the first ROT values), each row with `qwen4_qsa_qk_norm_rope`'s
+            // per-row code: simdgroup s < HPT takes the query row of head q_head_base + s,
+            // HPT <= s < HPT + qL the key row of token s - HPT of this kv head.
+            {
+              constexpr int N_READS = 4;
+              constexpr int BLOCKS = D / (32 * N_READS);
+              constexpr int HALF = ROT / 2;
+              static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
+              const int sgp = int(simd_gid);
+              const bool is_q = sgp < HPT;
+              if (is_q || sgp < HPT + qL) {
+                const uint lane = simd_lid;
+                const int l = is_q ? q_seq_idx : sgp - HPT;
+                const int64_t base = is_q
+                    ? int64_t(l) * xq_strides[1] + int64_t(q_head_base + sgp) * xq_strides[2]
+                    : int64_t(l) * xk_strides[1] + int64_t(kv_head_idx) * xk_strides[2];
+                const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+                const int offset = int(offsets[0]);
+                const float pos_l = static_cast<float>(int(l) + offset);
+                float costheta[N_READS];
+                float sintheta[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  const int d = int(lane) * N_READS + i2;
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  costheta[i2] = metal::fast::cos(theta);
+                  sintheta[i2] = metal::fast::sin(theta);
+                }
+                float values[BLOCKS * N_READS];
+                float wvs[BLOCKS * N_READS];
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    wvs[blk * N_READS + i2] =
+                        static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+                  }
+                }
+                float total = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int blk = 0; blk < BLOCKS; ++blk) {
+                    for (int i2 = 0; i2 < N_READS; ++i2) {
+                      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                      const float v0 = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
+                      values[blk * N_READS + i2] = v0;
+                      const float squared = v0 * v0;
+                      total = squared + total;
+                    }
+                  }
+                  total = 0.0f + total;
+                }
+                total = simd_sum(total);
+                T nrm[BLOCKS * N_READS];
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  const float mean = total * (1.0f / float(D));
+                  const float shifted = mean + eps[0];
+                  const float inv = metal::precise::rsqrt(shifted);
+                  for (int e = 0; e < BLOCKS * N_READS; ++e) {
+                    const float n = values[e] * inv;
+                    const float wscale = 1.0f + wvs[e];
+                    nrm[e] = static_cast<T>(n * wscale);
+                  }
+                }
+                threadgroup T* row = is_q ? qrow[sgp] : krow[sgp - HPT];
+                T partner[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
+                }
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int d = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    if (d >= ROT) {
+                      row[d] = nrm[blk * N_READS + i2];
+                    } else if (d < HALF) {
+                      float x1 = static_cast<float>(nrm[i2]);
+                      float x2 = static_cast<float>(partner[i2]);
+                      float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
+                      float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
+                      row[d] = static_cast<T>(rx1);
+                      row[d + HALF] = static_cast<T>(rx2);
+                    }
+                  }
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The KV write of this kv head's window tokens: one threadgroup per kv head.
+            if (q_seq_idx == 0 && q_head_base % GQA == 0) {
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < qL * 32; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int wt = vidx >> 5;
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(kv_head_idx)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t v_base =
+                    int64_t(kv_head_idx) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                for (int e = 0; e < 8; ++e) {
+                  segment[dst + size_t(e)] = krow[wt][vec_d * 8 + e];
+                }
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (hg_idx == 0 && lin == 0) {
+                fence[0] = previous[0] + 1;
+                next_offsets[0] = offsets[0] + qL;
+              }
+            }
+            #endif
+            float qv[HPT][8];
+            float o[HPT][8];
+            float max_score[HPT];
+            float sum_exp_score[HPT];
+
+            #ifndef CBV2_QK_PREWORK
+            const int64_t q_s1 = q_strides[1];
+            const int64_t q_s2 = q_strides[2];
+            const int64_t q_s3 = q_strides[3];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              const int qh = q_head_base + h;
+              const int64_t qb =
+                  int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
+            #else
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(qrow[h][d0 + j]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
+            #endif
+
+            float kv[8];
+            float vv[8];
+            // This simdgroup's key among the newest tokens [frontier, limit), if any, read
+            // before the history loop.
+            const int i_new = frontier + ((int(simd_gid) - frontier) % BN + BN) % BN;
+            float kn[8];
+            float vn[8];
+            if (i_new < limit) {
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              const int local_t = i_new - frontier;
+              const int64_t vb =
+                  int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+            #ifdef CBV2_QK_PREWORK
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                kn[j] = static_cast<float>(krow[local_t][d0 + j]);
+                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              }
+            #else
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t kb =
+                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                kn[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              }
+            #endif
+            }
+            // Page p, slot s of this kv head and lane: kbase + p * KVH * S * D + s * D.
+            const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+            const device T* vbase_p = kbase + v_offset;
+
+            // Pass 1: historical keys [0, hist_limit) from the paged segment, UNR keys'
+            // loads issued before their scores and updates.
+            int i = int(simd_gid);
+            {
+              int it = 0;
+              for (; i + BN * (UNR - 1) < hist_limit; i += BN * UNR, it += UNR) {
+                uint4 kp[UNR];
+                uint4 vp[UNR];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  const int ii = i + BN * u;
+                  const int lp = simd_shuffle(my_page, ushort(it + u));
+                  const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(ii & 15) * uint(D));
+                  kp[u] = *((const device uint4*)(kbase + src));
+                  vp[u] = *((const device uint4*)(vbase_p + src));
+                }
+                float sc[UNR][HPT];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  paged_direct_unpack8<T>(kp[u], kv);
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    float score = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 8; ++j) {
+                      score += qv[h][j] * kv[j];
+                    }
+                    sc[u][h] = simd_sum(score);
+                  }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < UNR; ++u) {
+                  paged_direct_unpack8<T>(vp[u], vv);
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    const float score = sc[u][h];
+                    float new_max = max(max_score[h], score);
+                    float factor = metal::fast::exp(max_score[h] - new_max);
+                    float exp_score = metal::fast::exp(score - new_max);
+                    max_score[h] = new_max;
+                    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 8; ++j) {
+                      o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                    }
+                  }
+                }
+              }
+              for (; i < hist_limit; i += BN, ++it) {
+                const int lp = simd_shuffle(my_page, ushort(it));
+                const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+                paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), kv);
+                paged_direct_unpack8<T>(*((const device uint4*)(vbase_p + src)), vv);
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  float score = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    score += qv[h][j] * kv[j];
+                  }
+                  score = simd_sum(score);
+                  float new_max = max(max_score[h], score);
+                  float factor = metal::fast::exp(max_score[h] - new_max);
+                  float exp_score = metal::fast::exp(score - new_max);
+                  max_score[h] = new_max;
+                  sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                  }
+                }
+              }
+            }
+
+            // Pass 2: the newest key, if this simdgroup has one (i == i_new here).
+            if (i < limit) {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                float score = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  score += qv[h][j] * kn[j];
+                }
+                score = simd_sum(score);
+                float new_max = max(max_score[h], score);
+                float factor = metal::fast::exp(max_score[h] - new_max);
+                float exp_score = metal::fast::exp(score - new_max);
+                max_score[h] = new_max;
+                sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  o[h][j] = o[h][j] * factor + exp_score * vn[j];
+                }
+              }
+            }
+
+            // Cross-simdgroup reduction in the reference order. The 8 * HPT output values
+            // of each simdgroup are transposed through a padded buffer RB at a time; each
+            // dimension's sum over the 32 simdgroups is the butterfly simd_sum performs
+            // (xor 1, 2, 4, 8, 16), with a simdgroup's 8 dimensions exchanged so that
+            // lane j ends with dimension j.
+            const int out_d0 = int(simd_gid) * 8;
+            const uint lb0 = simd_lid & 1u;
+            const uint lb1 = (simd_lid >> 1) & 1u;
+            const uint lb2 = (simd_lid >> 2) & 1u;
+            constexpr int NV = 8 * HPT;
+            constexpr int ROUNDS = (NV + RB - 1) / RB;
+            float x[HPT][8];
+            float factor[HPT];
+            float total_sum[HPT];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < ROUNDS; ++r) {
+              if (r > 0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              if (r == 0 && simd_lid == 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  max_scores[h][simd_gid] = max_score[h];
+                  sum_exp_scores[h][simd_gid] = sum_exp_score[h];
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const int f = r * RB + b;
+                if (f < NV) {
+                  outputs[b][simd_lid * BDP + simd_gid] = o[f / 8][f % 8];
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (r == 0) {
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  const float ms = max_scores[h][simd_lid];
+                  const float new_max = simd_max(ms);
+                  factor[h] = metal::fast::exp(ms - new_max);
+                  total_sum[h] = simd_sum(sum_exp_scores[h][simd_lid] * factor[h]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const int f = r * RB + b;
+                if (f < NV) {
+                  x[f / 8][f % 8] = outputs[b][simd_gid * BDP + simd_lid] * factor[f / 8];
+                }
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              float a4[4];
+              _Pragma("clang loop unroll(full)")
+              for (int k2 = 0; k2 < 4; ++k2) {
+                const float lo = x[h][2 * k2];
+                const float hi = x[h][2 * k2 + 1];
+                a4[k2] = (lb0 ? hi : lo) + simd_shuffle_xor(lb0 ? lo : hi, ushort(1));
+              }
+              float a2[2];
+              _Pragma("clang loop unroll(full)")
+              for (int k2 = 0; k2 < 2; ++k2) {
+                const float lo = a4[2 * k2];
+                const float hi = a4[2 * k2 + 1];
+                a2[k2] = (lb1 ? hi : lo) + simd_shuffle_xor(lb1 ? lo : hi, ushort(2));
+              }
+              float acc = (lb2 ? a2[1] : a2[0]) + simd_shuffle_xor(lb2 ? a2[0] : a2[1], ushort(4));
+              acc = acc + simd_shuffle_xor(acc, ushort(8));
+              acc = acc + simd_shuffle_xor(acc, ushort(16));
+              const float val = total_sum[h] == 0.0f ? acc : metal::precise::divide(acc, total_sum[h]);
+              if (simd_lid < 8) {
+                const int qh = q_head_base + h;
+                const size_t o_base =
+                    (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                PagedDirectSigmoid sig;
+                const T attn_val = static_cast<T>(val);
+                out[o_base + size_t(jl)] = attn_val * sig(g_pre[h]);
+              }
+            }
+            """
+
     private static let kernelSource = """
             constexpr int BN = 32;
             constexpr int BD = 32;
@@ -881,6 +1482,188 @@ enum PagedDirectVectorSDPA {
             }
             """
 
+    /// One verify window of the self-check: `fastVerifyKernel` against
+    /// `verifyKernel` on the same inputs (separate segment copies), bit for
+    /// bit: output, fence, next offsets and the written segment.
+    private static func checkFast(
+        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float
+    ) -> Bool {
+        let kvH = 2
+        let qH = 16
+        let frontier = n - qL
+        let rowPages = (n + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let pageElements = kvH * pageSize * headDim
+        let valueOffset = segmentPages * pageElements
+        // Local page 0 stays unused; the row's pages are a permutation of the rest.
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func segment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentA = segment()
+        let segmentB = segment()
+        let queries =
+            (MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)
+        let keys = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 3))
+            .asType(dtype)
+        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype)
+        // The model's gate is a strided view; this one is too.
+        let gate =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let previous = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        eval(segmentA, segmentB, table, queries, keys, values, gate)
+        func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
+            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
+                queries, keys, values, gate, storage, table, offsets, meta, vbase,
+                previous, scale,
+            ])
+        }
+        let reference = run(false, segmentA)
+        let candidate = run(true, segmentB)
+        guard reference.count == 3, candidate.count == 3 else { return false }
+        eval(reference + candidate)
+        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+        return bits(reference[0]) == bits(candidate[0])
+            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+            && bits(segmentA) == bits(segmentB)
+    }
+
+    /// One window of the fused q/k self-check: `prepare` (the q/k norm and
+    /// rope launch) + `verifyKernel` against the fused launch on the raw
+    /// projections (separate segment copies), bit for bit.
+    private static func checkPrework(
+        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
+        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool {
+        let kvH = 2
+        let qH = 16
+        let frontier = n - qL
+        let rowPages = (n + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func segment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentA = segment()
+        let segmentB = segment()
+        // The model's q projection is the first half of each head's row.
+        let rawQueries =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let rawKeys =
+            (MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
+            .asType(dtype)
+        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype)
+        let gate =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let previous = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        eval(segmentA, segmentB, table, rawQueries, rawKeys, values, gate)
+        guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
+        let reference = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: false)([
+                prepared.queries, prepared.keys, values, gate, segmentA, table, offsets, meta,
+                vbase, previous, scale,
+            ])
+        let candidate = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+            rotaryDim: rotaryDim)([
+                rawQueries, rawKeys, values, gate, segmentB, table, offsets, meta, vbase,
+                previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
+            ])
+        guard reference.count == 3, candidate.count == 3 else { return false }
+        eval(reference + candidate)
+        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+        return bits(reference[0]) == bits(candidate[0])
+            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+            && bits(segmentA) == bits(segmentB)
+    }
+
+    /// Load-time self-check of the fused q/k launch (after `preCheckFast`
+    /// passed for `dtype`): the widths and row lengths of `preCheckFast`, two
+    /// magnitudes, the model's own norm weights. Returns whether it matched;
+    /// a mismatch keeps the separate q/k launch.
+    static func preCheckPrework(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        guard preworkEnabled, fastActive(dtype), rotaryDim == 64,
+            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+        else { return nil }
+        let cases: [(width: Int, keys: Int)] = [
+            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+            (3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
+        ]
+        var same = true
+        for (index, c) in cases.enumerated() where same {
+            for (seed, magnitude) in [(UInt64(71), Float(1)), (UInt64(73), Float(6))] where same {
+                same = checkPrework(
+                    dtype: dtype, width: c.width, keys: c.keys,
+                    seed: seed + UInt64(16 * index), magnitude: magnitude,
+                    queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+                    rotaryDim: rotaryDim, prepare: prepare)
+            }
+        }
+        cacheLock.withLock { preworkVerdicts[dtype] = same }
+        return same
+    }
+
+    /// Load-time self-check of the fast verify launch at every width it
+    /// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
+    /// that cross a page, the longest row, two input magnitudes. Returns
+    /// (dtypes checked, failed); a failed dtype keeps `verifyKernel`.
+    static func preCheckFast(dtypes: [DType]) -> (checked: Int, failed: Int) {
+        guard isEnabled, fastEnabled, Device.defaultDevice().deviceType == .gpu else { return (0, 0) }
+        let cases: [(width: Int, keys: Int)] = [
+            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+            (3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
+        ]
+        var checked = 0
+        var failed = 0
+        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+            var same = true
+            for (index, c) in cases.enumerated() where same {
+                for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same {
+                    same = checkFast(
+                        dtype: dtype, width: c.width, keys: c.keys,
+                        seed: seed + UInt64(16 * index), magnitude: magnitude)
+                }
+            }
+            cacheLock.withLock { fastVerdicts[dtype] = same }
+            checked += 1
+            if !same { failed += 1 }
+        }
+        return (checked, failed)
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)
     static func record(width: Int) {
@@ -907,4 +1690,50 @@ public enum CBv2SDPATail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
     public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckTail() }
+}
+
+/// The fast verify launch's load-time self-check (`PagedDirectVectorSDPA`).
+public enum Qwen4PagedVerifySDPA {
+    public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+        PagedDirectVectorSDPA.preCheckFast(dtypes: dtypes)
+    }
+
+    /// The fused q/k launch's self-check; nil when it does not apply.
+    /// `prepare(rawQueries, rawKeys, ropeOffsets)` is the separate q/k launch.
+    public static func preCheckPrework(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        PagedDirectVectorSDPA.preCheckPrework(
+            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+            rotaryDim: rotaryDim, prepare: prepare)
+    }
+}
+
+/// The raw q/k projections of a verify window, for a launch that does their
+/// norm and rope itself (`PagedDirectVectorSDPA`): `rawQueries [1, L, HQ, D]`
+/// and `rawKeys [1, L, KVH, D]` (projection views), the norm weights and eps,
+/// `logBase = log2(rope base)` and the rotary width.
+public struct Qwen4QKPrework {
+    public let rawQueries: MLXArray
+    public let rawKeys: MLXArray
+    public let queryNorm: MLXArray
+    public let keyNorm: MLXArray
+    public let eps: Float
+    public let logBase: Float
+    public let rotaryDim: Int
+
+    public init(
+        rawQueries: MLXArray, rawKeys: MLXArray, queryNorm: MLXArray, keyNorm: MLXArray,
+        eps: Float, logBase: Float, rotaryDim: Int
+    ) {
+        self.rawQueries = rawQueries
+        self.rawKeys = rawKeys
+        self.queryNorm = queryNorm
+        self.keyNorm = keyNorm
+        self.eps = eps
+        self.logBase = logBase
+        self.rotaryDim = rotaryDim
+    }
 }

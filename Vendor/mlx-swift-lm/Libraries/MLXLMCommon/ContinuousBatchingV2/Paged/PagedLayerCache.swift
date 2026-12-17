@@ -3412,7 +3412,8 @@ extension PagedLayerCache {
     /// taken after slot reservation or on a validation fault, or `nil` before
     /// any state change when ineligible.
     public func qwen4AttendDenseGated(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
@@ -3463,7 +3464,14 @@ extension PagedLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return (faultOutput(queries), false) }
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        // With `prework` the window's own launch can norm and rope q/k; the
+        // submission then holds their projections, not the separate launch.
+        CBv2LayerSubmission.layerBoundary(
+            layer: layerIndex,
+            prework.flatMap {
+                PagedDirectVectorSDPA.preworkActive(queries.dtype)
+                    ? [$0.rawQueries, $0.rawKeys, values] : nil
+            } ?? [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3493,7 +3501,7 @@ extension PagedLayerCache {
                 queries: queries, keys: keys, values: values, gate: gate,
                 group: group, segment: segment, plan: plan,
                 pages: row.table, offsets: cachedPositionOffsets,
-                writeSlots: writeSlots, frontier: frontier, scale: scale)
+                writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             advancePositionOffsets(by: l, fused: direct.nextOffsets)
