@@ -33,6 +33,13 @@ public enum Qwen4ExpHCPrefillNaxInvocation: Sendable {
 
 enum Qwen4ExpHCPrefillNax {
     static let envFlag = "DARKBLOOM_QWEN4_HC_PREFILL_NAX"
+    /// `DARKBLOOM_QWEN4_HC_PREFILL_UP_BAND=0` keeps the row-major threadgroup
+    /// grid instead of 4-column bands (pure integer group permutation).
+    static let bandEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_UP_BAND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     /// MLX takes its NAX qmm for the up projection from here on (below,
     /// qmv and the split-K variants serve the rows).
     static let minimumRows = 64
@@ -276,7 +283,7 @@ enum Qwen4ExpHCPrefillNax {
             let built = (staged ? stagedKernel : (late ? lateKernel! : kernel)).prepare(
                 template: [
                     ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden),
-                    ("INJECT", hasInject),
+                    ("INJECT", hasInject), ("BAND", bandEnabled),
                 ],
                 grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1),
                 threadGroup: (128, 1, 1),
@@ -374,8 +381,17 @@ enum Qwen4ExpHCPrefillNax {
         const uint t = thread_index_in_threadgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
-        const int y = int(threadgroup_position_in_grid.y) * 64;
-        const int h = int(threadgroup_position_in_grid.x) * 16;
+        const uint gx = threadgroups_per_grid.x;
+        const uint gy = threadgroups_per_grid.y;
+        uint col = threadgroup_position_in_grid.x;
+        uint row_tile = threadgroup_position_in_grid.y;
+        if (BAND && (gx % 4u == 0u)) {
+          const uint idx = row_tile * gx + col;
+          col = (idx / (4u * gy)) * 4u + (idx % 4u);
+          row_tile = (idx / 4u) % gy;
+        }
+        const int y = int(row_tile) * 64;
+        const int h = int(col) * 16;
         const int m = y + int(sg) * 16;
         const device T* xa = act + size_t(m) * R;
 
@@ -443,7 +459,7 @@ enum Qwen4ExpHCPrefillNax {
           _Pragma("clang loop unroll(full)")
           for (short c = 0; c < 4; c++) op[c] = total[c] * T(0.25f);
         }
-        if (threadgroup_position_in_grid.x == 0) {
+        if (col == 0u) {
           for (int i = int(t); i < 64 * 4; i += 128) {
             const size_t idx = size_t(y) * 4 + i;
             T scaled = raw[idx] / T(4.0f);
@@ -713,8 +729,17 @@ enum Qwen4ExpHCPrefillNax {
                 const uint t = thread_index_in_threadgroup;
                 const uint sg = simdgroup_index_in_threadgroup;
                 const ushort lane = ushort(thread_index_in_simdgroup);
-                const int y_row = int(threadgroup_position_in_grid.y) * 64;
-                const int h0 = int(threadgroup_position_in_grid.x) * 16;
+                const uint gx = threadgroups_per_grid.x;
+                const uint gy = threadgroups_per_grid.y;
+                uint col = threadgroup_position_in_grid.x;
+                uint row_tile = threadgroup_position_in_grid.y;
+                if (BAND && (gx % 4u == 0u)) {
+                    const uint idx = row_tile * gx + col;
+                    col = (idx / (4u * gy)) * 4u + (idx % 4u);
+                    row_tile = (idx / 4u) % gy;
+                }
+                const int y_row = int(row_tile) * 64;
+                const int h0 = int(col) * 16;
                 const int bi = (L::NR * int(t)) / L::BCP;
                 const int bj = (L::NR * int(t)) % L::BCP;
                 const int wrow = (bi / 16) * H + h0 + (bi % 16);
@@ -792,7 +817,7 @@ enum Qwen4ExpHCPrefillNax {
                         }
                     }
                 }
-                if (INJECT && threadgroup_position_in_grid.x == 0) {
+                if (INJECT && col == 0u) {
                     for (int i = int(t); i < 64 * 4; i += 128) {
                         const int row = y_row + i / 4;
                         if (row >= M) continue;

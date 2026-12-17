@@ -34,6 +34,14 @@ enum Qwen4ExpHCPrefillDown {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_HC_DOWN_INTERLEAVE=0` keeps inject groups in a suffix
+    /// after all down tiles instead of 2:1 interleaving (pure group permutation).
+    static let interleaveEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_INTERLEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
 
@@ -91,7 +99,10 @@ enum Qwen4ExpHCPrefillDown {
         let groups = (rows + 7) / 8
         let first = joint(
             [normed.reshaped([rows, 8192]), d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
-            template: [("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192)],
+            template: [
+                ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
+                ("INTERLEAVE", interleaveEnabled),
+            ],
             grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
         guard first.count == 2 else { return nil }
@@ -206,7 +217,19 @@ enum Qwen4ExpHCPrefillDown {
         const int N = int(scales_shape[0]);
         const int mt = (M + 63) / 64;
         const int tiles = (N / 64) * mt * P;
-        const int tg = int(threadgroup_position_in_grid.x);
+        const int groups = (M + 7) / 8;
+        const int raw_tg = int(threadgroup_position_in_grid.x);
+        int tg = raw_tg;
+        if (INTERLEAVE) {
+            const int pairs = min(tiles / 2, groups);
+            if (raw_tg < 3 * pairs) {
+                tg = (raw_tg % 3 == 2) ? (tiles + raw_tg / 3) : (2 * (raw_tg / 3) + (raw_tg % 3));
+            } else {
+                const int rem = raw_tg - 3 * pairs;
+                const int rem_tiles = tiles - 2 * pairs;
+                tg = (rem < rem_tiles) ? (2 * pairs + rem) : (tiles + pairs + (rem - rem_tiles));
+            }
+        }
         const uint sg = simdgroup_index_in_threadgroup;
         if (tg < tiles) {
             const int KP = K / P;

@@ -49,14 +49,25 @@ enum Qwen4ExpLastLayerTail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_LAST_LAYER_MOE_SINGLE_ROW=0` disables executing only
+    /// the final token's 8 routed expert assignments on layer 39.
+    static let singleRowEnabled: Bool = {
+        guard enabledInProcess else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_MOE_SINGLE_ROW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var mixOK = false
     nonisolated(unsafe) private static var tail320OK = false
+    nonisolated(unsafe) private static var singleRowOK = false
     static var mixVerified: Bool { lock.withLock { mixOK } }
     static var tail320Verified: Bool {
         mlpTailEnabled && lock.withLock { verified && mixOK && tail320OK }
     }
+    static var singleRowVerified: Bool { lock.withLock { singleRowOK } }
 
     /// Rows to keep for a forward of `width` rows, or 0.
     static func rows(width: Int, batch: Int) -> Int {
@@ -84,7 +95,9 @@ enum Qwen4ExpLastLayerTail {
             let key = MLXRandom.key(UInt64(1234 + seed))
             let x = (MLXRandom.normal([1, width, 2048], key: key) * 0.7).asType(.bfloat16)
             let full = layer.routedMLP(x)
-            let tailFull = layer.routedMLP(x, tailRows: tailRows)
+            let tailFull = Qwen4ExpSparseMoePrefill.$singleRowOverride.withValue(false) {
+                layer.routedMLP(x, tailRows: tailRows)
+            }
             let kept = full[0..., (width - tailRows)..., 0...]
             let tail = tailFull[0..., (width - tailRows)..., 0...]
             let same = arrayEqual(kept.view(dtype: .uint16), tail.view(dtype: .uint16))
@@ -99,6 +112,43 @@ enum Qwen4ExpLastLayerTail {
             "[qwen4-last-layer-tail] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
+        if ok, singleRowEnabled {
+            preCheckSingleRow(layer)
+        }
+    }
+
+    /// Compare the final token's output from the 8-descriptor single-row routed
+    /// path against full-window layer-39 MoE at BOTH 512 and 320 rows using the
+    /// real last-layer weights, bit for bit.
+    static func preCheckSingleRow(_ layer: Qwen4ExpDecoderLayer) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let ok = (try? withError { fault -> Bool in
+            guard Qwen4ExpNAXGateUp.activeOptions != nil, Qwen4ExpPrefillMoENax.gemmEnabled else {
+                return false
+            }
+            for width in [512, tail320Rows] {
+                for (seed, scale) in [(1234, Float(0.7)), (1235, 2.5), (9001, 15.0)] {
+                    let key = MLXRandom.key(UInt64(seed + width))
+                    let x = (MLXRandom.normal([1, width, 2048], key: key) * scale).asType(.bfloat16)
+                    let full = layer.routedMLP(x)
+                    let single = Qwen4ExpSparseMoePrefill.$singleRowOverride.withValue(true) {
+                        layer.routedMLP(x, tailRows: tailRows)
+                    }
+                    let want = full[0..., (width - 1)..., 0...]
+                    let got = single[0..., (width - 1)..., 0...]
+                    try fault.check()
+                    try checkedEval(want, got)
+                    guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
+                }
+            }
+            return true
+        }) ?? false
+        lock.withLock { singleRowOK = ok }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let msg =
+            "[qwen4-last-layer-single-row] load-time self-check: \(ok ? "ok" : "declined (keeps 128-row tail)"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(msg.utf8))
     }
 
     /// The final hyper-connection mix of the kept rows against the same rows
@@ -172,7 +222,9 @@ enum Qwen4ExpLastLayerTail {
                     (mlpMixed, mlpHyper, mlpInject) = mlpHC(h)
                 }
             }
-            let mlpBranch = layer.routedMLP(mlpMixed, tailRows: tail)
+            let mlpBranch = Qwen4ExpSparseMoePrefill.$singleRowOverride.withValue(false) {
+                layer.routedMLP(mlpMixed, tailRows: tail)
+            }
             let keepStart = mlpHyper.dim(1) - tail
             return layer.materialize(
                 .pending(

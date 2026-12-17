@@ -111,13 +111,51 @@ enum Qwen4ExpSparseMoePrefill {
     }
     private static let bankModules = BankModules()
 
+    /// Load-time self-check override for `DARKBLOOM_QWEN4_LAST_LAYER_MOE_SINGLE_ROW`.
+    @TaskLocal static var singleRowOverride: Bool?
+
+    private static let singleRowDescriptorsKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_single_row_descriptors",
+        inputNames: ["expert_ids", "row_index"],
+        outputNames: ["tiles", "tile_count", "row_map", "inverse"],
+        source: """
+            const uint k = thread_position_in_grid.x;
+            if (k < 8u) {
+              tiles[k * 4u + 0u] = k;
+              tiles[k * 4u + 1u] = expert_ids[k];
+              tiles[k * 4u + 2u] = 1u;
+              tiles[k * 4u + 3u] = 0u;
+              row_map[k] = row_index[0];
+              inverse[k] = k;
+            }
+            if (k == 0u) {
+              tile_count[0] = 8u;
+            }
+            """,
+        ensureRowContiguous: true)
+
+    static func buildSingleRowSorted(expertIDs: MLXArray, finalRowIndex: Int)
+        -> Qwen4ExpPrefillMoE.Sorted
+    {
+        let ids = expertIDs.reshaped([8]).asType(.uint32)
+        let out = singleRowDescriptorsKernel(
+            [ids, MLXArray([UInt32(finalRowIndex)])],
+            grid: (8, 1, 1), threadGroup: (8, 1, 1),
+            outputShapes: [[32], [1], [8], [8]],
+            outputDTypes: [.uint32, .uint32, .uint32, .uint32])
+        return Qwen4ExpPrefillMoE.Sorted(
+            ids: ids, inverse: out[3], rowMap: out[2], tiles: out[0], tileCount: out[1],
+            tileRows: 64, maxTiles: 8)
+    }
+
     /// The block's output for a prompt window, or nil (the caller keeps the
     /// shared block). When `tailRows > 0 && tailRows < x.dim(1)`, router and
     /// shared expert still run on the full window (keeping identical split-K
     /// reduction order on M5 Max), while routed MoE sort/GEMMs/combine run on
     /// only the last `tailRows` rows and leading unread rows are zero-padded.
     static func apply(
-        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
+        extraGateUpDependencies: [MLXArray] = []
     ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
@@ -184,6 +222,92 @@ enum Qwen4ExpSparseMoePrefill {
                 }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
+        // Layer 39 single-row routed tail (`DARKBLOOM_QWEN4_LAST_LAYER_MOE_SINGLE_ROW`):
+        // full-width router, shared expert and shared gate stay unchanged; routed
+        // GEMMs run only the final token's 8 expert descriptors through the exact
+        // checked NAX kernel, then combine and zero-pad leading unread rows.
+        let useSingleRowTail =
+            narrowTail
+            && (singleRowOverride
+                ?? (Qwen4ExpLastLayerTail.singleRowEnabled
+                    && Qwen4ExpLastLayerTail.singleRowVerified
+                    && Qwen4ExpPromptTailHead.enabledInProcess))
+        if useSingleRowTail, let nax = Qwen4ExpNAXGateUp.activeOptions, nax.swiGLU, nax.down {
+            let lastRow = length - 1
+            let singleIDs = route.expertIDs[0..., lastRow, 0...].reshaped([8]).asType(.uint32)
+            let singleSorted = buildSingleRowSorted(expertIDs: singleIDs, finalRowIndex: lastRow)
+            let fullFlatX = x.reshaped([length, x.dim(-1)])
+            let earlySingle =
+                routerEarly
+                ?? (besideExperts
+                    ? Qwen4ExpPrefillShared.early(
+                        block, depends(input: x, dependencies: [singleSorted.ids]))
+                    : nil)
+            let singleGateUpInput =
+                besideExperts && routerEarly == nil && earlySingle != nil
+                ? depends(input: fullFlatX, dependencies: [earlySingle!.act, earlySingle!.gate])
+                : fullFlatX
+            if Qwen4ExpPrefillMoENax.supportsSingleRow(
+                x: singleGateUpInput, sorted: singleSorted, rowMap: singleSorted.rowMap,
+                weight: banks.gateUp.weight, scales: banks.gateUp.scales,
+                biases: banks.gateUp.biases, swiGLU: true)
+            {
+                var singleAct = P.substage("moe.gateup") {
+                    Qwen4ExpPrefillMoENax.launchSingleRow(
+                        x: singleGateUpInput, sorted: singleSorted, rowMap: singleSorted.rowMap,
+                        weight: banks.gateUp.weight, scales: banks.gateUp.scales,
+                        biases: banks.gateUp.biases, swiGLU: true)
+                }
+                if besideExperts, routerEarly == nil, let earlySingle {
+                    singleAct = depends(input: singleAct, dependencies: [earlySingle.output])
+                }
+                if Qwen4ExpPrefillMoENax.supportsSingleRow(
+                    x: singleAct, sorted: singleSorted, rowMap: nil,
+                    weight: banks.down.weight, scales: banks.down.scales,
+                    biases: banks.down.biases, swiGLU: false)
+                {
+                    let singleDown = P.substage("moe.down") {
+                        Qwen4ExpPrefillMoENax.launchSingleRow(
+                            x: singleAct, sorted: singleSorted, rowMap: nil,
+                            weight: banks.down.weight, scales: banks.down.scales,
+                            biases: banks.down.biases, swiGLU: false)
+                    }
+                    let sharedYFull = P.substage("moe.shared") {
+                        earlySingle?.output ?? Qwen4ExpPrefillShared.output(block.sharedExpert, x)
+                    }
+                    let sharedGateFull = P.substage("moe.sgate") {
+                        earlySingle?.gate ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+                    }
+                    let singleSharedY = sharedYFull[0..., lastRow..., 0...]
+                    let singleSharedGate = sharedGateFull[0..., lastRow..., 0...]
+                    let singleWeights = route.routeScores[0..., lastRow, 0...].reshaped([1, 8])
+                        .asType(x.dtype)
+                    let singleOut: MLXArray
+                    if let fused = Qwen4ExpMoEPrefillCombine.applySingleRow(
+                        sortedOutputs: MLX.squeezed(singleDown, axis: -2),
+                        inverseOrder: singleSorted.inverse, weights: singleWeights,
+                        sharedGate: singleSharedGate, sharedY: singleSharedY,
+                        outputShape: [1, 1, x.dim(2)])
+                    {
+                        singleOut = fused
+                    } else {
+                        let down2D = MLX.squeezed(singleDown, axis: -2)
+                        var acc = MLXArray.zeros([1, 1, x.dim(2)], dtype: x.dtype)
+                        for slot in 0 ..< 8 {
+                            let row = down2D[slot ..< (slot + 1), 0...].reshaped([1, 1, x.dim(2)])
+                            let w = singleWeights[0 ..< 1, slot ..< (slot + 1)].reshaped([1, 1, 1])
+                            let term = (row.asType(.float32) * w.asType(.float32)).asType(x.dtype)
+                            acc = (acc + term).asType(x.dtype)
+                        }
+                        singleOut = Qwen4ExpFusions.sharedExpertCombine(
+                            acc, singleSharedGate, singleSharedY)
+                    }
+                    lock.withLock { calls += 1 }
+                    let zeros = MLXArray.zeros([x.dim(0), lastRow, x.dim(2)], dtype: singleOut.dtype)
+                    return concatenated([zeros, singleOut], axis: 1)
+                }
+            }
+        }
         let routedX = narrowTail ? x[0..., tailStart..., 0...] : x
         let routedIDs = narrowTail ? route.expertIDs[0..., tailStart..., 0...] : route.expertIDs
         let routedScores = narrowTail ? route.routeScores[0..., tailStart..., 0...] : route.routeScores
@@ -275,10 +399,18 @@ enum Qwen4ExpSparseMoePrefill {
         let naxGateUpInputPlain = rowMapped ? flatX : (sorted.rows ?? flatX)
         // Beside the experts: the shared gate/up and gate are encoded just before
         // the routed gate/up, in its epoch (no buffer of theirs is read by it).
+        var gateUpDeps: [MLXArray] = []
+        if besideExperts && routerEarly == nil, let early {
+            gateUpDeps.append(early.act)
+            gateUpDeps.append(early.gate)
+        }
+        if !extraGateUpDependencies.isEmpty {
+            gateUpDeps.append(contentsOf: extraGateUpDependencies)
+        }
         let naxGateUpInput =
-            besideExperts && routerEarly == nil && early != nil
-            ? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
-            : naxGateUpInputPlain
+            gateUpDeps.isEmpty
+            ? naxGateUpInputPlain
+            : depends(input: naxGateUpInputPlain, dependencies: gateUpDeps)
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(

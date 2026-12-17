@@ -15,6 +15,13 @@ import MLXNN
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
     nonisolated(unsafe) static var verified = false
+    /// `DARKBLOOM_QWEN4_GDN_HALF_OUT_BAND=0` keeps the row-major threadgroup
+    /// grid instead of 4-column bands (pure integer group permutation).
+    static let bandEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_BAND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
 
     static func supports(_ linear: Linear) -> QuantizedLinear? {
         guard let q = linear as? QuantizedLinear,
@@ -34,7 +41,7 @@ enum Qwen4ExpGDNHalfOut {
         let m = x.dim(0)
         return kernel(
             [x, q.weight, q.scales, q.biases!],
-            template: [("T", x.dtype), ("K", k), ("N", n)],
+            template: [("T", x.dtype), ("K", k), ("N", n), ("BAND", bandEnabled)],
             grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
     }
@@ -71,9 +78,17 @@ enum Qwen4ExpGDNHalfOut {
         outputNames: ["y"],
         source: """
             threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            uint3 tid = threadgroup_position_in_grid;
+            if (BAND && (threadgroups_per_grid.x % 4u == 0u)) {
+              const uint gx = threadgroups_per_grid.x;
+              const uint gy = threadgroups_per_grid.y;
+              const uint idx = tid.y * gx + tid.x;
+              tid.x = (idx / (4u * gy)) * 4u + (idx % 4u);
+              tid.y = (idx / 4u) % gy;
+            }
             qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
                 w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
+                tid, simdgroup_index_in_threadgroup,
                 thread_index_in_simdgroup);
             """,
         header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"

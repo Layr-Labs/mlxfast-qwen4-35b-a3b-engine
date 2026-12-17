@@ -21,10 +21,18 @@ import MLXLMCommon
 /// front chosen there. Kill: `DARKBLOOM_QWEN4_EXPERT_FRONT_LANES=0`.
 extension Qwen4ExpExpertFront {
     static let lanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_LANES")
+    static let laneSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_LANE_SUMS")
+    static let lanePrepXEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_PREP_X")
+
+    enum ActivationPrep {
+        case none, sums, prepared
+    }
 
     /// `routeOnce`: the ids come from their own launch (the separate front);
     /// else every routed threadgroup recomputes them (the folded front).
-    func laneProducts(_ x: MLXArray, routeOnce: Bool) -> Output? {
+    func laneProducts(
+        _ x: MLXArray, routeOnce: Bool, activationPrep: ActivationPrep = .none
+    ) -> Output? {
         func valid(_ bank: Packed, _ shape: [Int]) -> Bool {
             bank.weight.dtype == .uint32 && bank.scales.dtype == .bfloat16
                 && bank.biases.dtype == .bfloat16 && bank.scales.shape == shape
@@ -37,13 +45,16 @@ extension Qwen4ExpExpertFront {
         let rows = x.dim(1)
         guard routeOnce else {
             let out = Self.lanes(
-                x, gate, up, gateLogit, routed, select: logits.reshaped(rows, 256), routes: true)
+                x, gate, up, gateLogit, routed, select: logits.reshaped(rows, 256), routes: true,
+                activationPrep: activationPrep)
             return out.count == 5 ? (out[0], out[1], out[2], out[3], out[4]) : nil
         }
         guard let route = Qwen4ExpRouteOnce.apply(logits), route.ids.shape == [rows, 8],
             route.ids.dtype == .uint32
         else { return nil }
-        let out = Self.lanes(x, gate, up, gateLogit, routed, select: route.ids, routes: false)
+        let out = Self.lanes(
+            x, gate, up, gateLogit, routed, select: route.ids, routes: false,
+            activationPrep: .none)
         return out.count == 3 ? (out[0], out[1], out[2], route.ids, route.scores) : nil
     }
 
@@ -79,14 +90,51 @@ extension Qwen4ExpExpertFront {
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
-        select: MLXArray, routes: Bool
+        select: MLXArray, routes: Bool, activationPrep: ActivationPrep = .none
     ) -> [MLXArray] {
         let rows = x.dim(1)
         let joined: Bool = routes && oneGroup
+        var inputs: [MLXArray] = [
+            x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+            gateLogit.weight, gateLogit.scales, gateLogit.biases,
+            routed.weight, routed.scales, routed.biases, select,
+        ]
         // Typed steps: as one expression this is too much for the type checker.
         let kernel: MLXFast.MLXFastKernel
-        if joined {
+        if joined, activationPrep == .sums {
+            let sums = laneSumsKernel(
+                [x], template: [("T", DType.bfloat16)],
+                grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                outputShapes: [[rows, 4, 32]], outputDTypes: [.float32])[0]
+            inputs.append(sums)
+            kernel = oneGroupSumsKernel
+        } else if joined, activationPrep == .prepared {
+            let prepped = lanePrepXKernel(
+                [x], template: [("T", DType.bfloat16)],
+                grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                outputShapes: [[rows, 4, 32], [rows, 4, 32, 16]],
+                outputDTypes: [.float32, .float32])
+            inputs.append(prepped[0])
+            inputs.append(prepped[1])
+            kernel = oneGroupPrepXKernel
+        } else if joined {
             kernel = oneGroupKernel
+        } else if routes, activationPrep == .sums {
+            let sums = laneSumsKernel(
+                [x], template: [("T", DType.bfloat16)],
+                grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                outputShapes: [[rows, 4, 32]], outputDTypes: [.float32])[0]
+            inputs.append(sums)
+            kernel = routingLanesSumsKernel
+        } else if routes, activationPrep == .prepared {
+            let prepped = lanePrepXKernel(
+                [x], template: [("T", DType.bfloat16)],
+                grid: (32, 4, rows), threadGroup: (32, 4, 1),
+                outputShapes: [[rows, 4, 32], [rows, 4, 32, 16]],
+                outputDTypes: [.float32, .float32])
+            inputs.append(prepped[0])
+            inputs.append(prepped[1])
+            kernel = routingLanesPrepXKernel
         } else if routes {
             kernel = routingLanesKernel
         } else {
@@ -99,11 +147,6 @@ extension Qwen4ExpExpertFront {
         let packs: Int = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks: Int = Qwen4ExpAffineQMV.packsPerThread(
             inputDim: 2048, outputDim: 1, bits: 8)
-        let inputs: [MLXArray] = [
-            x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
-            gateLogit.weight, gateLogit.scales, gateLogit.biases,
-            routed.weight, routed.scales, routed.biases, select,
-        ]
         var shapes: [[Int]] = [[1, rows, 512], [1, rows, 1], [rows * 8, 512]]
         var types: [DType] = [.bfloat16, .bfloat16, .bfloat16]
         if routes {
@@ -124,7 +167,9 @@ extension Qwen4ExpExpertFront {
     /// `contractionMatches` for these kernels: the bank where a different
     /// contraction in the row loops would change the result. Eight equal
     /// synthetic experts, so that the routing form can select them.
-    static func lanesContractionMatches(rows: Int, routeOnce: Bool) throws -> Bool {
+    static func lanesContractionMatches(
+        rows: Int, routeOnce: Bool, activationPrep: ActivationPrep = .none
+    ) throws -> Bool {
         var values = [Float](repeating: 0, count: rows * 2048)
         var scores = [Float](repeating: 0, count: rows * 256)
         for t in 0 ..< rows {
@@ -155,7 +200,8 @@ extension Qwen4ExpExpertFront {
         else { return false }
         let select =
             routeOnce ? ids : MLXArray(scores).reshaped(rows, 256).asType(.bfloat16)
-        let got = lanes(x, g, u, l, r, select: select, routes: !routeOnce)
+        let got = lanes(
+            x, g, u, l, r, select: select, routes: !routeOnce, activationPrep: activationPrep)
         guard got.count >= 3 else { return false }
         return try matches([ref.swiglu, ref.gateLogit, ref.routed], Array(got.prefix(3)))
     }
@@ -163,23 +209,139 @@ extension Qwen4ExpExpertFront {
     private static let lanesInputs = [
         "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l", "w_r", "s_r", "b_r",
     ]
+    private static let laneSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_lane_sums",
+        inputNames: ["x"],
+        outputNames: ["sums"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint kb = simdgroup_index_in_threadgroup;
+            const uint b_idx = threadgroup_position_in_grid.z;
+            const device T* xp = x + size_t(b_idx) * 2048u + size_t(kb) * 512u + size_t(lane) * 16u;
+            float xv[16];
+            sums[(size_t(b_idx) * 4u + kb) * 32u + lane] = stock_load_vector<T, 16, 4>(xp, xv);
+            """,
+        header: lanesHeader, ensureRowContiguous: true)
+    private static let lanePrepXKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_lane_prep_x",
+        inputNames: ["x"],
+        outputNames: ["sums", "prep"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint kb = simdgroup_index_in_threadgroup;
+            const uint b_idx = threadgroup_position_in_grid.z;
+            const device T* xp = x + size_t(b_idx) * 2048u + size_t(kb) * 512u + size_t(lane) * 16u;
+            float xv[16];
+            const size_t idx = (size_t(b_idx) * 4u + kb) * 32u + lane;
+            sums[idx] = stock_load_vector<T, 16, 4>(xp, xv);
+            device float* dst = prep + idx * 16u;
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 16; ++i) { dst[i] = xv[i]; }
+            """,
+        header: lanesHeader, ensureRowContiguous: true)
     private static let indexedLanesKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes", inputNames: lanesInputs + ["idx"],
         outputNames: ["y", "yl", "yr"],
-        source: lanesSource.replacingOccurrences(
-            of: "/*EXPERT*/", with: "const uint expert = idx[slot];"),
+        source: lanesSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: "const uint expert = idx[slot];")
+            .replacingOccurrences(of: "/*ROUTED_QMV*/", with: stockRoutedQMVSource),
         header: lanesHeader, ensureRowContiguous: true)
     private static let routingLanesKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_lanes_routed", inputNames: lanesInputs + ["logits"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: lanesSource.replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource),
+        source: lanesSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_QMV*/", with: stockRoutedQMVSource),
+        header: lanesHeader, ensureRowContiguous: true)
+    private static let routingLanesSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_lanes_routed_sums", inputNames: lanesInputs + ["logits", "sums"],
+        outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+        source: lanesSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_QMV*/", with: sumsRoutedQMVSource),
+        header: lanesHeader, ensureRowContiguous: true)
+    private static let routingLanesPrepXKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_lanes_routed_prepx",
+        inputNames: lanesInputs + ["logits", "sums", "prep"],
+        outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+        source: lanesSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_QMV*/", with: prepXRoutedQMVSource),
         header: lanesHeader, ensureRowContiguous: true)
 
     private static let oneGroupKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_one_group", inputNames: lanesInputs + ["logits"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: oneGroupSource.replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource),
+        source: oneGroupSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource),
         header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
+    private static let oneGroupSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_one_group_sums", inputNames: lanesInputs + ["logits", "sums"],
+        outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+        source: oneGroupSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: sumsRoutedPairSource),
+        header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
+    private static let oneGroupPrepXKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_one_group_prepx",
+        inputNames: lanesInputs + ["logits", "sums", "prep"],
+        outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+        source: oneGroupSource
+            .replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: prepXRoutedPairSource),
+        header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
+
+    private static let stockRoutedPairSource = """
+          pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
+              we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
+        """
+    private static let sumsRoutedPairSource = """
+          const device float* sums_row = sums + size_t(b_idx) * 128u;
+          pair_rows_sums<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, sums_row, we, se, be,
+              we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
+        """
+    private static let prepXRoutedPairSource = """
+          const device float* sums_row = sums + size_t(b_idx) * 128u;
+          const device float* prep_row = prep + size_t(b_idx) * (128u * 16u);
+          pair_rows_prepped<T, BITS_R, GS_R, 2, K_SIZE, QR>(sums_row, prep_row, we, se, be,
+              we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
+        """
+    private static let stockRoutedQMVSource = """
+            if (sg == 0) {
+              stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  x_row, we, se, be, out_row, lane, gate);
+            } else {
+              stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+                  se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+            }
+        """
+    private static let sumsRoutedQMVSource = """
+            const device float* sums_row = sums + size_t(b_idx) * 128u;
+            if (sg == 0) {
+              stock_qmv_fast_rows_sums<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  x_row, sums_row, we, se, be, out_row, lane, gate);
+            } else {
+              stock_qmv_fast_rows_sums<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  x_row, sums_row,
+                  (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+                  se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+            }
+        """
+    private static let prepXRoutedQMVSource = """
+            const device float* sums_row = sums + size_t(b_idx) * 128u;
+            const device float* prep_row = prep + size_t(b_idx) * (128u * 16u);
+            if (sg == 0) {
+              stock_qmv_fast_rows_prepped<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  sums_row, prep_row, we, se, be, out_row, lane, gate);
+            } else {
+              stock_qmv_fast_rows_prepped<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                  sums_row, prep_row,
+                  (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+                  se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+            }
+        """
 
     private static let oneGroupSource = """
         constexpr int QR = 2;
@@ -224,8 +386,7 @@ extension Qwen4ExpExpertFront {
           const device uint32_t* we = w_r + base * 256;
           const device T* se = s_r + base * 32;
           const device T* be = b_r + base * 32;
-          pair_rows<T, BITS_R, GS_R, 2, K_SIZE, QR>(x_row, we, se, be,
-              we + size_t(I_SIZE) * 256, se + size_t(I_SIZE) * 32, be + size_t(I_SIZE) * 32, out_row, lane, gate, up);
+          /*ROUTED_PAIR*/
           T g = T(0), u = T(0);
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < QR; ++r) {
@@ -259,6 +420,72 @@ extension Qwen4ExpExpertFront {
           for (int k = 0; k < K; k += BLOCK) {
             float xv[VPT];
             const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RR; ++r) {
+              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+              gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
+              up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+            }
+          }
+        }
+
+        template <typename T, int BITS, int GS, int PPT, int K, int RR>
+        inline void pair_rows_sums(
+            const device T* x_row, const device float* sums_row,
+            const device uint32_t* wg, const device T* sg_, const device T* bg_,
+            const device uint32_t* wu, const device T* su_, const device T* bu_,
+            int out_row, uint lane, thread float* gate, thread float* up) {
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int STEP = GS / VPT;
+          constexpr int WB = K * BP / PF, WG = K / GS;
+          const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+          const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+          const int gi = out_row * WG + int(lane) / STEP;
+          const device T* xp = x_row + int(lane) * VPT;
+          for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+            float xv[VPT];
+            const float sum = sums_row[kb * 32 + int(lane)];
+            const device T* xk = xp + k;
+            for (int i = 0; i < VPT; i += 4) {
+              xv[i] = xk[i];
+              xv[i + 1] = xk[i + 1] / 16.0f;
+              xv[i + 2] = xk[i + 2] / 256.0f;
+              xv[i + 3] = xk[i + 3] / 4096.0f;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RR; ++r) {
+              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+              gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
+              up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+            }
+          }
+        }
+
+        template <typename T, int BITS, int GS, int PPT, int K, int RR>
+        inline void pair_rows_prepped(
+            const device float* sums_row, const device float* prep_row,
+            const device uint32_t* wg, const device T* sg_, const device T* bg_,
+            const device uint32_t* wu, const device T* su_, const device T* bu_,
+            int out_row, uint lane, thread float* gate, thread float* up) {
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int STEP = GS / VPT;
+          constexpr int WB = K * BP / PF, WG = K / GS;
+          const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+          const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+          const int gi = out_row * WG + int(lane) / STEP;
+          for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+            const int slot = kb * 32 + int(lane);
+            const float sum = sums_row[slot];
+            float xv[VPT];
+            const device float* pv = prep_row + slot * VPT;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < VPT; ++i) { xv[i] = pv[i]; }
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RR; ++r) {
               const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
@@ -337,14 +564,7 @@ extension Qwen4ExpExpertFront {
             const device T* be = b_r + size_t(expert) * expert_rows * row_g;
             float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (sg == 0) {
-              stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                  x_row, we, se, be, out_row, lane, gate);
-            } else {
-              stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                  x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
-                  se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
-            }
+            /*ROUTED_QMV*/
             // Each SIMD group reduces its own four rows before the barrier;
             // lane r then carries row r: sigmoid and product for a gate
             // row, the exchange for an up row.
@@ -615,6 +835,82 @@ extension Qwen4ExpExpertFront {
             sc += BLOCK / GS;
             bs += BLOCK / GS;
             xp += BLOCK;
+          }
+        }
+
+        template <typename T, int BITS, int GS, int K, int N>
+        inline void stock_qmv_fast_rows_sums(
+            const device T* x_row, const device float* sums_row,
+            const device uint32_t* w, const device T* scales,
+            const device T* biases, int out_row, uint lane, thread float* result) {
+          constexpr int PPT = 2;
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int SCALE_STEP = GS / VPT;
+          const int in_vec_size_w = K * BP / PF;
+          const int in_vec_size_g = K / GS;
+          const device uint8_t* ws = (const device uint8_t*)w
+              + out_row * in_vec_size_w + int(lane) * PPT * BP;
+          const device T* sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+          const device T* bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+          const device T* xp = x_row + int(lane) * VPT;
+          float xv[VPT];
+          for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+            const float sum = sums_row[kb * 32 + int(lane)];
+            for (int i = 0; i < VPT; i += 4) {
+              xv[i] = xp[i];
+              xv[i + 1] = xp[i + 1] / 16.0f;
+              xv[i + 2] = xp[i + 2] / 256.0f;
+              xv[i + 3] = xp[i + 3] / 4096.0f;
+            }
+            for (int row = 0; row < 4; row++) {
+              const device uint8_t* wl = ws + row * in_vec_size_w;
+              float s = sc[row * in_vec_size_g];
+              float b = bs[row * in_vec_size_g];
+              result[row] += qmv_qdot<VPT, BITS>(wl, xv, s, b, sum);
+            }
+            ws += BLOCK * BP / PF;
+            sc += BLOCK / GS;
+            bs += BLOCK / GS;
+            xp += BLOCK;
+          }
+        }
+
+        template <typename T, int BITS, int GS, int K, int N>
+        inline void stock_qmv_fast_rows_prepped(
+            const device float* sums_row, const device float* prep_row,
+            const device uint32_t* w, const device T* scales,
+            const device T* biases, int out_row, uint lane, thread float* result) {
+          constexpr int PPT = 2;
+          constexpr int PF = qmv_pack_factor<BITS>();
+          constexpr int BP = qmv_bytes_per_pack<BITS>();
+          constexpr int VPT = PF * PPT;
+          constexpr int BLOCK = VPT * 32;
+          constexpr int SCALE_STEP = GS / VPT;
+          const int in_vec_size_w = K * BP / PF;
+          const int in_vec_size_g = K / GS;
+          const device uint8_t* ws = (const device uint8_t*)w
+              + out_row * in_vec_size_w + int(lane) * PPT * BP;
+          const device T* sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+          const device T* bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+          float xv[VPT];
+          for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+            const int slot = kb * 32 + int(lane);
+            const float sum = sums_row[slot];
+            const device float* pv = prep_row + slot * VPT;
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < VPT; ++i) { xv[i] = pv[i]; }
+            for (int row = 0; row < 4; row++) {
+              const device uint8_t* wl = ws + row * in_vec_size_w;
+              float s = sc[row * in_vec_size_g];
+              float b = bs[row * in_vec_size_g];
+              result[row] += qmv_qdot<VPT, BITS>(wl, xv, s, b, sum);
+            }
+            ws += BLOCK * BP / PF;
+            sc += BLOCK / GS;
+            bs += BLOCK / GS;
           }
         }
         """

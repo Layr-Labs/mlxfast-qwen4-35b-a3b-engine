@@ -712,4 +712,68 @@ extension Qwen4ExpPrefillMoENax {
             threadGroup: (32, 2, 1),
             outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
     }
+
+    /// Dedicated private route for Layer 39's 8 single-row routed descriptors
+    /// (`DARKBLOOM_QWEN4_LAST_LAYER_MOE_SINGLE_ROW`): uses the exact checked NAX
+    /// kernel already chosen for sparse windows (128-row tail) with `GX = 8`
+    /// so zero empty tiles are dispatched.
+    static func supportsSingleRow(
+        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
+    ) -> Bool {
+        guard gemmEnabled, sorted.ids.size == 8, sorted.maxTiles == 8,
+            weight.ndim == 3, weight.dtype == .uint32, weight.dim(0) == 256,
+            x.dtype == .bfloat16, scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+            sorted.ids.ndim == 1, sorted.ids.dtype == .uint32
+        else { return false }
+        let n = weight.dim(1)
+        let k = weight.dim(2) * 8
+        guard scales.shape == [256, n, k / 64], biases.shape == scales.shape, x.dim(-1) == k else {
+            return false
+        }
+        if let rowMap {
+            guard rowMap.shape == [8], rowMap.dtype == .uint32 else { return false }
+        }
+        return (swiGLU && rowMap != nil && n == 1024 && k == 2048)
+            || (!swiGLU && rowMap == nil && n == 2048 && k == 512)
+    }
+
+    static func launchSingleRow(
+        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
+    ) -> MLXArray {
+        let n = weight.dim(1)
+        let k = weight.dim(2) * 8
+        let colBlocks = n / 64
+        let gx = 8
+        let key = Projection(gated: swiGLU, sparse: true)
+        let selected = choiceLock.withLock { chosen[key] }
+        let layout: Layout
+        if let selected {
+            layout = (stripes && selected.striped) ? .stripes : selected.base
+        } else {
+            layout = .staged
+        }
+        let schedule = small
+        let wm = layout == .registers ? 1 : schedule.tileRows / 32
+        let blocks = layout == .stripes ? colBlocks / 2 : colBlocks
+        let project: MLXFast.MLXFastKernel
+        switch layout {
+        case .staged: project = kernel(schedule)
+        case .registers: project = registerKernel
+        case .stripes: project = stripeKernel
+        }
+        return project(
+            [
+                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+            ],
+            template: [
+                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+                ("GX", gx),
+            ],
+            grid: (gx * 32, blocks * 2, wm),
+            threadGroup: (32, 2, wm),
+            outputShapes: [[8, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+    }
 }

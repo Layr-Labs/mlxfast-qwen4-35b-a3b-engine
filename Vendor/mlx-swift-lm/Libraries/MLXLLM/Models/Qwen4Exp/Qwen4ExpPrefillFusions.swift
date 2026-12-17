@@ -34,8 +34,38 @@ enum Qwen4ExpMoEPrefillCombine {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedFlag = false
+    nonisolated(unsafe) private static var singleRowVerifiedFlag = false
     /// Set by `preCheck` only.
     static var verified: Bool { lock.withLock { verifiedFlag } }
+    static var singleRowVerified: Bool { lock.withLock { singleRowVerifiedFlag } }
+
+    /// Separately checked one-token eligibility path (`tokens == 1, K == 8`)
+    /// for Layer 39's single-row routed MoE, preserving exact sequential 8-way
+    /// BF16 combine + `sigmoid(gate) * shared`.
+    static func applySingleRow(
+        sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
+        sharedGate: MLXArray, sharedY: MLXArray, outputShape: [Int],
+        probe: Bool = false
+    ) -> MLXArray? {
+        guard enabledByEnvironment, probe || singleRowVerified,
+            Device.defaultDevice().deviceType == .gpu,
+            sortedOutputs.ndim == 2, sortedOutputs.dtype == .bfloat16,
+            sortedOutputs.dim(0) == 8, sortedOutputs.dim(1) % 64 == 0,
+            inverseOrder.ndim == 1, inverseOrder.dtype == .uint32, inverseOrder.size == 8,
+            weights.ndim == 2, weights.shape == [1, 8], weights.dtype == .bfloat16,
+            sharedGate.dtype == .bfloat16, sharedGate.size == 1,
+            sharedY.dtype == .bfloat16, sharedY.size == sortedOutputs.dim(1)
+        else { return nil }
+        let hidden = sortedOutputs.dim(1)
+        return kernel(
+            [
+                sortedOutputs, inverseOrder, weights, sharedGate.reshaped([1]),
+                sharedY.reshaped([1, hidden]),
+            ],
+            template: [("T", sortedOutputs.dtype), ("K", 8)],
+            grid: (hidden, 1, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[1, hidden]], outputDTypes: [.bfloat16])[0].reshaped(outputShape)
+    }
 
     /// `sortedOutputs [T*K, H]`, `inverseOrder [T*K]` uint32, `weights [T, K]`,
     /// `sharedGate` T values, `sharedY` T*H values, all BF16; nil where not covered.
@@ -96,6 +126,42 @@ enum Qwen4ExpMoEPrefillCombine {
         guard enabledByEnvironment, Qwen4ExpFusions.isEnabled,
             Qwen4WeightedExpertUnsort.isEnabled()
         else { return (0, 0) }
+        // Separately check the one-token combine path against the exact two-launch
+        // BF16 arithmetic (slot-order weighted sum + sigmoid(gate) * shared).
+        var singleOK = true
+        for (m, magnitude) in [Float(0.05), 1, 30].enumerated() {
+            let seed = UInt64(12_900 + m)
+            let sorted = qwen4Shot4Noise([topK, hidden], seed: seed, scale: magnitude)
+            let inverse = MLXArray((0 ..< topK).map { UInt32($0) })
+            let weights = MLX.softmax(
+                MLXRandom.normal([1, topK], key: MLXRandom.key(seed + 1)), axis: -1
+            ).asType(.bfloat16)
+            let gate = qwen4Shot4Noise([1, 1, 1], seed: seed + 2, scale: 4)
+            let shared = qwen4Shot4Noise([1, 1, hidden], seed: seed + 3, scale: magnitude)
+            guard
+                let got = applySingleRow(
+                    sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
+                    sharedGate: gate, sharedY: shared, outputShape: [1, 1, hidden], probe: true)
+            else {
+                singleOK = false
+                break
+            }
+            var acc = MLXArray.zeros([1, 1, hidden], dtype: .bfloat16)
+            for slot in 0 ..< topK {
+                let row = sorted[slot ..< (slot + 1), 0...].reshaped([1, 1, hidden])
+                let w = weights[0 ..< 1, slot ..< (slot + 1)].reshaped([1, 1, 1])
+                let term = (row.asType(.float32) * w.asType(.float32)).asType(.bfloat16)
+                acc = (acc + term).asType(.bfloat16)
+            }
+            let want = Qwen4ExpFusions.sharedExpertCombine(acc, gate, shared)
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            eval(got, want)
+            if qwen4Shot4Mismatches(got, want) != 0 {
+                singleOK = false
+                break
+            }
+        }
+        lock.withLock { singleRowVerifiedFlag = singleOK }
         var checked = 0
         var failed = 0
         for (index, tokens) in [17, 128, 512].enumerated() {
@@ -133,7 +199,8 @@ enum Qwen4ExpMoEPrefillCombine {
         lock.withLock { verifiedFlag = checked > 0 && failed == 0 }
         qwen4Shot4Log(
             "moe-prefill-combine self-check: \(checked) probes, \(failed) mismatched"
-                + (failed == 0 ? "" : " (keeps the two-launch path)"))
+                + (failed == 0 ? "" : " (keeps the two-launch path)")
+                + ", single-row=\(singleOK ? "ok" : "off")")
         return (checked, failed)
     }
 
