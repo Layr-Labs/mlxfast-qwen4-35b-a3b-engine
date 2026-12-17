@@ -443,14 +443,20 @@ enum Qwen4ExpHCFused {
         let grouped = Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped)
         // `actOnce`: the up-mix reads launch A's activations.
         let actKernel = activated == nil ? nil : (grouped ? groupedUpmixActKernel : upmixActKernel)
-        let selectedUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
+        let stockUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
+        // `Qwen4ExpHCUpmixLanes`: the four stream gates side by side; it also
+        // replaces the paired launch, which takes them in turn.
+        let lanesKernel =
+            Qwen4ExpHCUpmixLanes.verified && plan.up.bits == 8
+            ? Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped) : nil
+        let selectedUpmixKernel = lanesKernel ?? stockUpmixKernel
         let upmixLaunch = Self.upmixLaunch(
             UpmixLaunchKey(
                 kernel: ObjectIdentifier(selectedUpmixKernel), tokens: tokens, hidden: plan.hidden,
                 hcCount: plan.hcCount, rows: plan.rows, dtype: hyper.dtype, bits: plan.up.bits,
                 groupSize: plan.up.groupSize, packsPerThread: plan.packsPerThread, grouped: grouped),
             kernel: selectedUpmixKernel,
-            allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
+            allowPair: lanesKernel == nil && plan.windowLimit == maxTokens && actKernel != nil && grouped
                 && tokenGrouped == nil && actOnceOverride == nil)
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if actKernel != nil, let activated {
@@ -711,6 +717,12 @@ enum Qwen4ExpHCFused {
                 ensureRowContiguous: true)
         }
 
+    /// The stock up-mix kernel of a kind (`Qwen4ExpHCUpmixLanes.preCheck`).
+    static func stockUpmixKernel(act: Bool, grouped: Bool) -> MLXFast.MLXFastKernel? {
+        act ? (grouped ? groupedUpmixActKernel : upmixActKernel)
+            : (grouped ? groupedUpmixKernel : upmixKernel)
+    }
+
     /// Tests only: whether both act-once up-mix kernels exist.
     static var actKernelsAvailable: Bool {
         upmixActKernel != nil && groupedUpmixActKernel != nil
@@ -848,7 +860,7 @@ private let normSource = """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
 // The QMV helpers are `Qwen4ExpAffineQMV`'s, reading x from registers.
-private let upmixHeader = """
+let upmixHeader = """
     using namespace metal;
 
     template <int bits>
@@ -972,7 +984,7 @@ private let upmixHeader = """
 
 // Simdgroup (tg, sg) owns column c = 2·tg + sg: up rows c + s·H, s < 4.
 // Threadgroup H/2 writes the injection tail.
-private let upmixSource = """
+let upmixSource = """
     constexpr int PF = hcu_pack_factor<BITS>();
     constexpr int BP = hcu_bytes_per_pack<BITS>();
     constexpr int PPT = PACKS_PER_THREAD;

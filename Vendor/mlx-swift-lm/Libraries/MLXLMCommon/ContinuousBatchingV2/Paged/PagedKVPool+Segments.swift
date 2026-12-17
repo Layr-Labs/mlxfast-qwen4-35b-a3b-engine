@@ -271,6 +271,44 @@ extension PagedKVPool {
         }
     }
 
+    /// A lazy stepper pool's first segment chunk per group: its zero fill is
+    /// encoded now (the stepper's begin, before the window's graph) and left
+    /// in flight; the growth at the first page allocation takes that array,
+    /// which is complete by then, instead of filling a new buffer and
+    /// draining the stream behind the queued window. The same zeros and the
+    /// same grant checks; only when the fill is encoded moves.
+    /// Kill: `DARKBLOOM_CBV2_STEPPER_SEGMENT_PREFILL=0`.
+    static let lazyStepperPrefill: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_STEPPER_SEGMENT_PREFILL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    func prefillLazyStepperSegments() {
+        guard Self.lazyStepperPrefill, lazyStepperSegments, !config.hostZeroedSegments,
+            segmentGrant != nil
+        else { return }
+        var fills: [MLXArray] = []
+        for key in groups.keys {
+            let g = group(key)
+            guard let layout = g.segmentLayout, !g.key.isAsymmetric, g.key.geometry != nil,
+                g.key.quantization == nil
+            else { continue }
+            let remaining = g.pagesReserved - g.committedUsablePages
+            guard remaining > 0, g.prefilledFills.isEmpty,
+                let plan = try? g.planGrowth(
+                    usablePages: g.committedUsablePages + min(remaining, layout.maximumUsablePages))
+            else { continue }
+            for index in plan.segmentIDs {
+                let shape = [2, plan.layout.range(index).count, g.key.kvHeads, g.pageSize, g.key.headDim]
+                let fill = MLXArray.zeros(shape, dtype: g.dtype, stream: .default)
+                g.prefilledFills[index] = fill
+                fills.append(fill)
+            }
+        }
+        if !fills.isEmpty { asyncEval(fills) }
+    }
+
     /// Materialize one segment chunk on demand for a standalone stepper pool
     /// whose reservation already passed `reserveSegments`.
     func materializeLazyStepperSegment(for key: PagedKVGroupKey) throws {

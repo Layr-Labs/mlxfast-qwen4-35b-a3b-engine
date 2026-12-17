@@ -149,14 +149,28 @@ enum Qwen4ExpSparseMoePrefill {
         // Router: dense bf16 gate, precise softmax, top-8, normalized scores.
         // The row-owned top-8 kernel (the decode route) computes each row
         // exactly as the stock route does, in one launch.
+        // The shared expert reads only `x`: encoded among the router's small
+        // launches, it runs beside them instead of behind the routed experts
+        // (`Qwen4ExpPrefillShared`).
+        let early = Qwen4ExpPrefillShared.early(block, x)
         let route = P.substage(
             "moe.router",
             { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
-                let logits = block.gate(x)
+                var logits = block.gate(x)
+                if let early { logits = depends(input: logits, dependencies: [early.act]) }
                 if Qwen4ExpPrefillMoE.routerEnabled {
-                    return Qwen4ExpPrefillMoE.route(logits: logits)
+                    let routed = Qwen4ExpPrefillMoE.route(logits: logits)
+                    guard let early else { return routed }
+                    return (
+                        routed.expertIDs,
+                        depends(input: routed.routeScores, dependencies: [early.output, early.gate])
+                    )
                 }
-                let probabilities = MLX.softmax(logits, axis: -1, precise: true)
+                var probabilities = MLX.softmax(logits, axis: -1, precise: true)
+                if let early {
+                    probabilities = depends(
+                        input: probabilities, dependencies: [early.output, early.gate])
+                }
                 if Qwen4ExpPrefillRowOwnedRoute.enabled, probabilities.dtype == .bfloat16,
                     probabilities.dim(-1) == 256
                 {
@@ -336,11 +350,13 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        // Shared expert and its N = 1 gate (kept on full x so split-K matches
-        // the full prompt window bit-for-bit, then sliced to the active tail).
-        let sharedYFull = P.substage("moe.shared") { block.sharedExpert.qwen4AffinePrefill(x) }
+        // Shared expert, its N = 1 gate (kept on full x so split-K matches
+        // bit-for-bit, then sliced to the active tail), and the gated combine.
+        let sharedYFull = P.substage("moe.shared") {
+            early?.output ?? Qwen4ExpPrefillShared.output(block.sharedExpert, x)
+        }
         let sharedGateFull = P.substage("moe.sgate") {
-            Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            early?.gate ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         }
         let sharedY = narrowTail ? sharedYFull[0..., tailStart..., 0...] : sharedYFull
         let sharedGate = narrowTail ? sharedGateFull[0..., tailStart..., 0...] : sharedGateFull

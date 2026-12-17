@@ -2029,7 +2029,8 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     private func shortConv(_ x: MLXArray, state: MLXArray) -> MLXArray {
-        silu(conv1d(concatenated([state, x], axis: 1)))
+        let input = concatenated([state, x], axis: 1)
+        return silu(Qwen4ExpPLEConv.apply(conv1d, input, dilation: convDilation) ?? conv1d(input))
     }
 
     private func eosContext(batch: Int) -> MLXArray {

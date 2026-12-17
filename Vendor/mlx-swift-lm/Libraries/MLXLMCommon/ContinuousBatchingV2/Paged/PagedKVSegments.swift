@@ -244,11 +244,14 @@ final class PagedKVSegment {
     /// (`cbv2HostZeros`) for an evaluator that skips available arrays.
     /// `hostZeroed` wraps zero-fill-on-demand pages without a copy and skips
     /// the evaluator and fence; a size that is not page-granular falls back.
+    /// `prefilled`: a zero fill already encoded for this segment
+    /// (`PagedKVPool.prefillLazyStepperSegments`), used in place of a new
+    /// device fill when its shape and dtype match.
     init(
         index: Int, layout: PagedKVSegmentLayout, key: PagedKVGroupKey,
         pageSize: Int, dtype: DType, evaluate: (MLXArray) throws -> Void,
         admission: AdmissionV2? = nil, hostMaterialized: Bool = false,
-        hostZeroed: Bool = false
+        hostZeroed: Bool = false, prefilled: MLXArray? = nil
     ) throws {
         self.index = index
         let pages = layout.range(index)
@@ -283,10 +286,14 @@ final class PagedKVSegment {
                 try fault.check()
                 return array
             }
+            let reused =
+                hostMaterialized ? nil
+                : prefilled.flatMap { $0.shape == shape && $0.dtype == storageType ? $0 : nil }
             let array =
-                try hostMaterialized
-                ? MLXArray.cbv2HostZeros(shape, dtype: storageType)
-                : MLXArray.zeros(shape, dtype: storageType, stream: allocationStream)
+                try reused
+                ?? (hostMaterialized
+                    ? MLXArray.cbv2HostZeros(shape, dtype: storageType)
+                    : MLXArray.zeros(shape, dtype: storageType, stream: allocationStream))
             // Only device work needs a completion fence; host data has none.
             let fenced = !hostMaterialized
             CBv2NativePagedOperation.constructing?.retain(array)
@@ -300,12 +307,19 @@ final class PagedKVSegment {
                 throw error
             }
             // Evaluation signals before Metal completion handlers drop temporary references.
-            if fenced { allocationStream.stream.synchronize() }
+            // A fill encoded at the stepper's begin has completed (the first
+            // work of the stream): no drain of the window queued behind it.
+            if fenced && reused == nil { allocationStream.stream.synchronize() }
             try fault.check()
             return array
         }
-        self.backing = try PagedKVSegmentBacking(
-            storage, allocationBound: layout.allocationBytes(forSegment: index))
+        let bound = try layout.allocationBytes(forSegment: index)
+        if prefilled != nil, let ready = try? PagedKVSegmentBacking(storage, allocationBound: bound) {
+            self.backing = ready
+        } else {
+            if prefilled != nil { allocationStream.stream.synchronize() }
+            self.backing = try PagedKVSegmentBacking(storage, allocationBound: bound)
+        }
         CBv2NativePagedOperation.constructing?.retain(owner: backing)
         if let admission { try backing.cover(using: admission, bytes: byteCount) }
     }

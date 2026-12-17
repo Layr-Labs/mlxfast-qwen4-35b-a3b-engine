@@ -891,7 +891,12 @@ final class Qwen4ExpGatedResidual: Module {
         guard let plan = prefillPlan(hyper) else { return nil }
         let (hidden, normed) = Qwen4ExpHCFused.normalize(
             plan, hyper: hyper, pending: pending, norm: hcNorm)
-        let projected = lowRankProjections(normed)
+        let injectRaw = blockInjectWeight.flatMap {
+            Qwen4ExpHCPrefillInject.raw(normed, injection: $0)
+        }
+        let projected: (mix: MLXArray, injectRaw: MLXArray?) =
+            injectRaw.map { (Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed), $0) }
+            ?? lowRankProjections(normed)
         let mix = Qwen4ExpHCPrefillNax.scaledSilu(projected.mix, hcCount: hcCount)
         if let upBank = Qwen4ExpHCPrefillNax.bank(
             inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
@@ -3388,6 +3393,16 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
         Qwen4ExpMoEPrefillCombine.preCheck()
+        if let inject = model.layers.first?.attnHyperConnection.blockInjectWeight {
+            Qwen4ExpHCPrefillInject.preCheck(inject)
+        }
+        if let mixer = model.layers.first?.attnHyperConnection {
+            Qwen4ExpHCUpmixLanes.preCheck(
+                mixer.inputMixWeightUp, hidden: mixer.hiddenSize, hcCount: mixer.hcCount)
+        }
+        if let expert = model.layers.first?.mlp.sharedExpert {
+            Qwen4ExpPrefillShared.preCheck(expert)
+        }
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =

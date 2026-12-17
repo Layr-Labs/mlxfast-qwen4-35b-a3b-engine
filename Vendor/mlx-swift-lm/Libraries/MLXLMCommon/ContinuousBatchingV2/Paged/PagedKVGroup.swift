@@ -26,6 +26,8 @@ final class PagedKVGroup {
     /// Evaluated free backings parked by `trimSegments`, by usable page count.
     /// Outside the committed set: no grant, floor or ledger coverage.
     private var retainedSegments: [Int: [PagedKVSegment]] = [:]
+    /// Zero fills encoded ahead of the first growth, by segment index.
+    var prefilledFills: [Int: MLXArray] = [:]
     /// Mirrored into the process-wide `CBv2RetainedKVSegments` gauge.
     private(set) var retainedSegmentBytes = 0 {
         didSet { CBv2RetainedKVSegments.recordRetained(retainedSegmentBytes - oldValue) }
@@ -545,9 +547,11 @@ final class PagedKVGroup {
                 return segment
             }
         }
+        let prefill = hostZeroed ? nil : prefilledFills.removeValue(forKey: index)
         return try PagedKVSegment(
             index: index, layout: layout, key: key, pageSize: pageSize,
-            dtype: dtype, evaluate: evaluate, admission: admission, hostZeroed: hostZeroed)
+            dtype: dtype, evaluate: evaluate, admission: admission, hostZeroed: hostZeroed,
+            prefilled: prefill)
     }
 
 }

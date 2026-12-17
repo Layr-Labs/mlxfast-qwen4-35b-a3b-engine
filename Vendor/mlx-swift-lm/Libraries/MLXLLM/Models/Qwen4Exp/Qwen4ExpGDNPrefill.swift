@@ -146,7 +146,9 @@ enum Qwen4ExpGDNPrefill {
         // multirow step's batched states (they would stay resident).
         gdn.qwen4ClearRowBatch()
 
-        let normedOut = P.substage("gdn.norm") { gdn.gatedOutputNorm(out, gate: z) }
+        let normedOut = P.substage("gdn.norm") {
+            gdn.qwen4PrefillGatedOutputNorm(out, gate: z) ?? gdn.gatedOutputNorm(out, gate: z)
+        }
         let output = P.substage("gdn.out_proj") {
             Qwen4ExpAffineQMM.apply(gdn.outProj, normedOut.reshaped(1, S, -1))
         }
@@ -202,6 +204,16 @@ enum Qwen4ExpGDNPrefillPrework {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// The prework's channel-contiguous vector loads (four rows and four taps
+    /// of a lane's four channels as single loads; eight rows a threadgroup):
+    /// the same values and the same products in the same order. Kill:
+    /// DARKBLOOM_QWEN4_GDN_PREWORK_VEC=0.
+    static let vectorLoads: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREWORK_VEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     private struct LaunchKey: Hashable {
         let steps: Int
         let keyHeads: Int
@@ -246,8 +258,12 @@ enum Qwen4ExpGDNPrefillPrework {
             let launch = launchLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
                 if let cached = launchCache[key] { return cached }
                 let built = csKernel.prepare(
-                    template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
-                    grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
+                    template: [
+                        ("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                        ("VEC", vectorLoads),
+                    ],
+                    grid: (32, steps, 2 * keyHeads + valueHeads),
+                    threadGroup: (32, vectorLoads ? 8 : 1, 1),
                     outputShapes: [
                         [1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
                         [1, steps, valueHeads, valueDim], [1, 3, channels],
@@ -274,8 +290,8 @@ enum Qwen4ExpGDNPrefillPrework {
             constexpr int D = 128;
             constexpr int KEPT = 3;
             const uint lane = thread_index_in_simdgroup;
-            const uint t = threadgroup_position_in_grid.y;
-            const uint head = threadgroup_position_in_grid.z;
+            const uint t = thread_position_in_grid.y;
+            const uint head = thread_position_in_grid.z;
             const uint S = uint(xin_shape[1]);
             const uint C = uint(2 * HK + HV) * D;
             if (t >= S || head >= uint(2 * HK + HV)) { return; }
@@ -283,6 +299,36 @@ enum Qwen4ExpGDNPrefillPrework {
             const bool write_cs = (t + KEPT >= S);
             const size_t cs_row = write_cs ? size_t(t + KEPT - S) : 0;
             T x[4];
+            // Channel-contiguous operands: the four rows and the four taps of
+            // this lane's four channels as vector loads (the same values, the
+            // same products added in the same order).
+            const bool packed = VEC && st_strides[2] == 1 && xin_strides[2] == 1
+                && w_strides[0] == KEPT + 1 && w_strides[1] == 1
+                && (st_strides[1] % 4) == 0 && (xin_strides[1] % 4) == 0
+                && ((reinterpret_cast<ulong>(st) | reinterpret_cast<ulong>(xin)
+                    | reinterpret_cast<ulong>(w) | reinterpret_cast<ulong>(cs)) & 7ul) == 0;
+            if (packed) {
+                vec<T, 4> rowv[KEPT + 1];
+                for (int j = 0; j < KEPT + 1; ++j) {
+                    const int r = int(t) + j;
+                    rowv[j] = r < KEPT
+                        ? *(const device vec<T, 4>*)(st + r * st_strides[1] + c0)
+                        : *(const device vec<T, 4>*)(xin + (r - KEPT) * xin_strides[1] + c0);
+                }
+                if (write_cs) {
+                    *(device vec<T, 4>*)(cs + cs_row * C + c0) = rowv[KEPT];
+                }
+                for (int i = 0; i < 4; i++) {
+                    const vec<T, 4> wv = *(const device vec<T, 4>*)(w + (c0 + uint(i)) * (KEPT + 1));
+                    float acc = 0.0;
+                    for (int j = 0; j < KEPT + 1; ++j) {
+                        acc += static_cast<float>(rowv[j][i]) * wv[j];
+                    }
+                    const T conv = static_cast<T>(acc);
+                    const T sig = Qwen4PreworkSigmoid()(conv);
+                    x[i] = conv * sig;
+                }
+            } else {
             for (int i = 0; i < 4; i++) {
                 const uint c = c0 + uint(i);
                 float acc = 0.0;
@@ -299,6 +345,7 @@ enum Qwen4ExpGDNPrefillPrework {
                 const T conv = static_cast<T>(acc);
                 const T sig = Qwen4PreworkSigmoid()(conv);
                 x[i] = conv * sig;
+            }
             }
             const size_t row = size_t(t);
             if (head >= uint(2 * HK)) {
@@ -433,4 +480,17 @@ enum Qwen4ExpGDNPrefillPrework {
             };
             """,
         ensureRowContiguous: false)
+}
+
+extension Qwen35GatedDeltaNet {
+    /// `gatedOutputNorm` of a Qwen4 prompt window in one launch
+    /// (`Qwen4ExpGDNGatedNorm.applyPrefill`), or nil.
+    func qwen4PrefillGatedOutputNorm(_ out: MLXArray, gate: MLXArray) -> MLXArray? {
+        guard qkNormalization == .qwen4L2, case .sigmoid = norm.gateActivation,
+            Qwen4ExpFusions.isEnabled
+        else { return nil }
+        return Qwen4ExpGDNGatedNorm.applyPrefill(
+            out: out, gate: gate, weight: norm.weight, eps: norm.eps,
+            stock: { self.gatedOutputNorm(out, gate: gate) })
+    }
 }
