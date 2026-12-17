@@ -164,15 +164,44 @@ extension Qwen4ExpExpertFront {
             outputShapes: shapes, outputDTypes: types)
     }
 
+    /// The joint front routes with `scalarLaneRoute` (gunjoh001 `27e16b69`), as
+    /// the one-group front of single windows does. The bit comparison at load
+    /// decides as before. `DARKBLOOM_QWEN4_PAIR_SCALAR_ROUTE=0` keeps
+    /// `lanesRouteSource`.
+    private static let pairScalarRoute =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PAIR_SCALAR_ROUTE")
+
     /// The one-group front over two windows of four rows: eight rows side by
-    /// side in the same bands, reusing `oneGroupKernel` (with `scalarLaneRoute`
-    /// and lane sums) directly on the joined `[1, 8, 2048]` input and single
-    /// 8-row `[8, 256]` router logits.
+    /// side in the same bands, so that the readers of one expert run beside
+    /// each other across both windows. Only the row's input and logits pointers
+    /// know the two windows. Inputs `x, x2`, the banks, `logits, logits2`;
+    /// outputs as `lanes` gives them for eight rows.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
-        guard lanesEnabled, bandFolded, oneGroup else { return nil }
+        let row = "const device T* x_row = x + int(b_idx) * K_SIZE;"
+        let select = "const device T* in = logits + size_t(b_idx) * 256;"
+        let baseSrc = oneGroupKernelSpec.source
+        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
+        guard lanesEnabled, bandFolded, oneGroup,
+            baseSrc.components(separatedBy: row).count == 2,
+            routeSource.components(separatedBy: select).count == 2
+        else { return nil }
+        let route = routeSource.replacingOccurrences(
+            of: select,
+            with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
+        let text = baseSrc
+            .replacingOccurrences(
+                of: row, with: "const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;")
+            .replacingOccurrences(of: "/*EXPERT*/", with: route)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
+        guard !text.contains("/*") else { return nil }
+        let names = ["x", "x2"] + lanesInputs.dropFirst() + ["logits", "logits2"]
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_windows", inputNames: names,
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"], source: text,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
-        return oneGroupKernel.prepare(
+        return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", band), ("PPT", packs), ("PPT2", logitPacks)],
             grid: (32, 8, 256 + 1 + 8 * 256), threadGroup: (32, 1, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512], [8, 8], [8, 8]],
@@ -255,9 +284,9 @@ extension Qwen4ExpExpertFront {
             guard one.count == 5 else { return false }
             reference.append(one)
         }
-        var inputs = [x.reshaped(1, 8, 2048)]
+        var inputs = [window(x, 0), window(x, 1)]
         for q in [g, u, l, r] { inputs += [q.weight, q.scales, q.biases] }
-        inputs += [logits.reshaped(8, 256)]
+        inputs += [window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)]
         let got = launch(inputs)
         guard got.count == 5 else { return false }
         let axes = [1, 1, 0, 0, 0]
