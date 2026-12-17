@@ -90,12 +90,18 @@ enum Qwen4ExpLocalTileFold {
         var packed: [Qwen4ExpTileProjection] = []
         packed.reserveCapacity(linears.count)
         for linear in linears {
-            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows) else {
+            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows == 8 ? 4 : rows) else {
                 return nil
             }
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
+        if ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),
+            outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048],
+            let fast = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows)
+        {
+            return fast
+        }
         guard let geom = geometry(
             rows: rows, inputDim: supportedInputDim, outputDims: outputDims,
             bits: packed[0].bits, groupSize: packed[0].groupSize)
@@ -147,6 +153,10 @@ enum Qwen4ExpLocalTileFold {
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
+        if outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048] {
+            _ = Qwen4ExpVerifyFold8.preCheckPacked(
+                packed, widths: outputDims.count == 2 ? [1, 2, 3, 4] : [2, 3, 4, 8])
+        }
         var checked = 0
         var failed = 0
         for rows in 3 ... maxRows {

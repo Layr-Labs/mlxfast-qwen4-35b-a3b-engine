@@ -4564,6 +4564,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            // After every selection: the first decode's own pipelines.
+            Qwen4ExpFirstUse.prepare(model.layers)
         }
     }
 
@@ -5668,6 +5670,11 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var isAdjacent = false
     var opensPair = false
     var layerCount: Int { layerIndices.count }
+    static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
+    var isFiller: Bool {
+        !Self.fillerMissHolds && !isAdjacent
+            && layerCount <= CBv2MTPCopyPrefixScope.pairFillLayers
+    }
 
     init(
         owner: Qwen4ExpTextModelInner,
