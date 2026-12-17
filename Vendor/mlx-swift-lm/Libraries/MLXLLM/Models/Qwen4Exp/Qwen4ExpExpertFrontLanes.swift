@@ -294,7 +294,8 @@ extension Qwen4ExpExpertFront {
     static let pairSplitRouteEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
+        if ["0", "false", "off", "no"].contains(raw ?? "") { return false }
+        return true
     }()
 
     /// The route launch of the split form: inputs `logits, logits2` ([4, 256]
