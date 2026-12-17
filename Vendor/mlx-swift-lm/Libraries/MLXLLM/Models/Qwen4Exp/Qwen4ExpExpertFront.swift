@@ -321,10 +321,14 @@ struct Qwen4ExpExpertFront {
         -> Method
     {
         let method: Method
-        switch incumbent {
-        case .folded: method = .foldedLanes
-        case .separate: method = .separateLanes
-        default: return incumbent
+        if bandFolded {
+            method = .foldedLanes
+        } else {
+            switch incumbent {
+            case .folded: method = .foldedLanes
+            case .separate: method = .separateLanes
+            default: return incumbent
+            }
         }
         guard lanesEnabled else { return incumbent }
         let probes = original + [try overlapProbe(original[0], rows: rows)]

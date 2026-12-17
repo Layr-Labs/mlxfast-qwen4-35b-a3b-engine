@@ -952,13 +952,9 @@ enum PagedDirectVectorSDPA {
 
             // Cross-simdgroup reduction in the reference order. The 8 * HPT output values
             // of each simdgroup are transposed through a padded buffer RB at a time; each
-            // dimension's sum over the 32 simdgroups is the butterfly simd_sum performs
-            // (xor 1, 2, 4, 8, 16), with a simdgroup's 8 dimensions exchanged so that
-            // lane j ends with dimension j.
+            // dimension's sum over the 32 simdgroups is one simd_sum, and lane j keeps
+            // dimension j.
             const int out_d0 = int(simd_gid) * 8;
-            const uint lb0 = simd_lid & 1u;
-            const uint lb1 = (simd_lid >> 1) & 1u;
-            const uint lb2 = (simd_lid >> 2) & 1u;
             constexpr int NV = 8 * HPT;
             constexpr int ROUNDS = (NV + RB - 1) / RB;
             float x[HPT][8];
@@ -1003,23 +999,12 @@ enum PagedDirectVectorSDPA {
             }
             _Pragma("clang loop unroll(full)")
             for (int h = 0; h < HPT; ++h) {
-              float a4[4];
+              float acc = 0.0f;
               _Pragma("clang loop unroll(full)")
-              for (int k2 = 0; k2 < 4; ++k2) {
-                const float lo = x[h][2 * k2];
-                const float hi = x[h][2 * k2 + 1];
-                a4[k2] = (lb0 ? hi : lo) + simd_shuffle_xor(lb0 ? lo : hi, ushort(1));
+              for (int j = 0; j < 8; ++j) {
+                const float total = simd_sum(x[h][j]);
+                acc = int(simd_lid & 7u) == j ? total : acc;
               }
-              float a2[2];
-              _Pragma("clang loop unroll(full)")
-              for (int k2 = 0; k2 < 2; ++k2) {
-                const float lo = a4[2 * k2];
-                const float hi = a4[2 * k2 + 1];
-                a2[k2] = (lb1 ? hi : lo) + simd_shuffle_xor(lb1 ? lo : hi, ushort(2));
-              }
-              float acc = (lb2 ? a2[1] : a2[0]) + simd_shuffle_xor(lb2 ? a2[0] : a2[1], ushort(4));
-              acc = acc + simd_shuffle_xor(acc, ushort(8));
-              acc = acc + simd_shuffle_xor(acc, ushort(16));
               const float val = total_sum[h] == 0.0f ? acc : metal::precise::divide(acc, total_sum[h]);
               if (simd_lid < 8) {
                 const int qh = q_head_base + h;

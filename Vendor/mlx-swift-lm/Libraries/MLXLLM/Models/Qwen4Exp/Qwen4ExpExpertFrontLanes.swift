@@ -47,6 +47,26 @@ extension Qwen4ExpExpertFront {
         return out.count == 3 ? (out[0], out[1], out[2], route.ids, route.scores) : nil
     }
 
+    /// Row tiles a slot runs before the next slot takes over. The tokens of a
+    /// window share experts (28 % of the routed reads of three tokens, 31 % of
+    /// four), usually at different ranks. Slot by slot (128, the front's own
+    /// order) the second read of a shared expert came up to eight experts,
+    /// 9 MB a token, after the first. In bands of four tiles the readers of one
+    /// expert run beside each other and share its cache lines. Only the order
+    /// of the threadgroups changes; each computes what it did.
+    /// `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND=128` restores the slot order.
+    static let band: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXPERT_FRONT_BAND"].flatMap { Int($0) }
+        return raw.flatMap { [1, 2, 4, 8, 16, 32, 64, 128].contains($0) ? $0 : nil } ?? 4
+    }()
+
+    /// In bands the folded lanes form is the fastest at every width in the whole
+    /// model (the separate routing launch costs more than it saves), so the
+    /// load-time timing of the older fronts does not decide the form.
+    /// `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND_FOLDED=0` lets it decide.
+    static let bandFolded =
+        band < 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_BAND_FOLDED")
+
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
@@ -60,7 +80,7 @@ extension Qwen4ExpExpertFront {
                 routed.weight, routed.scales, routed.biases, select,
             ],
             template: [
-                ("T", DType.bfloat16),
+                ("T", DType.bfloat16), ("BAND", band),
                 (
                     "PPT",
                     Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
@@ -183,8 +203,10 @@ extension Qwen4ExpExpertFront {
             if (lane == 0) { yl[int(b_idx)] = T(r); }
         } else {
             const int t = int(n_tile) - N_TILES - 1;
-            const int k = t / R_TILES;
-            const int out_row = (t % R_TILES) * 4;
+            // Launch order: BAND row tiles of every slot, then the next BAND.
+            const int in_band = t % (BAND * TOPK);
+            const int k = in_band / BAND;
+            const int out_row = (t / (BAND * TOPK) * BAND + in_band % BAND) * 4;
             const int slot = int(b_idx) * TOPK + k;
             /*EXPERT*/
             constexpr size_t row_w = size_t(K_SIZE * BITS_R / 8);

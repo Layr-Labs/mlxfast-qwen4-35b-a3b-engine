@@ -296,11 +296,20 @@ enum Qwen4ExpHCFused {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST=0` keeps the quad's interleaved reads.
+    private static let readsFirstUpmix = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST")
+    /// `DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS=234`: the widths offered the quad launch.
+    private static let quadUpmixWidths: [Int] = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS"] ?? "34"
+        return (2 ... 4).filter { raw.contains(String($0)) }
+    }()
+
     private static let quadUpmixKernel = MLXFast.metalKernel(
-        name: "qwen4_hc_upmix_act_quad",
+        name: "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
         inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
         outputNames: ["mixed", "injection"],
-        source: quadUpmixSource, header: upmixHeader, ensureRowContiguous: true)
+        source: readsFirstUpmix ? readsFirstUpmixSource : quadUpmixSource, header: upmixHeader,
+        ensureRowContiguous: true)
 
     /// Widths (tokens) whose up-mix takes the quad launch.
     nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
@@ -316,8 +325,7 @@ enum Qwen4ExpHCFused {
             Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
             let original = groupedUpmixActKernel
         else { return }
-        // Four tokens only: three were 0.2 to 0.3 % slower in the whole model.
-        for width in 4 ... 4 {
+        for width in quadUpmixWidths {
             let key = UpmixLaunchKey(
                 kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
                 rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
@@ -2629,6 +2637,79 @@ private let tailSource = """
         T gate = hct_sigmoid(scaled);
         T doubled = T(2.0f) * gate;
         injection[size_t(tok) * 4 + column] = doubled;
+    }
+    """
+
+/// `quadUpmixSource` with every weight, scale and bias read issued before the
+/// first product, whole-word loads, and quad broadcasts for the last sum. The
+/// same products, `simd_sum`s, roundings and order.
+private let readsFirstUpmixSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    if (tg == 512) {
+        if (sg == 0 && lane < TOKENS * 4) {
+            T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
+            T scaled = raw / T(4.0f);
+            T gate = hcu_sigmoid(scaled);
+            injection[lane] = T(2.0f) * gate;
+        }
+        return;
+    }
+    const uint column = tg * 4 + sg;
+    const uint lt = (lane / 4) % 4;
+    const uint ls = lane % 4;
+    // Every read first.
+    uchar4 lo[4], hi[4];
+    float scale[4], bias[4];
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        const uint row = column + s * 2048;
+        const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
+        lo[s] = as_type<uchar4>(words.x);
+        hi[s] = as_type<uchar4>(words.y);
+        scale[s] = float(scales[row * 4 + lane / 8]);
+        bias[s] = float(biases[row * 4 + lane / 8]);
+    }
+    T stream_v = T(0);
+    if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
+    // v[4t + s]: this lane's term of token t, stream s.
+    float v[16] = {};
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < TOKENS; ++t) {
+        const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
+        const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+        const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+        float xv[8];
+        float sum = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            float accum = 0.0f;
+            for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
+            for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+            v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+        }
+    }
+    T mine = T(0);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < TOKENS * 4; ++i) { const T up = T(simd_sum(v[i])); mine = lane == uint(i) ? up : mine; }
+    v[0] = float(mine);
+    const T gate = hcu_sigmoid(T(v[0]));
+    const T product = gate * stream_v;
+    const T lifted = product + T(0);
+    const float l1 = quad_broadcast(float(lifted), ushort(1));
+    const float l2 = quad_broadcast(float(lifted), ushort(2));
+    const float l3 = quad_broadcast(float(lifted), ushort(3));
+    if (ls == 0 && lane < uint(TOKENS) * 4) {
+        T total = lifted;
+        total = T(l1) + total;
+        total = T(l2) + total;
+        total = T(l3) + total;
+        mixed[lt * 2048 + column] = total * T(0.25f);
     }
     """
 
