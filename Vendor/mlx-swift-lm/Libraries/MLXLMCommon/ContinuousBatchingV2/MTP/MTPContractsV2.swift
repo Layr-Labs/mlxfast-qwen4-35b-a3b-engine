@@ -1347,6 +1347,12 @@ package enum CBv2MTPCopyPrefixScope {
         package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
         package var views: [PagedLayerCache] = []
         package var extraRoots: [MLXArray] = []
+        /// The paired window's last layer, when it is left for the time in which
+        /// the host reads this round back. Called once, after the round was
+        /// submitted, with an output the layer has to wait for. Returns the
+        /// finished window and the roots still to evaluate.
+        package var tail:
+            ((MLXArray) -> (prefix: any CBv2MTPSpeculativeVerifyPrefix, roots: [MLXArray])?)?
     }
 
     @TaskLocal package static var adjacent: Adjacent?

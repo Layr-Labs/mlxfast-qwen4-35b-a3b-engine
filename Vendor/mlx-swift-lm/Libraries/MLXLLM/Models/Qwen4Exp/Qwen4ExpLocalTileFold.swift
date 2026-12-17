@@ -74,8 +74,11 @@ enum Qwen4ExpLocalTileFold {
     /// local tile fold for `rows in 3...8` when `tile == true`, otherwise
     /// returns nil so the caller falls back to `Qwen4ExpAffineQMV.tryMulti` or
     /// per-linear calls.
+    ///
+    /// `pair`: the two four-row windows `x` joins. Where the two-input launch
+    /// was checked it reads them in place and `x` is never evaluated.
     static func project(
-        _ x: MLXArray, _ linears: [Linear], tile: Bool
+        _ x: MLXArray, _ linears: [Linear], tile: Bool, pair: (MLXArray, MLXArray)? = nil
     ) -> [MLXArray]? {
         guard isEnabled, tile,
             Device.defaultDevice().deviceType == .gpu,
@@ -111,8 +114,18 @@ enum Qwen4ExpLocalTileFold {
         guard ensureVerdict(key: key, projections: packed, rows: rows, geometry: geom, when: "first use")
         else { return nil }
         let leading = Array(x.shape.dropLast())
+        if let pair, rows == 8, pair.0.size == x.size / 2, pair.1.size == pair.0.size,
+            pair.0.dtype == x.dtype, pair.1.dtype == x.dtype,
+            lock.withLock({ verdicts[pairKey(key)] }) == true
+        {
+            return apply(
+                x: x, projections: packed, rows: rows, leading: leading, geometry: geom,
+                pair: pair)
+        }
         return apply(x: x, projections: packed, rows: rows, leading: leading, geometry: geom)
     }
+
+    private static func pairKey(_ key: String) -> String { key + " two inputs" }
 
     /// Load-time self-check for every supported verify width `3 ... maxRows`.
     static func preCheck(_ linears: [Linear]) -> (checked: Int, failed: Int) {
@@ -149,6 +162,18 @@ enum Qwen4ExpLocalTileFold {
                 key: key, projections: packed, rows: rows, geometry: geom, when: "load")
             {
                 failed += 1
+            } else if rows == 8, geom.rowsPerThreadgroup == 4, linears.count == 4,
+                Qwen4ExpVerifyTile8.pairSplitEnabled
+            {
+                let pairChecked = (try? withError { fault -> Bool in
+                    let same = selfCheck(
+                        projections: packed, rows: rows, geometry: geom, pair: true)
+                    try fault.check()
+                    return same
+                }) ?? false
+                lock.withLock { verdicts[pairKey(key)] = pairChecked }
+                let msg = "[qwen4-local-tile-fold] two inputs: \(pairChecked ? "ok" : "kept joined")\n"
+                FileHandle.standardError.write(Data(msg.utf8))
             }
         }
         return (checked, failed)
@@ -171,14 +196,15 @@ enum Qwen4ExpLocalTileFold {
 
     private static func selfCheck(
         projections: [Qwen4ExpTileProjection], rows: Int,
-        geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)
+        geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int), pair: Bool = false
     ) -> Bool {
         let probe =
             (MLXRandom.normal([rows, supportedInputDim], key: MLXRandom.key(UInt64(9_311 + rows)))
             * Float(0.5)).asType(.bfloat16)
         guard
             let got = apply(
-                x: probe, projections: projections, rows: rows, leading: [rows], geometry: geometry)
+                x: probe, projections: projections, rows: rows, leading: [rows], geometry: geometry,
+                pair: pair ? (probe[0 ..< rows / 2], probe[rows / 2 ..< rows]) : nil)
         else { return false }
         var perRow: [[MLXArray]] = []
         for row in 0 ..< rows {
@@ -216,6 +242,7 @@ enum Qwen4ExpLocalTileFold {
         let leading0: Int
         let leading1: Int
         let leadingCount: Int
+        let pair: Bool
     }
 
     private static let launchLock = NSLock()
@@ -235,10 +262,11 @@ enum Qwen4ExpLocalTileFold {
 
     private static func apply(
         x: MLXArray, projections: [Qwen4ExpTileProjection], rows: Int, leading: [Int],
-        geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)
+        geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int),
+        pair: (MLXArray, MLXArray)? = nil
     ) -> [MLXArray]? {
         let used = projections.count
-        guard used == 2 || used == 4 else { return nil }
+        guard used == 2 || used == 4, pair == nil || leading.count <= 2 else { return nil }
         let first = projections[0]
         let r = geometry.rowsPerSimdgroup
         let tc = geometry.rowsPerThreadgroup
@@ -248,7 +276,7 @@ enum Qwen4ExpLocalTileFold {
         let sizes = padded.map { $0.weight.dim(0) }
         let tiles = sizes.map { ($0 + 2 * r - 1) / (2 * r) }
         let totalTiles = tiles[0 ..< used].reduce(0, +)
-        var inputs: [MLXArray] = [x]
+        var inputs: [MLXArray] = pair.map { [$0.0, $0.1] } ?? [x]
         for p in padded { inputs += [p.weight, p.scales, p.biases] }
         inputs.append(cachedTokenScalar(rows))
         let outputs: [MLXArray]
@@ -259,13 +287,13 @@ enum Qwen4ExpLocalTileFold {
                 r: r, tc: tc,
                 leading0: leading.count > 0 ? leading[0] : 0,
                 leading1: leading.count > 1 ? leading[1] : 0,
-                leadingCount: leading.count)
+                leadingCount: leading.count, pair: pair != nil)
             let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
                 if let cached = launchCache[key] { return cached }
                 let outputShapes: [[Int]] = (0 ..< 4).map { idx in
                     idx < used ? (leading + [sizes[idx]]) : [1]
                 }
-                let built = kernel.prepare(
+                let built = (pair == nil ? kernel : pairKernel).prepare(
                     template: [
                         ("T", first.scales.dtype),
                         ("K_SIZE", supportedInputDim),
@@ -344,10 +372,15 @@ enum Qwen4ExpLocalTileFold {
         }
         """
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_local_affine_qmv8_tile_fold",
-        inputNames: [
-            "x", "w0", "scales0", "biases0", "w1", "scales1", "biases1",
+    private static let kernel = makeKernel(pair: false)
+    /// Token group 0 reads `x`, token group 1 reads `x2`.
+    private static let pairKernel = makeKernel(pair: true)
+
+    private static func makeKernel(pair: Bool) -> MLXFast.MLXFastKernel {
+      MLXFast.metalKernel(
+        name: "qwen4_local_affine_qmv8_tile_fold" + (pair ? "_two_inputs" : ""),
+        inputNames: (pair ? ["x", "x2"] : ["x"]) + [
+            "w0", "scales0", "biases0", "w1", "scales1", "biases1",
             "w2", "scales2", "biases2", "w3", "scales3", "biases3", "tokens",
         ],
         outputNames: ["y0", "y1", "y2", "y3"],
@@ -390,7 +423,7 @@ enum Qwen4ExpLocalTileFold {
                 + out_row * in_vec_size_w + int(lane) * PPT * BP;
             auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
             auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-            const device T* xp = x + int(chunk) * TC * K_SIZE + int(lane) * VPT;
+            const device T* xp = \(pair ? "(chunk == 0u ? x : x2)" : "x + int(chunk) * TC * K_SIZE") + int(lane) * VPT;
             const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
             float result[TC][R];
             _Pragma("clang loop unroll(full)")
@@ -444,4 +477,5 @@ enum Qwen4ExpLocalTileFold {
             """,
         header: kernelHeader,
         ensureRowContiguous: true)
+    }
 }

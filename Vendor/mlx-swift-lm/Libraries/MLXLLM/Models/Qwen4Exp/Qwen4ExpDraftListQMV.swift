@@ -62,7 +62,9 @@ struct Qwen4ExpDraftListQMV {
             Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LIST_QMV"),
             Device.defaultDevice().deviceType == .gpu,
             Qwen4ExpInlineMTPAssistant.draftHeadGroupSize == 64,
-            low.bits == 4, low.rows == 151_680, low.weight.dtype == .uint32,
+            low.bits == 4,
+            low.rows == 151_680 || low.rows == Qwen4ExpInlineMTPAssistant.qwen4ControlTokenStart,
+            low.weight.dtype == .uint32,
             low.weight.shape == [low.rows, 256], low.scales.dtype == .bfloat16,
             low.scales.shape == [low.rows, 32], let biases = low.biases,
             biases.dtype == .bfloat16, biases.shape == low.scales.shape
@@ -83,7 +85,7 @@ struct Qwen4ExpDraftListQMV {
             var plan = Self(
                 stream: .default, bank: bank, prefixWeight: prefix.weight, factors: pairs)
             for listed in [true, false] {
-                let launch = makeLaunch(listed: listed)
+                let launch = makeLaunch(listed: listed, maxRow: low.rows - 1)
                 try error.check()
                 var probes = [Probe]()
                 for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
@@ -209,7 +211,7 @@ struct Qwen4ExpDraftListQMV {
         }
     }
 
-    private static func makeLaunch(listed: Bool) -> MLXFast.MLXFastKernel.Launch {
+    private static func makeLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
         let source = [
             setup, listed ? selectRows : "", loop, listed ? listedFactors : prefixFactors, dot,
         ].joined(separator: "\n")
@@ -219,7 +221,8 @@ struct Qwen4ExpDraftListQMV {
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
             source: source, ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)], grid: (32, 2, listed ? 6152 : 6144),
+            template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
+            grid: (32, 2, listed ? 6152 : 6144),
             threadGroup: (32, 2, 1),
             outputShapes: listed ? [[1, 1, 49_152], [1, 1, 64]] : [[1, 1, 49_152]],
             outputDTypes: listed ? [.bfloat16, .bfloat16] : [.bfloat16])
@@ -238,7 +241,7 @@ struct Qwen4ExpDraftListQMV {
           dst = tail;
           offset -= 49152u;
           for (uint r = 0; r < 4; ++r) {
-            rows[r] = metal::min(uint(entries[1 + offset + r]), 151679u);
+            rows[r] = metal::min(uint(entries[1 + offset + r]), uint(MAX_ROW));
           }
         }
         """
