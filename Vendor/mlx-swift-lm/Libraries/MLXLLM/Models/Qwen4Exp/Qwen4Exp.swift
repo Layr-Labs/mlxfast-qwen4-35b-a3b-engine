@@ -891,7 +891,12 @@ final class Qwen4ExpGatedResidual: Module {
         guard let plan = prefillPlan(hyper) else { return nil }
         let (hidden, normed) = Qwen4ExpHCFused.normalize(
             plan, hyper: hyper, pending: pending, norm: hcNorm)
-        let projected = lowRankProjections(normed)
+        let injectRaw = blockInjectWeight.flatMap {
+            Qwen4ExpHCPrefillInject.raw(normed, injection: $0)
+        }
+        let projected: (mix: MLXArray, injectRaw: MLXArray?) =
+            injectRaw.map { (Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed), $0) }
+            ?? lowRankProjections(normed)
         let mix = Qwen4ExpHCPrefillNax.scaledSilu(projected.mix, hcCount: hcCount)
         if let upBank = Qwen4ExpHCPrefillNax.bank(
             inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
@@ -3388,6 +3393,16 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
         Qwen4ExpMoEPrefillCombine.preCheck()
+        if let inject = model.layers.first?.attnHyperConnection.blockInjectWeight {
+            Qwen4ExpHCPrefillInject.preCheck(inject)
+        }
+        if let mixer = model.layers.first?.attnHyperConnection {
+            Qwen4ExpHCUpmixLanes.preCheck(
+                mixer.inputMixWeightUp, hidden: mixer.hiddenSize, hcCount: mixer.hcCount)
+        }
+        if let expert = model.layers.first?.mlp.sharedExpert {
+            Qwen4ExpPrefillShared.preCheck(expert)
+        }
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -3410,9 +3425,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCSelfChecks()
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        Qwen4ExpHCFused.preCheckUpmixLanes(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+        Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
@@ -4318,7 +4335,7 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
         var state: UInt64 = 0x9E37_79B9_7F4A_7C15
         let start = DispatchTime.now().uptimeNanoseconds
-        let ok: Bool =
+        func run() -> Bool {
             (try? withError { _ -> Bool in
                 for tokens in [512, 1024, 128] {
                     let values: [Float] = (0 ..< tokens * 2048).map { _ in
@@ -4326,14 +4343,28 @@ extension Qwen4ExpTextModel {
                         return Float(Int((state >> 33) % 2001) - 1000) / 500
                     }
                     let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
-                    let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
-                        Qwen4ExpSparseMoePrefill.apply(block, x)
-                    }
-                    guard let y = result else { continue }
+                    guard let y = Qwen4ExpSparseMoePrefill.apply(block, x) else { continue }
                     try checkedEval(y)
+                    if tokens == 512,
+                        let t = Qwen4ExpSparseMoePrefill.apply(
+                            block, x, tailRows: Qwen4ExpLastLayerTail.tailRows)
+                    {
+                        try checkedEval(t)
+                    }
                 }
                 return true
             }) ?? false
+        }
+        var ok = run()
+        if ok, Qwen4ExpPrefillMoENax.autotuneEnabled {
+            Qwen4ExpPrefillMoENax.tune(block: block)
+            if Qwen4ExpPrefillMoENax.tunedCount > 0, !run() {
+                Qwen4ExpPrefillMoENax.clearTuned()
+                FileHandle.standardError.write(
+                    Data("[qwen4-pfmoe] tuned variant failed post-tune check: baseline\n".utf8))
+                ok = run()
+            }
+        }
         if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(

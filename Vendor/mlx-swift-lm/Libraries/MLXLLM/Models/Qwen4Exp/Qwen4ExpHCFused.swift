@@ -155,6 +155,7 @@ enum Qwen4ExpHCFused {
     private struct UpmixLaunch {
         let original: MLXFast.MLXFastKernel.Launch
         var paired: MLXFast.MLXFastKernel.Launch?
+        var lanes: MLXFast.MLXFastKernel.Launch?
     }
 
     nonisolated(unsafe) private static var upmixLaunchCache: [UpmixLaunchKey: UpmixLaunch] = [:]
@@ -164,6 +165,7 @@ enum Qwen4ExpHCFused {
     ) -> MLXFast.MLXFastKernel.Launch {
         launchCacheLock.withLock {
             if let cached = upmixLaunchCache[plan] {
+                if allowPair, let lanes = cached.lanes { return lanes }
                 if allowPair, let paired = cached.paired { return paired }
                 return cached.original
             }
@@ -272,6 +274,115 @@ enum Qwen4ExpHCFused {
             }
             if let selected { launchCacheLock.withLock { upmixLaunchCache[key]?.paired = selected } }
         }
+    }
+
+    /// Competes `Qwen4ExpHCUpmixLanes` (`act + grouped`) per width `1...4`
+    /// against both the active `HC_PAIRS` choice (if selected) and `stock`
+    /// on three real up banks; promotes only on exact bit match and `< 0.98` win.
+    static func preCheckUpmixLanes(_ mixers: [Qwen4ExpGatedResidual]) {
+        launchCacheLock.withLock {
+            for key in upmixLaunchCache.keys { upmixLaunchCache[key]?.lanes = nil }
+        }
+        guard Qwen4ExpHCUpmixLanes.verified,
+            Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
+            Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
+            Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
+            let original = groupedUpmixActKernel,
+            let lanesKernel = Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true)
+        else { return }
+        var winnerNotes = [String]()
+        for width in 1 ... 4 {
+            let key = UpmixLaunchKey(
+                kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
+                rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
+                grouped: true)
+            let won = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+                var samples = [[MLXArray]]()
+                for (i, mixer) in mixers.enumerated() {
+                    let seed = UInt64(8700 + width * 16 + 4 * i)
+                    func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
+                        MLXRandom.normal([1, width, n], key: MLXRandom.key(seed + offset))
+                            .asType(.bfloat16)
+                    }
+                    let normed = sample(8192, 0)
+                    try error.check()
+                    guard let plan = mixer.fusedPlan(normed), plan.hidden == 2048,
+                        plan.hcCount == 4, plan.rows == 256, plan.packsPerThread == 2,
+                        plan.up.bits == 8, plan.up.groupSize == 64, let biases = plan.up.biases,
+                        let injection = mixer.blockInjectWeight,
+                        actOnceWanted(
+                            plan, tokens: width, tokenGrouped: nil, down: mixer.inputMixWeightDown,
+                            injection: injection)
+                    else { return nil }
+                    samples.append([
+                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
+                    ])
+                }
+                let reference = upmixLaunch(key, kernel: original, allowPair: false)
+                let paired = launchCacheLock.withLock { upmixLaunchCache[key]?.paired }
+                let candidate = lanesKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("BITS", 8), ("GS", 64),
+                        ("K_SIZE", 256), ("H", 2048), ("PACKS_PER_THREAD", 2),
+                    ],
+                    grid: (32, 2 * width * (2048 / 2 + 1), 1),
+                    threadGroup: (32, 2 * width, 1),
+                    outputShapes: [[1, width, 2048], [1, width, 4]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                try error.check()
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for inputs in samples {
+                    let ref = reference(inputs)
+                    let got = candidate(inputs)
+                    try error.check()
+                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
+                        ref[1].shape == [1, width, 4]
+                    else { return nil }
+                    try checkedEval(ref, got)
+                    for (a, b) in zip(ref, got) {
+                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                        else { return nil }
+                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                        try error.check()
+                        try checkedEval(same)
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                }
+                try error.check()
+                let active = paired ?? reference
+                let activeLabel = paired != nil ? "paired" : "stock"
+                let beatActive = try Qwen4ExpKernelChoice.preferAlternative(
+                    "lanes HC upmix rows=\(width) vs \(activeLabel)", outputs: 2
+                ) { useLanes, i in
+                    let out = (useLanes ? candidate : active)(samples[i])
+                    try error.check()
+                    return out
+                }
+                guard beatActive else { return nil }
+                if paired != nil {
+                    let beatStock = try Qwen4ExpKernelChoice.preferAlternative(
+                        "lanes HC upmix rows=\(width) vs stock", outputs: 2
+                    ) { useLanes, i in
+                        let out = (useLanes ? candidate : reference)(samples[i])
+                        try error.check()
+                        return out
+                    }
+                    guard beatStock else { return nil }
+                }
+                return candidate
+            }
+            if let selected = won ?? nil {
+                launchCacheLock.withLock { upmixLaunchCache[key]?.lanes = selected }
+                winnerNotes.append("\(width):lanes")
+            } else {
+                let hasPaired = launchCacheLock.withLock { upmixLaunchCache[key]?.paired != nil }
+                winnerNotes.append("\(width):\(hasPaired ? "paired" : "stock")")
+            }
+        }
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-hc-upmix-lanes] winner per width: [\(winnerNotes.joined(separator: ","))]\n"
+                    .utf8))
     }
 
     private struct NormHybridWideLaunchKey: Hashable {
@@ -711,6 +822,11 @@ enum Qwen4ExpHCFused {
                 ensureRowContiguous: true)
         }
 
+    static func stockUpmixKernel(act: Bool, grouped: Bool) -> MLXFast.MLXFastKernel? {
+        act ? (grouped ? groupedUpmixActKernel : upmixActKernel)
+            : (grouped ? groupedUpmixKernel : upmixKernel)
+    }
+
     /// Tests only: whether both act-once up-mix kernels exist.
     static var actKernelsAvailable: Bool {
         upmixActKernel != nil && groupedUpmixActKernel != nil
@@ -848,7 +964,7 @@ private let normSource = """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
 // The QMV helpers are `Qwen4ExpAffineQMV`'s, reading x from registers.
-private let upmixHeader = """
+let upmixHeader = """
     using namespace metal;
 
     template <int bits>
@@ -972,7 +1088,7 @@ private let upmixHeader = """
 
 // Simdgroup (tg, sg) owns column c = 2·tg + sg: up rows c + s·H, s < 4.
 // Threadgroup H/2 writes the injection tail.
-private let upmixSource = """
+let upmixSource = """
     constexpr int PF = hcu_pack_factor<BITS>();
     constexpr int BP = hcu_bytes_per_pack<BITS>();
     constexpr int PPT = PACKS_PER_THREAD;
