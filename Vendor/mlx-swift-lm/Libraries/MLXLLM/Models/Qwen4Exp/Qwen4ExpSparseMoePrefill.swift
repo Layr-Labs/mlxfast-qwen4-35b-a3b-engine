@@ -123,7 +123,8 @@ enum Qwen4ExpSparseMoePrefill {
     /// (`Qwen4ExpLastLayerTail.preCheckOneRowMoE`).
     static func apply(
         _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
-        replicateLastRow: Bool = false
+        replicateLastRow: Bool = false,
+        extraGateUpDependencies: [MLXArray] = []
     ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
@@ -305,10 +306,18 @@ enum Qwen4ExpSparseMoePrefill {
         let naxGateUpInputPlain = rowMapped ? flatX : (sorted.rows ?? flatX)
         // Beside the experts: the shared gate/up and gate are encoded just before
         // the routed gate/up, in its epoch (no buffer of theirs is read by it).
+        var gateUpDeps: [MLXArray] = []
+        if besideExperts && routerEarly == nil, let early {
+            gateUpDeps.append(early.act)
+            gateUpDeps.append(early.gate)
+        }
+        if !extraGateUpDependencies.isEmpty {
+            gateUpDeps.append(contentsOf: extraGateUpDependencies)
+        }
         let naxGateUpInput =
-            besideExperts && routerEarly == nil && early != nil
-            ? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
-            : naxGateUpInputPlain
+            gateUpDeps.isEmpty
+            ? naxGateUpInputPlain
+            : depends(input: naxGateUpInputPlain, dependencies: gateUpDeps)
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(

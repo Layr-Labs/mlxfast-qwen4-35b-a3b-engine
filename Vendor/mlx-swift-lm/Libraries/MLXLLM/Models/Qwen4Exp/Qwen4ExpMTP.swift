@@ -2411,6 +2411,37 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
+        // A whole context-copy round consumes no head proposals. Keep the
+        // ordinary trusted carry in the backlog until a head round needs it.
+        // Cold priming and shorter copies still take the standard path.
+        // Only with `copyHeadDeferral`, and only while pairing is armed
+        // (`pairingArmed`): elsewhere the head follows a copied round as the
+        // record's does (cache-only fold ahead).
+        if Self.copyHeadDeferral, state.pairingArmed,
+            isFirstStep, state.prefold == nil, !state.coldPromptReplayEligible,
+            state.primedPrompt == nil, state.cacheOffset > 0,
+            state.copiesFullLongWindow, state.copyPrefixMissCooldown == 0,
+            let depth = state.singleRequestCopyDepth, state.backlogInputCount < 96,
+            let copy = state.contextCopy,
+            copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth) != nil
+        {
+            state.roundBaseOffset = state.cacheOffset
+            state.roundValidHistoryOffset = state.cacheOffset
+            state.roundDraftSteps = 1
+            state.roundSkippedColdInputCount = 0
+            state.roundInFlight = true
+            state.targetHiddenFrontier = nil
+            state.backlogHidden.append(hidden)
+            state.backlogTokens.append(tokens)
+            let draft = MLXArray([Int32(state.roundCopy[0])])
+            state.roundRoots.append(draft)
+            if Self.roundLog {
+                state.roundLogTokens.append(tokens.reshaped([-1]))
+                state.roundLogTokens.append(draft)
+            }
+            state.roundStepCopied = true
+            return (draft, hidden)
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -2465,8 +2496,30 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         let feed = beginRound(
                             tokens: tokens, hidden: hidden, state: state,
                             skipColdPromptReplay: skipsColdHistory)
-                        output = moduleForwardLast(
-                            hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                        let feedRows: Int = feed.tokens.dim(1)
+                        let pieceRows: Int = Self.deferredReplayPieceRows
+                        if Self.copyHeadDeferral, state.roundBaseOffset > 0, feedRows > pieceRows {
+                            // A deferred backlog: fold it in windows of the
+                            // width every round already folds, oldest first,
+                            // instead of one forward over all its rows. Only
+                            // the last piece's output row is used.
+                            var start: Int = 0
+                            while feedRows - start > pieceRows {
+                                let stop: Int = start + pieceRows
+                                let pieceHidden: MLXArray = feed.hidden[0..., start ..< stop, 0...]
+                                let pieceTokens: MLXArray = feed.tokens[0..., start ..< stop]
+                                _ = moduleForwardLast(
+                                    hidden: pieceHidden, tokens: pieceTokens, cache: state.caches)
+                                start = stop
+                            }
+                            let lastHidden: MLXArray = feed.hidden[0..., start..., 0...]
+                            let lastTokens: MLXArray = feed.tokens[0..., start...]
+                            output = moduleForwardLast(
+                                hidden: lastHidden, tokens: lastTokens, cache: state.caches)
+                        } else {
+                            output = moduleForwardLast(
+                                hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                        }
                     }
                 } else {
                     precondition(
@@ -3357,6 +3410,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }()
     static let pairRearmStreak: Int = 8
 
+    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_DEFER=0/false/no/off`: the head folds
+    /// every copied round ahead. Unset: gunjoh001 `27e16b69`'s head that
+    /// leaves copied rounds in its backlog, only while pairing is armed
+    /// (`pairingArmed`), with the backlog folded `deferredReplayPieceRows`
+    /// rows at a time. Read once.
+    static let copyHeadDeferral: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COPY_HEAD_DEFER")
+
+    /// Rows of one head forward when a deferred backlog is folded: a verify
+    /// window's width, the widest forward the head runs in any other round.
+    static let deferredReplayPieceRows = 4
+
     static let prefoldSkipsHeadOnCopy: Bool =
         parseSwitch(
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_HEAD_SKIP"])
@@ -3445,6 +3509,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
+        // A prefold can only start from a fully current head cache.
+        // Consecutive predicted copies can share the next batched catch-up.
+        // Only with `copyHeadDeferral`; otherwise every round folds ahead.
+        if Self.copyHeadDeferral,
+            !state.backlogTokens.isEmpty
+                || (state.pairingArmed && state.copiesFullLongWindow
+                    && state.copyPrefixMissCooldown == 0
+                    && predictNextCopyVerifyWindow(
+                        requestState: state, depth: draftTokens.dim(1)) != nil)
+        {
+            return nil
+        }
         let width = targetHidden.dim(1)
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty

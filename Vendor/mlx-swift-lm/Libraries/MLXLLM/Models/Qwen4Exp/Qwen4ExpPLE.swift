@@ -1607,6 +1607,41 @@ final class Qwen4ExpPLELayer: Module {
     /// last rows, the same values), and the output is evaluated only with the
     /// staged states, so they no longer keep `normed` and `history` until the
     /// chunk's end, or concatenate the whole window there for a few rows.
+    /// `DARKBLOOM_QWEN4_PLE_EARLY=0` disables building layer 1's input-only
+    /// `rawKeys` and `values` before layer 0 so they run beside layer 0's MoE.
+    static let earlyPrefillEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLE_EARLY")
+
+    struct Preprojected {
+        let history: MLXArray
+        let rawKeys: MLXArray
+        let values: MLXArray
+    }
+
+    /// Build layer 1's prompt `history`, `rawKeys`, and `values` from `inputIds`
+    /// alone (identical kernels and shapes as inside `cbv2Forward`).
+    func preprojectPrompt(
+        inputIds: MLXArray, dtype: DType, recurrentState: CBv2RecurrentStateEvaluation
+    ) -> Preprojected {
+        let width = inputIds.dim(1)
+        let tokens = inputIds.asType(.int64)
+        let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
+        let state = recurrentState.inputState(modelLayerIndex: pleIndex)
+        let previous = contextFromSSM(state?.ssm, fused: false)
+        let history = concatenated([previous, tokens], axis: 1)
+        let ids =
+            (ngramIDKernel
+                ? Qwen4ExpNGramIDKernel.apply(
+                    history: history, inputWidth: width, tables: tables) : nil)
+            ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: width, tables: tables)
+        let embeddings = pleEmbedding.gather(ids, decode: false)
+            .reshaped(1, width, tables.embedDim)
+            .asType(dtype)
+        Qwen4ExpPLEDeferredInvocation.recordEager()
+        let rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
+        let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
+        return Preprojected(history: history, rawKeys: rawKeys, values: values)
+    }
+
     func cbv2Forward(
         _ hidden: MLXArray,
         inputIds: MLXArray,
@@ -1614,7 +1649,8 @@ final class Qwen4ExpPLELayer: Module {
         captureRecurrentWindow: Bool = false,
         tieState: Bool = false,
         addResidual: Bool = false,
-        decode: Bool = false
+        decode: Bool = false,
+        preprojected: Preprojected? = nil
     ) -> MLXArray {
         if captureRecurrentWindow {
             return cbv2ForwardCaptured(
@@ -1639,52 +1675,62 @@ final class Qwen4ExpPLELayer: Module {
                     ?? MLXArray.zeros(
                         [1, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype))
         }
-        let previous =
-            previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
-        let history = concatenated([previous, tokens], axis: 1)
-        let embeddings: MLXArray
-        if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
-            let scope = CBv2DeferredHostFill.current,
-            let deferred = pleEmbedding.deferredGather(tokenRows: batch)
-        {
-            // Graph before the lookup: the step's PLE rows come from a
-            // host-writable slot the dequant already references, so this
-            // forward never reads the (still lazy) input token. The fill
-            // below runs after the whole step graph is built.
-            embeddings = deferred.values.reshaped(batch, 1, tables.embedDim).asType(hidden.dtype)
-            let tables = self.tables
-            let ssmInputs = recurrentState.map {
-                $0.inputState(modelLayerIndex: pleIndex)?.ssm
-            }
-            scope.register {
-                let newest = inputIds.reshaped(-1).asArray(Int32.self)
-                var flat: [Int] = []
-                flat.reserveCapacity(batch * tables.ngramHeads)
-                for row in 0 ..< batch {
-                    let context = Self.hostContext(ssmInputs[row], tables: tables)
-                    flat.append(
-                        contentsOf:
-                            Qwen4ExpNGramIDs.ids(
-                                history: context + [Int(newest[row])], inputWidth: 1, tables: tables
-                            )[0])
-                }
-                deferred.fill(flat)
-            }
-            Qwen4ExpPLEDeferredInvocation.recordDeferred()
+        let history: MLXArray
+        let gated: MLXArray
+        let normed: MLXArray
+        if let preprojected, Qwen4ExpStageRepeat.spec == nil {
+            history = preprojected.history
+            (gated, normed) = mix(
+                hidden: hidden, embeddings: hidden, mask: nil, fused: fused,
+                preprojected: preprojected)
         } else {
-            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width, decode: decode)
-            Qwen4ExpPLEDeferredInvocation.recordEager()
+            let previous =
+                previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
+            history = concatenated([previous, tokens], axis: 1)
+            let embeddings: MLXArray
+            if width == 1, Qwen4ExpPLEDeferred.isEnabled(),
+                let scope = CBv2DeferredHostFill.current,
+                let deferred = pleEmbedding.deferredGather(tokenRows: batch)
+            {
+                // Graph before the lookup: the step's PLE rows come from a
+                // host-writable slot the dequant already references, so this
+                // forward never reads the (still lazy) input token. The fill
+                // below runs after the whole step graph is built.
+                embeddings = deferred.values.reshaped(batch, 1, tables.embedDim).asType(hidden.dtype)
+                let tables = self.tables
+                let ssmInputs = recurrentState.map {
+                    $0.inputState(modelLayerIndex: pleIndex)?.ssm
+                }
+                scope.register {
+                    let newest = inputIds.reshaped(-1).asArray(Int32.self)
+                    var flat: [Int] = []
+                    flat.reserveCapacity(batch * tables.ngramHeads)
+                    for row in 0 ..< batch {
+                        let context = Self.hostContext(ssmInputs[row], tables: tables)
+                        flat.append(
+                            contentsOf:
+                                Qwen4ExpNGramIDs.ids(
+                                    history: context + [Int(newest[row])], inputWidth: 1, tables: tables
+                                )[0])
+                    }
+                    deferred.fill(flat)
+                }
+                Qwen4ExpPLEDeferredInvocation.recordDeferred()
+            } else {
+                embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width, decode: decode)
+                Qwen4ExpPLEDeferredInvocation.recordEager()
+            }
+            Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
+            Qwen4ExpDecodeProfile.dumpTensor("ple.embeddings", layer: modelLayerIndex, embeddings)
+            // Diagnostic only (`DARKBLOOM_QWEN4_STAGE_REPEAT=ple:k`; no-op unset).
+            let pleInput = Qwen4ExpStageRepeat.chained("ple", hidden) { h in
+                let (g, n) = mix(hidden: h, embeddings: embeddings, mask: nil)
+                let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+                return g + shortConv(n, state: state)
+            }
+            (gated, normed) = mix(
+                hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
         }
-        Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
-        Qwen4ExpDecodeProfile.dumpTensor("ple.embeddings", layer: modelLayerIndex, embeddings)
-        // Diagnostic only (`DARKBLOOM_QWEN4_STAGE_REPEAT=ple:k`; no-op unset).
-        let pleInput = Qwen4ExpStageRepeat.chained("ple", hidden) { h in
-            let (g, n) = mix(hidden: h, embeddings: embeddings, mask: nil)
-            let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
-            return g + shortConv(n, state: state)
-        }
-        let (gated, normed) = mix(
-            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
@@ -1984,14 +2030,15 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     private func mix(
-        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?, fused: Bool = false
+        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?, fused: Bool = false,
+        preprojected: Preprojected? = nil
     ) -> (MLXArray, MLXArray) {
         // Exact affine QMV like every other Qwen4 projection: stock
         // QuantizedLinear switches kernels between one row and a verify
         // window (qmv vs qmv_wide), so MTP verify columns would score with
         // different key/value bits than serial decode.
-        let rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
-        let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
+        let rawKeys = preprojected?.rawKeys ?? Qwen4ExpAffineQMM.apply(keyProj, embeddings)
+        let values = preprojected?.values ?? Qwen4ExpAffineQMM.apply(valueProj, embeddings)
         if mask == nil,
             let fast = Qwen4ExpPLEMixKernel.apply(
                 hidden: hidden, rawKeys: rawKeys, values: values,

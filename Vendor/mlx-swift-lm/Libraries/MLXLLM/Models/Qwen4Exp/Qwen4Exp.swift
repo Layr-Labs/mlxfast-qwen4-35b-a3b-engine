@@ -2823,7 +2823,9 @@ final class Qwen4ExpDecoderLayer: Module {
         selectOutputRow: MLXArray? = nil,
         deferCopyQuery: Bool = false,
         submitFirstMixer: ((MLXArray) -> Void)? = nil,
-        preparedInput: PreparedInput? = nil
+        preparedInput: PreparedInput? = nil,
+        preprojectedPLE: Qwen4ExpPLELayer.Preprojected? = nil,
+        extraMoEDependencies: [MLXArray] = []
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2870,7 +2872,8 @@ final class Qwen4ExpDecoderLayer: Module {
                     ple.cbv2Forward(
                         hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
                         captureRecurrentWindow: captureRecurrentWindow,
-                        tieState: tiesPrefillStates, addResidual: true, decode: decodePLE)
+                        tieState: tiesPrefillStates, addResidual: true, decode: decodePLE,
+                        preprojected: preprojectedPLE)
                 }
             }
             P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
@@ -3059,7 +3062,9 @@ final class Qwen4ExpDecoderLayer: Module {
                     ? fusedMixerUp : nil,
                 weights: [mlp.sharedExpert.gateProj.weight, mlp.sharedExpert.upProj.weight],
                 anchor: attnBranch)
-            return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) })
+            return routedMLP(
+                Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) },
+                extraGateUpDependencies: extraMoEDependencies)
         }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
@@ -3075,12 +3080,16 @@ final class Qwen4ExpDecoderLayer: Module {
     /// `replicateLastRow` (with `tailRows > 0`, `Qwen4ExpLastLayerTail.oneRowMoEVerified`):
     /// the routed experts of the tail see only the last row, repeated, so only
     /// that row's output is meaningful (checked at load against the tail).
-    func routedMLP(_ x: MLXArray, tailRows: Int = 0, replicateLastRow: Bool = false) -> MLXArray {
+    func routedMLP(
+        _ x: MLXArray, tailRows: Int = 0, replicateLastRow: Bool = false,
+        extraGateUpDependencies: [MLXArray] = []
+    ) -> MLXArray {
         guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
             if let fast = Qwen4ExpSparseMoePrefill.apply(
-                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow,
+                extraGateUpDependencies: extraGateUpDependencies)
             {
                 return fast
             }
@@ -3348,6 +3357,21 @@ final class Qwen4ExpTextModelInner: Module {
                 CBv2LayerSubmission.modelBoundary([branch])
             }
         }
+        // `PLE_EARLY`: build layer 1's input-only `rawKeys` and `values` before
+        // layer 0 and attach them to layer 0's routed gate/up `depends` list so
+        // they run beside layer 0's MoE on timed prefill.
+        let preprojectedPLE1: Qwen4ExpPLELayer.Preprojected?
+        if Qwen4ExpPLELayer.earlyPrefillEnabled, startLayer == 0, earlyPromptLayers > 0,
+            layers.count > 1, recurrentState.count == 1,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
+            CBv2DeferredHostFill.current == nil, let ple1 = layers[1].ple,
+            case .hidden(let h0) = residual
+        {
+            preprojectedPLE1 = ple1.preprojectPrompt(
+                inputIds: inputs, dtype: h0.dtype, recurrentState: recurrentState[0])
+        } else {
+            preprojectedPLE1 = nil
+        }
         for modelLayerIndex in startLayer ..< layers.count {
             let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
@@ -3377,7 +3401,10 @@ final class Qwen4ExpTextModelInner: Module {
                         && !captureRecurrentWindow,
                     decodePLE: decodePLE,
                     submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
-                    preparedInput: prepared?.0)
+                    preparedInput: prepared?.0,
+                    preprojectedPLE: modelLayerIndex == 1 ? preprojectedPLE1 : nil,
+                    extraMoEDependencies: modelLayerIndex == 0
+                        ? (preprojectedPLE1.map { [$0.rawKeys, $0.values] } ?? []) : [])
                 if let active {
                     active.advance(
                         layer, at: modelLayerIndex, first: recurrentState[0], cache: attentionCache,

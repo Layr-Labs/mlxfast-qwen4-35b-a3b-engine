@@ -361,7 +361,11 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             && reservedTokens == nil && !pool.hasAsymmetricLayers && maxLength >= 4096
         if deferStepperSegments {
             pool.lazyStepperSegments = true
-            pool.prefillLazyStepperSegments()
+            if PagedKVPool.deferLazyStepperPrefill {
+                pool.lazyStepperPrefillPending = true
+            } else {
+                pool.prefillLazyStepperSegments()
+            }
         } else {
             do {
                 try commitSlabs()
