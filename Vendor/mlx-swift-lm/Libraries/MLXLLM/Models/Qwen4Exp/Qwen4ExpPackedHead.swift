@@ -229,11 +229,39 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         inputNames: ["x"], outputNames: ["terms"],
         source: prepSource, header: dotHeader, ensureRowContiguous: true)
 
-    private static let tile = MLXFast.metalKernel(
-        name: "qwen4_packed_head_r4",
-        inputNames: ["x", "bank"], outputNames: ["y"],
-        source: tileSource, header: dotHeader,
-        ensureRowContiguous: true)
+    private static let tile: MLXFast.MLXFastKernel = {
+        // The `TC x 4` closing sums by `Qwen4ExpLaneSums`: lane i < 4 TC
+        // receives sum i and stores it (lane 0 stored all of them). The same
+        // bits; every width is compared with the stock route at load.
+        let summed = Qwen4ExpLaneSums.enabled
+            ? Qwen4ExpLaneSums.replacingMatches(
+                tileSource,
+                #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int t = 0; t < TC; \+\+t\) \{\s*"#
+                    + #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int r = 0; r < 4; \+\+r\) \{\s*"#
+                    + #"const float value = simd_sum\(result\[t\]\[r\]\);\s*"#
+                    + #"if \(lane == 0\) y\[t \* N_SIZE \+ tile \* 4 \+ r\] = T\(value\);\s*\}\s*\}"#,
+                """
+                {
+                  constexpr int NV = TC * 4;
+                  constexpr int NP = NV <= 4 ? 4 : (NV <= 8 ? 8 : 16);
+                  static_assert(NV <= 16, "lane sums: at most 16 values");
+                  float flat[NP];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / 4][i % 4] : 0.0f;
+                  const float value = qwen4_lane_sum<NP>(flat, lane);
+                  if (lane < uint(NV)) y[(lane / 4u) * N_SIZE + tile * 4 + lane % 4u] = T(value);
+                }
+                """, count: 1) : nil
+        if Qwen4ExpLaneSums.enabled {
+            Qwen4ExpLaneSums.report("qwen4_packed_head_r4", applied: summed != nil)
+        }
+        return MLXFast.metalKernel(
+            name: "qwen4_packed_head_r4",
+            inputNames: ["x", "bank"], outputNames: ["y"],
+            source: summed ?? tileSource,
+            header: summed == nil ? dotHeader : dotHeader + Qwen4ExpLaneSums.header,
+            ensureRowContiguous: true)
+    }()
 
     // Each four-row tile has eight 768-byte payloads, then 512 bytes of factors.
     // One lane's uint4 and ushort4 contain bytes 0...3 and 4...5 for all four rows.

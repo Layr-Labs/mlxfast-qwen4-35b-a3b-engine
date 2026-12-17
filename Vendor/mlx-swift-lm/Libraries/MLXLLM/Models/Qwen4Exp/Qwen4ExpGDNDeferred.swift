@@ -146,8 +146,9 @@ enum Qwen4ExpGDNDeferred {
         let source = packed
             ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
         guard let source,
-            let src = replay ? deferredReplaySource(source, packed: packed) : source
+            var src = replay ? deferredReplaySource(source, packed: packed) : source
         else { return nil }
+        if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
         let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
