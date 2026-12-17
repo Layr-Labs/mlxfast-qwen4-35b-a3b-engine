@@ -943,9 +943,20 @@ extension EngineLoopV2 {
             assistantEvalTargets.append(contentsOf: evalTargets)
             for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
-            var currentTokens = (0 ..< batch).map {
-                seedColumn[$0 ..< $0 + 1, 0...]
+            let requestStates = verifyRows.enumerated().map {
+                index, row -> any CBv2MTPRequestState in
+                guard let requestState = rowMetadata[index].assistantState else {
+                    preconditionFailure(
+                        "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)")
+                }
+                return requestState
             }
+            let firstShortlists = verifyRows.map { $0.carry!.shortlist }
+            let subsequentShortlists = [MLXArray?](repeating: nil, count: batch)
+            var currentTokens: [MLXArray] =
+                batch == 1
+                ? [seedColumn]
+                : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
             var currentHidden = carryHiddens
             var allDirect = singleton && batch == 1
             for draftIndex in 0 ..< k {
@@ -954,15 +965,7 @@ extension EngineLoopV2 {
                 var stepEvalTargets: [MLXArray] = []
                 nextRows.reserveCapacity(batch)
                 nextHiddens.reserveCapacity(batch)
-                let requestStates = verifyRows.enumerated().map {
-                    index, row -> any CBv2MTPRequestState in
-                    guard let requestState = rowMetadata[index].assistantState else {
-                        preconditionFailure(
-                            "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)")
-                    }
-                    return requestState
-                }
-                let shortlists = verifyRows.map { draftIndex == 0 ? $0.carry!.shortlist : nil }
+                let shortlists = draftIndex == 0 ? firstShortlists : subsequentShortlists
                 // A cohort drafts its rows together when the drafter batches
                 // them (shared launches); otherwise, and for one row, per row.
                 let rowsStep =
@@ -1029,8 +1032,6 @@ extension EngineLoopV2 {
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
-                currentTokens = nextRows.map { $0.reshaped([1, 1]) }
-                currentHidden = nextHiddens
                 if batch == 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
@@ -1039,6 +1040,10 @@ extension EngineLoopV2 {
                 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
+                }
+                if draftIndex + 1 < k {
+                    currentTokens = nextRows.map { $0.reshaped([1, 1]) }
+                    currentHidden = nextHiddens
                 }
             }
             if allDirect, draftSteps.count == plannedDepth, CBv2CopiedVerify.enabled,
