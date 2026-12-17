@@ -1581,12 +1581,15 @@ enum Qwen4ExpIndexCapacity: Sendable {
         precondition(offset >= 0)
         let length = rows.dim(-1)
         let end = offset + length
+        let reusable = buffer.flatMap {
+            Qwen4ExpCanonicalIndexPositions.isCanonicalBank($0) ? nil : $0
+        }
         var bank: MLXArray
-        if let buffer, buffer.dim(-1) >= end {
-            bank = buffer
+        if let reusable, reusable.dim(-1) >= end {
+            bank = reusable
         } else {
             let grown = growthCapacity(
-                current: buffer?.dim(-1) ?? 0, needed: end,
+                current: reusable?.dim(-1) ?? 0, needed: end,
                 step: Qwen4ExpPooledIndex.tokenStep)
             if rows.ndim == 2 {
                 bank = MLXArray.zeros([rows.dim(0), grown], dtype: rows.dtype)
@@ -1608,5 +1611,50 @@ enum Qwen4ExpIndexCapacity: Sendable {
             bank[0..., 0..., offset ..< end] = rows
         }
         return bank
+    }
+}
+
+/// Immutable canonical `[1, 8192]` Int32 text-position bank (`[0, 1, ..., 8191]`)
+/// shared across singleton target QSA layers when `positionIds == nil`.
+/// Provenance is established by exact `mlx_array` pointer identity (`ctx`) so
+/// snapshots, imported checkpoints, multimodal rank-3 updates, and explicit
+/// positions can never alias or mutate the canonical bank.
+/// Kill switch: `DARKBLOOM_QWEN4_CANONICAL_INDEX_POSITIONS=0`.
+enum Qwen4ExpCanonicalIndexPositions {
+    static let envFlag = "DARKBLOOM_QWEN4_CANONICAL_INDEX_POSITIONS"
+    static let bankCapacity = Qwen4ExpPooledIndex.tokenStep
+
+    static let enabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var residentBank: MLXArray?
+    nonisolated(unsafe) private static var residentCtx: UnsafeMutableRawPointer?
+
+    /// Warm and return the immutable `[1, 8192]` Int32 canonical bank.
+    static func canonicalBank() -> MLXArray {
+        lock.withLock {
+            if let existing = residentBank { return existing }
+            let built = MLXArray.arange(bankCapacity, dtype: .int32).reshaped([1, bankCapacity])
+            eval(built)
+            residentBank = built
+            residentCtx = built.ctx.ctx
+            return built
+        }
+    }
+
+    static func warm() {
+        guard enabledInProcess else { return }
+        _ = canonicalBank()
+    }
+
+    static func isCanonicalBank(_ array: MLXArray?) -> Bool {
+        guard let array else { return false }
+        let ctx = lock.withLock { residentCtx }
+        guard let ctx else { return false }
+        return array.ctx.ctx == ctx
     }
 }

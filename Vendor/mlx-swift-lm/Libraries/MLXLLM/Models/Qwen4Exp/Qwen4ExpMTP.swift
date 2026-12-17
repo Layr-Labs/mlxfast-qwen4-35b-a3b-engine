@@ -146,7 +146,8 @@ final class Qwen4ExpMTPModule: Module {
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache],
-        selectOutputRow: MLXArray? = nil
+        selectOutputRow: MLXArray? = nil,
+        assistantLastRowOnly: Bool = false
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
@@ -158,7 +159,7 @@ final class Qwen4ExpMTPModule: Module {
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         let canSelectEarly =
             Self.selectRowBeforeMoEEnabled
-            && selectOutputRow != nil
+            && (selectOutputRow != nil || assistantLastRowOnly)
             && layers.count == 1
             && residual.dim(0) == 1
             && residual.dim(1) > 1
@@ -173,10 +174,13 @@ final class Qwen4ExpMTPModule: Module {
                 attentionCache: layerCache,
                 recurrentState: [],
                 positionIds: nil,
-                selectOutputRow: canSelectEarly ? selectOutputRow : nil)
+                selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                assistantLastRowOnly: canSelectEarly && assistantLastRowOnly)
         }
         if let row = selectOutputRow, !canSelectEarly {
             residual = take(residual, row, axis: 1)
+        } else if assistantLastRowOnly, !canSelectEarly, residual.dim(1) > 1 {
+            residual = residual[0..., (residual.dim(1) - 1)..., 0...]
         }
         return residual
     }
@@ -348,15 +352,18 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         tokens: MLXArray,
         cache: [any KVCache]
     ) -> (mixed: MLXArray, residual: MLXArray) {
+        let canSelect = hidden.dim(0) == 1 && hidden.dim(1) > 1
+        let useLastRowOnly = canSelect && Qwen4ExpMTPEarlyRow.coldLastQueryEnabled
         let selectLast: MLXArray? =
-            hidden.dim(0) == 1 && hidden.dim(1) > 1
+            canSelect && !useLastRowOnly
             ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil
         let residual = mtp.forwardResidual(
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
             cache: attendingCaches(cache),
-            selectOutputRow: selectLast)
+            selectOutputRow: selectLast,
+            assistantLastRowOnly: useLastRowOnly)
         let lastResidual =
             residual.dim(1) == 1
             ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
@@ -465,6 +472,18 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
         assistant.prepareDraftHeadRows()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
+        Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: assistant.mtp.layers)
+        for layer in assistant.mtp.layers {
+            layer.attnHyperConnection.prepareBoundPlan()
+            layer.mlpHyperConnection.prepareBoundPlan()
+            if CBv2Qwen4QSATile3.enabledInProcess && Qwen4ExpDenseIndexKeyOnly.isEnabled
+                && Qwen4ExpQSAProjectionFold.isEnabled && Qwen4ExpTileQMV.qsaFoldEnabledInProcess
+            {
+                _ = layer.selfAttn?.prepareTile3()
+            }
+        }
+        _ = Self.firstMismatchTables
+        _ = Self.draftListDefaultBase
         return assistant
     }
 
@@ -885,6 +904,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// This round's first proposal's probability when it came from the
         /// fold ahead (`draftWidthGate`).
         var roundFirstConfidence: MLXArray?
+        /// Host-cached probability once `roundFirstConfidence` has been read
+        /// after draft 1, avoiding a redundant readback after draft 2.
+        var roundFirstConfidenceValue: Float?
+        /// Watermark into `roundRoots` immediately before draft step 2 appends
+        /// its output roots (`DARKBLOOM_QWEN4_MTP_LATE_GATE_PRUNE`).
+        var roundRootsCountBeforeStep2: Int?
         /// Scored columns of the listed rows without the repeats of the last
         /// id that fill their last 64-row block (`draftWidthGate`).
         var draftListDistinctColumns = 0
@@ -1009,6 +1034,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
+            roundFirstConfidenceValue = nil
+            roundRootsCountBeforeStep2 = nil
         }
 
         func clearAll() {
@@ -1034,6 +1061,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             draftListColumns = nil
             draftListDistinctColumns = 0
             roundFirstConfidence = nil
+            roundFirstConfidenceValue = nil
+            roundRootsCountBeforeStep2 = nil
             roundBaseOffset = 0
             roundValidHistoryOffset = 0
             roundDraftSteps = 0
@@ -2350,6 +2379,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                         hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
                         maximumHostToken: state.maximumHostToken,
                         recentHighTokens: state.recentHighTokens, requestState: state).token
+                if !isFirstStep, state.roundDraftSteps == 1 {
+                    state.roundRootsCountBeforeStep2 = state.roundRoots.count
+                } else if isFirstStep {
+                    state.roundRootsCountBeforeStep2 = nil
+                }
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
                 if Self.roundLog {
                     if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
@@ -3138,6 +3172,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return (kArr, idx)
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_LATE_GATE_PRUNE`: re-probe prefolded confidence
+    /// nonblocking immediately after draft-2 graph construction and before
+    /// `asyncEval`; when available and `< gate.lo`, drop draft-2 output roots
+    /// (56.6 MB draft head scoring + argmax) while preserving mutable cache
+    /// roots and narrow to depth 1. Unset/`1`: on; `0/off/false/no`: off.
+    static let lateGatePruneEnabled: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_LATE_GATE_PRUNE"])
+        ?? true
+
+    /// `DARKBLOOM_QWEN4_MTP_KEEP_INDEX_CAPACITY`: retain the assistant QSA
+    /// index capacity bank across same-row B1 rollbacks instead of slicing back
+    /// to the logical prefix (which triggers an 8192-row reallocation on the
+    /// next append). Unset/`1`: on; `0/off/false/no`: slice back to logical
+    /// prefix. Read once.
+    static let keepIndexCapacityOnTrim: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_KEEP_INDEX_CAPACITY"])
+        ?? true
+
     private static let firstMismatchEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FIRST_MISMATCH"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -3289,6 +3343,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         state.roundDraftSteps = 1
         state.roundFirstConfidence = state.roundCopy.isEmpty ? prefold.confidence : nil
+        state.roundFirstConfidenceValue = nil
+        state.roundRootsCountBeforeStep2 = nil
         Qwen4ExpPrefoldInvocation.record(consumed: true)
         return (draft, copyOnly ? hidden : prefold.residual)
     }
@@ -3325,6 +3381,41 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return (0.6, 0.995)
     }()
 
+    public func takeDiscardableSecondStepRoots(
+        requestState: any CBv2MTPRequestState, planned: Int
+    ) -> [MLXArray]? {
+        guard Self.lateGatePruneEnabled, planned > 1, let gate = Self.draftWidthGate,
+            let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            state.roundCopy.isEmpty, state.roundDraftSteps == 2,
+            let confidence = state.roundFirstConfidence,
+            let watermark = state.roundRootsCountBeforeStep2,
+            watermark <= state.roundRoots.count,
+            state.cacheOffset >= state.roundValidHistoryOffset,
+            !Self.roundLog, Qwen4ExpDecodeProfile.dumpDirectory == nil
+        else { return nil }
+        let p: Float
+        if let cached = state.roundFirstConfidenceValue {
+            p = cached
+        } else {
+            var ready = false
+            guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else {
+                Qwen4ExpLateGatePrune.record(pruned: false)
+                return nil
+            }
+            let value = confidence.item(Float.self)
+            state.roundFirstConfidenceValue = value
+            p = value
+        }
+        guard p < gate.lo else {
+            Qwen4ExpLateGatePrune.record(pruned: false)
+            return nil
+        }
+        state.roundRoots.removeSubrange(watermark...)
+        state.roundRootsCountBeforeStep2 = nil
+        Qwen4ExpLateGatePrune.record(pruned: true)
+        return evaluationTargets(for: state)
+    }
+
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
@@ -3338,12 +3429,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             // Nonblocking probe: if the prefolded confidence is already ready
             // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
             var ready = false
-            guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
-            return confidence.item(Float.self) < gate.lo ? 1 : nil
+            if _mlx_array_is_available(&ready, confidence.ctx) == 0, ready {
+                let p = confidence.item(Float.self)
+                state.roundFirstConfidenceValue = p
+                if p < gate.lo {
+                    return 1
+                }
+            }
+            return nil
         }
-        // Already submitted: poll, so the GPU does not wait on a thread wake-up.
-        CBv2ReadbackSpin.spinUntilAvailable([confidence])
-        let p = confidence.item(Float.self)
+        guard drafted == 2, state.roundDraftSteps == 2 else { return nil }
+        let p: Float
+        if let cached = state.roundFirstConfidenceValue {
+            p = cached
+        } else {
+            // Already submitted: poll, so the GPU does not wait on a thread wake-up.
+            CBv2ReadbackSpin.spinUntilAvailable([confidence])
+            let value = confidence.item(Float.self)
+            state.roundFirstConfidenceValue = value
+            p = value
+        }
         if p >= gate.hi, planned > 2 { return nil }
         if p >= gate.lo { return 2 }
         // One draft: the second step added one head row past the round's
@@ -3363,6 +3468,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             guard let layer = cache as? CBv2LayerCache else {
                 preconditionFailure("Lightning MTP trim requires CBv2LayerCache")
             }
+            let prevTokenCount = layer.qwen4IndexTokenCount
             let keys = layer.qwen4IndexKeys
             let positions = layer.qwen4IndexPositionIds
             for row in layer.rows {
@@ -3370,10 +3476,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             }
             layer.setRows(layer.rows)
             if offset > 0 {
-                layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(
-                    keys, length: offset)
-                layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(
-                    positions, length: offset)
+                if Self.keepIndexCapacityOnTrim,
+                    Qwen4ExpIndexCapacity.isEnabled(),
+                    layer.rows.count == 1,
+                    layer.qwen4PooledIndexKeys == nil,
+                    layer.qwen4PooledIndexBlocks == 0,
+                    CBv2Qwen4IndexerFrontier.covers(
+                        offset, count: prevTokenCount, keys: keys, positions: positions),
+                    let keys, keys.ndim == 3, keys.dim(1) >= offset,
+                    let positions, positions.ndim == 2 || positions.ndim == 3,
+                    positions.dim(-1) >= offset
+                {
+                    layer.qwen4IndexKeys = keys
+                    layer.qwen4IndexPositionIds = positions
+                    layer.qwen4IndexTokenCount = offset
+                    CBv2Qwen4IndexerBind.harvest(layer, into: layer.rows[0])
+                } else {
+                    layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(
+                        keys, length: offset)
+                    layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(
+                        positions, length: offset)
+                }
             }
         }
     }
@@ -3447,6 +3570,22 @@ public enum Qwen4ExpPrefoldHeadSkip {
     }
     public static func snapshot() -> (skipped: Int, lateScored: Int) {
         lock.withLock { (skipped, lateScored) }
+    }
+}
+
+/// Late second-step confidence prunes (between draft-2 graph build and submit).
+public enum Qwen4ExpLateGatePrune {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var opportunities = 0
+    nonisolated(unsafe) private static var pruned = 0
+    static func record(pruned didPrune: Bool) {
+        lock.withLock {
+            opportunities += 1
+            if didPrune { pruned += 1 }
+        }
+    }
+    public static func snapshot() -> (opportunities: Int, pruned: Int) {
+        lock.withLock { (opportunities, pruned) }
     }
 }
 

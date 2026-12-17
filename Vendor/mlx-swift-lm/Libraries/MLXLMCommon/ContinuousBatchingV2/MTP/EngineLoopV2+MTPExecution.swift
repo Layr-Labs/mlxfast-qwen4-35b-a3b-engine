@@ -50,6 +50,15 @@ struct CBv2MTPGraphBuild {
 }
 
 extension EngineLoopV2 {
+    /// `DARKBLOOM_QWEN4_MTP_FLUSH_IN_WAIT`: flush queued deferred recurrent
+    /// commits right before `narrowedDraftDepth` after draft step 2 so 30-layer
+    /// replay-graph construction overlaps the confidence spin-wait.
+    /// Unset/`1`: on; `0/off/false/no`: defer until verify bind. Read once.
+    private static let flushRecurrentCommitsInWait: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_FLUSH_IN_WAIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 
     /// Record only the assignments the scheduler demoted. Known capacity
     /// reasons retain their provenance; an unclassified width mismatch means
@@ -941,6 +950,33 @@ extension EngineLoopV2 {
                             shortlist: shortlists[index],
                             requestState: requestStates[index])
                     }
+                    if batch == 1, draftIndex == 1, plannedDepth > 1, rowsStep == nil,
+                        let pruneRoots = stateful.takeDiscardableSecondStepRoots(
+                            requestState: requestStates[0], planned: plannedDepth)
+                    {
+                        if !pruneRoots.isEmpty {
+                            retainNativeWork(
+                                pruneRoots,
+                                owners: rowMetadata.compactMap {
+                                    $0.assistantState.map { $0 as AnyObject }
+                                }
+                            )
+                            try requireNativeWork()
+                            asyncEval(pruneRoots)
+                            try nativeWorkSubmitted()
+                            mtp.recordEarlyDraftSubmission()
+                            assistantEvalTargets.append(contentsOf: pruneRoots)
+                        }
+                        if Self.flushRecurrentCommitsInWait {
+                            flushDeferredRecurrentCommits()
+                        }
+                        let narrowed = stateful.narrowedDraftDepth(
+                            requestState: requestStates[0], drafted: 2, planned: plannedDepth)
+                        precondition(
+                            narrowed == 1,
+                            "takeDiscardableSecondStepRoots must narrow to depth 1")
+                        break
+                    }
                     let next = result.tokens.reshaped([1])
                     nextRows.append(next)
                     nextHiddens.append(result.hidden)
@@ -973,6 +1009,9 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
+                if batch == 1, draftIndex == 1, Self.flushRecurrentCommitsInWait {
+                    flushDeferredRecurrentCommits()
+                }
                 if batch == 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,

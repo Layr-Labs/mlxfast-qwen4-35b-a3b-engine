@@ -604,6 +604,16 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int?
+    /// One-request rounds: nonblocking probe immediately after constructing the
+    /// second draft step's graph and before submitting its output roots. When
+    /// the first proposal's prefolded confidence became ready during graph
+    /// construction and unambiguously requires depth one, drops the second
+    /// step's output roots and returns only the remaining required roots
+    /// (mutable cache generation and sidecars) to submit before narrowing to 1.
+    /// Default nil.
+    func takeDiscardableSecondStepRoots(
+        requestState: any CBv2MTPRequestState, planned: Int
+    ) -> [MLXArray]?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -666,6 +676,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? { nil }
+    public func takeDiscardableSecondStepRoots(
+        requestState: any CBv2MTPRequestState, planned: Int
+    ) -> [MLXArray]? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
         requestStates: [any CBv2MTPRequestState]

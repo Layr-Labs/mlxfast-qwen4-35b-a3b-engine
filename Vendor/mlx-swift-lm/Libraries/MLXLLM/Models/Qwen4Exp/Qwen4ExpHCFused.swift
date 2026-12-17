@@ -54,10 +54,25 @@ public enum Qwen4ExpHCFusedInvocation: Sendable {
 
 enum Qwen4ExpHCFused {
     static let envFlag = "DARKBLOOM_QWEN4_HC_FUSED"
+    static let boundPlanEnvFlag = "DARKBLOOM_QWEN4_HC_BOUND_PLAN"
     /// MLX reduces the norm with `row_reduce_looped` below 32 rows (T·hc).
     static let maxTokens = 7
 
-    static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+    static let enabledInProcess: Bool = isEnabled(environment: Qwen4ExpEnvironment.snapshot)
+
+    /// `DARKBLOOM_QWEN4_HC_BOUND_PLAN`: prebind immutable validated HC plans
+    /// and scalar arrays on each `Qwen4ExpGatedResidual` after weight loading
+    /// (invalidated automatically if any parameter pointer changes).
+    /// Unset/`1`: on; `0/off/false/no`: rebuild plan and look up scalars per call.
+    static let boundPlanEnabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[boundPlanEnvFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static func isEnabled() -> Bool { enabledInProcess }
+
+    static func isEnabled(environment: [String: String]) -> Bool {
         guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
         else { return true }
         return !["0", "false", "off", "no"].contains(raw)
@@ -133,6 +148,114 @@ enum Qwen4ExpHCFused {
         /// does not re-validate the same modules within one HC invocation.
         var validatedBank:
             (down: QuantizedLinear, injection: QuantizedLinear, rows: Int, width: Int)? = nil
+        /// Optional prebound immutable scalar arrays (`1/hidden` and `norm.eps`)
+        /// populated by `BoundRuntime` to avoid per-call string interpolation
+        /// and scalar-dictionary locking.
+        var inverseScalar: MLXArray? = nil
+        var epsScalar: MLXArray? = nil
+    }
+
+    /// Immutable per-mixer runtime binding validated once against a mixer's
+    /// weights and norm parameters, keyed by module identity and backing
+    /// `mlx_array` pointers so any weight replacement automatically invalidates it.
+    struct BoundRuntime {
+        struct WeightToken: Equatable {
+            let downId: ObjectIdentifier
+            let downWeight: UnsafeMutableRawPointer?
+            let downScales: UnsafeMutableRawPointer?
+            let downBiases: UnsafeMutableRawPointer?
+            let injectId: ObjectIdentifier
+            let injectWeight: UnsafeMutableRawPointer?
+            let injectScales: UnsafeMutableRawPointer?
+            let injectBiases: UnsafeMutableRawPointer?
+            let upId: ObjectIdentifier
+            let upWeight: UnsafeMutableRawPointer?
+            let upScales: UnsafeMutableRawPointer?
+            let upBiases: UnsafeMutableRawPointer?
+            let normWeight: UnsafeMutableRawPointer?
+            let normDType: DType
+            let normEpsBits: UInt32
+
+            init?(
+                norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear
+            ) {
+                guard let downQ = down as? QuantizedLinear,
+                    let injectQ = injection as? QuantizedLinear,
+                    let upQ = up as? QuantizedLinear
+                else { return nil }
+                self.downId = ObjectIdentifier(downQ)
+                self.downWeight = downQ.weight.ctx.ctx
+                self.downScales = downQ.scales.ctx.ctx
+                self.downBiases = downQ.biases?.ctx.ctx
+                self.injectId = ObjectIdentifier(injectQ)
+                self.injectWeight = injectQ.weight.ctx.ctx
+                self.injectScales = injectQ.scales.ctx.ctx
+                self.injectBiases = injectQ.biases?.ctx.ctx
+                self.upId = ObjectIdentifier(upQ)
+                self.upWeight = upQ.weight.ctx.ctx
+                self.upScales = upQ.scales.ctx.ctx
+                self.upBiases = upQ.biases?.ctx.ctx
+                self.normWeight = norm.weight.ctx.ctx
+                self.normDType = norm.weight.dtype
+                self.normEpsBits = norm.eps.bitPattern
+            }
+        }
+
+        let token: WeightToken
+        let width: Int
+        let b1Plan: Plan
+        let foldedPlan: Plan
+    }
+
+    /// Validate all static weight/geometry invariants for one mixer once and
+    /// prebuild its B1 and folded plans with cached immutable scalars.
+    static func bind(
+        norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear,
+        hcCount: Int, hiddenSize: Int, wideSplit: Int = 16,
+        actOnce: Bool = false, fold: Bool = false, foldRPT8: Bool = false
+    ) -> BoundRuntime? {
+        guard enabledInProcess, hcCount == 4, let injection,
+            let token = BoundRuntime.WeightToken(
+                norm: norm, down: down, injection: injection, up: up),
+            hiddenSize > 1024, hiddenSize <= 4096, hiddenSize.isMultiple(of: 128),
+            norm.groupSize == hiddenSize, norm.dimensions == hcCount * hiddenSize,
+            norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32,
+            let bank = Qwen4ExpHCHybrid.compatible(down: down, injection: injection),
+            bank.width == hcCount * hiddenSize,
+            let upBank = up as? QuantizedLinear,
+            ObjectIdentifier(type(of: upBank)) == ObjectIdentifier(QuantizedLinear.self),
+            upBank.bias == nil, upBank.mode == .affine, let upBiases = upBank.biases,
+            upBank.scales.dtype == .bfloat16, upBiases.dtype == .bfloat16,
+            upBank.weight.dtype == .uint32
+        else { return nil }
+        let rows = bank.rows
+        let outputs = hcCount * hiddenSize
+        let upWeightCols = rows * upBank.bits / 32
+        let upScaleCols = rows / upBank.groupSize
+        guard
+            Qwen4ExpAffineQMV.matchesDecodeGeometry(
+                tokens: 1, inputDim: rows, outputDim: outputs, bits: upBank.bits,
+                groupSize: upBank.groupSize),
+            upBank.weight.ndim == 2, upBank.weight.shape2 == (outputs, upWeightCols),
+            upBank.scales.ndim == 2, upBank.scales.shape2 == (outputs, upScaleCols),
+            upBiases.ndim == 2, upBiases.shape2 == (outputs, upScaleCols)
+        else { return nil }
+        let packs = Qwen4ExpAffineQMV.packsPerThread(
+            inputDim: rows, outputDim: outputs, bits: upBank.bits)
+        let inv = scalar(Float(1.0 / Double(hiddenSize)), key: "inv\(hiddenSize)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let b1Plan = Plan(
+            rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
+            packsPerThread: packs, windowLimit: maxTokens, wideSplit: wideSplit,
+            actOnce: actOnce, fold: fold, foldRPT8: foldRPT8, validatedBank: bank,
+            inverseScalar: inv, epsScalar: eps)
+        let foldedPlan = Plan(
+            rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
+            packsPerThread: packs, windowLimit: Qwen4ExpHCHybrid.maxFoldedTokens,
+            wideSplit: wideSplit, actOnce: actOnce, fold: fold, foldRPT8: foldRPT8,
+            validatedBank: bank, inverseScalar: inv, epsScalar: eps)
+        return BoundRuntime(
+            token: token, width: outputs, b1Plan: b1Plan, foldedPlan: foldedPlan)
     }
 
     private static let launchCacheLimit = 256
@@ -257,8 +380,9 @@ enum Qwen4ExpHCFused {
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
         let width = plan.hcCount * plan.hidden
-        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
-        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let inverse =
+            plan.inverseScalar ?? scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = plan.epsScalar ?? scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
         let residual = pending != nil
         let act = actOnceWanted(
             plan, tokens: tokens, tokenGrouped: tokenGrouped, down: down, injection: injection)
@@ -1418,10 +1542,19 @@ extension Qwen4ExpHCFused {
     static func actKind(
         _ plan: Plan, tokens: Int, tokenGrouped: Bool?, down: Linear, injection: Linear
     ) -> ActKind {
-        ActKind(
+        let downBits: Int
+        let injectBits: Int
+        if let bank = plan.validatedBank, bank.down === down, bank.injection === injection {
+            downBits = bank.down.bits
+            injectBits = bank.injection.bits
+        } else {
+            downBits = (down as? QuantizedLinear)?.bits ?? 0
+            injectBits = (injection as? QuantizedLinear)?.bits ?? 0
+        }
+        return ActKind(
             grid: actGrid(tokens: tokens, tokenGrouped: tokenGrouped), rows: plan.rows,
-            hidden: plan.hidden, downBits: (down as? QuantizedLinear)?.bits ?? 0,
-            injectBits: (injection as? QuantizedLinear)?.bits ?? 0, upBits: plan.up.bits,
+            hidden: plan.hidden, downBits: downBits,
+            injectBits: injectBits, upBits: plan.up.bits,
             upGroupSize: plan.up.groupSize, split: hcSplit(for: plan, tokens: tokens))
     }
 

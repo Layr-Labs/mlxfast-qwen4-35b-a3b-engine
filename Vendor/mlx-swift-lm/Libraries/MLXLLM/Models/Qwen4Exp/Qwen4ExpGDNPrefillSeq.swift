@@ -59,10 +59,29 @@ enum Qwen4ExpGDNPrefillSeq {
         let valueHeadDim: Int
     }
 
+    private struct PreparedKey: Hashable {
+        let batch: Int
+        let tokens: Int
+        let dtype: String
+        let keyDim: Int
+        let valueDim: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let valueBlock: Int
+        let deferY: Bool
+    }
+
+    private struct PreparedLaunch {
+        let launch: MLXFast.MLXFastKernel.Launch
+        let tokensScalar: MLXArray
+    }
+
     private static let lock = NSLock()
     /// The variant serving each geometry (absent: the shared prompt path).
     nonisolated(unsafe) private static var selected: [Geometry: Variant] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var preparedLaunches: [PreparedKey: PreparedLaunch] = [:]
+    private static let preparedLaunchLimit = 64
 
     private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
         Geometry(
@@ -93,6 +112,41 @@ enum Qwen4ExpGDNPrefillSeq {
         return built
     }
 
+    private static func cachedPreparedLaunch(
+        B: Int, T: Int, dtype: DType, Dk: Int, Dv: Int, Hk: Int, Hv: Int,
+        stateShape: [Int], valueBlock: Int, deferY: Bool
+    ) -> PreparedLaunch {
+        let key = PreparedKey(
+            batch: B, tokens: T, dtype: String(describing: dtype), keyDim: Dk, valueDim: Dv,
+            keyHeads: Hk, valueHeads: Hv, valueBlock: valueBlock, deferY: deferY)
+        if let existing = lock.withLock({ preparedLaunches[key] }) {
+            return existing
+        }
+        let built = kernel(blockT: blockT(for: dtype), valueBlock: valueBlock, deferY: deferY)
+        let launch = built.prepare(
+            template: [
+                ("InT", dtype),
+                ("Dk", Dk),
+                ("Dv", Dv),
+                ("Hk", Hk),
+                ("Hv", Hv),
+            ],
+            grid: (threads * (Dv / valueBlock), Hv, B),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [[B, T, Hv, Dv], stateShape],
+            outputDTypes: [dtype, .float32])
+        let tokensScalar = MLXArray(T)
+        eval(tokensScalar)
+        let entry = PreparedLaunch(launch: launch, tokensScalar: tokensScalar)
+        lock.withLock {
+            if preparedLaunches.count >= preparedLaunchLimit {
+                preparedLaunches.removeAll(keepingCapacity: true)
+            }
+            preparedLaunches[key] = entry
+        }
+        return entry
+    }
+
     /// The recurrence over `[B, T, H, D]` windows with `valueBlock` rows per
     /// threadgroup; grid `(threads * Dv / valueBlock, Hv, B)`.
     static func run(
@@ -103,6 +157,13 @@ enum Qwen4ExpGDNPrefillSeq {
         let T = q.dim(1)
         let Hv = v.dim(2)
         let Dv = v.dim(3)
+        if Qwen4ExpGDNPromptPlan.enabledInProcess {
+            let prepared = cachedPreparedLaunch(
+                B: B, T: T, dtype: q.dtype, Dk: q.dim(3), Dv: Dv, Hk: q.dim(2), Hv: Hv,
+                stateShape: state.shape, valueBlock: valueBlock, deferY: deferY)
+            let outputs = prepared.launch([q, k, v, g, beta, state, prepared.tokensScalar])
+            return (outputs[0], outputs[1])
+        }
         let built = kernel(blockT: blockT(for: q.dtype), valueBlock: valueBlock, deferY: deferY)
         let outputs = built(
             [q, k, v, g, beta, state, MLXArray(T)],
@@ -256,6 +317,12 @@ enum Qwen4ExpGDNPrefillSeq {
             dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
             valueHeadDim: valueDim)
         lock.withLock { selected[geometry] = chosen }
+        if Qwen4ExpGDNPromptPlan.enabledInProcess, let chosen {
+            _ = cachedPreparedLaunch(
+                B: 1, T: 512, dtype: dtype, Dk: keyDim, Dv: valueDim, Hk: keyHeads,
+                Hv: valueHeads, stateShape: [1, valueHeads, valueDim, keyDim],
+                valueBlock: chosen.valueBlock, deferY: chosen.deferY)
+        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let timings = candidates.indices.map {
             "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
