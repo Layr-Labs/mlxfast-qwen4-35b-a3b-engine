@@ -418,7 +418,33 @@ enum PagedDirectVectorSDPA {
         }
         """
 
-    private static let kernel = MLXFast.metalKernel(
+    /// Whether MLX tracks the page buffer as an output of these launches. It is
+    /// ONE buffer for every attention layer, so tracked, any later launch that
+    /// touches a page waits for the LAST layer written before it, whichever
+    /// layer it needs: a window computed beside the pass in flight then runs
+    /// behind that pass. The real order is the `previous` -> `fence` chain, which
+    /// every reader and writer of the pages consumes (`PagedKVGroup.writeFence`)
+    /// and MLX tracks like any array.
+    static let tracksPages: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGES_TRACKED"] == "1"
+
+    private static func pageKernel(
+        name: String, inputNames: [String], outputNames: [String], source: String, header: String
+    ) -> MLXFast.MLXFastKernel {
+        guard !tracksPages else {
+            return MLXFast.metalKernel(
+                name: name, inputNames: inputNames, outputNames: outputNames, source: source,
+                header: header, ensureRowContiguous: false, mutableInputs: ["segment"])
+        }
+        return MLXFast.metalKernel(
+            name: name + "_chained",
+            inputNames: inputNames.map { $0 == "segment" ? "pages_in" : $0 },
+            outputNames: outputNames,
+            source: "device T* segment = (device T*)(pages_in);\n" + source, header: header,
+            ensureRowContiguous: false)
+    }
+
+    private static let kernel = pageKernel(
         name: "cbv2_paged_direct_sdpa_vector_gated",
         inputNames: [
             "q", "k", "v", "gate", "segment",
@@ -427,11 +453,9 @@ enum PagedDirectVectorSDPA {
         ],
         outputNames: ["out", "fence"],
         source: kernelSource,
-        header: kernelHeader,
-        ensureRowContiguous: false,
-        mutableInputs: ["segment"])
+        header: kernelHeader)
 
-    private static let verifyKernel = MLXFast.metalKernel(
+    private static let verifyKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_vector_gated",
         inputNames: [
             "q", "k", "v", "gate", "segment",
@@ -440,9 +464,7 @@ enum PagedDirectVectorSDPA {
         ],
         outputNames: ["out", "fence", "next_offsets"],
         source: kernelSource,
-        header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
-        ensureRowContiguous: false,
-        mutableInputs: ["segment"])
+        header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
 
     /// `verifyKernel` with the end of every output tile spread over lanes: lane
     /// j < 8 divides, gates and writes value j, where lane 0 took all eight in
@@ -461,7 +483,7 @@ enum PagedDirectVectorSDPA {
             let end = both.range(of: "if (simd_lid == 0) {\n    const int qh"),
             both.components(separatedBy: "if (simd_lid == 0) {\n    const int qh").count == 2
         else { return nil }
-        return MLXFast.metalKernel(
+        return pageKernel(
             name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
             inputNames: [
                 "q", "k", "v", "gate", "segment",
@@ -487,9 +509,7 @@ enum PagedDirectVectorSDPA {
                   }
                 }
                 """,
-            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
-            ensureRowContiguous: false,
-            mutableInputs: ["segment"])
+            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
     }()
 
     /// `verifyKernel` with a shorter end. The page index of a SIMD group's next
@@ -539,7 +559,7 @@ enum PagedDirectVectorSDPA {
                 """),
             let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
         else { return nil }
-        return MLXFast.metalKernel(
+        return pageKernel(
             name: "cbv2_paged_verify_sdpa_vector_gated_tail",
             inputNames: [
                 "q", "k", "v", "gate", "segment",
@@ -623,9 +643,7 @@ enum PagedDirectVectorSDPA {
                 }
 
                 """,
-            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
-            ensureRowContiguous: false,
-            mutableInputs: ["segment"])
+            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
     }()
 
     /// The tail kernel against `verifyKernel` (`preCheckLanes`' windows).
@@ -708,7 +726,7 @@ enum PagedDirectVectorSDPA {
         }
         """
 
-    private static let fastVerifyKernel = MLXFast.metalKernel(
+    private static let fastVerifyKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_vector_gated_fast",
         inputNames: [
             "q", "k", "v", "gate", "segment",
@@ -717,9 +735,7 @@ enum PagedDirectVectorSDPA {
         ],
         outputNames: ["out", "fence", "next_offsets"],
         source: fastKernelSource,
-        header: fastHeader,
-        ensureRowContiguous: false,
-        mutableInputs: ["segment"])
+        header: fastHeader)
 
     private static let fastKernelSource = """
             constexpr int BN = 32;

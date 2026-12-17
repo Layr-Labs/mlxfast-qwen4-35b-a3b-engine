@@ -104,10 +104,12 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// must only move on batch membership changes, never inside the step loop.
     private(set) var positionOffsetsHostRebuilds = 0
 
-    /// Fence of this layer's latest direct verify write, with the row and the
-    /// frontier it produced. The group's `writeFence` runs through every layer
+    /// Fence of this layer's latest direct verify write, with the row, the
+    /// frontier it produced and the row's `mutationGeneration` then: any other
+    /// write or rollback since makes it stale. The group's `writeFence` runs through every layer
     /// of a pass; a window computed ahead must wait for THIS layer's write only.
-    private var lastDirectWrite: (serial: UInt64, frontier: Int, fence: MLXArray)?
+    private var lastDirectWrite:
+        (serial: UInt64, frontier: Int, generation: UInt64, fence: MLXArray)?
     /// Non-nil on `speculativeWindowView` caches only.
     package private(set) var aheadWindow: AheadWindow?
 
@@ -2721,7 +2723,7 @@ extension PagedLayerCache {
         else { return nil }
         let row = pagedRows[0]
         guard let last = lastDirectWrite, last.serial == row.serial,
-            last.frontier == row.absoluteOffset,
+            last.frontier == row.absoluteOffset, last.generation == row.mutationGeneration,
             hostPositionOffsets[0] == Int32(row.absoluteOffset),
             row.absoluteOffset + width <= PagedDirectVectorSDPA.maximumKeys,
             let ahead = row.reserveAhead(count: width)
@@ -2781,10 +2783,15 @@ extension PagedLayerCache {
                 "early windows of one model share one page group")
         }
         // Each early write orders after the one before it through the layers'
-        // values, so the last fence carries them all.
+        // values, so the last fence carries them all. A failed layer may still
+        // hold the fence it was given, which carries none: then join them all.
         // A fence's value means nothing (launches count it up); `maximum` is one
         // launch that reads both and cannot overflow.
-        let joined = maximum(before, built.last!.aheadWindow!.fence)
+        let windows = built.map { $0.aheadWindow! }
+        let joined =
+            windows.contains { $0.failed }
+            ? windows.reduce(before) { maximum($0, $1.fence) }
+            : maximum(before, windows.last!.fence)
         group.writeFence = joined
         return AheadChain(group: group, before: before, joined: joined)
     }
@@ -2816,7 +2823,8 @@ extension PagedLayerCache {
         precondition(
             slots == window.slots && row.absoluteOffset == window.frontier + window.width,
             "early attention window wrote other slots than the row grants")
-        lastDirectWrite = (row.serial, row.absoluteOffset, window.fence)
+        lastDirectWrite = (
+            row.serial, row.absoluteOffset, row.mutationGeneration, window.fence)
         advancePositionOffsets(by: window.width, fused: view.cachedPositionOffsets)
     }
 
@@ -3775,7 +3783,8 @@ extension PagedLayerCache {
                 writeSlots: writeSlots, frontier: frontier, scale: scale)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
-            lastDirectWrite = (row.serial, frontier + l, group.writeFence)
+            lastDirectWrite = (
+                row.serial, frontier + l, row.mutationGeneration, group.writeFence)
             aheadWindow?.slots = writeSlots
             advancePositionOffsets(by: l, fused: direct.nextOffsets)
             Qwen4DenseDecodeReadInvocation.record(width: l)

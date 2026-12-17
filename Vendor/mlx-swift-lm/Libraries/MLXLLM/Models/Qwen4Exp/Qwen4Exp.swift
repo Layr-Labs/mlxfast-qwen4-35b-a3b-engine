@@ -4854,10 +4854,10 @@ enum Qwen4ExpCopyPrefix {
     /// Half of the model's 40 layers, the limit set for this work.
     static let maximumLayers = 20
 
-    /// Default 12: on an M5 Max 8 and 12 gain 2.0 % and 2.5 % on copied text
-    /// against 2, while 16 and 20 gain nothing. 2 and 3 are the prefixes before
-    /// the first attention layer. 4 to 20 include attention layers, which write
-    /// K/V past the frontier of the window in flight.
+    /// Default 20: on an M5 Max 16 and 20 are 3.8 % and 4.5 % faster than 12 on
+    /// copied text once the pages are untracked (`tracksPages`). 2 and 3 are the
+    /// prefixes before the first attention layer. 4 to 20 include attention
+    /// layers, which write K/V past the frontier of the window in flight.
     static let layerCount: Int = {
         if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -4865,7 +4865,7 @@ enum Qwen4ExpCopyPrefix {
         {
             return parsed
         }
-        return 12
+        return 20
     }()
 
     /// Start behind the verify pass in flight, not beside it. Default for
@@ -5053,12 +5053,17 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
 }
 
 /// `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_CHECK=1`: one eligible early window against
-/// the ordinary pass over the same layers. Both sides are evaluated here, so a
-/// run with this on says nothing about speed. Every window prints running
-/// totals per kind; a run that compared nothing prints nothing.
+/// the ordinary pass over the same layers. Not for timing. Nothing is evaluated
+/// while the pass is built: waiting there would finish the pass's first layers
+/// before the next early window starts, and a missing order between the two could
+/// never show. The pairs are kept and compared when the next window is checked
+/// (the last one of a process is reported as not compared). Every comparison
+/// prints running totals per kind; a run that compared nothing prints nothing.
 final class Qwen4ExpCopyPrefixCheck {
     let staged: Qwen4ExpSpeculativeVerifyPrefix
     private let earlyKV: [[MLXArray]]
+    /// The previous window's comparison, run once its pass is over.
+    nonisolated(unsafe) private static var waiting: (() -> Void)?
 
     private static let kinds = ["residual", "state", "kv", "index", "cursor"]
     nonisolated(unsafe) private static var windows = 0
@@ -5066,12 +5071,14 @@ final class Qwen4ExpCopyPrefixCheck {
 
     init(_ staged: Qwen4ExpSpeculativeVerifyPrefix) {
         self.staged = staged
-        // The gathers are copies, made before the ordinary pass writes there.
+        Self.waiting?()
+        Self.waiting = nil
+        // The gathers are copies. They join the pages' write chain, so they read
+        // before the ordinary pass below writes there.
         earlyKV = staged.attentionViews.map { view in
             let window = view.aheadWindow!
             return view.storedKVForCheck(start: window.frontier, count: window.width)
         }
-        eval(earlyKV.flatMap { $0 })
     }
 
     /// `arrays` with the lowest bit of the first array's middle element flipped
@@ -5128,42 +5135,70 @@ final class Qwen4ExpCopyPrefixCheck {
         residual: Qwen4ExpDecoderLayer.Residual, recurrentState: CBv2RecurrentStateEvaluation,
         caches: [any CBv2AttendingLayerCache]
     ) {
-        Self.arrays("residual", "after layer \(staged.layerCount - 1)", Self.parts(staged.residual), Self.parts(residual))
+        // Take every array of both sides now; look at values later.
+        typealias Pair = (kind: String, detail: String, early: [MLXArray]?, late: [MLXArray]?)
+        var pairs: [Pair] = [
+            (
+                "residual", "after layer \(staged.layerCount - 1)", Self.parts(staged.residual),
+                Self.parts(residual)
+            )
+        ]
         for index in staged.stateIndices {
-            Self.arrays(
-                "state", "layer \(index)",
-                index == staged.stateIndices.last
-                    ? Self.planted(
-                        "state",
-                        staged.detachedEvaluation.replayStageArrays(modelLayerIndex: index))
-                    : staged.detachedEvaluation.replayStageArrays(modelLayerIndex: index),
-                recurrentState.replayStageArrays(modelLayerIndex: index))
+            let early = staged.detachedEvaluation.replayStageArrays(modelLayerIndex: index)
+            pairs.append(
+                (
+                    "state", "layer \(index)",
+                    index == staged.stateIndices.last ? Self.planted("state", early) : early,
+                    recurrentState.replayStageArrays(modelLayerIndex: index)
+                ))
         }
+        var hosts: [(detail: String, early: [Int32], late: [Int32])] = []
         for (index, view) in staged.attentionViews.enumerated() {
             let window = view.aheadWindow!
             let cache = caches[index] as! PagedLayerCache
             let range = window.frontier ..< window.frontier + window.width
-            Self.arrays(
-                "kv", "attention \(index)",
-                index == 0 ? Self.planted("kv", earlyKV[index]) : earlyKV[index],
-                cache.storedKVForCheck(start: window.frontier, count: window.width))
-            Self.arrays(
-                "index", "attention \(index)",
-                index == 0
-                    ? Self.planted("index", window.indexWindow.map { [$0.rawKeys, $0.positions] })
-                    : window.indexWindow.map { [$0.rawKeys, $0.positions] },
-                cache.qwen4IndexKeys.flatMap { keys in
-                    cache.qwen4IndexPositionIds.map { [keys[0..., range, 0...], $0[0..., range]] }
-                })
+            pairs.append(
+                (
+                    "kv", "attention \(index)",
+                    index == 0 ? Self.planted("kv", earlyKV[index]) : earlyKV[index],
+                    cache.storedKVForCheck(start: window.frontier, count: window.width)
+                ))
+            let rows = window.indexWindow.map { [$0.rawKeys, $0.positions] }
+            pairs.append(
+                (
+                    "index", "attention \(index)",
+                    index == 0 ? Self.planted("index", rows) : rows,
+                    cache.qwen4IndexKeys.flatMap { keys in
+                        cache.qwen4IndexPositionIds.map {
+                            [keys[0..., range, 0...], $0[0..., range]]
+                        }
+                    }
+                ))
             let early = view.rowStateForCheck, late = cache.rowStateForCheck
-            Self.arrays("cursor", "attention \(index) rope offsets", [early.device], [late.device])
+            pairs.append(
+                ("cursor", "attention \(index) rope offsets", [early.device], [late.device]))
             let host: (Int, [Int32], [Int32]) -> [Int32] = { [Int32($0)] + $1 + $2 }
-            let a = host(early.offset, early.host, early.table)
-            let b = host(late.offset, late.host, late.table)
-            Self.note(
-                "cursor", "attention \(index) host state", values: max(a.count, b.count),
-                differing: a == b ? 0 : max(1, zip(a, b).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }))
+            hosts.append(
+                (
+                    "attention \(index) host state", host(early.offset, early.host, early.table),
+                    host(late.offset, late.host, late.table)
+                ))
         }
+        let layers = staged.layerCount, attention = staged.attentionViews.count
+        Self.waiting = {
+            for pair in pairs { Self.arrays(pair.kind, pair.detail, pair.early, pair.late) }
+            for host in hosts {
+                Self.note(
+                    "cursor", host.detail, values: max(host.early.count, host.late.count),
+                    differing: host.early == host.late
+                        ? 0
+                        : max(1, zip(host.early, host.late).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }))
+            }
+            Self.report(layers: layers, attention: attention)
+        }
+    }
+
+    private static func report(layers: Int, attention: Int) {
         Self.windows += 1
         let all = Self.totals.values.reduce((0, 0, 0)) { ($0.0 + $1.arrays, $0.1 + $1.values, $0.2 + $1.differing) }
         let split = Self.kinds.map { kind -> String in
@@ -5172,8 +5207,8 @@ final class Qwen4ExpCopyPrefixCheck {
         }.joined(separator: " ")
         FileHandle.standardError.write(
             Data(
-                ("[qwen4-copy-prefix-check] windows=\(Self.windows) layers=\(staged.layerCount) "
-                    + "attention=\(staged.attentionViews.count) arrays=\(all.0) values=\(all.1) "
+                ("[qwen4-copy-prefix-check] windows=\(Self.windows) layers=\(layers) "
+                    + "attention=\(attention) arrays=\(all.0) values=\(all.1) "
                     + "differing=\(all.2) | \(split) (arrays/values/differing)\n").utf8))
     }
 }
