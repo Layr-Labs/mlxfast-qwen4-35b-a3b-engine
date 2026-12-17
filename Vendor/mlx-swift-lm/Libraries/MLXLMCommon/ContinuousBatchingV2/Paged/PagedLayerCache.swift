@@ -104,6 +104,42 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// must only move on batch membership changes, never inside the step loop.
     private(set) var positionOffsetsHostRebuilds = 0
 
+    /// Fence of this layer's latest direct verify write, with the row and the
+    /// frontier it produced. The group's `writeFence` runs through every layer
+    /// of a pass; a window computed ahead must wait for THIS layer's write only.
+    private var lastDirectWrite: (serial: UInt64, frontier: Int, fence: MLXArray)?
+    /// Non-nil on `speculativeWindowView` caches only.
+    package private(set) var aheadWindow: AheadWindow?
+
+    /// What one attention layer of a window computed ahead produced, besides
+    /// its output. Nothing here has touched the owner's cursor, rope offsets or
+    /// index history.
+    package final class AheadWindow {
+        let owner: PagedLayerCache
+        let ownerSerial: UInt64
+        package let frontier: Int
+        package let width: Int
+        /// The write this window orders after; its own write's fence once built.
+        fileprivate(set) var fence: MLXArray
+        fileprivate(set) var slots: [Int32] = []
+        /// The window's K/V write and attention were built by the direct launch.
+        package fileprivate(set) var isComplete = false
+        /// Set where the layer left the one path a view supports.
+        package var failed = false
+        /// The raw index keys and positions the owner appends on adoption.
+        package var indexWindow: (rawKeys: MLXArray, positions: MLXArray)?
+
+        fileprivate init(
+            owner: PagedLayerCache, serial: UInt64, frontier: Int, width: Int, fence: MLXArray
+        ) {
+            self.owner = owner
+            ownerSerial = serial
+            self.frontier = frontier
+            self.width = width
+            self.fence = fence
+        }
+    }
+
     // Device block-table cache: rebuilt only when a row's page table
     // changes (page allocated / rollback / composition change), not on
     // every step. Fingerprinted by the pool-issued row SERIAL (never
@@ -2587,6 +2623,141 @@ extension PagedLayerCache {
     }
 }
 
+// MARK: - One window computed ahead
+
+extension PagedLayerCache {
+    /// A cache for running this layer on the `width` tokens that follow the
+    /// window in flight, before that window is verified. The layer code runs
+    /// unchanged on it: it reads the owner's pages, writes past the owner's
+    /// frontier into pages `reserveAhead` put there, and keeps its own cursor
+    /// and rope offsets. Nothing of it is visible to the owner until
+    /// `adoptAhead`. Nil, with no state changed, where the layer's latest write
+    /// was not the direct verify launch or the row refuses the pages.
+    package func speculativeWindowView(width: Int) -> PagedLayerCache? {
+        guard aheadWindow == nil, (2 ... 8).contains(width), pagedRows.count == 1,
+            PagedDirectVectorSDPA.isEnabled,
+            kind.qwen4IndexerCompressRatio != nil, kind.sharesKVWithLayer == nil,
+            kind.attention == .full, boundSpanContext == nil, !retainsChunkForBorrowers,
+            attentionMetadata == nil, attentionPacket == nil,
+            hostPositionOffsets.count == 1
+        else { return nil }
+        let row = pagedRows[0]
+        guard let last = lastDirectWrite, last.serial == row.serial,
+            last.frontier == row.absoluteOffset,
+            hostPositionOffsets[0] == Int32(row.absoluteOffset),
+            row.absoluteOffset + width <= PagedDirectVectorSDPA.maximumKeys,
+            let ahead = row.reserveAhead(count: width)
+        else { return nil }
+        let view = PagedLayerCache(
+            layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
+        view.setRetainsChunkForBorrowers(false)
+        // The engine sets this on its own caches for the length of a verify
+        // forward only; this window is one.
+        view.mtpSerializesRectangularAttention = true
+        view.pagedRows = [ahead]
+        view.cachedPositionOffsets = cachedPositionOffsets
+        view.hostPositionOffsets = hostPositionOffsets
+        view.aheadWindow = AheadWindow(
+            owner: self, serial: row.serial, frontier: row.absoluteOffset, width: width,
+            fence: last.fence)
+        return view
+    }
+
+    /// The last window layer may wait for the end of the pass in flight, to
+    /// run in the time the GPU would otherwise idle. Int32, so `* 0` is exact.
+    package func delayAheadWindow(until root: MLXArray) {
+        guard let aheadWindow, !aheadWindow.isComplete else { return }
+        aheadWindow.fence =
+            aheadWindow.fence + root.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+    }
+
+    /// The pool's write chain around a set of windows computed ahead.
+    package final class AheadChain {
+        let group: PagedKVGroup
+        let before: MLXArray
+        let joined: MLXArray
+        init(group: PagedKVGroup, before: MLXArray, joined: MLXArray) {
+            self.group = group
+            self.before = before
+            self.joined = joined
+        }
+        /// Adopted: every later write depends on the early ones through the
+        /// layers' own values, and the pass before them has been read back.
+        package func restoreAfterAdoption() {
+            if group.writeFence === joined { group.writeFence = before }
+        }
+    }
+
+    /// Make every later write of the group wait for the early writes as well as
+    /// for the pass in flight. Without it a rejected window's late write could
+    /// land on top of the real one, or on a page another layer was given.
+    /// Called whether or not the windows will be used.
+    package static func finishAheadWindows(_ views: [PagedLayerCache]) -> AheadChain? {
+        let built = views.filter { $0.aheadWindow.map { $0.isComplete || $0.failed } ?? false }
+        guard let first = built.first else { return nil }
+        let group = first.pool.group(first.pool.groupKey(forLayer: first.layerIndex))
+        let before = group.writeFence
+        for view in built {
+            precondition(
+                view.pool.group(view.pool.groupKey(forLayer: view.layerIndex)) === group,
+                "early windows of one model share one page group")
+        }
+        // Each early write orders after the one before it through the layers'
+        // values, so the last fence carries them all.
+        // A fence's value means nothing (launches count it up); `maximum` is one
+        // launch that reads both and cannot overflow.
+        let joined = maximum(before, built.last!.aheadWindow!.fence)
+        group.writeFence = joined
+        return AheadChain(group: group, before: before, joined: joined)
+    }
+
+    /// Every check of `adoptAhead`, with nothing changed.
+    package func canAdoptAhead(_ view: PagedLayerCache) -> Bool {
+        guard let window = view.aheadWindow, window.owner === self, window.isComplete,
+            !window.failed, window.indexWindow != nil, pagedRows.count == 1,
+            view.pagedRows.count == 1, window.slots.count == window.width
+        else { return false }
+        let row = pagedRows[0]
+        return row.serial == window.ownerSerial && row.absoluteOffset == window.frontier
+            && hostPositionOffsets == [Int32(window.frontier)]
+            && view.hostPositionOffsets == [Int32(window.frontier + window.width)]
+            && qwen4SerializesRectangularAttention
+            && row.matchesAhead(view.pagedRows[0], count: window.width)
+    }
+
+    /// The bookkeeping `qwen4AttendDenseGated` does for this window, without
+    /// its launch: the same reservation call on the real row (whose slots must
+    /// be the ones the early launch wrote), then the rope offsets.
+    package func adoptAhead(_ view: PagedLayerCache) {
+        precondition(canAdoptAhead(view), "early attention window adopted without its checks")
+        let window = view.aheadWindow!
+        let row = pagedRows[0]
+        retainedPrefillKV = []
+        dropPrefillMirrorsForDecodeCall()
+        let slots = row.reserveNativeWriteSlots(count: window.width)
+        precondition(
+            slots == window.slots && row.absoluteOffset == window.frontier + window.width,
+            "early attention window wrote other slots than the row grants")
+        lastDirectWrite = (row.serial, row.absoluteOffset, window.fence)
+        advancePositionOffsets(by: window.width, fused: view.cachedPositionOffsets)
+    }
+
+    /// Check mode: the K/V of `[start, start + count)` as the pages hold them,
+    /// ordered after every write of the group so far.
+    package func storedKVForCheck(start: Int, count: Int) -> [MLXArray] {
+        let (keys, values) = pagedRows[0].gatherRange(start: start, count: count)
+        return [keys, values]
+    }
+
+    /// Check mode: cursor and page table of the one bound row.
+    package var rowStateForCheck: (offset: Int, host: [Int32], table: [Int32], device: MLXArray) {
+        (
+            pagedRows[0].absoluteOffset, hostPositionOffsets, pagedRows[0].table,
+            cachedPositionOffsets
+        )
+    }
+}
+
 extension PagedLayerCache: CBv2MTPRectangularSerializing {}
 
 // MARK: - KV-borrow chunk retention
@@ -3414,6 +3585,36 @@ extension PagedLayerCache {
     public func qwen4AttendDenseGated(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
     ) -> (output: MLXArray, gated: Bool)? {
+        guard let aheadWindow else {
+            return qwen4AttendDenseGatedWindow(
+                queries: queries, keys: keys, values: values, gate: gate, scale: scale)
+        }
+        // A window computed ahead: the same launch, ordered after this layer's
+        // own write in the pass in flight instead of after that pass's last one.
+        // The group's chain is restored here; `finishAheadWindows` joins the two.
+        let group = pool.group(pool.groupKey(forLayer: layerIndex))
+        let chain = group.writeFence
+        group.writeFence = aheadWindow.fence
+        defer { group.writeFence = chain }
+        let result =
+            aheadWindow.failed || aheadWindow.isComplete
+            ? nil
+            : qwen4AttendDenseGatedWindow(
+                queries: queries, keys: keys, values: values, gate: gate, scale: scale)
+        aheadWindow.fence = group.writeFence
+        guard let result, result.gated, !pool.writeValidation.isFaulted else {
+            // Never continue on a path that could write outside the view. The
+            // shape-only result is dropped with the whole window.
+            aheadWindow.failed = true
+            return (queries, false)
+        }
+        aheadWindow.isComplete = true
+        return result
+    }
+
+    private func qwen4AttendDenseGatedWindow(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+    ) -> (output: MLXArray, gated: Bool)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.ndim == 4, queries.dim(0) == 1, keys.ndim == 4,
@@ -3496,6 +3697,8 @@ extension PagedLayerCache {
                 writeSlots: writeSlots, frontier: frontier, scale: scale)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
+            lastDirectWrite = (row.serial, frontier + l, group.writeFence)
+            aheadWindow?.slots = writeSlots
             advancePositionOffsets(by: l, fused: direct.nextOffsets)
             Qwen4DenseDecodeReadInvocation.record(width: l)
             return (finishAttentionCall(direct.output), true)

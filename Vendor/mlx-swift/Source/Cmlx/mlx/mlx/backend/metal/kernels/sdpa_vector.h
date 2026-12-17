@@ -53,10 +53,7 @@ template <typename T, int D, int V = D>
   thread U k[qk_per_thread];
   thread U o[v_per_thread];
 
-  // Padded rows: the transposes below touch 32 distinct banks.
-  constexpr int BDP = BD + 1;
-  constexpr int R = v_per_thread % 4 == 0 ? 4 : (v_per_thread % 2 == 0 ? 2 : 1);
-  threadgroup U outputs[R * BN * BDP];
+  threadgroup U outputs[BN * BD];
   threadgroup U max_scores[BN];
   threadgroup U sum_exp_scores[BN];
 
@@ -163,28 +160,20 @@ template <typename T, int D, int V = D>
   U factor = fast::exp(max_score - new_max);
   sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
 
-  // Now we need to aggregate all the outputs, R values per barrier pair
-  // through a padded buffer (no bank conflicts); lane i writes value i.
-  for (int i0 = 0; i0 < v_per_thread; i0 += R) {
-    for (int r = 0; r < R; r++) {
-      outputs[r * BN * BDP + simd_lid * BDP + simd_gid] = o[i0 + r];
-    }
+  // Now we need to aggregate all the outputs
+  for (int i = 0; i < v_per_thread; i++) {
+    outputs[simd_lid * BD + simd_gid] = o[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int r = 0; r < R; r++) {
-      const int i = i0 + r;
-      o[i] = simd_sum(outputs[r * BN * BDP + simd_gid * BDP + simd_lid] * factor);
-      o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-    }
+    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+    o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // And write the output
-  U mine = o[0];
-  for (int i = 1; i < v_per_thread; i++) {
-    mine = simd_lid == uint(i) ? o[i] : mine;
-  }
-  if (simd_lid < uint(v_per_thread)) {
-    out[simd_lid] = static_cast<T>(mine);
+  if (simd_lid == 0) {
+    for (int i = 0; i < v_per_thread; i++) {
+      out[i] = static_cast<T>(o[i]);
+    }
   }
 }
 

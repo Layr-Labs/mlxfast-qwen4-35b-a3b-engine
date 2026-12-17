@@ -1247,18 +1247,22 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
 package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
     var cbv2MTPCopyPrefixEnabled: Bool { get }
     var cbv2MTPCopyPrefixStateIndices: [Int] { get }
+    /// The prefix reaches attention layers and needs the bound layer caches.
+    var cbv2MTPCopyPrefixAttends: Bool { get }
     func cbv2BuildMTPCopyVerifyPrefix(
         requestID: CBv2RequestID,
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
         sortMinimumAssignments: Int?,
-        after: MLXArray?
+        after: MLXArray?,
+        caches: [any CBv2AttendingLayerCache]
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
 extension CBv2MTPCopyPrefixTargetProviding {
     package var cbv2MTPCopyPrefixStateIndices: [Int] { [0, 1] }
+    package var cbv2MTPCopyPrefixAttends: Bool { false }
 }
 
 /// Drafter seam for predicting the next long-match copy verify window on host

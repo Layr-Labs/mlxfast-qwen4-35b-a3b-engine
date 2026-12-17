@@ -122,6 +122,10 @@ enum Qwen4ExpPrefillShared {
     }
     static let fuses = on("DARKBLOOM_QWEN4_SHARED_GATE_UP_DIRECT")
     static let runsEarly = on("DARKBLOOM_QWEN4_SHARED_EARLY")
+    /// The early shared expert encoded beside the routed gate/up and down
+    /// instead of the router (same kernels and bits). Read per window.
+    /// `DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS`.
+    nonisolated(unsafe) static var besideExperts = on("DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS")
     private static let check = Qwen4ExpPromptLaunchCheck()
 
     private static func bank(_ linear: Linear, inputs: Int) -> CBv2Qwen4SharedGateUp.Bank? {

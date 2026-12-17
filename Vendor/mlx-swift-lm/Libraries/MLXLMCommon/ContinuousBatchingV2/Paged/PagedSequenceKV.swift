@@ -131,8 +131,79 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         self.reservedPages = reservedPages
     }
 
+    /// A borrowed cursor over `owner`'s pages for ONE window computed ahead of
+    /// the verify pass that will decide whether it counts
+    /// (`PagedLayerCache.speculativeWindowView`). It owns no page and no
+    /// reservation: `owner.reserveAhead` already put every page it can write
+    /// into the table copied here, so `ensurePage` never allocates through it,
+    /// and dropping it has nothing to give back.
+    private init(aheadOf owner: PagedSequenceKV, plan: PagedSelectedGather.Plan) {
+        pool = owner.pool
+        groupKey = owner.groupKey
+        serial = owner.pool.nextRowSerial()
+        windowSize = nil
+        ringPages = nil
+        maxLength = owner.maxLength
+        // No allocation through a view: the table is already complete.
+        reservedPages = owner.table.count
+        isAheadView = true
+        table = owner.table
+        tableVersion = owner.tableVersion
+        selectedGatherPlan = plan
+        selectedGatherPlanVersion = owner.tableVersion
+        absoluteOffset = owner.absoluteOffset
+        writtenHighWater = owner.absoluteOffset
+    }
+
     deinit {
-        assert(released, "[PagedSequenceKV] leaked without release — pages still allocated")
+        assert(
+            released || isAheadView,
+            "[PagedSequenceKV] leaked without release — pages still allocated")
+    }
+
+    // MARK: - One window ahead
+
+    /// True only for `init(aheadOf:)` rows.
+    private(set) var isAheadView = false
+
+    /// Pages for `count` tokens past the frontier, allocated now and WITHOUT
+    /// moving the cursor: the part of `reserveNativeWriteSlots` that the next
+    /// window would do, one round early. It extends the same page plan and
+    /// never goes past it: the pages must lie inside the reservation admission
+    /// granted this row and inside its length bound, and the window in flight
+    /// plus this one must fit the speculative headroom. A step-owned pool has
+    /// no ticket for a window nobody planned, a row with frozen or copy-on-write
+    /// storage may share its pages, and a ring would overwrite live history:
+    /// all of those are refused before anything changes.
+    ///
+    /// The pages belong to this row like any other: the real window reuses them
+    /// (`ensurePage` finds them in the table), a rollback frees them with the
+    /// rejected tail, and `releaseStorage` frees what is left.
+    func reserveAhead(count n: Int) -> PagedSequenceKV? {
+        let size = pool.config.pageSize
+        guard n > 0, !released, !isAheadView, !pool.usesStepOwnedAttention,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
+            immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
+            absoluteOffset > 0, absoluteOffset + n <= maxLength,
+            (absoluteOffset + n - 1) / size < reservedPages,
+            absoluteOffset + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+        else { return nil }
+        for logical in (absoluteOffset / size) ... ((absoluteOffset + n - 1) / size) {
+            _ = ensurePage(logicalPage: logical)
+        }
+        return PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
+    }
+
+    /// Whether `view` still describes the next `count` tokens of this row: same
+    /// frontier, same pages.
+    func matchesAhead(_ view: PagedSequenceKV, count: Int) -> Bool {
+        view.isAheadView && view.pool === pool && view.groupKey == groupKey && !released
+            && !pool.usesStepOwnedAttention && !pool.writeValidation.isFaulted
+            && immutableCopyScratch == nil && frozenHighWater == 0
+            && view.absoluteOffset == absoluteOffset + count
+            && view.absoluteOffset <= maxLength
+            && view.tableVersion == tableVersion && view.table == table
     }
 
     /// Pages this row holds at most at its bound, `maxLength` (a windowed
@@ -1200,6 +1271,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// discipline — releases happen on the engine thread between steps).
     /// A release-without-host-sync fast path would race silently.
     func releaseStorage() {
+        precondition(!isAheadView, "[PagedSequenceKV] a borrowed view owns no storage")
         guard !released else { return }
         released = true
         nativeRecentOwner = nil

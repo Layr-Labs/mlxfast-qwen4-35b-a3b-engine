@@ -770,6 +770,14 @@ public final class CBv2RecurrentStateEvaluation {
         return roots
     }
 
+    /// Check mode: every array a layer's compact replay stage holds, in a
+    /// fixed order. Nil where the layer staged none.
+    package func replayStageArrays(modelLayerIndex: Int) -> [MLXArray]? {
+        guard let stage = stagedPrefixReplay[modelLayerIndex] else { return nil }
+        return [stage.finalState.conv, stage.finalState.ssm].compactMap { $0 }
+            + stage.evaluationRoots
+    }
+
     /// Strict object-identity check confirming that every layer in
     /// `layerIndices` sees the exact same input `conv` and `ssm` `MLXArray`
     /// instances (`===`) as `detached` (and neither carries a `PendingReplay`),

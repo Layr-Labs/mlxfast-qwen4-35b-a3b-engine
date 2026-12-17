@@ -375,6 +375,7 @@ extension Qwen4ExpTextModel {
             keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
             valueDim: gdn.headVDim)
         Qwen4ExpGDNPrefillPrework.prepareSliding(gdn)
+        Qwen4ExpGDNPrefill.preCheckSplit(gdn)
     }
 }
 

@@ -98,6 +98,11 @@ enum Qwen4ExpGDNPrefill {
         typealias P = Qwen4ExpDecodeProfile
         let S = inputs.dim(1)
         let keep = { (x: MLXArray) in Qwen4ExpActivation.keep(x) }
+        if splitOverride ?? (splitRows && splitVerified),
+            let split = splitRecurrent(gdn, inputs, states: states, tieStates: tieStates)
+        {
+            return split
+        }
 
         let (qkv, z, b, a) = P.substage(
             "gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
@@ -183,6 +188,173 @@ enum Qwen4ExpGDNPrefill {
             tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
             [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
         )
+    }
+
+    /// SPLIT_ROWS: rows 0 ..< S/2 (A) and S/2 ..< S (B) of one prompt window.
+    /// in(A); prework(A); rec(A) with in(B) encoded right after it (no buffer
+    /// shared, so MLX puts them in one barrier epoch); prework(B) with A's last
+    /// three qkv rows as its conv history; rec(B) from A's state; the gated norm
+    /// per half (row-wise), one concatenation, the whole-window out-projection.
+    /// Same arithmetic per row and per step, checked at load
+    /// (`preCheckSplit`). `DARKBLOOM_QWEN4_GDN_SPLIT_ROWS` -> `splitRows`, read
+    /// per window.
+    nonisolated(unsafe) static var splitRows: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_ROWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) static var splitVerified = false
+    @TaskLocal static var splitOverride: Bool?
+    /// Full form: out(A) on `Qwen4ExpGDNHalfOut` beside rec(B), norm(A) beside
+    /// prework(B). `DARKBLOOM_QWEN4_GDN_SPLIT_FULL` -> `splitFull`, read per
+    /// window; needs `Qwen4ExpGDNHalfOut.verified`.
+    nonisolated(unsafe) static var splitFull: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_FULL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var splitFullOverride: Bool?
+
+    private static func splitRecurrent(
+        _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
+        tieStates: Bool
+    ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
+        let S = inputs.dim(1)
+        let h = S / 2
+        let nKeep = gdn.convKernelSize - 1
+        guard S >= 256, S % 8 == 0, h >= Qwen4ExpGDNPrefillSeq.minT, h > nKeep else { return nil }
+        let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
+        let convState =
+            states[0]?.conv
+            ?? coldStates?.conv
+            ?? MLXArray.zeros([1, nKeep, gdn.convDim], dtype: inputs.dtype)
+        let ssmState =
+            states[0]?.ssm
+            ?? coldStates?.ssm
+            ?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
+        func prework(_ conv: MLXArray, _ qkv: MLXArray)
+            -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)?
+        {
+            Qwen4ExpGDNPrefillPrework.applyWithConvState(
+                convState: conv, qkv: qkv, weight: gdn.conv1d.weight, bias: gdn.conv1d.bias,
+                keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
+                valueDim: gdn.headVDim)
+        }
+        func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
+            state: MLXArray
+        ) -> (MLXArray, MLXArray)? {
+            Qwen4ExpGDNPrefillSeq.update(
+                q: p.q, k: p.k, v: p.v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias, state: state)
+                ?? gatedDeltaUpdate(
+                    q: p.q, k: p.k, v: p.v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                    state: state, mask: nil, useBlockedSeq: true)
+        }
+        // The whole-window path's own choice, per half (row-wise).
+        func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
+            if case .sigmoid = gdn.norm.gateActivation,
+                let fused = Qwen4ExpGDNGatedNorm.applyPrompt(
+                    out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
+            {
+                return fused
+            }
+            return gdn.gatedOutputNorm(out, gate: z)
+        }
+        let a0 = gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
+        guard let preA = prework(convState, a0.qkv),
+            let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
+        else { return nil }
+        // Encode in(B) after rec(A): an order-only dependency, no shared buffer.
+        // Full form: A's gate rows are made contiguous here (the copy the gated
+        // norm makes anyway), so norm(A) needs no barrier of its own later.
+        let fullForm =
+            (splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
+            && Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
+        let zA = fullForm ? contiguous(a0.z) : a0.z
+        let b0 = gdn.projectInputs(
+            depends(
+                input: inputs[0..., h..., 0...], dependencies: fullForm ? [recA.0, zA] : [recA.0]),
+            B: 1, S: h)
+        guard let preB = prework(contiguous(a0.qkv[0..., (h - nKeep)..., 0...]), b0.qkv)
+        else { return nil }
+        let output: MLXArray
+        let recB: (MLXArray, MLXArray)
+        if fullForm, let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj) {
+            // [prework(B), norm(A)] then [rec(B), out(A)]: order-only dependencies.
+            guard let normA = norm(depends(input: recA.0, dependencies: [preB.q]), zA),
+                let rB = recur(
+                    (depends(input: preB.q, dependencies: [normA]), preB.k, preB.v), a: b0.a,
+                    b: b0.b, state: recA.1),
+                case let outA = Qwen4ExpGDNHalfOut.launch(
+                    depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half),
+                let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
+            else { return nil }
+            recB = rB
+            let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+            output = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+        } else {
+            guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
+                let normA = norm(recA.0, a0.z), let normB = norm(rB.0, b0.z)
+            else { return nil }
+            recB = rB
+            let normed = concatenated([normA, normB], axis: 1)
+            output = Qwen4ExpAffineQMM.apply(gdn.outProj, normed.reshaped(1, S, -1))
+        }
+        gdn.qwen4ClearRowBatch()
+        let newConvState = preB.convState ?? contiguous(b0.qkv[0..., (h - nKeep)..., 0...])
+        let newSsmState = recB.1
+        return (
+            tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
+            [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
+        )
+    }
+
+    /// Load check of SPLIT_ROWS on the first GDN layer: output and both
+    /// states, split against whole, bit for bit, cold and warm states.
+    static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
+        guard let gdn else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
+        var lines = [String]()
+        let ok = (try? withError { error -> Bool in
+            for (i, warm) in [false, true].enumerated() {
+                let x = (MLXRandom.normal([1, 512, gdn.hiddenSize], key: MLXRandom.key(UInt64(6100 + i))) * 0.5)
+                    .asType(.bfloat16)
+                var states: [CBv2RecurrentLayerState?] = [nil]
+                if warm {
+                    let conv = (MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim], key: MLXRandom.key(6200)) * 0.5).asType(.bfloat16)
+                    let ssm = MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], key: MLXRandom.key(6201)) * 0.1
+                    states = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
+                }
+                guard let whole = $splitOverride.withValue(false, operation: { recurrent(gdn, x, states: states) }),
+                    let wc = whole.states.first?.conv, let ws = whole.states.first?.ssm
+                else { lines.append("warm=\(warm): unavailable"); return false }
+                // In-only form, and the full form where its out kernel passed.
+                for full in Qwen4ExpGDNHalfOut.verified ? [false, true] : [false] {
+                    guard
+                        let split = $splitFullOverride.withValue(full, operation: {
+                            splitRecurrent(gdn, x, states: states, tieStates: false)
+                        }),
+                        let sc = split.states.first?.conv, let ss = split.states.first?.ssm
+                    else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
+                    try error.check()
+                    let same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                    lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
+                    if !same {
+                        if full { Qwen4ExpGDNHalfOut.verified = false; continue }
+                        return false
+                    }
+                }
+            }
+            return true
+        }) ?? false
+        splitVerified = ok
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
+                + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
+                + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
+                + String(format: "; %.0f ms", ms)
+                + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
     }
 
     /// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.

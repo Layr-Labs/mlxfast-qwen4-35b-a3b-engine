@@ -152,15 +152,19 @@ enum Qwen4ExpSparseMoePrefill {
         // The shared expert reads only `x`: encoded among the router's small
         // launches, it runs beside them instead of behind the routed experts
         // (`Qwen4ExpPrefillShared`).
-        let early = Qwen4ExpPrefillShared.early(block, x)
+        // BESIDE_EXPERTS: the shared expert is encoded after the route sort, in
+        // the barrier epochs of the routed gate/up and down, instead of beside
+        // the router's small launches. Encoding order only (MLX depends).
+        let besideExperts = Qwen4ExpPrefillShared.besideExperts && Qwen4ExpPrefillShared.runsEarly
+        let routerEarly = besideExperts ? nil : Qwen4ExpPrefillShared.early(block, x)
         let route = P.substage(
             "moe.router",
             { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
                 var logits = block.gate(x)
-                if let early { logits = depends(input: logits, dependencies: [early.act]) }
+                if let early = routerEarly { logits = depends(input: logits, dependencies: [early.act]) }
                 if Qwen4ExpPrefillMoE.routerEnabled {
                     let routed = Qwen4ExpPrefillMoE.route(logits: logits)
-                    guard let early else { return routed }
+                    guard let early = routerEarly else { return routed }
                     // Sorting consumes IDs. Connect the early projections to
                     // that input so they are scheduled before the expert sort.
                     return (
@@ -169,7 +173,7 @@ enum Qwen4ExpSparseMoePrefill {
                     )
                 }
                 var probabilities = MLX.softmax(logits, axis: -1, precise: true)
-                if let early {
+                if let early = routerEarly {
                     probabilities = depends(
                         input: probabilities, dependencies: [early.output, early.gate])
                 }
@@ -247,6 +251,10 @@ enum Qwen4ExpSparseMoePrefill {
                 [sort.ids, sort.inverse] + [sort.rows, sort.rowMap].compactMap { $0 }
             })
         let ids = sorted.ids
+        let early =
+            routerEarly
+            ?? (besideExperts
+                ? Qwen4ExpPrefillShared.early(block, depends(input: x, dependencies: [ids])) : nil)
         let inverseOrder = sorted.inverse
         let rows: () -> MLXArray = {
             sorted.rows ?? MLX.expandedDimensions(flatX[sorted.rowMap!], axis: -2)
@@ -264,7 +272,13 @@ enum Qwen4ExpSparseMoePrefill {
             compiledSiluProduct(gateUp[.ellipsis, ..<hidden], gateUp[.ellipsis, hidden...])
         }
         let naxIDs = ids.dtype == .uint32 ? ids : ids.asType(.uint32)
-        let naxGateUpInput = rowMapped ? flatX : (sorted.rows ?? flatX)
+        let naxGateUpInputPlain = rowMapped ? flatX : (sorted.rows ?? flatX)
+        // Beside the experts: the shared gate/up and gate are encoded just before
+        // the routed gate/up, in its epoch (no buffer of theirs is read by it).
+        let naxGateUpInput =
+            besideExperts && routerEarly == nil && early != nil
+            ? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
+            : naxGateUpInputPlain
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(
@@ -308,7 +322,7 @@ enum Qwen4ExpSparseMoePrefill {
                 stock: fallback)
         }
 
-        let activated: MLXArray
+        var activated: MLXArray
         if let nax, naxGateUp, nax.swiGLU {
             activated = P.substage("moe.gateup") {
                 ownedChecked(
@@ -343,6 +357,10 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             let gateUp = P.substage("moe.gateup") { gatherQMM(rows(), banks.gateUp) }
             activated = P.substage("moe.swiglu") { swiGLU(gateUp) }
+        }
+        // Beside the experts: the shared down projection in the routed down's epoch.
+        if besideExperts, routerEarly == nil, let early {
+            activated = depends(input: activated, dependencies: [early.output])
         }
         let down: MLXArray
         if let nax, nax.down,

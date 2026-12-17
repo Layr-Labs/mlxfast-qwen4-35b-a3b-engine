@@ -208,8 +208,11 @@ extension EngineLoopV2 {
             // Speculatively pre-run target leading recurrent layers (0..1,
             // including layer 1's resident PLE recurrent state) of the
             // predicted next long-match copy window while the host reads
-            // acceptance back and plans. Writes zero paged KV; on any mismatch
-            // the next round discards it cleanly with zero rollback.
+            // acceptance back and plans. With more than three layers
+            // (`DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS`) attention layers are
+            // included: they write K/V past the frontier of the window in
+            // flight, through views that leave every row cursor where it is.
+            // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
                 verify.constraintLogits == nil, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
@@ -248,7 +251,11 @@ extension EngineLoopV2 {
                     expectedPosition: expectedPosition,
                     detachedEvaluation: detachedEvaluation,
                     sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
-                    after: verify.targetTokens)
+                    after: verify.targetTokens,
+                    // The bank is still bound to this round's rows.
+                    caches: targetProvider.cbv2MTPCopyPrefixAttends
+                        && !eagerCompositionStale && (try? requireNativeWork()) != nil
+                        ? eagerCaches(rowStates: [kvState]) : [])
                 {
                     if (try? requireNativeWork()) != nil {
                         if let handle = retainNativeWork(

@@ -628,13 +628,18 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
         (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPCopyPrefixStateIndices ?? [0, 1]
     }
 
+    package var cbv2MTPCopyPrefixAttends: Bool {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPCopyPrefixAttends ?? false
+    }
+
     package func cbv2BuildMTPCopyVerifyPrefix(
         requestID: CBv2RequestID,
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
         sortMinimumAssignments: Int?,
-        after: MLXArray?
+        after: MLXArray?,
+        caches: [any CBv2AttendingLayerCache]
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         guard let provider = model as? any CBv2MTPCopyPrefixTargetProviding else { return nil }
         return provider.cbv2BuildMTPCopyVerifyPrefix(
@@ -642,6 +647,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
             tokens: tokens,
             expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
-            sortMinimumAssignments: sortMinimumAssignments, after: after)
+            sortMinimumAssignments: sortMinimumAssignments, after: after, caches: caches)
     }
 }
