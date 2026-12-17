@@ -424,6 +424,17 @@ enum Qwen4ExpGatheredQSA {
                         int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
                         to: [batch, chunkTokens, selectedWidth])
                     if maxBlocks > blockBudget {
+                        if prefillAscTopKEnabled && blockBudget == Qwen4ExpDecodeSelector.topK
+                            && prefillTopKLock.withLock({ prefillAscTopKSelected }),
+                            let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
+                        {
+                            return MLX.where(
+                                (completeCounts .<= Int32(blockBudget)).reshaped([
+                                    batch, chunkTokens, 1,
+                                ]),
+                                selectedBlockRows.asType(.int32),
+                                ascending)
+                        }
                         let ranked: MLXArray
                         if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(
                             blockScores, k: blockBudget)
@@ -537,6 +548,54 @@ enum Qwen4ExpGatheredQSA {
     /// Fusion `_gathered_text_decode_eligible` block crossover: the token
     /// being decoded sits at `offset`, so `offset + 1` tokens are visible and
     /// QSA is sparse only once the completed blocks exceed the budget.
+    static let prefillAscTopKFlag = "DARKBLOOM_QWEN4_QSA_PREFILL_ASC_TOPK"
+    static let prefillAscTopKEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[prefillAscTopKFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    private static let prefillTopKLock = NSLock()
+    nonisolated(unsafe) private static var prefillAscTopKSelected = false
+
+    /// Load-time bit-exact verification and race of `Qwen4ExpDecodeSelector.ascendingTopK`
+    /// (single launch, already ascending int32) vs `topKIndices + sorted` on prefill
+    /// shapes `[1, 512, 4096]`. Kill: `DARKBLOOM_QWEN4_QSA_PREFILL_ASC_TOPK=0`.
+    static func preCheckPrefillTopK() {
+        guard prefillAscTopKEnabled, Qwen4ExpNativeIndexer.topKEnabled(),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        if prefillTopKLock.withLock({ prefillAscTopKSelected }) { return }
+        let won: Bool = (try? withError { fault -> Bool in
+            var probes: [MLXArray] = []
+            for (idx, rows) in [512, 512, 512, 67].enumerated() {
+                let s = MLXRandom.normal([1, rows, 4096], key: MLXRandom.key(UInt64(0x5154_4B00 + idx)))
+                guard let asc = Qwen4ExpDecodeSelector.ascendingTopK(s),
+                    let nat = Qwen4ExpNativeIndexer.topKIndices(s, k: 512)
+                else { return false }
+                let ref = sorted(nat.asType(.int32), axis: -1).asType(.int32)
+                let same = all(asc .== ref)
+                try fault.check()
+                try checkedEval(same)
+                guard same.item(Bool.self) else { return false }
+                if rows == 512 { probes.append(s) }
+            }
+            guard probes.count == 3 else { return false }
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "qsa prefill ascending topk vs topk+sort rows=512", outputs: 1
+            ) { alt, i in
+                let s = probes[i]
+                if alt {
+                    return [Qwen4ExpDecodeSelector.ascendingTopK(s)!]
+                }
+                return [sorted(Qwen4ExpNativeIndexer.topKIndices(s, k: 512)!.asType(.int32), axis: -1)
+                    .asType(.int32)]
+            }
+        }) ?? false
+        prefillTopKLock.withLock { prefillAscTopKSelected = won }
+        FileHandle.standardError.write(
+            Data("[qwen4-qsa-prefill-topk] ascending \(won ? "selected" : "kept topk+sort")\n".utf8))
+    }
+
     static func decodeCrossesBudget(offset: Int, compressRatio: Int, tokenBudget: Int) -> Bool {
         guard compressRatio > 0, tokenBudget > 0 else { return false }
         return (offset + 1) / compressRatio > tokenBudget / compressRatio
