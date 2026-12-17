@@ -495,8 +495,28 @@ enum Qwen4ExpGDNFusedStep {
     /// The same values either way. `DARKBLOOM_QWEN4_GDN_STEP_ROWS=8` (tuning).
     static let rowsPerSimdgroupByEnvironment: Int =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_STEP_ROWS"] == "8" ? 8 : 4
+    private static let rowsPinnedByEnvironment =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_STEP_ROWS"] != nil
     @TaskLocal static var rowsOverride: Int?
     static var rowsPerSimdgroup: Int { rowsOverride ?? rowsPerSimdgroupByEnvironment }
+
+    /// Load-time raced step optimization: defers FP32 state loads until after
+    /// the conv/L2/gates barrier (`stateLate`) and batches `kv_mem`/`out` SIMD sums
+    /// via `Qwen4ExpLaneSums`, plus races RPS=4 vs RPS=8. Kill: `DARKBLOOM_QWEN4_GDN_STEP_OPT=0`.
+    static let stepOptEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_STEP_OPT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private struct StepChoice {
+        let useOpt: Bool
+        let rps: Int
+    }
+    private static let choiceLock = NSLock()
+    nonisolated(unsafe) private static var preparedSingle: StepChoice?
+    nonisolated(unsafe) private static var preparedMulti: StepChoice?
+    nonisolated(unsafe) private static var preparedOnce = false
 
     struct Output {
         /// `[B, S, HV, 128]`: the gated-norm output.
@@ -523,7 +543,9 @@ enum Qwen4ExpGDNFusedStep {
             ssm.dim(2) == 128, ssm.dim(3) == 128, ssm.dtype == .float32
         else { return nil }
         return launch(
-            Qwen4ExpGDNVecState.scope ? vecKernel : kernel, convStates: [convState],
+            Qwen4ExpGDNVecState.scope ? vecKernel : kernel,
+            optKernel: Qwen4ExpGDNVecState.scope ? optVecKernel : optKernel,
+            convStates: [convState],
             states: [ssm], qkv: qkv, z: z, a: a, b: b,
             convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
             normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
@@ -558,7 +580,9 @@ enum Qwen4ExpGDNFusedStep {
         let rows = ssmRows.map { contiguous($0) }
         let pad = maximumStateRows - rows.count
         return launch(
-            Qwen4ExpGDNVecState.scope ? rowsVecKernel : rowsKernel, convStates: [convState],
+            Qwen4ExpGDNVecState.scope ? rowsVecKernel : rowsKernel,
+            optKernel: Qwen4ExpGDNVecState.scope ? optRowsVecKernel : optRowsKernel,
+            convStates: [convState],
             states: rows + Array(repeating: rows[0], count: pad), qkv: qkv, z: z, a: a,
             b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
             normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
@@ -634,10 +658,12 @@ enum Qwen4ExpGDNFusedStep {
     }
 
     private static func launch(
-        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+        _ kernel: MLXFast.MLXFastKernel, optKernel: MLXFast.MLXFastKernel? = nil,
+        convStates: [MLXArray], states: [MLXArray],
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
-        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int,
+        choiceOverride: StepChoice? = nil
     ) -> Output? {
         guard
             eligible(
@@ -648,11 +674,16 @@ enum Qwen4ExpGDNFusedStep {
         let batch = qkv.dim(0)
         let steps = qkv.dim(1)
         let channels = qkv.dim(2)
-        let rps = rowsPerSimdgroup
+        let picked: StepChoice? = choiceOverride ?? (
+            rowsOverride == nil && !rowsPinnedByEnvironment
+            ? choiceLock.withLock({ steps == 1 ? preparedSingle : preparedMulti })
+            : nil)
+        let activeKernel = (picked?.useOpt == true ? optKernel : nil) ?? kernel
+        let rps = picked?.rps ?? rowsPerSimdgroup
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let prepared = cachedLaunch(
             for: LaunchKey(
-                kernel: ObjectIdentifier(kernel),
+                kernel: ObjectIdentifier(activeKernel),
                 batch: batch,
                 steps: steps,
                 keyHeads: keyHeads,
@@ -660,7 +691,7 @@ enum Qwen4ExpGDNFusedStep {
                 channels: channels,
                 rowsPerSimdgroup: rps)
         ) {
-            kernel.prepare(
+            activeKernel.prepare(
                 template: [
                     ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
                     ("C", channels), ("S", steps), ("RPS", rps),
@@ -691,6 +722,104 @@ enum Qwen4ExpGDNFusedStep {
     /// Constants the launch reads; create them before any compile trace.
     static func prepare(eps: Float) {
         _ = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        guard stepOptEnabled, isEnabled, optKernel != nil, optVecKernel != nil,
+            rowsOverride == nil, !rowsPinnedByEnvironment,
+            Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family())
+        else { return }
+        let already = choiceLock.withLock { () -> Bool in
+            if preparedOnce { return true }
+            preparedOnce = true
+            return false
+        }
+        guard !already else { return }
+
+        let hk = 16
+        let hv = 32
+        let d = 128
+        let c = (2 * hk + hv) * d
+        func probeStep(_ steps: Int) -> StepChoice? {
+            (try? withError { error -> StepChoice? in
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                let cw = (MLXRandom.normal([c, 4, 1], key: MLXRandom.key(7701)) * 0.25)
+                    .asType(.bfloat16)
+                let aLog = (MLXRandom.normal([hv], key: MLXRandom.key(7702)) * 0.25)
+                    .asType(.bfloat16)
+                let dtBias = (MLXRandom.normal([hv], key: MLXRandom.key(7703)) * 0.25)
+                    .asType(.bfloat16)
+                let qScale = MLXArray(pow(Float(d), -0.5)).asType(.bfloat16).reshaped([1])
+                let nw = (MLXRandom.normal([d], key: MLXRandom.key(7704)) * 0.5 + 1.0)
+                    .asType(.bfloat16)
+                let evalConst = [cw, aLog, dtBias, qScale, nw]
+                try checkedEval(evalConst)
+
+                var samples: [(qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, st: MLXArray, ssm: MLXArray)] = []
+                for i in 0 ..< 3 {
+                    let seed = UInt64(7800 + steps * 16 + i * 4)
+                    let scale: Float = [0.5, 1.5, 0.1][i]
+                    let qkv = (MLXRandom.normal([1, steps, c], key: MLXRandom.key(seed)) * scale).asType(.bfloat16)
+                    let z = (MLXRandom.normal([1, steps, hv, d], key: MLXRandom.key(seed + 1)) * scale).asType(.bfloat16)
+                    let a = (MLXRandom.normal([1, steps, hv], key: MLXRandom.key(seed + 2)) * scale).asType(.bfloat16)
+                    let b = (MLXRandom.normal([1, steps, hv], key: MLXRandom.key(seed + 3)) * scale).asType(.bfloat16)
+                    let st = (MLXRandom.normal([1, 3, c], key: MLXRandom.key(seed + 100)) * scale).asType(.bfloat16)
+                    let ssm = MLXRandom.normal([1, hv, d, d], key: MLXRandom.key(seed + 101)) * 0.1
+                    samples.append((qkv, z, a, b, st, ssm))
+                }
+                for s in samples {
+                    try checkedEval([s.qkv, s.z, s.a, s.b, s.st, s.ssm])
+                }
+                let baseK = Qwen4ExpGDNVecState.scope ? vecKernel : kernel
+                let optK = Qwen4ExpGDNVecState.scope ? (optVecKernel ?? vecKernel) : (optKernel ?? kernel)
+                func runWith(_ choice: StepChoice, _ sampleIdx: Int) -> [MLXArray] {
+                    let s = samples[sampleIdx]
+                    guard let out = launch(
+                        baseK, optKernel: optK, convStates: [s.st], states: [s.ssm],
+                        qkv: s.qkv, z: s.z, a: s.a, b: s.b, convWeight: cw,
+                        aLog: aLog, dtBias: dtBias, qScale: qScale, normWeight: nw,
+                        eps: eps, keyHeads: hk, valueHeads: hv, choiceOverride: choice)
+                    else { return [] }
+                    return [out.normed, out.convStack, out.stateStack]
+                }
+                func bitExact(_ candidate: StepChoice, against reference: StepChoice) throws -> Bool {
+                    for i in 0 ..< samples.count {
+                        let a = runWith(reference, i)
+                        let b = runWith(candidate, i)
+                        guard a.count == 3, b.count == 3 else { return false }
+                        let flags = zip(a, b).map { pair -> MLXArray in
+                            let dt: DType = pair.0.dtype == .bfloat16 ? .uint16 : .uint32
+                            return arrayEqual(pair.0.view(dtype: dt), pair.1.view(dtype: dt))
+                        }
+                        try error.check()
+                        try checkedEval(flags)
+                        if !flags.allSatisfy({ $0.item(Bool.self) }) { return false }
+                    }
+                    return true
+                }
+                let baseline = StepChoice(useOpt: false, rps: 4)
+                var current = baseline
+                for cand in [StepChoice(useOpt: true, rps: 4), StepChoice(useOpt: true, rps: 8)] {
+                    guard try bitExact(cand, against: baseline) else { continue }
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "gdn step S=\(steps) opt=\(cand.useOpt) rps=\(cand.rps) vs opt=\(current.useOpt) rps=\(current.rps)",
+                        outputs: 3, timeGraphConstruction: false
+                    ) { alt, i in
+                        runWith(alt ? cand : current, i)
+                    }
+                    try error.check()
+                    if won { current = cand }
+                }
+                return current
+            }) ?? nil
+        }
+        let s1 = probeStep(1)
+        let s4 = probeStep(4)
+        choiceLock.withLock {
+            preparedSingle = s1
+            preparedMulti = s4
+        }
+        FileHandle.standardError.write(Data(
+            ("[qwen4-gdn-step-opt] S=1 opt=\(s1?.useOpt ?? false) rps=\(s1?.rps ?? 4), "
+                + "S>1 opt=\(s4?.useOpt ?? false) rps=\(s4?.rps ?? 4)\n").utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -731,6 +860,116 @@ enum Qwen4ExpGDNFusedStep {
         outputNames: ["y", "conv_stack", "state_stack"],
         source: vecStateSource(rowsSource, rows: true), header: header,
         ensureRowContiguous: false)
+
+    private static let optHeader = header + "\n" + Qwen4ExpLaneSums.header
+
+    private static func optTransformed(_ base: String) -> String? {
+        let earlyLoad = """
+            // This SIMD group's four value rows of the FP32 state, loaded before
+            // the conv prework so their latency overlaps it.
+            float state_rows[RPS][n_per_t];
+            """
+        let endLoad = """
+            // The prework of every (position, q/k/v) pair is its own task, one
+            """
+        guard let earlyStart = base.range(of: earlyLoad),
+            let earlyEnd = base.range(of: endLoad, range: earlyStart.upperBound ..< base.endIndex)
+        else { return nil }
+        let loadSnippet = String(base[earlyStart.lowerBound ..< earlyEnd.lowerBound])
+        var text = base
+        text.removeSubrange(earlyStart.lowerBound ..< earlyEnd.lowerBound)
+
+        let gatedMarker = "\n// gated_delta_step over the positions"
+        guard let gRange = text.range(of: gatedMarker) else { return nil }
+        text.insert(contentsOf: "\n" + loadSnippet, at: gRange.lowerBound)
+
+        let oldKvMem = """
+                for (int r = 0; r < RPS; ++r) {
+                  kv_mem[r] = simd_sum(kv_mem[r]);
+                }
+            """
+        let newKvMem = """
+                if constexpr (RPS == 4) {
+                  qwen4_all_sum4(kv_mem, lane);
+                } else {
+                  qwen4_all_sum4(kv_mem, lane);
+                  qwen4_all_sum4(kv_mem + 4, lane);
+                }
+            """
+        let oldOut = """
+                for (int r = 0; r < RPS; ++r) {
+                  out[r] = simd_sum(out[r]);
+                }
+                for (int r = 0; r < RPS; ++r) {
+                  const uint dv_idx = sg + NSG * uint(r);
+                  if (lane == 0) {
+                    ty[s * D + dv_idx] = static_cast<T>(out[r]);
+                  }
+            """
+        let newOut = """
+                {
+                  const float mine_out = qwen4_lane_sum<RPS>(out, lane);
+                  if (lane < uint(RPS)) {
+                    ty[s * D + sg + NSG * lane] = static_cast<T>(mine_out);
+                  }
+                }
+                for (int r = 0; r < RPS; ++r) {
+                  const uint dv_idx = sg + NSG * uint(r);
+            """
+        guard text.components(separatedBy: oldKvMem).count == 2,
+            text.components(separatedBy: oldOut).count == 2
+        else { return nil }
+        text = text.replacingOccurrences(of: oldKvMem, with: newKvMem)
+            .replacingOccurrences(of: oldOut, with: newOut)
+        return text
+    }
+
+    private static let optSource: String? = optTransformed(source)
+    private static let optRowsSource: String? = optTransformed(rowsSource)
+
+    private static let optKernel: MLXFast.MLXFastKernel? = optSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_opt",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps",
+            ],
+            outputNames: ["y", "conv_stack", "state_stack"],
+            source: $0, header: optHeader, ensureRowContiguous: false)
+    }
+
+    private static let optRowsKernel: MLXFast.MLXFastKernel? = optRowsSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_rows_opt",
+            inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+                + (0 ..< maximumStateRows).map { "state_in\($0)" }
+                + ["alog", "dtb", "qs", "nw", "eps"],
+            outputNames: ["y", "conv_stack", "state_stack"],
+            source: $0, header: optHeader, ensureRowContiguous: false)
+    }
+
+    private static let optVecKernel: MLXFast.MLXFastKernel? = optSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_vec_opt",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps",
+            ],
+            outputNames: ["y", "conv_stack", "state_stack"],
+            source: vecStateSource($0, rows: false), header: optHeader,
+            ensureRowContiguous: false)
+    }
+
+    private static let optRowsVecKernel: MLXFast.MLXFastKernel? = optRowsSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_rows_vec_opt",
+            inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+                + (0 ..< maximumStateRows).map { "state_in\($0)" }
+                + ["alog", "dtb", "qs", "nw", "eps"],
+            outputNames: ["y", "conv_stack", "state_stack"],
+            source: vecStateSource($0, rows: true), header: optHeader,
+            ensureRowContiguous: false)
+    }
 
     /// The state row read (one lane's four keys of value row `dv_row`) of
     /// `source`, and of `rowsSource` (its own row-major state).

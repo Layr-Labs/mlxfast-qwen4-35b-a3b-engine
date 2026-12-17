@@ -24,6 +24,76 @@ extension Qwen4ExpExpertFront {
     static let laneSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_LANE_SUMS")
     static let lanePrepXEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_PREP_X")
 
+    // Single-token launches have no inter-token locality to schedule. A whole
+    // slot is contiguous. One SIMD group owns both projections of QR channels.
+    static let rows1Enabled =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_ROWS1") && lanesEnabled && oneGroup
+
+    private static let rows1R2Launch = makeRows1Launch(tall: false)
+    private static let rows1R4Launch = makeRows1Launch(tall: true)
+
+    private static func makeRows1Launch(tall: Bool) -> MLXFast.MLXFastKernel.Launch? {
+        let spec = oneGroupKernelSpec
+        var text = spec.source
+        let qr = "constexpr int QR = 2;"
+        guard text.components(separatedBy: qr).count == 2 else { return nil }
+        if tall {
+            text = text.replacingOccurrences(of: qr, with: "constexpr int QR = 4;")
+            // If lane sums are off, the existing simd_sum loops already use QR.
+            if text.contains("qwen4_lane_sum") {
+                let v = "float v4[4] = {gate[0], gate[1], up[0], up[1]};"
+                let sum = "qwen4_lane_sum<4>(v4, lane)"
+                let shift = "simd_shuffle_down(s4, ushort(2))"
+                guard [v, sum, shift].allSatisfy({ text.components(separatedBy: $0).count == 3 })
+                else { return nil }
+                text = text
+                    .replacingOccurrences(
+                        of: v,
+                        with: "float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};")
+                    .replacingOccurrences(of: sum, with: "qwen4_lane_sum<8>(v4, lane)")
+                    .replacingOccurrences(of: shift, with: "simd_shuffle_down(s4, ushort(4))")
+            }
+        }
+        text = text
+            .replacingOccurrences(of: "/*EXPERT*/", with: scalarLaneRoute)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
+        guard !text.contains("/*") else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: tall ? "qwen4_moe_front_rows1_r4" : "qwen4_moe_front_rows1_r2",
+            inputNames: lanesInputs + ["logits"],
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+            source: text, header: spec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let tiles = tall ? 128 : 256
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", 128), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, 1, 1 + 9 * tiles), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 1, 512], [1, 1, 1], [8, 512], [1, 8], [1, 8]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+    }
+
+    // run(_:_:)'s eligible check verifies packing, weight geometry and logits.
+    func rows1Products(_ x: MLXArray, tall: Bool) -> Output? {
+        func valid(_ bank: Packed, _ shape: [Int]) -> Bool {
+            bank.weight.dtype == .uint32 && bank.scales.dtype == .bfloat16
+                && bank.biases.dtype == .bfloat16 && bank.scales.shape == shape
+                && bank.biases.shape == shape
+        }
+        guard Self.rows1Enabled, Qwen4ExpAffineQMV.isEnabled(), x.shape == [1, 1, 2048],
+            valid(gate, [512, 16]), valid(up, [512, 16]), valid(gateLogit, [1, 32]),
+            valid(routed, [256, 1024, 32]),
+            let launch = tall ? Self.rows1R4Launch : Self.rows1R2Launch
+        else { return nil }
+        let out = launch([
+            x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+            gateLogit.weight, gateLogit.scales, gateLogit.biases,
+            routed.weight, routed.scales, routed.biases, logits.reshaped(1, 256),
+        ])
+        guard out.count == 5 else { return nil }
+        return (out[0], out[1], out[2], out[3], out[4])
+    }
+
     enum ActivationPrep {
         case none, sums, prepared
     }

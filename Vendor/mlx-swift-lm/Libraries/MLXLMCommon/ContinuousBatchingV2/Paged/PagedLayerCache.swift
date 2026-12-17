@@ -90,11 +90,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // step, and never syncs — the model reads this each step and feeds it
     // into the forward graph, which the step's `asyncEval` collapses so the
     // lazy `+ L` chain cannot grow O(steps).
-    private var cachedPositionOffsets: MLXArray = MLXArray([] as [Int32])
+    private var cachedPositionOffsets: MLXArray
     /// Item 25: the host values `cachedPositionOffsets` holds once evaluated,
     /// advanced in lockstep with every device advance. A per-step frontier
     /// check reads these instead of syncing the device array per layer.
     public private(set) var hostPositionOffsets: [Int32] = []
+
+    /// Ahead-window fast path: avoids throwaway offset allocations, redundant
+    /// page-table checks, and intermediate array allocations in `finishAheadWindows`
+    /// and `canAdoptAhead`. Kill: `DARKBLOOM_QWEN4_PAGED_AHEAD_FAST=0`.
+    private static let aheadFastEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGED_AHEAD_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
 
     private func advancePositionOffsets(by length: Int, fused: MLXArray? = nil) {
         cachedPositionOffsets = fused ?? (cachedPositionOffsets + Int32(length))
@@ -480,6 +489,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         self.kind = kind
         self.pool = pool
         self.attentionSoftcap = attentionSoftcap
+        self.cachedPositionOffsets = MLXArray([] as [Int32])
         if Self.engineTrace { segmentDispatchCache.statistics = .init() }
         if pool.groupKey(forLayer: layerIndex).quantization != nil {
             pool.quantizedAttentionCaches[layerIndex] = .init(self)
@@ -492,6 +502,19 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 pool.attentionWorkCaches[layerIndex] = .init(self)
             }
         }
+    }
+
+    private init(aheadOf parent: PagedLayerCache, aheadRow: PagedSequenceKV, window: AheadWindow) {
+        self.layerIndex = parent.layerIndex
+        self.kind = parent.kind
+        self.pool = parent.pool
+        self.attentionSoftcap = parent.attentionSoftcap
+        self.retainsChunkForBorrowers = false
+        self.mtpSerializesRectangularAttention = true
+        self.pagedRows = [aheadRow]
+        self.cachedPositionOffsets = parent.cachedPositionOffsets
+        self.hostPositionOffsets = parent.hostPositionOffsets
+        self.aheadWindow = window
     }
 
     /// Called only after the actual producer/borrower step has completed.
@@ -2728,6 +2751,12 @@ extension PagedLayerCache {
             row.absoluteOffset + width <= PagedDirectVectorSDPA.maximumKeys,
             let ahead = row.reserveAhead(count: width)
         else { return nil }
+        let window = AheadWindow(
+            owner: self, serial: row.serial, frontier: row.absoluteOffset, width: width,
+            fence: last.fence)
+        if Self.aheadFastEnabled {
+            return PagedLayerCache(aheadOf: self, aheadRow: ahead, window: window)
+        }
         let view = PagedLayerCache(
             layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
         view.setRetainsChunkForBorrowers(false)
@@ -2737,9 +2766,7 @@ extension PagedLayerCache {
         view.pagedRows = [ahead]
         view.cachedPositionOffsets = cachedPositionOffsets
         view.hostPositionOffsets = hostPositionOffsets
-        view.aheadWindow = AheadWindow(
-            owner: self, serial: row.serial, frontier: row.absoluteOffset, width: width,
-            fence: last.fence)
+        view.aheadWindow = window
         return view
     }
 
@@ -2768,6 +2795,12 @@ extension PagedLayerCache {
             start + width <= PagedDirectVectorSDPA.maximumKeys,
             let ahead = owner.pagedRows[0].reserveAhead(at: start, count: width)
         else { return nil }
+        let window = AheadWindow(
+            owner: owner, serial: parent.ownerSerial, frontier: start, width: width,
+            fence: parent.fence)
+        if Self.aheadFastEnabled {
+            return PagedLayerCache(aheadOf: self, aheadRow: ahead, window: window)
+        }
         let view = PagedLayerCache(
             layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
         view.setRetainsChunkForBorrowers(false)
@@ -2776,9 +2809,7 @@ extension PagedLayerCache {
         // This window's offsets after its own write: the next one's start.
         view.cachedPositionOffsets = cachedPositionOffsets
         view.hostPositionOffsets = hostPositionOffsets
-        view.aheadWindow = AheadWindow(
-            owner: owner, serial: parent.ownerSerial, frontier: start, width: width,
-            fence: parent.fence)
+        view.aheadWindow = window
         return view
     }
 
@@ -2812,6 +2843,48 @@ extension PagedLayerCache {
     /// land on top of the real one, or on a page another layer was given.
     /// Called whether or not the windows will be used.
     package static func finishAheadWindows(_ views: [PagedLayerCache]) -> AheadChain? {
+        if aheadFastEnabled {
+            var firstCache: PagedLayerCache?
+            var lastWindow: AheadWindow?
+            var anyFailed = false
+            for view in views {
+                guard let window = view.aheadWindow, window.isComplete || window.failed else {
+                    continue
+                }
+                if firstCache == nil {
+                    firstCache = view
+                } else if view.pool !== firstCache!.pool
+                    || view.pool.groupKey(forLayer: view.layerIndex)
+                        != firstCache!.pool.groupKey(forLayer: firstCache!.layerIndex)
+                {
+                    precondition(
+                        view.pool.group(view.pool.groupKey(forLayer: view.layerIndex))
+                            === firstCache!.pool.group(
+                                firstCache!.pool.groupKey(forLayer: firstCache!.layerIndex)),
+                        "early windows of one model share one page group")
+                }
+                if window.failed { anyFailed = true }
+                lastWindow = window
+            }
+            guard let first = firstCache, let last = lastWindow else { return nil }
+            let group = first.pool.group(first.pool.groupKey(forLayer: first.layerIndex))
+            let before = group.writeFence
+            let joined: MLXArray
+            if anyFailed {
+                var acc = before
+                for view in views {
+                    guard let window = view.aheadWindow, window.isComplete || window.failed else {
+                        continue
+                    }
+                    acc = maximum(acc, window.fence)
+                }
+                joined = acc
+            } else {
+                joined = maximum(before, last.fence)
+            }
+            group.writeFence = joined
+            return AheadChain(group: group, before: before, joined: joined)
+        }
         let built = views.filter { $0.aheadWindow.map { $0.isComplete || $0.failed } ?? false }
         guard let first = built.first else { return nil }
         let group = first.pool.group(first.pool.groupKey(forLayer: first.layerIndex))
@@ -2839,12 +2912,13 @@ extension PagedLayerCache {
     package func canAdoptAhead(_ view: PagedLayerCache) -> Bool {
         guard let window = view.aheadWindow, window.owner === self, window.isComplete,
             !window.failed, window.indexWindow != nil, pagedRows.count == 1,
-            view.pagedRows.count == 1, window.slots.count == window.width
+            view.pagedRows.count == 1, window.slots.count == window.width,
+            hostPositionOffsets.count == 1, view.hostPositionOffsets.count == 1
         else { return false }
         let row = pagedRows[0]
         return row.serial == window.ownerSerial && row.absoluteOffset == window.frontier
-            && hostPositionOffsets == [Int32(window.frontier)]
-            && view.hostPositionOffsets == [Int32(window.frontier + window.width)]
+            && hostPositionOffsets[0] == Int32(window.frontier)
+            && view.hostPositionOffsets[0] == Int32(window.frontier + window.width)
             && qwen4SerializesRectangularAttention
             && row.matchesAhead(view.pagedRows[0], count: window.width)
     }

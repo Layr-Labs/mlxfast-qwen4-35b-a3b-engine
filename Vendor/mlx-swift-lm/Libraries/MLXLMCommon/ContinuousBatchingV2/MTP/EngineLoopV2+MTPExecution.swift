@@ -21,6 +21,13 @@ package enum CBv2CopiedVerify {
     private static let earlyMixer =
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT", default: "1"] == "1"
+    /// `DARKBLOOM_QWEN4_MTP_DEFER_STEP2_SUBMIT=0` restores submitting draft step 2
+    /// before checking the prefolded width gate (same drafts and verify width).
+    static let deferStep2Submit: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DEFER_STEP2_SUBMIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     @TaskLocal private static var window: ObjectIdentifier?
 
     package static func matches(_ tokens: MLXArray) -> Bool {
@@ -1016,22 +1023,44 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
-                if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
-                    retainNativeWork(
-                        stepEvalTargets,
-                        owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
-                    )
-                    try requireNativeWork()
-                    asyncEval(stepEvalTargets)
-                    try nativeWorkSubmitted()
-                    mtp.recordEarlyDraftSubmission()
-                }
-                assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                // For draft steps past step 0, check the prefolded width gate
+                // before submitting step 2 to the GPU so trimmed rounds never
+                // execute a discarded MTP layer + head GEMV ahead of verify.
+                let deferSubmit = CBv2CopiedVerify.deferStep2Submit && batch == 1 && draftIndex >= 1
+                var narrowedToEarlier = false
+                var stopDrafting = false
+                if deferSubmit,
+                    let narrowed = stateful.narrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth),
+                    narrowed <= draftIndex + 1
+                {
+                    let keep = max(narrowed, 1)
+                    if keep < draftIndex + 1 {
+                        draftSteps.removeLast(draftIndex + 1 - keep)
+                        narrowedToEarlier = true
+                    }
+                    stopDrafting = true
+                }
+                if !narrowedToEarlier {
+                    if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
+                        retainNativeWork(
+                            stepEvalTargets,
+                            owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
+                        )
+                        try requireNativeWork()
+                        asyncEval(stepEvalTargets)
+                        try nativeWorkSubmitted()
+                        mtp.recordEarlyDraftSubmission()
+                    }
+                    assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                }
+                if stopDrafting { break }
+                if !deferSubmit, batch == 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),

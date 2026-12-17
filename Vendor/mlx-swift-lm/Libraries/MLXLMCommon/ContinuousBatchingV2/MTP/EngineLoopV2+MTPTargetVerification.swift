@@ -611,16 +611,14 @@ extension EngineLoopV2 {
                 joined = picked
             } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
                 useParallelArgMax, output.logits.ndim == 3,
-                let picked = CBv2ParallelArgMax.pick(
-                    output.logits.reshaped([
-                        output.logits.dim(0) * output.logits.dim(1), output.logits.dim(2),
-                    ]),
+                let scored = scoreP1Pick(
+                    output.logits,
                     validVocab: deferredTailMask?.limit)
             {
                 let batch = output.logits.dim(0)
                 let width = output.logits.dim(1)
-                scores = picked.tokens.reshaped([batch, width])
-                nonFinite = picked.nonFinite.reshaped([batch, width])
+                scores = scored.tokens.reshaped([batch, width])
+                nonFinite = scored.nonFinite?.reshaped([batch, width])
             } else {
                 let effectiveLogits: MLXArray =
                     if let limit = deferredTailMask?.limit {
@@ -686,6 +684,24 @@ extension EngineLoopV2 {
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs, joined
         )
+    }
+
+
+    /// P1 rectangular greedy pick. The stamp writes `invalidTarget` in the
+    /// pick's own final reduction, so the acceptance packet does not run a
+    /// second kernel over the token and flag arrays. A miss returns the stock
+    /// pair and the existing `invalidatingTargets` pass still runs.
+    private func scoreP1Pick(
+        _ logits: MLXArray, validVocab: Int?
+    ) -> (tokens: MLXArray, nonFinite: MLXArray?)? {
+        let flat = logits.reshaped([logits.dim(0) * logits.dim(1), logits.dim(2)])
+        if let stamped = CBv2ParallelArgMax.pickStamped(flat, validVocab: validVocab) {
+            return (stamped, nil)
+        }
+        guard let picked = CBv2ParallelArgMax.pick(flat, validVocab: validVocab) else {
+            return nil
+        }
+        return (picked.tokens, picked.nonFinite)
     }
 
     /// The logprob gather of ordinary decode (`LogitsPipelineV2.process`

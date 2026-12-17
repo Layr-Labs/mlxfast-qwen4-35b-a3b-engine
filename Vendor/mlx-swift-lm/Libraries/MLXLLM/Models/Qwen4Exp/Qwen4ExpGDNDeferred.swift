@@ -18,6 +18,8 @@
 // GDN parameters at load time (all keep, S = 2...8, both state-load kernels)
 // and any ordinary mismatch keeps the stacked path. Short vector windows
 // also probe a packed alternative against each verified stock launch.
+// The eight-row pair step races a SIMD-shuffle reduction against its
+// stock simd_sum tree (`DARKBLOOM_QWEN4_GDN_PAIR_SHUFFLE=0` keeps stock).
 // Kill: DARKBLOOM_QWEN4_GDN_DEFERRED_STATE=0 (judge sets nothing: default on).
 
 import Foundation
@@ -613,6 +615,73 @@ enum Qwen4ExpGDNDeferred {
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_STEP=0` keeps one step launch a window.
     static let pairEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_STEP")
 
+    /// Kill: `DARKBLOOM_QWEN4_GDN_PAIR_SHUFFLE=0` keeps the stock pair-step
+    /// reduction (one `simd_sum` per value row). Default on: the load-time
+    /// race may still keep stock when the shuffle kernel is slower.
+    static let pairShuffleEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PAIR_SHUFFLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Stock pair source with its two serial reductions replaced by one
+    /// `qwen4_all_sum4` call each. The butterfly is the same as `simd_sum`,
+    /// so the outputs match. Nil (race stays off) unless each tree appears
+    /// once. Threadgroup stays the stock 8,256 bytes. When lane sums already
+    /// rewrote the pair source, that text is the baseline and this still
+    /// only replaces a tree that is present once.
+    private static func pairShuffleSource() -> String? {
+        guard pairShuffleEnabled, let source = Qwen4ExpGDNPackedWindow.pairSource()
+        else { return nil }
+        // Live Metal text from pairSource() is indented two spaces.
+        let kvSerial = [
+            "  for (int r = 0; r < RPS; ++r) {",
+            "    kv_mem[r] = simd_sum(kv_mem[r]);",
+            "  }",
+            "",
+        ].joined(separator: "\n")
+        let kvFast = "  qwen4_all_sum4(kv_mem, lane);\n"
+        let outSerial = [
+            "  V result;",
+            "  for (int r = 0; r < RPS; ++r) {",
+            "    result[r] = static_cast<T>(simd_sum(out[r]));",
+            "  }",
+            "  if (lane == 0) ty[s * NSG + sg] = result;",
+            "",
+        ].joined(separator: "\n")
+        let outFast = [
+            "  qwen4_all_sum4(out, lane);",
+            "  if (lane < 4u) {",
+            "    reinterpret_cast<threadgroup T*>(ty)[(s * NSG + sg) * 4 + lane] =",
+            "        static_cast<T>(out[lane]);",
+            "  }",
+            "",
+        ].joined(separator: "\n")
+        // Lane sums already share the kv butterfly and store lane r < 4.
+        // The remaining serial tree is the output norm reduction.
+        let outLaned = [
+            "  {",
+            "  const float mine = qwen4_lane_sum<4>(out, lane);",
+            "  if (lane < 4u) {",
+            "    reinterpret_cast<threadgroup T*>(ty)[(s * NSG + sg) * 4 + lane] = static_cast<T>(mine);",
+            "  }",
+            "}",
+            "",
+        ].joined(separator: "\n")
+        if source.components(separatedBy: kvSerial).count == 2,
+            source.components(separatedBy: outSerial).count == 2
+        {
+            return source.replacingOccurrences(of: kvSerial, with: kvFast)
+                .replacingOccurrences(of: outSerial, with: outFast)
+        }
+        if source.components(separatedBy: "qwen4_all_sum4(kv_mem, lane);").count == 2,
+            source.components(separatedBy: outLaned).count == 2
+        {
+            return source.replacingOccurrences(of: outLaned, with: outFast)
+        }
+        return nil
+    }
+
     struct PairStep {
         /// [1, 8, HV, 128]: both windows' gated outputs, contiguous.
         let normed: MLXArray
@@ -620,10 +689,12 @@ enum Qwen4ExpGDNDeferred {
         let second: Step
     }
 
-    private static let pairKernel: MLXFast.MLXFastKernel? = {
-        guard let source = Qwen4ExpGDNPackedWindow.pairSource() else { return nil }
+    private static func makePairKernel(
+        _ name: String, _ source: String?
+    ) -> MLXFast.MLXFastKernel? {
+        guard let source else { return nil }
         return MLXFast.metalKernel(
-            name: "qwen4_gdn_window_step_deferred_pair",
+            name: name,
             inputNames: [
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
@@ -631,11 +702,22 @@ enum Qwen4ExpGDNDeferred {
             outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
             source: source, header: Qwen4ExpGDNPackedWindow.header,
             ensureRowContiguous: false)
-    }()
+    }
+
+    private static let pairKernel = makePairKernel(
+        "qwen4_gdn_window_step_deferred_pair", Qwen4ExpGDNPackedWindow.pairSource())
+    private static let pairShuffleKernel = makePairKernel(
+        "qwen4_gdn_window_step_deferred_pair_shuffle", pairShuffleSource())
 
     /// Eight rows as two four-row windows: only `state_final` (after step 8)
     /// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
     /// skipped from eager roots (`deferFinalSSM = true`).
+    /// True only after the shuffle kernel matched the stock pair launch and
+    /// won its unpinned race. A miss keeps `pairKernel`.
+    private static let pairShuffleLock = NSLock()
+    nonisolated(unsafe) private static var pairShuffleSelected = false
+    static var pairShuffleVerified: Bool { pairShuffleLock.withLock { pairShuffleSelected } }
+
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
         convState: MLXArray, ssm: MLXArray
@@ -645,7 +727,8 @@ enum Qwen4ExpGDNDeferred {
         let channels = gdn.convDim
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        guard pairEnabled, let kernel = pairKernel,
+        let kernel = pairShuffleVerified ? (pairShuffleKernel ?? pairKernel) : pairKernel
+        guard pairEnabled, let kernel,
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
             qkv.shape == [1, 8, channels],
             convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
@@ -744,9 +827,71 @@ enum Qwen4ExpGDNDeferred {
                     }
                 }
                 guard bitEqual(expected, actual) else { return false }
+                if i == 0 {
+                    preferPairShuffle(
+                        gdn, qkv: qkv, z: z, a: a, b: b, conv: conv, state: state, qScale: qScale)
+                }
             }
             return true
         }) ?? false
+    }
+
+    /// The shuffle pair kernel against the stock pair kernel on the same
+    /// eight-row projection. A uint16/uint32 miss, a throw, or no GPU leaves
+    /// the stock kernel selected. The label is not pinned.
+    private static func preferPairShuffle(
+        _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray,
+        b: MLXArray, conv: MLXArray, state: MLXArray, qScale: MLXArray
+    ) {
+        guard pairShuffleEnabled, let shuffle = pairShuffleKernel, let stock = pairKernel,
+            Device.defaultDevice().deviceType == .gpu
+        else {
+            pairShuffleLock.withLock { pairShuffleSelected = false }
+            return
+        }
+        let hv = gdn.numVHeads
+        let hk = gdn.numKHeads
+        let channels = gdn.convDim
+        let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+        let won = (try? withError { error -> Bool in
+            func launch(_ kernel: MLXFast.MLXFastKernel, _ i: Int) -> [MLXArray] {
+                let prepared = cachedStepLaunch(
+                    for: StepLaunchKey(
+                        kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
+                        channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: i)
+                ) {
+                    kernel.prepare(
+                        template: [
+                            ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
+                            ("C", channels), ("S", 8), ("RPS", rps),
+                        ],
+                        grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+                        outputShapes: [
+                            [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                            [1, 8, 3, hv, 128], [1, 8, hv, 2],
+                        ],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+                }
+                return prepared([
+                    qkv, z, a, b, conv, gdn.conv1d.weight, state, gdn.aLog, gdn.dtBias,
+                    qScale.reshaped([1]), gdn.norm.weight,
+                    ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+                ])
+            }
+            let expected = launch(stock, 0)
+            let actual = launch(shuffle, 0)
+            try error.check()
+            guard bitEqual(expected, actual) else { return false }
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "GDN pair step shuffle vs simd_sum", outputs: 5
+            ) { alternative, i in
+                let kernel = alternative ? shuffle : stock
+                let outputs = launch(kernel, i + 1)
+                try error.check()
+                return outputs
+            }
+        }) ?? false
+        pairShuffleLock.withLock { pairShuffleSelected = won }
     }
 
     // MARK: staging
@@ -1056,6 +1201,7 @@ extension Qwen4ExpTextModel {
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
             + "pair=\(Qwen4ExpGDNDeferred.pairVerified), "
+            + "pairShuffle=\(Qwen4ExpGDNDeferred.pairShuffleVerified), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
@@ -1075,12 +1221,22 @@ extension Qwen35GatedDeltaNet {
             first.dtype == .bfloat16, second.dtype == first.dtype,
             let launch = Qwen4ExpVerifyTile8.window?.pairedInput
         else { return nil }
-        // With the two-input launch this join only names the call. It is
-        // never evaluated.
-        let joined = concatenated([first, second], axis: 1)
+        let split = Qwen4ExpVerifyTile8.window?.pairedInputSplit
+        let canSkipConcat =
+            Qwen4ExpVerifyTile8.gdnZeroCopyPairedEnabled && split != nil
+            && prepareFusedInputProjection()
+            && (inProjQKV as? QuantizedLinear).map {
+                $0.bits == 8 && $0.groupSize == 64 && $0.globalScale == nil
+            } == true
+        // With the two-input launch, skip building concatenated([first, second])
+        // altogether; PairTicket matches the placeholder pointer and reads the
+        // two window buffers directly via two pointers.
+        let joined =
+            canSkipConcat
+            ? Qwen4ExpVerifyTile8.pairInputPlaceholder
+            : concatenated([first, second], axis: 1)
         let ticket = Qwen4ExpVerifyTile8.PairTicket(
-            joined, launch, split: Qwen4ExpVerifyTile8.window?.pairedInputSplit,
-            parts: (first, second))
+            joined, launch, split: split, parts: (first, second))
         let p = Qwen4ExpVerifyTile8.$pair.withValue(ticket) {
             projectInputs(joined, B: 1, S: 8)
         }

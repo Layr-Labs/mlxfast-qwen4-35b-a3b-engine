@@ -123,6 +123,14 @@ enum Qwen4ExpParallelQSA {
             ("T", dtype), ("BK", 64),
             ("COMPACT_KV", compactKV), ("STRIDED_KV", false),
         ]
+        if tuned == nil, pipelinedScores, pipelinedValues, compactKV, partitions == 32, gqa == 8,
+            let compact = Qwen4ExpDecodePV.attendCompact(
+                inputs: inputs, queryTokens: queryTokens, dtype: dtype, outputShape: outputShape,
+                gqa: gqa)
+        {
+            Qwen4ExpParallelQSAInvocation.record(width: queryTokens, partitions: partitions)
+            return compact
+        }
         // `Qwen4ExpDecodePV.scoresSource`: the same scores, pipelined.
         let bank =
             pipelinedScores && compactKV

@@ -13,6 +13,8 @@ struct Qwen4ExpExpertFront {
     )
     enum Method: String {
         case folded, separate, deduplicated, words, shuffled
+        case rows1R2 = "rows1-r2"
+        case rows1R4 = "rows1-r4"
         case foldedLanes = "folded-lanes"
         case separateLanes = "separate-lanes"
         case foldedLanesSums = "folded-lanes-sums"
@@ -30,6 +32,7 @@ struct Qwen4ExpExpertFront {
     private struct Choices {
         let stream = StreamOrDevice.default
         var methods = [Int: Method]()
+        var singles = [ObjectIdentifier: SingleChoice]()
 
         subscript(width: Int) -> Method? {
             stream == .default ? methods[width] : nil
@@ -63,10 +66,21 @@ struct Qwen4ExpExpertFront {
         guard eligible(x), Self.standardFront else { return .folded }
         let width = x.dim(1)
         if width == 1 {
-            guard let plan = Self.lock.withLock({ Self.assistant }),
-                plan.bank === routed.weight, plan.stream == .default, Self.standardAssistant
-            else { return .folded }
-            return .separate
+            guard Self.standardAssistant else { return .folded }
+            let plan = Self.lock.withLock { () -> SingleChoice? in
+                if let draft = Self.assistant, draft.bank === routed.weight { return draft }
+                return Self.selected.singles[ObjectIdentifier(routed.weight)]
+            }
+            guard let plan, plan.bank === routed.weight, plan.stream == .default else {
+                return .folded
+            }
+            if plan.method != .separate {
+                guard Self.rows1Enabled, Qwen4ExpMoEDecodeFolds.windowRowsAdjacentOverride == nil,
+                    Qwen4ExpMoEDecodeFolds.routerFoldOverride == nil,
+                    Qwen4ExpMoEDecodeFolds.routedOverride == nil
+                else { return .folded }
+            }
+            return plan.method
         }
         return Self.lock.withLock { Self.selected[width] ?? .folded }
     }
@@ -85,6 +99,9 @@ struct Qwen4ExpExpertFront {
                     indices: route.ids, topK: 8, rowsAdjacent: adjacent)
             else { return nil }
             return (out.swiglu, out.gateLogit, out.routed, route.ids, route.scores)
+        case .rows1R2, .rows1R4:
+            guard eligible(input), input.dim(1) == 1 else { return nil }
+            return rows1Products(input, tall: method == .rows1R4)
         case .words, .shuffled:
             guard eligible(input) else { return nil }
             return wordProducts(input, shuffle: method == .shuffled)
@@ -139,15 +156,43 @@ struct Qwen4ExpExpertFront {
         }
         FileHandle.standardError.write(
             Data("[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n".utf8))
+
+        if rows1Enabled {
+            let one = raceRows1(banks, incumbent: .folded, scope: "target")
+            if one != .folded {
+                choices.singles = singleChoices(layers, method: one)
+            }
+            let name = choices.singles.isEmpty ? "folded" : one.rawValue
+            let message = "[qwen4-expert-front] target rows=1 selected \(name)\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
     }
 
-    // Keep the one-row choice local to the checked assistant. A target layer
-    // has the same geometry, but a different bank. Hold no model parameters.
-    private struct AssistantChoice {
+    // One-row plans are stream- and model-local. Never lend the target race
+    // to the assistant or retain a checkpoint's weights after unload.
+    private struct SingleChoice {
         weak var bank: MLXArray?
         let stream: StreamOrDevice
+        var method: Method = .separate
     }
-    nonisolated(unsafe) private static var assistant: AssistantChoice?
+    nonisolated(unsafe) private static var assistant: SingleChoice?
+
+    private static func singleChoices(_ layers: [Qwen4ExpDecoderLayer], method: Method)
+        -> [ObjectIdentifier: SingleChoice]
+    {
+        (try? withError { error -> [ObjectIdentifier: SingleChoice] in
+            var result = [ObjectIdentifier: SingleChoice]()
+            let ids = MLXArray.zeros([1, 8], dtype: .uint32)
+            for layer in layers {
+                guard let bank = layer.mlp.switchMLP.qwen4DecodeBanks(ids)?.gateUp.weight
+                else { continue }
+                result[ObjectIdentifier(bank)] = SingleChoice(
+                    bank: bank, stream: .default, method: method)
+            }
+            try error.check()
+            return result
+        }) ?? [:]
+    }
 
     // Avoid tuning or applying a choice under temporary layout overrides.
     private static var standardAssistant: Bool {
@@ -174,14 +219,22 @@ struct Qwen4ExpExpertFront {
             Folds.routedOverride ?? Folds.routedEnabled,
             !Qwen4ExpAffineQMV.multirowExpertOrder
         else { return }
-        let plan = try? withError { _ in try selectAssistant(layers[0].mlp) }
+        let block = layers[0].mlp
+        var plan = try? withError { _ in try selectAssistant(block) }
+        if rows1Enabled {
+            let incumbent: Method = plan?.method ?? .folded
+            let one = raceRows1([block, block, block], incumbent: incumbent, scope: "assistant")
+            if one != incumbent, let winner = singleChoices(layers, method: one).values.first {
+                plan = winner
+            }
+        }
         lock.withLock { assistant = plan }
-        let result = plan == nil ? "folded" : "separate"
+        let result = plan?.method.rawValue ?? "folded"
         let message = "[qwen4-expert-front] assistant rows=1 selected \(result)\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 
-    private static func selectAssistant(_ block: Qwen35SparseMoeBlock) throws -> AssistantChoice? {
+    private static func selectAssistant(_ block: Qwen35SparseMoeBlock) throws -> SingleChoice? {
         typealias Folds = Qwen4ExpMoEDecodeFolds
         typealias Run = ([MLXArray]) -> [MLXArray]
         guard block.numExperts == 256, block.topK == 8, block.normTopkProb,
@@ -252,7 +305,112 @@ struct Qwen4ExpExpertFront {
         ) { useCandidate, i in
             (useCandidate ? separate : folded)([inputs[i]])
         }
-        return wins ? AssistantChoice(bank: banks.gateUp.weight, stream: .default) : nil
+        return wins ? SingleChoice(bank: banks.gateUp.weight, stream: .default) : nil
+    }
+
+    // Only the one-row path. The target samples three banks. The assistant
+    // samples its own bank with three different inputs and its own incumbent.
+    private static func raceRows1(
+        _ blocks: [Qwen35SparseMoeBlock], incumbent: Method, scope: String
+    ) -> Method {
+        typealias Folds = Qwen4ExpMoEDecodeFolds
+        guard rows1Enabled, blocks.count == 3, standardFront, standardAssistant,
+            Qwen4ExpAffineQMV.isEnabled(), Qwen4ExpAffineQMV.frontSplitEnabled,
+            !Qwen4ExpAffineQMV.frontPairedEnabled,
+            Folds.windowRowsAdjacentOverride == nil, Folds.routerFoldOverride == nil,
+            Folds.routedOverride == nil
+        else { return incumbent }
+
+        // matches checks shape and dtype, views BF16 as uint16 and compares
+        // the complete uint32 ids. Check before the tail can hide a difference.
+        func bitEqual(_ reference: [MLXArray], _ result: [MLXArray]) throws -> Bool {
+            guard reference.count == 5, result.count == 5 else { return false }
+            return try matches(reference, result)
+        }
+        let winner = try? withError { error -> Method in
+            var probes = [Probe]()
+            for (i, block) in blocks.enumerated() {
+                let x = MLXRandom.normal(
+                    [1, 1, 2048], key: MLXRandom.key(UInt64(0x4652_3100 + i))
+                ).asType(.bfloat16)
+                guard block.numExperts == 256, block.topK == 8, block.normTopkProb,
+                    let g = Folds.qmvPacking(block.sharedExpert.gateProj, rows: 1),
+                    let u = Folds.qmvPacking(block.sharedExpert.upProj, rows: 1),
+                    let l = Folds.qmvPacking(block.sharedExpertGate, rows: 1),
+                    let banks = block.switchMLP.qwen4DecodeBanks(
+                        MLXArray.zeros([1, 8], dtype: .uint32)),
+                    let logits = Qwen4ExpRouterGEMV.apply(block.gate, x)
+                else { return incumbent }
+                let p = Self(
+                    gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: logits,
+                    adjacent: Folds.moeRowsAdjacent(multirow: false))
+                guard p.eligible(x) else { return incumbent }
+                let ref = p.outputs(.folded, x)
+                try error.check()
+                guard ref.count == 5 else { return incumbent }
+                try checkedEval(ref)
+                probes.append((p, x, ref))
+            }
+            // Exact and BF16-rounded ties, then ranks spanning experts 0 and 255.
+            let first = probes[0]
+            for bump: Float in [0, 0.001] {
+                var tie = [Float](repeating: 0, count: 256)
+                tie[0] = bump
+                let p = first.problem.withLogits(MLXArray(tie).reshaped(1, 1, 256).asType(.bfloat16))
+                probes.append((p, first.x, p.outputs(.folded, first.x)))
+            }
+            probes.append(try overlapProbe(first, rows: 1))
+            try error.check()
+
+            func checked(_ method: Method) throws -> [Run]? {
+                // Check raw launches as well as warmed router + front traces.
+                for p in probes {
+                    let result = p.problem.outputs(method, p.x)
+                    try error.check()
+                    guard try bitEqual(p.reference, result) else { return nil }
+                }
+                var runners = [Run]()
+                for i in 0 ..< 3 {
+                    let p = probes[i]
+                    let block = blocks[i]
+                    let problem = p.problem
+                    let body: Run = { args in
+                        guard let logits = Qwen4ExpRouterGEMV.apply(block.gate, args[0])
+                        else { return [] }
+                        return problem.withLogits(logits).outputs(method, args[0])
+                    }
+                    let run: Run = Qwen4ExpCompiledMoE.isEnabled
+                        ? compile(inputs: [], outputs: [], body) : body
+                    for _ in 0 ..< 2 {
+                        let out = run([p.x])
+                        try error.check()
+                        guard try bitEqual(p.reference, out) else { return nil }
+                    }
+                    runners.append(run)
+                }
+                return runners
+            }
+
+            guard let baseline = try checked(incumbent),
+                let two = try checked(.rows1R2), let four = try checked(.rows1R4)
+            else { return incumbent }
+            func faster(_ name: String, _ a: [Run], _ b: [Run]) throws -> Bool {
+                let win = try Qwen4ExpKernelChoice.preferAlternative(
+                    "expert front \(scope) \(name) rows=1", outputs: 5,
+                    timeGraphConstruction: !Qwen4ExpCompiledMoE.isEnabled,
+                    trials: 24, cutoff: 0.985
+                ) { useCandidate, i in
+                    (useCandidate ? a[i] : b[i])([probes[i].x])
+                }
+                try error.check()
+                return win
+            }
+            let tall = try faster("R4 vs R2", four, two)
+            let candidate: Method = tall ? .rows1R4 : .rows1R2
+            let name = "\(candidate.rawValue) vs \(incumbent.rawValue)"
+            return try faster(name, tall ? four : two, baseline) ? candidate : incumbent
+        }
+        return winner ?? incumbent
     }
 
     private static func select(_ blocks: [Qwen35SparseMoeBlock], rows: Int) throws -> Method {
