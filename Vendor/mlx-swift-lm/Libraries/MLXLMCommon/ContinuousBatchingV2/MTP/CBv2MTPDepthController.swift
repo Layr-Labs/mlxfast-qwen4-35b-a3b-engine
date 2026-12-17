@@ -1209,6 +1209,19 @@ struct CBv2MTPFixedDepthGate {
     static let relaxation = 1.0 / 16
     /// Cost of one more draft step and verify row, relative to a depth-1 round.
     static let stepCost = 0.19
+    /// Measured rounds of one, two and three drafts on the M5 Max, relative to
+    /// one draft: the second costs less than `stepCost` says and the third
+    /// about as much. Deeper rounds keep the line above. Kill:
+    /// `DARKBLOOM_CBV2_MTP_MEASURED_DEPTH_COSTS=0`.
+    static let measuredCosts: [Double] = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_MEASURED_DEPTH_COSTS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["0", "false", "no", "off"].contains(raw ?? "") ? [] : [1.0, 1.110, 1.337]
+    }()
+    static func relativeCost(_ depth: Int) -> Double {
+        depth <= measuredCosts.count
+            ? measuredCosts[depth - 1] : (1.0 + Self.stepCost * Double(depth - 1))
+    }
     static let maximumDepth = 7
 
     private(set) var probabilities = [Double](repeating: prior, count: maximumDepth)
@@ -1236,7 +1249,7 @@ struct CBv2MTPFixedDepthGate {
         for depth in 1 ... limit {
             reach *= probabilities[depth - 1]
             expected += reach
-            let value = expected / (1.0 + Self.stepCost * Double(depth - 1))
+            let value = expected / Self.relativeCost(depth)
             if value >= bestValue {
                 best = depth
                 bestValue = value

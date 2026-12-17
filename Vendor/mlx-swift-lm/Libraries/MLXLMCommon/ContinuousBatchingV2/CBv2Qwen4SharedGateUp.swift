@@ -37,7 +37,7 @@ package enum CBv2Qwen4SharedGateUp {
     /// `x` `[M, K]`, two 8-bit banks `[N, K / 4]`; `[M, N]`.
     package static func launch(
         x: MLXArray, gate: Bank, up: Bank, groupSize: Int, partitions: Int, tileRows: Int
-    ) -> MLXArray {
+    ) -> MLXArray? {
         let (m, k) = (x.dim(0), x.dim(1))
         let n = gate.weight.dim(0)
         precondition(n % 16 == 0 && k % (64 * partitions) == 0 && tileRows % 16 == 0)
@@ -49,7 +49,7 @@ package enum CBv2Qwen4SharedGateUp {
             ],
             grid: (n / 16 * 32 * partitions, (m + tileRows - 1) / tileRows, 1),
             threadGroup: (32 * partitions, 1, 1),
-            outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
+            outputShapes: [[m, n]], outputDTypes: [x.dtype]).first
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -143,11 +143,10 @@ package enum CBv2Qwen4SharedGateUp {
                 frag_t A;
                 STEEL_PRAGMA_UNROLL
                 for (short h = 0; h < 2; h++) {
-                  const vec<T, 4> a =
-                      *(const device vec<T, 4>*)(xp[i][h] + g * 64 + kk * 16);
+                  // A row-contiguous slice can start at any BF16 element.
                   STEEL_PRAGMA_UNROLL
                   for (short c = 0; c < 4; c++) {
-                    A[h * 4 + c] = a[c];
+                    A[h * 4 + c] = xp[i][h][g * 64 + kk * 16 + c];
                   }
                 }
                 BaseNAXFrag::mma(

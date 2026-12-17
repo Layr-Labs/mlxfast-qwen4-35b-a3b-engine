@@ -138,6 +138,8 @@ final class CBv2MTPRoundInFlight {
         let lastHidden: MLXArray
         /// `[B, 1 + k]` int32: the target's token after each verify column.
         var targetTokens: MLXArray
+        /// Optional device-only preparation, consumed by the drafter after submission.
+        var prefoldSelection: CBv2MTPPrefoldSelection? = nil
         /// Raw target window retained only when a row has a grammar. Its
         /// committed prefix is sampled with the ordinary sampler at finalize.
         var constraintLogits: MLXArray? = nil

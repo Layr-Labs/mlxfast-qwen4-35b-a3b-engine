@@ -5,6 +5,18 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// Runs a load-time comparison; a launch error counts as a difference.
+func qwen4PromptLaunchMatches(_ name: String, _ compare: () throws -> Int) -> Bool {
+    let differing = (try? withError { error -> Int in
+        let count = try compare()
+        try error.check()
+        return count
+    }) ?? -1
+    FileHandle.standardError.write(
+        Data("[\(name)] load-time self-check: \(differing < 0 ? "launch failed" : "\(differing) differ")\n".utf8))
+    return differing == 0
+}
+
 /// The hyper-connection up-mix (`qwen4_hc_upmix` and its act / grouped forms)
 /// with the four stream gates evaluated side by side.
 ///

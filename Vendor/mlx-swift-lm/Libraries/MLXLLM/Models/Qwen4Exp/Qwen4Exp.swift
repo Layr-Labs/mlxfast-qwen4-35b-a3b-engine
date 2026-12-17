@@ -3408,6 +3408,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -3433,7 +3434,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+        Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            CBv2ParallelArgMax.prepareGreedyWindows()
+        }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0"
@@ -3443,6 +3448,20 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+        // GDN prompt windows: the gated output norm in one launch.
+        if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn,
+            gdn.qkNormalization == .qwen4L2, case .sigmoid = gdn.norm.gateActivation
+        {
+            Qwen4ExpGDNGatedNorm.preCheckPrompt(
+                weight: gdn.norm.weight, eps: gdn.norm.eps, valueHeads: gdn.numVHeads)
+        }
+        // QSA prompt blocks: the causal mask in the softmax launch.
+        if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn,
+            attention.headDim == 256
+        {
+            CBv2Qwen4CausalSoftmax.preCheck(
+                heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+        }
     }
 
     func prepareRouterGEMVSelfChecks() {
