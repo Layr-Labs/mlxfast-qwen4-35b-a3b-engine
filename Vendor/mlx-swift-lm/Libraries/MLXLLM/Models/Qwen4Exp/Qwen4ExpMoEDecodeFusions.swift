@@ -385,6 +385,11 @@ enum Qwen4ExpQSAProjectionFold {
             }
             packed.append(p)
         }
+        if tile, !rowsAdjacent, rows == 2, packed.count == 4,
+            let fast = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows)
+        {
+            return fast
+        }
         return Qwen4ExpAffineQMV.tryMulti(
             x: x, projections: packed,
             rowsAdjacent: Qwen4ExpMoEDecodeFolds.rowsAdjacent(multirow: rowsAdjacent),
@@ -399,6 +404,9 @@ enum Qwen4ExpQSAProjectionFold {
         for linear in linears {
             guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: 2) else { return (0, 0) }
             packed.append(p)
+        }
+        if packed.count == 4 {
+            _ = Qwen4ExpVerifyFold8.preCheckPacked(packed, widths: [2])
         }
         return Qwen4ExpAffineQMV.preCheckFoldTiles(projections: packed)
     }

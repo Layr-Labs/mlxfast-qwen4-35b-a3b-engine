@@ -2201,7 +2201,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
         if let leading = Self.draftListLeadingRows {
-            for token in tokens where token >= leading && token < lastTier {
+            let listLimit = Self.draftListHighEnabled ? Self.qwen4ControlTokenStart : lastTier
+            for token in tokens where token >= leading && token < listLimit {
                 if state.draftListIDs.insert(token).inserted {
                     state.draftListStale = true
                     state.draftListVersion &+= 1
@@ -2788,6 +2789,34 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 Qwen4ExpDraftDepthList.record(depth: depth, leading: rows, rescoredStep: token != nil)
                 return (token ?? Self.draftPick(row), captureConfidence ? Self.draftConfidence(row) : nil)
             }
+        } else if Self.draftListHighEnabled, Self.draftVocabularyOverride == nil,
+            Self.isMoETarget(modelType: target.configuration.modelType),
+            chained || draftsEveryStepFromPrefix
+        {
+            // Recent ordinary token in [151,680, 248,044): keep the compact
+            // draft list whenever it fits, else fall back to the 4-bit 248,044-
+            // row bank (272.5 MiB) instead of the 6-bit full head (394.1 MiB).
+            let highRows = Self.qwen4ControlTokenStart
+            if let state = requestState,
+                let proposal = draftListProposal(
+                    state, hidden: hidden, prefixRows: highRows,
+                    captureConfidence: captureConfidence, depth: depth)
+            {
+                return proposal
+            }
+            if let logits = leadingRowLogits(hidden: hidden, rows: highRows) {
+                let row = logits[0..., -1, 0...]
+                let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+                let token =
+                    k != 0
+                    ? rescoredDraft(hidden: hidden, row: row, columns: nil, k: k, leading: highRows)
+                    : nil
+                Qwen4ExpDraftDepthList.record(
+                    depth: depth, leading: highRows, rescoredStep: token != nil)
+                return (
+                    token ?? Self.draftPick(row), captureConfidence ? Self.draftConfidence(row) : nil
+                )
+            }
         }
         let row = headLogits(hidden)[0..., -1, 0...]
         return (Self.draftPick(row), captureConfidence ? Self.draftConfidence(row) : nil)
@@ -3012,12 +3041,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         defer { draftHeadLock.unlock() }
         if let made = draftHeadStorage.rows { return made }
         if draftHeadStorage.refused { return nil }
-        let made = Self.makeDraftHeadRows(
-            head, rows: Self.qwen4MoEDraftVocabularyTiers.last!, bits: bits)
+        let requestedRows =
+            Self.draftListHighEnabled
+            ? Self.qwen4ControlTokenStart : Self.qwen4MoEDraftVocabularyTiers.last!
+        let made = Self.makeDraftHeadRows(head, rows: requestedRows, bits: bits)
         draftHeadStorage.rows = made
         draftHeadStorage.refused = made == nil
         return made
     }
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST_HIGH=0` limits the 4-bit draft head and
+    /// compact draft list to 151,680 rows (falling back to the 6-bit full head
+    /// on recent ordinary tokens in `[151_680, 248_044)`).
+    static let draftListHighEnabled = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DRAFT_LIST_HIGH")
+
+    /// `DARKBLOOM_QWEN4_MTP_LIST_CAP_PER_DEPTH=0` applies the 128-ID draft-list
+    /// cap before filtering against each depth's `leading` rows.
+    static let draftListCapPerDepthEnabled = enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_LIST_CAP_PER_DEPTH")
 
     private static let draftListDefaultRows = 49_152
 
@@ -3068,7 +3109,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             Qwen4ExpDraftDepthList.leading(depth: depth, default: leadingDefault), low.rows)
         // Text that keeps committing new ids past the leading rows (other
         // scripts) drafts from the whole prefix again.
-        guard state.draftListIDs.count <= Self.draftListMaximumIDs else { return nil }
+        if !Self.draftListCapPerDepthEnabled {
+            guard state.draftListIDs.count <= Self.draftListMaximumIDs else { return nil }
+        }
         let list = state.draftListCaches[leading] ?? {
             let made = Qwen4ExpDraftListCache()
             state.draftListCaches[leading] = made
@@ -3076,6 +3119,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }()
         if list.version != state.draftListVersion {
             var ids = state.draftListIDs.filter { $0 >= leading && $0 < low.rows }.sorted()
+            if Self.draftListCapPerDepthEnabled, ids.count > Self.draftListMaximumIDs {
+                list.exceededCap = true
+                list.rows = nil
+                list.columns = nil
+                list.distinctColumns = 0
+                list.version = state.draftListVersion
+                return nil
+            }
+            list.exceededCap = false
             list.distinctColumns = leading + ids.count
             // Whole 64-row blocks: the last id repeats (a later column with
             // the same logit never wins the first-index argmax).
@@ -3096,6 +3148,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             list.version = state.draftListVersion
         }
+        guard !list.exceededCap else { return nil }
         let padded = list.rows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
         let k = Qwen4ExpDraftDepthList.rescores(depth: depth)

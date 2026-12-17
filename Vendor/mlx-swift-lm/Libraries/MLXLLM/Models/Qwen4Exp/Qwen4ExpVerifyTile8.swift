@@ -23,6 +23,13 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// Issue all row weight/factor loads before unpacking (`DARKBLOOM_QWEN4_VERIFY_TILE8_RF=0` restores interleaved loads).
+    private static let readsFirstEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_RF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     // Only the representative banks already visited by prepareTileSelfChecks.
     // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
     final class Probes: @unchecked Sendable {
@@ -484,11 +491,49 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         """
 
     private static let kernel = laneSummed(
-        use: "v8", name: "qwen4_verify_q8_packed_load", source: source, rows: "2",
+        use: "v8", name: "qwen4_verify_q8_packed_load",
+        source: readsFirstEnabled ? readsFirstSource : source, rows: "2",
         store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
         laneStore: """
             if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
             """)
+
+    private static let readsFirstSource = source.replacingOccurrences(
+        of: """
+                  half4 lo[2], hi[2];
+                  float s[2], b[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+                    lo[r] = half4(as_type<uchar4>(p.x));
+                    hi[r] = half4(as_type<uchar4>(p.y));
+                    s[r] = float(scales[gi]);
+                    b[r] = float(biases[gi]);
+                  }
+        """,
+        with: """
+                  uint2 pw[2];
+                  T sc_raw[2], bs_raw[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    sc_raw[r] = scales[gi];
+                    bs_raw[r] = biases[gi];
+                  }
+                  half4 lo[2], hi[2];
+                  float s[2], b[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    lo[r] = half4(as_type<uchar4>(pw[r].x));
+                    hi[r] = half4(as_type<uchar4>(pw[r].y));
+                    s[r] = float(sc_raw[r]);
+                    b[r] = float(bs_raw[r]);
+                  }
+        """)
 
     /// The launch with its `TC x rows` closing sums taken by
     /// `Qwen4ExpLaneSums` (`DARKBLOOM_QWEN4_LANE_SUMS`): lane i < TC x rows

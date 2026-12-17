@@ -165,56 +165,245 @@ enum Qwen4ExpPLEGroupedGather {
 
 extension Qwen4ExpPLEShardGather {
     /// Copies resident shards into `Qwen4ExpPLEGroupedGather.maxGroups` contiguous
-    /// groups one group at a time and updates each shard module to hold zero-copy
-    /// views into its group.
+    /// groups one field at a time (`scales`, `biases`, `weight`), verifies each
+    /// merged buffer and zero-copy slice alias before replacing the shard module's
+    /// parameter, and clears replaced buffers out of MLX's cache and Metal
+    /// residency sets before allocating the next chunk.
     func consolidate(_ shards: [Embedding]) -> [(
         weight: MLXArray, scales: MLXArray, biases: MLXArray
     )]? {
-        guard shards.count == shardOffsets.count - 1, !shards.isEmpty else { return nil }
+        guard shards.count == shardOffsets.count - 1, !shards.isEmpty, headEmbedDim > 0 else {
+            return nil
+        }
         var quantized: [QuantizedEmbedding] = []
         quantized.reserveCapacity(shards.count)
+        var totalSourceBytes = 0
         for (index, shard) in shards.enumerated() {
             guard let q = shard as? QuantizedEmbedding, q.mode == .affine,
                 q.globalScale == nil, let biases = q.biases,
+                q.bits == 4, q.groupSize > 0, q.groupSize % 8 == 0,
                 q.weight.ndim == 2, q.scales.ndim == 2, biases.shape == q.scales.shape,
-                q.weight.dtype == .uint32, q.scales.dtype == biases.dtype,
+                q.weight.dtype == .uint32, q.scales.dtype == .bfloat16,
+                biases.dtype == .bfloat16,
+                q.weight.dim(0) > 0, q.weight.dim(1) > 0, q.scales.dim(1) > 0,
                 q.weight.dim(0) == shardOffsets[index + 1] - shardOffsets[index],
-                q.scales.dim(0) == q.weight.dim(0)
+                q.scales.dim(0) == q.weight.dim(0),
+                q.weight.dim(1) * 32 == headEmbedDim * q.bits,
+                q.scales.dim(1) * q.groupSize == headEmbedDim,
+                q.weight.size >= Self.minimumBoundElements,
+                q.scales.size >= Self.minimumBoundElements,
+                Self.isRowContiguous(q.weight), Self.isRowContiguous(q.scales),
+                Self.isRowContiguous(biases)
             else { return nil }
             if let first = quantized.first {
-                guard q.bits == first.bits, q.groupSize == first.groupSize,
+                guard q.groupSize == first.groupSize,
                     q.weight.dim(1) == first.weight.dim(1),
-                    q.scales.dim(1) == first.scales.dim(1),
-                    q.scales.dtype == first.scales.dtype
+                    q.scales.dim(1) == first.scales.dim(1)
                 else { return nil }
             }
+            totalSourceBytes += q.weight.nbytes + q.scales.nbytes + biases.nbytes
             quantized.append(q)
         }
-        var groups: [(weight: MLXArray, scales: MLXArray, biases: MLXArray)] = []
-        for range in Qwen4ExpPLEGroupedGather.partition(
+        let weightCols = quantized[0].weight.dim(1)
+        let scaleCols = quantized[0].scales.dim(1)
+        let ranges = Qwen4ExpPLEGroupedGather.partition(
             shards: quantized.count, groups: Qwen4ExpPLEGroupedGather.maxGroups)
-        {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+
+        // Temporarily set `cacheLimit = 0` so `MetalAllocator::free` evicts replaced
+        // shard buffers from `ResidencySets` immediately instead of pinning all ~12 GiB.
+        let previousCacheLimit = Memory.cacheLimit
+        Memory.cacheLimit = 0
+        Memory.clearCache()
+        defer {
+            Self.synchronizeDefaultStream()
+            Memory.clearCache()
+            Memory.cacheLimit = previousCacheLimit
+        }
+
+        let baselineActive = Memory.activeMemory
+        var maxActive = baselineActive
+        var groups: [(weight: MLXArray, scales: MLXArray, biases: MLXArray)] = []
+        groups.reserveCapacity(ranges.count)
+        for (groupIndex, range) in ranges.enumerated() {
             let members = Array(quantized[range])
-            let weight = concatenated(members.map(\.weight), axis: 0)
-            let scales = concatenated(members.map(\.scales), axis: 0)
-            let biases = concatenated(members.map { $0.biases! }, axis: 0)
-            eval(weight, scales, biases)
-            var start = 0
-            for member in members {
-                let rows = member.weight.dim(0)
-                let w = weight[start ..< start + rows]
-                let s = scales[start ..< start + rows]
-                let b = biases[start ..< start + rows]
-                eval(w, s, b)
-                member.update(
-                    parameters: ModuleParameters.unflattened([
-                        "weight": w, "scales": s, "biases": b,
-                    ]))
-                start += rows
-            }
+            let rowsPerShard = members.map { $0.weight.dim(0) }
+            let totalRows = rowsPerShard.reduce(0, +)
+            guard
+                let scales = Self.consolidateField(
+                    group: groupIndex, key: "scales", members: members,
+                    rowsPerShard: rowsPerShard, totalRows: totalRows, cols: scaleCols,
+                    dtype: .bfloat16, maxActive: &maxActive, read: { $0.scales }),
+                let biases = Self.consolidateField(
+                    group: groupIndex, key: "biases", members: members,
+                    rowsPerShard: rowsPerShard, totalRows: totalRows, cols: scaleCols,
+                    dtype: .bfloat16, maxActive: &maxActive, read: { $0.biases! }),
+                let weight = Self.consolidateField(
+                    group: groupIndex, key: "weight", members: members,
+                    rowsPerShard: rowsPerShard, totalRows: totalRows, cols: weightCols,
+                    dtype: .uint32, maxActive: &maxActive, read: { $0.weight })
+            else { return nil }
             groups.append((weight, scales, biases))
         }
+        if totalSourceBytes >= Self.pleTrackedReleaseMinBytes {
+            let snap = Memory.snapshot()
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1e6
+            let mib = 1_048_576.0
+            let msg = String(
+                format: "[qwen4-ple-grouped-gather] consolidated %d groups (%.1f MiB): "
+                    + "peakActiveDelta=%+.1f MiB, finalActiveDelta=%+.1f MiB, cache=%.1f MiB, %.0f ms\n",
+                groups.count, Double(totalSourceBytes) / mib,
+                Double(maxActive - baselineActive) / mib,
+                Double(snap.activeMemory - baselineActive) / mib,
+                Double(snap.cacheMemory) / mib, ms)
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
         return groups
+    }
+
+    private static let pleTrackedReleaseMinBytes = 16 * 1_024 * 1_024
+
+    private static func synchronizeDefaultStream() {
+        _ = try? withError { error in
+            Stream.defaultStream.synchronize()
+            try error.check()
+        }
+    }
+
+    private static func consolidateField(
+        group: Int, key: String, members: [QuantizedEmbedding],
+        rowsPerShard: [Int], totalRows: Int, cols: Int, dtype: DType,
+        maxActive: inout Int, read: (QuantizedEmbedding) -> MLXArray
+    ) -> MLXArray? {
+        if members.count == 1 { return read(members[0]) }
+        Memory.clearCache()
+        let activeBefore = Memory.activeMemory
+        func abort(_ reason: String, chunkBytes: Int = 0, snap: Memory.Snapshot = Memory.snapshot())
+            -> MLXArray?
+        {
+            let mib = 1_048_576.0
+            let msg = String(
+                format: "[qwen4-ple-grouped-gather] aborted at group %d %@ (%@; chunk=%.1f MiB, "
+                    + "activeDelta=%+.1f MiB, cache=%.1f MiB); per-column launches kept\n",
+                group, key, reason, Double(chunkBytes) / mib,
+                Double(snap.activeMemory - activeBefore) / mib, Double(snap.cacheMemory) / mib)
+            FileHandle.standardError.write(Data(msg.utf8))
+            return nil
+        }
+
+        let merged: MLXArray
+        do {
+            merged = try withError { error in
+                let out = concatenated(members.map(read), axis: 0)
+                try checkedEval(out)
+                try error.check()
+                return out
+            }
+        } catch {
+            Memory.clearCache()
+            return abort("eval failed: \(error)")
+        }
+        let chunkBytes = merged.nbytes
+        maxActive = max(maxActive, Memory.activeMemory)
+        let (rowBytes, rowOverflow) = cols.multipliedReportingOverflow(by: merged.itemSize)
+        guard !rowOverflow, rowBytes > 0,
+            merged.shape == [totalRows, cols], merged.dtype == dtype,
+            Self.isRowContiguous(merged),
+            let mergedBase = mlx_array_data_uint8(merged.ctx)
+        else { return abort("merged layout mismatch", chunkBytes: chunkBytes) }
+
+        var starts: [Int] = []
+        starts.reserveCapacity(members.count)
+        let views: [MLXArray]
+        do {
+            var cursor = 0
+            var slices: [MLXArray] = []
+            slices.reserveCapacity(members.count)
+            for rows in rowsPerShard {
+                starts.append(cursor)
+                slices.append(merged[cursor ..< cursor + rows])
+                cursor += rows
+            }
+            guard cursor == totalRows else {
+                return abort("row sum mismatch", chunkBytes: chunkBytes)
+            }
+            try withError { error in
+                try checkedEval(slices)
+                Stream.defaultStream.synchronize()
+                try error.check()
+            }
+            views = slices
+        } catch {
+            return abort("view eval failed: \(error)", chunkBytes: chunkBytes)
+        }
+
+        var expectedBases: [UnsafePointer<UInt8>] = []
+        expectedBases.reserveCapacity(members.count)
+        for i in 0 ..< members.count {
+            let rows = rowsPerShard[i]
+            let src = read(members[i])
+            let view = views[i]
+            let (byteOffset, overflow) = starts[i].multipliedReportingOverflow(by: rowBytes)
+            guard !overflow else { return abort("offset overflow at \(i)", chunkBytes: chunkBytes) }
+            let expected = mergedBase.advanced(by: byteOffset)
+            guard view.shape == [rows, cols], view.dtype == dtype,
+                Self.isRowContiguous(view), Self.isRowContiguous(src),
+                let viewBase = mlx_array_data_uint8(view.ctx),
+                let srcBase = mlx_array_data_uint8(src.ctx),
+                viewBase == expected,
+                Self.rowBytesEqual(srcBase, viewBase, row: 0, rowBytes: rowBytes),
+                rows <= 2 || Self.rowBytesEqual(srcBase, viewBase, row: rows / 2, rowBytes: rowBytes),
+                rows <= 1 || Self.rowBytesEqual(srcBase, viewBase, row: rows - 1, rowBytes: rowBytes)
+            else { return abort("view check failed at \(i)", chunkBytes: chunkBytes) }
+            expectedBases.append(expected)
+        }
+
+        for i in 0 ..< members.count {
+            do {
+                try members[i].update(
+                    parameters: ModuleParameters.unflattened([key: views[i]]),
+                    verify: [.noUnusedKeys, .shapeMismatch])
+            } catch {
+                return abort("update failed at \(i): \(error)", chunkBytes: chunkBytes)
+            }
+            guard mlx_array_data_uint8(read(members[i]).ctx) == expectedBases[i] else {
+                return abort("pointer unchanged at \(i)", chunkBytes: chunkBytes)
+            }
+        }
+
+        let (released, snap) = Self.drainReleasedShards(
+            activeBefore: activeBefore, chunkBytes: chunkBytes)
+        guard released else {
+            return abort("replaced shards remained active", chunkBytes: chunkBytes, snap: snap)
+        }
+        return merged
+    }
+
+    private static func drainReleasedShards(
+        activeBefore: Int, chunkBytes: Int
+    ) -> (Bool, Memory.Snapshot) {
+        Self.synchronizeDefaultStream()
+        Memory.clearCache()
+        var snap = Memory.snapshot()
+        guard chunkBytes >= Self.pleTrackedReleaseMinBytes else { return (true, snap) }
+        let targetActive = activeBefore + 1_048_576
+        for attempt in 0 ..< 118 {
+            guard snap.activeMemory > targetActive || snap.cacheMemory > 0 else { break }
+            Thread.sleep(forTimeInterval: attempt < 20 ? 0.001 : 0.01)
+            Memory.clearCache()
+            snap = Memory.snapshot()
+        }
+        let maxExcess = max(chunkBytes / 4, Self.pleTrackedReleaseMinBytes)
+        return (snap.activeMemory <= activeBefore + maxExcess && snap.cacheMemory <= maxExcess, snap)
+    }
+
+    private static func rowBytesEqual(
+        _ lhs: UnsafePointer<UInt8>, _ rhs: UnsafePointer<UInt8>, row: Int, rowBytes: Int
+    ) -> Bool {
+        let (offset, overflow) = row.multipliedReportingOverflow(by: rowBytes)
+        guard !overflow else { return false }
+        return UnsafeBufferPointer(start: lhs.advanced(by: offset), count: rowBytes)
+            .elementsEqual(UnsafeBufferPointer(start: rhs.advanced(by: offset), count: rowBytes))
     }
 
     static func groupedOperands(
