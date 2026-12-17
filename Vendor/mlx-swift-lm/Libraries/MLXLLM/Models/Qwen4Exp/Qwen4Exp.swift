@@ -2806,14 +2806,6 @@ final class Qwen4ExpDecoderLayer: Module {
             guard case .pending(_, let hyper, let injection) = self else { return self }
             return .pending(branch: branch, hyper: hyper, injection: injection)
         }
-
-        /// The arrays that hold it, for submission.
-        var parts: [MLXArray] {
-            switch self {
-            case .hidden(let hidden): [hidden]
-            case .pending(let branch, let hyper, let injection): [branch, hyper, injection]
-            }
-        }
     }
 
     func materialize(_ residual: Residual) -> MLXArray {
@@ -2946,40 +2938,6 @@ final class Qwen4ExpDecoderLayer: Module {
         )
     }
 
-    /// `pairedInput` for residuals that are already hidden states (the pair
-    /// lead's layer 0, whose inputs are the two windows' embeddings): each
-    /// window's `attn_hc` mixer exactly as the plain branch of
-    /// `cbv2ForwardDeferred` makes it (`keep(materialize(input))`, then
-    /// `attnHyperConnection`), then one input projection for both
-    /// (`pairedInputs`, checked at load). Not for a PLE layer, whose addition
-    /// comes before the mixer, unless `pleHidden` gives both windows'
-    /// `hiddenStates + ple(...)` as that branch makes them (the lead's layer 1).
-    /// Nil: nothing is kept and the caller runs today's path.
-    /// `PreparedInput.mixer` is `(hyper, mixed, inject)`.
-    func pairedHiddenInput(
-        _ current: Residual, _ next: Residual, pleHidden: (MLXArray, MLXArray)? = nil
-    ) -> (PreparedInput, PreparedInput)? {
-        guard isLinear, let gdn = linearAttn else { return nil }
-        let first: MLXArray
-        let second: MLXArray
-        if let pleHidden {
-            guard hasPLE, ple != nil else { return nil }
-            (first, second) = pleHidden
-        } else {
-            guard !hasPLE, ple == nil, case .hidden(let x) = current, case .hidden(let y) = next
-            else { return nil }
-            first = Qwen4ExpActivation.keep(x)
-            second = Qwen4ExpActivation.keep(y)
-        }
-        let (mixedA, hyperA, injectA) = attnHyperConnection(first)
-        let (mixedB, hyperB, injectB) = attnHyperConnection(second)
-        guard let pair = gdn.pairedInputs(mixedA, mixedB) else { return nil }
-        return (
-            PreparedInput(mixer: (hyperA, mixedA, injectA), projection: pair.0, both: pair.both),
-            PreparedInput(mixer: (hyperB, mixedB, injectB), projection: pair.1)
-        )
-    }
-
     /// Both windows' DeltaNet steps, the second from the state the first one
     /// staged (`seed`), and one output projection for the two. Where the
     /// eight-row step was checked at load both steps are one launch, whose
@@ -3040,8 +2998,7 @@ final class Qwen4ExpDecoderLayer: Module {
         preparedInput: PreparedInput? = nil,
         attentionBranch: MLXArray? = nil,
         expertsInput: Qwen4ExpPairExperts.Held? = nil,
-        mixerHold: Qwen4ExpHCWindow.MixerHold? = nil,
-        pleHidden: MLXArray? = nil
+        mixerHold: Qwen4ExpHCWindow.MixerHold? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -3078,14 +3035,6 @@ final class Qwen4ExpDecoderLayer: Module {
                 }
                 hiddenStates = attnHyper
                 P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
-            }
-        } else if let pleHidden, ple != nil {
-            // This layer's `hiddenStates + ple(...)`, made by the caller with the
-            // call and arguments of the branch below (the pair lead's layer 1).
-            hiddenStates = pleHidden
-            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
-            (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
-                attnHyperConnection(hiddenStates)
             }
         } else {
             hiddenStates = Qwen4ExpActivation.keep(materialize(input))
@@ -3482,6 +3431,7 @@ final class Qwen4ExpTextModelInner: Module {
         var prefixCheck: Qwen4ExpCopyPrefixCheck?
         var adoptedLead: Qwen4ExpPairLeadLane?
         var checkLead: Qwen4ExpPairLeadLane?
+        var checkLeadKV: [[MLXArray]]?
         var residual: Qwen4ExpDecoderLayer.Residual
         if let adoption = CBv2MTPCopyPrefixScope.current,
             let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
@@ -3523,6 +3473,11 @@ final class Qwen4ExpTextModelInner: Module {
         {
             adoption.adopted = true
             Qwen4ExpCopyPrefix.recordAdopted()
+            if let lead = staged.lead {
+                Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: true)
+                Qwen4ExpCopyPrefix.countPairLead(
+                    staged.requestID, depth: lead.late?.total ?? staged.layerCount, adopted: true)
+            }
             if Qwen4ExpCopyPrefix.checkEnabled
                 || (Qwen4ExpCopyPrefix.leadCheckEnabled && staged.lead != nil)
             {
@@ -3530,6 +3485,11 @@ final class Qwen4ExpTextModelInner: Module {
                 // pages before the ordinary pass below overwrites it.
                 prefixCheck = Qwen4ExpCopyPrefixCheck(staged)
                 checkLead = staged.lead
+                // The lead's second window wrote where this pass's paired window
+                // writes again: copy its K/V out first.
+                if let views = staged.lead?.views, !views.isEmpty {
+                    checkLeadKV = Qwen4ExpCopyPrefixCheck.storedKV(views)
+                }
                 residual = .hidden(embedAndTile(inputs, inputEmbeddings: inputEmbeddings))
             } else {
                 for (index, layer) in layers[0 ..< staged.layerCount].enumerated()
@@ -3548,8 +3508,14 @@ final class Qwen4ExpTextModelInner: Module {
                 adoptedLead = staged.lead
             }
         } else {
-            if CBv2MTPCopyPrefixScope.current != nil {
+            if let current = CBv2MTPCopyPrefixScope.current {
                 Qwen4ExpCopyPrefix.recordMissed()
+                // A paired window or a lead not taken: the copy broke here.
+                if let staged = current.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+                    staged.isAdjacent || staged.lead != nil
+                {
+                    Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: false)
+                }
             }
             let embedded = Qwen4ExpDecodeProfile.stage("embed+mask") {
                 embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
@@ -3560,7 +3526,9 @@ final class Qwen4ExpTextModelInner: Module {
         // A short adopted prefix (recurrent layers only) leaves room for a pair.
         let mayPair =
             CBv2MTPCopyPrefixScope.current.map {
-                $0.prefix.opensPair && adoptedAttentionLayers == 0
+                $0.prefix.opensPair
+                    // A pair lead may hold attention layers; another prefix may not.
+                    && (adoptedAttentionLayers == 0 || adoptedLead != nil)
                     // A pair lead that was not adopted leaves a pass from layer 0.
                     && ($0.adopted || $0.prefix.carriesPairLead)
             } ?? (startLayer == 0)
@@ -3811,9 +3779,15 @@ final class Qwen4ExpTextModelInner: Module {
                         sortMinimumAssignments: SwitchGLUSortScope.minimumAssignments,
                         hcWindowActive: Qwen4ExpHCWindow.current != nil,
                         verifyTile8Active: Qwen4ExpVerifyTile8.window != nil,
-                        stream: MLX.Stream.defaultStream, evaluationRoots: [])
-                    Qwen4ExpCopyPrefixCheck(early).compare(
-                        residual: lane.residual, recurrentState: lane.second, caches: [])
+                        stream: MLX.Stream.defaultStream, evaluationRoots: [],
+                        attentionViews: lead.views)
+                    Qwen4ExpCopyPrefixCheck(early, earlyKV: checkLeadKV ?? []).compare(
+                        residual: lane.residual, recurrentState: lane.second, caches: [],
+                        laneViews: lead.views.isEmpty
+                            ? nil
+                            : Array(
+                                (CBv2MTPCopyPrefixScope.adjacent?.views ?? [])
+                                    .prefix(lead.views.count)))
                 }
                 checkLead = nil
             }
@@ -4065,34 +4039,12 @@ final class Qwen4ExpTextModelInner: Module {
         }
     }
 
-    /// How many layers the paired window runs beside the current one: all of
-    /// them where the last layer is an attention layer whose ahead window
-    /// opens (`Qwen4ExpCopyPrefix.pairLast`), so that the short round is the
-    /// head alone; else `Qwen4ExpCopyPrefix.adjacentLayers`. The last layer
-    /// holds no recurrent state, so the state indices (and a pair lead's
-    /// `laneIndices`) are those of the shorter depth.
-    private func pairDepth(position: Int, caches: [any CBv2AttendingLayerCache]) -> Int {
-        let depth = Qwen4ExpCopyPrefix.adjacentLayers
-        let attention = layers.filter({ !$0.isLinear }).count
-        guard Qwen4ExpCopyPrefix.pairLast, depth > 0, depth == layers.count - 1,
-            let last = layers.last, !last.isLinear, !last.hasPLE, last.ple == nil,
-            attention > 0, attention <= caches.count,
-            let cache = caches[attention - 1] as? PagedLayerCache,
-            cache.kind.modelLayerIndex == nil || cache.kind.modelLayerIndex == layers.count - 1,
-            !cache.qwen4HasWriteFault, cache.offset == position - 4,
-            last.selfAttn?.supportsAheadWindow(offset: position, length: 4) == true,
-            copyPrefixStateIndices(Array(0 ..< depth))
-                == copyPrefixStateIndices(Array(0 ..< layers.count))
-        else { return depth }
-        return layers.count
-    }
-
     private func makeAdjacentLane(
         _ scope: CBv2MTPCopyPrefixScope.Adjacent, tokens: [Int], position: Int,
         first: CBv2RecurrentStateEvaluation, caches: [any CBv2AttendingLayerCache]
     ) -> AdjacentLane? {
-        let depth = pairDepth(position: position, caches: caches)
-        guard depth > 0, depth <= layers.count, !scope.started,
+        let depth = Qwen4ExpCopyPrefix.adjacentLayers
+        guard depth > 0, depth < layers.count, !scope.started,
             Qwen4ExpCopyPrefix.enabledByEnvironment, configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
@@ -4136,8 +4088,8 @@ final class Qwen4ExpTextModelInner: Module {
         _ scope: CBv2MTPCopyPrefixScope.Adjacent, lead: Qwen4ExpPairLeadLane,
         caches: [any CBv2AttendingLayerCache]
     ) -> AdjacentLane? {
-        let depth = pairDepth(position: lead.position, caches: caches)
-        guard depth > lead.completed + 1, depth <= layers.count, !scope.started,
+        let depth = Qwen4ExpCopyPrefix.adjacentLayers
+        guard depth > lead.completed + 1, depth < layers.count, !scope.started,
             Qwen4ExpCopyPrefix.enabledByEnvironment, configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
@@ -4145,15 +4097,28 @@ final class Qwen4ExpTextModelInner: Module {
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
             Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
             lead.tokens.count == 4, layers.prefix(depth).filter({ $0.hasPLE }).count <= 1,
-            lead.laneIndices == copyPrefixStateIndices(Array(0 ..< depth))
+            lead.laneIndices == copyPrefixStateIndices(Array(0 ..< depth)),
+            lead.views.count == layers[0 ..< lead.completed].filter({ !$0.isLinear }).count
         else { return nil }
         var attention = 0
         for i in 0 ..< depth {
             let layer = layers[i]
             if layer.isLinear {
                 guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+            } else if i < lead.completed {
+                // The lead wrote this layer's K/V behind the window this pass
+                // adopted: the owner's frontier is now the view's.
+                let view = lead.views[attention]
+                guard !layer.hasPLE, layer.ple == nil, attention < caches.count,
+                    let cache = caches[attention] as? PagedLayerCache, !cache.qwen4HasWriteFault,
+                    let window = view.aheadWindow, window.owner === cache,
+                    window.frontier == lead.position, window.width == 4,
+                    window.isComplete, !window.failed, window.indexWindow != nil,
+                    cache.offset == lead.position
+                else { return nil }
+                attention += 1
             } else {
-                guard i >= lead.completed, !layer.hasPLE, layer.ple == nil, attention < caches.count,
+                guard !layer.hasPLE, layer.ple == nil, attention < caches.count,
                     let cache = caches[attention] as? PagedLayerCache, !cache.qwen4HasWriteFault,
                     cache.offset == lead.position - 4,
                     layer.selfAttn?.supportsAheadWindow(offset: lead.position, length: 4) == true
@@ -4161,6 +4126,8 @@ final class Qwen4ExpTextModelInner: Module {
                 attention += 1
             }
         }
+        // The lane's views, in layer order: the lead's first.
+        scope.views.append(contentsOf: lead.views)
         let last = layers[depth - 1]
         let later = Qwen4ExpCopyPrefix.pairTail && last.isLinear && !last.hasPLE && last.ple == nil
         return AdjacentLane(
@@ -4169,156 +4136,291 @@ final class Qwen4ExpTextModelInner: Module {
             indices: lead.laneIndices, residual: lead.residual, completed: lead.completed)
     }
 
-    /// The first `Qwen4ExpCopyPrefix.pairLeadLayers` recurrent layers of the
-    /// two copied windows after `source` (the paired window of the pass in
-    /// flight). Pair lead by ArthurOstapenko (948da374, 2e3b1fe9). The first
-    /// window's part is an ordinary short prefix; the second's rides along and
-    /// resumes as the paired window of that later pass. New here: both windows
-    /// share the launches a paired pass shares (`pairedRecurrent`,
-    /// `pairedBranches`, one weight read), and each layer is its own submission,
-    /// so that the next round's work is not queued behind all of them.
-    /// Split (`Qwen4ExpCopyPrefix.pairLeadSplit`): only the first part is built here,
-    /// behind the long round's result. The prefix returned then only carries
-    /// the build (`continuation`), is never staged, and `continuePairLead`
-    /// runs the other layers behind the short round's result.
+    /// The first `Qwen4ExpCopyPrefix.pairLeadLayers` layers of the two copied
+    /// windows after `source` (the paired window of the pass in flight). Pair
+    /// lead by ArthurOstapenko (948da374, 2e3b1fe9). The first window's part is
+    /// an ordinary short prefix; the second's rides along and resumes as the
+    /// paired window of that later pass. Both windows share the launches a
+    /// paired pass shares (`pairedRecurrent`, `pairedBranches`, one weight
+    /// read), and each layer is its own submission, so that the next round's
+    /// work is not queued behind all of them. Past layer 2 the lead holds
+    /// attention layers: each window writes its K/V into a view behind the
+    /// window before it (`speculativeWindowViewAfter`), the first window behind
+    /// the paired window's view of that layer, the second behind the first's;
+    /// those views are adopted in order like the paired window's own.
     func buildPairLead(
         requestID: CBv2RequestID, first: [Int], firstIds: MLXArray, second: [Int],
         secondIds: MLXArray, source: Qwen4ExpSpeculativeVerifyPrefix,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?, total: Int = Qwen4ExpCopyPrefix.pairLeadLayers,
+        hold: MLXArray? = nil
     ) -> Qwen4ExpSpeculativeVerifyPrefix? {
-        let count = Qwen4ExpCopyPrefix.pairLeadLayers
         let depth = Qwen4ExpCopyPrefix.adjacentLayers
         let firstPosition = source.expectedPosition + 4
-        guard count >= 1, count <= Qwen4ExpCopyPrefix.recurrentOnlyLayers,
-            depth > count + 1, depth < layers.count, source.owner === self,
+        guard total >= 1, total <= Qwen4ExpCopyPrefix.maximumPairLead,
+            depth > total + 1, depth < layers.count, source.owner === self,
             Qwen4ExpCopyPrefix.enabledByEnvironment, configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpGDNDeferred.active(positions: 4), Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
             Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
             first.count == 4, second.count == 4, firstIds.shape == [1, 4], secondIds.shape == [1, 4],
-            source.expectedTokens.count == 4,
-            layers.prefix(count).allSatisfy({
-                $0.isLinear && $0.linearAttn != nil && $0.hasPLE == ($0.ple != nil)
-            })
+            source.expectedTokens.count == 4
         else { return nil }
+        // Each attention layer goes behind the paired window's view of it.
+        var parents: [Int: PagedLayerCache] = [:]
+        var attention = 0
+        for i in 0 ..< total {
+            let layer = layers[i]
+            if layer.isLinear {
+                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+            } else {
+                guard !layer.hasPLE, layer.ple == nil, let attn = layer.selfAttn,
+                    attn.supportsAheadWindow(offset: firstPosition, length: 4),
+                    attn.supportsAheadWindow(offset: firstPosition + 4, length: 4),
+                    attention < source.attentionViews.count,
+                    let window = source.attentionViews[attention].aheadWindow,
+                    window.frontier == source.expectedPosition, window.width == 4,
+                    window.isComplete, !window.failed
+                else { return nil }
+                parents[i] = source.attentionViews[attention]
+                attention += 1
+            }
+        }
+        // The last `pairLeadLate` layers wait for the next round (`finishPairLead`);
+        // recurrent ones only, else none waits.
+        let late = Qwen4ExpCopyPrefix.pairLeadLate
+        let count =
+            late > 0 && late < total && layers[(total - late) ..< total].allSatisfy({ $0.isLinear })
+            ? total - late : total
         let leadIndices = copyPrefixStateIndices(Array(0 ..< count))
         let laneIndices = copyPrefixStateIndices(Array(0 ..< depth))
-        // Every lead layer of the first window is seeded now, from the paired
-        // window's own staged states: the same objects whichever round runs it.
-        guard !leadIndices.isEmpty, Set(leadIndices).isSubset(of: Set(source.stateIndices)),
-            let firstState = CBv2RecurrentStateEvaluation.detachedChain(leadIndices),
+        // The first window takes the paired window's states of every lead layer
+        // here, late ones included: they are the objects adoption compares.
+        let totalIndices = copyPrefixStateIndices(Array(0 ..< total))
+        guard count >= 1, !leadIndices.isEmpty, Set(totalIndices).isSubset(of: Set(source.stateIndices)),
+            let firstState = CBv2RecurrentStateEvaluation.detachedChain(totalIndices),
             let secondState = CBv2RecurrentStateEvaluation.detachedChain(laneIndices),
-            leadIndices.allSatisfy({ firstState.seedFromDetached($0, from: source.detachedEvaluation) })
+            totalIndices.allSatisfy({ firstState.seedFromDetached($0, from: source.detachedEvaluation) })
         else { return nil }
-        let build = Qwen4ExpPairLeadBuild(
-            requestID: requestID, first: first, second: second, firstPosition: firstPosition,
-            sortMinimumAssignments: sortMinimumAssignments, firstState: firstState,
-            secondState: secondState, leadIndices: leadIndices, laneIndices: laneIndices,
-            a: .hidden(embedAndTile(firstIds)), b: .hidden(embedAndTile(secondIds)))
-        let end = Qwen4ExpCopyPrefix.pairLeadSplit && count > 1
-            ? min(Qwen4ExpCopyPrefix.pairLeadFirst, count - 1) : count
-        guard runPairLead(build, to: end, firstIds: firstIds, secondIds: secondIds) else {
-            return nil
+        var a = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(firstIds))
+        var b = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(secondIds))
+        var views: (first: [PagedLayerCache], second: [PagedLayerCache]) = ([], [])
+        // With `pairLeadBesideLayers` = E the ids did not wait for the round:
+        // layers E..<count do (the gap after the long round), the first E not.
+        let besideLayers = Qwen4ExpCopyPrefix.pairLeadBesideLayers
+        let holdAt: (layer: Int, root: MLXArray)? =
+            hold.flatMap { besideLayers < count ? (besideLayers, $0) : nil }
+        let ran = runPairLead(
+            0 ..< count, a: &a, b: &b, firstIds: firstIds, secondIds: secondIds,
+            firstState: firstState, secondState: secondState,
+            sortMinimumAssignments: sortMinimumAssignments, parents: parents, views: &views,
+            holdAt: holdAt)
+        // Every later write of the page group waits for the lead's writes, used
+        // or not: a dropped lead's late write must never land on a slot or page
+        // that a later window was given. Never restored on adoption: the second
+        // window's writes may still be in flight then.
+        var written: [PagedLayerCache] = []
+        for (index, view) in views.first.enumerated() {
+            written.append(view)
+            if index < views.second.count { written.append(views.second[index]) }
         }
-        guard end < count else { return finishPairLead(build, secondIds: secondIds) }
-        let done = copyPrefixStateIndices(Array(0 ..< end))
-        guard let firstRoots = firstState.detachedStagedEvaluationRoots(for: done),
-            let secondRoots = secondState.detachedStagedEvaluationRoots(for: done)
+        _ = PagedLayerCache.finishAheadWindows(written)
+        let attentionLayers = layers[0 ..< count].filter { !$0.isLinear }.count
+        guard ran, views.first.count == attentionLayers, views.second.count == attentionLayers,
+            let firstRoots = firstState.detachedStagedEvaluationRoots(for: leadIndices),
+            let secondRoots = secondState.detachedStagedEvaluationRoots(for: leadIndices)
         else { return nil }
-        let partial = Qwen4ExpSpeculativeVerifyPrefix(
+        let prefix = Qwen4ExpSpeculativeVerifyPrefix(
             owner: self, requestID: requestID, expectedTokens: first,
-            expectedPosition: firstPosition, layerIndices: Array(0 ..< end),
-            stateIndices: done, residual: build.a, detachedEvaluation: firstState,
+            expectedPosition: firstPosition, layerIndices: Array(0 ..< count),
+            stateIndices: leadIndices, residual: a, detachedEvaluation: firstState,
             sortMinimumAssignments: sortMinimumAssignments,
             hcWindowActive: Qwen4ExpHCWindow.current != nil,
             verifyTile8Active: Qwen4ExpVerifyTile8.window != nil,
             stream: MLX.Stream.defaultStream,
-            evaluationRoots: build.a.parts + build.b.parts + firstRoots + secondRoots)
-        partial.continuation = build
-        return partial
+            evaluationRoots: Self.leadParts(a) + Self.leadParts(b) + firstRoots + secondRoots,
+            attentionViews: views.first)
+        prefix.opensPair = true
+        prefix.lead = Qwen4ExpPairLeadLane(
+            tokens: second, position: firstPosition + 4, ids: secondIds, residual: b,
+            evaluation: secondState, leadIndices: leadIndices, laneIndices: laneIndices,
+            completed: count, late: total > count ? (firstIds: firstIds, total: total) : nil,
+            views: views.second)
+        CBv2MTPCopyPrefixScope.$fillLayers.withValue(count) {
+            Qwen4ExpCopyPrefix.recordBuilt(layers: count, attentionLayers: attentionLayers)
+        }
+        Qwen4ExpCopyPrefix.countPairLead(requestID, depth: total, adopted: false)
+        if Qwen4ExpCopyPrefix.logEnabled {
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-pair-lead] layers 0..<\(count) of \(total) attention=\(attentionLayers) "
+                        + "beside=\(min(Qwen4ExpCopyPrefix.pairLeadBesideLayers, count))\n").utf8))
+        }
+        return prefix
     }
 
-    /// The rest of a split pair lead, behind the short round's result. Taken
-    /// once: the build leaves the partial prefix before any layer runs, so no
-    /// layer is ever built twice, and a failure only drops the lead.
-    func continuePairLead(
-        _ partial: Qwen4ExpSpeculativeVerifyPrefix, firstIds: MLXArray, secondIds: MLXArray
-    ) -> Qwen4ExpSpeculativeVerifyPrefix? {
-        guard let build = partial.continuation else { return nil }
-        partial.continuation = nil
-        let count = Qwen4ExpCopyPrefix.pairLeadLayers
-        guard partial.owner === self, build.next == partial.layerCount, build.next < count,
-            build.leadIndices == copyPrefixStateIndices(Array(0 ..< count)),
-            firstIds.shape == [1, 4], secondIds.shape == [1, 4],
-            CBv2DeferredHostFill.current == nil,
-            (Qwen4ExpHCWindow.current != nil) == partial.hcWindowActive,
-            (Qwen4ExpVerifyTile8.window != nil) == partial.verifyTile8Active,
-            MLX.Stream.defaultStream == partial.stream,
-            runPairLead(build, to: count, firstIds: firstIds, secondIds: secondIds)
+    /// The late layers of a pair lead (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`),
+    /// built in the short round that adopted the window before the lead and
+    /// ordered behind that round's result `root`. The same states, launches and
+    /// values as in one piece; only the start differs. Late layers are
+    /// recurrent (`buildPairLead`). Nil: the lead is unusable (its states may be
+    /// half taken) and has to be dropped.
+    func finishPairLead(_ early: Qwen4ExpSpeculativeVerifyPrefix, behind root: MLXArray)
+        -> Qwen4ExpSpeculativeVerifyPrefix?
+    {
+        guard let lane = early.lead, let late = lane.late, early.owner === self,
+            early.layerCount == lane.completed, lane.completed >= 1, late.total > lane.completed,
+            late.total < Qwen4ExpCopyPrefix.adjacentLayers - 1,
+            layers[lane.completed ..< late.total].allSatisfy({ $0.isLinear }),
+            CBv2DeferredHostFill.current == nil, MLX.Stream.defaultStream == early.stream,
+            (Qwen4ExpHCWindow.current != nil) == early.hcWindowActive,
+            (Qwen4ExpVerifyTile8.window != nil) == early.verifyTile8Active,
+            case .pending(let branchA, let hyperA, let injectionA) = early.residual,
+            case .pending(let branchB, let hyperB, let injectionB) = lane.residual,
+            let heldA = Qwen4ExpCopyPrefix.bits(branchA, behind: root),
+            let heldB = Qwen4ExpCopyPrefix.bits(branchB, behind: root)
         else { return nil }
-        return finishPairLead(build, secondIds: secondIds)
+        let range = lane.completed ..< late.total
+        var a = Qwen4ExpDecoderLayer.Residual.pending(
+            branch: heldA, hyper: hyperA, injection: injectionA)
+        var b = Qwen4ExpDecoderLayer.Residual.pending(
+            branch: heldB, hyper: hyperB, injection: injectionB)
+        // A layer embedding reads the ids directly: those wait as well.
+        let readsIds = layers[range].contains { $0.hasPLE }
+        let firstIds = readsIds ? Qwen4ExpCopyPrefix.ids(late.firstIds, behind: root) : late.firstIds
+        let secondIds = readsIds ? Qwen4ExpCopyPrefix.ids(lane.ids, behind: root) : lane.ids
+        let lateIndices = copyPrefixStateIndices(Array(range))
+        var views: (first: [PagedLayerCache], second: [PagedLayerCache]) = ([], [])
+        guard
+            runPairLead(
+                range, a: &a, b: &b, firstIds: firstIds, secondIds: secondIds,
+                firstState: early.detachedEvaluation, secondState: lane.evaluation,
+                sortMinimumAssignments: early.sortMinimumAssignments, parents: [:],
+                views: &views),
+            views.first.isEmpty, views.second.isEmpty,
+            let firstRoots = early.detachedEvaluation.detachedStagedEvaluationRoots(for: lateIndices),
+            let secondRoots = lane.evaluation.detachedStagedEvaluationRoots(for: lateIndices)
+        else { return nil }
+        let indices = copyPrefixStateIndices(Array(0 ..< late.total))
+        let prefix = Qwen4ExpSpeculativeVerifyPrefix(
+            owner: self, requestID: early.requestID, expectedTokens: early.expectedTokens,
+            expectedPosition: early.expectedPosition, layerIndices: Array(0 ..< late.total),
+            stateIndices: indices, residual: a, detachedEvaluation: early.detachedEvaluation,
+            sortMinimumAssignments: early.sortMinimumAssignments,
+            hcWindowActive: early.hcWindowActive, verifyTile8Active: early.verifyTile8Active,
+            stream: early.stream,
+            evaluationRoots: Self.leadParts(a) + Self.leadParts(b) + firstRoots + secondRoots,
+            attentionViews: early.attentionViews)
+        prefix.opensPair = true
+        prefix.lead = Qwen4ExpPairLeadLane(
+            tokens: lane.tokens, position: lane.position, ids: lane.ids, residual: b,
+            evaluation: lane.evaluation, leadIndices: indices, laneIndices: lane.laneIndices,
+            completed: late.total, views: lane.views)
+        if Qwen4ExpCopyPrefix.logEnabled {
+            FileHandle.standardError.write(
+                Data("[qwen4-pair-lead] late layers \(range.lowerBound)..<\(range.upperBound)\n".utf8))
+        }
+        return prefix
     }
 
-    /// Lead layers `build.next ..< end` of both windows, as a paired pass runs
-    /// a layer: shared input projection, step and output projection where they
-    /// apply (layers 0 and 1 too, `pairLeadShare`). False: the lead is dropped.
+    private static func leadParts(_ residual: Qwen4ExpDecoderLayer.Residual) -> [MLXArray] {
+        switch residual {
+        case .hidden(let hidden): [hidden]
+        case .pending(let branch, let hyper, let injection): [branch, hyper, injection]
+        }
+    }
+
+    /// Whether a window computed ahead on `view` was built on the one path a
+    /// view supports.
+    private static func leadWindowBuilt(_ view: PagedLayerCache) -> Bool {
+        guard let window = view.aheadWindow else { return false }
+        return window.isComplete && !window.failed && window.indexWindow != nil
+            && !view.qwen4HasWriteFault
+    }
+
+    /// Layers `range` of both windows of a pair lead, each but the last submitted
+    /// on its own. An attention layer `i` runs the first window on a view behind
+    /// `parents[i]` and the second on a view behind the first's; the views made
+    /// are appended to `views`, built or not (the caller joins their writes).
+    /// False: given up, with states possibly staged in part.
     private func runPairLead(
-        _ build: Qwen4ExpPairLeadBuild, to end: Int, firstIds: MLXArray, secondIds: MLXArray
+        _ range: Range<Int>, a: inout Qwen4ExpDecoderLayer.Residual,
+        b: inout Qwen4ExpDecoderLayer.Residual, firstIds: MLXArray, secondIds: MLXArray,
+        firstState: CBv2RecurrentStateEvaluation, secondState: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?, parents: [Int: PagedLayerCache],
+        views: inout (first: [PagedLayerCache], second: [PagedLayerCache]),
+        holdAt: (layer: Int, root: MLXArray)? = nil
     ) -> Bool {
-        guard build.next < end else { return false }
-        let firstState = build.firstState
-        let secondState = build.secondState
-        var a = build.a
-        var b = build.b
         var submits = true
-        let built = SwitchGLUSortScope.$minimumAssignments.withValue(build.sortMinimumAssignments) {
+        var firstIds = firstIds
+        var secondIds = secondIds
+        return SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
             () -> Bool in
-            for i in build.next ..< end {
+            for i in range {
                 let layer = layers[i]
-                let states = copyPrefixStateIndices([i])
-                // The PLE layer (1): both windows' `hiddenStates + ple(...)` first,
-                // with the call and arguments of `cbv2ForwardDeferred`'s own branch,
-                // the second window's PLE state seeded from the first's in between
-                // (staged by the first call, as when the forward makes it).
-                var pleHidden: (MLXArray, MLXArray)?
-                if Qwen4ExpCopyPrefix.pairLeadShare, layer.isLinear, layer.hasPLE,
-                    let ple = layer.ple, Qwen4ExpVerifyTile8.window?.pairedInput != nil
-                {
-                    let hiddenA = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(a)), inputIds: firstIds,
-                        recurrentState: [firstState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    guard
-                        secondState.seedFromDetached(
-                            Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState)
+                if let holdAt, i == holdAt.layer {
+                    // From here on the lead waits for `root`, as the late layers
+                    // do (`finishPairLead`): the same bits, a later start.
+                    guard i > range.lowerBound,
+                        case .pending(let branchA, let hyperA, let injectionA) = a,
+                        case .pending(let branchB, let hyperB, let injectionB) = b,
+                        let heldA = Qwen4ExpCopyPrefix.bits(branchA, behind: holdAt.root),
+                        let heldB = Qwen4ExpCopyPrefix.bits(branchB, behind: holdAt.root)
                     else { return false }
-                    let hiddenB = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(b)), inputIds: secondIds,
-                        recurrentState: [secondState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    pleHidden = (hiddenA, hiddenB)
-                }
-                let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
-                func seed() -> Bool {
-                    states.allSatisfy {
-                        $0 == seededPLE || secondState.seedFromDetached($0, from: firstState)
+                    a = .pending(branch: heldA, hyper: hyperA, injection: injectionA)
+                    b = .pending(branch: heldB, hyper: hyperB, injection: injectionB)
+                    if layers[i ..< range.upperBound].contains(where: { $0.hasPLE }) {
+                        firstIds = Qwen4ExpCopyPrefix.ids(firstIds, behind: holdAt.root)
+                        secondIds = Qwen4ExpCopyPrefix.ids(secondIds, behind: holdAt.root)
                     }
                 }
-                // Layer 0's inputs are embeddings (`.hidden`), layer 1's mixers take
-                // the PLE sums: both layers' mixers are made per window, then
-                // projected as one (`pairedHiddenInput`).
-                let prepared =
-                    layer.pairedInput(a, b)
-                    ?? (Qwen4ExpCopyPrefix.pairLeadShare
-                        ? layer.pairedHiddenInput(a, b, pleHidden: pleHidden) : nil)
-                var branches: (MLXArray, MLXArray?)?
-                if let prepared, Qwen4ExpVerifyTile8.window?.pairedOutput != nil {
-                    branches = layer.pairedRecurrent(
-                        prepared, modelLayerIndex: i, first: firstState, second: secondState,
-                        seed: seed)
-                    if let branches, branches.1 == nil { return false }
+                let states = copyPrefixStateIndices([i])
+                func seed() -> Bool {
+                    states.allSatisfy { secondState.seedFromDetached($0, from: firstState) }
                 }
+                var prepared: (Qwen4ExpDecoderLayer.PreparedInput, Qwen4ExpDecoderLayer.PreparedInput)?
+                var branches: (MLXArray, MLXArray?)?
+                // Attention: the views of both windows; nil for a DeltaNet layer.
+                var viewA: PagedLayerCache?
+                var viewB: PagedLayerCache?
+                if layer.isLinear {
+                    // As a paired pass runs a layer: shared input projection, step
+                    // and output projection where they apply (not in layers 0 and 1).
+                    prepared = layer.pairedInput(a, b)
+                    if let prepared, Qwen4ExpVerifyTile8.window?.pairedOutput != nil {
+                        branches = layer.pairedRecurrent(
+                            prepared, modelLayerIndex: i, first: firstState, second: secondState,
+                            seed: seed)
+                        if let branches, branches.1 == nil { return false }
+                    }
+                } else {
+                    guard let parent = parents[i], let attention = layer.selfAttn,
+                        let first = parent.speculativeWindowViewAfter(width: 4)
+                    else { return false }
+                    views.first.append(first)
+                    viewA = first
+                    if let input = layer.pairedAttentionInput(a, b) {
+                        // As `AdjacentLane.attend`: one launch for both input
+                        // projections, each window's write and read, one launch
+                        // for both output projections.
+                        let outA: MLXArray = attention.cbv2Forward(
+                            input.left.mixer.1, cache: first, projected: input.projected.0,
+                            beforeOutput: true)
+                        guard Self.leadWindowBuilt(first),
+                            let next = first.speculativeWindowViewAfter(width: 4)
+                        else { return false }
+                        views.second.append(next)
+                        viewB = next
+                        let outB: MLXArray = attention.cbv2Forward(
+                            input.right.mixer.1, cache: next, projected: input.projected.1,
+                            beforeOutput: true)
+                        guard Self.leadWindowBuilt(next) else { return false }
+                        let pair = attention.pairedOutput(outA, outB)
+                        prepared = (input.left, input.right)
+                        branches = (pair.0, pair.1)
+                    }
+                }
+                let shared = branches != nil
                 let held =
                     Qwen4ExpPairExperts.isServed
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
@@ -4326,16 +4428,27 @@ final class Qwen4ExpTextModelInner: Module {
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
                     a = layer.cbv2ForwardDeferred(
-                        a, inputIds: firstIds, modelLayerIndex: i, attentionCache: nil,
+                        a, inputIds: firstIds, modelLayerIndex: i,
+                        attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first, pleHidden: pleHidden?.0)
+                        expertsInput: held?.first)
                     guard branches != nil || seed() else { return false }
+                    if let first = viewA, !shared {
+                        // The second window's view opens after the first's write.
+                        guard Self.leadWindowBuilt(first),
+                            let next = first.speculativeWindowViewAfter(width: 4)
+                        else { return false }
+                        views.second.append(next)
+                        viewB = next
+                    }
                     b = layer.cbv2ForwardDeferred(
-                        b, inputIds: secondIds, modelLayerIndex: i, attentionCache: nil,
+                        b, inputIds: secondIds, modelLayerIndex: i,
+                        attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second, pleHidden: pleHidden?.1)
+                        expertsInput: held?.second)
+                    if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
                     return true
                 }
                 guard seeded else { return false }
@@ -4346,11 +4459,12 @@ final class Qwen4ExpTextModelInner: Module {
                     a = a.replacingBranch(out.0)
                     b = b.replacingBranch(branchB)
                 }
-                // Each layer but the last of this part is its own submission.
-                if submits, i + 1 < end, case .pending(let branchA, _, _) = a,
+                if submits, i + 1 < range.upperBound, case .pending(let branchA, _, _) = a,
                     case .pending(let branchB, _, _) = b,
-                    let statesA = firstState.detachedStagedEvaluationRoots(for: states),
-                    let statesB = secondState.detachedStagedEvaluationRoots(for: states)
+                    let statesA = states.isEmpty
+                        ? [] : firstState.detachedStagedEvaluationRoots(for: states),
+                    let statesB = states.isEmpty
+                        ? [] : secondState.detachedStagedEvaluationRoots(for: states)
                 {
                     do {
                         try withError { fault in
@@ -4362,40 +4476,6 @@ final class Qwen4ExpTextModelInner: Module {
             }
             return true
         }
-        guard built else { return false }
-        build.a = a
-        build.b = b
-        build.next = end
-        return true
-    }
-
-    /// The complete lead: the first window's prefix carrying the second's lane.
-    private func finishPairLead(
-        _ build: Qwen4ExpPairLeadBuild, secondIds: MLXArray
-    ) -> Qwen4ExpSpeculativeVerifyPrefix? {
-        let count = build.next
-        guard count == Qwen4ExpCopyPrefix.pairLeadLayers,
-            let firstRoots = build.firstState.detachedStagedEvaluationRoots(for: build.leadIndices),
-            let secondRoots = build.secondState.detachedStagedEvaluationRoots(for: build.leadIndices)
-        else { return nil }
-        let prefix = Qwen4ExpSpeculativeVerifyPrefix(
-            owner: self, requestID: build.requestID, expectedTokens: build.first,
-            expectedPosition: build.firstPosition, layerIndices: Array(0 ..< count),
-            stateIndices: build.leadIndices, residual: build.a, detachedEvaluation: build.firstState,
-            sortMinimumAssignments: build.sortMinimumAssignments,
-            hcWindowActive: Qwen4ExpHCWindow.current != nil,
-            verifyTile8Active: Qwen4ExpVerifyTile8.window != nil,
-            stream: MLX.Stream.defaultStream,
-            evaluationRoots: build.a.parts + build.b.parts + firstRoots + secondRoots)
-        prefix.opensPair = true
-        prefix.lead = Qwen4ExpPairLeadLane(
-            tokens: build.second, position: build.firstPosition + 4, ids: secondIds,
-            residual: build.b, evaluation: build.secondState, leadIndices: build.leadIndices,
-            laneIndices: build.laneIndices, completed: count)
-        CBv2MTPCopyPrefixScope.$fillLayers.withValue(count) {
-            Qwen4ExpCopyPrefix.recordBuilt(layers: count)
-        }
-        return prefix
     }
 
     private var cbv2AttendsEarly: Bool {
@@ -5949,41 +6029,14 @@ enum Qwen4ExpCopyPrefix {
         return count
     }()
 
-    /// The paired window runs the model's last layer (39, attention) in step
-    /// with the current window as well, as it runs 3..38: one read of its
-    /// weights for both, and the short round is the paired window's final
-    /// norm and head alone. Its K/V goes to an ahead view like every other
-    /// paired attention layer's, adopted only with the whole prefix.
-    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LAST=0`.
-    static let pairLast: Bool = {
-        let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LAST")
-        if enabledByEnvironment, adjacentLayers > 0 {
-            let msg =
-                on
-                ? "[qwen4-pair] last layer paired: the short round is the head alone\n"
-                : "[qwen4-pair] last layer not paired (DARKBLOOM_QWEN4_MTP_PAIR_LAST=0)\n"
-            FileHandle.standardError.write(Data(msg.utf8))
-        }
-        return on
-    }()
-
     /// The paired window's last layer (38) runs behind the round's result, in
     /// the time the host reads it back, and not beside the round.
-    /// Default: on only without the pair lead. With the lead the long round's
-    /// gap holds the lead, so layer 38 runs in step with the current window
-    /// (one weight read for both) and the lead takes the paired window's
-    /// prefix as its source: ArthurOstapenko's arrangement (2e3b1fe9).
-    /// `DARKBLOOM_QWEN4_MTP_PAIR_TAIL=1` or `=0` forces it either way.
+    /// Off by default since the pair lead fills that gap;
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_TAIL=1` turns it on.
     static let pairTail: Bool = {
-        let name = "DARKBLOOM_QWEN4_MTP_PAIR_TAIL"
-        let on =
-            Qwen4ExpEnvironment.snapshot[name] != nil
-            ? Qwen4ExpPrefillMoE.flag(name) : pairLeadLayers == 0
-        if enabledByEnvironment, adjacentLayers > 0 {
-            let msg = "[qwen4-pair] tail \(on ? "on" : "off") (lead \(pairLeadLayers))\n"
-            FileHandle.standardError.write(Data(msg.utf8))
-        }
-        return on
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
     }()
 
     /// The same BF16 bits, ready only once `root` is: an integer sum with zero,
@@ -6001,9 +6054,6 @@ enum Qwen4ExpCopyPrefix {
     /// Run `ids(_:behind:)` once at load: with the default twenty early layers
     /// nothing else builds its small integer kernels before the first use.
     static func warmPairFill() {
-        _ = pairLeadSplit
-        _ = pairLeadShare
-        _ = pairLast
         guard enabledByEnvironment, adjacentLayers > 0,
             pairTail || pairLeadLayers > 0
                 || (CBv2MTPCopyPrefixScope.pairFillLayers > 0
@@ -6024,59 +6074,129 @@ enum Qwen4ExpCopyPrefix {
     /// Longest prefix without an attention layer.
     static let recurrentOnlyLayers = 3
 
-    /// A paired pass also runs the first layers (all recurrent) of the next two
-    /// copied windows, behind its own result, for the pass after next
-    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 3, 1 to 3 layers; 0: off, and
-    /// `pairFillLayers` fills the gap of the short round instead). Mechanism and
+    /// A paired pass also runs the first layers of the next two copied windows,
+    /// behind its own result (or beside it, `pairLeadBeside`), for the pass after
+    /// next (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 19, 1 to `maximumPairLead`
+    /// layers; 0: off, and `pairFillLayers` fills the gap of the short round
+    /// instead). From 4 on the lead holds attention layers (layer 3, 7, ...),
+    /// whose K/V go two and three windows past the frontier. Mechanism and
     /// default by ArthurOstapenko (948da374, 2e3b1fe9).
     static let pairLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 3 }
-        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 0 }
+        else { return 19 }
+        guard let count = Int(raw), (1 ... maximumPairLead).contains(count) else { return 0 }
         return count
     }()
-    /// Layers of a split pair lead that run behind the long round's result.
-    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_FIRST` (1 or 2).
-    static let pairLeadFirst: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_FIRST"]
-        return raw.flatMap { Int($0) } == 1 ? 1 : 2
+
+    /// The deepest pair lead: it never reaches the paired window's last layers.
+    static let maximumPairLead = 30
+
+    /// The last n layers of the pair lead start behind the result of the short
+    /// round, in which the GPU otherwise waits for the host, and not beside that
+    /// round (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE=1` or `2`; default 0: all start
+    /// behind the paired round). At least one layer stays early; any other value
+    /// is 0.
+    static let pairLeadLate: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw)
+        else { return pairLeadLayers > 1 && pairLeadBesideLayers < pairLeadLayers ? 1 : 0 }
+        return count > 0 && count < pairLeadLayers ? count : 0
     }()
 
-    /// The pair lead in two parts: the first `pairLeadFirst` layers of both
-    /// windows behind the long round's result, the other layers behind the short
-    /// round's, which otherwise leaves the GPU idle while the host reads it back.
-    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SPLIT=0`.
-    static let pairLeadSplit: Bool = {
-        let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SPLIT")
-            && pairLeadLayers > 1
-        if enabledByEnvironment, adjacentLayers > 0, pairLeadLayers > 0 {
-            let msg =
-                on
-                ? "[qwen4-pair] lead split: \(min(pairLeadFirst, pairLeadLayers - 1)) of \(pairLeadLayers) layers behind the long round, the others behind the short round\n"
-                : "[qwen4-pair] lead split off: \(pairLeadLayers) lead layers behind the long round\n"
-            FileHandle.standardError.write(Data(msg.utf8))
-        }
-        return on
+    /// The pair lead's early layers start beside the paired round in flight,
+    /// in their own command buffers on the same queue, instead of behind its
+    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but three). Their
+    /// inputs are the paired window's states of the lead layers, which the
+    /// previous lead (or this round's own early layers) staged, so nothing but
+    /// the order of submission puts them after the round. Late layers
+    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`) default to 0 here and, where set,
+    /// still wait for the short round's result.
+    ///
+    /// `=E` (a number): only layers 0..<E start beside the round; the next ones
+    /// up to the late layers wait for the round's result (the gap after the
+    /// long round), so both gaps stay filled and the layers past them run
+    /// beside. `on` / `true` / `yes`: every early layer beside (E = all; the
+    /// late default is then 0). Note that `=1` means one layer from this
+    /// version on.
+    static let pairLeadBesideLayers: Int = {
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return max(0, pairLeadLayers - 3) }
+        if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
+        return max(0, Int(raw) ?? 0)
+    }()
+    static var pairLeadBeside: Bool { pairLeadBesideLayers > 0 }
+
+    /// A lead deeper than 3 layers only once the current copy has held for
+    /// this many pairs in a row (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HELD`, default
+    /// 2; 0: always). Until then, and again after any break, the lead is the
+    /// three-layer one in the two gaps, as with `DARKBLOOM_QWEN4_MTP_PAIR_LEAD=3`.
+    static let pairLeadHeldPairs: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HELD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw), count >= 0
+        else { return 2 }
+        return count
     }()
 
-    /// The pair lead's layers 0 and 1 share the DeltaNet input projection, step
-    /// and output projection between its two windows, as layer 2 does: the same
-    /// paired launches (`pairedInputs`, `qwen4PairStep`, `pairOutput`, each
-    /// checked at load) on the mixers each window makes alone (layer 1: after
-    /// both windows' PLE additions).
-    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE=0`.
-    static let pairLeadShare: Bool = {
-        let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE")
-        if enabledByEnvironment, adjacentLayers > 0, pairLeadLayers > 0 {
-            let msg =
-                on
-                ? "[qwen4-pair] lead layers 0 and 1 share their DeltaNet projections and step\n"
-                : "[qwen4-pair] lead layers 0 and 1 per window (DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE=0)\n"
-            FileHandle.standardError.write(Data(msg.utf8))
+    /// Pairs held in a row by the current request (a pair held: the lead
+    /// behind it was adopted, so both its windows were accepted whole).
+    nonisolated(unsafe) private static var streak: (request: CBv2RequestID, held: Int)?
+    /// Per request: leads built and adopted by depth.
+    nonisolated(unsafe) private static var leadCounts:
+        (request: CBv2RequestID, built: [Int: Int], adopted: [Int: Int])?
+    private static let statsEnabled: Bool =
+        logEnabled
+        || ["1", "true", "yes", "on"].contains(
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_STATS"]?.lowercased() ?? "")
+    nonisolated(unsafe) private static var exitHook = false
+
+    /// The depth of the next lead for `request`.
+    static func pairLeadDepth(for request: CBv2RequestID) -> Int {
+        guard pairLeadLayers > recurrentOnlyLayers, pairLeadHeldPairs > 0 else { return pairLeadLayers }
+        let held = streak.map { $0.request == request ? $0.held : 0 } ?? 0
+        return held >= pairLeadHeldPairs ? pairLeadLayers : recurrentOnlyLayers
+    }
+
+    /// A lead of `request` was adopted (`held`) or a window that a lead or a
+    /// pair stood on was not.
+    static func recordPairLead(_ request: CBv2RequestID, held: Bool) {
+        let before = streak.map { $0.request == request ? $0.held : 0 } ?? 0
+        streak = (request, held ? before + 1 : 0)
+    }
+
+    static func countPairLead(_ request: CBv2RequestID, depth: Int, adopted: Bool) {
+        guard statsEnabled else { return }
+        if leadCounts?.request != request {
+            flushPairLeadCounts()
+            leadCounts = (request, [:], [:])
+            if !exitHook {
+                exitHook = true
+                atexit { Qwen4ExpCopyPrefix.flushPairLeadCounts() }
+            }
         }
-        return on
-    }()
+        if adopted {
+            leadCounts?.adopted[depth, default: 0] += 1
+        } else {
+            leadCounts?.built[depth, default: 0] += 1
+        }
+    }
+
+    /// One line per request: leads built, adopted and dropped (built but not
+    /// adopted, the last one possibly still pending) by depth.
+    static func flushPairLeadCounts() {
+        guard let counts = leadCounts else { return }
+        leadCounts = nil
+        let parts = counts.built.keys.sorted().map { depth -> String in
+            let built = counts.built[depth] ?? 0, adopted = counts.adopted[depth] ?? 0
+            return "depth \(depth): built \(built) adopted \(adopted) dropped \(built - adopted)"
+        }
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-pair-lead-stats] request \(counts.request) \(parts.joined(separator: "; "))\n"
+                    .utf8))
+    }
 
     /// Half of the model's 40 layers, the limit set for this work.
     static let maximumLayers = 20
@@ -6241,12 +6361,21 @@ final class Qwen4ExpPairLeadLane {
     let leadIndices: [Int]
     let laneIndices: [Int]
     let completed: Int
+    /// Layers `completed ..< total` are still to be built (`finishPairLead`),
+    /// with the first window's ids.
+    let late: (firstIds: MLXArray, total: Int)?
+    /// This window's views of the attention layers among its first `completed`
+    /// layers, in order: each behind the first window's view of that layer.
+    let views: [PagedLayerCache]
 
     init(
         tokens: [Int], position: Int, ids: MLXArray, residual: Qwen4ExpDecoderLayer.Residual,
         evaluation: CBv2RecurrentStateEvaluation, leadIndices: [Int], laneIndices: [Int],
-        completed: Int
+        completed: Int, late: (firstIds: MLXArray, total: Int)? = nil,
+        views: [PagedLayerCache] = []
     ) {
+        self.late = late
+        self.views = views
         self.tokens = tokens
         self.position = position
         self.ids = ids
@@ -6255,43 +6384,6 @@ final class Qwen4ExpPairLeadLane {
         self.leadIndices = leadIndices
         self.laneIndices = laneIndices
         self.completed = completed
-    }
-}
-
-/// A pair lead built in two parts (`Qwen4ExpCopyPrefix.pairLeadSplit`): what
-/// the second part continues from. Held only by the partial prefix.
-final class Qwen4ExpPairLeadBuild {
-    let requestID: CBv2RequestID
-    let first: [Int]
-    let second: [Int]
-    let firstPosition: Int
-    let sortMinimumAssignments: Int?
-    let firstState: CBv2RecurrentStateEvaluation
-    let secondState: CBv2RecurrentStateEvaluation
-    let leadIndices: [Int]
-    let laneIndices: [Int]
-    var a: Qwen4ExpDecoderLayer.Residual
-    var b: Qwen4ExpDecoderLayer.Residual
-    /// Layers of both windows built so far.
-    var next = 0
-
-    init(
-        requestID: CBv2RequestID, first: [Int], second: [Int], firstPosition: Int,
-        sortMinimumAssignments: Int?, firstState: CBv2RecurrentStateEvaluation,
-        secondState: CBv2RecurrentStateEvaluation, leadIndices: [Int], laneIndices: [Int],
-        a: Qwen4ExpDecoderLayer.Residual, b: Qwen4ExpDecoderLayer.Residual
-    ) {
-        self.requestID = requestID
-        self.first = first
-        self.second = second
-        self.firstPosition = firstPosition
-        self.sortMinimumAssignments = sortMinimumAssignments
-        self.firstState = firstState
-        self.secondState = secondState
-        self.leadIndices = leadIndices
-        self.laneIndices = laneIndices
-        self.a = a
-        self.b = b
     }
 }
 
@@ -6318,9 +6410,7 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     /// The second window of a pair lead (`buildPairLead`).
     var lead: Qwen4ExpPairLeadLane?
     var carriesPairLead: Bool { lead != nil }
-    /// A split pair lead's first part: never staged, only continued.
-    var continuation: Qwen4ExpPairLeadBuild?
-    var continuesLead: Bool { continuation != nil }
+    var awaitsLateLayers: Bool { lead?.late != nil }
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     var layerCount: Int { layerIndices.count }
     static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
@@ -6389,13 +6479,18 @@ final class Qwen4ExpCopyPrefixCheck {
     nonisolated(unsafe) private static var windows = 0
     nonisolated(unsafe) private static var totals: [String: (arrays: Int, values: Int, differing: Int)] = [:]
 
-    init(_ staged: Qwen4ExpSpeculativeVerifyPrefix) {
+    init(_ staged: Qwen4ExpSpeculativeVerifyPrefix, earlyKV taken: [[MLXArray]]? = nil) {
         self.staged = staged
         Self.waiting?()
         Self.waiting = nil
         // The gathers are copies. They join the pages' write chain, so they read
         // before the ordinary pass below writes there.
-        earlyKV = staged.attentionViews.map { view in
+        earlyKV = taken ?? Self.storedKV(staged.attentionViews)
+    }
+
+    /// The K/V that windows computed ahead on `views` wrote, copied now.
+    static func storedKV(_ views: [PagedLayerCache]) -> [[MLXArray]] {
+        views.map { view in
             let window = view.aheadWindow!
             return view.storedKVForCheck(start: window.frontier, count: window.width)
         }
@@ -6430,8 +6525,16 @@ final class Qwen4ExpCopyPrefixCheck {
         guard let early, let late, early.count == late.count, !early.isEmpty else {
             return note(kind, detail + " (missing)", values: 1, differing: 1)
         }
-        for (index, (a, b)) in zip(early, late).enumerated() {
+        for (index, (stored, b)) in zip(early, late).enumerated() {
             let name = "\(detail)[\(index)]"
+            // The second window of a paired step keeps the tape of all eight
+            // steps (kaankolcu's lazy state); its own four are the last ones.
+            var a = stored
+            if a.ndim == b.ndim, a.ndim >= 2, a.dim(1) == 8, b.dim(1) == 4,
+                a.shape.dropFirst(2) == b.shape.dropFirst(2)
+            {
+                a = a[0..., 4 ..< 8]
+            }
             guard a.shape == b.shape, a.dtype == b.dtype, a.size > 0 else {
                 note(kind, name + " \(a.shape) \(a.dtype) / \(b.shape) \(b.dtype)", values: 1, differing: 1)
                 continue
@@ -6451,9 +6554,13 @@ final class Qwen4ExpCopyPrefixCheck {
         }
     }
 
+    /// `laneViews`: the early windows ran two or more windows past the
+    /// frontier, and the ordinary pass ran the same window as its paired one,
+    /// on these views (one an attention layer): compare against those instead
+    /// of the caches.
     func compare(
         residual: Qwen4ExpDecoderLayer.Residual, recurrentState: CBv2RecurrentStateEvaluation,
-        caches: [any CBv2AttendingLayerCache]
+        caches: [any CBv2AttendingLayerCache], laneViews: [PagedLayerCache]? = nil
     ) {
         // Take every array of both sides now; look at values later.
         typealias Pair = (kind: String, detail: String, early: [MLXArray]?, late: [MLXArray]?)
@@ -6475,7 +6582,12 @@ final class Qwen4ExpCopyPrefixCheck {
         var hosts: [(detail: String, early: [Int32], late: [Int32])] = []
         for (index, view) in staged.attentionViews.enumerated() {
             let window = view.aheadWindow!
-            let cache = caches[index] as! PagedLayerCache
+            let lane = laneViews.flatMap { index < $0.count ? $0[index] : nil }
+            if laneViews != nil, lane == nil {
+                pairs.append(("kv", "attention \(index) (no lane view)", nil, nil))
+                continue
+            }
+            let cache = lane ?? (caches[index] as! PagedLayerCache)
             let range = window.frontier ..< window.frontier + window.width
             pairs.append(
                 (
@@ -6484,15 +6596,20 @@ final class Qwen4ExpCopyPrefixCheck {
                     cache.storedKVForCheck(start: window.frontier, count: window.width)
                 ))
             let rows = window.indexWindow.map { [$0.rawKeys, $0.positions] }
+            let lateRows: [MLXArray]?
+            if let lane {
+                lateRows = lane.aheadWindow?.indexWindow.map { [$0.rawKeys, $0.positions] }
+            } else {
+                lateRows = cache.qwen4IndexKeys.flatMap { keys in
+                    cache.qwen4IndexPositionIds.map {
+                        [keys[0..., range, 0...], $0[0..., range]]
+                    }
+                }
+            }
             pairs.append(
                 (
                     "index", "attention \(index)",
-                    index == 0 ? Self.planted("index", rows) : rows,
-                    cache.qwen4IndexKeys.flatMap { keys in
-                        cache.qwen4IndexPositionIds.map {
-                            [keys[0..., range, 0...], $0[0..., range]]
-                        }
-                    }
+                    index == 0 ? Self.planted("index", rows) : rows, lateRows
                 ))
             let early = view.rowStateForCheck, late = cache.rowStateForCheck
             pairs.append(
@@ -6616,14 +6733,19 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
             let source = source as? Qwen4ExpSpeculativeVerifyPrefix, source.isAdjacent
         else { return nil }
         // Both windows' ids depend on `after`, so no layer of either runs beside
-        // the pass in flight.
+        // the pass in flight; with `pairLeadBeside` they do not, and the lead
+        // starts as soon as the queue lets it.
+        // Deep only once the copy has held (`pairLeadHeldPairs`); a shallow
+        // lead keeps to the gaps.
+        let total = Qwen4ExpCopyPrefix.pairLeadDepth(for: requestID)
+        let beside = Qwen4ExpCopyPrefix.pairLeadBeside && total > Qwen4ExpCopyPrefix.recurrentOnlyLayers
         func ids(_ tokens: [Int]) -> MLXArray? {
             guard tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) })
             else { return nil }
             var values = tokens.map { Int32($0) }
             if Qwen4ExpCopyPrefix.checkFault == "token" { values[values.count - 1] ^= 1 }
-            return Qwen4ExpCopyPrefix.ids(
-                MLXArray(values).reshaped([1, values.count]), behind: after)
+            let plain = MLXArray(values).reshaped([1, values.count])
+            return beside ? plain : Qwen4ExpCopyPrefix.ids(plain, behind: after)
         }
         guard let firstIds = ids(first), let secondIds = ids(second) else { return nil }
         return hcWindow.withWindow(firstIds) {
@@ -6631,41 +6753,33 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
                 model.buildPairLead(
                     requestID: requestID, first: first, firstIds: firstIds, second: second,
                     secondIds: secondIds, source: source,
-                    sortMinimumAssignments: sortMinimumAssignments)
-            }
-        }
-    }
-
-    /// The rest of a split pair lead, started when `after` (the short round's
-    /// result) is ready: its ids are made behind it, as the first part's were.
-    package func cbv2ContinueMTPPairLead(
-        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
-        guard let partial = lead as? Qwen4ExpSpeculativeVerifyPrefix,
-            let build = partial.continuation
-        else { return nil }
-        func ids(_ tokens: [Int]) -> MLXArray? {
-            guard tokens.count == 4,
-                tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) })
-            else { return nil }
-            var values = tokens.map { Int32($0) }
-            if Qwen4ExpCopyPrefix.checkFault == "token" { values[values.count - 1] ^= 1 }
-            return Qwen4ExpCopyPrefix.ids(
-                MLXArray(values).reshaped([1, values.count]), behind: after)
-        }
-        guard let firstIds = ids(build.first), let secondIds = ids(build.second) else {
-            partial.continuation = nil
-            return nil
-        }
-        return hcWindow.withWindow(firstIds) {
-            verifyTile8.withWindow(firstIds) {
-                model.continuePairLead(partial, firstIds: firstIds, secondIds: secondIds)
+                    sortMinimumAssignments: sortMinimumAssignments,
+                    total: total, hold: beside ? after : nil)
             }
         }
     }
 }
 
+extension Qwen4ExpTextModel {
+    package func cbv2FinishMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        guard let early = lead as? Qwen4ExpSpeculativeVerifyPrefix,
+            let ids = early.lead?.late?.firstIds
+        else { return nil }
+        return hcWindow.withWindow(ids) {
+            verifyTile8.withWindow(ids) { model.finishPairLead(early, behind: after) }
+        }
+    }
+}
+
 extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
+    package func cbv2FinishMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        languageModel.cbv2FinishMTPPairLead(lead, after: after)
+    }
+
     package var cbv2MTPCopyPrefixEnabled: Bool {
         languageModel.cbv2MTPCopyPrefixEnabled
     }
@@ -6706,12 +6820,6 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
         languageModel.cbv2BuildMTPPairLead(
             requestID: requestID, first: first, second: second, source: source,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
-    }
-
-    package func cbv2ContinueMTPPairLead(
-        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
-        languageModel.cbv2ContinueMTPPairLead(lead, after: after)
     }
 }
 
