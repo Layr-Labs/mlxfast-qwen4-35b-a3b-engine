@@ -37,6 +37,13 @@
 // performs (xor 1, 2, 4, 8, 16), exchanged so that lane j < 8 finishes
 // dimension j (one divide and gate per lane). Kill switch:
 // `DARKBLOOM_QWEN4_QSA_SDPA_FAST=0`.
+//
+// Given the raw q/k projections (`Qwen4QKPrework`), the same launch also does
+// the q/k norm and rope `qwen4_qsa_qk_norm_rope` would do for its own rows
+// (that kernel's per-row code; a separate launch otherwise), and one
+// threadgroup per kv head writes that head's window keys. Checked at load
+// against `qwen4_qsa_qk_norm_rope` + `verifyKernel`. Kill switch:
+// `DARKBLOOM_QWEN4_QSA_QK_PREWORK=0`.
 
 import Foundation
 import MLX
@@ -75,6 +82,33 @@ enum PagedDirectVectorSDPA {
 
     static let fastMaximumPages: Int32 = 1 << 18
 
+    static let preworkEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
+
+    static func preworkActive(_ dtype: DType) -> Bool {
+        preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
+    }
+
+    /// Whether `prework` describes this window's q/k projections in the
+    /// layout the fused launch reads.
+    static func preworkFits(
+        _ prework: Qwen4QKPrework, queries: MLXArray, keys: MLXArray
+    ) -> Bool {
+        let q = prework.rawQueries
+        let k = prework.rawKeys
+        return prework.rotaryDim == 64 && q.ndim == 4 && k.ndim == 4
+            && q.dim(0) == 1 && q.dim(1) == queries.dim(2) && q.dim(2) == queries.dim(1)
+            && q.dim(3) == headDim && q.dtype == queries.dtype
+            && k.dim(0) == 1 && k.dim(1) == keys.dim(2) && k.dim(2) == keys.dim(1)
+            && k.dim(3) == headDim && k.dtype == queries.dtype
+            && prework.queryNorm.ndim == 1 && prework.queryNorm.dim(0) == headDim
+            && prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
+    }
+
     /// Query heads per threadgroup and keys per load batch of the fast launch.
     static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
         width >= 3 ? (2, 2) : (1, 1)
@@ -95,6 +129,7 @@ enum PagedDirectVectorSDPA {
         let qL: Int
         let verifyPlan: Bool
         let fast: Bool
+        let rotaryDim: Int
     }
 
     private static let launchCacheLimit = 64
@@ -189,7 +224,8 @@ enum PagedDirectVectorSDPA {
         offsets: MLXArray,
         writeSlots: [Int32],
         frontier: Int,
-        scale: Float
+        scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
         guard isEnabled,
             Device.defaultDevice().deviceType == .gpu,
@@ -248,6 +284,9 @@ enum PagedDirectVectorSDPA {
 
         // The fast launch addresses a page's rows with 32-bit offsets.
         let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
+        let fused = fast ? prework.flatMap {
+            preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
+        } : nil
 
         let meta = verifyPlan
             ? windowMeta(frontier: frontier, width: qL, bound: bound0)
@@ -257,15 +296,24 @@ enum PagedDirectVectorSDPA {
         let scaleArray = cachedScale(scale)
 
         let launch = launch(
-            dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast)
+            dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+            rotaryDim: fused?.rotaryDim ?? 0)
         // This only builds a lazy node. Decline before publishing the fence
         // if construction fails. Never retry a write after evaluation starts.
         guard let outputs = try? withError({
-            launch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, positionsOrSlots, meta, vbase,
-                group.writeFence, scaleArray,
-            ])
+            launch(
+                fused.map {
+                    [
+                        $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
+                        plan.table, positionsOrSlots, meta, vbase,
+                        group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
+                        cachedScale($0.eps), cachedScale($0.logBase),
+                    ]
+                } ?? [
+                    queries, keys, values, gate, segment.storage,
+                    plan.table, positionsOrSlots, meta, vbase,
+                    group.writeFence, scaleArray,
+                ])
         }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
 
         group.writeFence = outputs[1]
@@ -274,11 +322,13 @@ enum PagedDirectVectorSDPA {
     }
 
     private static func launch(
-        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool
+        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
+        rotaryDim: Int = 0
     ) -> MLXFast.MLXFastKernel.Launch {
         cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast)
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+                rotaryDim: rotaryDim)
         ) {
             let gqa = qH / kvH
             let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
@@ -292,9 +342,11 @@ enum PagedDirectVectorSDPA {
                 ("DO_CAUSAL", qL > 1),
             ]
             if fast { template.append(("UNR", shape.unr)) }
+            if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
             let verifying =
                 (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
-            return (fast ? fastVerifyKernel : verifyPlan ? verifying : kernel).prepare(
+            let fastKernel = rotaryDim > 0 ? preworkKernel : fastVerifyKernel
+            return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
                 template: template,
                 grid: (1024 * (qH / shape.hpt), qL, 1),
                 threadGroup: (1024, 1, 1),
@@ -737,6 +789,17 @@ enum PagedDirectVectorSDPA {
         source: fastKernelSource,
         header: fastHeader)
 
+    private static let preworkKernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_vector_gated_qk",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base",
+        ],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: fastKernelSource,
+        header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
+
     private static let fastKernelSource = """
             constexpr int BN = 32;
             constexpr int BD = 32;
@@ -748,6 +811,10 @@ enum PagedDirectVectorSDPA {
             threadgroup float outputs[RB][BN * BDP];
             threadgroup float max_scores[HPT][BN];
             threadgroup float sum_exp_scores[HPT][BN];
+            #ifdef CBV2_QK_PREWORK
+            threadgroup T qrow[HPT][D];
+            threadgroup T krow[4][D];
+            #endif
 
             const int hg_idx = int(threadgroup_position_in_grid.x);
             const int q_seq_idx = int(threadgroup_position_in_grid.y);
@@ -766,6 +833,7 @@ enum PagedDirectVectorSDPA {
             const size_t v_offset = size_t(vbase[0]);
 
             // Fused single-writer in-place KV write, as in the verify launch.
+            #ifndef CBV2_QK_PREWORK
             if (hg_idx == 0 && q_seq_idx == 0) {
               const int total_vecs = KVH * qL * 32;
               const int64_t k_s1 = k_strides[1];
@@ -797,6 +865,7 @@ enum PagedDirectVectorSDPA {
                 next_offsets[0] = offsets[0] + qL;
               }
             }
+            #endif
 
             const int q_head_base = hg_idx * HPT;
             const int limit = DO_CAUSAL ? (N - qL + q_seq_idx + 1) : N;
@@ -819,11 +888,132 @@ enum PagedDirectVectorSDPA {
             const int d0 = int(simd_lid) * 8;
             const float q_scale = scale[0];
 
+            #ifdef CBV2_QK_PREWORK
+            // q/k norm and rope of this threadgroup's rows (q_norm / k_norm, then the
+            // rope of the first ROT values), each row with `qwen4_qsa_qk_norm_rope`'s
+            // per-row code: simdgroup s < HPT takes the query row of head q_head_base + s,
+            // HPT <= s < HPT + qL the key row of token s - HPT of this kv head.
+            {
+              constexpr int N_READS = 4;
+              constexpr int BLOCKS = D / (32 * N_READS);
+              constexpr int HALF = ROT / 2;
+              static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
+              const int sgp = int(simd_gid);
+              const bool is_q = sgp < HPT;
+              if (is_q || sgp < HPT + qL) {
+                const uint lane = simd_lid;
+                const int l = is_q ? q_seq_idx : sgp - HPT;
+                const int64_t base = is_q
+                    ? int64_t(l) * xq_strides[1] + int64_t(q_head_base + sgp) * xq_strides[2]
+                    : int64_t(l) * xk_strides[1] + int64_t(kv_head_idx) * xk_strides[2];
+                const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+                const int offset = int(offsets[0]);
+                const float pos_l = static_cast<float>(int(l) + offset);
+                float costheta[N_READS];
+                float sintheta[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  const int d = int(lane) * N_READS + i2;
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  costheta[i2] = metal::fast::cos(theta);
+                  sintheta[i2] = metal::fast::sin(theta);
+                }
+                float values[BLOCKS * N_READS];
+                float wvs[BLOCKS * N_READS];
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    wvs[blk * N_READS + i2] =
+                        static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+                  }
+                }
+                float total = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int blk = 0; blk < BLOCKS; ++blk) {
+                    for (int i2 = 0; i2 < N_READS; ++i2) {
+                      const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                      const float v0 = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
+                      values[blk * N_READS + i2] = v0;
+                      const float squared = v0 * v0;
+                      total = squared + total;
+                    }
+                  }
+                  total = 0.0f + total;
+                }
+                total = simd_sum(total);
+                T nrm[BLOCKS * N_READS];
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  const float mean = total * (1.0f / float(D));
+                  const float shifted = mean + eps[0];
+                  const float inv = metal::precise::rsqrt(shifted);
+                  for (int e = 0; e < BLOCKS * N_READS; ++e) {
+                    const float n = values[e] * inv;
+                    const float wscale = 1.0f + wvs[e];
+                    nrm[e] = static_cast<T>(n * wscale);
+                  }
+                }
+                threadgroup T* row = is_q ? qrow[sgp] : krow[sgp - HPT];
+                T partner[N_READS];
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
+                }
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i2 = 0; i2 < N_READS; ++i2) {
+                    const int d = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                    if (d >= ROT) {
+                      row[d] = nrm[blk * N_READS + i2];
+                    } else if (d < HALF) {
+                      float x1 = static_cast<float>(nrm[i2]);
+                      float x2 = static_cast<float>(partner[i2]);
+                      float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
+                      float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
+                      row[d] = static_cast<T>(rx1);
+                      row[d + HALF] = static_cast<T>(rx2);
+                    }
+                  }
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The KV write of this kv head's window tokens: one threadgroup per kv head.
+            if (q_seq_idx == 0 && q_head_base % GQA == 0) {
+              const int64_t v_s1 = v_strides[1];
+              const int64_t v_s2 = v_strides[2];
+              const int64_t v_s3 = v_strides[3];
+              for (int vidx = int(lin); vidx < qL * 32; vidx += 1024) {
+                const int vec_d = vidx & 31;
+                const int wt = vidx >> 5;
+                const int pos = frontier + wt;
+                const int wpage = table[pos >> 4] - bound0;
+                const int wslot = pos & 15;
+                const size_t dst =
+                    (((size_t)wpage * KVH + size_t(kv_head_idx)) * S + size_t(wslot)) * D
+                    + size_t(vec_d) * 8;
+                const int64_t v_base =
+                    int64_t(kv_head_idx) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3;
+                for (int e = 0; e < 8; ++e) {
+                  segment[dst + size_t(e)] = krow[wt][vec_d * 8 + e];
+                }
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, v_base, v_s3);
+              }
+              if (hg_idx == 0 && lin == 0) {
+                fence[0] = previous[0] + 1;
+                next_offsets[0] = offsets[0] + qL;
+              }
+            }
+            #endif
             float qv[HPT][8];
             float o[HPT][8];
             float max_score[HPT];
             float sum_exp_score[HPT];
 
+            #ifndef CBV2_QK_PREWORK
             const int64_t q_s1 = q_strides[1];
             const int64_t q_s2 = q_strides[2];
             const int64_t q_s3 = q_strides[3];
@@ -840,6 +1030,18 @@ enum PagedDirectVectorSDPA {
               max_score[h] = -metal::numeric_limits<float>::max();
               sum_exp_score[h] = 0.0f;
             }
+            #else
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[h][j] = q_scale * static_cast<float>(qrow[h][d0 + j]);
+                o[h][j] = 0.0f;
+              }
+              max_score[h] = -metal::numeric_limits<float>::max();
+              sum_exp_score[h] = 0.0f;
+            }
+            #endif
 
             float kv[8];
             float vv[8];
@@ -849,22 +1051,30 @@ enum PagedDirectVectorSDPA {
             float kn[8];
             float vn[8];
             if (i_new < limit) {
-              const int64_t k_s1 = k_strides[1];
-              const int64_t k_s2 = k_strides[2];
-              const int64_t k_s3 = k_strides[3];
               const int64_t v_s1 = v_strides[1];
               const int64_t v_s2 = v_strides[2];
               const int64_t v_s3 = v_strides[3];
               const int local_t = i_new - frontier;
-              const int64_t kb =
-                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
               const int64_t vb =
                   int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+            #ifdef CBV2_QK_PREWORK
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                kn[j] = static_cast<float>(krow[local_t][d0 + j]);
+                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              }
+            #else
+              const int64_t k_s1 = k_strides[1];
+              const int64_t k_s2 = k_strides[2];
+              const int64_t k_s3 = k_strides[3];
+              const int64_t kb =
+                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 8; ++j) {
                 kn[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
                 vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
               }
+            #endif
             }
             // Page p, slot s of this kv head and lane: kbase + p * KVH * S * D + s * D.
             const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
@@ -1330,6 +1540,101 @@ enum PagedDirectVectorSDPA {
             && bits(segmentA) == bits(segmentB)
     }
 
+    /// One window of the fused q/k self-check: `prepare` (the q/k norm and
+    /// rope launch) + `verifyKernel` against the fused launch on the raw
+    /// projections (separate segment copies), bit for bit.
+    private static func checkPrework(
+        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
+        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool {
+        let kvH = 2
+        let qH = 16
+        let frontier = n - qL
+        let rowPages = (n + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func segment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentA = segment()
+        let segmentB = segment()
+        // The model's q projection is the first half of each head's row.
+        let rawQueries =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let rawKeys =
+            (MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
+            .asType(dtype)
+        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype)
+        let gate =
+            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let previous = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        eval(segmentA, segmentB, table, rawQueries, rawKeys, values, gate)
+        guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
+        let reference = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: false)([
+                prepared.queries, prepared.keys, values, gate, segmentA, table, offsets, meta,
+                vbase, previous, scale,
+            ])
+        let candidate = launch(
+            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+            rotaryDim: rotaryDim)([
+                rawQueries, rawKeys, values, gate, segmentB, table, offsets, meta, vbase,
+                previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
+            ])
+        guard reference.count == 3, candidate.count == 3 else { return false }
+        eval(reference + candidate)
+        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+        return bits(reference[0]) == bits(candidate[0])
+            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+            && bits(segmentA) == bits(segmentB)
+    }
+
+    /// Load-time self-check of the fused q/k launch (after `preCheckFast`
+    /// passed for `dtype`): the widths and row lengths of `preCheckFast`, two
+    /// magnitudes, the model's own norm weights. Returns whether it matched;
+    /// a mismatch keeps the separate q/k launch.
+    static func preCheckPrework(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        guard preworkEnabled, fastActive(dtype), rotaryDim == 64,
+            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+        else { return nil }
+        let cases: [(width: Int, keys: Int)] = [
+            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+            (3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
+        ]
+        var same = true
+        for (index, c) in cases.enumerated() where same {
+            for (seed, magnitude) in [(UInt64(71), Float(1)), (UInt64(73), Float(6))] where same {
+                same = checkPrework(
+                    dtype: dtype, width: c.width, keys: c.keys,
+                    seed: seed + UInt64(16 * index), magnitude: magnitude,
+                    queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+                    rotaryDim: rotaryDim, prepare: prepare)
+            }
+        }
+        cacheLock.withLock { preworkVerdicts[dtype] = same }
+        return same
+    }
+
     /// Load-time self-check of the fast verify launch at every width it
     /// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
     /// that cross a page, the longest row, two input magnitudes. Returns
@@ -1390,5 +1695,44 @@ public enum CBv2SDPATail {
 public enum Qwen4PagedVerifySDPA {
     public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
         PagedDirectVectorSDPA.preCheckFast(dtypes: dtypes)
+    }
+
+    /// The fused q/k launch's self-check; nil when it does not apply.
+    /// `prepare(rawQueries, rawKeys, ropeOffsets)` is the separate q/k launch.
+    public static func preCheckPrework(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        PagedDirectVectorSDPA.preCheckPrework(
+            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+            rotaryDim: rotaryDim, prepare: prepare)
+    }
+}
+
+/// The raw q/k projections of a verify window, for a launch that does their
+/// norm and rope itself (`PagedDirectVectorSDPA`): `rawQueries [1, L, HQ, D]`
+/// and `rawKeys [1, L, KVH, D]` (projection views), the norm weights and eps,
+/// `logBase = log2(rope base)` and the rotary width.
+public struct Qwen4QKPrework {
+    public let rawQueries: MLXArray
+    public let rawKeys: MLXArray
+    public let queryNorm: MLXArray
+    public let keyNorm: MLXArray
+    public let eps: Float
+    public let logBase: Float
+    public let rotaryDim: Int
+
+    public init(
+        rawQueries: MLXArray, rawKeys: MLXArray, queryNorm: MLXArray, keyNorm: MLXArray,
+        eps: Float, logBase: Float, rotaryDim: Int
+    ) {
+        self.rawQueries = rawQueries
+        self.rawKeys = rawKeys
+        self.queryNorm = queryNorm
+        self.keyNorm = keyNorm
+        self.eps = eps
+        self.logBase = logBase
+        self.rotaryDim = rotaryDim
     }
 }

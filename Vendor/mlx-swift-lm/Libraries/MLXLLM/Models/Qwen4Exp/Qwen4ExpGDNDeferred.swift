@@ -911,13 +911,50 @@ extension Qwen4ExpTextModel {
 }
 
 extension Qwen35GatedDeltaNet {
+    typealias PairedProjection = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
+
+    func pairedInputs(_ first: MLXArray, _ second: MLXArray)
+        -> (PairedProjection, PairedProjection)?
+    {
+        guard qwen4Tile, hasFusedInputProjection, convDim == 8192,
+            valueDim == 4096, numVHeads == 32, headVDim == 128,
+            first.shape == [1, 4, 2048], second.shape == first.shape,
+            first.dtype == .bfloat16, second.dtype == first.dtype,
+            let launch = Qwen4ExpVerifyTile8.window?.pairedInput
+        else { return nil }
+        let joined = concatenated([first, second], axis: 1)
+        let ticket = Qwen4ExpVerifyTile8.PairTicket(joined, launch)
+        let p = Qwen4ExpVerifyTile8.$pair.withValue(ticket) {
+            projectInputs(joined, B: 1, S: 8)
+        }
+        guard ticket.used else { return nil }
+        func slice(_ rows: Range<Int>) -> PairedProjection {
+            (p.qkv[0..., rows, 0...], p.z[0..., rows, 0..., 0...],
+             p.b[0..., rows, 0...], p.a[0..., rows, 0...])
+        }
+        let left = slice(0 ..< 4)
+        let right = slice(4 ..< 8)
+        if Qwen4ExpCopyPrefix.checkEnabled {
+            // Validate both *live* inputs, including the current target.
+            for (x, got) in [(first, left), (second, right)] {
+                let ref = projectInputs(x, B: 1, S: 4)
+                let checks = zip([got.qkv, got.z, got.b, got.a], [ref.qkv, ref.z, ref.b, ref.a])
+                    .map { all($0.0.view(dtype: .uint16) .== $0.1.view(dtype: .uint16)) }
+                eval(checks)
+                precondition(checks.allSatisfy { $0.item(Bool.self) }, "paired GDN input mismatch")
+            }
+        }
+        return (left, right)
+    }
+
     /// The MTP verify window of one row with the deferred state stack: the
     /// stacked verify launch's values (`cbv2ForwardCaptured`'s fused branch),
     /// staged as a compact prefix replay. nil (nothing staged) where the mode
     /// is not active or the layer is not covered.
     func qwen4DeferredVerify(
         _ inputs: MLXArray, modelLayerIndex: Int,
-        recurrentState: [CBv2RecurrentStateEvaluation]
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        projected: PairedProjection? = nil
     ) -> MLXArray? {
         let B = inputs.dim(0)
         let S = inputs.dim(1)
@@ -930,7 +967,7 @@ extension Qwen35GatedDeltaNet {
         let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
             self.projectInputs($0, B: B, S: S).qkv
         }
-        let (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
+        let (qkv, z, b, a) = projected ?? projectInputs(projectionInput, B: B, S: S)
         let state = recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
         let convState =
             state?.conv
