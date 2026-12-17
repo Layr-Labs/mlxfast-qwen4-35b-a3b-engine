@@ -101,16 +101,19 @@ enum Qwen4ExpGDNPrefillSeq {
     ) -> (MLXArray, MLXArray) {
         let B = q.dim(0)
         let T = q.dim(1)
+        let Dk = keyHeadDim
+        let Hk = q.dim(2)
         let Hv = v.dim(2)
         let Dv = v.dim(3)
+        precondition(q.dim(3) == Dk && Hv % Hk == 0)
         let built = kernel(blockT: blockT(for: q.dtype), valueBlock: valueBlock, deferY: deferY)
         let outputs = built(
             [q, k, v, g, beta, state, MLXArray(T)],
             template: [
                 ("InT", q.dtype),
-                ("Dk", q.dim(3)),
+                ("Dk", Dk),
                 ("Dv", Dv),
-                ("Hk", q.dim(2)),
+                ("Hk", Hk),
                 ("Hv", Hv),
             ],
             grid: (threads * (Dv / valueBlock), Hv, B),

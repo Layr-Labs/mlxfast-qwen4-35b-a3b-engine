@@ -319,7 +319,7 @@ final class Qwen4ExpPLEShardGather {
         inputs.append(contentsOf: grouped.operands[1...])
         let launch = Qwen4ExpPLEGroupedGather.preparedLaunch(
             groups: grouped.groups, scalesDType: layout.scalesDType,
-            words: layout.words, groupsCount: layout.groups, groupSize: layout.groupSize,
+            words: layout.words, quantGroups: layout.groups, groupSize: layout.groupSize,
             n: n, headEmbedDim: headEmbedDim)
         return launch(inputs)[0]
     }

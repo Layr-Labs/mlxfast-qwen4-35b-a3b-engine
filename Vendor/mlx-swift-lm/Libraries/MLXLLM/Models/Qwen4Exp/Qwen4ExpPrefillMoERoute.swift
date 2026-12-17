@@ -268,23 +268,63 @@ enum Qwen4ExpPrefillMoE {
         let kind = "sort bm\(tileRows)"
         if verdict(kind) == false { return nil }
         let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-        let out = sortKernel(
-            [flat, MLXArray([Int32(n), Int32(bound)])],
-            template: [("BM", tileRows)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [[n], [n], [n], [bound * 4], [1]],
-            outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+        let out: [MLXArray]
+        let scanBlock: Int
+        switch tileRows {
+        case 32:
+            scanBlock = 32
+            out = sortKernel(
+                [flat, MLXArray([Int32(n), Int32(bound)])],
+                template: [("BM", 32)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+        case 64:
+            scanBlock = 64
+            out = sortKernel(
+                [flat, MLXArray([Int32(n), Int32(bound)])],
+                template: [("BM", 64)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+        case 128:
+            scanBlock = 128
+            out = sortKernel(
+                [flat, MLXArray([Int32(n), Int32(bound)])],
+                template: [("BM", 128)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+        default:
+            return nil
+        }
         let got = Sorted(
             ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
             tileRows: tileRows, maxTiles: bound)
         if verdict(kind) == true { return got }
 
         let want = reference()
-        let scan = scanKernel(
-            [want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
-            template: [("BM", tileRows), ("MAXE", 256)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
+        let scan: [MLXArray]
+        switch scanBlock {
+        case 32:
+            scan = scanKernel(
+                [want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
+                template: [("BM", 32), ("MAXE", 256)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
+        case 64:
+            scan = scanKernel(
+                [want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
+                template: [("BM", 64), ("MAXE", 256)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
+        default:
+            scan = scanKernel(
+                [want.ids, MLXArray([Int32(n), Int32(256), Int32(bound)])],
+                template: [("BM", 128), ("MAXE", 256)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[bound * 4], [1]], outputDTypes: [.uint32, .uint32])
+        }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         eval(got.ids, got.inverse, got.rowMap, got.tiles, got.tileCount)
         eval(want.ids, want.inverse, want.rowMap, scan[0], scan[1])

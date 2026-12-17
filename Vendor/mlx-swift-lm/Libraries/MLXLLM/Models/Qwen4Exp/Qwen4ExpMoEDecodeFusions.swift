@@ -175,6 +175,20 @@ enum Qwen4ExpMoEDecodeFolds {
     /// the front (router softmax/top-8 recomputed per routed threadgroup,
     /// routed and shared gate/up/SwiGLU, shared gate logit) and the tail.
     /// Nil where any part is not covered.
+    private static let dummyIndexLock = NSLock()
+    nonisolated(unsafe) private static var dummyIndexCache: [Int: MLXArray] = [:]
+
+    private static func dummyIndices(rows: Int) -> MLXArray {
+        if let hit = dummyIndexLock.withLock({ dummyIndexCache[rows] }) { return hit }
+        let arr = MLXArray.zeros([rows, 8], dtype: .uint32)
+        eval(arr)
+        return dummyIndexLock.withLock {
+            if let hit = dummyIndexCache[rows] { return hit }
+            if dummyIndexCache.count < 16 { dummyIndexCache[rows] = arr }
+            return arr
+        }
+    }
+
     static func routedBlock(
         _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
         sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int], multirow: Bool = false
@@ -189,13 +203,14 @@ enum Qwen4ExpMoEDecodeFolds {
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
             let shared = qmvPacking(sharedDown, rows: rows),
-            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32))
+            let banks = switchMLP.qwen4DecodeBanks(dummyIndices(rows: rows))
         else { return nil }
         let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
             Qwen4ExpAffineQMV.tryMoEFrontRouted(
                 x: $0, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
                 routerLogits: routerLogits.reshaped(rows, 256),
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow))?.routed ?? $0
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow))?.routed
+                ?? $0
         }
         guard
             let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
@@ -203,20 +218,26 @@ enum Qwen4ExpMoEDecodeFolds {
                 routerLogits: routerLogits.reshaped(rows, 256),
                 rowsAdjacent: moeRowsAdjacent(multirow: multirow))
         else { return nil }
-        let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
-            Qwen4ExpAffineQMV.tryMoETail(
-                sharedX: $0, shared: shared, routedX: front.routed,
+        let adjacent = moeRowsAdjacent(multirow: multirow)
+        let tail = Qwen4ExpExpertTail(shared: shared, routed: banks.down, rows: rows)
+        func runTail(_ input: MLXArray) -> MLXArray? {
+            if !multirow, adjacent, x.dim(-1) == 2048,
+                let y = tail.apply(
+                    input, routed: front.routed, ids: front.ids, scores: front.scores,
+                    gateLogit: front.gateLogit)
+            {
+                return y
+            }
+            return Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: input, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
                 gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow)) ?? $0
+                rowsAdjacent: adjacent)
         }
-        guard
-            let y = Qwen4ExpAffineQMV.tryMoETail(
-                sharedX: tailInput, shared: shared, routedX: front.routed,
-                indices: front.ids, routed: banks.down, scores: front.scores,
-                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow))
-        else { return nil }
+        let warmedTailShared = Qwen4ExpWeightWarm.before(
+            front.swiglu, .sharedDown, weights: [shared.weight], anchor: routerLogits)
+        let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", warmedTailShared) { runTail($0) ?? $0 }
+        guard let y = runTail(tailInput) else { return nil }
         return y.reshaped(outputShape)
     }
 

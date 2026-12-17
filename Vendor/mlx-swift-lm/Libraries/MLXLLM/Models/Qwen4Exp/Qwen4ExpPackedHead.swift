@@ -53,6 +53,33 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         return launch([x, bank.payload]).first
     }
 
+    private static let r8Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PACKED_HEAD_R8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let tg8Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PACKED_HEAD_TG8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static func preparedLaunch(
+        kernel: MLXFast.MLXFastKernel, rows: Int, grid: (Int, Int, Int), threadGroup: (Int, Int, Int)
+    ) -> MLXFast.MLXFastKernel.Launch {
+        let tc: Int
+        switch rows {
+        case 2: tc = 2
+        case 3: tc = 3
+        default: tc = 4
+        }
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("TC", tc), ("N_SIZE", Self.n)],
+            grid: grid, threadGroup: threadGroup,
+            outputShapes: [[1, tc, Self.n]], outputDTypes: [.bfloat16])
+    }
+
     /// Compare every unmasked logit with the promoted target projection.
     /// Only publish successful widths, and never evaluate while holding the lock.
     func prepare(_ linear: Linear) {
@@ -85,21 +112,24 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(payload)
             var launches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+            var variantNotes = [String]()
             for rows in 2 ... 4 {
-                let launch = Self.tile.prepare(
-                    template: [("T", DType.bfloat16), ("TC", rows), ("N_SIZE", Self.n)],
-                    grid: (32, 2, Self.n / 8), threadGroup: (32, 2, 1),
-                    outputShapes: [[1, rows, Self.n]], outputDTypes: [.bfloat16])
+                let r4 = Self.preparedLaunch(
+                    kernel: Self.tile, rows: rows, grid: (32, 2, Self.n / 8), threadGroup: (32, 2, 1))
+                let stock: (MLXArray) -> MLXArray? = { x in
+                    Qwen4ExpAffineQMV.tryMatmul(
+                        x: x, weight: sources[0], scales: sources[1], biases: sources[2],
+                        bits: 6, groupSize: 64, multiToken: true,
+                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: true)
+                }
                 var inputs = [MLXArray]()
+                var refs = [MLXArray]()
                 for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
                     let x = (MLXRandom.normal(
                         [1, rows, 2048], key: MLXRandom.key(UInt64(0x4844_3600 + 16 * rows + i)))
                         * scale).asType(.bfloat16)
-                    guard let reference = Qwen4ExpAffineQMV.tryMatmul(
-                        x: x, weight: sources[0], scales: sources[1], biases: sources[2],
-                        bits: 6, groupSize: 64, multiToken: true,
-                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: true),
-                        let result = launch([x, payload]).first,
+                    guard let reference = stock(x),
+                        let result = r4([x, payload]).first,
                         result.shape == reference.shape, result.dtype == reference.dtype
                     else {
                         break
@@ -109,23 +139,70 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                     try checkedEval(same)
                     guard same.item(Bool.self) else { break }
                     inputs.append(x)
+                    refs.append(reference)
                 }
                 guard inputs.count == 3 else { continue }
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                let r4Faster = try Qwen4ExpKernelChoice.preferAlternative(
                     "6-bit head rows=\(rows)", outputs: 1
                 ) { packed, i in
-                    if packed { return launch([inputs[i], payload]) }
-                    guard let ref = Qwen4ExpAffineQMV.tryMatmul(
-                        x: inputs[i], weight: sources[0], scales: sources[1], biases: sources[2],
-                        bits: 6, groupSize: 64, multiToken: true,
-                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: true)
-                    else { return [] }
-                    return [ref]
+                    if packed { return r4([inputs[i], payload]) }
+                    return stock(inputs[i]).map { [$0] } ?? []
                 }
                 try error.check()
-                if faster { launches[rows] = launch }
+                var bestLaunch: MLXFast.MLXFastKernel.Launch? = r4Faster ? r4 : nil
+                var bestLabel = r4Faster ? "r4" : "stock"
+
+                func tryChallenger(
+                    _ label: String, kernel: MLXFast.MLXFastKernel,
+                    grid: (Int, Int, Int), threadGroup: (Int, Int, Int)
+                ) {
+                    let cand = (try? withError { cerr -> MLXFast.MLXFastKernel.Launch? in
+                        let launch = Self.preparedLaunch(
+                            kernel: kernel, rows: rows, grid: grid, threadGroup: threadGroup)
+                        for i in 0 ..< 3 {
+                            guard let got = launch([inputs[i], payload]).first,
+                                got.shape == refs[i].shape, got.dtype == refs[i].dtype
+                            else { return nil }
+                            try cerr.check()
+                            let same = all(
+                                got.view(dtype: .uint16) .== refs[i].view(dtype: .uint16))
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
+                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                            "6-bit head \(label) vs \(bestLabel) rows=\(rows)", outputs: 1
+                        ) { useCand, i in
+                            if useCand { return launch([inputs[i], payload]) }
+                            if let bestLaunch { return bestLaunch([inputs[i], payload]) }
+                            return stock(inputs[i]).map { [$0] } ?? []
+                        }
+                        try cerr.check()
+                        return faster ? launch : nil
+                    }) ?? nil
+                    if let cand {
+                        bestLaunch = cand
+                        bestLabel = label
+                    }
+                }
+                if Self.r8Enabled {
+                    tryChallenger(
+                        "r8", kernel: Self.tileR8, grid: (32, 2, Self.n / 16),
+                        threadGroup: (32, 2, 1))
+                }
+                if Self.tg8Enabled {
+                    tryChallenger(
+                        "tg8", kernel: Self.tileTG8, grid: (32, 8, Self.n / 32),
+                        threadGroup: (32, 8, 1))
+                }
+                if let bestLaunch {
+                    launches[rows] = bestLaunch
+                    variantNotes.append("\(rows):\(bestLabel)")
+                }
             }
             guard !launches.isEmpty else { return nil }
+            let variantsMsg = variantNotes.joined(separator: ",")
+            FileHandle.standardError.write(
+                Data("[qwen4-packed-head] winner per width: [\(variantsMsg)]\n".utf8))
             return Bank(
                 sources: sources, identities: ids, stream: stream,
                 payload: payload, launches: launches)
@@ -145,6 +222,18 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         name: "qwen4_packed_head_r4",
         inputNames: ["x", "bank"], outputNames: ["y"],
         source: tileSource, header: dotHeader,
+        ensureRowContiguous: true)
+
+    private static let tileR8 = MLXFast.metalKernel(
+        name: "qwen4_packed_head_r8",
+        inputNames: ["x", "bank"], outputNames: ["y"],
+        source: tileR8Source, header: dotHeader,
+        ensureRowContiguous: true)
+
+    private static let tileTG8 = MLXFast.metalKernel(
+        name: "qwen4_packed_head_r4_tg8",
+        inputNames: ["x", "bank"], outputNames: ["y"],
+        source: tileTG8Source, header: dotHeader,
         ensureRowContiguous: true)
 
     // Each four-row tile has eight 768-byte payloads, then 512 bytes of factors.
@@ -229,6 +318,140 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < 4; ++r) {
             // The twelve original fragments in qmv_unpack<8, 6> order.
+            const uchar4 a = as_type<uchar4>(first[r]);
+            const uchar2 b = as_type<uchar2>(last[r]);
+            float wf[12];
+            wf[0] = a.x & 0x3f;
+            wf[1] = a.x & 0xc0;
+            wf[2] = a.y & 0x0f;
+            wf[3] = a.y & 0xf0;
+            wf[4] = a.z & 0x03;
+            wf[5] = a.z & 0xfc;
+            wf[6] = a.w & 0x3f;
+            wf[7] = a.w & 0xc0;
+            wf[8] = b.x & 0x0f;
+            wf[9] = b.x & 0xf0;
+            wf[10] = b.y & 0x03;
+            wf[11] = b.y & 0xfc;
+            const ushort2 pair = as_type<ushort2>(factors[r]);
+            const float s = float(as_type<T>(pair.x));
+            const float bias = float(as_type<T>(pair.y));
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              result[t][r] += head_dot(wf, xv[t], s, bias, sums[t]);
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + tile * 4 + r] = T(value);
+          }
+        }
+        """
+
+    private static let tileR8Source = """
+        const uint base_tile = (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * 2;
+        const uint lane = thread_index_in_simdgroup;
+        float result[TC][8] = {};
+        for (int k = 0; k < 8; ++k) {
+          float xv[TC][8];
+          float sums[TC];
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            sums[t] = load_head_input<T>(x + t * 2048 + k * 256 + lane * 8, xv[t]);
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int half = 0; half < 2; ++half) {
+            const device uint* base = bank + (base_tile + half) * 1664;
+            const device uint* p = base + k * 192;
+            const uint4 first = ((const device uint4*)p)[lane];
+            const ushort4 last = ((const device ushort4*)(p + 128))[lane];
+            const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const uchar4 a = as_type<uchar4>(first[r]);
+              const uchar2 b = as_type<uchar2>(last[r]);
+              float wf[12];
+              wf[0] = a.x & 0x3f;
+              wf[1] = a.x & 0xc0;
+              wf[2] = a.y & 0x0f;
+              wf[3] = a.y & 0xf0;
+              wf[4] = a.z & 0x03;
+              wf[5] = a.z & 0xfc;
+              wf[6] = a.w & 0x3f;
+              wf[7] = a.w & 0xc0;
+              wf[8] = b.x & 0x0f;
+              wf[9] = b.x & 0xf0;
+              wf[10] = b.y & 0x03;
+              wf[11] = b.y & 0xfc;
+              const ushort2 pair = as_type<ushort2>(factors[r]);
+              const float s = float(as_type<T>(pair.x));
+              const float bias = float(as_type<T>(pair.y));
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                result[t][half * 4 + r] += head_dot(wf, xv[t], s, bias, sums[t]);
+              }
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int half = 0; half < 2; ++half) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const float value = simd_sum(result[t][half * 4 + r]);
+              if (lane == 0) y[t * N_SIZE + (base_tile + half) * 4 + r] = T(value);
+            }
+          }
+        }
+        """
+
+    private static let tileTG8Source = """
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint tile = threadgroup_position_in_grid.z * 8 + sg;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T x_tg[TC][2048];
+        threadgroup float sum_tg[TC][256];
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          const device T* xp = x + t * 2048 + sg * 256 + lane * 8;
+          T xb[8];
+          for (int i = 0; i < 8; ++i) xb[i] = xp[i];
+          float s = 0.0f;
+          for (int i = 0; i < 8; i += 4) {
+            s += xb[i] + xb[i + 1] + xb[i + 2] + xb[i + 3];
+          }
+          sum_tg[t][sg * 32 + lane] = s;
+          threadgroup T* xd = x_tg[t] + sg * 256 + lane * 8;
+          for (int i = 0; i < 8; ++i) xd[i] = xb[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device uint* base = bank + tile * 1664;
+        float result[TC][4] = {};
+        for (int k = 0; k < 8; ++k) {
+          const device uint* p = base + k * 192;
+          const uint4 first = ((const device uint4*)p)[lane];
+          const ushort4 last = ((const device ushort4*)(p + 128))[lane];
+          const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
+          float xv[TC][8];
+          float sums[TC];
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            const threadgroup T* xt_src = x_tg[t] + k * 256 + lane * 8;
+            for (int i = 0; i < 8; i += 4) {
+              xv[t][i] = xt_src[i];
+              xv[t][i + 1] = xt_src[i + 1] / 64.0f;
+              xv[t][i + 2] = xt_src[i + 2] / 16.0f;
+              xv[t][i + 3] = xt_src[i + 3] / 4.0f;
+            }
+            sums[t] = sum_tg[t][k * 32 + lane];
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
             const uchar4 a = as_type<uchar4>(first[r]);
             const uchar2 b = as_type<uchar2>(last[r]);
             float wf[12];
