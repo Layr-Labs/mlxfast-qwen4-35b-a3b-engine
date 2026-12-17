@@ -3405,9 +3405,20 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 try CBv2SDPAGateLanes.preCheck() ?? -1
             }
         }
+        if CBv2SDPATail.isEnabled {
+            _ = qwen4PromptLaunchMatches("qwen4-sdpa-tail") {
+                try CBv2SDPATail.preCheck() ?? -1
+            }
+        }
+        if CBv2ParallelArgMax.vectorEnabled {
+            _ = qwen4PromptLaunchMatches("qwen4-pick-vector") {
+                try CBv2ParallelArgMax.preCheckVector() ?? -1
+            }
+        }
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -3433,7 +3444,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+        Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            CBv2ParallelArgMax.prepareGreedyWindows()
+        }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0"
@@ -3443,6 +3458,20 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+        // GDN prompt windows: the gated output norm in one launch.
+        if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn,
+            gdn.qkNormalization == .qwen4L2, case .sigmoid = gdn.norm.gateActivation
+        {
+            Qwen4ExpGDNGatedNorm.preCheckPrompt(
+                weight: gdn.norm.weight, eps: gdn.norm.eps, valueHeads: gdn.numVHeads)
+        }
+        // QSA prompt blocks: the causal mask in the softmax launch.
+        if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn,
+            attention.headDim == 256
+        {
+            CBv2Qwen4CausalSoftmax.preCheck(
+                heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+        }
     }
 
     func prepareRouterGEMVSelfChecks() {
@@ -4338,22 +4367,33 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpPrefillMoENax.gemmEnabled, let block = model.layers.first?.mlp else { return }
         var state: UInt64 = 0x9E37_79B9_7F4A_7C15
         let start = DispatchTime.now().uptimeNanoseconds
-        let ok: Bool =
-            (try? withError { _ -> Bool in
-                for tokens in [512, 1024, 128] {
-                    let values: [Float] = (0 ..< tokens * 2048).map { _ in
-                        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-                        return Float(Int((state >> 33) % 2001) - 1000) / 500
+        // `fast`: with REG_FAST's 32-row tiles where it applies; otherwise
+        // the record's run, unchanged.
+        func run(fast: Bool) -> Bool {
+            Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
+                (try? withError { _ -> Bool in
+                    for tokens in [512, 1024, 128] {
+                        let values: [Float] = (0 ..< tokens * 2048).map { _ in
+                            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                            return Float(Int((state >> 33) % 2001) - 1000) / 500
+                        }
+                        let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
+                        let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
+                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                        }
+                        guard let y = result else { continue }
+                        try checkedEval(y)
                     }
-                    let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
-                    let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
-                        Qwen4ExpSparseMoePrefill.apply(block, x)
-                    }
-                    guard let y = result else { continue }
-                    try checkedEval(y)
-                }
-                return true
-            }) ?? false
+                    return true
+                }) ?? false
+            }
+        }
+        var ok = run(fast: false)
+        // REG_FAST checks and settles its first-use checks whatever its switch says.
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
+            Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
+            ok = run(fast: false)
+        }
         if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(

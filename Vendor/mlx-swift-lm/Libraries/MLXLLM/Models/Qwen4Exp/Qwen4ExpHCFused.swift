@@ -205,8 +205,13 @@ enum Qwen4ExpHCFused {
             Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
             Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
             Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
-            let original = groupedUpmixActKernel
+            let stock = groupedUpmixActKernel
         else { return }
+        // The pair competes with the kernel `apply` selects: the lanes form
+        // where its own check passed (`Qwen4ExpHCUpmixLanes`), else the stock.
+        let original =
+            Qwen4ExpHCUpmixLanes.verified
+            ? (Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true) ?? stock) : stock
         for width in 2 ... 4 {
             let key = UpmixLaunchKey(
                 kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
@@ -444,19 +449,17 @@ enum Qwen4ExpHCFused {
         // `actOnce`: the up-mix reads launch A's activations.
         let actKernel = activated == nil ? nil : (grouped ? groupedUpmixActKernel : upmixActKernel)
         let stockUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
-        // `Qwen4ExpHCUpmixLanes`: the four stream gates side by side; it also
-        // replaces the paired launch, which takes them in turn.
-        let lanesKernel =
+        let selectedUpmixKernel =
             Qwen4ExpHCUpmixLanes.verified && plan.up.bits == 8
-            ? Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped) : nil
-        let selectedUpmixKernel = lanesKernel ?? stockUpmixKernel
+            ? (Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped) ?? stockUpmixKernel)
+            : stockUpmixKernel
         let upmixLaunch = Self.upmixLaunch(
             UpmixLaunchKey(
                 kernel: ObjectIdentifier(selectedUpmixKernel), tokens: tokens, hidden: plan.hidden,
                 hcCount: plan.hcCount, rows: plan.rows, dtype: hyper.dtype, bits: plan.up.bits,
                 groupSize: plan.up.groupSize, packsPerThread: plan.packsPerThread, grouped: grouped),
             kernel: selectedUpmixKernel,
-            allowPair: lanesKernel == nil && plan.windowLimit == maxTokens && actKernel != nil && grouped
+            allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
                 && tokenGrouped == nil && actOnceOverride == nil)
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if actKernel != nil, let activated {

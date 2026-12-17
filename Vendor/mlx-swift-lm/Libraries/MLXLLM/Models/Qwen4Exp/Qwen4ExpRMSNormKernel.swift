@@ -509,6 +509,7 @@ enum Qwen4ExpQSAQKKernel {
         let keyHeads: Int
         let rotaryDim: Int
         let contract: Int
+        let lanes: Bool
     }
 
     private static let launchCacheLimit = 128
@@ -556,15 +557,16 @@ enum Qwen4ExpQSAQKKernel {
             batch * length * (queryHeads + keyHeads) <= rowCap
         else { return nil }
         let contract = contractOverride ?? 2
+        let lanes = Qwen4ExpQSAQKLanes.active
         let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
         let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
         let launch = cachedLaunch(
             for: LaunchKey(
                 dtype: q.dtype, batch: batch, length: length, dimensions: dimensions,
                 queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
-                contract: contract)
+                contract: contract, lanes: lanes)
         ) {
-            kernel.prepare(
+            (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel).prepare(
                 template: [
                     ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
                     ("ROT", rotaryDim), ("CONTRACT", contract),

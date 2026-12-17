@@ -15,6 +15,29 @@ enum Qwen4ExpGDNPackedWindow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// The FP32 state rows load after the conv, gate and norm producers
+    /// instead of first: the same loads and values, later in the program.
+    /// Loading them first made the producers' own small reads wait behind
+    /// 64 KB a head. Bench (us a launch, with the 2 MB warm beside it):
+    /// S = 2 / 3 / 4 12.95 / 13.99 / 14.86 -> 12.24 / 12.92 / 13.58, all
+    /// five outputs equal on 80 banks. The load-time packed check
+    /// (`Qwen4ExpGDNDeferred.preferPacked`) still compares it with the stock
+    /// step bit for bit. Kill: `DARKBLOOM_QWEN4_GDN_STATE_LATE=0`.
+    static let stateLate: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_STATE_LATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let stateLoad = """
+        float state_rows[RPS][n_per_t];
+        for (int r = 0; r < RPS; ++r) {
+          const uint dv_row = sg * RPS + uint(r);
+          \(Qwen4ExpGDNFusedStep.vecStateLoad)
+        }
+
+        """
+
     static func covers(hk: Int, hv: Int, rps: Int) -> Bool {
         hk == 16 && hv == 32 && rps == 4
     }
@@ -83,13 +106,7 @@ enum Qwen4ExpGDNPackedWindow {
         threadgroup float tg_g[S];
         threadgroup float tg_beta[S];
 
-        float state_rows[RPS][n_per_t];
-        for (int r = 0; r < RPS; ++r) {
-          const uint dv_row = sg * RPS + uint(r);
-          \(Qwen4ExpGDNFusedStep.vecStateLoad)
-        }
-
-        // Separate SIMD groups for the conv, gates and norm inputs. The last
+        \(stateLate ? "" : stateLoad)// Separate SIMD groups for the conv, gates and norm inputs. The last
         // S groups before the decay group can compute z's sigmoid up front.
         const uint norm_s = sg - (NSG - 1 - S);
         V w_pre;
@@ -173,7 +190,7 @@ enum Qwen4ExpGDNPackedWindow {
 
         // A pending prefix uses only the incoming state and the previous
         // tape. It can start before the new window's producers rendezvous.
-        float state[RPS][n_per_t];
+        \(stateLate ? stateLoad : "")float state[RPS][n_per_t];
         for (int r = 0; r < RPS; ++r) {
           for (int i = 0; i < n_per_t; ++i) state[r][i] = state_rows[r][i];
         }

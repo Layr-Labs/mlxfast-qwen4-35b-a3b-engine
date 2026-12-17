@@ -256,7 +256,7 @@ enum Qwen4ExpPrefillMoENax {
             + "#undef QWEN4_PFMOE_REGISTERS\n"
             + tileHeader("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
 
-    private static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
+    static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
     {
         MLXFast.metalKernel(
             name: name,
@@ -268,7 +268,7 @@ enum Qwen4ExpPrefillMoENax {
 
     // MARK: Metal (adapted from Qwen4ExpNAXGateUpMetalSources)
 
-    private static func tileHeader(
+    static func tileHeader(
         _ scope: String, bm: Int, bn: Int, bk: Int, wm: Int, registers: Bool
     ) -> String {
         """
@@ -610,7 +610,7 @@ enum Qwen4ExpPrefillMoENax {
         } // namespace
         """#
 
-    private static let source = #"""
+    static let source = #"""
             #if QWEN4_PFMOE_REGISTERS
             threadgroup T* Ws = nullptr;
             #else
@@ -673,4 +673,43 @@ enum Qwen4ExpPrefillMoENax {
                 }
             }
         """#
+}
+
+// For Qwen4ExpPrefillMoERegFast: the record's load-time layout choice, and its
+// register kernel as the bit reference.
+extension Qwen4ExpPrefillMoENax {
+    /// Whether the load-time choice serves windows of `rows` sorted rows with
+    /// the register kernel, without stripes, for both projections.
+    static func registersServe(rows: Int, experts: Int = 256) -> Bool {
+        let sparse = rows <= 8 * experts
+        let tryStripes = stripes && rows <= 16 * experts
+        return choiceLock.withLock {
+            [true, false].allSatisfy { gated in
+                guard let c = chosen[Projection(gated: gated, sparse: sparse)] else { return false }
+                return c.base == .registers && !(tryStripes && c.striped)
+            }
+        }
+    }
+
+    /// The record's register kernel on `sorted`'s 64-row tiles.
+    static func launchRegisters(
+        x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool
+    ) -> MLXArray {
+        let n = weight.dim(1)
+        let k = weight.dim(2) * 8
+        let gx = 32
+        return registerKernel(
+            [
+                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+            ],
+            template: [
+                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+                ("GX", gx),
+            ],
+            grid: (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1),
+            threadGroup: (32, 2, 1),
+            outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+    }
 }

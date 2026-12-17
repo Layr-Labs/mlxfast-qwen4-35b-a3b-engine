@@ -1220,3 +1220,12 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         return Array(storage[head...]) + Array(storage[..<head])
     }
 }
+
+/// A drafter can opt in to rows already selected by the exact target.
+/// Keep this refinement inside the package and the public callback unchanged.
+package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
+    func prefoldSelectedVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState, selection: CBv2MTPPrefoldSelection?
+    ) -> [MLXArray]?
+}

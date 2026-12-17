@@ -161,9 +161,11 @@ enum Qwen4ExpSparseMoePrefill {
                 if Qwen4ExpPrefillMoE.routerEnabled {
                     let routed = Qwen4ExpPrefillMoE.route(logits: logits)
                     guard let early else { return routed }
+                    // Sorting consumes IDs. Connect the early projections to
+                    // that input so they are scheduled before the expert sort.
                     return (
-                        routed.expertIDs,
-                        depends(input: routed.routeScores, dependencies: [early.output, early.gate])
+                        depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
+                        routed.routeScores
                     )
                 }
                 var probabilities = MLX.softmax(logits, axis: -1, precise: true)
@@ -201,6 +203,8 @@ enum Qwen4ExpSparseMoePrefill {
         // the replicated copy is then only built by the self-check).
         // Row-mapped, the counting sort (Qwen4ExpPrefillMoE.sort) writes the
         // same integers plus the NAX GEMMs' tile descriptors in one launch.
+        // REG_FAST: 32-row tiles for windows the register kernel serves.
+        let regFast = Qwen4ExpPrefillMoERegFast.applies(tokens: activeLength)
         let sorted = P.substage(
             "moe.sort",
             {
@@ -225,7 +229,9 @@ enum Qwen4ExpSparseMoePrefill {
                     }
                     if let counted = Qwen4ExpPrefillMoE.sort(
                         flat: flat,
-                        tileRows: Qwen4ExpPrefillMoENax.tileRows(tokens: activeLength),
+                        tileRows: regFast
+                            ? Qwen4ExpPrefillMoERegFast.tileRows
+                            : Qwen4ExpPrefillMoENax.tileRows(tokens: activeLength),
                         reference: stockSort)
                     {
                         return (nil, counted.ids, counted.inverse, counted.rowMap, counted)
@@ -281,6 +287,11 @@ enum Qwen4ExpSparseMoePrefill {
             _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
             fallback: () -> MLXArray
         ) -> MLXArray {
+            if regFast {
+                return Qwen4ExpPrefillMoERegFast.project(
+                    kind, input, owned: owned, rowMap: rowMap, bank: bank, swiGLU: swiGLU,
+                    experts: block.numExperts, fallback: fallback)
+            }
             guard let owned,
                 Qwen4ExpPrefillMoENax.supports(
                     x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,

@@ -176,10 +176,19 @@ extension EngineLoopV2 {
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
             {
                 let prefoldStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-                if let targets = stateful.prefoldVerifyWindow(
-                    targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                    draftTokens: verify.draftIDs, requestState: state)
+                let targets: [MLXArray]?
+                if let selection = verify.prefoldSelection,
+                    let prepared = stateful as? any CBv2MTPSelectedPrefolding
                 {
+                    targets = prepared.prefoldSelectedVerifyWindow(
+                        targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                        draftTokens: verify.draftIDs, requestState: state, selection: selection)
+                } else {
+                    targets = stateful.prefoldVerifyWindow(
+                        targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                        draftTokens: verify.draftIDs, requestState: state)
+                }
+                if let targets {
                     // The round is already submitted: never unwind it from
                     // here. Unsubmitted, the fold runs with the next round.
                     if (try? requireNativeWork()) != nil {

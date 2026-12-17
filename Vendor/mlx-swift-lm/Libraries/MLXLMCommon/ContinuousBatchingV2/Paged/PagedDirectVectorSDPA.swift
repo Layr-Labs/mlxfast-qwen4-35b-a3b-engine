@@ -226,7 +226,9 @@ enum PagedDirectVectorSDPA {
             for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan)
         ) {
             let shape = [1, qL, qH * headDim]
-            return (verifyPlan ? (lanesVerified ? lanesKernel ?? verifyKernel : verifyKernel) : kernel).prepare(
+            let verifying =
+                (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
+            return (verifyPlan ? verifying : kernel).prepare(
                 template: [
                     ("T", queries.dtype),
                     ("KVH", kvH),
@@ -444,11 +446,163 @@ enum PagedDirectVectorSDPA {
             mutableInputs: ["segment"])
     }()
 
+    /// `verifyKernel` with a shorter end. The page index of a SIMD group's next
+    /// key is read one key ahead. The cross-SIMD-group reduction moves up to
+    /// six value chunks through threadgroup memory per barrier (the four-bank
+    /// buffer took one barrier per four; two heads: five barriers, not seven),
+    /// and lane 8h + j finishes value j of head h (division, gate, product),
+    /// so both heads' tails run at once. Every value's operations and order
+    /// are unchanged. Bench (us a launch, 580 / 790 keys): 2 rows 14.18 ->
+    /// 13.90 / 17.41 -> 17.13; 3 rows 18.34 -> 17.50 / 21.67 -> 20.75; 4 rows
+    /// 18.35 -> 17.58 / 21.77 -> 20.86, all bits equal. Compared with
+    /// `verifyKernel` at load (`preCheckTail`); a difference or a failed launch
+    /// keeps the lanes or stock kernel. Kill: `DARKBLOOM_QWEN4_SDPA_TAIL=0`.
+    nonisolated(unsafe) private static var tailVerified = false
+    private static let tailKernel: MLXFast.MLXFastKernel? = {
+        func replacing(_ text: String, _ old: String, _ new: String) -> String? {
+            text.components(separatedBy: old).count == 2
+                ? text.replacingOccurrences(of: old, with: new) : nil
+        }
+        let marker = "// Cross-simdgroup"
+        guard
+            let declared = replacing(
+                kernelSource,
+                """
+                threadgroup float outputs[4][BN * BD];
+                threadgroup float max_scores[BN];
+                threadgroup float sum_exp_scores[BN];
+                """,
+                """
+                constexpr int CAP = 6;
+                threadgroup float xch[CAP * BN * BD];
+                threadgroup float xms[2 * HPT * BN];
+                """),
+            let paged = replacing(
+                declared,
+                """
+                int i = int(simd_gid);
+                for (; i < hist_limit; i += BN) {
+                  const int page = table[i >> 4];
+                """,
+                """
+                int i = int(simd_gid);
+                int page_next = i < hist_limit ? table[i >> 4] : 0;
+                for (; i < hist_limit; i += BN) {
+                  const int page = page_next;
+                  if (i + BN < hist_limit) page_next = table[(i + BN) >> 4];
+                """),
+            let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "cbv2_paged_verify_sdpa_vector_gated_tail",
+            inputNames: [
+                "q", "k", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale",
+            ],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: paged[..<end.lowerBound] + """
+                // Cross-simdgroup reduction: every head's eight value chunks go through
+                // threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
+                const int64_t g_s1 = gate_strides[1];
+                const int64_t g_s2 = gate_strides[2];
+                const int64_t g_s3 = gate_strides[3];
+                const int out_d0 = int(simd_gid) * 8;
+                constexpr int CH = 8 * HPT;
+                if (simd_lid == 0) {
+                  _Pragma("clang loop unroll(full)")
+                  for (int h = 0; h < HPT; ++h) {
+                    xms[h * BN + int(simd_gid)] = max_score[h];
+                    xms[(HPT + h) * BN + int(simd_gid)] = sum_exp_score[h];
+                  }
+                }
+                float factor[HPT];
+                float total_sum[HPT];
+                float out_vals[HPT][8];
+                _Pragma("clang loop unroll(full)")
+                for (int c0 = 0; c0 < CH; c0 += CAP) {
+                  if (c0 > 0) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int c = 0; c < CAP; ++c) {
+                    if (c0 + c < CH) {
+                      xch[c * BN * BD + simd_lid * BD + simd_gid] = o[(c0 + c) / 8][(c0 + c) % 8];
+                    }
+                  }
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                  if (c0 == 0) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < HPT; ++h) {
+                      float ms = xms[h * BN + int(simd_lid)];
+                      float new_max = simd_max(ms);
+                      factor[h] = metal::fast::exp(ms - new_max);
+                      total_sum[h] = simd_sum(xms[(HPT + h) * BN + int(simd_lid)] * factor[h]);
+                    }
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int c = 0; c < CAP; ++c) {
+                    if (c0 + c < CH) {
+                      out_vals[(c0 + c) / 8][(c0 + c) % 8] =
+                          simd_sum(xch[c * BN * BD + simd_gid * BD + simd_lid] * factor[(c0 + c) / 8]);
+                    }
+                  }
+                }
+                // Lane 8h + j finishes value j of head h: its division, gate and product.
+                float mine = out_vals[0][0];
+                float mine_sum = total_sum[0];
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) {
+                    if (h + j > 0 && simd_lid == uint(8 * h + j)) {
+                      mine = out_vals[h][j];
+                      mine_sum = total_sum[h];
+                    }
+                  }
+                }
+                if (simd_lid < uint(8 * HPT)) {
+                  const int h = int(simd_lid) / 8;
+                  const int j = int(simd_lid) % 8;
+                  const int qh = q_head_base + h;
+                  const size_t o_base =
+                      (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                  const int64_t gb =
+                      int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
+                  PagedDirectSigmoid sig;
+                  const T attn_val = static_cast<T>(
+                      mine_sum == 0.0f ? mine : metal::precise::divide(mine, mine_sum));
+                  const T g_val = gate[gb + int64_t(j) * g_s3];
+                  out[o_base + size_t(j)] = attn_val * sig(g_val);
+                }
+
+                """,
+            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
+            ensureRowContiguous: false,
+            mutableInputs: ["segment"])
+    }()
+
+    /// The tail kernel against `verifyKernel` (`preCheckLanes`' windows).
+    static func preCheckTail() throws -> Int? {
+        tailVerified = false
+        guard let tail = tailKernel else { return nil }
+        let differing = try differingFromVerify(tail)
+        tailVerified = differing == 0
+        return differing
+    }
+
     /// Both kernels on random windows of two to four tokens at two history
     /// lengths, every output word. Returns the differing values; nil: not run.
     static func preCheckLanes() throws -> Int? {
         lanesVerified = false
         guard let lanes = lanesKernel else { return nil }
+        let differing = try differingFromVerify(lanes)
+        lanesVerified = differing == 0
+        return differing
+    }
+
+    /// `candidate` against `verifyKernel`: differing output values.
+    private static func differingFromVerify(_ lanes: MLXFast.MLXFastKernel) throws -> Int {
         let (heads, kvHeads, pages) = (16, 2, 48)
         let half = pages * kvHeads * pageSize * headDim
         func random(_ shape: [Int], _ seed: Int, _ scale: Float) -> MLXArray {
@@ -486,7 +640,6 @@ enum PagedDirectVectorSDPA {
                     .asType(.int32).sum().item(Int.self)
             }
         }
-        lanesVerified = differing == 0
         return differing
     }
 
@@ -744,4 +897,14 @@ public enum CBv2SDPAGateLanes {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
     public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckLanes() }
+}
+
+/// Load-time entry of the shorter verify tail (`PagedDirectVectorSDPA.preCheckTail`).
+public enum CBv2SDPATail {
+    public static let isEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckTail() }
 }
