@@ -2149,8 +2149,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// `DARKBLOOM_QWEN4_MTP_COPY_VS_HEAD=0` disables. When a short-match copy
     /// (6..11 tokens) is proposed and the prefolded head's first draft and its
     /// confidence are already finished (non-blocking check), let a confident
-    /// head (`>= draftWidthGate.lo`) outvote a disagreeing short copy.
+    /// head (`>= copyVersusHeadLine`) outvote a disagreeing short copy.
     static let copyVersusHead: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COPY_VS_HEAD")
+    static let copyVersusHeadLine: Float = 0.6
 
     private static func isAvailableNow(_ array: MLXArray) -> Bool {
         var available = false
@@ -2162,8 +2163,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             let head = prefold.draft, let confidence = prefold.confidence,
             Self.isAvailableNow(head), Self.isAvailableNow(confidence)
         else { return false }
-        let line = Self.draftWidthGate?.lo ?? 0.6
-        return confidence.item(Float.self) >= line && head.item(Int32.self) != Int32(copyFirst)
+        return confidence.item(Float.self) >= Self.copyVersusHeadLine
+            && head.item(Int32.self) != Int32(copyFirst)
     }
 
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
@@ -3314,15 +3315,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// In a round that starts from the fold ahead, after the second draft
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
-    /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), below 0.995 two, else the planned depth.
+    /// below `lo` one draft (the second proposal and its head row are
+    /// dropped), below `hi` two, else the planned depth. A head-drafted round
+    /// stays at two drafts (`hi` above 1): a third chained draft adds a head
+    /// step and a verified row, which costs more than the token it is
+    /// accepted for. Copied rounds keep their planned depth.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
-    /// planned depth. Read once.
+    /// planned depth; `lo:hi` sets both thresholds. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, 0.995)
+        if let raw {
+            let parts = raw.split(separator: ":").compactMap { Float($0) }
+            if parts.count == 2 { return (parts[0], parts[1]) }
+        }
+        return (0.7, 2)
     }()
 
     public func narrowedDraftDepth(
@@ -3344,6 +3352,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
+        // A non-finite probability keeps the planned depth.
+        guard p.isFinite else { return nil }
         if p >= gate.hi, planned > 2 { return nil }
         if p >= gate.lo { return 2 }
         // One draft: the second step added one head row past the round's
@@ -3352,6 +3362,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         guard state.cacheOffset >= offset else { return 2 }
         trim(state: state, to: offset)
         state.roundDraftSteps = 1
+        if Self.roundLog && state.roundLogTokens.count > 2 { state.roundLogTokens.removeLast() }
         return 1
     }
 

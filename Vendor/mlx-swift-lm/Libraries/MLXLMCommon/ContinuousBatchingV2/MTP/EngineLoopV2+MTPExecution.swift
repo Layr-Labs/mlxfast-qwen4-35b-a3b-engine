@@ -1054,7 +1054,8 @@ extension EngineLoopV2 {
         }
 
         let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
+            columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens,
+            packetDrafts: packedTokens == nil ? nil : draftIDs)
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -1068,7 +1069,7 @@ extension EngineLoopV2 {
         if let accept = target.accept {
             packetParts.append(accept.asType(.int32).reshaped([-1]))
         }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
+        let acceptancePacket = target.packet ?? concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,

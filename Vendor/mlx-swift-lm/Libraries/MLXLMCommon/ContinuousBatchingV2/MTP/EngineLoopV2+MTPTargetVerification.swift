@@ -2,7 +2,37 @@
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
+import Foundation
 import MLX
+import MLXFast
+
+/// `DARKBLOOM_CBV2_MTP_FUSED_JOINS=0` keeps the separate invalidation and
+/// packet concatenation.
+private let cbv2MTPFusedJoinsEnabled: Bool = {
+    let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FUSED_JOINS"]?.lowercased()
+    return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+}()
+
+/// `[drafts, targets]` as the acceptance packet, and the targets with every
+/// flagged position set to `invalidTarget` (`CBv2NonFiniteLogits`): the
+/// `which` and the concatenation in one launch, the same integers.
+private let cbv2MTPPacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_fused_packet",
+    inputNames: ["drafts", "targets", "flags"],
+    outputNames: ["packet", "invalidated"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]) * uint(targets_shape[1]);
+        if (i < d) {
+            packet[i] = drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            const int value = flags[j] != 0 ? -1 : int(targets[j]);
+            packet[i] = value;
+            invalidated[j] = value;
+        }
+        """)
 
 extension EngineLoopV2 {
 
@@ -38,7 +68,7 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
-        packedTokens: MLXArray? = nil
+        packedTokens: MLXArray? = nil, packetDrafts: MLXArray? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -46,7 +76,8 @@ extension EngineLoopV2 {
         cacheInnerState: [MLXArray],
         diagnostics: [CBv2LogitDiagnosticPacket],
         recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
-        logprobs: CBv2Logprobs.Gathered?
+        logprobs: CBv2Logprobs.Gathered?,
+        packet: MLXArray?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
@@ -566,11 +597,25 @@ extension EngineLoopV2 {
         let logprobs = windowLogits.map {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
-        scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        var packet: MLXArray?
+        if cbv2MTPFusedJoinsEnabled, let drafts = packetDrafts, shortlist == nil, accept == nil,
+            scores.ndim == 2, scores.dim(0) == 1, nonFinite.size == scores.size,
+            drafts.ndim == 2, drafts.dim(0) == 1, drafts.dtype == .int32
+        {
+            let total = drafts.dim(1) + scores.size
+            let out = cbv2MTPPacketKernel(
+                [drafts, scores, nonFinite], grid: (total, 1, 1),
+                threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total], scores.shape], outputDTypes: [.int32, .int32])
+            packet = out[0]
+            scores = out[1]
+        } else {
+            scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        }
         return (
             scores, accept, hidden, constraintLogits, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
-            logprobs
+            logprobs, packet
         )
     }
 
