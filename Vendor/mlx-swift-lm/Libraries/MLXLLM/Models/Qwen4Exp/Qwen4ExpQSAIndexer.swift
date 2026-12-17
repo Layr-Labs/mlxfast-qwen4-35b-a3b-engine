@@ -91,11 +91,84 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask, so the bits are the same. Kill:
     /// DARKBLOOM_QWEN4_QSA_INDEXER_STAGED=0.
     static let stagedScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STAGED"
+    static let lowTGScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_LOW_TG"
 
     static func stagedScoresEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
         enabled(environment[stagedScoreEnvFlag])
+    }
+
+    static let lowTGEnabledInProcess: Bool = enabled(Qwen4ExpEnvironment.snapshot[lowTGScoreEnvFlag])
+    private static let lowTGLock = NSLock()
+    nonisolated(unsafe) private static var lowTGSelected: [DType: Bool] = [:]
+
+    /// Load-time uint32 bit-exact verification and timing race of the 15.0 KB
+    /// (`BM=32, BN=64, DK=32`, 4 barriers) prefill indexer score kernel against
+    /// `qwen4IndexerScoreStagedKernel` (26.0 KB, 16 barriers).
+    /// Kill: `DARKBLOOM_QWEN4_QSA_INDEXER_LOW_TG=0`.
+    static func preCheckPrefill(dtype: DType = .bfloat16) {
+        guard lowTGEnabledInProcess, scoresEnabled(), !Qwen4ExpSteelIndexer.isEnabled(),
+            Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpNativeSparseGQA.matchesDtype(dtype)
+        else { return }
+        let already = lowTGLock.withLock { lowTGSelected[dtype] != nil }
+        guard !already else { return }
+
+        let blocks = 2048
+        let offset = MLXArray([Int32(blocks * 4 - 1)])
+        let useStagedBase = stagedScoresEnabled()
+        let baseKernel = useStagedBase ? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
+
+        let won: Bool = (try? withError { fault -> Bool in
+            var probes: [(q: MLXArray, k: MLXArray, m: Int)] = []
+            for (idx, m) in [512, 512, 512, 67].enumerated() {
+                let seed = UInt64(0x5149_5800 + idx)
+                let q = (MLXRandom.normal([1, indexerHeads, m, headDim], key: MLXRandom.key(seed))
+                    * Float(0.3)).asType(dtype)
+                let k = (MLXRandom.normal([1, 1, blocks, headDim], key: MLXRandom.key(seed + 1))
+                    * Float(0.3)).asType(dtype)
+                let tilesN = (blocks + tileN - 1) / tileN
+                let refS = baseKernel(
+                    [q, k, offset], template: [("T", dtype)],
+                    grid: (tilesN * scoreThreads, (m + tileM - 1) / tileM, 1),
+                    threadGroup: (scoreThreads, 1, 1),
+                    outputShapes: [[1, m, blocks]], outputDTypes: [.float32])[0]
+                let candS = qwen4IndexerScoreLowTGKernel(
+                    [q, k, offset], template: [("T", dtype)],
+                    grid: (tilesN * scoreThreads, (m + 31) / 32, 1),
+                    threadGroup: (scoreThreads, 1, 1),
+                    outputShapes: [[1, m, blocks]], outputDTypes: [.float32])[0]
+                let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
+                try fault.check()
+                try checkedEval(same)
+                guard same.item(Bool.self) else { return false }
+                if m == 512 { probes.append((q, k, m)) }
+            }
+            guard probes.count == 3 else { return false }
+            let tilesN = (blocks + tileN - 1) / tileN
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "qsa prefill indexer low-tg vs \(useStagedBase ? "staged" : "jit")", outputs: 1
+            ) { alt, i in
+                let p = probes[i]
+                if alt {
+                    return [qwen4IndexerScoreLowTGKernel(
+                        [p.q, p.k, offset], template: [("T", dtype)],
+                        grid: (tilesN * scoreThreads, (p.m + 31) / 32, 1),
+                        threadGroup: (scoreThreads, 1, 1),
+                        outputShapes: [[1, p.m, blocks]], outputDTypes: [.float32])[0]]
+                }
+                return [baseKernel(
+                    [p.q, p.k, offset], template: [("T", dtype)],
+                    grid: (tilesN * scoreThreads, (p.m + tileM - 1) / tileM, 1),
+                    threadGroup: (scoreThreads, 1, 1),
+                    outputShapes: [[1, p.m, blocks]], outputDTypes: [.float32])[0]]
+            }
+        }) ?? false
+
+        lowTGLock.withLock { lowTGSelected[dtype] = won }
+        FileHandle.standardError.write(
+            Data("[qwen4-qsa-indexer-lowtg] dtype=\(dtype) \(won ? "selected" : "kept baseline")\n".utf8))
     }
 
     /// The top-512 kernel finds the same 32-bit threshold in two 12-bit
@@ -159,17 +232,31 @@ enum Qwen4ExpNativeIndexer: Sendable {
             return steel
         }
         let tilesN = (blocks + tileN - 1) / tileN
-        let tilesM = (queryTokens + tileM - 1) / tileM
-        let kernel =
-            stagedScoresEnabled(environment: environment)
-            ? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
-        let output = kernel(
-            [q, k, offset],
-            template: [("T", dtype)],
-            grid: (tilesN * scoreThreads, tilesM, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, queryTokens, blocks]],
-            outputDTypes: [.float32])[0]
+        let useLowTG = queryTokens > 8 && lowTGEnabledInProcess
+            && lowTGLock.withLock { lowTGSelected[dtype] == true }
+        let output: MLXArray
+        if useLowTG {
+            let tilesM = (queryTokens + 31) / 32
+            output = qwen4IndexerScoreLowTGKernel(
+                [q, k, offset],
+                template: [("T", dtype)],
+                grid: (tilesN * scoreThreads, tilesM, 1),
+                threadGroup: (scoreThreads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]],
+                outputDTypes: [.float32])[0]
+        } else {
+            let tilesM = (queryTokens + tileM - 1) / tileM
+            let kernel =
+                stagedScoresEnabled(environment: environment)
+                ? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
+            output = kernel(
+                [q, k, offset],
+                template: [("T", dtype)],
+                grid: (tilesN * scoreThreads, tilesM, 1),
+                threadGroup: (scoreThreads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]],
+                outputDTypes: [.float32])[0]
+        }
         if !isScoreProven {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             eval(output)
@@ -1017,6 +1104,157 @@ private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
                 }
             }
         """,
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: true
+)
+
+/// Low-TG-memory prefill indexer score kernel (`BM = 32, BN = 64, DK = 32`,
+/// 15.00 KB < 16 KB, 4 barriers vs 16 in `qwen4IndexerScoreStagedKernel`),
+/// holding all 4 heads' `2 x 4` MMA tiles in registers across 4 `DK = 32` chunks.
+let qwen4IndexerScoreLowTGSource = """
+            constexpr int BM = 32;
+            constexpr int BN = 64;
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int DK = 32;
+            constexpr int LDA = DK + 8;
+            constexpr int LDB = DK + 8;
+            constexpr int WN = 2;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tile_n = threadgroup_position_in_grid.x;
+            const uint tile_m = threadgroup_position_in_grid.y;
+            const int M = int(queries_shape[2]);
+            const int N = int(pooled_shape[2]);
+            const int tiles_n = (N + BN - 1) / BN;
+            if (int(tile_n) >= tiles_n || int(tid) >= 128) {
+                return;
+            }
+
+            const int c_row = int(tile_m) * BM;
+            const int c_col = int(tile_n) * BN;
+            const int sg_m = int(sg / WN) * 16;
+            const int sg_n = int(sg % WN) * 32;
+            const bool rows_full = c_row + BM <= M;
+            const bool cols_full = c_col + BN <= N;
+            const int mask_off = int(mask_q_offset[0]);
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_m = ulong(queries_strides[2]);
+            const ulong q_d = ulong(queries_strides[3]);
+            const ulong k_n = ulong(pooled_strides[2]);
+            const ulong k_d = ulong(pooled_strides[3]);
+
+            threadgroup T Bs[BN * LDB];
+            threadgroup T As[H * BM * LDA];
+
+            using Frag = QsaBaseMMAFrag<float>;
+            QsaMMATile<float, 2, 4> Ctile[H];
+            STEEL_PRAGMA_UNROLL
+            for (int h = 0; h < H; ++h) {
+                Ctile[h].clear();
+            }
+            const short2 coord = Frag::get_coord(ushort(lane));
+
+            for (int d0 = 0; d0 < D; d0 += DK) {
+                if (cols_full && k_d == 1) {
+                    for (int p = int(tid); p < BN * (DK / 8); p += 128) {
+                        const int r = p / (DK / 8);
+                        const int c = (p - r * (DK / 8)) * 8;
+                        *((threadgroup uint4*)(Bs + r * LDB + c)) =
+                            *((const device uint4*)(pooled + ulong(c_col + r) * k_n
+                                + ulong(d0 + c)));
+                    }
+                } else {
+                    for (int p = int(tid); p < BN * DK; p += 128) {
+                        const int r = p / DK;
+                        const int c = p - r * DK;
+                        const int gn = c_col + r;
+                        Bs[r * LDB + c] = gn < N
+                            ? pooled[ulong(gn) * k_n + ulong(d0 + c) * k_d] : T(0);
+                    }
+                }
+                if (rows_full && q_d == 1) {
+                    for (int p = int(tid); p < H * BM * (DK / 8); p += 128) {
+                        const int h = p / (BM * (DK / 8));
+                        const int rem = p - h * (BM * (DK / 8));
+                        const int r = rem / (DK / 8);
+                        const int c = (rem - r * (DK / 8)) * 8;
+                        *((threadgroup uint4*)(As + (h * BM + r) * LDA + c)) =
+                            *((const device uint4*)(queries + ulong(h) * q_h
+                                + ulong(c_row + r) * q_m + ulong(d0 + c)));
+                    }
+                } else {
+                    for (int p = int(tid); p < H * BM * DK; p += 128) {
+                        const int h = p / (BM * DK);
+                        const int rem = p - h * (BM * DK);
+                        const int r = rem / DK;
+                        const int c = rem - r * DK;
+                        const int gr = c_row + r;
+                        As[(h * BM + r) * LDA + c] = gr < M
+                            ? queries[ulong(h) * q_h + ulong(gr) * q_m + ulong(d0 + c) * q_d]
+                            : T(0);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                STEEL_PRAGMA_UNROLL
+                for (int h = 0; h < H; ++h) {
+                    STEEL_PRAGMA_UNROLL
+                    for (int kk = 0; kk < DK; kk += 8) {
+                        QsaMMATile<float, 2, 1> Atile;
+                        QsaMMATile<float, 1, 4> Btile;
+                        Atile.template load<T, 1, 1, LDA, 1>(
+                            &As[(h * BM + sg_m + coord.y) * LDA + kk + coord.x]);
+                        Btile.template load<T, 1, 1, 1, LDB>(
+                            &Bs[(sg_n + coord.x) * LDB + kk + coord.y]);
+                        qsa_tile_matmad<float, 2, 4, 1>(Ctile[h], Atile, Btile, Ctile[h]);
+                    }
+                }
+                if (d0 + DK < D) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            QsaMMATile<float, 2, 4> Acc;
+            Acc.clear();
+            STEEL_PRAGMA_UNROLL
+            for (int h = 0; h < H; ++h) {
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 16; ++t) {
+                    Acc.elems()[t] += metal::max(Ctile[h].elems()[t], 0.0f);
+                }
+            }
+
+            const short sm = coord.y;
+            const short sn = coord.x;
+            STEEL_PRAGMA_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const int row = c_row + sg_m + i * 8 + sm;
+                STEEL_PRAGMA_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const thread auto& frag = Acc.frag_at(i, j);
+                    STEEL_PRAGMA_UNROLL
+                    for (int e = 0; e < 2; ++e) {
+                        const int col = c_col + sg_n + j * 8 + sn + e;
+                        const bool masked = col >= (mask_off + row + 1) / 4;
+                        if (row < M && col < N) {
+                            scores[size_t(row) * size_t(N) + size_t(col)] =
+                                masked ? kSentinel : frag[e] * kInvSqrtD;
+                        }
+                    }
+                }
+            }
+    """
+
+private let qwen4IndexerScoreLowTGKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_low_tg",
+    inputNames: ["queries", "pooled", "mask_q_offset"],
+    outputNames: ["scores"],
+    source: qwen4IndexerScoreLowTGSource,
     header: qwen4IndexerScoreHeader,
     ensureRowContiguous: true
 )
