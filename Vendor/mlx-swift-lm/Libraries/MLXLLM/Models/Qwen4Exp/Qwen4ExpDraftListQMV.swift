@@ -24,9 +24,10 @@ struct Qwen4ExpDraftListQMV {
     private let factors: MLXArray
     private var launches = [Mode: MLXFast.MLXFastKernel.Launch]()
 
-    func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
-        -> (token: MLXArray, confidence: MLXArray?)?
-    {
+    func apply(
+        _ x: MLXArray, entries: MLXArray?, confidence: Bool,
+        rescore: Qwen4ExpDraftListRescore.Bank? = nil
+    ) -> (token: MLXArray, confidence: MLXArray?)? {
         let mode = Mode(tail: entries != nil, confidence: confidence)
         guard let launch = launches[mode], stream == .default,
             Device.defaultDevice().deviceType == .gpu,
@@ -34,6 +35,13 @@ struct Qwen4ExpDraftListQMV {
             entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
             let p = project(launch, x, entries)
         else { return nil }
+        if let rescore,
+            let rescored = Qwen4ExpDraftListRescore.apply(
+                p.prefix, tail: p.tail, entries: entries, confidence: confidence,
+                hidden: x, bank: rescore)
+        {
+            return rescored
+        }
         return Qwen4ExpDraftListPick.apply(
             p.prefix, tail: p.tail, entries: entries, confidence: confidence)
     }
@@ -263,14 +271,16 @@ struct Qwen4ExpDraftListQMV {
     }
 
     private static func makeLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
-        let source = [
+        let magic = Qwen4ExpMagicDecodeExt.draftList
+        let source = Qwen4ExpMagicDecodeExt.draftListText([
             setup, listed ? selectRows : "", loop, listed ? listedFactors : prefixFactors, dot,
-        ].joined(separator: "\n")
+        ].joined(separator: "\n"), on: magic)
         let kernel = MLXFast.metalKernel(
             name: listed ? "qwen4_draft_list_q4_tail" : "qwen4_draft_list_q4",
             inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
-            source: source, ensureRowContiguous: true)
+            source: source, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
+            ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
             grid: (32, 2, listed ? 6152 : 6144),
@@ -280,15 +290,17 @@ struct Qwen4ExpDraftListQMV {
     }
 
     private static func makeStagedLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
-        let source = [
+        let magic = Qwen4ExpMagicDecodeExt.draftList
+        let source = Qwen4ExpMagicDecodeExt.draftListText([
             stagedSetup, listed ? selectRows : "", stagedLoop,
             listed ? listedFactors : prefixFactors, stagedDot,
-        ].joined(separator: "\n")
+        ].joined(separator: "\n"), on: magic)
         let kernel = MLXFast.metalKernel(
             name: listed ? "qwen4_draft_list_q4_tail_staged" : "qwen4_draft_list_q4_staged",
             inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
             outputNames: listed ? ["prefix", "tail"] : ["prefix"],
-            source: source, ensureRowContiguous: true)
+            source: source, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
+            ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("MAX_ROW", maxRow)],
             grid: (32, 8, listed ? 1538 : 1536),

@@ -1392,7 +1392,8 @@ final class Qwen4ExpAttention: Module {
         batchedQSAEnabled: Bool? = nil,
         promptTail: Bool = false, assistantRow: MLXArray? = nil,
         deferCopyQuery: Bool = false,
-        projected: [MLXArray]? = nil, beforeOutput: Bool = false
+        projected: [MLXArray]? = nil, beforeOutput: Bool = false,
+        rotated: (queries: MLXArray, keys: MLXArray)? = nil
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -1477,8 +1478,12 @@ final class Qwen4ExpAttention: Module {
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
-        let prepared =
-            (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
+        // `rotated`: this window's half of one launch for a pair (`pairedRotation`),
+        // from the shared projection `projected` (`localDenseFold`) it was made on.
+        let prepared: (queries: MLXArray, keys: MLXArray)? =
+            rotated != nil && localDenseFold != nil && projected != nil
+            ? rotated
+            : (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
             ? Qwen4ExpQSAQKKernel.apply(
                 q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
                 qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
@@ -2284,7 +2289,7 @@ final class Qwen4ExpAttention: Module {
     /// The input projections of two four-row windows in one eight-row launch
     /// (`Qwen4ExpLocalTileFold`, checked at load), split by window.
     func pairedProjections(_ first: MLXArray, _ second: MLXArray)
-        -> ([MLXArray], [MLXArray])?
+        -> (left: [MLXArray], right: [MLXArray], both: [MLXArray])?
     {
         guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
             let key = indexer.denseKeyOnlyLinear(),
@@ -2295,7 +2300,43 @@ final class Qwen4ExpAttention: Module {
         else { return nil }
         let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
         let right: [MLXArray] = folded.map { $0[0..., 4 ..< 8, 0...] }
-        return (left, right)
+        return (left, right, folded)
+    }
+
+    /// Both windows' q/k norm and rope in one launch of eight rows, from the
+    /// shared projection `both` (`pairedProjections`). The second window starts
+    /// four positions after the first, so row 4 + l at the first window's offset
+    /// is its row l at its own: the same position, the same arithmetic a row.
+    /// Its own launch takes the offset from the first window's attention launch
+    /// and so waits for it; this one runs before both. The halves are strided
+    /// views, which the attention launch reads by its strides. Nil: one launch a
+    /// window. `DARKBLOOM_QWEN4_PAIR_QK` (the round's windows) and
+    /// `DARKBLOOM_QWEN4_PAIR_QK_LEAD` (the lead's), on unless 0; checked at load.
+    /// `cache` is the first window's cache, still at its start: its offsets, host
+    /// and device, are the first window's start (`start`).
+    func pairedRotation(_ both: [MLXArray], cache: PagedLayerCache, start: Int, lead: Bool)
+        -> (first: (queries: MLXArray, keys: MLXArray), second: (queries: MLXArray, keys: MLXArray))?
+    {
+        let offsets = cache.positionOffsets
+        guard Qwen4ExpPairAttention.rotatesTogether(lead: lead), both.count == 4, rope is RoPE,
+            cache.hostPositionOffsets == [Int32(start)],
+            both[0].shape == [1, 8, attentionHeads * headDim * 2],
+            both[1].shape == [1, 8, kvHeads * headDim],
+            both[0].dtype == .bfloat16, both[1].dtype == .bfloat16,
+            Qwen4ExpNativeSparseGQA.activationType(.bfloat16) == .bfloat16,
+            offsets.ndim == 1, offsets.dim(0) == 1
+        else { return nil }
+        let q: MLXArray = both[0].reshaped(1, 8, attentionHeads, -1).split(parts: 2, axis: -1)[0]
+        let k: MLXArray = both[1].reshaped(1, 8, kvHeads, -1)
+        guard
+            let out = Qwen4ExpQSAQKKernel.apply(
+                q: q, k: k, qWeight: qNorm.weight, kWeight: kNorm.weight, eps: qNorm.eps,
+                offsets: offsets, rotaryDim: ropeDims, base: ropeBase)
+        else { return nil }
+        return (
+            (out.queries[0..., 0..., 0 ..< 4, 0...], out.keys[0..., 0..., 0 ..< 4, 0...]),
+            (out.queries[0..., 0..., 4 ..< 8, 0...], out.keys[0..., 0..., 4 ..< 8, 0...])
+        )
     }
 
     /// The output projection of two windows, together where the eight-row
@@ -2886,7 +2927,10 @@ final class Qwen4ExpDecoderLayer: Module {
 
     /// An attention layer's mixers and input projections for both windows.
     func pairedAttentionInput(_ current: Residual, _ next: Residual)
-        -> (left: PreparedInput, right: PreparedInput, projected: ([MLXArray], [MLXArray]))?
+        -> (
+            left: PreparedInput, right: PreparedInput,
+            projected: (left: [MLXArray], right: [MLXArray], both: [MLXArray])
+        )?
     {
         guard Self.pairsAttention, !isLinear, !hasPLE, ple == nil, let selfAttn,
             Qwen4ExpVerifyTile8.window?.pairedOutput != nil,
@@ -3640,9 +3684,18 @@ final class Qwen4ExpTextModelInner: Module {
                 build.failed = true
                 return
             }
-            let due =
+            var due =
                 index < weaveStart
                 ? 0 : (index - weaveStart) / Qwen4ExpCopyPrefix.pairLeadWeaveEvery + 1
+            // Fitted (`pairLeadWeaveFit`): every beside layer is due by the
+            // round's second-to-last layer, spread evenly over the round's
+            // layers, never sparser than the fixed cadence. A round that
+            // starts at an adopted lead's depth (19 of 40) otherwise weaves 11
+            // of 17 and queues 6 between its last layer and its head.
+            let span = layers.count - 1 - weaveStart
+            if Qwen4ExpCopyPrefix.pairLeadWeaveFit, index >= weaveStart, span > 0 {
+                due = max(due, ((index - weaveStart + 1) * build.beside + span - 1) / span)
+            }
             let end = min(due, build.beside, lane.completed)
             guard end > build.done else { return }
             let views = scope.views
@@ -4001,15 +4054,23 @@ final class Qwen4ExpTextModelInner: Module {
                 let input = layer.pairedAttentionInput(current, residual)
             else { return nil }
             let prepared = (input.left, input.right)
+            // Before the current window's write moves the owner's offset.
+            let rotated =
+                owner.offset == position - 4
+                ? attention.pairedRotation(
+                    input.projected.both, cache: owner, start: position - 4, lead: false)
+                : nil
             let first: MLXArray = attention.cbv2Forward(
-                input.left.mixer.1, cache: owner, projected: input.projected.0, beforeOutput: true)
+                input.left.mixer.1, cache: owner, projected: input.projected.left,
+                beforeOutput: true, rotated: rotated?.first)
             // Only the current window's real write opens the next one's view.
             guard !owner.qwen4HasWriteFault, owner.offset == position,
                 let view = owner.speculativeWindowView(width: 4)
             else { return (prepared, (attention.verifyOutput(first), nil)) }
             scope.views.append(view)
             let second: MLXArray = attention.cbv2Forward(
-                input.right.mixer.1, cache: view, projected: input.projected.1, beforeOutput: true)
+                input.right.mixer.1, cache: view, projected: input.projected.right,
+                beforeOutput: true, rotated: rotated?.second)
             guard let w = view.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
                 !view.qwen4HasWriteFault
             else { return (prepared, (attention.verifyOutput(first), nil)) }
@@ -4558,18 +4619,25 @@ final class Qwen4ExpTextModelInner: Module {
                     if let input = layer.pairedAttentionInput(a, b) {
                         // As `AdjacentLane.attend`: one launch for both input
                         // projections, each window's write and read, one launch
-                        // for both output projections.
+                        // for both output projections. The first window's view still
+                        // stands at its start here, the second starts four later: one
+                        // q/k launch for both (`pairedRotation`), which takes the
+                        // offset of the parent's launch, not of the first window's.
+                        let rotated = first.aheadWindow.flatMap {
+                            attention.pairedRotation(
+                                input.projected.both, cache: first, start: $0.frontier, lead: true)
+                        }
                         let outA: MLXArray = attention.cbv2Forward(
-                            input.left.mixer.1, cache: first, projected: input.projected.0,
-                            beforeOutput: true)
+                            input.left.mixer.1, cache: first, projected: input.projected.left,
+                            beforeOutput: true, rotated: rotated?.first)
                         guard Self.leadWindowBuilt(first),
                             let next = first.speculativeWindowViewAfter(width: 4)
                         else { return false }
                         views.second.append(next)
                         viewB = next
                         let outB: MLXArray = attention.cbv2Forward(
-                            input.right.mixer.1, cache: next, projected: input.projected.1,
-                            beforeOutput: true)
+                            input.right.mixer.1, cache: next, projected: input.projected.right,
+                            beforeOutput: true, rotated: rotated?.second)
                         guard Self.leadWindowBuilt(next) else { return false }
                         let pair = attention.pairedOutput(outA, outB)
                         prepared = (input.left, input.right)
@@ -5442,6 +5510,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpPromptTailHead.prepare(lmHead)
         Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
+        // After it: it compares in the form of the kernel chosen there.
+        Qwen4ExpPairAttention.prepareRotation(
+            model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -6559,11 +6630,31 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 2) }
+        else {
+            // With the fitted weave the layer that waited for the long round's
+            // result is woven as well (`pairLeadGapOneWoven`); the late layer
+            // stays behind the short round.
+            let woven =
+                pairLeadGapOneWoven && pairLeadWeaveFit
+                && pairLeadLayers > recurrentOnlyLayers + 1
+            return max(0, pairLeadLayers - (woven ? 1 : 2))
+        }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()
     static var pairLeadBeside: Bool { pairLeadBesideLayers > 0 }
+
+    /// The deep lead's last early layer (17 of 19) is woven into the paired
+    /// round with the others instead of waiting for that round's result in the
+    /// gap after it: the short round then starts when the host is ready, not
+    /// when that layer is done. Order only; needs `pairLeadWeaveFit`.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_GAP1_WOVEN=0`: beside = all but two, as
+    /// before. `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE` overrides both.
+    static let pairLeadGapOneWoven: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_GAP1_WOVEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
 
     /// Woven lead (`CBv2MTPCopyPrefixScope.pairLeadWeave`): the round's layer
     /// after which the lead's layer 0 is built
@@ -6582,6 +6673,16 @@ enum Qwen4ExpCopyPrefix {
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
         else { return 2 }
         return value
+    }()
+    /// The woven lead's cadence is fitted to the round: all beside layers are
+    /// woven by the round's second-to-last layer, none queued after its last
+    /// one (in front of its head). Never sparser than `pairLeadWeaveEvery`.
+    /// Order of submission only. `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_FIT=0`:
+    /// the fixed cadence alone, as before.
+    static let pairLeadWeaveFit: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_FIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
     /// The woven lead of the paired round just built, for the engine's lead
