@@ -121,9 +121,31 @@ enum Qwen4ExpGDNPackedWindow {
         tape_gb += PREV_KEEP * HV * 2;
         """
 
-    static func source(carry: Bool) -> String {
+    /// The paired round's two adjacent four-step windows as one eight-step
+    /// launch (`Qwen4ExpGDNDeferred.pairStep`): the same per-position code;
+    /// the state after position 4 is also stored, to `state_mid`, as the
+    /// first window's final state. Kill: `DARKBLOOM_QWEN4_MTP_PAIR_GDN_FUSED=0`.
+    static let pairFusedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_GDN_FUSED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let midStore = """
+          if (s == 3) {
+            // The first window's final state: the second window's input.
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_idx = sg * RPS + uint(r);
+              device float* o_state = state_mid + (hv * D + dv_idx) * D;
+              \(Qwen4ExpGDNFusedStep.vecStateStore)
+            }
+          }
+
         """
-        static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");
+
+    static func source(carry: Bool, pair: Bool = false) -> String {
+        """
+        static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && \(pair ? "S == 8" : "S >= 2 && S <= 4"), "packed window");
         constexpr int D = 128;
         constexpr int n_per_t = 4;
         constexpr uint NSG = 32;
@@ -270,7 +292,7 @@ enum Qwen4ExpGDNPackedWindow {
             result[r] = static_cast<T>(simd_sum(out[r]));
           }
           if (lane == 0) ty[s * NSG + sg] = result;
-        }
+        \(pair ? midStore : "")}
         for (int r = 0; r < RPS; ++r) {
           const uint dv_idx = sg * RPS + uint(r);
           device float* o_state = state_final + (hv * D + dv_idx) * D;
