@@ -897,6 +897,53 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         advancePositionOffsets(by: keys.dim(2))
     }
 
+    /// Commit all `L` K/V tokens of a B1 full-attention prompt chunk, then run
+    /// blocked SDPA on only the trailing `tailQueryRows` queries (used on
+    /// layer 39 when earlier query rows are discarded: `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK`).
+    /// Returns `[1, QH, tailQueryRows, D]` bit-identical to the trailing slice
+    /// of `updateAndAttend`, or `nil` before any state mutation if ineligible.
+    public func qwen4AttendDensePrefillTail(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scale: Float, tailQueryRows: Int
+    ) -> MLXArray? {
+        guard acceptsPromptKVWithoutAttention, pagedRows.count == 1,
+            kind.attention == .full, !kind.isBidirectional,
+            queries.ndim == 4, queries.dim(0) == 1,
+            keys.ndim == 4, values.ndim == 4,
+            keys.dim(0) == 1, values.dim(0) == 1,
+            keys.dim(2) == queries.dim(2), values.dim(2) == queries.dim(2)
+        else { return nil }
+        let l = queries.dim(2)
+        let blockSize = CBv2AttentionV1.queryBlockSize
+        guard tailQueryRows > 0, tailQueryRows < l,
+            tailQueryRows % blockSize == 0, (l - tailQueryRows) % blockSize == 0,
+            CBv2AttentionV1.shouldBlockQueries(l),
+            !CBv2AttentionV1.usesFusedCausalPrefill(
+                kind: kind, queries: queries, values: values, softcap: attentionSoftcap,
+                hasSpanContext: false),
+            !pagedRows[0].isReleased,
+            pagedRows[0].frozenHighWater <= pagedRows[0].absoluteOffset
+        else { return nil }
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex),
+            pool.writeValidation.validateShape(
+                keys: keys, values: values,
+                group: pool.groupKey(forLayer: layerIndex), rank: 4, batch: 1,
+                tokens: l, layerIndex: layerIndex)
+        else { return nil }
+        let row = pagedRows[0]
+        let kv = prefillKVWritingChunk(
+            row: row, chunkKeys: keys, chunkValues: values, dtype: queries.dtype)
+        let output = prefillAttend(
+            queries: queries, kv: kv, scale: scale, sinks: nil,
+            startOffset: l - tailQueryRows)
+        retainedPrefillKV = []
+        advancePositionOffsets(by: l)
+        return finishAttentionCall(output)
+    }
+
     /// Write K/V without leftover dense SDPA so gathered QSA can attend the
     /// selected blocks only. B1 full-attention rows only.
     public func updateKVAndAdvanceOffsets(
@@ -2180,7 +2227,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// `prefillSinks`) — this function and `attendQueryBlock` forward it
     /// unchanged rather than casting inside the block loop.
     private func prefillAttend(
-        queries: MLXArray, kv: PrefillKV, scale: Float, sinks: MLXArray?
+        queries: MLXArray, kv: PrefillKV, scale: Float, sinks: MLXArray?,
+        startOffset: Int = 0
     ) -> MLXArray {
         let l = queries.dim(2)
         let historyCount = kv.historyCount
@@ -2196,9 +2244,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         // holds keys `[start, queryStart + l)`, so the queries are its trailing
         // `l` columns and MLX's bottom-right `.causal` is exactly the absolute
         // `kpos <= qpos` mask below. No mask, positions or blocks.
-        if CBv2AttentionV1.usesFusedCausalPrefill(
-            kind: kind, queries: queries, values: v, softcap: attentionSoftcap,
-            hasSpanContext: boundSpanContext != nil)
+        if startOffset == 0,
+            CBv2AttentionV1.usesFusedCausalPrefill(
+                kind: kind, queries: queries, values: v, softcap: attentionSoftcap,
+                hasSpanContext: boundSpanContext != nil)
         {
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: k, values: v, scale: scale, mask: .causal, sinks: sinks)
@@ -2247,7 +2296,33 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         // give identical Boolean masks. Retain only the last shape within this
         // row's call; never retain Q/K/V or page views.
         var cachedSlidingMask: (queryCount: Int, keyCount: Int, mask: MLXArray)?
-        var offset = 0
+        // Multiply all query rows by `scale` once before the block loop when
+        // every block in this chunk takes `CBv2Qwen4CausalSoftmax.attend`
+        // (`DARKBLOOM_QWEN4_PROMPT_Q_SCALE_ONCE`, saves 30 launches per prompt).
+        let activeQueries: MLXArray
+        let queriesPrescaled: Bool
+        let span = l - startOffset
+        let tailCount = span % blockSize
+        if span > blockSize, CBv2Qwen4CausalSoftmax.prescaleEnabled,
+            CBv2Qwen4CausalSoftmax.isVerified,
+            kind.qwen4IndexerCompressRatio != nil, window == nil, !kind.isBidirectional,
+            boundSpanContext == nil, attentionSoftcap == nil, sinks == nil,
+            queries.dtype == .bfloat16, queries.dim(0) == 1,
+            queries.dim(3) == CBv2Qwen4CausalSoftmax.headDim,
+            k.dtype == .bfloat16, v.dtype == .bfloat16,
+            k.dim(0) == 1, v.dim(0) == 1,
+            k.dim(3) == CBv2Qwen4CausalSoftmax.headDim, v.dim(3) == CBv2Qwen4CausalSoftmax.headDim,
+            k.dim(1) > 0, k.dim(1) == v.dim(1), queries.dim(1) % k.dim(1) == 0,
+            blockSize > 8, blockSize < 1024, (tailCount == 0 || tailCount > 8),
+            keyCount <= CBv2Qwen4CausalSoftmax.maxKeys
+        {
+            activeQueries = multiply(MLXArray(scale, dtype: queries.dtype), queries)
+            queriesPrescaled = true
+        } else {
+            activeQueries = queries
+            queriesPrescaled = false
+        }
+        var offset = startOffset
         while offset < l {
             let count = min(blockSize, l - offset)
             let (visibleStart, visibleEnd) = CBv2AttentionV1.queryBlockBounds(
@@ -2295,11 +2370,12 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
             outputs.append(
                 attendQueryBlock(
-                    queries: queries[0..., 0..., offset ..< (offset + count), 0...],
+                    queries: activeQueries[0..., 0..., offset ..< (offset + count), 0...],
                     keys: k[0..., 0..., visibleStart ..< visibleEnd, 0...],
                     values: v[0..., 0..., visibleStart ..< visibleEnd, 0...],
                     qpos: blockQPos, kpos: blockKPos,
-                    queryStart: qStart, scale: scale, sinks: sinks, preparedMask: preparedMask))
+                    queryStart: qStart, scale: scale, sinks: sinks, preparedMask: preparedMask,
+                    prescaled: queriesPrescaled))
             offset += count
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
@@ -2395,7 +2471,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     private func attendQueryBlock(
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         qpos: MLXArray, kpos: MLXArray, queryStart: Int,
-        scale: Float, sinks: MLXArray?, preparedMask: MLXArray? = nil
+        scale: Float, sinks: MLXArray?, preparedMask: MLXArray? = nil,
+        prescaled: Bool = false
     ) -> MLXArray {
         var window: Int?
         if case .slidingWindow(let w) = kind.attention { window = w }
@@ -2406,7 +2483,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             // `.causal` blocks MLX composes: the mask joins the softmax launch.
             if window == nil, !kind.isBidirectional, sinks == nil, queries.dim(2) > 1,
                 let fused = CBv2Qwen4CausalSoftmax.attend(
-                    queries: queries, keys: keys, values: values, scale: scale)
+                    queries: queries, keys: keys, values: values, scale: scale,
+                    prescaled: prescaled)
             {
                 return fused
             }
@@ -3583,11 +3661,13 @@ extension PagedLayerCache {
     /// taken after slot reservation or on a validation fault, or `nil` before
     /// any state change when ineligible.
     public func qwen4AttendDenseGated(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard let aheadWindow else {
             return qwen4AttendDenseGatedWindow(
-                queries: queries, keys: keys, values: values, gate: gate, scale: scale)
+                queries: queries, keys: keys, values: values, gate: gate, scale: scale,
+                prework: prework)
         }
         // A window computed ahead: the same launch, ordered after this layer's
         // own write in the pass in flight instead of after that pass's last one.
@@ -3613,7 +3693,8 @@ extension PagedLayerCache {
     }
 
     private func qwen4AttendDenseGatedWindow(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
@@ -3664,7 +3745,14 @@ extension PagedLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return (faultOutput(queries), false) }
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        // With `prework` the window's own launch can norm and rope q/k; the
+        // submission then holds their projections, not the separate launch.
+        CBv2LayerSubmission.layerBoundary(
+            layer: layerIndex,
+            prework.flatMap {
+                PagedDirectVectorSDPA.preworkActive(queries.dtype)
+                    ? [$0.rawQueries, $0.rawKeys, values] : nil
+            } ?? [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3694,7 +3782,7 @@ extension PagedLayerCache {
                 queries: queries, keys: keys, values: values, gate: gate,
                 group: group, segment: segment, plan: plan,
                 pages: row.table, offsets: cachedPositionOffsets,
-                writeSlots: writeSlots, frontier: frontier, scale: scale)
+                writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             lastDirectWrite = (row.serial, frontier + l, group.writeFence)

@@ -1486,11 +1486,15 @@ final class Qwen4ExpAttention: Module {
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
         var alreadyGated = false
+        var tailAttendedRows = 0
         let output: MLXArray
         if B == 1 {
             let fusedGate: MLXArray? =
                 Qwen4ExpFusions.isEnabled && denseDecodeRead && qsaType == x.dtype
                 && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
+            let tailQueryRows =
+                trims.query && Qwen4ExpLastLayerTail.attnLastBlockEnabled
+                ? Qwen4ExpAttentionRows.queryRows : 0
             let indexProjectionArg: MLXArray?
             let rawIndexKeysArg: MLXArray?
             if denseIndexKeyOnly {
@@ -1520,7 +1524,16 @@ final class Qwen4ExpAttention: Module {
                 skipIndexQueries: denseIndexKeyOnly,
                 roped: prepared != nil,
                 fusedGate: fusedGate,
-                alreadyGated: &alreadyGated)
+                // A verify window's own attention launch can do the q/k norm
+                // and rope `prepared` would (the same values; checked at load).
+                prework: prepared != nil && copied == nil && (2 ... 4).contains(L)
+                    ? Qwen4QKPrework(
+                        rawQueries: qSplit[0], rawKeys: keyProjection, queryNorm: qNorm.weight,
+                        keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
+                        rotaryDim: ropeDims) : nil,
+                alreadyGated: &alreadyGated,
+                tailQueryRows: tailQueryRows,
+                tailAttendedRows: &tailAttendedRows)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -1581,14 +1594,18 @@ final class Qwen4ExpAttention: Module {
         // When the direct paged SDPA kernel already applied the gate in its
         // store epilogue (`alreadyGated`), skip this launch completely.
         let gated: MLXArray
+        let gateSlice =
+            tailAttendedRows > 0
+            ? qSplit[1][0..., (L - tailAttendedRows)..., 0..., 0...] : qSplit[1]
+        let gatedRows = tailAttendedRows > 0 ? tailAttendedRows : L
         if alreadyGated {
             gated = output
-        } else if Qwen4ExpFusions.isEnabled && output.dtype == qSplit[1].dtype {
+        } else if Qwen4ExpFusions.isEnabled && output.dtype == gateSlice.dtype {
             gated = Qwen35DecodeFusions.sigmoidGate(
-                output.reshaped(B, L, attentionHeads, -1), qSplit[1]
-            ).reshaped(B, L, -1)
+                output.reshaped(B, gatedRows, attentionHeads, -1), gateSlice
+            ).reshaped(B, gatedRows, -1)
         } else {
-            gated = output * sigmoid(qSplit[1].reshaped(B, L, -1))
+            gated = output * sigmoid(gateSlice.reshaped(B, gatedRows, -1))
         }
         // `o_proj`'s first weights, read beside the attention.
         let warmed = Qwen4ExpWeightWarm.before(
@@ -1599,7 +1616,26 @@ final class Qwen4ExpAttention: Module {
         {
             return outProjection(take(warmed, assistantRow, axis: 1))
         }
+        if tailAttendedRows > 0 {
+            if trims.output {
+                let keep = Qwen4ExpAttentionRows.outputRows
+                let padded320 =
+                    keep > tailAttendedRows
+                    ? padded(gated, widths: [0, .init((keep - tailAttendedRows, 0)), 0]) : gated
+                let out320 = outProjection(padded320)
+                if Qwen4ExpLastLayerTail.tail320Verified {
+                    return out320
+                }
+                return padded(out320, widths: [0, .init((L - keep, 0)), 0])
+            }
+            let paddedFull = padded(gated, widths: [0, .init((L - tailAttendedRows, 0)), 0])
+            return outProjection(paddedFull)
+        }
         if trims.output {
+            if Qwen4ExpLastLayerTail.tail320Verified {
+                let start = L - Qwen4ExpAttentionRows.outputRows
+                return outProjection(gated[0..., start..., 0...])
+            }
             return Qwen4ExpAttentionRows.tail(
                 gated, rows: Qwen4ExpAttentionRows.outputRows, project: outProjection)
         }
@@ -1850,10 +1886,12 @@ final class Qwen4ExpAttention: Module {
         batchedRow: Bool = false, roped: Bool = false
     ) -> MLXArray {
         var unusedGated = false
+        var unusedTail = 0
         return attendProjectedImpl(
             x, queries: inputQueries, keys: inputKeys, values: values,
             cache: cache, positionIds: positionIds, indexProjection: indexProjection,
-            batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated)
+            batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated,
+            tailAttendedRows: &unusedTail)
     }
 
     private func attendProjectedImpl(
@@ -1862,7 +1900,9 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
-        fusedGate: MLXArray? = nil, alreadyGated: inout Bool
+        fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
+        alreadyGated: inout Bool,
+        tailQueryRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -2153,12 +2193,30 @@ final class Qwen4ExpAttention: Module {
                 reason: "Qwen4 batched long-context attention cannot fall back to dense SDPA")
         }
         Qwen4ExpQSAInvocation.recordDense()
+        if tailQueryRows > 0, let paged = cache as? PagedLayerCache,
+            let tailAttended = paged.qwen4AttendDensePrefillTail(
+                queries: queries, keys: keys, values: values, scale: scale,
+                tailQueryRows: tailQueryRows)
+        {
+            tailAttendedRows = tailQueryRows
+            if let fusedGate, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
+                tailAttended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
+            {
+                alreadyGated = true
+                let gateSlice = fusedGate[0..., (L - tailQueryRows)..., 0..., 0...]
+                return Qwen35DecodeFusions.sigmoidGate(
+                    tailAttended.transposed(0, 2, 1, 3), gateSlice
+                ).reshaped(B, tailQueryRows, -1)
+            }
+            return tailAttended.transposed(0, 2, 1, 3).reshaped(B, tailQueryRows, -1).asType(x.dtype)
+        }
         if let fusedGate, denseDecodeRead, let paged = cache as? PagedLayerCache {
             let result = Qwen4ExpDecodeProfile.substage(
                 "qsa.dense",
                 { () -> (output: MLXArray, gated: Bool) in
                     if let res = paged.qwen4AttendDenseGated(
-                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale)
+                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
+                        prework: roped && positionIds == nil ? prework : nil)
                     {
                         if res.gated {
                             return (res.output.asType(x.dtype), true)
@@ -2872,6 +2930,21 @@ final class Qwen4ExpDecoderLayer: Module {
             hcAttnBranch = attnBranch.dim(1) == 1 ? attnBranch : take(attnBranch, row, axis: 1)
             hcAttnHyper = take(attnHyper, row, axis: 1)
             hcAttnInject = take(attnInject, row, axis: 1)
+        } else if promptTail, moeTailRows == Qwen4ExpAttentionRows.queryRows,
+            Qwen4ExpLastLayerTail.tail320Verified,
+            attnBranch.dim(1) == Qwen4ExpAttentionRows.outputRows,
+            attnBranch.dim(1) < attnHyper.dim(1)
+        {
+            let start = attnHyper.dim(1) - attnBranch.dim(1)
+            hcAttnBranch = attnBranch
+            hcAttnHyper = attnHyper[0..., start..., 0...]
+            hcAttnInject = attnInject[0..., start..., 0...]
+            if let first = deferredFirstInjection {
+                deferredFirstInjection = (
+                    first.branch[0..., start..., 0...],
+                    first.injection[0..., start..., 0...]
+                )
+            }
         } else {
             hcAttnBranch = attnBranch
             hcAttnHyper = attnHyper
@@ -2890,31 +2963,41 @@ final class Qwen4ExpDecoderLayer: Module {
             (mlpHyper, mlpMixed, mlpInject) = doubleOut
             hiddenStates = mlpHyper
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
-        } else if mlpHyperConnection.canInjectThenProject(
-            branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
-        {
-            let hcBranch = Qwen4ExpStageRepeat.chained("hc", hcAttnBranch) {
-                self.mlpHyperConnection.injectThenProject(
-                    branch: $0, hyper: hcAttnHyper, injection: hcAttnInject
-                ).1
-            }
-            (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
-                mlpHyperConnection.injectThenProject(
-                    branch: hcBranch, hyper: hcAttnHyper, injection: hcAttnInject,
-                    onFusedUpmix: { fusedMixerUp = $0.weight })
-            }
-            hiddenStates = mlpHyper
-            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
         } else {
-            hiddenStates = P.stage("attn_residual") {
-                applyHyperInjection(branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
+            let effectiveAttnHyper: MLXArray
+            if let first = deferredFirstInjection {
+                effectiveAttnHyper = applyHyperInjection(
+                    branch: first.branch, hyper: hcAttnHyper, injection: first.injection)
+            } else {
+                effectiveAttnHyper = hcAttnHyper
             }
-            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
-            hiddenStates = Qwen4ExpStageRepeat.chained("hc", hiddenStates) {
-                self.mlpHyperConnection($0).0
-            }
-            (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
-                mlpHyperConnection(hiddenStates)
+            if mlpHyperConnection.canInjectThenProject(
+                branch: hcAttnBranch, hyper: effectiveAttnHyper, injection: hcAttnInject)
+            {
+                let hcBranch = Qwen4ExpStageRepeat.chained("hc", hcAttnBranch) {
+                    self.mlpHyperConnection.injectThenProject(
+                        branch: $0, hyper: effectiveAttnHyper, injection: hcAttnInject
+                    ).1
+                }
+                (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
+                    mlpHyperConnection.injectThenProject(
+                        branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
+                        onFusedUpmix: { fusedMixerUp = $0.weight })
+                }
+                hiddenStates = mlpHyper
+                P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+            } else {
+                hiddenStates = P.stage("attn_residual") {
+                    applyHyperInjection(
+                        branch: hcAttnBranch, hyper: effectiveAttnHyper, injection: hcAttnInject)
+                }
+                P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+                hiddenStates = Qwen4ExpStageRepeat.chained("hc", hiddenStates) {
+                    self.mlpHyperConnection($0).0
+                }
+                (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
+                    mlpHyperConnection(hiddenStates)
+                }
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
@@ -3272,6 +3355,18 @@ final class Qwen4ExpTextModelInner: Module {
         }
         guard let last = layers.last else {
             return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+        }
+        if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
+            Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpLastLayerTail.mlpTailEnabled,
+            case .pending(let branch, let hyper, let injection) = residual,
+            hyper.dim(1) > lastLayerTailRows
+        {
+            let start = hyper.dim(1) - lastLayerTailRows
+            return last.materialize(
+                .pending(
+                    branch: branch[0..., start..., 0...],
+                    hyper: hyper[0..., start..., 0...],
+                    injection: injection[0..., start..., 0...]))
         }
         return last.materialize(residual)
     }
@@ -3873,6 +3968,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+        Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         if configuration.modelType.hasPrefix("qwen4_moe") {
@@ -3927,6 +4023,25 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
             + "(those keep the verify launch), \(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
+        let preworkStart = DispatchTime.now().uptimeNanoseconds
+        let prework = Qwen4PagedVerifySDPA.preCheckPrework(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
+        }
+        if let prework {
+            let preworkMs = Double(DispatchTime.now().uptimeNanoseconds - preworkStart) / 1e6
+            let line =
+                "[qwen4-verify-sdpa] fused q/k load-time self-check: "
+                + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
+                + ", \(String(format: "%.0f", preworkMs)) ms\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
     }
 
     func prepareRouterGEMVSelfChecks() {

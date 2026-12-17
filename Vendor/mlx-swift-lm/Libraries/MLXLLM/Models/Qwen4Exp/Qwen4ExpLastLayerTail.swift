@@ -23,6 +23,7 @@ import MLXLMCommon
 enum Qwen4ExpLastLayerTail {
     static let tailRows = 128
     static let minimumWidth = 256
+    static let tail320Rows = 320
 
     static let enabledInProcess: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_TAIL"]?
@@ -30,10 +31,32 @@ enum Qwen4ExpLastLayerTail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// Kill switch for attending only the final 128-query block on layer 39
+    /// (`DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK=0`, 0-ULP by construction).
+    static let attnLastBlockEnabled: Bool = {
+        guard enabledInProcess else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Kill switch for trimming layer 39's post-attention MLP mixer, router,
+    /// shared expert, and final residual injection (`DARKBLOOM_QWEN4_LAST_LAYER_MLP_TAIL=0`).
+    static let mlpTailEnabled: Bool = {
+        guard enabledInProcess else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_MLP_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var mixOK = false
+    nonisolated(unsafe) private static var tail320OK = false
     static var mixVerified: Bool { lock.withLock { mixOK } }
+    static var tail320Verified: Bool {
+        mlpTailEnabled && lock.withLock { verified && mixOK && tail320OK }
+    }
 
     /// Rows to keep for a forward of `width` rows, or 0.
     static func rows(width: Int, batch: Int) -> Int {
@@ -98,5 +121,111 @@ enum Qwen4ExpLastLayerTail {
         lock.withLock { mixOK = ok }
         FileHandle.standardError.write(
             Data("[qwen4-last-layer-tail] final mix self-check: \(ok ? "ok" : "mismatched (off)")\n".utf8))
+    }
+
+    /// End-to-end 0-ULP load-time bit check for trimming layer 39's post-attention
+    /// MLP mixer, dense router, shared expert, and residual injection from 512
+    /// rows to 320 rows (`DARKBLOOM_QWEN4_LAST_LAYER_MLP_TAIL`).
+    static func preCheckTail320(_ layer: Qwen4ExpDecoderLayer?) {
+        lock.withLock { tail320OK = false }
+        guard mlpTailEnabled, let layer,
+            lock.withLock({ verified && mixOK }),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let width = 512
+        let keep = tail320Rows
+        let startRow = width - keep
+        let tail = tailRows
+        let mlpHC = layer.mlpHyperConnection
+        var ok = true
+
+        func runPostAttn(
+            branch: MLXArray, hyper: MLXArray, inject: MLXArray,
+            first: (branch: MLXArray, injection: MLXArray)?
+        ) -> MLXArray {
+            let mlpMixed: MLXArray
+            let mlpHyper: MLXArray
+            let mlpInject: MLXArray
+            if let first,
+                let doubleOut = mlpHC.injectTwoThenProject(
+                    firstBranch: first.branch, firstInjection: first.injection,
+                    secondBranch: branch, secondInjection: inject, hyper: hyper)
+            {
+                (mlpHyper, mlpMixed, mlpInject) = doubleOut
+            } else {
+                let effectiveHyper: MLXArray
+                if let first {
+                    effectiveHyper = layer.materialize(
+                        .pending(branch: first.branch, hyper: hyper, injection: first.injection))
+                } else {
+                    effectiveHyper = hyper
+                }
+                if mlpHC.canInjectThenProject(
+                    branch: branch, hyper: effectiveHyper, injection: inject)
+                {
+                    (mlpHyper, mlpMixed, mlpInject) = mlpHC.injectThenProject(
+                        branch: branch, hyper: effectiveHyper, injection: inject)
+                } else {
+                    let h = layer.materialize(
+                        .pending(branch: branch, hyper: effectiveHyper, injection: inject))
+                    (mlpMixed, mlpHyper, mlpInject) = mlpHC(h)
+                }
+            }
+            let mlpBranch = layer.routedMLP(mlpMixed, tailRows: tail)
+            let keepStart = mlpHyper.dim(1) - tail
+            return layer.materialize(
+                .pending(
+                    branch: mlpBranch[0..., keepStart..., 0...],
+                    hyper: mlpHyper[0..., keepStart..., 0...],
+                    injection: mlpInject[0..., keepStart..., 0...]))
+        }
+
+        for seed in 0 ..< 3 {
+            let key = MLXRandom.key(UInt64(0x3332_3000 + seed * 16))
+            let keys = MLXRandom.split(key: key, into: 5)
+            let hyper = (MLXRandom.normal([1, width, 8192], key: keys[0]) * 0.5).asType(.bfloat16)
+            let branch = (MLXRandom.normal([1, width, 2048], key: keys[1]) * 0.5).asType(.bfloat16)
+            let inject = (sigmoid(MLXRandom.normal([1, width, 4], key: keys[2])) * 2)
+                .asType(.bfloat16)
+            let refSingle = runPostAttn(branch: branch, hyper: hyper, inject: inject, first: nil)
+            let candSingle = runPostAttn(
+                branch: branch[0..., startRow..., 0...],
+                hyper: hyper[0..., startRow..., 0...],
+                inject: inject[0..., startRow..., 0...],
+                first: nil)
+            let sameSingle = arrayEqual(
+                refSingle.view(dtype: .uint16), candSingle.view(dtype: .uint16))
+            if !sameSingle.item(Bool.self) {
+                ok = false
+                break
+            }
+            if mlpHC.canPrefillDoubleInject(hyper) {
+                let firstBranch = (MLXRandom.normal([1, width, 2048], key: keys[3]) * 0.5)
+                    .asType(.bfloat16)
+                let firstInject = (sigmoid(MLXRandom.normal([1, width, 4], key: keys[4])) * 2)
+                    .asType(.bfloat16)
+                let refDouble = runPostAttn(
+                    branch: branch, hyper: hyper, inject: inject,
+                    first: (firstBranch, firstInject))
+                let candDouble = runPostAttn(
+                    branch: branch[0..., startRow..., 0...],
+                    hyper: hyper[0..., startRow..., 0...],
+                    inject: inject[0..., startRow..., 0...],
+                    first: (firstBranch[0..., startRow..., 0...], firstInject[0..., startRow..., 0...]))
+                let sameDouble = arrayEqual(
+                    refDouble.view(dtype: .uint16), candDouble.view(dtype: .uint16))
+                if !sameDouble.item(Bool.self) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        lock.withLock { tail320OK = ok }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let message =
+            "[qwen4-last-layer-mlp-tail] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
     }
 }
