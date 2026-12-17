@@ -13,6 +13,8 @@ struct Qwen4ExpExpertFront {
     )
     enum Method: String {
         case folded, separate, deduplicated, words, shuffled
+        case foldedLanes = "folded-lanes"
+        case separateLanes = "separate-lanes"
     }
 
     let gate: Packed
@@ -84,6 +86,9 @@ struct Qwen4ExpExpertFront {
         case .words, .shuffled:
             guard eligible(input) else { return nil }
             return wordProducts(input, shuffle: method == .shuffled)
+        case .foldedLanes, .separateLanes:
+            guard eligible(input) else { return nil }
+            return laneProducts(input, routeOnce: method == .separateLanes)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -118,6 +123,11 @@ struct Qwen4ExpExpertFront {
             let message = "[qwen4-expert-front] rows=\(rows) selected \(best.rawValue)\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
+        let lanes = (2 ... 4).filter {
+            choices.methods[$0] == .foldedLanes || choices.methods[$0] == .separateLanes
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n".utf8))
     }
 
     // Keep the one-row choice local to the checked assistant. A target layer
@@ -294,11 +304,42 @@ struct Qwen4ExpExpertFront {
             }
             if wins == true { best = method }
         }
-        guard wordsEnabled else { return best }
         // The extra overlap case and compiled replay also check the
         // earlier winner. Never publish a choice that failed either check.
-        return (try? withError { _ in try selectWords(probes, rows: rows, incumbent: best) })
-            ?? .folded
+        let winner =
+            wordsEnabled
+            ? (try? withError { _ in try selectWords(probes, rows: rows, incumbent: best) })
+                ?? .folded : best
+        return (try? withError { _ in try selectLanes(probes, rows: rows, incumbent: winner) })
+            ?? winner
+    }
+
+    /// The winner's form with the SwiGLU over lanes, where all five outputs
+    /// match the folded front on the real banks, rank ties, experts shared
+    /// between rows and the contraction case. No timing decides it.
+    private static func selectLanes(_ original: [Probe], rows: Int, incumbent: Method) throws
+        -> Method
+    {
+        let method: Method
+        switch incumbent {
+        case .folded: method = .foldedLanes
+        case .separate: method = .separateLanes
+        default: return incumbent
+        }
+        guard lanesEnabled else { return incumbent }
+        let probes = original + [try overlapProbe(original[0], rows: rows)]
+        for p in probes {
+            guard p.reference.count == 5 else { return incumbent }
+            // The second call replays the compiled trace.
+            let run = p.problem.runner(method)
+            for _ in 0 ..< 2 {
+                guard try matches(p.reference, run([p.x, p.problem.logits])) else {
+                    return incumbent
+                }
+            }
+        }
+        return try lanesContractionMatches(rows: rows, routeOnce: method == .separateLanes)
+            ? method : incumbent
     }
 
     // Evaluate the bit differences together. A failed MLX operation can
@@ -333,12 +374,9 @@ struct Qwen4ExpExpertFront {
         return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
     }
 
-    private static func selectWords(_ original: [Probe], rows: Int, incumbent: Method) throws
-        -> Method
-    {
-        let first = original[0]
-        // Four shared experts (including both bank boundaries) at changing
-        // ranks, and four disjoint experts. Check only, never time this case.
+    // Four shared experts (including both bank boundaries) at changing
+    // ranks, and four disjoint experts. Check only, never time this case.
+    private static func overlapProbe(_ first: Probe, rows: Int) throws -> Probe {
         var values = [Float](repeating: 0, count: rows * 256)
         for t in 0 ..< rows {
             for k in 0 ..< 8 {
@@ -349,10 +387,17 @@ struct Qwen4ExpExpertFront {
         let logits = MLXArray(values).reshaped(1, rows, 256).asType(.bfloat16)
         let mixed = first.problem.withLogits(logits)
         let reference = mixed.outputs(.folded, first.x)
-        guard reference.count == 5 else { return .folded }
         try checkedEval(reference)
+        return (mixed, first.x, reference)
+    }
+
+    private static func selectWords(_ original: [Probe], rows: Int, incumbent: Method) throws
+        -> Method
+    {
+        let overlap = try overlapProbe(original[0], rows: rows)
+        guard overlap.reference.count == 5 else { return .folded }
         var probes = original
-        probes.append((mixed, first.x, reference))
+        probes.append(overlap)
 
         func checked(_ method: Method) throws -> [Run]? {
             let runs = probes.prefix(3).map { $0.problem.runner(method) }

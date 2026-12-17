@@ -891,6 +891,14 @@ final class Qwen4ExpGatedResidual: Module {
         guard let plan = prefillPlan(hyper) else { return nil }
         let (hidden, normed) = Qwen4ExpHCFused.normalize(
             plan, hyper: hyper, pending: pending, norm: hcNorm)
+        let (mixed, injection) = prefillLowRankAndTail(
+            plan: plan, normed: normed, tokens: hyper.dim(1))
+        return (hidden, mixed, injection)
+    }
+
+    private func prefillLowRankAndTail(
+        plan: Qwen4ExpHCFused.PrefillPlan, normed: MLXArray, tokens: Int
+    ) -> (mixed: MLXArray, injection: MLXArray) {
         let injectRaw = blockInjectWeight.flatMap {
             Qwen4ExpHCPrefillInject.raw(normed, injection: $0)
         }
@@ -899,7 +907,7 @@ final class Qwen4ExpGatedResidual: Module {
             ?? lowRankProjections(normed)
         let mix = Qwen4ExpHCPrefillNax.scaledSilu(projected.mix, hcCount: hcCount)
         if let upBank = Qwen4ExpHCPrefillNax.bank(
-            inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
+            inputMixWeightUp, tokens: tokens, rows: hcLowrank, hidden: hiddenSize,
             hcCount: hcCount)
         {
             // MLX's NAX up projection and the tail in one launch, same bits.
@@ -907,12 +915,49 @@ final class Qwen4ExpGatedResidual: Module {
                 mix, up: upBank, normed: normed, injectRaw: projected.injectRaw,
                 hidden: hiddenSize)
             Qwen4ExpHCFusedInvocation.recordPrefill()
-            return (hidden, mixed, injection)
+            return (mixed, injection)
         }
         let up = Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix)
-        let (mixed, injection) = Qwen4ExpHCFused.tail(
+        return Qwen4ExpHCFused.tail(
             plan, up: up, normed: normed, injectRaw: projected.injectRaw)
-        return (hidden, mixed, injection)
+    }
+
+    /// True when this mixer can participate in two-injection prefill HC
+    /// (`Qwen4ExpHCFused.preCheckDoubleInject` passed and shape matches).
+    func canPrefillDoubleInject(_ hyper: MLXArray) -> Bool {
+        guard prefillPlan(hyper) != nil else { return false }
+        return Qwen4ExpHCFused.canDoubleInject(tokens: hyper.dim(1), weight: hcNorm.weight.dtype)
+    }
+
+    /// Prefill attention mixer skipping the 8 MiB `hidden` write; caller keeps
+    /// `(branch, hyper, injection)` for `injectTwoThenProject` on the MLP mixer.
+    func prefillNormOnly(
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray
+    ) -> (mixed: MLXArray, injection: MLXArray)? {
+        guard let plan = prefillPlan(hyper),
+            let normed = Qwen4ExpHCFused.normalizeSkippingHidden(
+                plan, hyper: hyper, pending: (branch, injection), norm: hcNorm)
+        else { return nil }
+        return prefillLowRankAndTail(plan: plan, normed: normed, tokens: hyper.dim(1))
+    }
+
+    /// Prefill MLP mixer applying both deferred injections in exact rounding
+    /// order `T(T(hyper + T(first)) + T(second))`.
+    func injectTwoThenProject(
+        firstBranch: MLXArray, firstInjection: MLXArray,
+        secondBranch: MLXArray, secondInjection: MLXArray,
+        hyper: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard let plan = prefillPlan(hyper),
+            let (hidden, normed) = Qwen4ExpHCFused.normalizeDoubleInject(
+                plan, hyper: hyper,
+                first: (firstBranch, firstInjection),
+                second: (secondBranch, secondInjection),
+                norm: hcNorm)
+        else { return nil }
+        let (mixed, inj) = prefillLowRankAndTail(
+            plan: plan, normed: normed, tokens: hyper.dim(1))
+        return (hidden, mixed, inj)
     }
 
     /// The down rows and (decoder mixers) the raw inject rows of the normed
@@ -2629,16 +2674,32 @@ final class Qwen4ExpDecoderLayer: Module {
         let attnMixed: MLXArray
         let attnHyper: MLXArray
         let attnInject: MLXArray
+        var attnFusedMixerUp: MLXArray?
+        var deferredFirstInjection: (branch: MLXArray, injection: MLXArray)?
         if ple == nil, case .pending(let branch, let hyper, let injection) = input,
             attnHyperConnection.canInjectThenProject(
                 branch: branch, hyper: hyper, injection: injection)
         {
-            (attnHyper, attnMixed, attnInject) = P.stage3("mlp_residual+attn_hc") {
-                attnHyperConnection.injectThenProject(
+            if selectOutputRow == nil, P.dumpDirectory == nil,
+                attnHyperConnection.canPrefillDoubleInject(hyper),
+                mlpHyperConnection.canPrefillDoubleInject(hyper),
+                let normOnly = attnHyperConnection.prefillNormOnly(
                     branch: branch, hyper: hyper, injection: injection)
+            {
+                attnHyper = hyper
+                attnMixed = normOnly.mixed
+                attnInject = normOnly.injection
+                deferredFirstInjection = (branch, injection)
+                hiddenStates = hyper
+            } else {
+                (attnHyper, attnMixed, attnInject) = P.stage3("mlp_residual+attn_hc") {
+                    attnHyperConnection.injectThenProject(
+                        branch: branch, hyper: hyper, injection: injection,
+                        onFusedUpmix: { attnFusedMixerUp = $0.weight })
+                }
+                hiddenStates = attnHyper
+                P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
             }
-            hiddenStates = attnHyper
-            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
         } else {
             hiddenStates = Qwen4ExpActivation.keep(materialize(input))
             if let ple {
@@ -2663,8 +2724,12 @@ final class Qwen4ExpDecoderLayer: Module {
         if case .pending(let branch, _, _) = input { attnAnchor = branch } else { attnAnchor = attnHyper }
         // A lazy copy needs only K/V and the raw index. Do not fetch
         // query weights that the next copy may leave entirely unused.
-        let attnInput = deferCopyQuery ? attnMixed : Qwen4ExpWeightWarm.before(
-            attnMixed, .inProjection,
+        let attnInput = deferCopyQuery ? attnMixed : Qwen4ExpWeightWarm.beforeAttnIn(
+            attnMixed,
+            mixerUp: captureRecurrentWindow && selectOutputRow == nil
+                && !P.evaluatingHooksArmed && P.dumpDirectory == nil
+                && Qwen4ExpStageRepeat.spec == nil
+                ? attnFusedMixerUp : nil,
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
         let attnBranch: MLXArray
@@ -2758,7 +2823,16 @@ final class Qwen4ExpDecoderLayer: Module {
         let mlpHyper: MLXArray
         let mlpInject: MLXArray
         var fusedMixerUp: MLXArray?
-        if mlpHyperConnection.canInjectThenProject(
+        if let first = deferredFirstInjection,
+            let doubleOut = mlpHyperConnection.injectTwoThenProject(
+                firstBranch: first.branch, firstInjection: first.injection,
+                secondBranch: hcAttnBranch, secondInjection: hcAttnInject,
+                hyper: hcAttnHyper)
+        {
+            (mlpHyper, mlpMixed, mlpInject) = doubleOut
+            hiddenStates = mlpHyper
+            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+        } else if mlpHyperConnection.canInjectThenProject(
             branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
         {
             let hcBranch = Qwen4ExpStageRepeat.chained("hc", hcAttnBranch) {
@@ -2948,13 +3022,63 @@ final class Qwen4ExpTextModelInner: Module {
         precondition(
             caches.count == attentionLayerCount,
             "Qwen4 CBv2 requires only QSA caches")
-        var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
-        }
         let layers = self.layers
+        // A layer's MLP injection runs inside the next layer's attention mixer
+        // call unless stage dumps need each layer's stream. Early submission
+        // enqueues the MLP branch instead of the stream: the branch's call
+        // also computes the stream's other two inputs.
+        let deferInjection =
+            Qwen4ExpDecodeProfile.dumpDirectory == nil
+            || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        var startLayer = 0
+        var residual: Qwen4ExpDecoderLayer.Residual
+        if let adoption = CBv2MTPCopyPrefixScope.current,
+            let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            staged.owner === self,
+            captureRecurrentWindow,
+            deferInjection,
+            inputEmbeddings == nil,
+            positionIds == nil,
+            lastLayerTailRows == 0,
+            !decodePLE,
+            CBv2DeferredHostFill.current == nil,
+            inputs.ndim == 2, inputs.dim(0) == 1, inputs.dim(1) == staged.expectedTokens.count,
+            inputs.dtype == .int32,
+            adoption.actualTokens == staged.expectedTokens,
+            adoption.actualPosition == staged.expectedPosition,
+            recurrentState.count == 1,
+            SwitchGLUSortScope.minimumAssignments == staged.sortMinimumAssignments,
+            (Qwen4ExpHCWindow.current != nil) == staged.hcWindowActive,
+            (Qwen4ExpVerifyTile8.window != nil) == staged.verifyTile8Active,
+            MLX.Stream.defaultStream == staged.stream,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            !Qwen4ExpDecodeProfile.evaluatingHooksArmed,
+            !Qwen4ExpDecodeProfile.coarseEnabled(),
+            Qwen4ExpStageRepeat.spec == nil,
+            staged.layerCount <= layers.count,
+            layers[0 ..< staged.layerCount].allSatisfy({ $0.isLinear }),
+            recurrentState[0].matchesInputIdentity(
+                with: staged.detachedEvaluation, layerIndices: staged.stateIndices),
+            recurrentState[0].adoptPrefixReplayStages(
+                from: staged.detachedEvaluation, layerIndices: staged.stateIndices)
+        {
+            adoption.adopted = true
+            Qwen4ExpCopyPrefix.recordAdopted()
+            residual = staged.residual
+            startLayer = staged.layerCount
+        } else {
+            if CBv2MTPCopyPrefixScope.current != nil {
+                Qwen4ExpCopyPrefix.recordMissed()
+            }
+            let embedded = Qwen4ExpDecodeProfile.stage("embed+mask") {
+                embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            }
+            residual = .hidden(embedded)
+        }
         let verifyLayers =
             captureRecurrentWindow && configuration.modelType.hasPrefix("qwen4_moe")
-            ? layers.count : 0
+            ? max(0, layers.count - startLayer) : 0
         var layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
@@ -2966,16 +3090,8 @@ final class Qwen4ExpTextModelInner: Module {
                 && inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
                 && inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
             ? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
-        // A layer's MLP injection runs inside the next layer's attention mixer
-        // call unless stage dumps need each layer's stream. Early submission
-        // enqueues the MLP branch instead of the stream: the branch's call
-        // also computes the stream's other two inputs.
-        let deferInjection =
-            Qwen4ExpDecodeProfile.dumpDirectory == nil
-            || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
-        var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
         var submitFirstMixer: ((MLXArray) -> Void)?
-        if verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
+        if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
             (2 ... 4).contains(plan.sequenceWidth), plan.every == 1, recurrentState.count == 1,
             CBv2CopiedVerify.matches(inputs), Self.earlyCopyMixer,
             let first = layers.first, first.isLinear, !first.hasPLE,
@@ -2990,8 +3106,18 @@ final class Qwen4ExpTextModelInner: Module {
                     sequenceWidth: plan.sequenceWidth, caches: plan.caches)
                 if !mixer.submit(branch) { layerSubmission = nil }
             }
+        } else if Qwen4ExpPrefillHeadStart.enabled, startLayer == 0, earlyPromptLayers > 0,
+            let first = layers.first, first.isLinear, !first.hasPLE,
+            CBv2DeferredHostFill.current == nil, Device.defaultDevice().deviceType == .gpu
+        {
+            // Prompt head start: submit layer 0's DeltaNet output before building
+            // layer 0's MoE so the GPU starts work immediately on timed prefill.
+            submitFirstMixer = { branch in
+                CBv2LayerSubmission.modelBoundary([branch])
+            }
         }
-        for (modelLayerIndex, layer) in layers.enumerated() {
+        for modelLayerIndex in startLayer ..< layers.count {
+            let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
                 attentionCache = nil
@@ -3028,7 +3154,7 @@ final class Qwen4ExpTextModelInner: Module {
                     CBv2LayerSubmission.modelBoundary([branch])
                 }
             } else {
-                hiddenStates = layer.cbv2Forward(
+                let hiddenStates = layer.cbv2Forward(
                     layer.materialize(residual),
                     inputIds: inputs,
                     modelLayerIndex: modelLayerIndex,
@@ -3042,8 +3168,111 @@ final class Qwen4ExpTextModelInner: Module {
                 residual = .hidden(hiddenStates)
             }
         }
-        guard let last = layers.last else { return hiddenStates }
+        guard let last = layers.last else {
+            return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+        }
         return last.materialize(residual)
+    }
+
+    func copyPrefixLayerIndices() -> [Int] {
+        let count = min(Qwen4ExpCopyPrefix.layerCount, layers.count)
+        guard count >= 2 else { return [] }
+        for idx in 0 ..< count {
+            guard layers[idx].isLinear, layers[idx].linearAttn != nil else { return [] }
+        }
+        return Array(0 ..< count)
+    }
+
+    func copyPrefixStateIndices() -> [Int] {
+        let layerIndices = copyPrefixLayerIndices()
+        guard !layerIndices.isEmpty else { return [] }
+        var indices: [Int] = []
+        indices.reserveCapacity(layerIndices.count + 1)
+        for idx in layerIndices {
+            indices.append(idx)
+            if layers[idx].ple != nil {
+                indices.append(Qwen4ExpNGramGeometry.recurrentLayerIndex(idx))
+            }
+        }
+        return indices
+    }
+
+    func buildSpeculativeCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        inputIds: MLXArray? = nil,
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?
+    ) -> Qwen4ExpSpeculativeVerifyPrefix? {
+        let layerIndices = copyPrefixLayerIndices()
+        let stateIndices = copyPrefixStateIndices()
+        guard Qwen4ExpCopyPrefix.enabledByEnvironment,
+            configuration.modelType.hasPrefix("qwen4_moe"),
+            Device.defaultDevice().deviceType == .gpu,
+            (2 ... 6).contains(tokens.count),
+            Qwen4ExpGDNDeferred.active(positions: tokens.count),
+            CBv2DeferredHostFill.current == nil,
+            !Qwen4ExpDecodeProfile.evaluatingHooksArmed,
+            !Qwen4ExpDecodeProfile.coarseEnabled(),
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            Qwen4ExpStageRepeat.spec == nil,
+            !layerIndices.isEmpty, !stateIndices.isEmpty
+        else { return nil }
+        let resolvedInputIds: MLXArray
+        if let inputIds {
+            resolvedInputIds = inputIds
+        } else {
+            var tokenIDs: [Int32] = []
+            tokenIDs.reserveCapacity(tokens.count)
+            for token in tokens {
+                guard let id = Int32(exactly: token), id >= 0 else { return nil }
+                tokenIDs.append(id)
+            }
+            resolvedInputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        }
+        let stream = MLX.Stream.defaultStream
+        let hcWindowActive = Qwen4ExpHCWindow.current != nil
+        let verifyTile8Active = Qwen4ExpVerifyTile8.window != nil
+        let residual = SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
+            var current = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(resolvedInputIds))
+            for layerIndex in layerIndices {
+                current = layers[layerIndex].cbv2ForwardDeferred(
+                    current,
+                    inputIds: resolvedInputIds,
+                    modelLayerIndex: layerIndex,
+                    attentionCache: nil,
+                    recurrentState: [detachedEvaluation],
+                    positionIds: nil,
+                    captureRecurrentWindow: true,
+                    moeTailRows: 0,
+                    decodePLE: false)
+            }
+            return current
+        }
+        guard let stagedRoots = detachedEvaluation.detachedStagedEvaluationRoots(for: stateIndices)
+        else { return nil }
+        let residualRoots: [MLXArray] =
+            switch residual {
+            case .hidden(let h): [h]
+            case .pending(let branch, let hyper, let injection): [branch, hyper, injection]
+            }
+        Qwen4ExpCopyPrefix.recordBuilt()
+        return Qwen4ExpSpeculativeVerifyPrefix(
+            owner: self,
+            requestID: requestID,
+            expectedTokens: tokens,
+            expectedPosition: expectedPosition,
+            layerIndices: layerIndices,
+            stateIndices: stateIndices,
+            residual: residual,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments,
+            hcWindowActive: hcWindowActive,
+            verifyTile8Active: verifyTile8Active,
+            stream: stream,
+            evaluationRoots: residualRoots + stagedRoots)
     }
 
     func cbv2Forward(
@@ -3241,7 +3470,13 @@ public class Qwen4ExpTextModel:
         makeLayerCache: (_ layerIndex: Int, _ kind: CBv2LayerKind) throws ->
             any CBv2AttendingLayerCache
     ) rethrows -> [any CBv2AttendingLayerCache] {
-        try cbv2LayerKinds.enumerated().map { storageIndex, kind in
+        if Qwen4ExpPrefillHeadStart.enabled, Device.defaultDevice().deviceType == .gpu,
+            let w = model.layers.first?.attnHyperConnection.hcNorm.weight, w.size > 0
+        {
+            // Tiny 1-element read wakes the GPU command queue during `begin()`.
+            asyncEval(w.reshaped([-1])[0 ..< 1] + Float(0))
+        }
+        return try cbv2LayerKinds.enumerated().map { storageIndex, kind in
             try makeLayerCache(kind.modelLayerIndex ?? storageIndex, kind)
         }
     }
@@ -3418,6 +3653,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpPromptTailHead.prepare(lmHead)
         Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
@@ -3443,6 +3679,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
+        Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
@@ -3471,6 +3708,12 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             CBv2Qwen4CausalSoftmax.preCheck(
                 heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+        }
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpWeightWarm.prepareAttnMixerUp(model.layers)
+            Qwen4ExpWeightWarm.prepareWarmOnce(
+                packedHead: packedHead, lmHead: lmHead, mixer: model.hyperConnectionMixer,
+                pleLayer: model.layers.first(where: { $0.ple != nil }))
         }
     }
 
@@ -3898,7 +4141,8 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             Qwen4ExpStageRepeat.spec == nil
         {
             logits = maskReserved(
-                Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
+                Qwen4ExpPromptTailHead.logits(
+                    hidden, linear: lmHead as? QuantizedLinear, head: unmaskedHeadLogits))
         } else {
             logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
         }
@@ -4132,6 +4376,14 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
         let mixed = model.hyperConnectionMixer.mix(residual)
+        let headInput: MLXArray
+        if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
+            let payload = packedHead.warmablePayload(for: lmHead, rows: mixed.dim(1))
+        {
+            headInput = Qwen4ExpWeightWarm.warmPackedHead(mixed, payload: payload, anchor: residual)
+        } else {
+            headInput = mixed
+        }
         let logits: MLXArray
         if masksReservedTokens,
             let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
@@ -4139,7 +4391,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
         {
-            let raw = unmaskedHeadLogits(mixed)
+            let raw = unmaskedHeadLogits(headInput)
             if raw.ndim > 0, raw.dim(-1) == Qwen4ExpReservedTokenMask.vocabularySize,
                 Qwen4ExpReservedTokenMask.lowestFinite(raw.dtype) != nil
             {
@@ -4149,7 +4401,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                 logits = maskReserved(raw)
             }
         } else {
-            logits = headLogits(mixed)
+            logits = headLogits(headInput)
         }
         P.endDump(logits: logits)
         return (logits, residual)
@@ -4271,6 +4523,214 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoNonFiniteProviding {
         _ logits: MLXArray
     ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray) {
         languageModel.cbv2MTPTopTwoAndNonFinite(logits)
+    }
+}
+
+/// Kill switch (`DARKBLOOM_QWEN4_PREFILL_HEAD_START=0`) for waking the GPU in
+/// `newCacheV2` and submitting layer 0's DeltaNet branch before its MoE during
+/// timed prefill windows.
+enum Qwen4ExpPrefillHeadStart {
+    static let enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_HEAD_START"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+}
+
+/// Kill switch (`DARKBLOOM_QWEN4_MTP_COPY_PREFIX=0`) for speculatively
+/// pre-running leading recurrent layers (0..1, including layer 1's resident
+/// PLE recurrent state; optional `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS=3`)
+/// of the next predicted long-match copy verify window behind verify N.
+enum Qwen4ExpCopyPrefix {
+    static let envFlag = "DARKBLOOM_QWEN4_MTP_COPY_PREFIX"
+    static let enabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    static let layerCount: Int = {
+        if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let parsed = Int(raw), parsed == 3
+        {
+            return 3
+        }
+        return 2
+    }()
+
+    static let logEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
+    private static let statsLock = NSLock()
+    nonisolated(unsafe) private static var builtCount = 0
+    nonisolated(unsafe) private static var adoptedCount = 0
+    nonisolated(unsafe) private static var missedCount = 0
+
+    static func recordBuilt() {
+        let snap = statsLock.withLock { () -> (Int, Int, Int) in
+            builtCount += 1
+            return (builtCount, adoptedCount, missedCount)
+        }
+        if logEnabled {
+            FileHandle.standardError.write(
+                Data("[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8))
+        }
+    }
+
+    static func recordAdopted() {
+        let snap = statsLock.withLock { () -> (Int, Int, Int) in
+            adoptedCount += 1
+            return (builtCount, adoptedCount, missedCount)
+        }
+        if logEnabled {
+            FileHandle.standardError.write(
+                Data("[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8))
+        }
+    }
+
+    static func recordMissed() {
+        let snap = statsLock.withLock { () -> (Int, Int, Int) in
+            missedCount += 1
+            return (builtCount, adoptedCount, missedCount)
+        }
+        if logEnabled {
+            FileHandle.standardError.write(
+                Data("[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8))
+        }
+    }
+
+    static func snapshot() -> (built: Int, adopted: Int, missed: Int) {
+        statsLock.withLock { (builtCount, adoptedCount, missedCount) }
+    }
+
+    static func resetCounters() {
+        statsLock.withLock {
+            builtCount = 0
+            adoptedCount = 0
+            missedCount = 0
+        }
+    }
+}
+
+final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
+    let owner: Qwen4ExpTextModelInner
+    let requestID: CBv2RequestID
+    let expectedTokens: [Int]
+    let expectedPosition: Int
+    let layerIndices: [Int]
+    let stateIndices: [Int]
+    let residual: Qwen4ExpDecoderLayer.Residual
+    let detachedEvaluation: CBv2RecurrentStateEvaluation
+    let sortMinimumAssignments: Int?
+    let hcWindowActive: Bool
+    let verifyTile8Active: Bool
+    let stream: MLX.Stream
+    let evaluationRoots: [MLXArray]
+
+    var layerCount: Int { layerIndices.count }
+
+    init(
+        owner: Qwen4ExpTextModelInner,
+        requestID: CBv2RequestID,
+        expectedTokens: [Int],
+        expectedPosition: Int,
+        layerIndices: [Int],
+        stateIndices: [Int],
+        residual: Qwen4ExpDecoderLayer.Residual,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        hcWindowActive: Bool,
+        verifyTile8Active: Bool,
+        stream: MLX.Stream,
+        evaluationRoots: [MLXArray]
+    ) {
+        self.owner = owner
+        self.requestID = requestID
+        self.expectedTokens = expectedTokens
+        self.expectedPosition = expectedPosition
+        self.layerIndices = layerIndices
+        self.stateIndices = stateIndices
+        self.residual = residual
+        self.detachedEvaluation = detachedEvaluation
+        self.sortMinimumAssignments = sortMinimumAssignments
+        self.hcWindowActive = hcWindowActive
+        self.verifyTile8Active = verifyTile8Active
+        self.stream = stream
+        self.evaluationRoots = evaluationRoots
+    }
+}
+
+extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
+    package var cbv2MTPCopyPrefixEnabled: Bool {
+        Qwen4ExpCopyPrefix.enabledByEnvironment
+            && configuration.modelType.hasPrefix("qwen4_moe")
+            && !mmapPLE
+    }
+
+    package var cbv2MTPCopyPrefixStateIndices: [Int] {
+        guard !mmapPLE else { return [] }
+        return model.copyPrefixStateIndices()
+    }
+
+    package func cbv2BuildMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        guard Qwen4ExpCopyPrefix.enabledByEnvironment,
+            configuration.modelType.hasPrefix("qwen4_moe"),
+            !mmapPLE,
+            (2 ... 6).contains(tokens.count)
+        else { return nil }
+        var tokenIDs: [Int32] = []
+        tokenIDs.reserveCapacity(tokens.count)
+        for token in tokens {
+            guard let id = Int32(exactly: token), id >= 0 else { return nil }
+            tokenIDs.append(id)
+        }
+        let inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        return hcWindow.withWindow(inputIds) {
+            verifyTile8.withWindow(inputIds) {
+                model.buildSpeculativeCopyVerifyPrefix(
+                    requestID: requestID,
+                    tokens: tokens,
+                    inputIds: inputIds,
+                    expectedPosition: expectedPosition,
+                    detachedEvaluation: detachedEvaluation,
+                    sortMinimumAssignments: sortMinimumAssignments)
+            }
+        }
+    }
+}
+
+extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
+    package var cbv2MTPCopyPrefixEnabled: Bool {
+        languageModel.cbv2MTPCopyPrefixEnabled
+    }
+
+    package var cbv2MTPCopyPrefixStateIndices: [Int] {
+        languageModel.cbv2MTPCopyPrefixStateIndices
+    }
+
+    package func cbv2BuildMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        languageModel.cbv2BuildMTPCopyVerifyPrefix(
+            requestID: requestID,
+            tokens: tokens,
+            expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments)
     }
 }
 
