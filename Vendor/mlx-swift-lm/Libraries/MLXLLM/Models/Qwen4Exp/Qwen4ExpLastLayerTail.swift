@@ -49,10 +49,31 @@ enum Qwen4ExpLastLayerTail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// Kill switch for running layer 39's routed experts on the last row only,
+    /// repeated over the `tailRows` window (`DARKBLOOM_QWEN4_LAST_LAYER_MOE_ONE_ROW=0`).
+    /// The window keeps its row count, so the route sort, the expert-GEMM
+    /// schedule and kernels and the combine are the ones the 128-row tail runs;
+    /// only the expert weights streamed drop (about 250 experts to 8). The
+    /// output head reads the last row only (`Qwen4ExpPromptTailHead`), which
+    /// `preCheckOneRowMoE` compares bit for bit against the 128-row tail.
+    static let oneRowMoEEnabled: Bool = {
+        guard enabledInProcess else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LAST_LAYER_MOE_ONE_ROW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var mixOK = false
     nonisolated(unsafe) private static var tail320OK = false
+    nonisolated(unsafe) private static var oneRowMoEOK = false
+    /// Only when the stepper's head reads the last row alone: the tail head on,
+    /// the final mix over the kept rows, and the 1-row MoE checked.
+    static var oneRowMoEVerified: Bool {
+        oneRowMoEEnabled && Qwen4ExpPromptTailHead.enabledInProcess
+            && lock.withLock { verified && mixOK && oneRowMoEOK }
+    }
     static var mixVerified: Bool { lock.withLock { mixOK } }
     static var tail320Verified: Bool {
         mlpTailEnabled && lock.withLock { verified && mixOK && tail320OK }
@@ -225,6 +246,52 @@ enum Qwen4ExpLastLayerTail {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-last-layer-mlp-tail] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
+    }
+
+    /// Load-time 0-ULP check for `oneRowMoEEnabled`: on the real last-layer
+    /// weights, the last row of the routed MLP with the last row repeated over
+    /// the tail against the last row of the 128-row tail, for the two window
+    /// widths serving uses (512, and 320 with the MLP tail), random streams.
+    static func preCheckOneRowMoE(_ layer: Qwen4ExpDecoderLayer?) {
+        lock.withLock { oneRowMoEOK = false }
+        guard oneRowMoEEnabled, let layer, lock.withLock({ verified }),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var ok = true
+        let widths: [Int] = [512, tail320Rows]
+        for width in widths {
+            for seed in 0 ..< 3 {
+                let key: MLXArray = MLXRandom.key(UInt64(0x4F4E_4552_0000 + width * 16 + seed))
+                let noise: MLXArray = MLXRandom.normal([1, width, 2048], key: key)
+                let x: MLXArray = (noise * 0.7).asType(.bfloat16)
+                let reference: MLXArray = layer.routedMLP(x, tailRows: tailRows)
+                let candidate: MLXArray = layer.routedMLP(
+                    x, tailRows: tailRows, replicateLastRow: true)
+                guard reference.shape == candidate.shape, reference.dtype == .bfloat16,
+                    candidate.dtype == .bfloat16, reference.ndim == 3,
+                    reference.dim(1) == width
+                else {
+                    ok = false
+                    break
+                }
+                let lastRow: Int = width - 1
+                let want: MLXArray = reference[0..., lastRow..., 0...]
+                let got: MLXArray = candidate[0..., lastRow..., 0...]
+                let same: MLXArray = arrayEqual(want.view(dtype: .uint16), got.view(dtype: .uint16))
+                if !same.item(Bool.self) {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        lock.withLock { oneRowMoEOK = ok }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let message =
+            "[qwen4-last-layer-moe-one-row] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
     }

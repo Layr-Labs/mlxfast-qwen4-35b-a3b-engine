@@ -2323,6 +2323,33 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
+        // A whole context-copy round consumes no head proposals. Keep the
+        // ordinary trusted carry in the backlog until a head round needs it.
+        // Cold priming and shorter copies still take the standard path.
+        if isFirstStep, state.prefold == nil, !state.coldPromptReplayEligible,
+            state.primedPrompt == nil, state.cacheOffset > 0,
+            state.copiesFullLongWindow, state.copyPrefixMissCooldown == 0,
+            let depth = state.singleRequestCopyDepth, state.backlogInputCount < 96,
+            let copy = state.contextCopy,
+            copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth) != nil
+        {
+            state.roundBaseOffset = state.cacheOffset
+            state.roundValidHistoryOffset = state.cacheOffset
+            state.roundDraftSteps = 1
+            state.roundSkippedColdInputCount = 0
+            state.roundInFlight = true
+            state.targetHiddenFrontier = nil
+            state.backlogHidden.append(hidden)
+            state.backlogTokens.append(tokens)
+            let draft = MLXArray([Int32(state.roundCopy[0])])
+            state.roundRoots.append(draft)
+            if Self.roundLog {
+                state.roundLogTokens.append(tokens.reshaped([-1]))
+                state.roundLogTokens.append(draft)
+            }
+            state.roundStepCopied = true
+            return (draft, hidden)
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -3338,6 +3365,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
+        // A prefold can only start from a fully current head cache.
+        // Consecutive predicted copies can share the next batched catch-up.
+        if !state.backlogTokens.isEmpty
+            || (state.copiesFullLongWindow && state.copyPrefixMissCooldown == 0
+                && predictNextCopyVerifyWindow(
+                    requestState: state, depth: draftTokens.dim(1)) != nil)
+        {
+            return nil
+        }
         let width = targetHidden.dim(1)
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
