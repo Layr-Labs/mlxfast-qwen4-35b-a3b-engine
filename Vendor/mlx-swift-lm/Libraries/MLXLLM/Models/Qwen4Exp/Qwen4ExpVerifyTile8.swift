@@ -23,18 +23,44 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    // Only the representative banks already visited by prepareTileSelfChecks.
-    // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
+    /// Kill switch for Cannon #5: packed uint32 (scale, bias) pairs in
+    /// `Qwen4ExpVerifyTile8` (`DARKBLOOM_QWEN4_VERIFY_Q8_PACKED_FACTORS=0`).
+    static let packedFactorsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_Q8_PACKED_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    // Collects pilot banks during tile self-checks, plus all remaining eligible
+    // banks in `collectOnly` mode so packed factor sidecars are built once at
+    // load time with zero lazy packing during serving.
     final class Probes: @unchecked Sendable {
         private let lock = NSLock()
-        private var banks = [QuantizedLinear]()
+        private var pilots = [QuantizedLinear]()
+        private var all = [QuantizedLinear]()
+        private var seen = Set<ObjectIdentifier>()
+        private var _collectOnly = false
+
+        var collectOnly: Bool {
+            get { lock.withLock { _collectOnly } }
+            set { lock.withLock { _collectOnly = newValue } }
+        }
 
         func add(_ linear: QuantizedLinear) {
-            lock.withLock { banks.append(linear) }
+            lock.withLock {
+                let id = ObjectIdentifier(linear.weight)
+                guard seen.insert(id).inserted else { return }
+                all.append(linear)
+                if !_collectOnly { pilots.append(linear) }
+            }
         }
 
         func matching(k: Int, n: Int) -> [QuantizedLinear] {
-            lock.withLock { banks }.filter { packed($0, k: k, n: n) != nil }
+            lock.withLock { pilots }.filter { packed($0, k: k, n: n) != nil }
+        }
+
+        func allMatching(k: Int, n: Int) -> [QuantizedLinear] {
+            lock.withLock { all }.filter { packed($0, k: k, n: n) != nil }
         }
     }
 
@@ -71,6 +97,8 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     struct Window: Sendable {
         let rows: Int
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
+        var packedLaunches = [Int: MLXFast.MLXFastKernel.Launch]()
+        nonisolated(unsafe) var packedFactors = [ObjectIdentifier: MLXArray]()
 
         func apply(
             _ q: QuantizedLinear, _ x: MLXArray,
@@ -79,13 +107,38 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             guard x.ndim == 3, x.dtype == .bfloat16 else { return nil }
             let (batch, width, k) = x.shape3
             let n = k == 2048 ? 12_352 : 2048
-            guard batch == 1, width == rows, let launch = launches[k],
+            guard batch == 1, width == rows,
                 Qwen4ExpAffineQMV.isEnabled(environment: environment),
                 let (weight, scales, biases) = packed(q, k: k, n: n)
             else { return nil }
+            if let pfLaunch = packedLaunches[k],
+                let sb = packedFactors[ObjectIdentifier(weight)]
+            {
+                let outputs = pfLaunch([x, weight, sb])
+                return outputs.count == 1 ? checked(outputs[0], rows: rows, n: n) : nil
+            }
+            guard let launch = launches[k] else { return nil }
             let outputs = launch([x, weight, scales, biases])
             return outputs.count == 1 ? checked(outputs[0], rows: rows, n: n) : nil
         }
+    }
+
+    static func packOutputFactors(_ q: QuantizedLinear, k: Int, n: Int) -> MLXArray? {
+        guard let (_, scales, biases) = packed(q, k: k, n: n), n % 2 == 0 else { return nil }
+        let groups = k / 64
+        return stacked([scales, biases], axis: -1)
+            .view(dtype: .uint32)
+            .reshaped(n / 2, 2, groups)
+            .transposed(0, 2, 1)
+            .contiguous()
+    }
+
+    static func packShuffleFactors(_ q: QuantizedLinear, k: Int, n: Int) -> MLXArray? {
+        guard let (_, scales, biases) = packed(q, k: k, n: n) else { return nil }
+        return stacked([scales, biases], axis: -1)
+            .view(dtype: .uint32)
+            .reshaped(n, k / 64)
+            .contiguous()
     }
 
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
@@ -116,20 +169,48 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         Self.$probes.withValue(probes, operation: original)
         guard stream == .default, lock.withLock({ current == generation }) else { return }
         var windows = [Int: Window]()
+        var allPackedFactors = [ObjectIdentifier: MLXArray]()
         for (k, n) in [(2048, 12_352), (4096, 2048)] {
             guard let bank = Qwen4ExpTileR4.Bank.of(bits: 8, inputDim: k, outputDim: n),
                 !Qwen4ExpTileR4.enabledBanks.contains(bank)
             else { continue }
             let banks = probes.matching(k: k, n: n)
             guard !banks.isEmpty else { continue }
+            var anyPacked = false
+            var packedIsShuffle = false
             for rows in 2 ... 4 {
                 guard rows < Qwen4ExpAffineQMM.tokenFloor(bits: 8),
                     let geometry = Qwen4ExpTileQMV.geometry(
                         rows: rows, inputDim: k, outputDim: n, bits: 8),
                     geometry.rowsPerSimdgroup == 2, geometry.rowsPerThreadgroup == rows,
-                    let launch = Self.choose(banks, k: k, n: n, rows: rows)
+                    let choice = Self.choose(banks, k: k, n: n, rows: rows)
                 else { continue }
-                windows[rows, default: Window(rows: rows)].launches[k] = launch
+                windows[rows, default: Window(rows: rows)].launches[k] = choice.unpacked
+                if let pf = choice.packed {
+                    windows[rows, default: Window(rows: rows)].packedLaunches[k] = pf
+                    anyPacked = true
+                    packedIsShuffle = choice.packedIsShuffle
+                }
+            }
+            if anyPacked {
+                let everyBank = probes.allMatching(k: k, n: n)
+                for q in everyBank {
+                    let key = ObjectIdentifier(q.weight)
+                    if allPackedFactors[key] != nil { continue }
+                    let pf =
+                        packedIsShuffle
+                        ? Self.packShuffleFactors(q, k: k, n: n)
+                        : Self.packOutputFactors(q, k: k, n: n)
+                    if let pf {
+                        eval(pf)
+                        allPackedFactors[key] = pf
+                    }
+                }
+            }
+        }
+        if !allPackedFactors.isEmpty {
+            for rows in windows.keys {
+                windows[rows]?.packedFactors = allPackedFactors
             }
         }
         lock.withLock {
@@ -137,13 +218,17 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
     }
 
+    private struct Choice {
+        let unpacked: MLXFast.MLXFastKernel.Launch
+        let packed: MLXFast.MLXFastKernel.Launch?
+        let packedIsShuffle: Bool
+    }
+
     // Compare every bit with both the one-row and current multi-row routes.
     // Time the prepared launch with its input checks, graph creation and
     // evaluation on the same banks, alternating GDN and QSA for the output.
-    private static func choose(_ banks: [QuantizedLinear], k: Int, n: Int, rows: Int)
-        -> MLXFast.MLXFastKernel.Launch?
-    {
-        try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+    private static func choose(_ banks: [QuantizedLinear], k: Int, n: Int, rows: Int) -> Choice? {
+        try? withError { error -> Choice? in
             let launch = kernel.prepare(
                 template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows)],
                 grid: (32, 2, n / 4), threadGroup: (32, 2, 1),
@@ -160,12 +245,14 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             }
 
             var inputs = [MLXArray]()
+            var refBits = [[MLXArray]]()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
                 let x = (MLXRandom.normal(
                     [1, rows, k], key: MLXRandom.key(UInt64(0x5638_0000 + rows * 16 + i)))
                     * factor).asType(.bfloat16)
                 try error.check()
+                var sampleRefs = [MLXArray]()
                 for q in banks {
                     guard let result = trial.apply(q, x), let reference = stock(q, x, tile: true)
                     else { return nil }
@@ -185,6 +272,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     try error.check()
                     try checkedEval([sameTile, sameRows])
                     guard sameTile.item(Bool.self), sameRows.item(Bool.self) else { return nil }
+                    sampleRefs.append(bits)
                     if let candidate = shuffle {
                         // Keep any failure local to this contender and width.
                         let passed = try? withError { probe -> Bool in
@@ -200,12 +288,16 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     }
                 }
                 inputs.append(x)
+                refBits.append(sampleRefs)
             }
             let label = "8-bit verify K=\(k) N=\(n) rows=\(rows)"
-            func wins(_ candidate: Window, over baseline: Window?, _ name: String, _ probe: ErrorBox)
-                throws -> Bool
-            {
-                try Qwen4ExpKernelChoice.preferAlternative(name, outputs: 1) { alternative, i in
+            func wins(
+                _ candidate: Window, over baseline: Window?, _ name: String, _ probe: ErrorBox,
+                trials: Int? = nil, cutoff: Double = 0.98
+            ) throws -> Bool {
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    name, outputs: 1, trials: trials, cutoff: cutoff
+                ) { alternative, i in
                     let q = banks[i % banks.count]
                     let y: MLXArray?
                     if alternative {
@@ -222,19 +314,86 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             }
             let faster = try wins(trial, over: nil, label, error)
             try error.check()
-            let incumbent = faster ? launch : nil
-            guard let shuffle else { return incumbent }
-            // A narrow loss to stock does not remove W8 as an opponent.
-            let won = try? withError { probe -> Bool in
-                for vsW8 in [faster, !faster] {
-                    let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
-                    guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
-                    else { return false }
+            var incumbent = faster ? launch : nil
+            var incumbentIsShuffle = false
+            if let shuffle {
+                // A narrow loss to stock does not remove W8 as an opponent.
+                let won = try? withError { probe -> Bool in
+                    for vsW8 in [faster, !faster] {
+                        let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
+                        guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
+                        else { return false }
+                    }
+                    return true
                 }
-                return true
+                if won == true, let shLaunch = shuffle.launches[k] {
+                    incumbent = shLaunch
+                    incumbentIsShuffle = true
+                }
             }
-            return won == true ? shuffle.launches[k] : incumbent
+            guard let chosenUnpacked = incumbent else { return nil }
+            guard packedFactorsEnabled else {
+                return Choice(unpacked: chosenUnpacked, packed: nil, packedIsShuffle: false)
+            }
+            // Qualify Cannon #5 packed (scale, bias) variant directly against the winning incumbent.
+            let packedWin: MLXFast.MLXFastKernel.Launch? = try? withError { probe in
+                let pfLaunch =
+                    incumbentIsShuffle
+                    ? makePackedShuffleLaunch(k: k, n: n, rows: rows)
+                    : makePackedOutputLaunch(k: k, n: n, rows: rows)
+                try probe.check()
+                var pilotMap = [ObjectIdentifier: MLXArray]()
+                for q in banks {
+                    guard let pf = incumbentIsShuffle
+                        ? packShuffleFactors(q, k: k, n: n)
+                        : packOutputFactors(q, k: k, n: n)
+                    else { return nil }
+                    try checkedEval(pf)
+                    pilotMap[ObjectIdentifier(q.weight)] = pf
+                }
+                let pfWindow = Window(
+                    rows: rows, launches: [:], packedLaunches: [k: pfLaunch],
+                    packedFactors: pilotMap)
+                let baseWindow = Window(rows: rows, launches: [k: chosenUnpacked])
+                for (si, x) in inputs.enumerated() {
+                    for (bi, q) in banks.enumerated() {
+                        guard let y = pfWindow.apply(q, x) else { return nil }
+                        try probe.check()
+                        let eq = all(y.view(dtype: .uint16) .== refBits[si][bi])
+                        try checkedEval(eq)
+                        guard eq.item(Bool.self) else { return nil }
+                    }
+                }
+                let pfLabel = label + (incumbentIsShuffle ? " shuffle" : " W8") + " packedFactors"
+                let pfFaster = try wins(
+                    pfWindow, over: baseWindow, pfLabel, probe, trials: 24, cutoff: 0.985)
+                try probe.check()
+                FileHandle.standardError.write(Data(
+                    "[qwen4-verify-q8-pf] K=\(k) N=\(n) rows=\(rows) \(pfFaster ? "selected" : "kept incumbent")\n".utf8))
+                return pfFaster ? pfLaunch : nil
+            }
+            return Choice(
+                unpacked: chosenUnpacked, packed: packedWin, packedIsShuffle: incumbentIsShuffle)
         }
+    }
+
+    static func makePackedOutputLaunch(k: Int, n: Int, rows: Int) -> MLXFast.MLXFastKernel.Launch {
+        packedOutputKernel.prepare(
+            template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows)],
+            grid: (32, 2, n / 4), threadGroup: (32, 2, 1),
+            outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
+    }
+
+    static func makePackedShuffleLaunch(k: Int, n: Int, rows: Int) -> MLXFast.MLXFastKernel.Launch {
+        let outputs = k == 2048 ? 3 : 2
+        let span = 2 * outputs
+        return packedShuffleKernel.prepare(
+            template: [
+                ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
+                ("ROWS", outputs),
+            ],
+            grid: (32, 2, (n + span - 1) / span), threadGroup: (32, 2, 1),
+            outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
     }
 
     private static func makeShuffle(k: Int, n: Int, rows: Int) -> Window? {
@@ -259,6 +418,14 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         name: "qwen4_verify_q8_shuffle",
         inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: shuffleSource, ensureRowContiguous: true)
+
+    private static let packedShuffleKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_q8_shuffle_pf",
+        inputNames: ["x", "w", "sb_packed"], outputNames: ["y"],
+        source: shuffleSource.replacingOccurrences(
+            of: "factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));",
+            with: "factors[r] = sb_packed[gi];"),
+        ensureRowContiguous: true)
 
     // A 2048-column strip has 32 groups. Each lane loads one exact BF16
     // pair per row. In each step, eight lanes need the same 32-bit word.
@@ -330,6 +497,65 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         name: "qwen4_verify_q8_packed_load",
         inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: source, ensureRowContiguous: true)
+
+    private static let packedOutputKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_q8_packed_load_pf",
+        inputNames: ["x", "w", "sb_packed"], outputNames: ["y"],
+        source: packedOutputSource, ensureRowContiguous: true)
+
+    // Same arithmetic as `source`, loading both rows' (scale, bias) BF16 pairs
+    // via one aligned uint2 from `[N/2, K/64, 2] uint32`.
+    private static let packedOutputSource = """
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert(K_SIZE % 256 == 0 && N_SIZE % 4 == 0, "whole tiles only");
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.z * 4 + simdgroup_index_in_threadgroup * 2;
+        const uint pair_base = (row >> 1) * (K_SIZE / 64);
+        const device uint2* sb_pairs = (const device uint2*)sb_packed;
+        float result[TC][2] = {};
+        for (uint k = 0; k < K_SIZE; k += 256) {
+          const uint col = k + lane * 8;
+          half4 lo[2], hi[2];
+          const uint2 sb = sb_pairs[pair_base + col / 64];
+          const ushort2 sb0 = as_type<ushort2>(sb.x);
+          const ushort2 sb1 = as_type<ushort2>(sb.y);
+          const float s[2] = { float(as_type<T>(sb0.x)), float(as_type<T>(sb1.x)) };
+          const float b[2] = { float(as_type<T>(sb0.y)), float(as_type<T>(sb1.y)) };
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+            const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
+            lo[r] = half4(as_type<uchar4>(p.x));
+            hi[r] = half4(as_type<uchar4>(p.y));
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
+            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            float sum = 0.0f;
+            for (int j = 0; j < 4; ++j) sum += u[j];
+            for (int j = 0; j < 4; ++j) sum += v[j];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              float dot8 = 0.0f;
+              for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+              for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+              const float term = s[r] * dot8 + sum * b[r];
+              result[t][r] += term;
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + row + r] = T(value);
+          }
+        }
+        """
 
     // Keep the two weight fragments live and consume one token at a time.
     // Packed vectors allow views at any native element offset. An unsigned

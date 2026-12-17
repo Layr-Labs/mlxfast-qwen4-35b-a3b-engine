@@ -280,6 +280,10 @@ enum Qwen4ExpAffineQMM: Sendable {
             quantized.bias == nil, quantized.mode == .affine,
             let affineBiases = quantized.biases
         else { return (0, 0) }
+        if let probes = Qwen4ExpVerifyTile8.probes, probes.collectOnly {
+            if quantized.bits == 8 { probes.add(quantized) }
+            return (0, 0)
+        }
         let stock = Qwen4ExpAffineQMV.preCheckTiles(
             weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
             bits: quantized.bits, groupSize: quantized.groupSize)

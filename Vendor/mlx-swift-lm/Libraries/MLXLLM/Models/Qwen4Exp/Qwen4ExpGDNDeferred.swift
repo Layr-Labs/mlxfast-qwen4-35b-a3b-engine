@@ -47,23 +47,29 @@ enum Qwen4ExpGDNDeferred {
         let key: ReplayKey
         let replay: Bool
         let packed: [Int: Set<Int>]
+        let deltaTape: Bool
     }
 
     nonisolated(unsafe) private static var selection: Selection?
     static var verified: Bool { lock.withLock { selection != nil } }
     static var fusedReplayVerified: Bool { lock.withLock { selection?.replay == true } }
+    static var deltaTapeVerified: Bool { lock.withLock { selection?.deltaTape == true } }
     static var packedCount: Int {
         lock.withLock { selection?.packed.values.reduce(0) { $0 + $1.count } ?? 0 }
     }
 
     fileprivate static func options(hk: Int, hv: Int, channels: Int, steps: Int)
-        -> (replay: Bool, packed: Set<Int>)
+        -> (replay: Bool, packed: Set<Int>, deltaTape: Bool)
     {
         let key = ReplayKey(hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         return lock.withLock {
-            guard let selection, selection.key == key else { return (false, []) }
-            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
+            guard let selection, selection.key == key else { return (false, [], false) }
+            return (
+                selection.replay && (2 ... 8).contains(steps),
+                selection.packed[steps] ?? [],
+                selection.deltaTape
+            )
         }
     }
 
@@ -73,6 +79,21 @@ enum Qwen4ExpGDNDeferred {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
+
+    /// Kill: `DARKBLOOM_QWEN4_GDN_DELTA_TAPE=0`.
+    static let deltaTapeEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DELTA_TAPE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    static func forceDeltaTapeForTesting(_ value: Bool) {
+        lock.withLock {
+            guard let cur = selection else { return }
+            selection = Selection(
+                key: cur.key, replay: cur.replay, packed: cur.packed, deltaTape: value)
+        }
+    }
 
     /// Maximum cumulative previous accepted steps replayed in registers inside
     /// `stepWithPrevReplay` before materializing a standalone `fold` flush.
@@ -91,16 +112,18 @@ enum Qwen4ExpGDNDeferred {
         let convStack: MLXArray
         /// [1, HV, 128, 128] fp32: the state after the last position.
         let stateFinal: MLXArray
-        /// [1, P+S, 3, HV, 128] bf16: q (scaled), k, v after conv/SiLU/L2.
-        /// P is zero unless the previous accepted prefix was prepended.
+        /// [1, P+S, 3, HV, 128] bf16 (`.qkv`: q, k, v) or uint16
+        /// (`.kDeltaFP32`: plane 0 = fp32 delta[0..63], plane 1 = bf16 k,
+        /// plane 2 = fp32 delta[64..127]).
         let tape: MLXArray
         /// [1, P+S, HV, 2] fp32: decay, beta.
         let tapeGB: MLXArray
+        let tapeFormat: CBv2RecurrentLayerState.PendingReplay.TapeFormat
 
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
     }
 
-    static func deferredSource(vec: Bool) -> String? {
+    static func deferredSource(vec: Bool, deltaTape: Bool = false) -> String? {
         var out =
             vec
             ? Qwen4ExpGDNFusedStep.vecStateSource(Qwen4ExpGDNFusedStep.source, rows: false)
@@ -116,39 +139,81 @@ enum Qwen4ExpGDNDeferred {
                 + "+ size_t(dv_idx) * D;\n              if (s == S - 1)")
         let anchor = "const uint dk_idx = lane;"
         guard out.components(separatedBy: anchor).count == 2 else { return nil }
-        let tape = """
-            {
-              // Deferred state: the per-position recurrence inputs, for the fold.
-              const uint tid = sg * 32u + lane;
-              for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
-                const uint s_ = e / uint(D);
-                const uint d_ = e % uint(D);
-                const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
-                tape[o] = tq[e];
-                tape[o + size_t(HV) * D] = tk[e];
-                tape[o + 2 * size_t(HV) * D] = tv[e];
-              }
-              if (tid < uint(S)) {
-                const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
-                tape_gb[o] = tg_g[tid];
-                tape_gb[o + 1] = tg_beta[tid];
-              }
-            }
+        let tapeWrite: String
+        if deltaTape {
+            tapeWrite = """
+                {
+                  // Delta tape: write only K to plane 1 up front; planes 0 and 2
+                  // receive exact FP32 update deltas during the recurrence below.
+                  const uint tid = sg * 32u + lane;
+                  for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
+                    const uint s_ = e / uint(D);
+                    const uint d_ = e % uint(D);
+                    const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
+                    tape[o + size_t(HV) * D] = as_type<uint16_t>(tk[e]);
+                  }
+                  if (tid < uint(S)) {
+                    const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
+                    tape_gb[o] = tg_g[tid];
+                    tape_gb[o + 1] = tg_beta[tid];
+                  }
+                }
 
-            """
-        out = out.replacingOccurrences(of: anchor, with: tape + anchor)
+                """
+        } else {
+            tapeWrite = """
+                {
+                  // Deferred state: the per-position recurrence inputs, for the fold.
+                  const uint tid = sg * 32u + lane;
+                  for (uint e = tid; e < uint(S * D); e += 32u * NSG) {
+                    const uint s_ = e / uint(D);
+                    const uint d_ = e % uint(D);
+                    const size_t o = (size_t(bb) * S + s_) * 3 * HV * D + size_t(hv) * D + d_;
+                    tape[o] = tq[e];
+                    tape[o + size_t(HV) * D] = tk[e];
+                    tape[o + 2 * size_t(HV) * D] = tv[e];
+                  }
+                  if (tid < uint(S)) {
+                    const size_t o = ((size_t(bb) * S + tid) * HV + hv) * 2;
+                    tape_gb[o] = tg_g[tid];
+                    tape_gb[o + 1] = tg_beta[tid];
+                  }
+                }
+
+                """
+        }
+        out = out.replacingOccurrences(of: anchor, with: tapeWrite + anchor)
+        if deltaTape {
+            let deltaAnchor = "auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;"
+            guard out.components(separatedBy: deltaAnchor).count == 2 else { return nil }
+            let storeDelta = """
+                auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;
+                              if (lane == 0) {
+                                const uint plane = dv_idx < 64u ? 0u : 2u;
+                                device float* dp = (device float*)(
+                                    tape + (((size_t(bb) * S + size_t(s)) * 3u + plane) * HV + hv) * D);
+                                dp[dv_idx & 63u] = delta;
+                              }
+                """
+            out = out.replacingOccurrences(of: deltaAnchor, with: storeDelta)
+        }
         return out
     }
 
     private static func makeStepKernel(
-        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false
+        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
+        deltaTape: Bool = false
     ) -> MLXFast.MLXFastKernel? {
         let source = packed
-            ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
+            ? Qwen4ExpGDNPackedWindow.source(carry: carry, deltaTape: deltaTape)
+            : deferredSource(vec: vec, deltaTape: deltaTape)
         guard let source,
-            let src = replay ? deferredReplaySource(source, packed: packed) : source
+            let src = replay
+                ? deferredReplaySource(source, packed: packed, deltaTape: deltaTape) : source
         else { return nil }
-        let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
+        let suffix =
+            (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
+            + (deltaTape ? "_delta" : "")
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
             inputNames: [
@@ -171,6 +236,19 @@ enum Qwen4ExpGDNDeferred {
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
 
+    private static let stepKernelDelta = makeStepKernel(vec: false, deltaTape: true)
+    private static let stepKernelVecDelta = makeStepKernel(vec: true, deltaTape: true)
+    private static let stepKernelPackedDelta = makeStepKernel(
+        vec: true, packed: true, deltaTape: true)
+    private static let stepReplayKernelDelta = makeStepKernel(
+        vec: false, replay: true, deltaTape: true)
+    private static let stepReplayKernelVecDelta = makeStepKernel(
+        vec: true, replay: true, deltaTape: true)
+    private static let stepReplayKernelPackedDelta = makeStepKernel(
+        vec: true, replay: true, packed: true, deltaTape: true)
+    private static let stepReplayKernelPrefixDelta = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, deltaTape: true)
+
     private struct StepLaunchKey: Hashable {
         let kernel: ObjectIdentifier
         let keyHeads: Int
@@ -188,10 +266,9 @@ enum Qwen4ExpGDNDeferred {
         let keep: Int
     }
 
-    // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
-    // Leave room for both ordinary kernels at widths 9 through 16.
-    private static let stepLaunchCacheLimit = 96
-    private static let foldLaunchCacheLimit = 64
+    // Room for both QKV and delta-tape ordinary, replay and packed descriptors.
+    private static let stepLaunchCacheLimit = 192
+    private static let foldLaunchCacheLimit = 128
     private static let launchCacheLock = NSLock()
     nonisolated(unsafe) private static var stepLaunchCache:
         [StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
@@ -224,57 +301,110 @@ enum Qwen4ExpGDNDeferred {
         }
     }
 
-    static func deferredReplaySource(_ source: String, packed: Bool) -> String? {
+    static func deferredReplaySource(_ source: String, packed: Bool, deltaTape: Bool = false)
+        -> String?
+    {
         let anchor = packed
             ? "threadgroup_barrier(mem_flags::mem_threadgroup); // inputs ready"
             : "for (int s = 0; s < S; ++s) {"
         guard source.components(separatedBy: anchor).count == 2 else { return nil }
         let row = packed ? "sg * RPS + uint(r)" : "sg + NSG * uint(r)"
-        let replayLoop = """
-            // Fused previous-round prefix replay in registers (eliminates
-            // standalone fold DRAM write + reload on partial-acceptance rounds).
-            for (int ps = 0; ps < PREV_KEEP; ++ps) {
-              const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
-              const float beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
-              const device T* k_ = prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D;
-              const device T* v_ = prev_tape + ((size_t(ps) * 3 + 2) * HV + hv) * D;
-              const device T* keys = k_ + 4 * dk_idx;
-              T k_reg[4];
-              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
-                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
-                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
-              } else {
-                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
-              }
-              float kv_mem[RPS];
-              for (int r = 0; r < RPS; ++r) {
-                kv_mem[r] = 0.0f;
-                {
-                  #pragma clang fp reassociate(off)
-                  #pragma clang fp contract(off)
-                  float kv_compensation = 0.0f;
-                  for (int i = 0; i < n_per_t; ++i) {
-                    state[r][i] = state[r][i] * g_v;
-                    auto product = state[r][i] * k_reg[i];
-                    auto corrected = product - kv_compensation;
-                    auto next_sum = kv_mem[r] + corrected;
-                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
-                    kv_mem[r] = next_sum;
+        let replayLoop: String
+        if deltaTape {
+            let deltaLoad: String =
+                packed
+                ? """
+                  const float4 saved_deltas = *(const device float4*)(
+                      (sg < 16u ? d_lo : d_hi) + (sg & 15u) * 4u);
+                  for (int r = 0; r < RPS; ++r) {
+                    const float saved_delta = saved_deltas[r];
+                """
+                : """
+                  for (int r = 0; r < RPS; ++r) {
+                    const uint dv_idx = \(row);
+                    const float saved_delta = dv_idx < 64u ? d_lo[dv_idx] : d_hi[dv_idx - 64u];
+                """
+            replayLoop = """
+                // Fused previous-round FP32 delta-tape replay in registers:
+                // skips kv_mem dot product and SIMD reduction while keeping the
+                // exact decay contraction restriction and FP32 state update.
+                for (int ps = 0; ps < PREV_KEEP; ++ps) {
+                  const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
+                  const device T* k_ = (const device T*)(
+                      prev_tape + ((size_t(ps) * 3u + 1u) * HV + hv) * D);
+                  const device float* d_lo = (const device float*)(
+                      prev_tape + ((size_t(ps) * 3u + 0u) * HV + hv) * D);
+                  const device float* d_hi = (const device float*)(
+                      prev_tape + ((size_t(ps) * 3u + 2u) * HV + hv) * D);
+                  const device T* keys = k_ + 4 * dk_idx;
+                  T k_reg[4];
+                  if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                    const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                    for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+                  } else {
+                    for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+                  }
+                \(deltaLoad)
+                    {
+                      #pragma clang fp reassociate(off)
+                      #pragma clang fp contract(off)
+                      for (int i = 0; i < n_per_t; ++i) {
+                        state[r][i] = state[r][i] * g_v;
+                      }
+                    }
+                    for (int i = 0; i < n_per_t; ++i) {
+                      state[r][i] = state[r][i] + k_reg[i] * saved_delta;
+                    }
                   }
                 }
-              }
-              for (int r = 0; r < RPS; ++r) {
-                kv_mem[r] = simd_sum(kv_mem[r]);
-              }
-              for (int r = 0; r < RPS; ++r) {
-                const uint dv_idx = \(row);
-                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-                for (int i = 0; i < n_per_t; ++i) {
-                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                """
+        } else {
+            replayLoop = """
+                // Fused previous-round prefix replay in registers (eliminates
+                // standalone fold DRAM write + reload on partial-acceptance rounds).
+                for (int ps = 0; ps < PREV_KEEP; ++ps) {
+                  const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
+                  const float beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
+                  const device T* k_ = prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D;
+                  const device T* v_ = prev_tape + ((size_t(ps) * 3 + 2) * HV + hv) * D;
+                  const device T* keys = k_ + 4 * dk_idx;
+                  T k_reg[4];
+                  if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                    const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                    for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+                  } else {
+                    for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+                  }
+                  float kv_mem[RPS];
+                  for (int r = 0; r < RPS; ++r) {
+                    kv_mem[r] = 0.0f;
+                    {
+                      #pragma clang fp reassociate(off)
+                      #pragma clang fp contract(off)
+                      float kv_compensation = 0.0f;
+                      for (int i = 0; i < n_per_t; ++i) {
+                        state[r][i] = state[r][i] * g_v;
+                        auto product = state[r][i] * k_reg[i];
+                        auto corrected = product - kv_compensation;
+                        auto next_sum = kv_mem[r] + corrected;
+                        kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                        kv_mem[r] = next_sum;
+                      }
+                    }
+                  }
+                  for (int r = 0; r < RPS; ++r) {
+                    kv_mem[r] = simd_sum(kv_mem[r]);
+                  }
+                  for (int r = 0; r < RPS; ++r) {
+                    const uint dv_idx = \(row);
+                    auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                    for (int i = 0; i < n_per_t; ++i) {
+                      state[r][i] = state[r][i] + k_reg[i] * delta;
+                    }
+                  }
                 }
-              }
-            }
-            """
+                """
+        }
         return source.replacingOccurrences(of: anchor, with: replayLoop + "\n" + anchor)
     }
 
@@ -293,8 +423,9 @@ enum Qwen4ExpGDNDeferred {
         prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, deltaTape: Bool = false
     ) -> Step? {
+        let expectedTapeDType: DType = deltaTape ? .uint16 : .bfloat16
         guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -302,7 +433,7 @@ enum Qwen4ExpGDNDeferred {
             baseSSM.shape == [1, valueHeads, 128, 128], baseSSM.dtype == .float32,
             prevTape.ndim == 5, prevTape.dim(0) == 1, prevTape.dim(1) >= prevKeep,
             prevTape.dim(2) == 3, prevTape.dim(3) == valueHeads, prevTape.dim(4) == 128,
-            prevTape.dtype == .bfloat16,
+            prevTape.dtype == expectedTapeDType,
             prevTapeGB.ndim == 4, prevTapeGB.dim(0) == 1, prevTapeGB.dim(1) >= prevKeep,
             prevTapeGB.dim(2) == valueHeads, prevTapeGB.dim(3) == 2,
             prevTapeGB.dtype == .float32,
@@ -318,10 +449,17 @@ enum Qwen4ExpGDNDeferred {
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
         let carry = usePacked && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
         let tapeSteps = steps + (carry ? prevKeep : 0)
-        guard let kernel = usePacked
-            ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
-            : (vec ? stepReplayKernelVec : stepReplayKernel)
-        else { return nil }
+        let selectedKernel: MLXFast.MLXFastKernel?
+        if deltaTape {
+            selectedKernel = usePacked
+                ? (carry ? stepReplayKernelPrefixDelta : stepReplayKernelPackedDelta)
+                : (vec ? stepReplayKernelVecDelta : stepReplayKernelDelta)
+        } else {
+            selectedKernel = usePacked
+                ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
+                : (vec ? stepReplayKernelVec : stepReplayKernel)
+        }
+        guard let kernel = selectedKernel else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
             for: StepLaunchKey(
@@ -348,7 +486,7 @@ enum Qwen4ExpGDNDeferred {
                     [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
                     [1, tapeSteps, valueHeads, 2],
                 ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+                outputDTypes: [.bfloat16, .bfloat16, .float32, expectedTapeDType, .float32])
         }
         var inputs = [
             qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
@@ -358,7 +496,8 @@ enum Qwen4ExpGDNDeferred {
         let o = launch(inputs)
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4],
+            tapeFormat: deltaTape ? .kDeltaFP32 : .qkv)
     }
 
     /// B == 1 verify window with the deferred state; nil where not covered.
@@ -367,7 +506,7 @@ enum Qwen4ExpGDNDeferred {
         convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, deltaTape: Bool = false
     ) -> Step? {
         guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -384,8 +523,12 @@ enum Qwen4ExpGDNDeferred {
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let usePacked = packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
-        guard let kernel = usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel)
-        else { return nil }
+        let selectedKernel: MLXFast.MLXFastKernel? =
+            deltaTape
+            ? (usePacked ? stepKernelPackedDelta : (vec ? stepKernelVecDelta : stepKernelDelta))
+            : (usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel))
+        guard let kernel = selectedKernel else { return nil }
+        let tapeDType: DType = deltaTape ? .uint16 : .bfloat16
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
             for: StepLaunchKey(
@@ -408,7 +551,7 @@ enum Qwen4ExpGDNDeferred {
                     [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
                     [1, steps, valueHeads, 2],
                 ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+                outputDTypes: [.bfloat16, .bfloat16, .float32, tapeDType, .float32])
         }
         let o = launch([
             qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
@@ -416,7 +559,8 @@ enum Qwen4ExpGDNDeferred {
         ])
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4],
+            tapeFormat: deltaTape ? .kDeltaFP32 : .qkv)
     }
 
     private static let foldKernel = MLXFast.metalKernel(
@@ -576,13 +720,140 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    private static let foldDeltaKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_fold_delta",
+        inputNames: ["base", "tape", "gb"],
+        outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              for (int i = 0; i < n_per_t; ++i) {
+                state[r][i] = base[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const device T* k_ = (const device T*)(
+                  tape + ((size_t(s) * 3u + 1u) * HV + hv) * D);
+              const device float* d_lo = (const device float*)(
+                  tape + ((size_t(s) * 3u + 0u) * HV + hv) * D);
+              const device float* d_hi = (const device float*)(
+                  tape + ((size_t(s) * 3u + 2u) * HV + hv) * D);
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                const float saved_delta = dv_idx < 64u ? d_lo[dv_idx] : d_hi[dv_idx - 64u];
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                  }
+                }
+                for (int i = 0; i < n_per_t; ++i) {
+                  auto s_idx = n_per_t * dk_idx + i;
+                  state[r][i] = state[r][i] + k_[s_idx] * saved_delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              for (int i = 0; i < n_per_t; ++i) {
+                o[(size_t(hv) * D + dv_row) * D + n_per_t * dk_idx + i] = state[r][i];
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static let foldDeltaVecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_fold_delta_vec",
+        inputNames: ["base", "tape", "gb"],
+        outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
+                const float4 sv = *(const device float4*)row;
+                for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) state[r][i] = row[i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const device T* k_ = (const device T*)(
+                  tape + ((size_t(s) * 3u + 1u) * HV + hv) * D);
+              const device float* d_lo = (const device float*)(
+                  tape + ((size_t(s) * 3u + 0u) * HV + hv) * D);
+              const device float* d_hi = (const device float*)(
+                  tape + ((size_t(s) * 3u + 2u) * HV + hv) * D);
+              const device T* keys = k_ + 4 * dk_idx;
+              T k_reg[4];
+              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = sg + NSG * uint(r);
+                const float saved_delta = dv_idx < 64u ? d_lo[dv_idx] : d_hi[dv_idx - 64u];
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                  }
+                }
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * saved_delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
+              device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
+                *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+              } else {
+                for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
-        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int,
+        tapeFormat: CBv2RecurrentLayerState.PendingReplay.TapeFormat = .qkv
     ) -> MLXArray {
         let rps = foldRPS
-        let k = foldVecEnabled ? foldVecKernel : foldKernel
+        let k: MLXFast.MLXFastKernel
+        switch tapeFormat {
+        case .qkv:
+            precondition(tape.dtype == .bfloat16, "qkv fold received non-bfloat16 tape")
+            k = foldVecEnabled ? foldVecKernel : foldKernel
+        case .kDeltaFP32:
+            precondition(tape.dtype == .uint16, "delta-tape fold received non-uint16 tape")
+            k = foldVecEnabled ? foldDeltaVecKernel : foldDeltaKernel
+        }
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(k), valueHeads: valueHeads,
@@ -880,10 +1151,221 @@ enum Qwen4ExpGDNDeferred {
             }
         }
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
+        var deltaTapeOK = false
+        if ordinaryOK, replayOK, deltaTapeEnabled {
+            deltaTapeOK = qualifyDeltaTape(
+                gdn, scale: scale, vectorState: vectorState, packed: packed,
+                probePacked: probePacked)
+        }
         lock.withLock {
-            selection = ordinaryOK ? Selection(key: key, replay: replayOK, packed: packed) : nil
+            selection =
+                ordinaryOK
+                ? Selection(key: key, replay: replayOK, packed: packed, deltaTape: deltaTapeOK)
+                : nil
         }
         return (checked, failed)
+    }
+
+    /// 0-ULP bit-check (step + fold + carried/non-carried replay + overflow)
+    /// and 24-pair timing qualification for FP32 GDN delta tapes, including a
+    /// full-accept producer non-regression veto.
+    private static func qualifyDeltaTape(
+        _ gdn: Qwen35GatedDeltaNet, scale: MLXArray, vectorState: Bool,
+        packed: [Int: Set<Int>], probePacked: Bool
+    ) -> Bool {
+        let hv = gdn.numVHeads
+        let hk = gdn.numKHeads
+        let channels = gdn.convDim
+        return (try? withError { error -> Bool in
+            // 1. Verify step + standalone fold for S = 2...8 (non-packed & packed).
+            for s in 2 ... 8 {
+                let seed = UInt64(0x4445_4C54 + s * 16)
+                func rnd(_ shape: [Int], _ k: UInt64, _ mul: Float = 1) -> MLXArray {
+                    (MLXRandom.normal(shape, key: MLXRandom.key(seed &+ k)) * mul)
+                }
+                let qkv = rnd([1, s, channels], 1).asType(.bfloat16)
+                let z = rnd([1, s, hv, 128], 2).asType(.bfloat16)
+                let a = rnd([1, s, hv], 3).asType(.bfloat16)
+                let b = rnd([1, s, hv], 4).asType(.bfloat16)
+                let conv = rnd([1, 3, channels], 5).asType(.bfloat16)
+                let base = rnd([1, hv, 128, 128], 6, 0.1).asType(.float32)
+                eval(qkv, z, a, b, conv, base)
+                guard let ref = step(
+                    qkv: qkv, z: z, a: a, b: b, convState: conv,
+                    convWeight: gdn.conv1d.weight, ssm: base, aLog: gdn.aLog,
+                    dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                    eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: vectorState,
+                    packed: false, deltaTape: false)
+                else { return false }
+                let modes: [Bool] = (probePacked && s <= 4) ? [false, true] : [false]
+                for usePacked in modes {
+                    guard let got = step(
+                        qkv: qkv, z: z, a: a, b: b, convState: conv,
+                        convWeight: gdn.conv1d.weight, ssm: base, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: vectorState,
+                        packed: usePacked, deltaTape: true)
+                    else { return false }
+                    var expected = [ref.normed, ref.convStack, ref.stateFinal]
+                    var actual = [got.normed, got.convStack, got.stateFinal]
+                    for keep in 1 ..< s {
+                        expected.append(
+                            fold(
+                                base: base, tape: ref.tape, tapeGB: ref.tapeGB, keep: keep,
+                                valueHeads: hv, tapeFormat: .qkv))
+                        actual.append(
+                            fold(
+                                base: base, tape: got.tape, tapeGB: got.tapeGB, keep: keep,
+                                valueHeads: hv, tapeFormat: .kDeltaFP32))
+                    }
+                    try error.check()
+                    guard bitEqual(expected, actual) else { return false }
+                }
+            }
+
+            // 2. Verify fused replay across keep = 1...6, carried + non-carried
+            //    + chained fold + overflow standalone fold.
+            let qkvPrev = MLXRandom.normal([1, 6, channels], key: MLXRandom.key(0x7D01)).asType(.bfloat16)
+            let zPrev = MLXRandom.normal([1, 6, hv, 128], key: MLXRandom.key(0x7D02)).asType(.bfloat16)
+            let aPrev = MLXRandom.normal([1, 6, hv], key: MLXRandom.key(0x7D03)).asType(.bfloat16)
+            let bPrev = MLXRandom.normal([1, 6, hv], key: MLXRandom.key(0x7D04)).asType(.bfloat16)
+            let convPrev = MLXRandom.normal([1, 3, channels], key: MLXRandom.key(0x7D05)).asType(.bfloat16)
+            let basePrev = (MLXRandom.normal([1, hv, 128, 128], key: MLXRandom.key(0x7D06)) * 0.1)
+                .asType(.float32)
+            eval(qkvPrev, zPrev, aPrev, bPrev, convPrev, basePrev)
+            guard let prevQKV = step(
+                qkv: qkvPrev, z: zPrev, a: aPrev, b: bPrev, convState: convPrev,
+                convWeight: gdn.conv1d.weight, ssm: basePrev, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true,
+                packed: false, deltaTape: false),
+                let prevDelta = step(
+                    qkv: qkvPrev, z: zPrev, a: aPrev, b: bPrev, convState: convPrev,
+                    convWeight: gdn.conv1d.weight, ssm: basePrev, aLog: gdn.aLog,
+                    dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                    eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true,
+                    packed: false, deltaTape: true)
+            else { return false }
+            try checkedEval(prevQKV.outputs + prevDelta.outputs)
+
+            var timedInputs: (qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, conv: MLXArray, states: [MLXArray])?
+            for s in 2 ... 4 {
+                let qkv2 = MLXRandom.normal([1, s, channels], key: MLXRandom.key(UInt64(0x7E00 + s))).asType(.bfloat16)
+                let z2 = MLXRandom.normal([1, s, hv, 128], key: MLXRandom.key(UInt64(0x7E10 + s))).asType(.bfloat16)
+                let a2 = MLXRandom.normal([1, s, hv], key: MLXRandom.key(UInt64(0x7E20 + s))).asType(.bfloat16)
+                let b2 = MLXRandom.normal([1, s, hv], key: MLXRandom.key(UInt64(0x7E30 + s))).asType(.bfloat16)
+                eval(qkv2, z2, a2, b2)
+                for prevKeep in 1 ... maxFusedReplayKeep {
+                    let conv2 = prevQKV.convStack[0..., (prevKeep - 1) ..< prevKeep]
+                        .reshaped(1, 3, channels)
+                    let foldedBase = fold(
+                        base: basePrev, tape: prevQKV.tape, tapeGB: prevQKV.tapeGB,
+                        keep: prevKeep, valueHeads: hv, tapeFormat: .qkv)
+                    guard let refStep = step(
+                        qkv: qkv2, z: z2, a: a2, b: b2, convState: conv2,
+                        convWeight: gdn.conv1d.weight, ssm: foldedBase, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true,
+                        packed: false, deltaTape: false)
+                    else { return false }
+                    let modes: [Bool] = probePacked ? [false, true] : [false]
+                    for usePacked in modes {
+                        guard let gotStep = stepWithPrevReplay(
+                            qkv: qkv2, z: z2, a: a2, b: b2, convState: conv2,
+                            convWeight: gdn.conv1d.weight, baseSSM: basePrev,
+                            prevTape: prevDelta.tape, prevTapeGB: prevDelta.tapeGB,
+                            prevKeep: prevKeep, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                            qScale: scale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                            keyHeads: hk, valueHeads: hv, vec: true,
+                            packed: usePacked, deltaTape: true)
+                        else { return false }
+                        let carried = usePacked && Qwen4ExpGDNPackedWindow.canCarry(
+                            steps: s, previous: prevKeep)
+                        var expected = [refStep.normed, refStep.convStack, refStep.stateFinal]
+                        var actual = [gotStep.normed, gotStep.convStack, gotStep.stateFinal]
+                        for nextKeep in 1 ..< s {
+                            expected.append(
+                                fold(
+                                    base: foldedBase, tape: refStep.tape, tapeGB: refStep.tapeGB,
+                                    keep: nextKeep, valueHeads: hv, tapeFormat: .qkv))
+                            if prevKeep + nextKeep <= maxFusedReplayKeep {
+                                let combTape = carried ? gotStep.tape : contiguous(
+                                    concatenated(
+                                        [prevDelta.tape[0..., 0 ..< prevKeep], gotStep.tape],
+                                        axis: 1))
+                                let combGB = carried ? gotStep.tapeGB : contiguous(
+                                    concatenated(
+                                        [prevDelta.tapeGB[0..., 0 ..< prevKeep], gotStep.tapeGB],
+                                        axis: 1))
+                                actual.append(
+                                    fold(
+                                        base: basePrev, tape: combTape, tapeGB: combGB,
+                                        keep: prevKeep + nextKeep, valueHeads: hv,
+                                        tapeFormat: .kDeltaFP32))
+                            } else {
+                                // Overflow branch: fold the new window from foldedBase.
+                                actual.append(
+                                    fold(
+                                        base: foldedBase, tape: gotStep.tape,
+                                        tapeGB: gotStep.tapeGB, keep: nextKeep,
+                                        valueHeads: hv, tapeFormat: .kDeltaFP32))
+                            }
+                        }
+                        try error.check()
+                        guard bitEqual(expected, actual) else { return false }
+                        if s == 4, prevKeep == 2, !usePacked {
+                            try checkedEval(foldedBase, refStep.stateFinal)
+                            timedInputs = (qkv2, z2, a2, b2, conv2, [basePrev, foldedBase, refStep.stateFinal])
+                        }
+                    }
+                }
+            }
+
+            // 3. Self-qualify on 24 balanced pairs: require replay speedup AND
+            //    veto if full-accept verify producer regresses (> 1.005x).
+            guard let timed = timedInputs else { return false }
+            let usePackedReplay = packed[4]?.contains(2) ?? false
+            let usePackedStep = packed[4]?.contains(0) ?? false
+            let replayWins = try Qwen4ExpKernelChoice.preferAlternative(
+                "GDN delta tape replay width=4 keep=2", outputs: 5,
+                trials: 24, cutoff: 0.985
+            ) { useDelta, i in
+                let prev = useDelta ? prevDelta : prevQKV
+                let res = stepWithPrevReplay(
+                    qkv: timed.qkv, z: timed.z, a: timed.a, b: timed.b,
+                    convState: timed.conv, convWeight: gdn.conv1d.weight,
+                    baseSSM: timed.states[i], prevTape: prev.tape, prevTapeGB: prev.tapeGB,
+                    prevKeep: 2, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                    normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: hk,
+                    valueHeads: hv, vec: true, packed: usePackedReplay, deltaTape: useDelta)
+                try error.check()
+                return res?.outputs ?? []
+            }
+            guard replayWins else {
+                FileHandle.standardError.write(
+                    Data("[qwen4-gdn-delta-tape] bitcheck=ok replay=kept-original\n".utf8))
+                return false
+            }
+            let producerRatio = try Qwen4ExpKernelChoice.upperMedianRatio(
+                outputs: 5, trials: 24
+            ) { useDelta, i in
+                let res = step(
+                    qkv: timed.qkv, z: timed.z, a: timed.a, b: timed.b,
+                    convState: timed.conv, convWeight: gdn.conv1d.weight,
+                    ssm: timed.states[i], aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                    normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: hk,
+                    valueHeads: hv, vec: true, packed: usePackedStep, deltaTape: useDelta)
+                try error.check()
+                return res?.outputs ?? []
+            }
+            let accepted = (producerRatio ?? 2.0) <= 1.005
+            let ratioStr = producerRatio.map { String(format: "%.4f", $0) } ?? "err"
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-gdn-delta-tape] bitcheck=ok producerRatio=\(ratioStr) "
+                        + (accepted ? "selected\n" : "vetoed\n")).utf8))
+            return accepted
+        }) ?? false
     }
 }
 
@@ -903,6 +1385,7 @@ extension Qwen4ExpTextModel {
             + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
+            + "deltaTape=\(Qwen4ExpGDNDeferred.deltaTapeVerified), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
@@ -941,11 +1424,14 @@ extension Qwen35GatedDeltaNet {
         let options = vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
-            : (replay: false, packed: Set<Int>())
+            : (replay: false, packed: Set<Int>(), deltaTape: false)
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
+        let useDeltaTape =
+            options.deltaTape && (candidate == nil || candidate?.tapeFormat == .kDeltaFP32)
         var fused: Qwen4ExpGDNDeferred.Step?
         if let pending = candidate {
+            let replayDelta = pending.tapeFormat == .kDeltaFP32
             func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.stepWithPrevReplay(
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
@@ -953,7 +1439,7 @@ extension Qwen35GatedDeltaNet {
                     prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
                     aLog: aLog, dtBias: dtBias, qScale: qScale,
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed)
+                    valueHeads: numVHeads, vec: vec, packed: packed, deltaTape: replayDelta)
             }
             if options.packed.contains(pending.keep) { fused = replay(true) }
             if fused == nil { fused = replay(false) }
@@ -966,7 +1452,8 @@ extension Qwen35GatedDeltaNet {
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
                     convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
-                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
+                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
+                    deltaTape: useDeltaTape)
             }
             if options.packed.contains(0) { fused = ordinary(true) }
             if fused == nil { fused = ordinary(false) }
@@ -975,6 +1462,7 @@ extension Qwen35GatedDeltaNet {
         let convStack = fused.convStack.reshaped(S, convKernelSize - 1, convDim)
         let tape = fused.tape
         let tapeGB = fused.tapeGB
+        let tapeFormat = fused.tapeFormat
         let carried = pending != nil && tape.dim(1) > S
         let valueHeads = numVHeads
         let kept = [convStack, tape, tapeGB]
@@ -1006,6 +1494,7 @@ extension Qwen35GatedDeltaNet {
                     var nextReplay: CBv2RecurrentLayerState.PendingReplay?
                     let nextSSM: MLXArray
                     if useFusedReplay, let pending,
+                        pending.tapeFormat == tapeFormat,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
                         let combinedTape = carried ? tape : contiguous(
@@ -1015,16 +1504,18 @@ extension Qwen35GatedDeltaNet {
                         let totalKeep = pending.keep + keep
                         nextSSM = Qwen4ExpGDNDeferred.fold(
                             base: pending.base, tape: combinedTape, tapeGB: combinedGB,
-                            keep: totalKeep, valueHeads: valueHeads)
+                            keep: totalKeep, valueHeads: valueHeads, tapeFormat: tapeFormat)
                         nextReplay = .init(
-                            base: pending.base, tape: combinedTape, tapeGB: combinedGB, keep: totalKeep)
+                            base: pending.base, tape: combinedTape, tapeGB: combinedGB,
+                            keep: totalKeep, tapeFormat: tapeFormat)
                     } else {
                         nextSSM = Qwen4ExpGDNDeferred.fold(
                             base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep,
-                            valueHeads: valueHeads)
+                            valueHeads: valueHeads, tapeFormat: tapeFormat)
                         if useFusedReplay, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
                             nextReplay = .init(
-                                base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep)
+                                base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep,
+                                tapeFormat: tapeFormat)
                         }
                     }
                     return CBv2RecurrentLayerState(

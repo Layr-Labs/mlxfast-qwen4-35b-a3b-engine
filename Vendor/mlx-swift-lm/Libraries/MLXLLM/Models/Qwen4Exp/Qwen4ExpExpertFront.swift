@@ -15,6 +15,7 @@ struct Qwen4ExpExpertFront {
         case folded, separate, deduplicated, words, shuffled
         case foldedLanes = "folded-lanes"
         case separateLanes = "separate-lanes"
+        case separateLanesPrepX = "separate-lanes-prep-x"
     }
 
     let gate: Packed
@@ -86,9 +87,10 @@ struct Qwen4ExpExpertFront {
         case .words, .shuffled:
             guard eligible(input) else { return nil }
             return wordProducts(input, shuffle: method == .shuffled)
-        case .foldedLanes, .separateLanes:
+        case .foldedLanes, .separateLanes, .separateLanesPrepX:
             guard eligible(input) else { return nil }
-            return laneProducts(input, routeOnce: method == .separateLanes)
+            return laneProducts(
+                input, routeOnce: method != .foldedLanes, prepX: method == .separateLanesPrepX)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -125,6 +127,7 @@ struct Qwen4ExpExpertFront {
         }
         let lanes = (2 ... 4).filter {
             choices.methods[$0] == .foldedLanes || choices.methods[$0] == .separateLanes
+                || choices.methods[$0] == .separateLanesPrepX
         }
         FileHandle.standardError.write(
             Data("[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n".utf8))
@@ -338,8 +341,40 @@ struct Qwen4ExpExpertFront {
                 }
             }
         }
-        return try lanesContractionMatches(rows: rows, routeOnce: method == .separateLanes)
-            ? method : incumbent
+        guard try lanesContractionMatches(rows: rows, routeOnce: method == .separateLanes) else {
+            return incumbent
+        }
+        // Cannon #6 (`DARKBLOOM_QWEN4_MOE_FRONT_PREP_X`): hoist Q4 activation
+        // preparation into 4 extra SIMD groups of RouteOnce when `.separateLanes`
+        // won, racing the complete compiled `RouteOnce + front` graph via 24 pairs.
+        if method == .separateLanes, prepXEnabled {
+            Qwen4ExpRouteOnce.preparePrepX(rows: rows)
+            let prepWon = try? withError { error -> Bool in
+                for p in probes {
+                    let run = p.problem.runner(.separateLanesPrepX)
+                    for _ in 0 ..< 2 {
+                        guard try matches(p.reference, run([p.x, p.problem.logits])) else {
+                            return false
+                        }
+                    }
+                }
+                guard try lanesPrepXContractionMatches(rows: rows) else { return false }
+                let baseRuns = original.prefix(3).map { $0.problem.runner(.separateLanes) }
+                let candRuns = original.prefix(3).map { $0.problem.runner(.separateLanesPrepX) }
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "expert front separateLanesPrepX vs separateLanes rows=\(rows)",
+                    outputs: 5, timeGraphConstruction: !Qwen4ExpCompiledMoE.isEnabled,
+                    trials: 24, cutoff: 0.985
+                ) { useCandidate, i in
+                    let p = original[i]
+                    return (useCandidate ? candRuns[i] : baseRuns[i])([p.x, p.problem.logits])
+                }
+                try error.check()
+                return faster
+            }
+            if prepWon == true { return .separateLanesPrepX }
+        }
+        return method
     }
 
     // Evaluate the bit differences together. A failed MLX operation can

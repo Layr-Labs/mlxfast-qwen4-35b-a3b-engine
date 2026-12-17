@@ -17,7 +17,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2
+        case parallel, split, parallelR2, parallelR2Packed, splitR2, dedup4, dedup2
     }
 
     private struct Plan {
@@ -29,10 +29,64 @@ struct Qwen4ExpExpertTail {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Plan]()
+    nonisolated(unsafe) private static var packedFactors = [ObjectIdentifier: MLXArray]()
     private static let enabled =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_PACKED_TAIL")
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
         && Qwen4ExpAffineQMV.tailParallelEnabled
+
+    /// Kill switch for Cannon #4: packed uint32 (scale, bias) pairs in
+    /// `parallelR2` (`DARKBLOOM_QWEN4_MOE_R2_PACKED_FACTORS=0`).
+    static let r2PackedFactorsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_R2_PACKED_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    static func packSharedFactors(_ shared: Packed) -> MLXArray? {
+        guard shared.scales.dtype == .bfloat16, shared.biases.dtype == .bfloat16,
+            shared.scales.shape == [2048, 4], shared.biases.shape == [2048, 4]
+        else { return nil }
+        return stacked([shared.scales, shared.biases], axis: -1)
+            .view(dtype: .uint32)
+            .reshaped(1024, 2, 4)
+            .transposed(0, 2, 1)
+            .contiguous()
+    }
+
+    static func packRoutedFactors(_ routed: Packed) -> MLXArray? {
+        guard routed.scales.dtype == .bfloat16, routed.biases.dtype == .bfloat16,
+            routed.scales.shape == [256, 2048, 8], routed.biases.shape == [256, 2048, 8]
+        else { return nil }
+        return stacked([routed.scales, routed.biases], axis: -1)
+            .view(dtype: .uint32)
+            .reshaped(256, 1024, 2, 8)
+            .transposed(0, 1, 3, 2)
+            .contiguous()
+    }
+
+    static func forceR2PackedForTesting(_ layers: [Qwen4ExpDecoderLayer], rows: Int) {
+        let plan = makePlan(.parallelR2Packed, rows: rows)
+        var map = [ObjectIdentifier: MLXArray]()
+        for layer in layers {
+            if let sh = Qwen4ExpMoEDecodeFolds.qmvPacking(layer.mlp.sharedExpert.downProj, rows: rows),
+                let s = packSharedFactors(sh)
+            {
+                eval(s)
+                map[ObjectIdentifier(sh.weight)] = s
+            }
+            if let banks = layer.mlp.switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32)),
+                let r = packRoutedFactors(banks.down)
+            {
+                eval(r)
+                map[ObjectIdentifier(banks.down.weight)] = r
+            }
+        }
+        lock.withLock {
+            for (k, v) in map { packedFactors[k] = v }
+            selected[rows] = plan
+        }
+    }
 
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
@@ -73,6 +127,22 @@ struct Qwen4ExpExpertTail {
         _ plan: Plan, _ xs: MLXArray, _ xr: MLXArray, _ ids: MLXArray,
         _ scores: MLXArray, _ gate: MLXArray
     ) -> MLXArray? {
+        if plan.method == .parallelR2Packed {
+            let (sbS, sbR) = Self.lock.withLock {
+                (
+                    Self.packedFactors[ObjectIdentifier(shared.weight)],
+                    Self.packedFactors[ObjectIdentifier(routed.weight)]
+                )
+            }
+            guard let sbS, let sbR else {
+                // Fallback to unpacked parallelR2 if this bank wasn't packed.
+                let fallback = Self.makePlan(.parallelR2, rows: rows)
+                return run(fallback, xs, xr, ids, scores, gate)
+            }
+            return plan.launch([
+                xs, shared.weight, sbS, xr, ids, routed.weight, sbR, scores, gate,
+            ]).first
+        }
         if plan.method == .dedup4 || plan.method == .dedup2 {
             guard let compact = plan.compact else { return nil }
             let c = compact([ids])
@@ -105,7 +175,10 @@ struct Qwen4ExpExpertTail {
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
         typealias Folds = Qwen4ExpMoEDecodeFolds
-        lock.withLock { selected.removeAll() }
+        lock.withLock {
+            selected.removeAll()
+            packedFactors.removeAll()
+        }
         guard allowed, layers.count >= 3, Device.defaultDevice().deviceType == .gpu,
             Folds.isEnabled, Folds.frontEnabled, Folds.tailEnabled, Folds.combineEnabled,
             Folds.routerFoldOverride ?? Folds.routerFoldEnabled,
@@ -113,12 +186,55 @@ struct Qwen4ExpExpertTail {
             Qwen4ExpFusedRouter.isEnabled
         else { return }
         let blocks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
+        var pilotPacked = [ObjectIdentifier: MLXArray]()
+        if r2PackedFactorsEnabled {
+            let dummy = MLXArray.zeros([2, 8], dtype: .uint32)
+            for block in blocks {
+                if let sh = Folds.qmvPacking(block.sharedExpert.downProj, rows: 2),
+                    let banks = block.switchMLP.qwen4DecodeBanks(dummy),
+                    let ps = packSharedFactors(sh),
+                    let pr = packRoutedFactors(banks.down)
+                {
+                    eval(ps, pr)
+                    pilotPacked[ObjectIdentifier(sh.weight)] = ps
+                    pilotPacked[ObjectIdentifier(banks.down.weight)] = pr
+                }
+            }
+            lock.withLock { packedFactors = pilotPacked }
+        }
+        var anyPackedWon = false
         for rows in 2 ... 4 {
             let plan = try? withError { _ in try select(blocks, rows: rows) }
+            if plan?.method == .parallelR2Packed { anyPackedWon = true }
             lock.withLock { selected[rows] = plan }
             let name = plan?.method.rawValue ?? "stock"
             let message = "[qwen4-expert-tail] rows=\(rows) selected \(name)\n"
             FileHandle.standardError.write(Data(message.utf8))
+        }
+        if anyPackedWon {
+            // Materialize packed factor pairs for all remaining layers up front
+            // (zero lazy packing during serving).
+            let dummy = MLXArray.zeros([2, 8], dtype: .uint32)
+            var allPacked = pilotPacked
+            for layer in layers {
+                if let sh = Folds.qmvPacking(layer.mlp.sharedExpert.downProj, rows: 2) {
+                    let key = ObjectIdentifier(sh.weight)
+                    if allPacked[key] == nil, let ps = packSharedFactors(sh) {
+                        eval(ps)
+                        allPacked[key] = ps
+                    }
+                }
+                if let banks = layer.mlp.switchMLP.qwen4DecodeBanks(dummy) {
+                    let key = ObjectIdentifier(banks.down.weight)
+                    if allPacked[key] == nil, let pr = packRoutedFactors(banks.down) {
+                        eval(pr)
+                        allPacked[key] = pr
+                    }
+                }
+            }
+            lock.withLock { packedFactors = allPacked }
+        } else {
+            lock.withLock { packedFactors.removeAll() }
         }
     }
 
@@ -184,7 +300,10 @@ struct Qwen4ExpExpertTail {
         }
 
         let forced = pick(rows: rows)
-        let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2]
+        var candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2]
+        if forced == nil, r2PackedFactorsEnabled {
+            candidates.append(.parallelR2Packed)
+        }
         var winner: Plan?
         for method in candidates {
             let trial = try? withError { error -> (Plan, [Run])? in
@@ -199,8 +318,10 @@ struct Qwen4ExpExpertTail {
                 }
                 try error.check()
                 let name = winner?.method.rawValue ?? "stock"
+                let isNew = method == .parallelR2Packed
                 let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    "expert tail \(method.rawValue) vs \(name) rows=\(rows)", outputs: 1
+                    "expert tail \(method.rawValue) vs \(name) rows=\(rows)", outputs: 1,
+                    trials: isNew ? 24 : nil, cutoff: isNew ? 0.985 : 0.98
                 ) { useCandidate, i in
                     (useCandidate ? runs[i] : best[i])(probes[i].args)
                 }
@@ -246,6 +367,12 @@ struct Qwen4ExpExpertTail {
         outputNames: ["y"], source: parallelSource,
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
+    private static let parallelR2PackedKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_packed_parallel_r2_pf",
+        inputNames: ["xs", "w_s", "sb_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"],
+        outputNames: ["y"], source: parallelR2PackedSource,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+        ensureRowContiguous: true)
     private static let split = MLXFast.metalKernel(
         name: "qwen4_tail_packed_split", inputNames: names,
         outputNames: ["ys", "yr"], source: splitSource,
@@ -270,6 +397,11 @@ struct Qwen4ExpExpertTail {
             launch = parallel.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
                 grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .parallelR2Packed:
+            launch = parallelR2PackedKernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048)],
+                grid: (32, 9 * rows, 2048 / 2), threadGroup: (32, 9, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         case .split, .splitR2:
             let r = method == .splitR2 ? 2 : 4
@@ -336,6 +468,69 @@ struct Qwen4ExpExpertTail {
             #pragma unroll
             for (uint r = 0; r < R; ++r) out[t][r] = T(simd_sum(acc[t][r]));
           }
+        }
+
+        // Packed uint2 (scale, bias) pair reader for R=2 tiles. Preserves exact
+        // `dedup_qmv_load_vector` 4-term BF16 sums and `dedup_qmv_qdot_bytes`.
+        template <typename T, int BITS>
+        inline void tail_down_r2_packed(
+            const device T* x, const device uint* w, const device uint2* sb_packed,
+            uint first, uint lane, thread vec<T, 2>* out) {
+          constexpr int VPT = 64 / BITS;
+          constexpr int GS = BITS == 4 ? 64 : 128;
+          constexpr uint G_STRIDE = 512 / GS;
+          const uint pair_base = (first >> 1) * G_STRIDE;
+          float acc0 = 0.0f;
+          float acc1 = 0.0f;
+          #pragma unroll
+          for (uint col = 0; col < 512; col += 32 * VPT) {
+            const uint g = (col + lane * VPT) / GS;
+            const uint2 sb = sb_packed[pair_base + g];
+            const ushort2 sb0 = as_type<ushort2>(sb.x);
+            const ushort2 sb1 = as_type<ushort2>(sb.y);
+            const float s0 = float(as_type<T>(sb0.x));
+            const float b0 = float(as_type<T>(sb0.y));
+            const float s1 = float(as_type<T>(sb1.x));
+            const float b1 = float(as_type<T>(sb1.y));
+            const uint p0 = first * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
+            const uint p1 = (first + 1) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
+            const uint2 w0 = uint2(*(const device packed_uint2*)(w + p0));
+            const uint2 w1 = uint2(*(const device packed_uint2*)(w + p1));
+            float xv[VPT];
+            const float sum = dedup_qmv_load_vector<T, VPT, BITS>(x + col + lane * VPT, xv);
+            acc0 += dedup_qmv_qdot_bytes<VPT, BITS>((const thread uint8_t*)&w0, xv, s0, b0, sum);
+            acc1 += dedup_qmv_qdot_bytes<VPT, BITS>((const thread uint8_t*)&w1, xv, s1, b1, sum);
+          }
+          (*out)[0] = T(simd_sum(acc0));
+          (*out)[1] = T(simd_sum(acc1));
+        }
+        """
+
+    private static let parallelR2PackedSource = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint n = threadgroup_position_in_grid.z * 2;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[16];
+        vec<T, 2> quad;
+        if (sg < 8) {
+          const uint slot = t * 8 + sg;
+          const uint first = idx[slot] * N + n;
+          tail_down_r2_packed<T, 4>(
+              xr + slot * 512, w_r, (const device uint2*)sb_r, first, lane, &quad);
+          if (lane < 2) products[sg * 2 + lane] = T(float(quad[lane]) * float(scores[slot]));
+        } else {
+          tail_down_r2_packed<T, 8>(
+              xs + t * 512, w_s, (const device uint2*)sb_s, n, lane, &quad);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 8 && lane < 2) {
+          T acc = T(0.0f);
+          #pragma unroll
+          for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * 2 + lane]));
+          const T s = DedupSharedSigmoid()(gate[t]);
+          const T weighted = s * quad[lane];
+          y[t * N + n + lane] = acc + weighted;
         }
         """
 

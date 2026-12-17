@@ -8,13 +8,17 @@ import MLXLMCommon
 /// Both use the same synthetic inputs and real weights. A close result keeps
 /// the original layout. No request state or model outputs survive a trial.
 enum Qwen4ExpKernelChoice {
-    /// Balanced pairs a trial runs (default 6). `DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS`
-    /// raises it to calibrate the pins below.
-    private static let trials: Int = {
+    /// Explicit trial count override from `DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS`.
+    /// Nil lets each unpinned call site choose its own balanced pair count.
+    private static let explicitTrials: Int? = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return max(6, min(raw.flatMap { Int($0) } ?? 6, 400))
+        return raw.flatMap { Int($0) }.map { max(6, min($0, 400)) }
     }()
+
+    /// Balanced pairs a trial runs (default 6). `DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS`
+    /// raises it to calibrate the pins below.
+    private static let trials: Int = explicitTrials ?? 6
 
     /// Choices fixed by a long calibration instead of six pairs at load. A pin
     /// is read only after the caller's bit comparison passed, so it selects
@@ -139,6 +143,7 @@ enum Qwen4ExpKernelChoice {
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
+        trials requestedTrials: Int? = nil, cutoff: Double = 0.98,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
         if let pinned = pins[label] {
@@ -146,6 +151,24 @@ enum Qwen4ExpKernelChoice {
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
         }
+        let pairCount = explicitTrials ?? requestedTrials.map { max(6, min($0, 400)) } ?? trials
+        guard let ratio = try upperMedianRatio(
+            outputs: outputs, timeGraphConstruction: timeGraphConstruction,
+            trials: pairCount, run: run)
+        else { return false }
+        let chosen = ratio < cutoff
+        let message = "[qwen4-kernel-choice] \(label) upper median relative time "
+            + String(format: "%.4f", ratio) + " (\(pairCount) pairs)"
+            + (chosen ? " selected\n" : " kept original\n")
+        FileHandle.standardError.write(Data(message.utf8))
+        return chosen
+    }
+
+    static func upperMedianRatio(
+        outputs: Int, timeGraphConstruction: Bool = true,
+        trials pairCount: Int,
+        run: (Bool, Int) throws -> [MLXArray]
+    ) throws -> Double? {
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
@@ -163,20 +186,17 @@ enum Qwen4ExpKernelChoice {
             return elapsed == 0 ? nil : Double(elapsed)
         }
 
-        // Balance ordering and require a margin in at least four of six pairs.
+        let effectivePairs = explicitTrials ?? max(6, min(pairCount, 400))
+        // Balance ordering and compute the upper median ratio across pairs.
         var ratios = [Double]()
-        for trial in 0 ..< trials {
+        ratios.reserveCapacity(effectivePairs)
+        for trial in 0 ..< effectivePairs {
             let alternativeFirst = trial % 2 == 1
             guard let first = try sample(alternativeFirst),
                 let second = try sample(!alternativeFirst)
-            else { return false }
+            else { return nil }
             ratios.append(alternativeFirst ? first / second : second / first)
         }
-        let ratio = ratios.sorted()[trials / 2]
-        let chosen = ratio < 0.98
-        let message = "[qwen4-kernel-choice] \(label) upper median relative time "
-            + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
-        FileHandle.standardError.write(Data(message.utf8))
-        return chosen
+        return ratios.sorted()[effectivePairs / 2]
     }
 }

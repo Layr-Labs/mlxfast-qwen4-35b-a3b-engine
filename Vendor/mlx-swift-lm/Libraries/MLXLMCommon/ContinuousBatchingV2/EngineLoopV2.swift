@@ -1230,6 +1230,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// predicted long-match copy verify window. Engine-queue only. Single-use:
     /// popped at the next verify or cleared on non-MTP steps / request finish.
     var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+    private var heldMTPCopyPrefixes: [any CBv2MTPSpeculativeVerifyPrefix] = []
+
+    func holdMTPCopyPrefixForGapReorder(_ prefix: (any CBv2MTPSpeculativeVerifyPrefix)?) {
+        guard CBv2MTPGapReorder.enabled, let prefix else { return }
+        heldMTPCopyPrefixes.append(prefix)
+    }
 
     /// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
     /// MTP round's captured recurrent commits (device-side slices of the
@@ -1254,6 +1260,9 @@ public final class EngineLoopV2: @unchecked Sendable {
     func releaseHeldRecurrentArrays() {
         for state in recurrentStates.values where state.holdsReleasedArrays {
             state.releaseHeldArrays()
+        }
+        if !heldMTPCopyPrefixes.isEmpty {
+            heldMTPCopyPrefixes.removeAll(keepingCapacity: true)
         }
     }
 

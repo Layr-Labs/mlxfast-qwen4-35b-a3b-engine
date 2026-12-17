@@ -240,16 +240,26 @@ public struct CBv2RecurrentLayerState {
     /// One optional prefix per committed layer. Replacement and release drop it
     /// with its exact SSM generation. Rollback keeps that generation intact.
     public struct PendingReplay {
+        public enum TapeFormat: Sendable, Equatable {
+            case qkv
+            case kDeltaFP32
+        }
+
         public let base: MLXArray
         public let tape: MLXArray
         public let tapeGB: MLXArray
         public let keep: Int
+        public let tapeFormat: TapeFormat
 
-        public init(base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int) {
+        public init(
+            base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int,
+            tapeFormat: TapeFormat = .qkv
+        ) {
             self.base = base
             self.tape = tape
             self.tapeGB = tapeGB
             self.keep = keep
+            self.tapeFormat = tapeFormat
         }
     }
 

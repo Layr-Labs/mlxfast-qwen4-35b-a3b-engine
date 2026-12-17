@@ -31,6 +31,32 @@ enum Qwen4ExpRouteOnce {
         return out.count == 2 ? (out[0], out[1]) : nil
     }
 
+    /// `apply` plus 4 extra SIMD groups per token pre-computing Q4
+    /// `stock_load_vector` (`prepared[rows, 4, 32, 16]` + `sums[rows, 4, 32]`)
+    /// in the same launch (`DARKBLOOM_QWEN4_MOE_FRONT_PREP_X`).
+    static func applyWithPrepX(_ logits: MLXArray, x: MLXArray)
+        -> (ids: MLXArray, scores: MLXArray, prepared: MLXArray, sums: MLXArray)?
+    {
+        guard let rows = width(logits),
+            x.ndim == 3, x.shape3 == (1, rows, 2048), x.dtype == .bfloat16,
+            !(Qwen4ExpAffineQMV.expertOrderOverride ?? Qwen4ExpAffineQMV.multirowExpertOrder),
+            let launch = lock.withLock({ checkedPrepX[rows] })
+        else { return nil }
+        let out = launch([logits, x])
+        return out.count == 4 ? (out[0], out[1], out[2], out[3]) : nil
+    }
+
+    nonisolated(unsafe) private static var checkedPrepX: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+
+    static func preparePrepX(rows: Int) {
+        guard enabled, (2 ... 4).contains(rows) else { return }
+        let launch = prepXKernel.prepare(
+            grid: (32 * 5, rows, 1), threadGroup: (32 * 5, 1, 1),
+            outputShapes: [[rows, 8], [rows, 8], [rows, 4, 32, 16], [rows, 4, 32]],
+            outputDTypes: [.uint32, .bfloat16, .float32, .float32])
+        lock.withLock { checkedPrepX[rows] = launch }
+    }
+
     /// Check real-bank logits plus exact and BF16-rounded ties. Keep the old
     /// front on unchecked widths, errors or bit mismatches.
     static func preCheck(logits: MLXArray) {
@@ -126,6 +152,82 @@ enum Qwen4ExpRouteOnce {
               ids[row * 8 + lane] = mine & 0xffffu;
               scores[row * 8 + lane] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
             }
+            """,
+        ensureRowContiguous: true)
+
+    private static let prepXKernel = MLXFast.metalKernel(
+        name: "qwen4_route_once_prep_x_bf16",
+        inputNames: ["logits", "x"],
+        outputNames: ["ids", "scores", "prepared", "sums"],
+        source: """
+            const uint row = threadgroup_position_in_grid.y;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            if (sg == 0u) {
+              const device bfloat* in = logits + row * 256 + lane * 4;
+              float lo[4], hi[4];
+              float m0 = -metal::numeric_limits<float>::max();
+              float m1 = -metal::numeric_limits<float>::max();
+              for (int i = 0; i < 4; ++i) {
+                lo[i] = float(in[i]);
+                hi[i] = float(in[128 + i]);
+                m0 = m0 < lo[i] ? lo[i] : m0;
+                m1 = m1 < hi[i] ? hi[i] : m1;
+              }
+              m0 = simd_max(m0);
+              m1 = simd_max(m1);
+              const float m = simd_max(
+                  lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+              float n0 = 0.0f, n1 = 0.0f;
+              for (int i = 0; i < 4; ++i) {
+                lo[i] = metal::fast::exp(lo[i] - m);
+                n0 += lo[i];
+                hi[i] = metal::fast::exp(hi[i] - m);
+                n1 += hi[i];
+              }
+              n0 = simd_sum(n0);
+              n1 = simd_sum(n1);
+              const float inv = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+              uint keys[8];
+              for (uint i = 0; i < 4; ++i) {
+                const uint id = lane * 4 + i;
+                keys[i] = (as_type<uint>(float(bfloat(lo[i] * inv))) | id) + 1u;
+                keys[i + 4] = (as_type<uint>(float(bfloat(hi[i] * inv))) | (id + 128u)) + 1u;
+              }
+              float p[8];
+              uint mine = 0u;
+              #pragma unroll
+              for (int slot = 7; slot >= 0; --slot) {
+                uint best = 0u;
+                for (int j = 0; j < 8; ++j) best = keys[j] > best ? keys[j] : best;
+                const uint winner = simd_max(best);
+                const uint w = winner - 1u;
+                p[slot] = as_type<float>(w & 0xffff0000u);
+                if (lane == uint(slot)) mine = w;
+                for (int j = 0; j < 8; ++j) {
+                  if (keys[j] == winner) keys[j] = 0u;
+                }
+              }
+              bfloat total = bfloat(0.0f);
+              for (int k = 0; k < 8; ++k) total = bfloat(float(total) + p[k]);
+              if (lane < 8) {
+                ids[row * 8 + lane] = mine & 0xffffu;
+                scores[row * 8 + lane] = bfloat(as_type<float>(mine & 0xffff0000u) / float(total));
+              }
+              return;
+            }
+            const uint blk = sg - 1u;
+            const device bfloat* xp = x + size_t(row) * 2048 + size_t(blk) * 512 + size_t(lane) * 16;
+            device float* out_p = prepared + ((size_t(row) * 4 + blk) * 32 + lane) * 16;
+            float sum = 0.0f;
+            for (int i = 0; i < 16; i += 4) {
+              sum += float(xp[i]) + float(xp[i + 1]) + float(xp[i + 2]) + float(xp[i + 3]);
+              out_p[i] = xp[i];
+              out_p[i + 1] = xp[i + 1] / 16.0f;
+              out_p[i + 2] = xp[i + 2] / 256.0f;
+              out_p[i + 3] = xp[i + 3] / 4096.0f;
+            }
+            sums[(size_t(row) * 4 + blk) * 32 + lane] = sum;
             """,
         ensureRowContiguous: true)
 }

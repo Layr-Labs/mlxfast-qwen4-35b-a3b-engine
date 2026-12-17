@@ -67,27 +67,54 @@ enum Qwen4ExpGDNPackedWindow {
         }
         """
 
-    private static let copyPrefix = """
-        // The first 3*S SIMD groups produce the new window. The next
-        // 3*PREV_KEEP groups copy only the accepted slots of the old tape.
-        // canCarry bounds S + PREV_KEEP by the replay limit plus one.
-        static_assert(3 * (\(Qwen4ExpGDNDeferred.maxFusedReplayKeep) + 1) <= 31 - S, "disjoint producers");
-        if (sg >= 3 * uint(S) && sg < 3 * uint(S + PREV_KEEP)) {
-          const uint offset = ((sg - 3 * S) * HV + hv) * D + 4 * lane;
-          *(device V*)(tape + offset) = qwen4_gdn_read4(prev_tape + offset, 1);
-        }
-        if (sg == NSG - 1 && lane < uint(PREV_KEEP)) {
-          const uint offset = (lane * HV + hv) * 2;
-          tape_gb[offset] = prev_gb[offset];
-          tape_gb[offset + 1] = prev_gb[offset + 1];
-        }
-        // The current window starts just after the accepted prefix.
-        tape += PREV_KEEP * 3 * HV * D;
-        tape_gb += PREV_KEEP * HV * 2;
-        """
+    private static func copyPrefix(deltaTape: Bool) -> String {
+        let storeType = deltaTape ? "metal::vec<uint16_t, 4>" : "V"
+        return """
+            // The first 3*S SIMD groups produce the new window. The next
+            // 3*PREV_KEEP groups copy only the accepted slots of the old tape.
+            // canCarry bounds S + PREV_KEEP by the replay limit plus one.
+            static_assert(3 * (\(Qwen4ExpGDNDeferred.maxFusedReplayKeep) + 1) <= 31 - S, "disjoint producers");
+            if (sg >= 3 * uint(S) && sg < 3 * uint(S + PREV_KEEP)) {
+              const uint offset = ((sg - 3 * S) * HV + hv) * D + 4 * lane;
+              *(device \(storeType)*)(tape + offset) = qwen4_gdn_read4(prev_tape + offset, 1);
+            }
+            if (sg == NSG - 1 && lane < uint(PREV_KEEP)) {
+              const uint offset = (lane * HV + hv) * 2;
+              tape_gb[offset] = prev_gb[offset];
+              tape_gb[offset + 1] = prev_gb[offset + 1];
+            }
+            // The current window starts just after the accepted prefix.
+            tape += PREV_KEEP * 3 * HV * D;
+            tape_gb += PREV_KEEP * HV * 2;
+            """
+    }
 
-    static func source(carry: Bool) -> String {
-        """
+    static func source(carry: Bool, deltaTape: Bool = false) -> String {
+        let producerTapeWrite = deltaTape
+            ? """
+              // Delta tape: only K (plane 1) is written up front; planes 0 and 2
+              // hold exact FP32 update deltas written during the recurrence below.
+              if (which == 1) {
+                *(device V*)(tape + (sg * HV + hv) * D + 4 * lane) = x;
+              }
+              """
+            : """
+              // Write the tape from its producer, without a post-barrier copy.
+              *(device V*)(tape + (sg * HV + hv) * D + 4 * lane) = x;
+              """
+        let deltaCaptureDecl = deltaTape ? "float deltas[RPS];\n          " : ""
+        let deltaCaptureAssign = deltaTape ? "\n            deltas[r] = delta;" : ""
+        let deltaStore = deltaTape
+            ? """
+              if (lane == 0) {
+                const uint plane = sg < 16u ? 0u : 2u;
+                const uint d_off = (sg & 15u) * 4u;
+                device float* dp = (device float*)(tape + ((size_t(s) * 3u + plane) * HV + hv) * D);
+                *(device float4*)(dp + d_off) = float4(deltas[0], deltas[1], deltas[2], deltas[3]);
+              }
+              """
+            : ""
+        return """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");
         constexpr int D = 128;
         constexpr int n_per_t = 4;
@@ -119,7 +146,7 @@ enum Qwen4ExpGDNPackedWindow {
             gate[i] = Qwen4StepSigmoid()(static_cast<float>(z[i]));
           }
         }
-        \(carry ? copyPrefix + "\n" : "")if (sg < 3 * uint(S)) {
+        \(carry ? copyPrefix(deltaTape: deltaTape) + "\n" : "")if (sg < 3 * uint(S)) {
           const int s = int(sg / 3);
           const uint which = sg % 3;
           const uint channel = (which == 0 ? hk : (which == 1 ? HK + hk : 2 * HK + hv))
@@ -169,8 +196,7 @@ enum Qwen4ExpGDNPackedWindow {
           if (which == 0) tq[idx] = x;
           else if (which == 1) tk[idx] = x;
           else tv[idx] = x;
-          // Write the tape from its producer, without a post-barrier copy.
-          *(device V*)(tape + (sg * HV + hv) * D + 4 * lane) = x;
+          \(producerTapeWrite)
         }
         if (sg == NSG - 1 && lane < uint(S)) {
           const uint s = lane;
@@ -222,15 +248,15 @@ enum Qwen4ExpGDNPackedWindow {
             kv_mem[r] = simd_sum(kv_mem[r]);
           }
           float out[RPS];
-          for (int r = 0; r < RPS; ++r) {
-            auto delta = (v_vec[r] - kv_mem[r]) * beta_v;
+          \(deltaCaptureDecl)for (int r = 0; r < RPS; ++r) {
+            auto delta = (v_vec[r] - kv_mem[r]) * beta_v;\(deltaCaptureAssign)
             out[r] = 0.0f;
             for (int i = 0; i < n_per_t; ++i) {
               state[r][i] = state[r][i] + k_vec[i] * delta;
               out[r] += state[r][i] * q_vec[i];
             }
           }
-          V result;
+          \(deltaStore)V result;
           for (int r = 0; r < RPS; ++r) {
             result[r] = static_cast<T>(simd_sum(out[r]));
           }

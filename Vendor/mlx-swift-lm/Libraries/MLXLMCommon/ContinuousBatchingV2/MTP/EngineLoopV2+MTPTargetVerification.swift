@@ -54,6 +54,7 @@ extension EngineLoopV2 {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let stagedCopyPrefix = pendingMTPCopyPrefix
         pendingMTPCopyPrefix = nil
+        holdMTPCopyPrefixForGapReorder(stagedCopyPrefix)
         var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
         defer {
             if stagedCopyPrefix != nil,

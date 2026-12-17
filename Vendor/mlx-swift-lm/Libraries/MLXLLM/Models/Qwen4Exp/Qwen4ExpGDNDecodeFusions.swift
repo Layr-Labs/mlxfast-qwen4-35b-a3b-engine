@@ -270,6 +270,14 @@ enum Qwen4ExpGDNGatedNorm {
     private static let promptLock = NSLock()
     nonisolated(unsafe) private static var promptVerified = false
 
+    /// `DARKBLOOM_QWEN4_GDN_PROMPT_Z_STRIDED=0` copies strided `z` before the
+    /// gated norm (legacy `ensureRowContiguous: true`).
+    static let promptZStridedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_Z_STRIDED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// `gdn.gatedOutputNorm(out, gate:)` for a prompt window of a `qwen4L2`
     /// layer with a sigmoid gate; nil where not covered or not verified.
     static func applyPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
@@ -282,7 +290,22 @@ enum Qwen4ExpGDNGatedNorm {
             gate.shape == out.shape, gate.dtype == .bfloat16,
             weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
         else { return nil }
-        return launch(out: out, gate: gate, weight: weight, eps: eps)
+        return launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
+    }
+
+    static func launchPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray
+    {
+        guard promptZStridedEnabled else {
+            return launch(out: out, gate: gate, weight: weight, eps: eps)
+        }
+        let rows = out.size / 128
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        return stridedGateKernel(
+            [contiguous(out), gate, contiguous(weight), epsilon],
+            template: [("T", out.dtype)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
     }
 
     /// Load-time check at prompt widths against `MLXFast.rmsNorm` plus
@@ -306,9 +329,20 @@ enum Qwen4ExpGDNGatedNorm {
                         key: MLXRandom.key(UInt64(0x4E4F_0000 + index * 8 + trial)), into: 2)
                     let out = (MLXRandom.normal([1, width, valueHeads, 128], key: key[0])
                         * magnitude).asType(.bfloat16)
-                    let gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
-                        .asType(.bfloat16)
-                    let got = launch(out: out, gate: gate, weight: weight, eps: eps)
+                    let zDim = valueHeads * 128
+                    let gate: MLXArray
+                    if promptZStridedEnabled, trial % 2 == 1 {
+                        // Strided view matching Qwen35 fused in-projection (`stride = 12352`).
+                        let fusedWidth = max(12_352, 8192 + zDim)
+                        let fused = (MLXRandom.normal([1, width, fusedWidth], key: key[1]) * 3)
+                            .asType(.bfloat16)
+                        gate = fused[0..., 0..., 8192 ..< (8192 + zDim)]
+                            .reshaped(1, width, valueHeads, 128)
+                    } else {
+                        gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
+                            .asType(.bfloat16)
+                    }
+                    let got = launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
                     let want = Qwen4ExpFusions.gatedNormFinish(
                         MLXFast.rmsNorm(out, weight: weight, eps: eps), gate
                     ).asType(out.dtype)
@@ -346,6 +380,11 @@ enum Qwen4ExpGDNGatedNorm {
         name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
         outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
 
+    private static let stridedGateKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_gated_rms_norm_strided_gate", inputNames: ["x", "gate", "w", "eps"],
+        outputNames: ["y"], source: stridedGateSource, header: header,
+        ensureRowContiguous: false)
+
     static let header = """
         struct Qwen4NormSigmoid {
           template <typename U>
@@ -378,6 +417,42 @@ enum Qwen4ExpGDNGatedNorm {
         for (int i = 0; i < N_READS; i++) {
           const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
           const float g = Qwen4NormSigmoid()(static_cast<float>(gr[i]));
+          yr[i] = static_cast<T>(g * static_cast<float>(normed));
+        }
+        """
+
+    // Identical arithmetic to `source`, reading `gate` via its strides so a
+    // strided `z` view from the fused in-projection avoids a 4 MiB copy per layer.
+    private static let stridedGateSource = """
+        constexpr int N_READS = 4;
+        constexpr int D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint hv = uint(gate_shape[2]);
+        const uint s_len = uint(gate_shape[1]);
+        const uint b_idx = row / (s_len * hv);
+        const uint rem = row % (s_len * hv);
+        const uint t_idx = rem / hv;
+        const uint h_idx = rem % hv;
+        const device T* xr = x + size_t(row) * D + lane * N_READS;
+        const size_t g_base = size_t(b_idx) * size_t(gate_strides[0])
+            + size_t(t_idx) * size_t(gate_strides[1])
+            + size_t(h_idx) * size_t(gate_strides[2]);
+        const size_t g_s3 = size_t(gate_strides[3]);
+        device T* yr = y + size_t(row) * D + lane * N_READS;
+        float thread_x[N_READS];
+        float acc = 0;
+        for (int i = 0; i < N_READS; i++) {
+          thread_x[i] = xr[i];
+          acc += thread_x[i] * thread_x[i];
+        }
+        acc = simd_sum(acc);
+        acc = simd_sum(lane == 0 ? acc : 0.0f);
+        const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        for (int i = 0; i < N_READS; i++) {
+          const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
+          const float g = Qwen4NormSigmoid()(
+              static_cast<float>(gate[g_base + size_t(lane * N_READS + i) * g_s3]));
           yr[i] = static_cast<T>(g * static_cast<float>(normed));
         }
         """

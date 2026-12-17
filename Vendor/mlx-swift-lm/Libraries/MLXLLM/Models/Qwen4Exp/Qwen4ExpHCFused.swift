@@ -73,7 +73,8 @@ enum Qwen4ExpHCFused {
     static func plan(
         hyper: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear,
         hcCount: Int, hiddenSize: Int, foldedRows: Bool = false, wideSplit: Int = 16,
-        actOnce: Bool = false, fold: Bool = false, foldRPT8: Bool = false
+        actOnce: Bool = false, fold: Bool = false, foldRPT8: Bool = false,
+        packedUpFactors: MLXArray? = nil
     ) -> Plan? {
         let widest = foldedRows ? Qwen4ExpHCHybrid.maxFoldedTokens : maxTokens
         guard isEnabled(), hcCount == 4, let injection,
@@ -107,7 +108,7 @@ enum Qwen4ExpHCFused {
             packsPerThread: Qwen4ExpAffineQMV.packsPerThread(
                 inputDim: rows, outputDim: outputs, bits: upBank.bits),
             windowLimit: widest, wideSplit: wideSplit, actOnce: actOnce, fold: fold,
-            foldRPT8: foldRPT8, validatedBank: bank)
+            foldRPT8: foldRPT8, validatedBank: bank, packedUpFactors: packedUpFactors)
     }
 
     struct Plan {
@@ -134,6 +135,8 @@ enum Qwen4ExpHCFused {
         /// does not re-validate the same modules within one HC invocation.
         var validatedBank:
             (down: QuantizedLinear, injection: QuantizedLinear, rows: Int, width: Int)? = nil
+        /// Optional `[2048, 4, 4]` uint32 packed (scale, bias) pairs (`DARKBLOOM_QWEN4_HC_PACKED_FACTORS`).
+        var packedUpFactors: MLXArray? = nil
     }
 
     private static let launchCacheLimit = 256
@@ -302,15 +305,51 @@ enum Qwen4ExpHCFused {
         outputNames: ["mixed", "injection"],
         source: quadUpmixSource, header: upmixHeader, ensureRowContiguous: true)
 
+    private static let quadUpmixPackedKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_pf",
+        inputNames: ["combined", "w", "packed", "normed", "act"],
+        outputNames: ["mixed", "injection"],
+        source: quadUpmixSource
+            .replacingOccurrences(
+                of: "_Pragma(\"clang loop unroll(full)\")\nfor (int s = 0; s < 4; ++s) {",
+                with: """
+                    const uint4 sb4 = ((const device uint4*)packed)[column * 4 + (lane >> 3)];
+                    _Pragma("clang loop unroll(full)")
+                    for (int s = 0; s < 4; ++s) {
+                    """)
+            .replacingOccurrences(
+                of: "    const float scale = float(scales[row * 4 + lane / 8]);\n    const float bias = float(biases[row * 4 + lane / 8]);",
+                with: "    const ushort2 sb = as_type<ushort2>(sb4[s]);\n    const float scale = float(as_type<T>(sb.x));\n    const float bias = float(as_type<T>(sb.y));"),
+        header: upmixHeader, ensureRowContiguous: true)
+
     /// Widths (tokens) whose up-mix takes the quad launch.
     nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var quadUpmixPackedLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+
+    static var hasQuadPackedWinners: Bool {
+        launchCacheLock.withLock { !quadUpmixPackedLaunches.isEmpty }
+    }
 
     private static func quadUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { quadUpmixLaunches[tokens] }
     }
 
+    static func quadUpmixPackedLaunch(tokens: Int, probe: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
+        if !probe {
+            return launchCacheLock.withLock { quadUpmixPackedLaunches[tokens] }
+        }
+        return quadUpmixPackedKernel.prepare(
+            template: [("T", DType.bfloat16), ("TOKENS", tokens)],
+            grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+            outputShapes: [[1, tokens, 2048], [1, tokens, 4]],
+            outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
-        launchCacheLock.withLock { quadUpmixLaunches = [:] }
+        launchCacheLock.withLock {
+            quadUpmixLaunches = [:]
+            quadUpmixPackedLaunches = [:]
+        }
         guard quadUpmixEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
             Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
             Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
@@ -376,6 +415,66 @@ enum Qwen4ExpHCFused {
             if let chosen { launchCacheLock.withLock { quadUpmixLaunches[width] = chosen } }
             FileHandle.standardError.write(Data(
                 "[qwen4-hc-upmix-quad] rows=\(width) \(chosen == nil ? "kept the current launch" : "bit-exact, selected")\n".utf8))
+            // Qualify packed uint4 factors directly on top of quadUpmix (W=4).
+            if let baseQuad = chosen, Qwen4ExpHCUpmixPackedFactors.enabled {
+                let packedSelected = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+                    var incSamples = [[MLXArray]]()
+                    var candSamples = [[MLXArray]]()
+                    for (i, mixer) in mixers.enumerated() {
+                        let seed = UInt64(9100 + width * 16 + 4 * i)
+                        func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
+                            MLXRandom.normal([1, width, n], key: MLXRandom.key(seed + offset))
+                                .asType(.bfloat16)
+                        }
+                        let normed = sample(8192, 0)
+                        let combined = sample(260, 1)
+                        let act = sample(256, 2)
+                        guard let plan = mixer.fusedPlan(normed), let biases = plan.up.biases,
+                            let pf = Qwen4ExpHCUpmixPackedFactors.pack(
+                                plan.up, hidden: 2048, hcCount: 4)
+                        else { return nil }
+                        try checkedEval(pf)
+                        incSamples.append([combined, plan.up.weight, plan.up.scales, biases, normed, act])
+                        candSamples.append([combined, plan.up.weight, pf, normed, act])
+                    }
+                    let pfLaunch = quadUpmixPackedKernel.prepare(
+                        template: [("T", DType.bfloat16), ("TOKENS", width)],
+                        grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, width, 2048], [1, width, 4]],
+                        outputDTypes: [.bfloat16, .bfloat16])
+                    try error.check()
+                    for i in 0 ..< incSamples.count {
+                        let ref = baseQuad(incSamples[i])
+                        let got = pfLaunch(candSamples[i])
+                        try error.check()
+                        guard ref.count == 2, got.count == 2 else { return nil }
+                        try checkedEval(ref, got)
+                        for (a, b) in zip(ref, got) {
+                            let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
+                    }
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC upmix quad packedFactors rows=\(width)", outputs: 2,
+                        trials: 24, cutoff: 0.985
+                    ) { alt, i in
+                        let out = alt ? pfLaunch(candSamples[i]) : baseQuad(incSamples[i])
+                        try error.check()
+                        return out
+                    }
+                    try error.check()
+                    return faster ? pfLaunch : nil
+                }
+                if let pfLaunch = packedSelected ?? nil {
+                    launchCacheLock.withLock { quadUpmixPackedLaunches[width] = pfLaunch }
+                    FileHandle.standardError.write(
+                        Data("[qwen4-hc-upmix-quad-pf] rows=\(width) selected\n".utf8))
+                } else {
+                    FileHandle.standardError.write(
+                        Data("[qwen4-hc-upmix-quad-pf] rows=\(width) kept quad\n".utf8))
+                }
+            }
         }
     }
 
@@ -561,16 +660,37 @@ enum Qwen4ExpHCFused {
             kernel: selectedUpmixKernel,
             allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
                 && tokenGrouped == nil && actOnceOverride == nil)
-        // `preCheckQuadUpmix`: the quad launch where it won at load.
-        let quad =
+        // `preCheckQuadUpmix`: the quad launch where it won at load (and its
+        // packed-factors variant when `DARKBLOOM_QWEN4_HC_PACKED_FACTORS` won).
+        let quadEligible =
             actKernel != nil && grouped && plan.windowLimit == maxTokens && tokenGrouped == nil
                 && actOnceOverride == nil && plan.hidden == 2048 && plan.hcCount == 4
                 && plan.rows == 256 && plan.packsPerThread == 2 && plan.up.bits == 8
                 && plan.up.groupSize == 64 && hyper.dtype == .bfloat16
-            ? quadUpmixLaunch(tokens: tokens) : nil
+        let quad = quadEligible ? quadUpmixLaunch(tokens: tokens) : nil
+        let quadPacked =
+            quadEligible && plan.packedUpFactors != nil
+            ? quadUpmixPackedLaunch(tokens: tokens) : nil
+        let packedFactorsLaunch: MLXFast.MLXFastKernel.Launch? =
+            quad == nil && quadPacked == nil && plan.packedUpFactors != nil
+                && plan.hidden == 2048 && plan.hcCount == 4 && plan.rows == 256
+                && plan.up.bits == 8 && plan.up.groupSize == 64 && plan.packsPerThread == 2
+                && hyper.dtype == .bfloat16 && (1 ... 4).contains(tokens)
+            ? Qwen4ExpHCUpmixPackedFactors.preparedLaunch(
+                tokens: tokens, act: actKernel != nil && activated != nil, grouped: grouped)
+            : nil
         func upmix(_ combined: MLXArray) -> [MLXArray] {
+            if let quadPacked, let pf = plan.packedUpFactors, let activated {
+                return quadPacked([combined, plan.up.weight, pf, normed, activated])
+            }
             if let quad, let activated {
                 return quad([combined, plan.up.weight, plan.up.scales, upBiases, normed, activated])
+            }
+            if let packedFactorsLaunch, let pf = plan.packedUpFactors {
+                if actKernel != nil, let activated {
+                    return packedFactorsLaunch([combined, plan.up.weight, pf, normed, activated])
+                }
+                return packedFactorsLaunch([combined, plan.up.weight, pf, normed])
             }
             if actKernel != nil, let activated {
                 return upmixLaunch([
