@@ -86,18 +86,15 @@ enum Qwen4ExpPairExperts {
     }
 
     private static func front(
-        _ launch: Launch, _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
-        _ logits: (MLXArray, MLXArray)
+        _ launch: Launch, _ banks: ExpertBanks, _ joined: MLXArray, _ logits: MLXArray
     ) -> [MLXArray]? {
-        guard first.shape == [1, 4, 2048], second.shape == [1, 4, 2048],
-            first.dtype == .bfloat16, second.dtype == .bfloat16,
-            logits.0.size == 4 * 256, logits.1.size == 4 * 256,
-            logits.0.dtype == .bfloat16, logits.1.dtype == .bfloat16
+        guard joined.shape == [1, 8, 2048], joined.dtype == .bfloat16,
+            logits.size == 8 * 256, logits.dtype == .bfloat16
         else { return nil }
         let weights = [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp]
-        var inputs = [first, second]
+        var inputs = [joined]
         for q in weights { inputs += [q.weight, q.scales, q.biases] }
-        inputs += [logits.0.reshaped(4, 256), logits.1.reshaped(4, 256)]
+        inputs += [logits.reshaped(8, 256)]
         let out = launch(inputs)
         return out.count == 5 ? out : nil
     }
@@ -113,15 +110,17 @@ enum Qwen4ExpPairExperts {
         return out.count == 2 ? (out[0], out[1]) : nil
     }
 
-    /// Each window's router launch, then one front and one tail over eight
-    /// rows. Nil: the block runs once a window.
+    /// One 8-row router launch, then one front and one tail over eight rows.
+    /// Nil: the block runs once a window.
     static func experts(
         _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
     ) -> (MLXArray, MLXArray)? {
         guard let found = current(), let banks = ExpertBanks(block),
-            let logitsA = Qwen4ExpRouterGEMV.apply(block.gate, first),
-            let logitsB = Qwen4ExpRouterGEMV.apply(block.gate, second),
-            let products = front(found.front, banks, first, second, (logitsA, logitsB))
+            first.shape == [1, 4, 2048], second.shape == [1, 4, 2048]
+        else { return nil }
+        let joined = concatenated([first, second], axis: 1)
+        guard let logits = Qwen4ExpRouterGEMV.apply(block.gate, joined),
+            let products = front(found.front, banks, joined, logits)
         else { return nil }
         return tail(found.tail, banks, products)
     }
@@ -186,8 +185,11 @@ enum Qwen4ExpPairExperts {
                 let key = MLXRandom.key(UInt64(0x5041_4500 + 8 * i + j))
                 let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
                 let (a, b) = (half(x, 0), half(x, 1))
-                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
-                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
+                guard let logits8 = Qwen4ExpRouterGEMV.apply(block.gate, x),
+                    let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b),
+                    try Qwen4ExpExpertFront.matches(
+                        [concatenated([la, lb], axis: 1)], [logits8])
                 else { return nil }
                 var routes = [(la, lb)]
                 if i == 0, j == 0 { routes += syntheticLogits() }
@@ -222,7 +224,9 @@ enum Qwen4ExpPairExperts {
         _ frontLaunch: Launch, _ tailLaunch: Launch, _ banks: ExpertBanks,
         _ a: MLXArray, _ b: MLXArray, _ logits: (MLXArray, MLXArray)
     ) throws -> Bool {
-        guard let joint = front(frontLaunch, banks, a, b, logits),
+        let joinedX = concatenated([a, b], axis: 1)
+        let joinedLogits = concatenated([logits.0.reshaped(4, 256), logits.1.reshaped(4, 256)], axis: 0)
+        guard let joint = front(frontLaunch, banks, joinedX, joinedLogits),
             let combined = tail(tailLaunch, banks, joint)
         else { return false }
         var fronts = [Qwen4ExpExpertFront.Output]()
