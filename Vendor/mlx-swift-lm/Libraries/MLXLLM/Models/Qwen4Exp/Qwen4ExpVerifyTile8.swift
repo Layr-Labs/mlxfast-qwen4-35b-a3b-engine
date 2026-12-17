@@ -726,22 +726,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     }
 
-    /// `kernel` reading rows `0 ..< TC / 2` from `x` and the others from `x2`.
-    private static let splitKernel: MLXFast.MLXFastKernel? = {
-        let row = "(x + t * K_SIZE + col)"
-        guard source.components(separatedBy: row).count == 2 else { return nil }
-        return laneSummed(
-            use: "v8", name: "qwen4_verify_q8_packed_load_split",
-            source: source.replacingOccurrences(
-                of: row, with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)"),
-            rows: "2",
-            store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
-            laneStore: """
-                if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-                """,
-            inputs: ["x", "x2"])
-    }()
-
     private static let readsFirstSource = source.replacingOccurrences(
         of: """
                   half4 lo[2], hi[2];
@@ -778,6 +762,23 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     b[r] = float(bs_raw[r]);
                   }
         """)
+
+    /// `kernel` reading rows `0 ..< TC / 2` from `x` and the others from `x2`.
+    private static let splitKernel: MLXFast.MLXFastKernel? = {
+        let row = "(x + t * K_SIZE + col)"
+        let base = readsFirstEnabled ? readsFirstSource : source
+        guard base.components(separatedBy: row).count == 2 else { return nil }
+        return laneSummed(
+            use: "v8", name: "qwen4_verify_q8_packed_load_split",
+            source: base.replacingOccurrences(
+                of: row, with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)"),
+            rows: "2",
+            store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
+            laneStore: """
+                if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+                """,
+            inputs: ["x", "x2"])
+    }()
 
     /// The launch with its `TC x rows` closing sums taken by
     /// `Qwen4ExpLaneSums` (`DARKBLOOM_QWEN4_LANE_SUMS`): lane i < TC x rows
