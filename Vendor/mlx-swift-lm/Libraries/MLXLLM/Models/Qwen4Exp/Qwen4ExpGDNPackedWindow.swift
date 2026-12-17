@@ -121,6 +121,37 @@ enum Qwen4ExpGDNPackedWindow {
         tape_gb += PREV_KEEP * HV * 2;
         """
 
+    /// The eight positions of two four-row windows in one launch: the second
+    /// window's recurrence continues from the first one's state in registers
+    /// instead of storing it, ending the launch and loading it again. The
+    /// first window's final state is still written (`state_mid`): it is
+    /// committed when the second window is dropped. The same operations in
+    /// the same order; compared with two four-row launches at load
+    /// (`Qwen4ExpGDNDeferred.pairSelfCheck`). nil where the text moved.
+    static func pairSource() -> String? {
+        var text = source(carry: false)
+        for (old, new) in [
+            ("S >= 2 && S <= 4", "S == 8"),
+            (
+                "const float g_v = tg_g[s];",
+                """
+                if (s == S / 2) {
+                  for (int r = 0; r < RPS; ++r) {
+                    const uint dv_idx = sg * RPS + uint(r);
+                    device float* o_state = state_mid + (hv * D + dv_idx) * D;
+                    \(Qwen4ExpGDNFusedStep.vecStateStore)
+                  }
+                }
+                const float g_v = tg_g[s];
+                """
+            ),
+        ] {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return laneSummed(text)
+    }
+
     static func source(carry: Bool) -> String {
         """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");
