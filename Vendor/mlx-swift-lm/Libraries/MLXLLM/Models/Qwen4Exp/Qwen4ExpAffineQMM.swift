@@ -283,7 +283,11 @@ enum Qwen4ExpAffineQMM: Sendable {
         let stock = Qwen4ExpAffineQMV.preCheckTiles(
             weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
             bits: quantized.bits, groupSize: quantized.groupSize)
+        if quantized.bits == 8 { Qwen4ExpVerifyTile8.probes?.add(quantized) }
         // The R=4 tile's kinds of the same bank (own log line; stock counts only).
+        if quantized.bits == 8, Qwen4ExpTileQMV.enabledInProcess {
+            Qwen4ExpPackedGDN.shared.prepare(quantized)
+        }
         if Qwen4ExpTileQMV.enabledInProcess {
             _ = Qwen4ExpTileR4.preCheck(
                 weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
@@ -338,10 +342,29 @@ enum Qwen4ExpAffineQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
+        // Only ordinary BF16 projections in a captured target window. The
+        // checked launch returns BF16, so nativeOutput would be the identity.
+        if tile == true, quantized.bits == 8, packedHead == nil,
+            multiToken == nil, multiTokenRows == nil, (2 ... 4).contains(tokens),
+            let window = Qwen4ExpVerifyTile8.window,
+            tokens < tokenFloor(bits: 8, environment: environment)
+        {
+            if let y = window.apply(quantized, x, environment: environment) { return y }
+            // QuantizedLinear.shape below requires a two-dimensional weight.
+            guard packedWeight.ndim == 2 else { return nil }
+        }
         let outputDim = quantized.shape.0
         if let packedHead, tile == true, Qwen4ExpTileQMV.enabledInProcess,
             tokens < tokenFloor(bits: quantized.bits, environment: environment),
             let y = packedHead.apply(quantized, x: xCompute, biases: affineBiases)
+        {
+            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+        }
+        if tile == true, quantized.bits == 8, tokens >= 2, tokens <= 4,
+            tokens < tokenFloor(bits: quantized.bits, environment: environment),
+            Qwen4ExpTileQMV.enabledInProcess,
+            let y = Qwen4ExpPackedGDN.shared.apply(
+                weight: packedWeight, scales: packedScales, biases: affineBiases, x: xCompute)
         {
             return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         }

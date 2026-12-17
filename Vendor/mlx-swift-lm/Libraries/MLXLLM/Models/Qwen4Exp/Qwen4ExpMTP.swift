@@ -869,6 +869,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             else { return false }
             return !roundCopyShort && roundCopy.count >= depth
         }
+        var roundAnchored = false
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
         /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
@@ -1006,6 +1007,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundCopy.removeAll(keepingCapacity: true)
             roundCopyShort = false
             singleRequestCopyDepth = nil
+            roundAnchored = false
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
@@ -1024,6 +1026,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundCopy.removeAll(keepingCapacity: false)
             roundCopyShort = false
             singleRequestCopyDepth = nil
+            roundAnchored = false
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: false)
             draftListIDs.removeAll(keepingCapacity: false)
@@ -2157,6 +2160,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return _mlx_array_is_available(&available, array.ctx) == 0 && available
     }
 
+    static let anchorCopy = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ANCHOR_COPY")
+
     private func headOutvotesShortCopy(_ state: RequestState, copyFirst: Int) -> Bool {
         guard Self.copyVersusHead, let prefold = state.prefold, prefold.keptRows != nil,
             let head = prefold.draft, let confidence = prefold.confidence,
@@ -2258,7 +2263,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                     state.roundCopy = []
                     state.roundCopyShort = false
                 }
-                if proposal.drafts.isEmpty { copy.noteRoundWithoutCopy() }
+                if proposal.drafts.isEmpty {
+                    if Self.anchorCopy, let prefold = state.prefold, prefold.keptRows != nil,
+                        let head = prefold.draft {
+                        state.roundCopy = copy.anchoredDrafts(
+                            limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens
+                        ) {
+                            guard Self.isAvailableNow(head) else { return nil }
+                            return head.item(Int32.self)
+                        }
+                        state.roundAnchored = !state.roundCopy.isEmpty
+                        state.roundCopyShort = state.roundAnchored
+                    }
+                    copy.noteRoundWithoutCopy()
+                }
             }
         } else if !isFirstStep, state.roundDraftSteps < state.roundCopy.count {
             // A copied draft: the head's chain is not needed this round.
@@ -3021,7 +3039,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 state.backlogHidden.append(committedTargetHidden)
             }
         }
-        if !state.roundCopy.isEmpty {
+        if state.roundAnchored {
+            state.contextCopy?.observeAnchor(accepted: committedDraftCount)
+        } else if !state.roundCopy.isEmpty {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }

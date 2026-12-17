@@ -717,6 +717,17 @@ final class Qwen4ExpGatedResidual: Module {
             useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
             injection.dtype == .bfloat16
         else { return false }
+        // A short, single-request row cannot fold or prefill. Match the
+        // same leading dimensions without building temporary shape arrays.
+        if Qwen4ExpHCFused.shortHost, hyper.ndim == 3 {
+            let (batch, tokens, _) = hyper.shape3
+            if batch == 1, (1 ... 4).contains(tokens) {
+                return branch.ndim == 3 && injection.ndim == 3
+                    && branch.shape3 == (1, tokens, hiddenSize)
+                    && injection.shape3 == (1, tokens, hcCount)
+                    && Qwen4ExpHyperConnectionCompile.isEnabled()
+            }
+        }
         let leading = Array(hyper.shape.dropLast())
         guard branch.shape == leading + [hiddenSize], injection.shape == leading + [hcCount]
         else { return false }
@@ -3014,6 +3025,7 @@ public class Qwen4ExpTextModel:
     /// Verify windows score on the multi-token head (`Qwen4ExpMultirowHead`).
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
+    private let verifyTile8 = Qwen4ExpVerifyTile8()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -3310,10 +3322,16 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
+        Qwen4ExpExpertTail.preCheck(model)
+        Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         preparePromptMoEChecks()
+        preparePackedExperts()
         prepareRouterGEMVSelfChecks()
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpExpertFront.prepare(model.layers)
+        }
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
     }
@@ -3398,15 +3416,23 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         let start = DispatchTime.now().uptimeNanoseconds
         var checked = 0
         var failed = 0
-        if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
-            let result = gdn.qwen4PreCheckTiles()
-            checked += result.checked
-            failed += result.failed
+        verifyTile8.prepare(configuration) {
+            if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
+                let result = gdn.qwen4PreCheckTiles()
+                checked += result.checked
+                failed += result.failed
+            }
+            if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn {
+                let result = attention.preCheckTiles()
+                checked += result.checked
+                failed += result.failed
+            }
         }
-        if let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn {
-            let result = attention.preCheckTiles()
-            checked += result.checked
-            failed += result.failed
+        // Only the representative GDN belongs to the verify-tile probe set.
+        if Qwen4ExpPackedGDN.enabled {
+            for gdn in model.layers.compactMap(\.linearAttn).dropFirst() {
+                _ = gdn.qwen4PreCheckTiles()
+            }
         }
         if CBv2Qwen4QSATile3.enabledInProcess && Qwen4ExpDenseIndexKeyOnly.isEnabled
             && Qwen4ExpQSAProjectionFold.isEnabled && Qwen4ExpTileQMV.qsaFoldEnabledInProcess
@@ -3877,9 +3903,11 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         _ tokens: MLXArray, caches: [KVCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
     ) -> (logits: MLXArray, lastHidden: MLXArray) {
-        hiddenCapture(
-            tokens, caches: caches, recurrentState: recurrentState,
-            positionIds: positionIds, captureRecurrentWindow: true)
+        verifyTile8.withWindow(tokens) {
+            hiddenCapture(
+                tokens, caches: caches, recurrentState: recurrentState,
+                positionIds: positionIds, captureRecurrentWindow: true)
+        }
     }
 
     /// Prefill chunk under Lightning MTP: the same arithmetic as

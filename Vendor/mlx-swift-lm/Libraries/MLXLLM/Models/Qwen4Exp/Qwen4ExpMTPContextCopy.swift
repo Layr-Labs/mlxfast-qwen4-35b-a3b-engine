@@ -108,7 +108,7 @@ final class Qwen4ExpMTPContextCopy {
     /// state gives the same proposal.
     func propose(limit: Int) -> [Int] {
         guard quiet == 0 else { return [] }
-        return proposal(limit: limit, enter: Self.enterMatch)
+        return proposal(limit: limit, enter: Self.enterMatch).drafts
     }
 
     /// A round's copied drafts from either source: the 12-token proposal
@@ -117,11 +117,10 @@ final class Qwen4ExpMTPContextCopy {
     /// `short` tells `observe` which source the round used. Pure.
     func proposeRound(limit: Int) -> (drafts: [Int], short: Bool) {
         guard quiet == 0 else { return ([], false) }
-        let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false) }
-        let short = proposal(limit: limit, enter: Self.shortEnterMatch)
-        return (short, !short.isEmpty)
+        // Both sources rank the same candidates. Classify the winner once.
+        let threshold = Self.shortEnterMatch > 0 && shortQuiet == 0
+            ? Self.shortEnterMatch : Self.enterMatch
+        return proposal(limit: limit, enter: threshold)
     }
 
     /// A round began with no copied drafts while the short source was
@@ -130,13 +129,13 @@ final class Qwen4ExpMTPContextCopy {
         if shortQuiet > 0 { shortQuiet -= 1 }
     }
 
-    private func proposal(limit: Int, enter: Int) -> [Int] {
+    private func proposal(limit: Int, enter: Int) -> (drafts: [Int], short: Bool) {
         guard limit >= Self.minimumCopy, tokens.count > enter else {
-            return []
+            return ([], false)
         }
         let tail = tokens.count - 1
         guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return [] }
+        else { return ([], false) }
         var bestEnd = -1
         var bestLength = 0
         var examined = 0
@@ -156,11 +155,61 @@ final class Qwen4ExpMTPContextCopy {
                 if length == Self.maximumMatch { break }
             }
         }
-        guard bestLength >= enter else { return [] }
+        guard bestLength >= enter else { return ([], false) }
         let first = bestEnd + 1
-        let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return [] }
-        return tokens[first ..< last].map(Int.init)
+        let short = bestLength < Self.enterMatch
+        let available = tokens.count - first
+        // Overlapping matches establish a period. For bounded draft windows,
+        // repeat the committed suffix only after at least three full cycles.
+        // The target still verifies each token, including the wraparound.
+        if limit <= 5, available < limit, bestLength >= 3 * available {
+            return ((0 ..< limit).map { Int(tokens[first + $0 % available]) }, short)
+        }
+        guard available >= Self.minimumCopy else { return ([], false) }
+        return (tokens[first...].prefix(limit).map(Int.init), short)
+    }
+
+    // A ready first draft can disambiguate shorter suffixes. Require four
+    // committed tokens plus the head, and unanimous continuations at the
+    // longest matching length. Never add speculative tokens to the index.
+    private var anchorQuiet = 0
+
+    func observeAnchor(accepted: Int) {
+        if accepted < 2 { anchorQuiet = Self.shortQuietRounds }
+    }
+
+    func anchoredDrafts(limit: Int, readyHead: () -> Int32?) -> [Int] {
+        guard quiet == 0, shortQuiet == 0, Self.shortEnterMatch > 0,
+            (2...5).contains(limit), tokens.count >= 4 + limit else { return [] }
+        if anchorQuiet > 0 {
+            anchorQuiet -= 1
+            return []
+        }
+        let n = tokens.count
+        guard let ends = index[Self.key(tokens[n-3], tokens[n-2], tokens[n-1])],
+            ends.count > 1, let head = readyHead() else { return [] }
+        var best = 3
+        var start = 0
+        var ambiguous = false
+        for raw in ends.dropLast().reversed().prefix(Self.candidates) {
+            let next = Int(raw) + 1
+            guard next >= 4, next + limit <= n, tokens[next] == head else { continue }
+            var length = 3
+            while length < min(next, Self.maximumMatch),
+                tokens[next-length-1] == tokens[n-length-1] {
+                length += 1
+            }
+            if length > best {
+                best = length
+                start = next
+                ambiguous = false
+            } else if length == best, best >= 4,
+                !tokens[next..<(next+limit)].elementsEqual(tokens[start..<(start+limit)]) {
+                ambiguous = true
+            }
+        }
+        guard best >= 4, !ambiguous else { return [] }
+        return tokens[start..<(start+limit)].map(Int.init)
     }
 
     /// A proposal was skipped because proposals are paused.
