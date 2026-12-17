@@ -3771,6 +3771,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         requestState: any CBv2MTPRequestState,
         depth: Int
     ) -> [Int]? {
+        predictCopyVerifyWindow(requestState: requestState, depth: depth, ahead: 1)
+    }
+
+    package func predictCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int,
+        ahead: Int
+    ) -> [Int]? {
         guard !Self.forceDoubleForward,
             let state = requestState as? RequestState,
             !state.isReleased, state.roundInFlight,
@@ -3780,7 +3788,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copyPrefixMissCooldown == 0,
             let copy = state.contextCopy
         else { return nil }
-        return copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth)
+        return copy.predictNextLongCopyWindow(
+            currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }
 
     package func roundCopiedHostDrafts(

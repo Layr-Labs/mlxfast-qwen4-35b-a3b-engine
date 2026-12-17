@@ -164,6 +164,13 @@ extension Qwen4ExpExpertFront {
             outputShapes: shapes, outputDTypes: types)
     }
 
+    /// The joint front routes with `scalarLaneRoute` (gunjoh001 `27e16b69`), as
+    /// the one-group front of single windows does. The bit comparison at load
+    /// decides as before. `DARKBLOOM_QWEN4_PAIR_SCALAR_ROUTE=0` keeps
+    /// `lanesRouteSource`.
+    private static let pairScalarRoute =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PAIR_SCALAR_ROUTE")
+
     /// The one-group front over two windows of four rows: eight rows side by
     /// side in the same bands, so that the readers of one expert run beside
     /// each other across both windows. Only the row's input and logits pointers
@@ -173,11 +180,12 @@ extension Qwen4ExpExpertFront {
         let row = "const device T* x_row = x + int(b_idx) * K_SIZE;"
         let select = "const device T* in = logits + size_t(b_idx) * 256;"
         let baseSrc = oneGroupKernelSpec.source
+        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
         guard lanesEnabled, bandFolded, oneGroup,
             baseSrc.components(separatedBy: row).count == 2,
-            lanesRouteSource.components(separatedBy: select).count == 2
+            routeSource.components(separatedBy: select).count == 2
         else { return nil }
-        let route = lanesRouteSource.replacingOccurrences(
+        let route = routeSource.replacingOccurrences(
             of: select,
             with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
         let text = baseSrc

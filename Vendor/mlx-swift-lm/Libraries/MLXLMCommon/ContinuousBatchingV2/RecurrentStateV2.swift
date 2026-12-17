@@ -775,6 +775,25 @@ public final class CBv2RecurrentStateEvaluation {
         return true
     }
 
+    /// An empty detached evaluation over `indices`, seeded layer by layer with
+    /// `seedFromDetached` (windows two and three ahead of the one in flight).
+    package static func detachedChain(_ indices: [Int]) -> CBv2RecurrentStateEvaluation? {
+        guard !indices.isEmpty else { return nil }
+        return CBv2RecurrentStateEvaluation(detachedInput: [:], requiredLayers: Set(indices))
+    }
+
+    /// `seedAdjacent` from a detached window's own staged full-acceptance
+    /// state: the same objects, so the next step's identity check holds.
+    package func seedFromDetached(_ index: Int, from source: CBv2RecurrentStateEvaluation) -> Bool {
+        guard isDetached, !evaluated, !finalized, input[index] == nil,
+            source !== self, source.isDetached, requiredLayers.contains(index),
+            let stage = source.stagedPrefixReplay[index],
+            stage.positions == 4, let conv = stage.finalState.conv, let ssm = stage.finalState.ssm
+        else { return false }
+        input[index] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        return true
+    }
+
     /// Collect the exact arrays that must be asynchronously evaluated for a
     /// detached speculative prefix over `layerIndices`. Returns `nil` unless
     /// every layer in `layerIndices` staged a compact prefix replay.

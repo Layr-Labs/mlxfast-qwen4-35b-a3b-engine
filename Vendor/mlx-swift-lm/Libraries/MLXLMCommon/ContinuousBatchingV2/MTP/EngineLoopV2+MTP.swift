@@ -185,6 +185,11 @@ extension EngineLoopV2 {
             {
                 pendingMTPCopyPrefix = prefix
             }
+            // The round that adopted a paired window hands on the lead behind it.
+            if let lead = adjacent.adoptedLead, graph.verify != nil, pendingMTPCopyPrefix == nil {
+                pendingMTPCopyPrefix = lead
+            }
+            adjacent.adoptedLead = nil
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
             // host reads the acceptance back. The head state owns its arrays.
@@ -234,6 +239,9 @@ extension EngineLoopV2 {
             // is the same window, so nothing further ahead is started.
             let pairTail = adjacent.tail
             adjacent.tail = nil
+            // What the pair lead below waits for: this round's result, or the
+            // paired window's last layer where that runs in the same gap.
+            var leadAfter = graph.verify?.targetTokens
             if let pairTail, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                 !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
@@ -256,8 +264,56 @@ extension EngineLoopV2 {
                     }
                     _ = try? nativeWorkSubmitted()
                     pendingMTPCopyPrefix = built.prefix
+                    leadAfter = built.roots.first ?? leadAfter
                 } catch {
                     // Not adopted: the next round runs the whole window itself.
+                }
+            }
+            // Pair lead (ArthurOstapenko, 948da374 and 2e3b1fe9): the first
+            // recurrent layers of the two copied windows after the paired one, for
+            // the pass after next, which then starts behind them with both
+            // windows. They read the paired window's states only, write no K/V,
+            // and never run a last layer or a head. The next round needs the
+            // paired window's layer 38 first, so the lead waits for it here.
+            let pairLeadLayers =
+                (mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0
+            if pairLeadLayers > 0, adjacent.started, let source = pendingMTPCopyPrefix,
+                source.isAdjacent, let leadAfter,
+                let prediction = adjacent.prediction, source.requestID == prediction.id,
+                let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
+                verify.rows[0].id == prediction.id,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = verify.rows[0].assistantState,
+                let record = scheduler.record(for: prediction.id),
+                // This round's four tokens, the paired window's and the lead's eight.
+                record.generatedTokenCount + 16 <= record.request.maxTokens,
+                let first = predictor.predictCopyVerifyWindow(
+                    requestState: assistantState, depth: 3, ahead: 2),
+                let second = predictor.predictCopyVerifyWindow(
+                    requestState: assistantState, depth: 3, ahead: 3),
+                first.count == 4, second.count == 4,
+                !(source.expectedTokens + first + second).contains(where: {
+                    record.request.stopTokens.contains($0)
+                }),
+                (try? requireNativeWork()) != nil,
+                let lead = targetProvider.cbv2BuildMTPPairLead(
+                    requestID: prediction.id, first: first, second: second, source: source,
+                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
+                    after: leadAfter)
+            {
+                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(lead.evaluationRoots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    source.pairLead = lead
+                } catch {
+                    // Not handed on: the pass after next starts at layer 0.
                 }
             }
             // If the next round is expected to pair, start only its first
@@ -265,7 +321,9 @@ extension EngineLoopV2 {
             // started in a round that computed a paired window itself, so at most
             // one window is ever ahead of the one being verified.
             let pairFill: Int? = {
-                guard !adjacent.started, CBv2MTPCopyPrefixScope.pairFillLayers > 0,
+                // The pair lead takes the filler's place.
+                guard pairLeadLayers == 0,
+                    !adjacent.started, CBv2MTPCopyPrefixScope.pairFillLayers > 0,
                     let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                     let state = verify.rows[0].assistantState,
                     let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
