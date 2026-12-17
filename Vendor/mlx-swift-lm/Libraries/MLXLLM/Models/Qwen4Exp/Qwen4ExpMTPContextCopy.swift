@@ -125,6 +125,14 @@ final class Qwen4ExpMTPContextCopy {
     /// Needs `resumeEnabled`. Read once.
     nonisolated(unsafe) static var generalResumeEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME")
+    /// Faster post-break resume (`DARKBLOOM_QWEN4_MTP_COPY_FAST_RESUME`, on by default):
+    /// lowers confirmation tiers after a verified >=28-token verbatim copy from 4/6/7
+    /// to 3/4/5 (cutting 1-2 single-window rounds before pairing + deep lead) and adds
+    /// a forward-deletion realign fallback (+9..+48 source tokens, head prob >= 0.7).
+    nonisolated(unsafe) static var fastResumeEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_FAST_RESUME")
+    static let forwardRealignWindow = 48
+    static let forwardRealignConfidence: Float = 0.7
     /// Maximum non-matching target tokens between a verified `>= resumeMinimum`
     /// verbatim copy and the resumed match (`generalResumeEnabled`).
     static let generalResumeMaxTargetGap = 12
@@ -236,13 +244,13 @@ final class Qwen4ExpMTPContextCopy {
             Self.generalResumeTightSourceRange.contains(sourceGap)
         {
             tier = 0
-            confirm = 4
+            confirm = Self.fastResumeEnabled ? 3 : 4
         } else if Self.generalResumeLocalSourceRange.contains(sourceGap) {
             tier = 1
-            confirm = 6
+            confirm = Self.fastResumeEnabled ? 4 : 6
         } else {
             tier = 2
-            confirm = 7
+            confirm = Self.fastResumeEnabled ? 5 : 7
         }
         let cand = Resume(start: runStartTarget, delta: delta, confirm: confirm, carry: a.length)
         return (cand, (tier, -rawLength, abs(sourceGap)))
@@ -289,9 +297,9 @@ final class Qwen4ExpMTPContextCopy {
             if targetGap >= 0, targetGap <= Self.generalResumeTightTargetGap,
                 Self.generalResumeTightSourceRange.contains(sourceGap)
             {
-                confirm = max(4, drafts + back)
+                confirm = max(Self.fastResumeEnabled ? 3 : 4, drafts + back)
             } else {
-                confirm = 6
+                confirm = Self.fastResumeEnabled ? 4 : 6
             }
         }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
@@ -481,6 +489,47 @@ final class Qwen4ExpMTPContextCopy {
                 bestStart = q
                 bestKey = key
                 bestBack = back
+            }
+        }
+        // Forward-deletion fallback (+9..+48 source tokens) after a verified
+        // >=28-token verbatim copy when the +/-8 window missed. Requires high
+        // head confidence (>= 0.7) and either >=1 matched post-break token
+        // (since >= 1) or a unique occurrence in the forward window (since == 0).
+        if bestStart < 0, Self.fastResumeEnabled, hit.length >= Self.resumeMinimum,
+            head.probability >= Self.forwardRealignConfidence
+        {
+            let fwdLow = high + 1
+            let fwdHigh = min(tokens.count - 2, nominal + Self.forwardRealignWindow, tail - 1)
+            if fwdLow <= fwdHigh {
+                if hit.since >= 1 {
+                    for q in fwdLow ... fwdHigh where tokens[q] == headToken {
+                        var back = 0
+                        while back < hit.since && q - 1 - back >= 0
+                            && tokens[tail - back] == tokens[q - 1 - back]
+                        {
+                            back += 1
+                        }
+                        guard back >= 1 else { continue }
+                        let key = (-back, 0, q - nominal)
+                        if bestStart < 0 || key < bestKey {
+                            bestStart = q
+                            bestKey = key
+                            bestBack = back
+                        }
+                    }
+                } else {
+                    var uniquePos = -1
+                    var hitsCount = 0
+                    for q in fwdLow ... fwdHigh where tokens[q] == headToken {
+                        hitsCount += 1
+                        if hitsCount > 1 { break }
+                        uniquePos = q
+                    }
+                    if hitsCount == 1 {
+                        bestStart = uniquePos
+                        bestBack = 0
+                    }
+                }
             }
         }
         guard bestStart >= 0 else { return [] }

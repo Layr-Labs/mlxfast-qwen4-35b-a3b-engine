@@ -45,11 +45,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// Survivor tiles (of 62,020) above which a round counts as wasted. The
     /// 3-bit scan reads less, so it can afford more of them.
     static let busyTiles = bits == 3 ? 12_000 : 9_000
-    /// Upper bits: 4 (default) or 3.
+    /// Upper bits: 4 (default) or 3 (legacy V1 3+3 split).
     static let bits: Int =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_BITS"]?
         .trimmingCharacters(in: .whitespacesAndNewlines) == "3" ? 3 : 4
-    /// V3 4-bit path: drops the 127 MB lower plane (exact rescue reads the
+    /// V3 upper-only path: drops the lower plane (exact rescue reads the
     /// checkpoint directly), pre-scales half2 factors, uses 8-block Cauchy-Schwarz
     /// bounds, qwen4_lane_sum reductions, and fuses part_best (seeded by val_hat)
     /// into scan. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_V3=0`.
@@ -59,6 +59,26 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// Register-lean activation streaming inside `scanV3Source` for `TC > 4`:
+    /// avoids caching `a[8], b[8], sums[8]` in registers (~104 -> ~53 regs)
+    /// while keeping full FP32 dot and 0x1p-11f bounds. Kill:
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_SCAN8_STREAM=0`.
+    static let scan8StreamEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PLANE_HEAD_SCAN8_STREAM")
+    /// Two-input `termsV3PairKernel` (`["xA", "xB"]`) for `rows == 8` to skip
+    /// `concatenated([mixed, mixedB], axis: 1)`. Kill:
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_PAIR_NO_CONCAT=0`.
+    static let pairNoConcatEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PLANE_HEAD_PAIR_NO_CONCAT")
+    /// Enable K2 (`seedV3WideKernel` 1024-thread + `rescueV3SplitKernel` 4-SG)
+    /// on `rows == 8` (still bit-compared at load). Kill:
+    /// `DARKBLOOM_QWEN4_K2_PAIR=0`.
+    static let k2PairEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_K2_PAIR")
+    /// Draft-token exact seeding inside `seedV3Source`: evaluates the verify
+    /// draft token's tile alongside the `val_hat`-winning tile so `seeds[t]`
+    /// starts at the exact winning logit on accepted rows. Kill:
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_DRAFT_SEED=0`.
+    static let draftSeedEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_DRAFT_SEED")
     /// Tiles one SIMD group of the 3-bit rescue looks at, far apart in the
     /// vocabulary because survivors come in clusters.
     static let rescueSpan3 = 16
@@ -72,15 +92,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     private struct Route {
         let terms: MLXFast.MLXFastKernel.Launch
+        let termsPair: MLXFast.MLXFastKernel.Launch?
         let scan: MLXFast.MLXFastKernel.Launch
         let top: MLXFast.MLXFastKernel.Launch?
         let seeds: MLXFast.MLXFastKernel.Launch
         let rescue: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
+        let noDrafts: MLXArray?
 
-        /// `[tokens, flags, state]`, or empty when a launch is unavailable.
-        func run(_ x: MLXArray, _ planes: MLXArray, _ sources: [MLXArray]) -> [MLXArray] {
-            let prepared = terms([x])
+        private func runPrepared(
+            _ prepared: [MLXArray], _ planes: MLXArray, _ sources: [MLXArray], drafts: MLXArray?
+        ) -> [MLXArray] {
             if let top {
                 guard prepared.count == 2,
                     case let scanned = scan([prepared[0], prepared[1], planes]),
@@ -93,13 +115,34 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 return out.count == 2 ? [out[0], out[1], state] : []
             }
             guard prepared.count == 4, sources.count == 3,
+                let draftArg = drafts ?? noDrafts,
                 case let scanned = scan([prepared[1], prepared[2], prepared[3], planes]),
                 scanned.count == 2,
-                let bar = seeds([prepared[0], scanned[1], sources[0], sources[1], sources[2]]).first,
+                let bar = seeds([
+                    prepared[0], scanned[1], sources[0], sources[1], sources[2], draftArg,
+                ]).first,
                 let state = rescue([prepared[0], scanned[0], bar, sources[0], sources[1], sources[2]]).first
             else { return [] }
             let out = merge([state])
             return out.count == 2 ? [out[0], out[1], state] : []
+        }
+
+        /// `[tokens, flags, state]`, or empty when a launch is unavailable.
+        func run(
+            _ x: MLXArray, _ planes: MLXArray, _ sources: [MLXArray], drafts: MLXArray? = nil
+        ) -> [MLXArray] {
+            runPrepared(terms([x]), planes, sources, drafts: drafts)
+        }
+
+        /// Two-input pair run `[xA, xB]` (`[1, 4, 2048]` each) without `concatenated`.
+        func runPair(
+            _ xA: MLXArray, _ xB: MLXArray, _ planes: MLXArray, _ sources: [MLXArray],
+            drafts: MLXArray? = nil
+        ) -> [MLXArray] {
+            if let termsPair {
+                return runPrepared(termsPair([xA, xB]), planes, sources, drafts: drafts)
+            }
+            return run(concatenated([xA, xB], axis: 1), planes, sources, drafts: drafts)
         }
     }
 
@@ -131,10 +174,19 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return ids
     }
 
+    func supportsWidth(_ width: Int) -> Bool {
+        lock.withLock { checked?.routes[width] != nil }
+    }
+
+    func headIdentities(_ linear: Linear?) -> [UInt]? {
+        guard let head = linear as? QuantizedLinear, let biases = head.biases else { return nil }
+        return Self.identities([head.weight, head.scales, biases])
+    }
+
     /// Greedy tokens and non-finite flags (`[W]` int32 each) of a verify
     /// window `x [1, W, 2048]`: the values of `CBv2ParallelArgMax.pick` on the full head's logits below
     /// `limit`. nil where the full head must run.
-    func pick(_ linear: Linear?, x: MLXArray, limit: Int)
+    func pick(_ linear: Linear?, x: MLXArray, limit: Int, drafts: MLXArray? = nil)
         -> (tokens: MLXArray, nonFinite: MLXArray)?
     {
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
@@ -144,9 +196,42 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             Self.identities([head.weight, head.scales, biases]) == bank.identities,
             admitted()
         else { return nil }
-        let out = route.run(x, bank.planes, bank.sources)
+        let useDrafts: MLXArray? =
+            Self.draftSeedEnabled
+            ? drafts.flatMap { d -> MLXArray? in
+                guard d.dtype == .int32 else { return nil }
+                if d.ndim == 1 && d.dim(0) == x.dim(1) { return d }
+                if d.ndim == 2 && d.dim(0) == 1 && d.dim(1) == x.dim(1) {
+                    return d.reshaped([x.dim(1)])
+                }
+                return nil
+            } : nil
+        let out = route.run(x, bank.planes, bank.sources, drafts: useDrafts)
         guard out.count == 3 else { return nil }
         lock.withLock { last = (out[2], x.dim(1)) }
+        return (out[0], out[1])
+    }
+
+    /// Two-window pair pick (`xA`, `xB` each `[1, 4, 2048]` bfloat16) using
+    /// `termsV3PairKernel` directly without `concatenated([xA, xB], axis: 1)`.
+    func pickPair(
+        _ linear: Linear?, xA: MLXArray, xB: MLXArray, limit: Int, drafts: MLXArray? = nil
+    ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
+        guard let head = linear as? QuantizedLinear, let biases = head.biases,
+            xA.ndim == 3, xA.dim(0) == 1, xA.dim(1) == 4, xA.dim(2) == 2048, xA.dtype == .bfloat16,
+            xB.ndim == 3, xB.dim(0) == 1, xB.dim(1) == 4, xB.dim(2) == 2048, xB.dtype == .bfloat16,
+            let bank = lock.withLock({ checked }), bank.limit == limit,
+            let route = bank.routes[8], bank.stream == .default,
+            Self.identities([head.weight, head.scales, biases]) == bank.identities,
+            admitted()
+        else { return nil }
+        let useDrafts: MLXArray? =
+            Self.draftSeedEnabled
+            ? drafts.flatMap { $0.ndim == 1 && $0.dim(0) == 8 && $0.dtype == .int32 ? $0 : nil }
+            : nil
+        let out = route.runPair(xA, xB, bank.planes, bank.sources, drafts: useDrafts)
+        guard out.count == 3 else { return nil }
+        lock.withLock { last = (out[2], 8) }
         return (out[0], out[1])
     }
 
@@ -160,7 +245,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 if _mlx_array_is_available(&ready, state.ctx) == 0, ready {
                     last = nil
                     let count = Int(state.asArray(UInt32.self)[5 * rows])
-                    busy = count > Self.busyTiles ? busy + 1 : 0
+                    let cap = rows > 4 ? Self.busyTiles * 2 : Self.busyTiles
+                    busy = count > cap ? busy + 1 : 0
                     if Self.logRounds {
                         FileHandle.standardError.write(
                             Data("[qwen4-plane-head] rows=\(rows) survivor tiles=\(count)\n".utf8))
@@ -214,7 +300,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             try checkedEval(planes)
 
             var routes: [Int: Route] = [:]
-            for rows in 2 ... 4 {
+            let widths = (v3 && Qwen4ExpCopyPrefix.pairHeadEnabled) ? [2, 3, 4, 8] : [2, 3, 4]
+            for rows in widths {
                 var route = split
                     ? Self.route3(rows: rows, limit: limit)
                     : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
@@ -222,15 +309,26 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 // K2: the new seed / rescue launches against today's V3 route,
                 // every output (tokens, flags, the whole scan state) bit for bit
-                // on every probe; any difference keeps today's route. Two and three
-                // rows only: at four rows (copied text) the base's form was faster.
-                if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
+                // on every probe; any difference keeps today's route. Enabled for
+                // rows < 4 always, and for rows == 8 when k2PairEnabled.
+                let tryK2 = v3 && (Self.k2SeedWide || Self.k2RescueSplit)
+                    && (rows < 4 || (Self.k2PairEnabled && rows == 8))
+                if tryK2 {
                     let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
                     try error.check()
                     var same = true
                     for x in probes {
-                        let a = route.run(x, planes, sources)
-                        let b = k2.run(x, planes, sources)
+                        let a: [MLXArray]
+                        let b: [MLXArray]
+                        if rows == 8 && route.termsPair != nil {
+                            let xa = contiguous(x[0..., 0 ..< 4, 0...])
+                            let xb = contiguous(x[0..., 4 ..< 8, 0...])
+                            a = route.runPair(xa, xb, planes, sources)
+                            b = k2.runPair(xa, xb, planes, sources)
+                        } else {
+                            a = route.run(x, planes, sources)
+                            b = k2.run(x, planes, sources)
+                        }
                         guard a.count == 3, b.count == 3 else {
                             same = false
                             break
@@ -250,24 +348,93 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     if same { route = k2 }
                 }
                 var same = true
-                for x in probes {
-                    let out = route.run(x, planes, sources)
-                    guard out.count == 3,
-                        let reference = CBv2ParallelArgMax.pick(
-                            full(x).reshaped([rows, Self.n]), validVocab: limit)
-                    else {
-                        same = false
-                        break
+                for (probeIdx, x) in probes.enumerated() {
+                    let reference: (tokens: MLXArray, nonFinite: MLXArray)
+                    let xaPair: MLXArray?
+                    let xbPair: MLXArray?
+                    if rows == 8 {
+                        let xa = contiguous(x[0..., 0 ..< 4, 0...])
+                        let xb = contiguous(x[0..., 4 ..< 8, 0...])
+                        xaPair = xa
+                        xbPair = xb
+                        guard
+                            let ra = CBv2ParallelArgMax.pick(
+                                full(xa).reshaped([4, Self.n]), validVocab: limit),
+                            let rb = CBv2ParallelArgMax.pick(
+                                full(xb).reshaped([4, Self.n]), validVocab: limit)
+                        else {
+                            same = false
+                            break
+                        }
+                        reference = (
+                            concatenated([ra.tokens, rb.tokens], axis: 0),
+                            concatenated([ra.nonFinite, rb.nonFinite], axis: 0)
+                        )
+                    } else {
+                        xaPair = nil
+                        xbPair = nil
+                        guard
+                            let r = CBv2ParallelArgMax.pick(
+                                full(x).reshaped([rows, Self.n]), validVocab: limit)
+                        else {
+                            same = false
+                            break
+                        }
+                        reference = r
                     }
-                    // A flagged position commits nothing, so its token is not read.
-                    let flags = all(out[1] .== reference.nonFinite)
-                    let tokens = all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0))
-                    try error.check()
-                    try checkedEval(flags, tokens)
-                    guard flags.item(Bool.self), tokens.item(Bool.self) else {
-                        same = false
-                        break
+                    // Check without draft seeds, and with mixed right/wrong/OOB draft seeds on v3.
+                    var draftCases: [MLXArray?] = [nil]
+                    if v3 && Self.draftSeedEnabled && (probeIdx < 12 || probeIdx >= probes.count - 6) {
+                        try checkedEval(reference.tokens)
+                        let refIds = reference.tokens.asArray(Int32.self)
+                        if rows == 8 {
+                            let mixed = (0 ..< rows).map { r -> Int32 in
+                                switch (probeIdx + r) % 5 {
+                                case 0: return refIds[r]
+                                case 1: return Int32((Int(refIds[r]) + 37) % limit)
+                                case 2: return -1
+                                case 3: return Int32(limit)
+                                default: return Int32((Int(refIds[r]) + 1) % limit)
+                                }
+                            }
+                            draftCases.append(MLXArray(mixed))
+                        } else {
+                            // DRAFT_SHIFT == 1: element r+1 seeds position r.
+                            var shifted = [Int32](repeating: -1, count: rows)
+                            for r in 0 ..< (rows - 1) {
+                                switch (probeIdx + r) % 5 {
+                                case 0: shifted[r + 1] = refIds[r]
+                                case 1: shifted[r + 1] = Int32((Int(refIds[r]) + 37) % limit)
+                                case 2: shifted[r + 1] = -1
+                                case 3: shifted[r + 1] = Int32(limit)
+                                default: shifted[r + 1] = Int32((Int(refIds[r]) + 1) % limit)
+                                }
+                            }
+                            draftCases.append(MLXArray(shifted))
+                        }
                     }
+                    for draftCase in draftCases {
+                        let out: [MLXArray]
+                        if let xa = xaPair, let xb = xbPair, route.termsPair != nil {
+                            out = route.runPair(xa, xb, planes, sources, drafts: draftCase)
+                        } else {
+                            out = route.run(x, planes, sources, drafts: draftCase)
+                        }
+                        guard out.count == 3 else {
+                            same = false
+                            break
+                        }
+                        // A flagged position commits nothing, so its token is not read.
+                        let flags = all(out[1] .== reference.nonFinite)
+                        let tokens = all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0))
+                        try error.check()
+                        try checkedEval(flags, tokens)
+                        guard flags.item(Bool.self), tokens.item(Bool.self) else {
+                            same = false
+                            break
+                        }
+                    }
+                    if !same { break }
                 }
                 guard same else { continue }
                 // The first three probes have a clear winner, as accepted text does.
@@ -278,7 +445,28 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     label, outputs: 2
                 ) { alternative, i in
                     let x = probes[i]
-                    if alternative { return Array(route.run(x, planes, sources).prefix(2)) }
+                    if alternative {
+                        if rows == 8 && route.termsPair != nil {
+                            let xa = contiguous(x[0..., 0 ..< 4, 0...])
+                            let xb = contiguous(x[0..., 4 ..< 8, 0...])
+                            return Array(route.runPair(xa, xb, planes, sources).prefix(2))
+                        }
+                        return Array(route.run(x, planes, sources).prefix(2))
+                    }
+                    if rows == 8 {
+                        let xa = contiguous(x[0..., 0 ..< 4, 0...])
+                        let xb = contiguous(x[0..., 4 ..< 8, 0...])
+                        guard
+                            let ra = CBv2ParallelArgMax.pick(
+                                full(xa).reshaped([4, Self.n]), validVocab: limit),
+                            let rb = CBv2ParallelArgMax.pick(
+                                full(xb).reshaped([4, Self.n]), validVocab: limit)
+                        else { return [] }
+                        return [
+                            concatenated([ra.tokens, rb.tokens], axis: 0),
+                            concatenated([ra.nonFinite, rb.nonFinite], axis: 0),
+                        ]
+                    }
                     guard let picked = CBv2ParallelArgMax.pick(
                         full(x).reshaped([rows, Self.n]), validVocab: limit)
                     else { return [] }
@@ -298,7 +486,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             busy = 0
             pause = 0
         }
-        let tag = Self.bits == 3 ? "3 upper bits, " : (Self.v3Enabled ? "v3 4-bit, " : "")
+        let tag = Self.bits == 3
+            ? "3 upper bits, "
+            : (Self.v3Enabled
+                ? "v3 4-bit (stream8=\(Self.scan8StreamEnabled ? 1 : 0) pairNoCat=\(Self.pairNoConcatEnabled ? 1 : 0) k2Pair=\(Self.k2PairEnabled ? 1 : 0)), "
+                : "")
         FileHandle.standardError.write(
             Data("[qwen4-plane-head] \(tag)selected widths \(bank?.routes.keys.sorted() ?? [])\n".utf8))
     }
@@ -312,6 +504,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 template: [("T", DType.bfloat16)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows]], outputDTypes: [.float32, .float32]),
+            termsPair: nil,
             scan: scanKernel.prepare(
                 template: shape, grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
                 outputShapes: [[(limit + 7) / 8 * 2, rows]], outputDTypes: [.uint16]),
@@ -327,7 +520,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
                 grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
-                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            noDrafts: nil)
     }
 
     /// `k2`: the K2 forms where their switch is on and their text was found.
@@ -335,22 +529,38 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let partCount = (limit + 15) / 16
         let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
         let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
-        let shape: [(String, any KernelTemplateArg)] = [
+        let scanShape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
+            ("STREAM8", scan8StreamEnabled ? 1 : 0),
         ]
+        let seedShape: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
+            ("DRAFT_SHIFT", rows == 8 ? 0 : 1),
+        ]
+        let noDrafts = MLXArray([Int32](repeating: -1, count: rows))
+        eval(noDrafts)
+        let termsPairLaunch: MLXFast.MLXFastKernel.Launch? =
+            (rows == 8 && pairNoConcatEnabled)
+            ? termsV3PairKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (256, 8, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[8, 8, 288], [8, 8, 256], [8, 8, 32], [8, 16]],
+                outputDTypes: [.float32, .float16, .float32, .float32])
+            : nil
         return Route(
             terms: termsV3Kernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows, 8, 256], [rows, 8, 32], [rows, 16]],
                 outputDTypes: [.float32, .float16, .float32, .float32]),
+            termsPair: termsPairLaunch,
             scan: scanV3Kernel.prepare(
-                template: shape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
+                template: scanShape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
             top: nil,
             seeds: (seedWide ?? seedV3Kernel).prepare(
-                template: shape,
+                template: seedShape,
                 grid: (seedWide == nil ? 256 : 1024, 1, rows),
                 threadGroup: (seedWide == nil ? 256 : 1024, 1, 1),
                 outputShapes: [[rows]], outputDTypes: [.uint32]),
@@ -362,7 +572,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
                 grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
-                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            noDrafts: noDrafts)
     }
 
     private static func route3(rows: Int, limit: Int) -> Route {
@@ -375,6 +586,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 template: [("T", DType.bfloat16), ("TC", rows)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[2, rows, 8, 288], [rows]], outputDTypes: [.float32, .float32]),
+            termsPair: nil,
             scan: scanKernel3.prepare(
                 template: shape, grid: (32, 2, (limit + 7) / 8), threadGroup: (32, 2, 1),
                 outputShapes: [[(limit + 7) / 8 * 2, rows], [(limit + 7) / 8 * 2, rows]],
@@ -392,7 +604,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
                 grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
-                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            noDrafts: nil)
     }
 
     /// Synthetic windows: clear winners, near ties between two real rows,
@@ -419,7 +632,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         var out: [MLXArray] = []
         func add(_ x: MLXArray) { out.append(window(x)) }
-        for i in 0 ..< 48 {
+        let clearCount = rows == 8 ? 8 : 48
+        let tieCount = rows == 8 ? 8 : 48
+        let noiseCount = rows == 8 ? 2 : 4
+        for i in 0 ..< clearCount {
             let a = (0 ..< rows).map { (i * 7_919 + $0 * 60_013 + 11) % limit }
             // The timed probes should leave about as many tiles as real text.
             let cosine =
@@ -428,17 +644,18 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let scale = [Float(60), 100, 20, 300][i % 4]
             add((vectors(a) * cosine + noise(i) * (1 - cosine * cosine).squareRoot()) * scale)
         }
-        for i in 0 ..< 48 {
+        for i in 0 ..< tieCount {
             // Near ties, half of them between neighbours in one tile.
             let a = (0 ..< rows).map { (i * 5_003 + $0 * 41_011 + 3) % (limit - 8) }
             let b = a.map { i % 2 == 0 ? $0 + 1 : ($0 * 31 + 17) % limit }
             add((vectors(a) + vectors(b) + noise(1_000 + i) * 0.05) * 50)
         }
-        for i in 0 ..< 4 { add(noise(2_000 + i) * 80) }
+        for i in 0 ..< noiseCount { add(noise(2_000 + i) * 80) }
         add(MLXArray.zeros([rows, 2048]))
         for bad in [Float.nan, .infinity, 1e30] {
             var values = [Float](repeating: 0.25, count: 2048 * rows)
             values[700] = bad
+            if rows == 8 { values[4 * 2048 + 700] = bad }
             add(MLXArray(values, [rows, 2048]))
         }
         return out
@@ -1093,13 +1310,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         name: "qwen4_plane_head_terms_v3",
         inputNames: ["x"], outputNames: ["terms", "scan_x", "sums_hat", "meta"],
         source: termsV3Source, header: headerV3, ensureRowContiguous: true)
+    private static let termsV3PairKernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_terms_v3_pair",
+        inputNames: ["xA", "xB"], outputNames: ["terms", "scan_x", "sums_hat", "meta"],
+        source: termsV3PairSource, header: headerV3, ensureRowContiguous: true)
     private static let scanV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_scan_v3",
         inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
         source: scanV3Source, header: headerV3, ensureRowContiguous: true)
     private static let seedV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed_v3",
-        inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
+        inputNames: ["terms", "part_best", "w", "scales", "biases", "drafts"], outputNames: ["seeds"],
         source: seedV3Source, header: headerV3, ensureRowContiguous: true)
     private static let rescueV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_rescue_v3",
@@ -1160,7 +1381,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     private static let seedV3WideKernel: MLXFast.MLXFastKernel? = seedV3WideSource.map {
         MLXFast.metalKernel(
             name: "qwen4_plane_head_seed_v3_wide",
-            inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
+            inputNames: ["terms", "part_best", "w", "scales", "biases", "drafts"], outputNames: ["seeds"],
             source: $0, header: headerV3, ensureRowContiguous: true)
     }
 
@@ -1315,6 +1536,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         sums_hat[(t * 8u + block) * 32u + lane] = lsum * inv;
         """
 
+    private static let termsV3PairSource = termsV3Source.replacingOccurrences(
+        of: "const device T* v = x + (t * 8u + block) * 256u + lane * 8u;",
+        with: "const device T* v = (t < 4u ? xA : xB) + ((t & 3u) * 8u + block) * 256u + lane * 8u;")
+
     private static let scanV3Source = """
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
@@ -1333,33 +1558,53 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           for (uint k = 0; k < 8; ++k) {
             const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];
             const uint4 f = factors[k * 4u + lane / 8u];
-            half4 a[TC], b[TC];
-            float sums[TC];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
-              a[t] = hx[2u * lane];
-              b[t] = hx[2u * lane + 1u];
-              sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 4; ++r) {
-              const uchar4 c = as_type<uchar4>(codes[r]);
-              const float4 lo = float4(c & uchar4(15));
-              const float4 hi = float4(c >> uchar4(4));
-              const half2 sm = as_type<half2>(f[r]);
-              const float s4 = float(sm.x);
-              const float mid = float(sm.y);
+            if constexpr (STREAM8 != 0 && TC > 4) {
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                const uchar4 c = as_type<uchar4>(codes[r]);
+                const float4 lo = float4(c & uchar4(15));
+                const float4 hi = float4(c >> uchar4(4));
+                const half2 sm = as_type<half2>(f[r]);
+                const float s4 = float(sm.x);
+                const float mid = float(sm.y);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                  const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
+                  const float4 a_t = float4(hx[2u * lane]);
+                  const float4 b_t = float4(hx[2u * lane + 1u]);
+                  const float sum_t = sums_hat[(uint(t) * 8u + k) * 32u + lane];
+                  partial[t][r] += s4 * (dot(lo, a_t) + dot(hi, b_t)) + mid * sum_t;
+                }
+              }
+            } else {
+              half4 a[TC], b[TC];
+              float sums[TC];
               _Pragma("clang loop unroll(full)")
               for (int t = 0; t < TC; ++t) {
-                partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
-                    + mid * sums[t];
+                const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
+                a[t] = hx[2u * lane];
+                b[t] = hx[2u * lane + 1u];
+                sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                const uchar4 c = as_type<uchar4>(codes[r]);
+                const float4 lo = float4(c & uchar4(15));
+                const float4 hi = float4(c >> uchar4(4));
+                const half2 sm = as_type<half2>(f[r]);
+                const float s4 = float(sm.x);
+                const float mid = float(sm.y);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                  partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
+                      + mid * sums[t];
+                }
               }
             }
           }
           const device half* reach_h = (const device half*)(upper + 1152u);
           const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
-          constexpr int LS = (TC <= 2) ? 8 : 16;
+          constexpr int LS = (TC <= 2) ? 8 : (TC <= 4 ? 16 : 32);
           float flat[LS];
           _Pragma("clang loop unroll(full)")
           for (int i = 0; i < LS; ++i) flat[i] = 0.0f;
@@ -1436,6 +1681,26 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           k_me = metal::max(k_me, simd_shuffle_down(k_me, 2));
           k_me = metal::max(k_me, simd_shuffle_down(k_me, 1));
           key = k_me;
+        }
+        const int did = (DRAFT_SHIFT != 0)
+            ? ((int(t) + 1 < TC) ? drafts[t + 1u] : -1)
+            : drafts[t];
+        if (did >= 0 && did < LIMIT) {
+          const uint dtile = uint(did) >> 2u;
+          if (dtile != tile) {
+            float d_res[TC][4] = {};
+            plane_exact_raw<T, TC>(w, scales, biases, terms, dtile, 1u << t, lane, d_res);
+            const float dval = qwen4_lane_sum<4>(d_res[t], lane);
+            const int ids = metal::min(4, LIMIT - int(dtile) * 4);
+            uint dk = 0u;
+            if (int(lane) < ids) {
+              const T value = T(dval);
+              if (plane_finite(value)) dk = plane_key(value);
+            }
+            dk = metal::max(dk, simd_shuffle_down(dk, 2));
+            dk = metal::max(dk, simd_shuffle_down(dk, 1));
+            key = metal::max(key, dk);
+          }
         }
         if (lane == 0u) seeds[t] = key;
         """

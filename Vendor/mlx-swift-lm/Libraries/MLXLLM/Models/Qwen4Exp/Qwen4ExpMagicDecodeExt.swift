@@ -11,7 +11,7 @@
 // product, sum and rounding after it is the original expression's.
 //
 //   DARKBLOOM_QWEN4_MAGIC_DRAFT_LIST   (on)  the drafter's Q4 list head
-//   DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT (off) the 4-bit prompt expert kernels
+//   DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT (on)  the 4-bit prompt expert kernels
 //   DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS  (2)   `3`: three output rows a SIMD group in
 //                                             the shared-sum eight-row launches
 
@@ -38,7 +38,7 @@ enum Qwen4ExpMagicDecodeExt {
         "DARKBLOOM_QWEN4_MAGIC_DRAFT_LIST", label: "draft list", defaultOn: true)
 
     static let promptExpert: Bool = switchValue(
-        "DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT", label: "prompt expert", defaultOn: false)
+        "DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT", label: "prompt expert", defaultOn: true)
 
     /// Output rows a SIMD group in the shared-sum eight-row projections: 2 (the
     /// record's) or 3.

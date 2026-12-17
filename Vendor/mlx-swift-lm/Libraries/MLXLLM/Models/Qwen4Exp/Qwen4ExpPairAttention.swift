@@ -103,7 +103,7 @@ enum Qwen4ExpPairAttention {
         using namespace metal;
         template <typename T, int K, int TC, int R, bool SHUF>
         inline void er_project(
-            const device T* xa, const device T* xb, const device uint* w,
+            const device T* xa, const device T* xb, const device float* sums, const device uint* w,
             const device T* scales, const device T* biases, device T* y,
             uint n_size, uint start, uint token0, uint lane) {
           static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
@@ -160,9 +160,7 @@ enum Qwen4ExpPairAttention {
                     (t < 4 ? xa : xb) + (t % 4) * K + col);
                 const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
                 const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-                float sum = 0.0f;
-                for (int j = 0; j < 4; ++j) sum += u[j];
-                for (int j = 0; j < 4; ++j) sum += v[j];
+                const float sum = sums[(token0 + uint(t)) * (K / 8) + col / 8];
                 _Pragma("clang loop unroll(full)")
                 for (int r = 0; r < R; ++r) {
                   float dot8 = 0.0f;
@@ -192,7 +190,25 @@ enum Qwen4ExpPairAttention {
 
     private static let attentionSizes = [8192, 512, 512, 128]
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var attentionLaunch: Launch?
+    nonisolated(unsafe) private static var attentionLaunch: (sums: Launch, main: Launch)?
+
+    private static let laneSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_pair_attention_lane_sums",
+        inputNames: ["x", "x2"], outputNames: ["sums"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= 2048u) return;
+            const uint t = i / 256u, c = i % 256u;
+            const device packed_ushort4* a = (const device packed_ushort4*)(
+                (t < 4u ? x : x2) + (t % 4u) * 2048u + c * 8u);
+            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            float sum = 0.0f;
+            for (int j = 0; j < 4; ++j) sum += u[j];
+            for (int j = 0; j < 4; ++j) sum += v[j];
+            sums[i] = sum;
+            """,
+        ensureRowContiguous: true)
 
     private static func inputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
         banks.flatMap { [$0.weight, $0.scales, $0.biases] }
@@ -204,9 +220,11 @@ enum Qwen4ExpPairAttention {
     {
         guard attentionShape != nil, pair.0.shape == [1, 4, 2048], pair.1.shape == pair.0.shape,
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
-            let launch = lock.withLock({ attentionLaunch }), valid(banks)
+            let plan = lock.withLock({ attentionLaunch }), valid(banks)
         else { return nil }
-        let out = launch([pair.0, pair.1] + inputs(banks))
+        let s = plan.sums([pair.0, pair.1])
+        guard s.count == 1 else { return nil }
+        let out = plan.main([pair.0, pair.1, s[0]] + inputs(banks))
         return out.count == 4 ? out : nil
     }
 
@@ -228,6 +246,10 @@ enum Qwen4ExpPairAttention {
         guard let shape = attentionShape, valid(banks), lock.withLock({ attentionLaunch == nil })
         else { return }
         let tiles = attentionSizes.map { ($0 + shape.span - 1) / shape.span }
+        let sums = laneSumsKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (2048, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[2048]], outputDTypes: [.float32])
         let launch = attentionKernel.prepare(
             template: [
                 ("T", DType.bfloat16), ("TC", shape.tokens), ("ROWS", shape.rows),
@@ -240,21 +262,22 @@ enum Qwen4ExpPairAttention {
         let ok = passes {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             for p in probes(2048, seed: 3) {
-                guard let want = today(p.both),
-                    try same(launch([p.a, p.b] + inputs(banks)), want)
+                let s = sums([p.a, p.b])
+                guard s.count == 1, let want = today(p.both),
+                    try same(launch([p.a, p.b, s[0]] + inputs(banks)), want)
                 else { return false }
             }
             return true
         }
-        lock.withLock { attentionLaunch = ok ? launch : nil }
+        lock.withLock { attentionLaunch = ok ? (sums, launch) : nil }
         report(
-            "attention inputs \(shape.name), two inputs",
+            "attention inputs \(shape.name), two inputs + sums",
             ok ? "bit-exact, used" : "DIFFERENT or failed, today's shape")
     }
 
     private static let attentionKernel = MLXFast.metalKernel(
-        name: "qwen4_pair_attention_inputs",
-        inputNames: ["x", "x2"] + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
+        name: "qwen4_pair_attention_inputs_summed",
+        inputNames: ["x", "x2", "sums"] + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
         outputNames: ["y0", "y1", "y2", "y3"],
         source: """
             const uint sg = simdgroup_index_in_threadgroup;
@@ -266,16 +289,16 @@ enum Qwen4ExpPairAttention {
             const device T* xa = second ? x2 : x;
             const uint token0 = second ? 4u : 0u;
             if (z < uint(T1)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w0, scales0, biases0, y0, 8192u,
+              er_project<T, 2048, TC, ROWS, true>(xa, x2, sums, w0, scales0, biases0, y0, 8192u,
                   (z * per + own) * uint(ROWS), token0, lane);
             } else if (z < uint(T2)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w1, scales1, biases1, y1, 512u,
+              er_project<T, 2048, TC, ROWS, true>(xa, x2, sums, w1, scales1, biases1, y1, 512u,
                   ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
             } else if (z < uint(T3)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w2, scales2, biases2, y2, 512u,
+              er_project<T, 2048, TC, ROWS, true>(xa, x2, sums, w2, scales2, biases2, y2, 512u,
                   ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
             } else {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w3, scales3, biases3, y3, 128u,
+              er_project<T, 2048, TC, ROWS, true>(xa, x2, sums, w3, scales3, biases3, y3, 128u,
                   ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
             }
             """,
