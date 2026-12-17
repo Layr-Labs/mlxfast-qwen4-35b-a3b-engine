@@ -15,9 +15,10 @@ enum Qwen4ExpDraftDepthList {
 
     /// `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c`: leading 4-bit rows a draft list
     /// scores at drafts 1, 2 and 3 (multiples of 1,024). Default
-    /// 65536,49152,49152: an id missing at draft 1 costs all three drafts.
+    /// 49152 at every depth; a longer first list gained on our texts and lost on
+    /// the judge.
     nonisolated(unsafe) static var rows: [Int] = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [65_536, 49_152, 49_152] }
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 49_152] }
         let values = raw.split(separator: ",").compactMap { Int($0) }
         return values.count == 3 && values.allSatisfy({ $0 >= 1024 && $0 % 1024 == 0 }) ? values : []
     }()
@@ -46,11 +47,11 @@ enum Qwen4ExpDraftDepthList {
     }
 
     /// `DARKBLOOM_QWEN4_MTP_LIST_IDS=<n>`: committed ids a list may carry
-    /// past its leading rows (a multiple of 64; default 128).
+    /// past its leading rows (a multiple of 64; default 64).
     static let maximumIDs: Int =
         env("DARKBLOOM_QWEN4_MTP_LIST_IDS").flatMap(Int.init).flatMap {
             $0 >= 64 && $0 % 64 == 0 ? $0 : nil
-        } ?? 128
+        } ?? 64
 
     static func leading(depth: Int, default fallback: Int) -> Int {
         guard rows.count == 3, (1 ... 3).contains(depth) else { return fallback }

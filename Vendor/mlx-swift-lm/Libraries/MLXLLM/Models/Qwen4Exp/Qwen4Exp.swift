@@ -3229,6 +3229,20 @@ final class Qwen4ExpTextModelInner: Module {
                     submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil)
                 if let layerSubmission, case .pending(let branch, _, _) = residual {
                     Qwen4ExpDecodeProfile.timed("submit") { layerSubmission.submit(branch) }
+                    // The next window's early layers start from this one's states.
+                    if verifyLayers > 0, layer.hasPLE, recurrentState.count == 1,
+                        cbv2AttendsEarly, Qwen4ExpCopyPrefix.earlyStates,
+                        modelLayerIndex < Qwen4ExpCopyPrefix.layerCount,
+                        let states = recurrentState[0].replayStageArrays(
+                            modelLayerIndex: Qwen4ExpNGramGeometry.recurrentLayerIndex(
+                                modelLayerIndex))
+                    {
+                        // The window's final evaluation holds these roots as well.
+                        try? withError { fault in
+                            asyncEval(states)
+                            try fault.check()
+                        }
+                    }
                 } else if earlyPromptLayers > modelLayerIndex,
                     case .pending(let branch, _, _) = residual
                 {
@@ -3260,6 +3274,11 @@ final class Qwen4ExpTextModelInner: Module {
             return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
         }
         return last.materialize(residual)
+    }
+
+    private var cbv2AttendsEarly: Bool {
+        Qwen4ExpCopyPrefix.enabledByEnvironment
+            && Qwen4ExpCopyPrefix.layerCount > Qwen4ExpCopyPrefix.recurrentOnlyLayers
     }
 
     func copyPrefixLayerIndices() -> [Int] {
@@ -3372,6 +3391,7 @@ final class Qwen4ExpTextModelInner: Module {
             var current = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(resolvedInputIds))
             var nextView = 0
             var submits = stride > 0
+            var unsubmitted = 0
             for (position, layerIndex) in layerIndices.enumerated() {
                 var view: PagedLayerCache?
                 if !layers[layerIndex].isLinear {
@@ -3395,9 +3415,14 @@ final class Qwen4ExpTextModelInner: Module {
                 if submits, (position + 1) % stride == 0, position + 1 < layerIndices.count,
                     case .pending(let branch, _, _) = current
                 {
+                    let states = Qwen4ExpCopyPrefix.earlyStates
+                        ? detachedEvaluation.detachedStagedEvaluationRoots(
+                            for: copyPrefixStateIndices(Array(layerIndices[unsubmitted ... position])))
+                        : nil
+                    unsubmitted = position + 1
                     do {
                         try withError { fault in
-                            asyncEval([branch])
+                            asyncEval([branch] + (states ?? []))
                             try fault.check()
                         }
                     } catch { submits = false }
@@ -4782,6 +4807,19 @@ enum Qwen4ExpCopyPrefix {
             .trimmingCharacters(in: .whitespacesAndNewlines), let parsed = Int(raw), parsed >= 0
         else { return 2 }
         return parsed
+    }()
+
+    /// Evaluate a layer's recurrent states with the submission that runs the
+    /// layer, not with the window's last roots (`..._EARLY_STATES=0`: as before).
+    /// Layer 1's small PLE state feeds nothing else in its own window, so it
+    /// used to be computed in the window's LAST command buffer. The next early
+    /// window starts with that layer: whenever that last buffer was still
+    /// running, its first buffer had to wait, and the GPU then ran it behind the
+    /// whole pass instead of beside it, round after round.
+    nonisolated(unsafe) static var earlyStates: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_EARLY_STATES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
     /// `..._CHECK=1`: never adopt; run the ordinary pass and compare everything

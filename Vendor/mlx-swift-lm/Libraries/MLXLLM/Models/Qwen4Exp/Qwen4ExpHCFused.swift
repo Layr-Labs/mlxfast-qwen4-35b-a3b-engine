@@ -308,8 +308,27 @@ enum Qwen4ExpHCFused {
         name: "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
         inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
         outputNames: ["mixed", "injection"],
-        source: readsFirstUpmix ? readsFirstUpmixSource : quadUpmixSource, header: upmixHeader,
+        source: readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource,
+        header: readsFirstUpmix && laneSummedQuad != nil
+            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
         ensureRowContiguous: true)
+
+    /// `readsFirstUpmixSource` with its closing `TOKENS x 4` sums taken by
+    /// `Qwen4ExpLaneSums` (use `quad`): lane l < 16 receives
+    /// `simd_sum(v[l])` directly (v[i] is zero past TOKENS x 4, and lanes 16
+    /// and up gate only their own quads, which write nothing). The same bits;
+    /// `preCheckQuadUpmix` compares every width with the current launch.
+    private static let laneSummedQuad: String? = {
+        guard Qwen4ExpLaneSums.on("quad") else { return nil }
+        let summed = Qwen4ExpLaneSums.replacingMatches(
+            readsFirstUpmixSource,
+            #"T mine = T\(0\);\s*_Pragma\("clang loop unroll\(full\)"\)\s*"#
+                + #"for \(int i = 0; i < TOKENS \* 4; \+\+i\) \{ const T up = T\(simd_sum\(v\[i\]\)\); mine = lane == uint\(i\) \? up : mine; \}\s*"#
+                + #"v\[0\] = float\(mine\);"#,
+            "v[0] = float(T(qwen4_lane_sum<16>(v, lane)));", count: 1)
+        Qwen4ExpLaneSums.report("qwen4_hc_upmix_act_quad_rf", applied: summed != nil)
+        return summed
+    }()
 
     /// Widths (tokens) whose up-mix takes the quad launch.
     nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
