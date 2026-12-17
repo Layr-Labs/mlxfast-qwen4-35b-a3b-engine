@@ -226,7 +226,7 @@ enum PagedDirectVectorSDPA {
             for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan)
         ) {
             let shape = [1, qL, qH * headDim]
-            return (verifyPlan ? verifyKernel : kernel).prepare(
+            return (verifyPlan ? (lanesVerified ? lanesKernel ?? verifyKernel : verifyKernel) : kernel).prepare(
                 template: [
                     ("T", queries.dtype),
                     ("KVH", kvH),
@@ -395,6 +395,100 @@ enum PagedDirectVectorSDPA {
         header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
         ensureRowContiguous: false,
         mutableInputs: ["segment"])
+
+    /// `verifyKernel` with the end of every output tile spread over lanes: lane
+    /// j < 8 divides, gates and writes value j, where lane 0 took all eight in
+    /// turn. The same operations on the same values. Compared with
+    /// `verifyKernel` at load (`preCheckLanes`); a difference or a failed
+    /// launch keeps it. Kill: `DARKBLOOM_QWEN4_SDPA_GATE_LANES=0`.
+    nonisolated(unsafe) private static var lanesVerified = false
+    private static let lanesKernel: MLXFast.MLXFastKernel? = {
+        func replacing(_ text: String, _ old: String, _ new: String) -> String? {
+            text.components(separatedBy: old).count == 2
+                ? text.replacingOccurrences(of: old, with: new) : nil
+        }
+        let quotient = "total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);"
+        guard let first = replacing(kernelSource, "out_vals[j] = " + quotient, "out_vals[j] = acc;"),
+            let both = replacing(first, "out_vals[4 + j] = " + quotient, "out_vals[4 + j] = acc;"),
+            let end = both.range(of: "if (simd_lid == 0) {\n    const int qh"),
+            both.components(separatedBy: "if (simd_lid == 0) {\n    const int qh").count == 2
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
+            inputNames: [
+                "q", "k", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale",
+            ],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: both[..<end.lowerBound] + """
+                float mine = out_vals[0];
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 1; j < 8; ++j) mine = simd_lid == uint(j) ? out_vals[j] : mine;
+                  if (simd_lid < 8) {
+                    const int qh = q_head_base + h;
+                    const size_t o_base =
+                        (size_t(q_seq_idx) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                    const int64_t gb =
+                        int64_t(q_seq_idx) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0) * g_s3;
+                    PagedDirectSigmoid sig;
+                    const T attn_val = static_cast<T>(
+                        total_sum == 0.0f ? mine : metal::precise::divide(mine, total_sum));
+                    const T g_val = gate[gb + int64_t(simd_lid) * g_s3];
+                    out[o_base + size_t(simd_lid)] = attn_val * sig(g_val);
+                  }
+                }
+                """,
+            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
+            ensureRowContiguous: false,
+            mutableInputs: ["segment"])
+    }()
+
+    /// Both kernels on random windows of two to four tokens at two history
+    /// lengths, every output word. Returns the differing values; nil: not run.
+    static func preCheckLanes() throws -> Int? {
+        lanesVerified = false
+        guard let lanes = lanesKernel else { return nil }
+        let (heads, kvHeads, pages) = (16, 2, 48)
+        let half = pages * kvHeads * pageSize * headDim
+        func random(_ shape: [Int], _ seed: Int, _ scale: Float) -> MLXArray {
+            (MLXRandom.normal(shape, key: MLXRandom.key(UInt64(seed))) * scale).asType(.bfloat16)
+        }
+        var differing = 0
+        for width in 2 ... 4 {
+            for frontier in [509, 630] {
+                let seed = 8_000 + width * 100 + frontier
+                let queries = random([1, heads, width, headDim], seed, 1)
+                let keys = random([1, kvHeads, width, headDim], seed + 1, 1)
+                let values = random([1, kvHeads, width, headDim], seed + 2, 1)
+                let gate = random([1, width, heads, headDim], seed + 3, 3)
+                let table = MLXArray((0 ..< 41).map { Int32(1 + ($0 * 7) % 41) })
+                let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), 0])
+                let perTile = width >= 3 ? 2 : 1
+                let shape = [1, width, heads * headDim]
+                func run(_ kernel: MLXFast.MLXFastKernel) -> MLXArray {
+                    let storage = random([2 * half], seed + 4, 1)
+                    return kernel(
+                        [
+                            queries, keys, values, gate, storage, table, MLXArray([Int32(frontier)]),
+                            meta, cachedVBase(half), MLXArray([Int32(0)]), cachedScale(0.0625),
+                        ],
+                        template: [
+                            ("T", DType.bfloat16), ("KVH", kvHeads), ("HQ", heads),
+                            ("GQA", heads / kvHeads), ("HPT", perTile), ("DO_CAUSAL", true),
+                        ],
+                        grid: (1024 * heads / perTile, width, 1), threadGroup: (1024, 1, 1),
+                        outputShapes: [shape, [1], [1]], outputDTypes: [.bfloat16, .int32, .int32])[0]
+                }
+                let (stock, spread) = (run(verifyKernel), run(lanes))
+                eval(stock, spread)
+                differing += notEqual(stock.view(dtype: .uint16), spread.view(dtype: .uint16))
+                    .asType(.int32).sum().item(Int.self)
+            }
+        }
+        lanesVerified = differing == 0
+        return differing
+    }
 
     private static let kernelSource = """
             constexpr int BN = 32;
@@ -640,4 +734,14 @@ enum PagedDirectVectorSDPA {
         lock.withLock { if width == 1 { counts.decode += 1 } else { counts.verify += 1 } }
     }
     static func snapshot() -> (decode: Int, verify: Int) { lock.withLock { counts } }
+}
+
+/// Load-time entry of the gate lanes (`PagedDirectVectorSDPA.preCheckLanes`).
+public enum CBv2SDPAGateLanes {
+    public static let isEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_GATE_LANES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckLanes() }
 }
