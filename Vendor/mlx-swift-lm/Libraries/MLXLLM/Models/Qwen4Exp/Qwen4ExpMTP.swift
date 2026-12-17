@@ -3183,8 +3183,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     /// Keep a full long-copy prefold's last-layer output lazy. KV, RoPE
     /// offsets and the QSA banks are independent of this layer's SDPA and MoE.
+    /// Opt-in (`1/true/yes/on`): unset evaluates the whole prefold.
     static let cacheOnlyOnCopy =
-        enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_CACHE_ONLY")
+        (parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_CACHE_ONLY"]) ?? false)
         && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
         && Qwen4ExpDecodeProfile.dumpDirectory == nil
         && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
