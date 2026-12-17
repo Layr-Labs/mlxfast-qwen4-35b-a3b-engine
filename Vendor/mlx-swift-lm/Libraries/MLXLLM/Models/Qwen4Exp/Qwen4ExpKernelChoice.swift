@@ -33,6 +33,10 @@ enum Qwen4ExpKernelChoice {
     }()
     /// M5 Max (40-core GPU), 120 balanced pairs per choice in each of two
     /// model loads; `true` where the mean of the two medians is below 0.985.
+    /// Two entries follow the median over 40 further M5 Max loads instead,
+    /// where that differed by more than 1.5 %: the packed GDN windows that
+    /// keep six of two or four rows. The double-inject, prompt tail and
+    /// weight warm entries follow the medians of nine such loads.
     private static let calibrated: [String: Bool] = [
         "8-bit verify K=2048 N=12352 rows=2": false,
         "8-bit verify K=2048 N=12352 rows=2 shuffle vs stock": false,
@@ -73,7 +77,7 @@ enum Qwen4ExpKernelChoice {
         "packed GDN width=2 keep=3 carry=true": true,
         "packed GDN width=2 keep=4 carry=true": true,
         "packed GDN width=2 keep=5 carry=true": true,
-        "packed GDN width=2 keep=6 carry=false": true,
+        "packed GDN width=2 keep=6 carry=false": false,
         "packed GDN width=3 keep=1 carry=true": true,
         "packed GDN width=3 keep=2 carry=true": true,
         "packed GDN width=3 keep=3 carry=true": true,
@@ -85,7 +89,7 @@ enum Qwen4ExpKernelChoice {
         "packed GDN width=4 keep=3 carry=true": true,
         "packed GDN width=4 keep=4 carry=false": true,
         "packed GDN width=4 keep=5 carry=false": true,
-        "packed GDN width=4 keep=6 carry=false": false,
+        "packed GDN width=4 keep=6 carry=false": true,
         "GDN paired prefill": false,
         "GDN sliding prework": true,
         "HC window projection rows=2": true,
@@ -131,6 +135,11 @@ enum Qwen4ExpKernelChoice {
         "copy KV and raw index width=2": true,
         "copy KV and raw index width=3": true,
         "copy KV and raw index width=4": true,
+        "double-inject residual norm": true,
+        "prompt tail 1-row head": true,
+        "attn mixer up warm (W=4)": false,
+        "warm packed head (8MB, W=4)": false,
+        "warm ple key_proj (4MB, W=4)": false,
         "8-bit verify K=4096 N=2048 rows=3 shuffle vs W8": false,
         "expert front words vs deduplicated rows=3": false,
         "expert front shuffled vs deduplicated rows=3": false,
