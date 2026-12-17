@@ -6555,7 +6555,7 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 3) }
+        else { return max(0, pairLeadLayers - 2) }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()
