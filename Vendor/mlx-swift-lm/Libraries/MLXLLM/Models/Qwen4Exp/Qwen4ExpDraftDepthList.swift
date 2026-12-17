@@ -24,26 +24,33 @@ enum Qwen4ExpDraftDepthList {
     }()
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_K=<k>`: the draft is the pinned head's
-    /// exact argmax over the k best 4-bit candidates (default 0: off, the 4-bit
-    /// argmax). The confidence the width gate reads stays the 4-bit one.
-    /// `block`: instead the best 4-bit candidate of every 1,024-row block of
-    /// the leading rows plus every listed id (no sort), then the exact argmax.
+    /// exact argmax over the k best 4-bit candidates. The confidence the width
+    /// gate reads stays the 4-bit one. `block`: instead the best 4-bit
+    /// candidate of every 1,024-row block of the leading rows plus every listed
+    /// id (no sort), then the exact argmax.
+    /// Default when neither rescoring env var is set: k = 2 at depth 1 only.
     nonisolated(unsafe) static var rescoreK: Int = {
         let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_K")?.lowercased()
         if raw == "block" { return blockMode }
         return raw.flatMap(Int.init).map { max(0, min($0, 64)) } ?? 0
     }()
     static let blockMode = -1
+    private static let rescoreKSpecified = env("DARKBLOOM_QWEN4_MTP_RESCORE_K") != nil
+    private static let rescoreDepthsSpecified = env("DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS") != nil
+    private static let defaultRescoreK = 2
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS=1,2`: the draft depths rescored
-    /// (default all three).
+    /// (default all three when `RESCORE_K` is set, else depth 1 only).
     nonisolated(unsafe) static var rescoreDepths: Set<Int> = {
         guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS") else { return [1, 2, 3] }
         return Set(raw.split(separator: ",").compactMap { Int($0) })
     }()
 
     static func rescores(depth: Int) -> Int {
-        rescoreDepths.contains(depth) ? rescoreK : 0
+        if !rescoreKSpecified && !rescoreDepthsSpecified {
+            return depth == 1 ? defaultRescoreK : 0
+        }
+        return rescoreDepths.contains(depth) ? rescoreK : 0
     }
 
     /// `DARKBLOOM_QWEN4_MTP_LIST_IDS=<n>`: committed ids a list may carry
