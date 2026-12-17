@@ -1210,6 +1210,18 @@ struct CBv2MTPFixedDepthGate {
     /// Cost of one more draft step and verify row, relative to a depth-1 round.
     static let stepCost = 0.19
     static let maximumDepth = 7
+    /// `DARKBLOOM_CBV2_MTP_FIXED_DEPTH_FLOOR=2`: the history gate never plans a
+    /// one-draft round. The per-round width gate (`DARKBLOOM_QWEN4_MTP_WIDTH_GATE`,
+    /// first-draft probability below 0.6 -> one draft) still makes that choice
+    /// with the round's own probability instead of the history's average; copied
+    /// rounds already ignore a narrowed plan (`keepingCopyDepth`). Drafts only:
+    /// the target verifies every draft, so committed tokens are unchanged.
+    /// Default 2 (on). `=1` restores the old gate (picks 1...cap). Read once.
+    static let minimumPlannedDepth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FIXED_DEPTH_FLOOR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1" ? 1 : 2
+    }()
 
     private(set) var probabilities = [Double](repeating: prior, count: maximumDepth)
 
@@ -1242,6 +1254,6 @@ struct CBv2MTPFixedDepthGate {
                 bestValue = value
             }
         }
-        return best
+        return max(best, min(Self.minimumPlannedDepth, limit))
     }
 }
