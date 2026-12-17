@@ -47,27 +47,6 @@ enum Qwen4ExpPairExperts {
     }
     static var isServed: Bool { current() != nil }
 
-    /// Both windows' router scores from one launch
-    /// (`Qwen4ExpRouterGEMV.applyPair`): the router bank is read once a layer
-    /// for the pair. Taken only where `routerPairWins` held at load.
-    /// `DARKBLOOM_QWEN4_MTP_PAIR_ROUTER=0` keeps one router launch a window.
-    static let routerEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ROUTER")
-    nonisolated(unsafe) private static var routerJoint = false
-
-    private static func scores(_ gate: Linear, _ first: MLXArray, _ second: MLXArray)
-        -> (MLXArray, MLXArray)?
-    {
-        if lock.withLock({ routerJoint }),
-            let pair = Qwen4ExpRouterGEMV.applyPair(gate, first, second)
-        {
-            return pair
-        }
-        guard let a = Qwen4ExpRouterGEMV.apply(gate, first),
-            let b = Qwen4ExpRouterGEMV.apply(gate, second)
-        else { return nil }
-        return (a, b)
-    }
-
     private struct ExpertBanks {
         let gate: Packed
         let up: Packed
@@ -134,15 +113,15 @@ enum Qwen4ExpPairExperts {
         return out.count == 2 ? (out[0], out[1]) : nil
     }
 
-    /// The router (one launch for both windows where checked, else one a
-    /// window), then one front and one tail over eight rows. Nil: the block
-    /// runs once a window.
+    /// Each window's router launch, then one front and one tail over eight
+    /// rows. Nil: the block runs once a window.
     static func experts(
         _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
     ) -> (MLXArray, MLXArray)? {
         guard let found = current(), let banks = ExpertBanks(block),
-            let logits = scores(block.gate, first, second),
-            let products = front(found.front, banks, first, second, logits)
+            let logitsA = Qwen4ExpRouterGEMV.apply(block.gate, first),
+            let logitsB = Qwen4ExpRouterGEMV.apply(block.gate, second),
+            let products = front(found.front, banks, first, second, (logitsA, logitsB))
         else { return nil }
         return tail(found.tail, banks, products)
     }
@@ -154,10 +133,7 @@ enum Qwen4ExpPairExperts {
     /// scores, experts shared by all eight rows and the contraction case; then
     /// the compiled trace the layers replay against the block alone.
     static func prepare(_ model: Qwen4ExpTextModelInner) {
-        lock.withLock {
-            selected = nil
-            routerJoint = false
-        }
+        lock.withLock { selected = nil }
         guard Qwen4ExpCopyPrefix.adjacentLayers > 0, enabled,
             Device.defaultDevice().deviceType == .gpu, Qwen4ExpAffineQMV.isEnabled()
         else { return }
@@ -166,34 +142,17 @@ enum Qwen4ExpPairExperts {
         let layers = spread(model.layers)
         if let pair = attempt({ try expertLaunches(layers.map(\.mlp)) }) {
             lock.withLock { selected = (.default, pair.front, pair.tail) }
-            // Decided before the traces below are built: a trace keeps the
-            // router it was built with.
-            let wins: Bool? =
-                routerEnabled
-                ? attempt { try routerPairWins(layers.map(\.mlp), pair.front) ? true : nil } : nil
-            if wins == true { lock.withLock { routerJoint = true } }
-            var same: Bool? = attempt { try replayMatches(layers) ? true : nil }
-            if same != true, wins == true {
-                // Back to one router launch a window, as before this choice.
-                lock.withLock { routerJoint = false }
-                for layer in layers { layer.pairedExperts.reset() }
-                same = attempt { try replayMatches(layers) ? true : nil }
-            }
-            if same != true {
-                lock.withLock { selected = nil }
-                for layer in layers { layer.pairedExperts.reset() }
-            }
+            let same = attempt { try replayMatches(layers) ? true : nil }
+            if same != true { lock.withLock { selected = nil } }
             // The other layers' traces would be built in the first paired round.
             if same == true { _ = attempt { try warmTraces(model.layers) ? true : nil } }
         }
         served = 0
         let ok = lock.withLock { selected != nil }
-        let routerOn = ok && lock.withLock { routerJoint }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-pair-experts] load-time self-check: "
             + "\(ok ? "bit-exact" : "kept two launches"), \(String(format: "%.0f", ms)) ms\n"
-            + "[qwen4-pair-router] \(routerOn ? "on" : "off")\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 
@@ -239,52 +198,6 @@ enum Qwen4ExpPairExperts {
         }
         guard try Qwen4ExpExpertFront.pairedContractionMatches(frontLaunch) else { return nil }
         return (frontLaunch, tailLaunch)
-    }
-
-    /// The two-input router against one launch a window on the probe layers:
-    /// every score, and the front's five outputs when fed its two halves; then
-    /// both timed, sixteen pairs of windows a sample. False keeps two launches.
-    private static func routerPairWins(_ blocks: [Qwen35SparseMoeBlock], _ frontLaunch: Launch)
-        throws -> Bool
-    {
-        var cases = [(gate: Linear, a: MLXArray, b: MLXArray)]()
-        for (i, block) in blocks.enumerated() {
-            guard let banks = ExpertBanks(block) else { return false }
-            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
-                let key = MLXRandom.key(UInt64(0x5041_5300 + 8 * i + j))
-                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
-                let (a, b) = (half(x, 0), half(x, 1))
-                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
-                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b),
-                    let joint = Qwen4ExpRouterGEMV.applyPair(block.gate, a, b),
-                    let want = front(frontLaunch, banks, a, b, (la, lb)),
-                    let got = front(frontLaunch, banks, a, b, joint)
-                else { return false }
-                guard try Qwen4ExpExpertFront.matches([la, lb], [joint.0, joint.1]),
-                    try Qwen4ExpExpertFront.matches(want, got)
-                else { return false }
-                cases.append((block.gate, a, b))
-            }
-        }
-        guard !cases.isEmpty else { return false }
-        return try Qwen4ExpKernelChoice.preferAlternative(
-            "pair router two inputs", outputs: 32, timeGraphConstruction: false
-        ) { alternative, i in
-            var out = [MLXArray]()
-            for n in 0 ..< 16 {
-                let c = cases[(i * 16 + n) % cases.count]
-                if alternative {
-                    guard let p = Qwen4ExpRouterGEMV.applyPair(c.gate, c.a, c.b) else { return [] }
-                    out += [p.0, p.1]
-                } else {
-                    guard let p = Qwen4ExpRouterGEMV.apply(c.gate, c.a),
-                        let q = Qwen4ExpRouterGEMV.apply(c.gate, c.b)
-                    else { return [] }
-                    out += [p, q]
-                }
-            }
-            return out
-        }
     }
 
     /// Scores of eight rows: tied, and four experts shared by every row at
@@ -393,11 +306,6 @@ final class Qwen4ExpPairedBlock: @unchecked Sendable {
         guard out.count == 2 else { return nil }
         Qwen4ExpPairExperts.served += 1
         return (out[0], out[1])
-    }
-
-    /// Forget the trace (load-time only: a trace keeps the router it was built with).
-    func reset() {
-        lock.withLock { compiled = nil }
     }
 
     private func trace(_ block: Qwen35SparseMoeBlock) -> @Sendable ([MLXArray]) -> [MLXArray] {

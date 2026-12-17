@@ -1244,7 +1244,6 @@ extension CBv2MTPSpeculativeVerifyPrefix {
         get { nil }
         set {}
     }
-    package var continuesLead: Bool { false }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
@@ -1259,9 +1258,6 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
-    /// The first part of a split pair lead: never staged; the round that
-    /// adopts its paired window builds the rest (`cbv2ContinueMTPPairLead`).
-    var continuesLead: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1299,11 +1295,6 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
         sortMinimumAssignments: Int?,
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
-    /// The rest of a split pair lead (`continuesLead`), started when `after`
-    /// is ready. Nil: the lead is dropped.
-    func cbv2ContinueMTPPairLead(
-        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
 extension CBv2MTPCopyPrefixTargetProviding {
@@ -1317,9 +1308,6 @@ extension CBv2MTPCopyPrefixTargetProviding {
         source: any CBv2MTPSpeculativeVerifyPrefix,
         sortMinimumAssignments: Int?,
         after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
-    package func cbv2ContinueMTPPairLead(
-        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
 }
 

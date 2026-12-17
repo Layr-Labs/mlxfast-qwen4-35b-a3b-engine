@@ -186,14 +186,8 @@ extension EngineLoopV2 {
                 pendingMTPCopyPrefix = prefix
             }
             // The round that adopted a paired window hands on the lead behind it.
-            // A split lead's first part is continued below, after the prefold.
-            var leadToContinue: (any CBv2MTPSpeculativeVerifyPrefix)?
             if let lead = adjacent.adoptedLead, graph.verify != nil, pendingMTPCopyPrefix == nil {
-                if lead.continuesLead {
-                    leadToContinue = lead
-                } else {
-                    pendingMTPCopyPrefix = lead
-                }
+                pendingMTPCopyPrefix = lead
             }
             adjacent.adoptedLead = nil
             // After the round's own submission and root set: the next round's
@@ -318,32 +312,6 @@ extension EngineLoopV2 {
                     }
                     _ = try? nativeWorkSubmitted()
                     source.pairLead = lead
-                } catch {
-                    // Not handed on: the pass after next starts at layer 0.
-                }
-            }
-            // The rest of a split pair lead (its first part ran behind the long
-            // round): in the time the host reads this short round back, when
-            // the GPU would otherwise wait. Only behind an adopted paired window
-            // (`adoptedLead`); not built: dropped, the pass after next starts
-            // at layer 0. Kill: `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SPLIT=0`.
-            if let partial = leadToContinue, let verify = graph.verify,
-                pendingMTPCopyPrefix == nil,
-                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
-                (try? requireNativeWork()) != nil,
-                let lead = targetProvider.cbv2ContinueMTPPairLead(
-                    partial, after: verify.targetTokens)
-            {
-                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
-                    step.nativeRootIDs.append(handle)
-                }
-                do {
-                    try withError { fault in
-                        asyncEval(lead.evaluationRoots)
-                        try fault.check()
-                    }
-                    _ = try? nativeWorkSubmitted()
-                    pendingMTPCopyPrefix = lead
                 } catch {
                     // Not handed on: the pass after next starts at layer 0.
                 }
