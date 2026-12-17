@@ -262,10 +262,33 @@ enum Qwen4ExpSparseMoePrefill {
         }
 
         let owned = sorted.counted
-        let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: activeLength)
+        let baseSchedule = Qwen4ExpPrefillMoENax.schedule(tokens: activeLength)
+        let gateUpSchedule = Qwen4ExpPrefillMoENax.tuned(
+            baseSchedule, gateUp: true, swiGLU: nax?.swiGLU ?? true, rows: flatIndices.size)
+        let downSchedule = Qwen4ExpPrefillMoENax.tuned(
+            baseSchedule, gateUp: false, swiGLU: false, rows: flatIndices.size)
         func ownedChecked(
             _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
             fallback: () -> MLXArray
+        ) -> MLXArray {
+            func chain(_ sch: Qwen4ExpPrefillMoENax.Schedule) -> MLXArray {
+                let next: Qwen4ExpPrefillMoENax.Schedule? =
+                    sch.registers ? baseSchedule
+                    : (sch.staged ? sch.unstaged : (sch.unrolled ? sch.rolled : nil))
+                guard let next else {
+                    return ownedCheckedWith(
+                        kind, input, bank, rowMap: rowMap, swiGLU: swiGLU, schedule: sch,
+                        fallback: fallback)
+                }
+                return ownedCheckedWith(
+                    kind, input, bank, rowMap: rowMap, swiGLU: swiGLU, schedule: sch,
+                    fallback: { chain(next) })
+            }
+            return chain(kind == "down" ? downSchedule : gateUpSchedule)
+        }
+        func ownedCheckedWith(
+            _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
+            schedule: Qwen4ExpPrefillMoENax.Schedule, fallback: () -> MLXArray
         ) -> MLXArray {
             guard let owned,
                 Qwen4ExpPrefillMoENax.supports(

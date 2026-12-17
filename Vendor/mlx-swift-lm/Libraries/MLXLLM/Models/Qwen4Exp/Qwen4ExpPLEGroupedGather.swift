@@ -80,7 +80,7 @@ enum Qwen4ExpPLEGroupedGather {
         let groups: Int
         let scalesDType: DType
         let words: Int
-        let groupsCount: Int
+        let quantGroups: Int
         let groupSize: Int
         let n: Int
         let headEmbedDim: Int
@@ -91,12 +91,12 @@ enum Qwen4ExpPLEGroupedGather {
         [:]
 
     static func preparedLaunch(
-        groups: Int, scalesDType: DType, words: Int, groupsCount: Int, groupSize: Int,
+        groups: Int, scalesDType: DType, words: Int, quantGroups: Int, groupSize: Int,
         n: Int, headEmbedDim: Int
     ) -> MLXFast.MLXFastKernel.Launch {
         let key = LaunchKey(
             groups: groups, scalesDType: scalesDType, words: words,
-            groupsCount: groupsCount, groupSize: groupSize, n: n, headEmbedDim: headEmbedDim)
+            quantGroups: quantGroups, groupSize: groupSize, n: n, headEmbedDim: headEmbedDim)
         if let cached = launchLock.withLock({ launchCache[key] }) {
             return cached
         }
@@ -107,7 +107,7 @@ enum Qwen4ExpPLEGroupedGather {
         let built = kernel.prepare(
             template: [
                 ("T", scalesDType), ("WORDS", words),
-                ("GROUPS", groupsCount), ("GS", groupSize),
+                ("GROUPS", quantGroups), ("GS", groupSize),
             ],
             grid: (words, n, 1),
             threadGroup: (tgX, tgY, 1),

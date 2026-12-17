@@ -93,11 +93,13 @@ public enum CBv2ParallelArgMax {
         // At 49,152 columns the original partition exposes only six groups.
         // Increase parallelism for a single short row. The comparator and
         // the nonfinite reduction are independent of the partition.
-        let block = key.rows == 1 && key.limit >= 16_384 && key.limit <= 65_536
-            ? 1_024 : chunk
-        let count = (key.limit + block - 1) / block
+        let useShortChunk = key.rows == 1 && key.limit >= 16_384 && key.limit <= 65_536
+        let count = useShortChunk ? (key.limit + 1_024 - 1) / 1_024 : (key.limit + chunk - 1) / chunk
         let reduce = partialKernel.prepare(
-            template: [("T", key.dtype), ("TPB", threads), ("CHUNK", block)],
+            template:
+                useShortChunk
+                ? [("T", key.dtype), ("TPB", threads), ("CHUNK", 1_024)]
+                : [("T", key.dtype), ("TPB", threads), ("CHUNK", chunk)],
             grid: (threads, count, key.rows), threadGroup: (threads, 1, 1),
             outputShapes: [[key.rows, count], [key.rows, count], [key.rows, count]],
             outputDTypes: [.uint32, .float32, .int32])

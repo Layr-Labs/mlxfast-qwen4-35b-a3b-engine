@@ -32,6 +32,7 @@ enum Qwen4ExpLastLayerTail {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
+    static var isVerified: Bool { lock.withLock { verified } }
     nonisolated(unsafe) private static var mixOK = false
     static var mixVerified: Bool { lock.withLock { mixOK } }
 
