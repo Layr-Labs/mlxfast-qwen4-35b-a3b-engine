@@ -1854,51 +1854,6 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
-        // A single, deferred window usually commits completely. Keep just
-        // its final convolution state and reconstruct a shorter state on
-        // partial acceptance from the two input strips. Both convolution
-        // forms have already been checked by the PLE preparation step.
-        let context = tables.contextLen
-        if batch == 1, (2 ... 4).contains(width), context > 0, shortConvStateLen > 0,
-            Qwen4ExpGDNDeferred.active(positions: width),
-            let fast = Qwen4ExpPLEConvKernel.applyForward(
-                hidden: hidden, gated: gated, normed: normed, convState: convState,
-                conv1d: conv1d, shortConvStateLen: shortConvStateLen,
-                convDilation: convDilation, addResidual: addResidual)
-        {
-            let stateLength = convState.dim(1)
-            let finalHistory = history[0..., width ..< (width + context)]
-                .asType(.float32).reshaped([1, 1, 1, context])
-            let replayInputs = [convState, normed, history]
-            let inputBytes = replayInputs.reduce(0) { $0 + $1.nbytes }
-            let final = [fast.newConv, finalHistory]
-            let finalBytes = fast.newConv.nbytes + finalHistory.nbytes
-            do {
-                try recurrentState[0].stagePrefixReplay(
-                    modelLayerIndex: pleIndex, positions: width,
-                    finalConv: fast.newConv, finalSSM: finalHistory,
-                    materializedByteCount: finalBytes + inputBytes,
-                    evaluationRoots: final + replayInputs,
-                    strictReplayRetainedByteCount: inputBytes, strictReplayRetainedRoots: replayInputs,
-                    fullAcceptanceRetainedByteCount: finalBytes, fullAcceptanceRetainedRoots: final,
-                    replay: { keep in
-                        let nextConv: MLXArray
-                        if keep >= stateLength {
-                            nextConv = normed[0..., (keep - stateLength) ..< keep, 0...]
-                        } else {
-                            nextConv = concatenated(
-                                [convState[0..., keep ..< stateLength, 0...],
-                                 normed[0..., 0 ..< keep, 0...]], axis: 1)
-                        }
-                        let nextHistory = history[0..., keep ..< (keep + context)]
-                            .asType(.float32).reshaped([1, 1, 1, context])
-                        return CBv2RecurrentLayerState(conv: nextConv, ssm: nextHistory)
-                    })
-            } catch {
-                preconditionFailure("Qwen4 PLE compact replay stage failed: \(error)")
-            }
-            return fast.output
-        }
         if let fast = Qwen4ExpPLEConvKernel.applyCaptured(
             hidden: hidden, gated: gated, normed: normed, convState: convState,
             conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
@@ -2035,14 +1990,9 @@ final class Qwen4ExpPLELayer: Module {
         // QuantizedLinear switches kernels between one row and a verify
         // window (qmv vs qmv_wide), so MTP verify columns would score with
         // different key/value bits than serial decode.
-        let rawKeys: MLXArray
-        let values: MLXArray
-        if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) {
-            (rawKeys, values) = pair
-        } else {
-            rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
-            values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
-        }
+        let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj)
+        let rawKeys = pair?.0 ?? Qwen4ExpAffineQMM.apply(keyProj, embeddings)
+        let values = pair?.1 ?? Qwen4ExpAffineQMM.apply(valueProj, embeddings)
         if mask == nil,
             let fast = Qwen4ExpPLEMixKernel.apply(
                 hidden: hidden, rawKeys: rawKeys, values: values,

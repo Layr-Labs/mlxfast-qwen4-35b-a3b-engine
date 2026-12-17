@@ -90,17 +90,14 @@ enum Qwen4ExpLocalTileFold {
         var packed: [Qwen4ExpTileProjection] = []
         packed.reserveCapacity(linears.count)
         for linear in linears {
-            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows == 8 ? 4 : rows) else {
+            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows) else {
                 return nil
             }
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
-        if ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),
-            outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048],
-            let fast = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows)
-        {
-            return fast
+        if let folded = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows, pair: pair) {
+            return folded
         }
         guard let geom = geometry(
             rows: rows, inputDim: supportedInputDim, outputDims: outputDims,
@@ -133,6 +130,33 @@ enum Qwen4ExpLocalTileFold {
 
     private static func pairKey(_ key: String) -> String { key + " two inputs" }
 
+    /// Direct baseline execution for `Qwen4ExpVerifyFold8` timing races.
+    static func applyFallback(
+        x: MLXArray, projections: [Qwen4ExpTileProjection], rows: Int,
+        pair: (MLXArray, MLXArray)? = nil
+    ) -> [MLXArray]? {
+        guard isEnabled, !projections.isEmpty else { return nil }
+        let outputDims = projections.map { $0.weight.dim(0) }
+        guard let geom = geometry(
+            rows: rows, inputDim: supportedInputDim, outputDims: outputDims,
+            bits: projections[0].bits, groupSize: projections[0].groupSize)
+        else { return nil }
+        let key = kindKey(
+            outputDims: outputDims, rows: rows, geometry: geom, dtype: projections[0].scales.dtype)
+        guard ensureVerdict(key: key, projections: projections, rows: rows, geometry: geom, when: "fold8 baseline")
+        else { return nil }
+        let leading = Array(x.shape.dropLast())
+        if let pair, rows == 8, pair.0.size == x.size / 2, pair.1.size == pair.0.size,
+            pair.0.dtype == x.dtype, pair.1.dtype == x.dtype,
+            lock.withLock({ verdicts[pairKey(key)] }) == true
+        {
+            return apply(
+                x: x, projections: projections, rows: rows, leading: leading, geometry: geom,
+                pair: pair)
+        }
+        return apply(x: x, projections: projections, rows: rows, leading: leading, geometry: geom)
+    }
+
     /// Load-time self-check for every supported verify width `3 ... maxRows`.
     static func preCheck(_ linears: [Linear]) -> (checked: Int, failed: Int) {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
@@ -153,10 +177,6 @@ enum Qwen4ExpLocalTileFold {
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
-        if outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048] {
-            _ = Qwen4ExpVerifyFold8.preCheckPacked(
-                packed, widths: outputDims.count == 2 ? [1, 2, 3, 4] : [2, 3, 4, 8])
-        }
         var checked = 0
         var failed = 0
         for rows in 3 ... maxRows {
@@ -186,7 +206,9 @@ enum Qwen4ExpLocalTileFold {
                 FileHandle.standardError.write(Data(msg.utf8))
             }
         }
-        return (checked, failed)
+        let fold8 = Qwen4ExpVerifyFold8.preCheckPacked(
+            packed, widths: outputDims.count == 2 ? [1, 2, 3, 4] : [2, 3, 4, 8])
+        return (checked + fold8.checked, failed + fold8.failed)
     }
 
     private static func ensureVerdict(

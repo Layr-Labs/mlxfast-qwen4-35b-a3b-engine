@@ -510,6 +510,7 @@ enum Qwen4ExpQSAQKKernel {
         let rotaryDim: Int
         let contract: Int
         let lanes: Bool
+        let vector: Bool
     }
 
     private static let launchCacheLimit = 128
@@ -558,15 +559,20 @@ enum Qwen4ExpQSAQKKernel {
         else { return nil }
         let contract = contractOverride ?? 2
         let lanes = Qwen4ExpQSAQKLanes.active
+        let vector = lanes
+            && Qwen4ExpQSAQKLanes.vectorApplies(dimensions: dimensions, rotaryDim: rotaryDim)
         let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
         let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
         let launch = cachedLaunch(
             for: LaunchKey(
                 dtype: q.dtype, batch: batch, length: length, dimensions: dimensions,
                 queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
-                contract: contract, lanes: lanes)
+                contract: contract, lanes: lanes, vector: vector)
         ) {
-            (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel).prepare(
+            let chosen: MLXFast.MLXFastKernel = lanes
+                ? (vector ? Qwen4ExpQSAQKLanes.vectorKernel : Qwen4ExpQSAQKLanes.kernel)
+                : kernel
+            return chosen.prepare(
                 template: [
                     ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
                     ("ROT", rotaryDim), ("CONTRACT", contract),

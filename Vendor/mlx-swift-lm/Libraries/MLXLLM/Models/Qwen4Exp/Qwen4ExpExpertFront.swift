@@ -17,6 +17,7 @@ struct Qwen4ExpExpertFront {
         case separateLanes = "separate-lanes"
         case foldedLanesSums = "folded-lanes-sums"
         case foldedLanesPrepX = "folded-lanes-prep-x"
+        case foldedLanesShared = "folded-lanes-shared"
     }
 
     let gate: Packed
@@ -97,6 +98,9 @@ struct Qwen4ExpExpertFront {
         case .foldedLanesPrepX:
             guard eligible(input) else { return nil }
             return laneProducts(input, routeOnce: false, activationPrep: .prepared)
+        case .foldedLanesShared:
+            guard eligible(input) else { return nil }
+            return laneProducts(input, routeOnce: false, sharedRows: true)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -133,7 +137,8 @@ struct Qwen4ExpExpertFront {
         }
         let lanes = (2 ... 4).filter {
             switch choices.methods[$0] {
-            case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX: true
+            case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX,
+                .foldedLanesShared: true
             default: false
             }
         }
@@ -362,7 +367,8 @@ struct Qwen4ExpExpertFront {
             return incumbent
         }
         var best = method
-        guard best == .foldedLanes, laneSumsEnabled || lanePrepXEnabled else { return best }
+        guard best == .foldedLanes, laneSumsEnabled || lanePrepXEnabled || sharedRowsEnabled
+        else { return best }
 
         func routedRunner(_ candidate: Method, index: Int) -> Run {
             let block = blocks[index]
@@ -376,9 +382,10 @@ struct Qwen4ExpExpertFront {
             return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
         }
         var bestRunners = (0 ..< 3).map { routedRunner(best, index: $0) }
-        for (candidate, prep, enabled) in [
-            (Method.foldedLanesSums, ActivationPrep.sums, laneSumsEnabled),
-            (Method.foldedLanesPrepX, ActivationPrep.prepared, lanePrepXEnabled),
+        for (candidate, prep, shared, enabled) in [
+            (Method.foldedLanesSums, ActivationPrep.sums, false, laneSumsEnabled),
+            (Method.foldedLanesPrepX, ActivationPrep.prepared, false, lanePrepXEnabled),
+            (Method.foldedLanesShared, ActivationPrep.none, true, sharedRowsEnabled),
         ] where enabled {
             let trial = try? withError { error -> [Run]? in
                 for p in probes {
@@ -391,7 +398,7 @@ struct Qwen4ExpExpertFront {
                 }
                 guard
                     try lanesContractionMatches(
-                        rows: rows, routeOnce: false, activationPrep: prep)
+                        rows: rows, routeOnce: false, activationPrep: prep, sharedRows: shared)
                 else { return nil }
                 let candRunners = (0 ..< 3).map { routedRunner(candidate, index: $0) }
                 for i in 0 ..< 3 {

@@ -56,12 +56,16 @@ enum Qwen4ExpMTPFuseInputs {
     private struct Selection {
         let single: Bool
         let multi: Bool
+        /// Widths 2...8 whose shared-weight FC beat the two stock projections.
+        let shared: Set<Int>
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedModules: [ObjectIdentifier: Selection] = [:]
     nonisolated(unsafe) private static var normLaunches: [NormKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var fcLaunches: [FCKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var sharedLaunches:
+        [FCKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var countScalars: [Int: MLXArray] = [:]
 
     private static func cachedCount(_ count: Int) -> MLXArray {
@@ -119,7 +123,7 @@ enum Qwen4ExpMTPFuseInputs {
             let totalTokens = Optional(tokenEmbeddings.dim(0) * tokenEmbeddings.dim(1)),
             (1 ... maxTokens).contains(totalTokens),
             let sel = lock.withLock({ verifiedModules[id] }),
-            totalTokens == 1 ? sel.single : sel.multi,
+            totalTokens == 1 ? sel.single : sel.multi || sel.shared.contains(totalTokens),
             let banks = compatible(module)
         else { return nil }
         return launchUnchecked(
@@ -160,6 +164,15 @@ enum Qwen4ExpMTPFuseInputs {
             eps, countArr,
         ])
 
+        // Widths whose shared-weight FC won at load. One staged read of each
+        // `fc_hidden` row serves all four streams. A width that lost keeps the
+        // two stock projections below.
+        if total > 1, sharedWanted(module, total: total) {
+            return sharedLaunch(
+                module, banks: banks, normed: normed, batch: batch, tokens: tokens, total: total,
+                countArr: countArr)
+        }
+
         // For multi-token windows (`total >= 2`, i.e. `4 * total >= 8` stream rows),
         // MLX dispatches hardware matrix `affine_qmm_t` on `fcHidden`, which beats
         // scalar QMV while keeping the fused concurrent dual-RMSNorm launch above.
@@ -197,6 +210,59 @@ enum Qwen4ExpMTPFuseInputs {
         ])[0]
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_FUSE_SHARED=0` (also `false` / `no` / `off`) keeps
+    /// the two stock projections on every multi-token window. Read once.
+    static let sharedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FUSE_SHARED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Eight blocks of one lane: 8 weight bytes, one bf16 scale, one bf16
+    /// bias. 32 lanes: 3,072 bytes. One threadgroup owns one output row.
+    static let sharedStageBytes = 8 * 32 * (8 + 2 + 2)
+
+    private static func sharedWanted(_ module: Qwen4ExpMTPModule, total: Int) -> Bool {
+        guard sharedEnabled, (2 ... maxTokens).contains(total) else { return false }
+        return lock.withLock {
+            verifiedModules[ObjectIdentifier(module)]?.shared.contains(total) ?? false
+        }
+    }
+
+    private static func sharedLaunch(
+        _ module: Qwen4ExpMTPModule,
+        banks: (fcE: QuantizedLinear, bE: MLXArray, fcH: QuantizedLinear, bH: MLXArray),
+        normed: [MLXArray], batch: Int, tokens: Int, total: Int, countArr: MLXArray
+    ) -> MLXArray {
+        let key = FCKey(dtype: .bfloat16, bucket: total, batch: batch, tokens: tokens)
+        let prepared: MLXFast.MLXFastKernel.Launch = lock.withLock {
+            if let hit = sharedLaunches[key] { return hit }
+            let built = sharedKernel.prepare(
+                template: [("T", DType.bfloat16), ("TOKENS", total)],
+                grid: (32, 1_024, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[batch, tokens, 8_192]], outputDTypes: [.bfloat16])
+            if sharedLaunches.count < 32 { sharedLaunches[key] = built }
+            return built
+        }
+        return prepared([
+            normed[0], normed[1],
+            banks.fcE.weight, banks.fcE.scales, banks.bE,
+            banks.fcH.weight, banks.fcH.scales, banks.bH,
+        ])[0]
+    }
+
+    /// The two stock projections on already-normed rows. This is the launch
+    /// a shared width replaces, so the gate times this and not the norms.
+    private static func stockProjected(
+        _ module: Qwen4ExpMTPModule, normedEmbedding: MLXArray, normedHidden: MLXArray
+    ) -> MLXArray {
+        let batch = normedEmbedding.dim(0)
+        let tokens = normedEmbedding.dim(1)
+        let pe = module.fcEmbedding(normedEmbedding)
+        let ph = module.fcHidden(normedHidden.reshaped(batch, tokens, 4, 2_048))
+        return (pe.expandedDimensions(axis: -2) + ph).reshaped(batch, tokens, 8_192)
+    }
+
     @discardableResult
     static func preCheck(_ module: Qwen4ExpMTPModule) -> Bool {
         guard let banks = compatible(module) else { return false }
@@ -227,6 +293,11 @@ enum Qwen4ExpMTPFuseInputs {
         }
         var useSingle = false
         var useMulti = false
+        if !ok {
+            lock.withLock {
+                verifiedModules[id] = Selection(single: false, multi: false, shared: [])
+            }
+        }
         if ok {
             func choose(tokens: Int, label: String) -> Bool {
                 let es = (0 ..< 3).map { i in
@@ -258,8 +329,54 @@ enum Qwen4ExpMTPFuseInputs {
             }
             useSingle = choose(tokens: 1, label: "mtp fuse inputs T=1")
             useMulti = choose(tokens: 4, label: "mtp fuse inputs T=4")
+            var shared: Set<Int> = []
+            if sharedEnabled, Device.defaultDevice().deviceType == .gpu,
+                sharedStageBytes <= 16 * 1024
+            {
+                for width in 2 ... maxTokens {
+                    let probes = (0 ..< 3).map { i -> (MLXArray, MLXArray) in
+                        let e = MLXRandom.normal(
+                            [1, width, 2_048],
+                            key: MLXRandom.key(UInt64(0x4D54_6100 + width * 8 + i))
+                        ).asType(.bfloat16)
+                        let h = MLXRandom.normal(
+                            [1, width, 8_192],
+                            key: MLXRandom.key(UInt64(0x4D54_6200 + width * 8 + i))
+                        ).asType(.bfloat16)
+                        return (e, h)
+                    }
+                    eval(probes.flatMap { [$0.0, $0.1] })
+                    func candidate(_ pair: (MLXArray, MLXArray)) -> MLXArray {
+                        sharedLaunch(
+                            module, banks: banks, normed: [pair.0, pair.1],
+                            batch: 1, tokens: width, total: width,
+                            countArr: cachedCount(width))
+                    }
+                    let matched = probes.allSatisfy { pair in
+                        let got = candidate(pair)
+                        let ref = stockProjected(module, normedEmbedding: pair.0, normedHidden: pair.1)
+                        eval(got, ref)
+                        return got.shape == ref.shape
+                            && all(got.view(dtype: .uint16) .== ref.view(dtype: .uint16))
+                                .item(Bool.self)
+                    }
+                    guard matched else { continue }
+                    let faster = (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "mtp fuse shared weights rows=\(width)", outputs: 1
+                    ) { alternative, i in
+                        let pair = probes[i]
+                        if alternative { return [candidate(pair)] }
+                        return [
+                            stockProjected(
+                                module, normedEmbedding: pair.0, normedHidden: pair.1)
+                        ]
+                    }) ?? false
+                    if faster { shared.insert(width) }
+                }
+            }
             lock.withLock {
-                verifiedModules[id] = Selection(single: useSingle, multi: useMulti)
+                verifiedModules[id] = Selection(
+                    single: useSingle, multi: useMulti, shared: shared)
             }
         }
         FileHandle.standardError.write(
@@ -489,6 +606,100 @@ enum Qwen4ExpMTPFuseInputs {
                   }
                 }
               }
+            }
+            """,
+        header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader,
+        ensureRowContiguous: true)
+
+    /// One threadgroup per output row. The `fc_hidden` row is staged once
+    /// (eight bytes, one scale, one bias a lane) and every stream of every
+    /// token dots that stage. The embedding row is read once and broadcast
+    /// across the four streams, the same add as `pe + ph`. `qmv_unpack_h` and
+    /// `qmv_qdot_unpacked` are the stock 8-bit statements. Threadgroup is
+    /// 12 bytes a lane: 12,288 bytes at 1,024 rows.
+    private static let sharedKernel = MLXFast.metalKernel(
+        name: "qwen4_mtp_fuse_fc_shared",
+        inputNames: ["ne", "nh", "we", "se", "be", "wh", "sh", "bh"],
+        outputNames: ["y"],
+        source: """
+            constexpr int VPT = 8;
+            constexpr int BLOCK = VPT * 32;
+            constexpr int GS = 64;
+            constexpr int SCALE_STEP = GS / VPT;
+            constexpr int K_SIZE = 2048;
+            constexpr int N_SIZE = 2048;
+            const int n = int(threadgroup_position_in_grid.y);
+            const uint lane = thread_index_in_simdgroup;
+            if (n >= N_SIZE) { return; }
+
+            threadgroup uchar wS[8][32][8];
+            threadgroup T scS[8][32];
+            threadgroup T bsS[8][32];
+            {
+                const device uint8_t* src =
+                    (const device uint8_t*)wh + n * K_SIZE + int(lane) * VPT;
+                const device T* sc =
+                    sh + n * (K_SIZE / GS) + int(lane) / SCALE_STEP;
+                const device T* bs =
+                    bh + n * (K_SIZE / GS) + int(lane) / SCALE_STEP;
+                for (int blk = 0; blk < 8; ++blk) {
+                    for (int i = 0; i < VPT; ++i) wS[blk][lane][i] = src[blk * BLOCK + i];
+                    scS[blk][lane] = sc[blk * (BLOCK / GS)];
+                    bsS[blk][lane] = bs[blk * (BLOCK / GS)];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const device uint8_t* wse =
+                (const device uint8_t*)we + n * K_SIZE + int(lane) * VPT;
+            const device T* sce = se + n * (K_SIZE / GS) + int(lane) / SCALE_STEP;
+            const device T* bse = be + n * (K_SIZE / GS) + int(lane) / SCALE_STEP;
+
+            float res_e[TOKENS];
+            float res_h[TOKENS][4];
+            for (int t = 0; t < TOKENS; ++t) {
+                res_e[t] = 0.0f;
+                for (int s = 0; s < 4; ++s) res_h[t][s] = 0.0f;
+            }
+
+            for (int k = 0, blk = 0; k < K_SIZE; k += BLOCK, ++blk) {
+                float wfe[VPT];
+                qmv_unpack_h<VPT, 8>(wse, wfe);
+                const float se_v = float(sce[0]);
+                const float be_v = float(bse[0]);
+                float wfh[VPT];
+                // `qmv_unpack_h` for 8-bit: half, then float. The bytes are
+                // this block's staged copy of the lane's device load.
+                for (int i = 0; i < VPT; ++i) {
+                    wfh[i] = float(half(ushort(wS[blk][lane][i])));
+                }
+                const float sh_v = float(scS[blk][lane]);
+                const float bh_v = float(bsS[blk][lane]);
+                for (int t = 0; t < TOKENS; ++t) {
+                    float xve[VPT];
+                    const float sume = qmv_load_vector<T, VPT, 8>(
+                        ne + (size_t(t) * K_SIZE + k + int(lane) * VPT), xve);
+                    res_e[t] += qmv_qdot_unpacked<VPT, 8>(wfe, xve, se_v, be_v, sume);
+                    for (int s = 0; s < 4; ++s) {
+                        float xvh[VPT];
+                        const float sumh = qmv_load_vector<T, VPT, 8>(
+                            nh + ((size_t(t) * 4 + s) * K_SIZE + k + int(lane) * VPT), xvh);
+                        res_h[t][s] += qmv_qdot_unpacked<VPT, 8>(wfh, xvh, sh_v, bh_v, sumh);
+                    }
+                }
+                wse += BLOCK;
+                sce += BLOCK / GS;
+                bse += BLOCK / GS;
+            }
+
+            if (lane == 0) {
+                for (int t = 0; t < TOKENS; ++t) {
+                    const T pe = T(simd_sum(res_e[t]));
+                    for (int s = 0; s < 4; ++s) {
+                        const T ph = T(simd_sum(res_h[t][s]));
+                        y[(size_t(t) * 4 + s) * N_SIZE + n] = pe + ph;
+                    }
+                }
             }
             """,
         header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader,
