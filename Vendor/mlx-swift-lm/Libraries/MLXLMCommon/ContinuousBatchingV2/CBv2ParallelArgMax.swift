@@ -38,6 +38,10 @@ public enum CBv2ParallelArgMax {
     /// vocabulary.
     public final class DeferredValidVocab: @unchecked Sendable {
         public var limit: Int?
+        /// Set by a model that found the window's greedy tokens and non-finite
+        /// flags (`[rows * width]` int32) itself: exactly the values `pick`
+        /// gives on its logits. The returned logits are then a placeholder.
+        public var picked: (tokens: MLXArray, nonFinite: MLXArray)?
         public init() {}
     }
 
