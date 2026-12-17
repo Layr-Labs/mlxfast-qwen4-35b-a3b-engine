@@ -38,6 +38,18 @@ enum Qwen4ExpDraftListPick {
         guard enabled, prefixAllowed, prefix.dtype == .bfloat16, tailAllowed,
             Device.defaultDevice().deviceType == .gpu, verified
         else { return nil }
+        let expectedOutputs: Int = confidence ? 2 : 1
+        if prefixRows == 49_152, tail == nil || tail?.size == 64,
+            let launch = joined[confidence],
+            let result = try? withError({ fault -> [MLXArray] in
+                let out = launch([prefix, tail ?? prefix, entries ?? empty])
+                try fault.check()
+                return out
+            }), result.count == expectedOutputs
+        {
+            let probability: MLXArray? = confidence ? result[1] : nil
+            return (result[0], probability)
+        }
         return try? withError {
             plan(prefixRows: prefixRows, confidence: confidence)
                 .run(prefix, tail: tail, entries: entries ?? empty)
@@ -101,11 +113,83 @@ enum Qwen4ExpDraftListPick {
 
     static func preCheck() {
         guard enabled, Device.defaultDevice().deviceType == .gpu else { return }
-        if !verified {
+        if verified { _ = joined } else {
             FileHandle.standardError.write(
                 Data("[qwen4-mtp-list-pick] self-check mismatch, using stock reductions\n".utf8))
         }
     }
+
+    // Reuse the same Metal reductions inside a single threadgroup. The
+    // threadgroup barrier publishes all 32 partials to SIMD group zero.
+    // No global counter, shared scratch between calls or intergroup wait.
+    private static let joined: [Bool: MLXFast.MLXFastKernel.Launch] = {
+        guard Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_JOIN_LIST"),
+            verified else { return [:] }
+        var selected: [Bool: MLXFast.MLXFastKernel.Launch] = [:]
+        for gate in [true, false] {
+            let candidate = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+                let partial = partialSource.replacingOccurrences(
+                    of: "threadgroup_position_in_grid.x", with: "simdgroup_index_in_threadgroup")
+                let extra: String = gate ? confidenceSource : ""
+                let source = "threadgroup float parts[96];\n{\n" + partial
+                    + "\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                    + "if (simdgroup_index_in_threadgroup == 0) {\n"
+                    + finishSource + "\n" + extra + "\n}"
+                let name: String = gate ? "qwen4_list_one_gate" : "qwen4_list_one_pick"
+                let names: [String] = gate ? ["token", "probability"] : ["token"]
+                let dtypes: [DType] = gate ? [.int32, .float32] : [.int32]
+                let kernel = MLXFast.metalKernel(
+                    name: name, inputNames: ["prefix", "tail", "entries"],
+                    outputNames: names, source: source)
+                let launch = kernel.prepare(
+                    template: [("PARTS", 32), ("GATE", gate), ("PREFIX", 49_152)],
+                    grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                    outputShapes: Array(repeating: [1], count: names.count), outputDTypes: dtypes)
+                let stock = plan(prefixRows: 49_152, confidence: gate)
+                var samples: [[MLXArray]] = []
+                func run(_ args: [MLXArray], _ alt: Bool) -> [MLXArray] {
+                    if alt { return launch(args) }
+                    guard let result = stock.run(args[0], tail: args[1], entries: args[2])
+                    else { return [] }
+                    if let p = result.confidence { return [result.token, p] }
+                    return [result.token]
+                }
+                for n in [0, 11, 64, 1] {
+                    var values: [Float] = (0 ..< 49_152).map { i -> Float in
+                        Float((i * 191) % 1021 - 510) / 128
+                    }
+                    values[127] = 12
+                    values[49_151] = 12
+                    var tail = [Float](repeating: 14, count: 64)
+                    if n == 11 { tail = [Float](repeating: 12, count: 64) }
+                    if n == 1 { tail[0] = .nan }
+                    let ids: [Int32] = (0 ..< 64).map { i -> Int32 in Int32(70000 + i) }
+                    let args: [MLXArray] = [
+                        MLXArray(values).asType(.bfloat16), MLXArray(tail).asType(.bfloat16),
+                        MLXArray([Int32(n)] + ids),
+                    ]
+                    let ref = run(args, false)
+                    let out = run(args, true)
+                    try fault.check()
+                    guard ref.count == names.count, out.count == ref.count else { return nil }
+                    try checkedEval(ref + out)
+                    for j in ref.indices {
+                        guard ref[j].view(dtype: .uint32).asArray(UInt32.self)
+                            == out[j].view(dtype: .uint32).asArray(UInt32.self) else { return nil }
+                    }
+                    samples.append(args)
+                }
+                let win = try Qwen4ExpKernelChoice.preferAlternative(
+                    name, outputs: names.count, trials: 12, cutoff: 0.97
+                ) { alt, i in run(samples[i], alt) }
+                try fault.check()
+                if win { return launch }
+                return nil
+            }
+            if let candidate { selected[gate] = candidate }
+        }
+        return selected
+    }()
 
     // Reject a different MLX reduction geometry or compiler arithmetic.
     // Probe a head tie, a one-ID tail, a partial group and a full tail.

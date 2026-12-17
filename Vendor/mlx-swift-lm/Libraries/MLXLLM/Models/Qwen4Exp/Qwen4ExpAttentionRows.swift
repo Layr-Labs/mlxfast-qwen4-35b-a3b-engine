@@ -70,8 +70,13 @@ struct Qwen4ExpAttentionRows {
     }
 
     func assistant(_ x: MLXArray, cache: any CBv2AttendingLayerCache) -> Bool {
-        guard x.ndim == 3, assistantWidths.contains(x.dim(1)), x.dim(0) == 1,
-            x.dtype == .bfloat16, x.dim(2) == 4096, stream == StreamOrDevice.default,
+        guard x.ndim == 3, x.dim(0) == 1, x.dtype == .bfloat16, x.dim(2) == 4096
+        else { return false }
+        return assistant(width: x.dim(1), cache: cache)
+    }
+
+    func assistant(width: Int, cache: any CBv2AttendingLayerCache) -> Bool {
+        guard assistantWidths.contains(width), stream == StreamOrDevice.default,
             let layer = cache as? CBv2LayerCache, layer.rows.count == 1,
             layer.rows[0] is CBv2FullSequenceKV, layer.kind.attention == .full,
             !layer.kind.isBidirectional, !layer.qwen4SerializesRectangularAttention,

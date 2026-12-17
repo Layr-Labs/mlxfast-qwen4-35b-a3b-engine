@@ -154,6 +154,19 @@ final class Qwen4ExpMTPModule: Module {
         selectOutputRow: MLXArray? = nil,
         deferCopyQuery: Bool = false
     ) -> MLXArray {
+        forwardTail(
+            hidden: hidden, nextTokenIds: nextTokenIds, embedTokens: embedTokens, cache: cache,
+            selectOutputRow: selectOutputRow, deferCopyQuery: deferCopyQuery, fuse: false).hidden
+    }
+
+    func forwardTail(
+        hidden: MLXArray,
+        nextTokenIds: MLXArray,
+        embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache],
+        selectOutputRow: MLXArray? = nil,
+        deferCopyQuery: Bool = false, fuse: Bool = true
+    ) -> (hidden: MLXArray, mixed: MLXArray?) {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
             fuseInputs(
@@ -171,6 +184,23 @@ final class Qwen4ExpMTPModule: Module {
             && Qwen4ExpStageRepeat.spec == nil
             && Qwen4ExpDecodeProfile.dumpDirectory == nil
             && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        if fuse, Qwen4ExpFinalHCFused.injectEnabled, layers.count == 1,
+            let layer = layers.first, canSelectEarly || selectOutputRow == nil
+        {
+            let earlyRow: MLXArray? = canSelectEarly ? selectOutputRow : nil
+            let tail = layer.cbv2ForwardDeferred(
+                .hidden(residual), inputIds: nextTokenIds, modelLayerIndex: 0,
+                attentionCache: cache[0], recurrentState: [], positionIds: nil,
+                selectOutputRow: earlyRow,
+                deferCopyQuery: canSelectEarly && deferCopyQuery)
+            if case .pending(let b, let h, let g) = tail,
+                let out = Qwen4ExpFinalHCFused.applyPending(
+                    hyperConnectionMixer, branch: b, hyper: h, injection: g)
+            {
+                return (out.hidden, out.mixed)
+            }
+            return (layer.materialize(tail), nil)
+        }
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
                 residual,
@@ -185,7 +215,7 @@ final class Qwen4ExpMTPModule: Module {
         if let row = selectOutputRow, !canSelectEarly {
             residual = take(residual, row, axis: 1)
         }
-        return residual
+        return (residual, nil)
     }
 
     func callAsFunction(
@@ -358,7 +388,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let selectLast: MLXArray? =
             hidden.dim(0) == 1 && hidden.dim(1) > 1
             ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil
-        let residual = mtp.forwardResidual(
+        let (residual, fused) = mtp.forwardTail(
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
@@ -367,7 +397,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let lastResidual =
             residual.dim(1) == 1
             ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
-        let lastMixed = Qwen4ExpDecodeProfile.stage("final_hc") {
+        let lastMixed = fused ?? Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(lastResidual)
         }
         return (lastMixed, lastResidual)
@@ -474,7 +504,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         for layer in assistant.mtp.layers {
             _ = layer.selfAttn?.prepareTile3()
         }
-        Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
+        Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer, assistant: true)
+        if assistant.mtp.layers.count == 1 {
+            Qwen4ExpMTPDirectSDPA.prepare(assistant.mtp.layers.first?.selfAttn)
+        }
         Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
         Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
@@ -3567,11 +3600,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
         }
-        let residual = mtp.forwardResidual(
+        let (residual, fused) = mtp.forwardTail(
             hidden: targetHidden, nextTokenIds: tokens,
             embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
             selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
+        let mixed = fused ?? Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(residual)
         }
         // A round that verifies a full 12-token context copy is very likely
@@ -3682,15 +3715,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
     /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), else two: a head round never builds a third draft (`hi` is
-    /// infinite). Copied rounds (no gate) keep their planned depth.
+    /// dropped), else two, or three at or above 0.995. Copied rounds (no gate) keep their planned depth.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, .infinity)
+        return (0.60, 0.995)
     }()
 
     /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head

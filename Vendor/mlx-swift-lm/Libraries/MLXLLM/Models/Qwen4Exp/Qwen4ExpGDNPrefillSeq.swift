@@ -209,7 +209,7 @@ enum Qwen4ExpGDNPrefillSeq {
     /// (kill switch, flags, geometry, or the shared path selected).
     static func update(
         q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray, aLog: MLXArray,
-        dtBias: MLXArray, state: MLXArray
+        dtBias: MLXArray, state: MLXArray, gates: (MLXArray, MLXArray)? = nil
     ) -> (MLXArray, MLXArray)? {
         guard enabledInProcess, sharedPathIsExactBlocked, q.ndim == 4, v.ndim == 4,
             let plan = lock.withLock({ selected[geometry(q: q, v: v)] }),
@@ -218,7 +218,8 @@ enum Qwen4ExpGDNPrefillSeq {
         let paired = plan.paired && q.dim(1).isMultiple(of: 4)
             && Device.defaultDevice().deviceType == .gpu
         guard paired || plan.variant != nil else { return nil }
-        let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+        let (g, beta): (MLXArray, MLXArray) = gates
+            ?? Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
         let state = state.dtype == .float32 ? state : state.asType(.float32)
         if paired {
             let outputs = pair(Window(q: q, k: k, v: v, g: g, beta: beta, state: state))

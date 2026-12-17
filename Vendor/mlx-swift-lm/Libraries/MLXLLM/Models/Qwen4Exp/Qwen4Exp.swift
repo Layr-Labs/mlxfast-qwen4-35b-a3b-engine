@@ -1250,6 +1250,7 @@ final class Qwen4ExpAttention: Module {
     private var tile3Verified = false
     var projectionRows = Qwen4ExpAttentionRows()
     var copyCache = Qwen4ExpCopyCache()
+    var mtpDirectWidths = Set<Int>()
 
     func prepareTile3() -> Bool {
         tile3Verified = tileProjectionFold && indexer.kvHeads == 1
@@ -1531,6 +1532,17 @@ final class Qwen4ExpAttention: Module {
                 }
                 rawIndexKeysArg = nil
             }
+            let mtpGate: MLXArray? =
+                !mtpDirectWidths.isEmpty && mtpDirectWidths.contains(L) && !queryFree
+                && positionIds == nil && Qwen4ExpFusions.isEnabled && qsaType == x.dtype
+                && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
+            var directRow: MLXArray?
+            if mtpGate != nil, let assistantRow, assistantRow.shape == [1],
+                assistantRow.dtype == .int32, L > 1, Qwen4ExpMTPDirectSDPA.selectRow,
+                projectionRows.assistant(width: L, cache: cache)
+            {
+                directRow = assistantRow
+            }
             output = attendProjectedImpl(
                 x, queries: queries, keys: keys, values: values,
                 cache: cache, positionIds: positionIds,
@@ -1538,7 +1550,7 @@ final class Qwen4ExpAttention: Module {
                 rawIndexKeys: rawIndexKeysArg,
                 skipIndexQueries: denseIndexKeyOnly,
                 roped: prepared != nil,
-                fusedGate: fusedGate,
+                fusedGate: fusedGate, mtpGate: mtpGate, directRow: directRow,
                 // A verify window's own attention launch can do the q/k norm
                 // and rope `prepared` would (the same values; checked at load).
                 prework: prepared != nil && copied == nil && (2 ... 4).contains(L)
@@ -1917,7 +1929,8 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
-        fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
+        fusedGate: MLXArray? = nil, mtpGate: MLXArray? = nil,
+        directRow: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
         alreadyGated: inout Bool,
         tailQueryRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
@@ -2264,6 +2277,14 @@ final class Qwen4ExpAttention: Module {
                 arrays: { [$0.output] })
             alreadyGated = result.gated
             return result.output
+        }
+        if let mtpGate, let layer = cache as? CBv2LayerCache,
+            let direct = layer.qwen4UpdateAndAttendGated(
+                queries: queries, keys: keys, values: values, gate: mtpGate, scale: scale, selectedRow: directRow)
+        {
+            alreadyGated = direct.gated
+            if direct.gated { return direct.output }
+            return direct.output.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype)
         }
         return Qwen4ExpDecodeProfile.substage("qsa.dense") {
             // `denseDecodeRead`: the covering read where it applies (nil,
@@ -2764,12 +2785,12 @@ final class Qwen4ExpDecoderLayer: Module {
             (mlpHyper, mlpMixed, mlpInject) = mlpHyperConnection.injectThenProject(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
         } else {
-            hiddenStates = applyHyperInjection(
+            hiddenStates = Self.applyHyperInjection(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
             (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
         }
         let mlpBranch = Qwen4ExpSparseMoePrefill.apply(mlp, mlpMixed) ?? mlp(mlpMixed)
-        return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+        return Self.applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
     func cbv2Forward(
@@ -2814,7 +2835,7 @@ final class Qwen4ExpDecoderLayer: Module {
             return hidden
         case .pending(let branch, let hyper, let injection):
             return Qwen4ExpDecodeProfile.stage("mlp_residual") {
-                applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
+                Self.applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
             }
         }
     }
@@ -3251,7 +3272,7 @@ final class Qwen4ExpDecoderLayer: Module {
         } else {
             let effectiveAttnHyper: MLXArray
             if let first = deferredFirstInjection {
-                effectiveAttnHyper = applyHyperInjection(
+                effectiveAttnHyper = Self.applyHyperInjection(
                     branch: first.branch, hyper: hcAttnHyper, injection: first.injection)
             } else {
                 effectiveAttnHyper = hcAttnHyper
@@ -3273,7 +3294,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
             } else {
                 hiddenStates = P.stage("attn_residual") {
-                    applyHyperInjection(
+                    Self.applyHyperInjection(
                         branch: hcAttnBranch, hyper: effectiveAttnHyper, injection: hcAttnInject)
                 }
                 P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
@@ -3338,7 +3359,7 @@ final class Qwen4ExpDecoderLayer: Module {
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 
-    private func applyHyperInjection(
+    static func applyHyperInjection(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
     ) -> MLXArray {
         if Qwen4ExpFusions.isEnabled {
@@ -4462,7 +4483,7 @@ final class Qwen4ExpTextModelInner: Module {
                         tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
                     pleHidden = (hiddenA, hiddenB)
                 }
-                let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
+                let seededPLE: Int? = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
                 func seed() -> Bool {
                     states.allSatisfy {
                         $0 == seededPLE || secondState.seedFromDetached($0, from: firstState)
@@ -4479,10 +4500,10 @@ final class Qwen4ExpTextModelInner: Module {
                     // embeddings (`.hidden`), layer 1's mixers take the PLE sums:
                     // both layers' mixers are made per window, then projected as
                     // one (`pairedHiddenInput`).
-                    prepared =
-                        layer.pairedInput(a, b)
-                        ?? (Qwen4ExpCopyPrefix.pairLeadShare
-                            ? layer.pairedHiddenInput(a, b, pleHidden: pleHidden) : nil)
+                    prepared = layer.pairedInput(a, b)
+                    if prepared == nil, Qwen4ExpCopyPrefix.pairLeadShare {
+                        prepared = layer.pairedHiddenInput(a, b, pleHidden: pleHidden)
+                    }
                     if let prepared, Qwen4ExpVerifyTile8.window?.pairedOutput != nil {
                         branches = layer.pairedRecurrent(
                             prepared, modelLayerIndex: i, first: firstState, second: secondState,
@@ -6134,7 +6155,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLast: Bool = {
         let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LAST")
         if enabledByEnvironment, adjacentLayers > 0 {
-            let msg =
+            let msg: String =
                 on
                 ? "[qwen4-pair] last layer paired: the short round is the head alone\n"
                 : "[qwen4-pair] last layer not paired (DARKBLOOM_QWEN4_MTP_PAIR_LAST=0)\n"
@@ -6323,7 +6344,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLeadShare: Bool = {
         let on = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE")
         if enabledByEnvironment, adjacentLayers > 0, pairLeadLayers > 0 {
-            let msg =
+            let msg: String =
                 on
                 ? "[qwen4-pair] lead layers 0 and 1 share their DeltaNet projections and step\n"
                 : "[qwen4-pair] lead layers 0 and 1 per window (DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE=0)\n"

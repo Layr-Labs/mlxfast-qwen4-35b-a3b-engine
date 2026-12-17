@@ -17,7 +17,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
+        case parallel, split, parallelR1, parallelR2, splitR2, dedup4, dedup2, balanced4
     }
 
     private struct Plan {
@@ -39,6 +39,7 @@ struct Qwen4ExpExpertTail {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PICK"] else { return nil }
         let parts = raw.split(separator: ":").map(String.init)
         guard let name = parts.first, parts.count < 2 || parts[1] == String(rows) else { return nil }
+        if name == "parallelR1" { return nil } // Only through the checked cold race.
         return Method(rawValue: name)
     }
 
@@ -90,7 +91,7 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 {
+        if plan.method == .parallel || plan.method == .parallelR1 || plan.method == .parallelR2 || plan.method == .balanced4 {
             inputs.append(contentsOf: [scores, gate])
             return plan.launch(inputs).first
         }
@@ -114,7 +115,19 @@ struct Qwen4ExpExpertTail {
         else { return }
         let blocks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
         for rows in 2 ... 4 {
-            let plan = try? withError { _ in try select(blocks, rows: rows) }
+            var plan = try? withError { _ in try select(blocks, rows: rows) }
+            // Keep the warmed, bit-checked incumbent on any trial error.
+            if let baseline = plan, baseline.method == .parallelR2,
+                pick(rows: rows) == nil, layers.count >= 16,
+                Qwen4ExpLaneSums.on("tail"), Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_R1"),
+                let scalar = try? withError({ error -> Plan? in
+                    let result = try coldScalar(layers, rows: rows, baseline: baseline)
+                    try error.check()
+                    return result
+                })
+            {
+                plan = scalar
+            }
             lock.withLock { selected[rows] = plan }
             let name = plan?.method.rawValue ?? "stock"
             let message = "[qwen4-expert-tail] rows=\(rows) selected \(name)\n"
@@ -212,6 +225,52 @@ struct Qwen4ExpExpertTail {
         return winner
     }
 
+    // Rotate through 16 distinct weight banks. Each sample covers all banks
+    // once so a hot three-layer working set cannot select the smaller tile.
+    private static func coldScalar(
+        _ layers: [Qwen4ExpDecoderLayer], rows: Int, baseline: Plan
+    ) throws -> Plan? {
+        let candidate = makePlan(.parallelR1, rows: rows)
+        var ring: [(Self, [MLXArray])] = []
+        for i in 0 ..< 16 {
+            let block = layers[i * (layers.count - 1) / 15].mlp
+            let args = inputs(rows: rows, common: [0, 2, 4, 8][i % 4])
+            guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(
+                block.sharedExpert.downProj, rows: rows),
+                let banks = block.switchMLP.qwen4DecodeBanks(args[2])
+            else { return nil }
+            let problem = Self(shared: shared, routed: banks.down, rows: rows)
+            guard problem.validBanks else { return nil }
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            try checkedEval(args)
+            ring.append((problem, args))
+        }
+        func replay(_ plan: Plan) -> [MLXArray] {
+            var outputs: [MLXArray] = []
+            for (problem, a) in ring {
+                guard let y = problem.run(plan, a[0], a[1], a[2], a[3], a[4]) else { return [] }
+                outputs.append(y)
+            }
+            return outputs
+        }
+        let reference = replay(baseline)
+        let trial = replay(candidate)
+        guard reference.count == ring.count, trial.count == ring.count else { return nil }
+        try checkedEval(reference + trial)
+        for i in reference.indices {
+            guard Qwen4ExpPrefillMoE.sameBits(reference[i], trial[i]) else { return nil }
+        }
+        let won = try Qwen4ExpKernelChoice.preferAlternative(
+            "expert tail cold R1 rows=\(rows)", outputs: ring.count,
+            timeGraphConstruction: false, trials: 10, cutoff: 0.97
+        ) { alternate, _ in
+            let plan: Plan = alternate ? candidate : baseline
+            return replay(plan)
+        }
+        if won { return candidate }
+        return nil
+    }
+
     // Synthetic rows, real banks. Cover disjoint and overlapping expert sets
     // at varying ranks, including the first and last expert. No router work.
     private static func inputs(rows: Int, common: Int) -> [MLXArray] {
@@ -288,7 +347,7 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
+            method == .parallelR1 || method == .parallelR2 || method == .balanced4
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
         let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
@@ -332,8 +391,8 @@ struct Qwen4ExpExpertTail {
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
                 grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
-        case .parallel, .parallelR2:
-            let r = method == .parallelR2 ? 2 : 4
+        case .parallel, .parallelR2, .parallelR1:
+            let r: Int = method == .parallelR1 ? 1 : (method == .parallelR2 ? 2 : 4)
             launch = parallel.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
                 grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),

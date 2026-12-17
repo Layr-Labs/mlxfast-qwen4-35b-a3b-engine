@@ -56,6 +56,7 @@ enum Qwen4ExpMTPFuseInputs {
     private struct Selection {
         let single: Bool
         let multi: Bool
+        let fusedWidths: Set<Int>
     }
 
     private static let lock = NSLock()
@@ -123,14 +124,15 @@ enum Qwen4ExpMTPFuseInputs {
             let banks = compatible(module)
         else { return nil }
         return launchUnchecked(
-            module, banks: banks, tokenEmbeddings: tokenEmbeddings, hidden: hidden)
+            module, banks: banks, tokenEmbeddings: tokenEmbeddings, hidden: hidden,
+            dual: hidden.dim(0) == 1 && sel.fusedWidths.contains(totalTokens))
     }
 
     private static func launchUnchecked(
         _ module: Qwen4ExpMTPModule,
         banks: (fcE: QuantizedLinear, bE: MLXArray, fcH: QuantizedLinear, bH: MLXArray),
-        tokenEmbeddings: MLXArray, hidden: MLXArray
-    ) -> MLXArray {
+        tokenEmbeddings: MLXArray, hidden: MLXArray, dual: Bool = false
+    ) -> MLXArray? {
         let batch = tokenEmbeddings.dim(0)
         let tokens = tokenEmbeddings.dim(1)
         let total = batch * tokens
@@ -160,16 +162,15 @@ enum Qwen4ExpMTPFuseInputs {
             eps, countArr,
         ])
 
-        // For multi-token windows (`total >= 2`, i.e. `4 * total >= 8` stream rows),
-        // MLX dispatches hardware matrix `affine_qmm_t` on `fcHidden`, which beats
-        // scalar QMV while keeping the fused concurrent dual-RMSNorm launch above.
-        if total > 1 {
+        guard normed.count == 2 else { return nil }
+        // The ordinary multi-token path remains the comparison and fallback.
+        if total > 1 && !dual {
             let pe = module.fcEmbedding(normed[0].reshaped(batch, tokens, 2_048))
             let ph = module.fcHidden(normed[1].reshaped(batch, tokens, 4, 2_048))
             return (pe.expandedDimensions(axis: -2) + ph).reshaped(batch, tokens, 8_192)
         }
 
-        let fKey = FCKey(dtype: .bfloat16, bucket: 1, batch: batch, tokens: tokens)
+        let fKey = FCKey(dtype: .bfloat16, bucket: total, batch: batch, tokens: tokens)
         let fLaunch: MLXFast.MLXFastKernel.Launch = lock.withLock {
             if let hit = fcLaunches[fKey] { return hit }
             let r = rowsPerSimdgroup
@@ -180,7 +181,7 @@ enum Qwen4ExpMTPFuseInputs {
                     ("N_SIZE", 2_048),
                     ("GS", 64),
                     ("ROWS", r),
-                    ("MAX_T", 1),
+                    ("MAX_T", total),
                 ],
                 grid: (32, 2, 2_048 / (2 * r)),
                 threadGroup: (32, 2, 1),
@@ -194,7 +195,7 @@ enum Qwen4ExpMTPFuseInputs {
             banks.fcE.weight, banks.fcE.scales, banks.bE,
             banks.fcH.weight, banks.fcH.scales, banks.bH,
             countArr,
-        ])[0]
+        ]).first
     }
 
     @discardableResult
@@ -216,8 +217,8 @@ enum Qwen4ExpMTPFuseInputs {
                 module.fcEmbedding(module.preFcNormEmbedding(e)).expandedDimensions(axis: -2)
                 + module.fcHidden(module.preFcNormHidden(h).reshaped(1, tokens, 4, 2_048))
             ).reshaped(1, tokens, 8_192)
-            let candidate = launchUnchecked(
-                module, banks: banks, tokenEmbeddings: e, hidden: h)
+            guard let candidate = launchUnchecked(
+                module, banks: banks, tokenEmbeddings: e, hidden: h) else { return false }
             eval(stock, candidate)
             if !all(stock.view(dtype: .uint16) .== candidate.view(dtype: .uint16))
                 .item(Bool.self)
@@ -229,12 +230,12 @@ enum Qwen4ExpMTPFuseInputs {
         var useMulti = false
         if ok {
             func choose(tokens: Int, label: String) -> Bool {
-                let es = (0 ..< 3).map { i in
+                let es: [MLXArray] = (0 ..< 3).map { i -> MLXArray in
                     MLXRandom.normal(
                         [1, tokens, 2_048], key: MLXRandom.key(UInt64(0x4D54_5100 + tokens * 8 + i))
                     ).asType(.bfloat16)
                 }
-                let hs = (0 ..< 3).map { i in
+                let hs: [MLXArray] = (0 ..< 3).map { i -> MLXArray in
                     MLXRandom.normal(
                         [1, tokens, 8_192], key: MLXRandom.key(UInt64(0x4D54_5200 + tokens * 8 + i))
                     ).asType(.bfloat16)
@@ -242,10 +243,10 @@ enum Qwen4ExpMTPFuseInputs {
                 eval(es + hs)
                 return (try? Qwen4ExpKernelChoice.preferAlternative(label, outputs: 1) { alt, i in
                     if alt {
-                        return [
-                            launchUnchecked(
-                                module, banks: banks, tokenEmbeddings: es[i], hidden: hs[i])
-                        ]
+                        guard let result = launchUnchecked(
+                            module, banks: banks, tokenEmbeddings: es[i], hidden: hs[i])
+                        else { return [] }
+                        return [result]
                     }
                     let stock = (
                         module.fcEmbedding(module.preFcNormEmbedding(es[i]))
@@ -258,8 +259,45 @@ enum Qwen4ExpMTPFuseInputs {
             }
             useSingle = choose(tokens: 1, label: "mtp fuse inputs T=1")
             useMulti = choose(tokens: 4, label: "mtp fuse inputs T=4")
+            var fused = Set<Int>()
+            if useMulti, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_DUAL_FC") {
+                for width in 2 ... 4 {
+                    let passed = try? withError { fault -> Bool in
+                        var samples: [(MLXArray, MLXArray)] = []
+                        for i in 0 ..< 3 {
+                            let seed = UInt64(0x4d54_5500 + 8 * width + 2 * i)
+                            let e = MLXRandom.normal([1, width, 2048], key: MLXRandom.key(seed))
+                                .asType(.bfloat16)
+                            let h = MLXRandom.normal([1, width, 8192], key: MLXRandom.key(seed + 1))
+                                .asType(.bfloat16)
+                            let pe = module.fcEmbedding(module.preFcNormEmbedding(e))
+                            let ph = module.fcHidden(module.preFcNormHidden(h).reshaped(1, width, 4, 2048))
+                            let ref = (pe.expandedDimensions(axis: -2) + ph).reshaped(1, width, 8192)
+                            guard let test = launchUnchecked(
+                                module, banks: banks, tokenEmbeddings: e, hidden: h, dual: true)
+                            else { return false }
+                            try fault.check()
+                            try checkedEval(ref, test)
+                            guard Qwen4ExpPrefillMoE.sameBits(ref, test) else { return false }
+                            samples.append((e, h))
+                        }
+                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                            "MTP dual FC width=\(width)", outputs: 1, trials: 10
+                        ) { alt, i in
+                            let (e, h) = samples[i]
+                            guard let out = launchUnchecked(
+                                module, banks: banks, tokenEmbeddings: e, hidden: h, dual: alt)
+                            else { return [] }
+                            return [out]
+                        }
+                        try fault.check()
+                        return faster
+                    }
+                    if passed == true { fused.insert(width) }
+                }
+            }
             lock.withLock {
-                verifiedModules[id] = Selection(single: useSingle, multi: useMulti)
+                verifiedModules[id] = Selection(single: useSingle, multi: useMulti, fusedWidths: fused)
             }
         }
         FileHandle.standardError.write(

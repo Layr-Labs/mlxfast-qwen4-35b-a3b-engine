@@ -27,7 +27,7 @@ enum Qwen4ExpPairAttention {
     }
     private static func numbers(_ key: String, count: Int) -> [Int]? {
         guard let raw = text(key) else { return nil }
-        let parts = raw.split(separator: "x").compactMap { Int($0) }
+        let parts: [Int] = raw.split(separator: "x").compactMap { v -> Int? in Int(v) }
         guard parts.count == count else {
             report(key, "not a shape: \(raw)")
             return nil
@@ -83,7 +83,8 @@ enum Qwen4ExpPairAttention {
 
     /// Two windows `[1, 4, k]` and the same rows in one array, three scales.
     private static func probes(_ k: Int, seed: Int) -> [(a: MLXArray, b: MLXArray, both: MLXArray)] {
-        [Float(0.5), 4, 0.01].enumerated().map { i, factor in
+        var result: [(a: MLXArray, b: MLXArray, both: MLXArray)] = []
+        for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
             func window(_ w: Int) -> MLXArray {
                 let key: MLXArray = MLXRandom.key(UInt64(0x3858_0000 + seed * 16 + i * 2 + w))
                 let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
@@ -91,8 +92,9 @@ enum Qwen4ExpPairAttention {
             }
             let a = window(0)
             let b = window(1)
-            return (a, b, concatenated([a, b], axis: 1))
+            result.append((a, b, concatenated([a, b], axis: 1)))
         }
+        return result
     }
 
     /// One SIMD group: TC tokens (0 to 3 from `xa`, 4 to 7 from `xb`) by R output
@@ -195,7 +197,7 @@ enum Qwen4ExpPairAttention {
     nonisolated(unsafe) private static var attentionLaunch: Launch?
 
     private static func inputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
-        banks.flatMap { [$0.weight, $0.scales, $0.biases] }
+        banks.flatMap { bank -> [MLXArray] in [bank.weight, bank.scales, bank.biases] }
     }
 
     /// The four projections of two windows `[1, 4, 2048]`, or nil: today's launch.
@@ -206,12 +208,16 @@ enum Qwen4ExpPairAttention {
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
             let launch = lock.withLock({ attentionLaunch }), valid(banks)
         else { return nil }
-        let out = launch([pair.0, pair.1] + inputs(banks))
-        return out.count == 4 ? out : nil
+        let out = (try? withError { error -> [MLXArray]? in
+            let o = launch([pair.0, pair.1] + inputs(banks))
+            try error.check()
+            return o.count == 4 ? o : nil
+        }) ?? nil
+        return out
     }
 
     private static func valid(_ banks: [Qwen4ExpTileProjection]) -> Bool {
-        banks.map { $0.weight.dim(0) } == attentionSizes
+        banks.map { bank -> Int in bank.weight.dim(0) } == attentionSizes
             && banks.allSatisfy {
                 $0.bits == 8 && $0.groupSize == 64 && $0.weight.dtype == .uint32
                     && $0.weight.ndim == 2 && $0.weight.dim(1) == 512
@@ -227,7 +233,7 @@ enum Qwen4ExpPairAttention {
     ) {
         guard let shape = attentionShape, valid(banks), lock.withLock({ attentionLaunch == nil })
         else { return }
-        let tiles = attentionSizes.map { ($0 + shape.span - 1) / shape.span }
+        let tiles: [Int] = attentionSizes.map { n -> Int in (n + shape.span - 1) / shape.span }
         let launch = attentionKernel.prepare(
             template: [
                 ("T", DType.bfloat16), ("TC", shape.tokens), ("ROWS", shape.rows),
@@ -235,7 +241,7 @@ enum Qwen4ExpPairAttention {
                 ("T3", tiles[0] + tiles[1] + tiles[2]),
             ],
             grid: (32, shape.groups, tiles.reduce(0, +)), threadGroup: (32, shape.groups, 1),
-            outputShapes: attentionSizes.map { [1, 8, $0] },
+            outputShapes: attentionSizes.map { n -> [Int] in [1, 8, n] },
             outputDTypes: Array(repeating: DType.bfloat16, count: 4))
         let ok = passes {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -254,7 +260,9 @@ enum Qwen4ExpPairAttention {
 
     private static let attentionKernel = MLXFast.metalKernel(
         name: "qwen4_pair_attention_inputs",
-        inputNames: ["x", "x2"] + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
+        inputNames: ["x", "x2"] + (0 ..< 4).flatMap { i -> [String] in
+            ["w\(i)", "scales\(i)", "biases\(i)"]
+        },
         outputNames: ["y0", "y1", "y2", "y3"],
         source: """
             const uint sg = simdgroup_index_in_threadgroup;
