@@ -1290,21 +1290,26 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         hit: Bool
     )
 
-    /// Whether the round in construction may carry a paired next window.
-    func copyPairAllowed(requestState: any CBv2MTPRequestState) -> Bool
+    /// Whether a paired (lockstep) next window may start this round.
+    func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool
 
-    /// Whether the next round may pair if the round in flight is accepted in
-    /// full; the ordinary early start is then left out for it.
-    func copyPairExpectedNext(requestState: any CBv2MTPRequestState) -> Bool
+    /// Whether pairing is armed next round if this round is accepted in full.
+    func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool
 
-    /// A paired next window was dropped, abandoned or not built.
-    func recordCopyPairDropped(requestState: any CBv2MTPRequestState)
+    /// Outcome of a staged paired next window (adopted or discarded).
+    func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    )
 }
 
 extension CBv2MTPCopyPrefixPredicting {
-    package func copyPairAllowed(requestState: any CBv2MTPRequestState) -> Bool { true }
-    package func copyPairExpectedNext(requestState: any CBv2MTPRequestState) -> Bool { false }
-    package func recordCopyPairDropped(requestState: any CBv2MTPRequestState) {}
+    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
+    package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
+    package func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    ) {}
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into

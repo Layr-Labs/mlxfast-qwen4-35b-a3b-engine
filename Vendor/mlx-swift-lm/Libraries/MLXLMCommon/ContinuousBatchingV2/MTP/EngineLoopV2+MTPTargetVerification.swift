@@ -60,14 +60,10 @@ extension EngineLoopV2 {
                 let state = copyPrefixAssistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
             {
-                let hit: Bool = copyPrefixAdoption?.adopted == true
-                predictor.recordCopyPrefixOutcome(requestState: state, hit: hit)
-                // A paired window of this request that was not adopted ends
-                // pairing for the request (the drafter's rule).
-                if !hit, let staged = stagedCopyPrefix, staged.isAdjacent, rows.count == 1,
-                    staged.requestID == rows[0].rec.id
-                {
-                    predictor.recordCopyPairDropped(requestState: state)
+                let adopted: Bool = copyPrefixAdoption?.adopted == true
+                predictor.recordCopyPrefixOutcome(requestState: state, hit: adopted)
+                if stagedCopyPrefix?.isAdjacent == true {
+                    predictor.recordCopyPairOutcome(requestState: state, hit: adopted)
                 }
             }
         }
@@ -476,7 +472,7 @@ extension EngineLoopV2 {
                     provider.cbv2MTPCopyPrefixAttends, provider.cbv2MTPCopyPrefixEnabled,
                     let state = copyPrefixAssistantState,
                     let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
-                    predictor.copyPairAllowed(requestState: state),
+                    predictor.copyPairingArmed(requestState: state),
                     rows[0].rec.request.tokenConstraint == nil,
                     rows[0].rec.request.multimodal == nil,
                     rows[0].rec.request.positionState == nil,

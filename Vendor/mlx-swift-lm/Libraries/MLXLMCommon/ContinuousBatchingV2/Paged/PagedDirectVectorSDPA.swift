@@ -85,7 +85,7 @@ enum PagedDirectVectorSDPA {
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
     nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
 

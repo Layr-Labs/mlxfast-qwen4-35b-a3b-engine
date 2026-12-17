@@ -60,6 +60,37 @@ final class Qwen4ExpMTPContextCopy {
     }()
     static let defaultShortEnterMatch = 6
 
+    /// Short copies gated on the head (`proposeRound(limit:head:)`). Read per
+    /// round, so a lab build may change them between requests.
+    /// A short-match copy (`shortEnterMatch` ..< `enterMatch` tokens) only
+    /// when the head's first draft equals the copy's first token (unknown
+    /// head: as before). `DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE=0` disables.
+    nonisolated(unsafe) static var shortNeedsAgreement = !off("DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE")
+    /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 3, 0 = off): also copy after a
+    /// match this long and shorter than `shortEnterMatch`, when the head's first
+    /// draft equals the copy's first token and its probability is at least
+    /// `tinyConfidence` (`DARKBLOOM_QWEN4_MTP_COPY_TINY_CONFIDENCE`, default
+    /// 0.5). Such a round never pauses a source (`observe` is not called).
+    nonisolated(unsafe) static var tinyEnterMatch: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH"]
+        guard let raw else { return 3 }
+        guard let value = Int(raw.trimmingCharacters(in: .whitespaces)), value >= 3 else { return 0 }
+        return value
+    }()
+    nonisolated(unsafe) static var tinyConfidence: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TINY_CONFIDENCE"]
+        return raw.flatMap { Float($0.trimmingCharacters(in: .whitespaces)) } ?? 0.5
+    }()
+    private static func off(_ name: String) -> Bool {
+        let raw = ProcessInfo.processInfo.environment[name]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["0", "off", "false", "no"].contains(raw ?? "")
+    }
+    /// Whether a round's proposal must know the head's first draft.
+    static var gatesOnHead: Bool {
+        shortNeedsAgreement || (tinyEnterMatch >= 3 && tinyEnterMatch < shortEnterMatch)
+    }
+
     var count: Int { tokens.count }
 
     private static func key(_ a: Int32, _ b: Int32, _ c: Int32) -> UInt64 {
@@ -116,12 +147,35 @@ final class Qwen4ExpMTPContextCopy {
     /// is on and not paused, a proposal after `shortEnterMatch` tokens.
     /// `short` tells `observe` which source the round used. Pure.
     func proposeRound(limit: Int) -> (drafts: [Int], short: Bool) {
-        guard quiet == 0 else { return ([], false) }
+        let p = proposeRound(limit: limit, head: nil)
+        return (p.drafts, p.short)
+    }
+
+    /// `proposeRound(limit:)` with the head gates: `head` gives the head's
+    /// first draft and its probability, or nil when unknown; it is called
+    /// only when a short or tiny match needs it. `tiny`: the copy came from
+    /// a `tinyEnterMatch` match (`short` is true as well).
+    func proposeRound(
+        limit: Int, head: (() -> (token: Int, probability: Float)?)?
+    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+        guard quiet == 0 else { return ([], false, false) }
         let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false) }
-        let short = proposal(limit: limit, enter: Self.shortEnterMatch)
-        return (short, !short.isEmpty)
+        if !long.isEmpty { return (long, false, false) }
+        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
+        let tinyEnter = Self.tinyEnterMatch
+        let tinyOn = head != nil && tinyEnter >= 3 && tinyEnter < Self.shortEnterMatch
+        let (drafts, length) = proposalWithLength(
+            limit: limit, enter: tinyOn ? tinyEnter : Self.shortEnterMatch)
+        guard let first = drafts.first else { return ([], false, false) }
+        if length >= Self.shortEnterMatch {
+            if Self.shortNeedsAgreement, let known = head?(), known.token != first {
+                return ([], false, false)
+            }
+            return (drafts, true, false)
+        }
+        guard let known = head?(), known.token == first, known.probability >= Self.tinyConfidence
+        else { return ([], false, false) }
+        return (drafts, true, true)
     }
 
     /// A round began with no copied drafts while the short source was
@@ -131,12 +185,16 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func proposal(limit: Int, enter: Int) -> [Int] {
+        proposalWithLength(limit: limit, enter: enter).drafts
+    }
+
+    private func proposalWithLength(limit: Int, enter: Int) -> (drafts: [Int], length: Int) {
         guard limit >= Self.minimumCopy, tokens.count > enter else {
-            return []
+            return ([], 0)
         }
         let tail = tokens.count - 1
         guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return [] }
+        else { return ([], 0) }
         var bestEnd = -1
         var bestLength = 0
         var examined = 0
@@ -156,11 +214,11 @@ final class Qwen4ExpMTPContextCopy {
                 if length == Self.maximumMatch { break }
             }
         }
-        guard bestLength >= enter else { return [] }
+        guard bestLength >= enter else { return ([], 0) }
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return [] }
-        return tokens[first ..< last].map(Int.init)
+        guard last - first >= Self.minimumCopy else { return ([], 0) }
+        return (tokens[first ..< last].map(Int.init), bestLength)
     }
 
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length

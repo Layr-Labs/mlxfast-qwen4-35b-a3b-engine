@@ -247,10 +247,6 @@ public final class PagedKVPool {
     /// Defer segment buffer allocation until `allocatePage` for standalone
     /// single-row stepper pools (no admission controller or native binding).
     var lazyStepperSegments = false
-    /// A lazy stepper pool's segment prefill not yet encoded: it waits for the
-    /// pool's first row bind (`CBv2LayerCacheBank.layerCaches`) or its first
-    /// page, whichever comes first (`flushLazyStepperPrefill`).
-    var lazyStepperPrefillPending = false
 
     func noteImmutableSnapshotPages(_ delta: Int) {
         precondition(immutableSnapshotReservedPages + delta >= 0)
@@ -930,7 +926,6 @@ public final class PagedKVPool {
 
     /// `hint`: the page the same row layer allocated last, if any.
     func allocatePage(group key: PagedKVGroupKey, after hint: Int32? = nil) -> Int32 {
-        if lazyStepperPrefillPending { flushLazyStepperPrefill() }
         let g = group(key)
         if lazyStepperSegments, !g.hasFreePage, g.segmentLayout != nil,
             g.committedUsablePages < g.pagesReserved

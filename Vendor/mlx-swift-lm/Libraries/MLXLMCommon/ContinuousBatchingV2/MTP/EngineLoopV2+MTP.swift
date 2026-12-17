@@ -184,14 +184,6 @@ extension EngineLoopV2 {
                 Self.positionOffset(kvState) == prediction.position
             {
                 pendingMTPCopyPrefix = prefix
-            } else if adjacent.prediction != nil, let verify = graph.verify,
-                verify.rows.count == 1, let pairState = verify.rows[0].assistantState,
-                let pairPredictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
-            {
-                // A pair was asked for and none was published (not built,
-                // abandoned, or a check above failed): the request returns to
-                // the ordinary early start, from this round on.
-                pairPredictor.recordCopyPairDropped(requestState: pairState)
             }
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
@@ -257,6 +249,8 @@ extension EngineLoopV2 {
                 targetProvider.cbv2MTPCopyPrefixEnabled,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
                 let assistantState = verify.rows[0].assistantState,
+                // A staged single prefix would keep the next round from pairing.
+                !predictor.copyPairingArmsNext(requestState: assistantState),
                 let record = scheduler.record(for: verify.rows[0].id),
                 record.generatedTokenCount + 1 + verify.k < record.request.maxTokens,
                 record.request.tokenConstraint == nil,
@@ -270,10 +264,6 @@ extension EngineLoopV2 {
                     requestState: assistantState, depth: verify.k),
                 nextTokens.count == 1 + verify.k,
                 !record.request.stopTokens.contains(nextTokens[0]),
-                // Asked last, only where an early start would be launched: the
-                // next round is to carry a paired window, which starts at
-                // layer 0 and so cannot consume one.
-                !predictor.copyPairExpectedNext(requestState: assistantState),
                 let kvState = kvStates[verify.rows[0].id],
                 let recurrentState = recurrentStates[verify.rows[0].id],
                 let stateIndices = Optional(targetProvider.cbv2MTPCopyPrefixStateIndices),
