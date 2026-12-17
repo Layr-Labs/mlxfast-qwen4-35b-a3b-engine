@@ -1674,8 +1674,14 @@ final class Qwen4ExpPLELayer: Module {
             let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
             return g + shortConv(n, state: state)
         }
+        // A prompt window's tail in one launch (`Qwen4ExpPLEPromptTail`), its
+        // gate chain compiled as decode's is (elementwise, the same values).
+        let promptTail =
+            tieState && addResidual && width >= Qwen4ExpPLEPromptTail.minimumWidth && batch == 1
+            && hidden.dtype == .bfloat16 && Qwen4ExpPLEPromptTail.active
         let (gated, normed) = mix(
-            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
+            hidden: pleInput, embeddings: embeddings, mask: nil,
+            fused: fused || (promptTail && chainsChecked))
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
@@ -1703,7 +1709,12 @@ final class Qwen4ExpPLELayer: Module {
                 ? Qwen4ExpPLEFusedChains.residualTail(hidden: hidden, gated: gated, conv: conv)
                 : gated + silu(conv)
         }
-        let convOut = shortConv(normed, state: convState)
+        let tailed =
+            promptTail
+            ? Qwen4ExpPLEPromptTail.apply(
+                hidden: hidden, gated: gated, normed: normed, state: convState, conv: conv1d,
+                dilation: convDilation) : nil
+        let convOut = tailed ?? shortConv(normed, state: convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
         // Prompt windows only, as `Qwen4ExpGDNPrefill`: decode and
         // verification windows keep today's order.
@@ -1732,6 +1743,9 @@ final class Qwen4ExpPLELayer: Module {
                 preconditionFailure(
                     "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
             }
+        }
+        if let tailed {
+            return tie ? Qwen4ExpGDNPrefill.tie(tailed, to: staged) : tailed
         }
         let output = gated + convOut
         let result = tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
@@ -1998,6 +2012,8 @@ final class Qwen4ExpPLELayer: Module {
     func prepareResidentGather() {
         pleEmbedding.prepareResidentGather()
         chainsChecked = Qwen4ExpPLEFusedChains.check(hiddenSize: hiddenSize, hcCount: hcCount)
+        Qwen4ExpPLEPromptTail.preCheck(
+            conv: conv1d, channels: hcCount * hiddenSize, dilation: convDilation)
     }
 
     /// Called after the engine drains, before the model container is dropped.
