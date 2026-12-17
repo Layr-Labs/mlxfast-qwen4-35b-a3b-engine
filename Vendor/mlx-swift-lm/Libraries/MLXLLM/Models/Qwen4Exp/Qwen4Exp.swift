@@ -2855,8 +2855,14 @@ final class Qwen4ExpDecoderLayer: Module {
             attnHyperConnection.canInjectThenProject(branch: ab, hyper: ah, injection: ai),
             attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
         else { return nil }
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        // Where checked at load, A's and B's norm and window projection run
+        // in one launch each (`Qwen4ExpHCWindow.Pair`).
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
@@ -2877,8 +2883,12 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),

@@ -3041,8 +3041,11 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let weightType: DType
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
+        /// Both windows of a copied pair in one launch each (`choosePair`).
+        var pair: Pair? = nil
 
         func callAsFunction(_ x: [MLXArray]) -> [MLXArray] {
+            if let out = Qwen4ExpHCWindow.paired(pair, x) { return out }
             let n = norm([x[0], x[1], x[2], x[3], x[4], x[5]])
             guard n.count == 2 else { return [] }
             let p = project([n[1], x[6], x[7], x[8], x[9], x[10], x[11]])
@@ -3180,7 +3183,296 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 return result
             }
             try error.check()
-            return faster ? trial : nil
+            guard faster else { return nil }
+            var chosen = trial
+            if width == 4 {
+                // Its own error scope: a pair failure leaves the window on.
+                chosen.pair = (try? withError { pairError in
+                    try choosePair(trial, samples.map { $0.1 }, pairError)
+                }) ?? nil
+                FileHandle.standardError.write(
+                    Data("[qwen4-hc-pair] attn_hc pair8 \(chosen.pair != nil ? "on" : "off")\n".utf8))
+            }
+            return chosen
         }
+    }
+}
+
+// Both copied windows' `attn_hc` norm and window projection in one launch
+// each (`Qwen4ExpHCWindow.Pair`). Tokens 0-3 are window A's, 4-7 window B's,
+// read from and written to each window's own arrays: no concatenation.
+// `hc_window_project` with each token's x and outputs picked by window; the
+// per-output arithmetic and K order are `hc_window_project`'s.
+private let windowPairProjectionHeader = """
+
+    using namespace metal;
+    template <typename T, int W, int N, int R>
+    inline void hc_window_project_pair(
+        const device T* x, const device T* x2, const device uint* w,
+        const device T* scales, const device T* biases, device T* combined,
+        device T* combined2, device T* act, device T* act2,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int step = blocks / 16;
+        constexpr int pitch = blocks - step + 1;
+        static_assert(W >= 2 && W <= 8 && W * R * pitch <= 8 * 31, "HC pair staging");
+        static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
+        float lead[W * R] = {};
+        for (int u = 0; u < step; ++u) {
+            const uint b = sg * step + u;
+            const uint col = (b * 32 + lane) * N;
+            uchar4 q[R][N / 4];
+            float s[R], bias[R];
+            for (int r = 0; r < R; ++r) {
+                const uint p = (row0 + r) * 8192 + col;
+                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                s[r] = float(scales[p / 64]);
+                bias[r] = float(biases[p / 64]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < W; ++t) {
+                const device T* xt = t < 4 ? x + t * 8192 : x2 + (t - 4) * 8192;
+                const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                float4 xv[N / 4];
+                float sum = 0.0f;
+                for (int j = 0; j < N / 4; ++j) {
+                    xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                    for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                }
+                for (int r = 0; r < R; ++r) {
+                    float dot = 0.0f;
+                    for (int j = 0; j < N / 4; ++j) {
+                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                    }
+                    const float value = s[r] * dot + sum * bias[r];
+                    const int output = t * R + r;
+                    if (sg == 0) lead[output] += value;
+                    else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+                }
+            }
+        }
+        if (sg == 0) {
+            for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= uint(W * R)) return;
+        float acc = partial[sg * pitch * 32 + lane];
+        for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+        acc = simd_sum(acc);
+        if (lane == 0) {
+            const uint token = sg / R;
+            const uint row = row0 + sg % R;
+            const T value = T(acc);
+            device T* c = token < 4 ? combined : combined2;
+            device T* o = token < 4 ? act : act2;
+            const uint tk = token % 4;
+            c[tk * 260 + (N == 8 ? 0 : 256) + row] = value;
+            if (N == 8) o[tk * 256 + row] = hca_activate(value);
+        }
+    }
+    """
+
+// 4 inject threadgroups (window A's four tokens, then B's: one 4-token pass
+// each, as in the 4-row launch) and 256 down threadgroups of one row and
+// eight tokens. Staging 8 x 31 x 32 floats = 31,744 B.
+private let windowPairProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[8 * 31 * 32];
+    if (tg < 4) {
+        hc_window_project_pair<T, 4, 4, 1>(x, x, inject_w, inject_s, inject_b,
+            combined, combined, act, act, partial, tg, sg, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hc_window_project_pair<T, 4, 4, 1>(x2, x2, inject_w, inject_s, inject_b,
+            combined2, combined2, act2, act2, partial, tg, sg, lane);
+    } else {
+        hc_window_project_pair<T, 8, 8, 1>(x, x2, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, tg - 4, sg, lane);
+    }
+    """
+
+/// `normSource` over eight tokens, 0-3 from window A's arrays and 4-7 from
+/// window B's; nil if the stock text changed shape.
+private let windowPairNormSource: String? = {
+    let head = "const uint tok = threadgroup_position_in_grid.z;"
+    let swaps = [
+        ("hyper[", "hyper_p["), ("branch[", "branch_p["), ("inject[", "inject_p["),
+        ("hidden[", "hidden_p["), ("normed[", "normed_p["),
+    ]
+    guard normSource.components(separatedBy: head).count == 2,
+        swaps.allSatisfy({ normSource.contains($0.0) })
+    else { return nil }
+    var text = normSource
+    for (from, to) in swaps { text = text.replacingOccurrences(of: from, with: to) }
+    return text.replacingOccurrences(
+        of: head,
+        with: """
+            const uint tok8 = threadgroup_position_in_grid.z;
+                const uint tok = tok8 % 4;
+                const bool second = tok8 >= 4;
+                const auto hyper_p = second ? hyper2 : hyper;
+                const auto branch_p = second ? branch2 : branch;
+                const auto inject_p = second ? inject2 : inject;
+                const auto hidden_p = second ? hidden2 : hidden;
+                const auto normed_p = second ? normed2 : normed;
+            """)
+}()
+
+extension Qwen4ExpHCWindow {
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC=0`.
+    static let pairEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Window B's mixer inputs while A's runs, and B's outputs until B asks.
+    final class PairSlot: @unchecked Sendable {
+        let hyper: MLXArray
+        let branch: MLXArray
+        let inject: MLXArray
+        var first: [MLXArray]?
+        var second: [MLXArray]?
+        var spent = false
+
+        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray) {
+            (self.hyper, self.branch, self.inject) = (hyper, branch, inject)
+        }
+    }
+
+    @TaskLocal static var pairSlot: PairSlot?
+
+    /// `body` makes window A's then window B's `attn_hc` call; where the
+    /// pair launches were checked at load both windows' norm and projection
+    /// run in one launch each.
+    static func pairing<R>(hyper: MLXArray, branch: MLXArray, inject: MLXArray, _ body: () -> R)
+        -> R
+    {
+        guard pairEnabled, current?.pair != nil else { return body() }
+        return $pairSlot.withValue(
+            PairSlot(hyper: hyper, branch: branch, inject: inject), operation: body)
+    }
+
+    struct Pair: Sendable {
+        let norm: MLXFast.MLXFastKernel.Launch
+        let project: MLXFast.MLXFastKernel.Launch
+
+        /// A's and B's twelve window inputs (same bank) -> each window's four.
+        func callAsFunction(_ a: [MLXArray], _ b: [MLXArray]) -> ([MLXArray], [MLXArray])? {
+            let n = norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
+            guard n.count == 4 else { return nil }
+            let p = project([n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]])
+            guard p.count == 4 else { return nil }
+            return ([n[0], n[1], p[0], p[1]], [n[2], n[3], p[2], p[3]])
+        }
+    }
+
+    /// Window A: both windows in one launch each, B's kept. Window B: B's
+    /// kept outputs, only for the very arrays A was paired with. nil: the
+    /// window's own launches.
+    static func paired(_ pair: Pair?, _ x: [MLXArray]) -> [MLXArray]? {
+        guard let pair, let slot = pairSlot, x.count == 12 else { return nil }
+        if let first = slot.first, let second = slot.second {
+            guard x[0] === slot.hyper, x[1] === slot.branch, x[2] === slot.inject,
+                (3 ..< 12).allSatisfy({ x[$0] === first[$0] })
+            else { return nil }
+            slot.second = nil
+            return second
+        }
+        guard !slot.spent, x[0] !== slot.hyper else { return nil }
+        slot.spent = true
+        let b = [slot.hyper, slot.branch, slot.inject] + Array(x[3...])
+        for j in 0 ..< 3 {
+            guard b[j].shape == x[j].shape, b[j].dtype == x[j].dtype else { return nil }
+        }
+        guard let out = pair(x, b) else { return nil }
+        slot.first = x
+        slot.second = out.1
+        return out.0
+    }
+
+    private static let pairNormKernel: MLXFast.MLXFastKernel? = windowPairNormSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_hc_norm_pair8",
+            inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2",
+                "inject2"],
+            outputNames: ["hidden", "normed", "hidden2", "normed2"], source: $0, header: "",
+            ensureRowContiguous: true)
+    }
+
+    private static let pairProjectKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8",
+        inputNames: ["x", "x2", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined", "act", "combined2", "act2"],
+        source: windowPairProjectionSource,
+        header: qwen4HCActHeader + windowPairProjectionHeader,
+        ensureRowContiguous: true)
+
+    /// The pair launches beside the checked four-row `trial`, kept only where
+    /// every output equals two `trial` launches bit for bit on each sample
+    /// bank and the pair is faster (`preferAlternative`). Compile errors land
+    /// in `error` and turn it off.
+    static func choosePair(
+        _ trial: Window, _ samples: [[MLXArray]], _ error: ErrorBox
+    ) throws -> Pair? {
+        guard pairEnabled, trial.tokens == 4, let normKernel = pairNormKernel,
+            !samples.isEmpty
+        else { return nil }
+        let x = [1, 4, 8192]
+        let pair = Pair(
+            norm: normKernel.prepare(
+                template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
+                    ("RESIDUAL", true)],
+                grid: (512, 4, 8), threadGroup: (512, 1, 1),
+                outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
+            project: pairProjectKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (512, 260, 1), threadGroup: (512, 1, 1),
+                outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+        try error.check()
+        var inputs = [([MLXArray], [MLXArray])]()
+        for (i, a) in samples.enumerated() {
+            guard a.count == 12 else { return nil }
+            let seed = UInt64(9700 + i * 4)
+            func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
+                MLXRandom.normal([1, 4, n], key: MLXRandom.key(seed + offset)).asType(.bfloat16)
+            }
+            let b = [sample(8192, 0), sample(2048, 1), (sigmoid(sample(4, 2)) * 2).asType(.bfloat16)]
+                + Array(a[3...])
+            try error.check()
+            let ref = trial(a) + trial(b)
+            guard ref.count == 8, let out = pair(a, b) else { return nil }
+            let got = out.0 + out.1
+            try error.check()
+            guard got.count == 8 else { return nil }
+            try checkedEval(ref, got)
+            for j in 0 ..< 8 {
+                guard ref[j].shape == got[j].shape, ref[j].dtype == .bfloat16,
+                    got[j].dtype == .bfloat16
+                else { return nil }
+                let same = arrayEqual(ref[j].view(dtype: .uint16), got[j].view(dtype: .uint16))
+                try error.check()
+                try checkedEval(same)
+                guard same.item(Bool.self) else { return nil }
+            }
+            inputs.append((a, b))
+        }
+        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+            "HC window pair rows=8", outputs: 8
+        ) { alternative, i in
+            let (a, b) = inputs[i % inputs.count]
+            let result: [MLXArray]
+            if alternative, let out = pair(a, b) {
+                result = out.0 + out.1
+            } else {
+                result = trial(a) + trial(b)
+            }
+            try error.check()
+            return result
+        }
+        try error.check()
+        return faster ? pair : nil
     }
 }
