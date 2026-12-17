@@ -58,7 +58,7 @@ final class Qwen4ExpMTPContextCopy {
         }
         return value
     }()
-    static let defaultShortEnterMatch = 6
+    static let defaultShortEnterMatch = 4
 
     var count: Int { tokens.count }
 
