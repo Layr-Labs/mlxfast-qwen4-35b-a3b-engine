@@ -397,6 +397,15 @@ enum Qwen4ExpRouterGEMV {
         return (checked, failed)
     }
 
+    /// The row loop unrolled by four: the same reads and sums in the same
+    /// order. Bench (cold, us a launch at 2 / 3 / 4 rows): 4.81 / 4.31 / 4.39
+    /// to 4.90 / 3.64 / 3.70. Kill: `DARKBLOOM_QWEN4_ROUTER_MT_UNROLL=0`.
+    private static let multiTokenUnroll: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_MT_UNROLL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     private static let multiTokenKernel = MLXFast.metalKernel(
         name: "qwen4_router_gemv_mt",
         inputNames: ["x", "w"],
@@ -416,6 +425,7 @@ enum Qwen4ExpRouterGEMV {
               result[r] = 0.0f;
             }
             int bn = int(lane) * TN;
+            \(multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(4)\")" : "")
             for (int i = 0; i < K / BLOCK_N; ++i) {
               const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
               #pragma unroll
