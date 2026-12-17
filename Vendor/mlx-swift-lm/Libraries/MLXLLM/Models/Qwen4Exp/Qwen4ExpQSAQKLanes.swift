@@ -37,7 +37,12 @@ enum Qwen4ExpQSAQKLanes {
         name: "qwen4_qsa_qk_norm_rope_lanes",
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
         outputNames: ["yq", "yk"],
-        source: """
+        source: source,
+        ensureRowContiguous: false)
+
+    /// The row body. K1 (`Qwen4ExpQSAQKPrologue`) runs this same text in the
+    /// direct paged SDPA's prologue: one source for both launches.
+    static let source = """
             constexpr int N_READS = 4;
             constexpr int BLOCKS = D / (32 * N_READS);
             constexpr int HALF = ROT / 2;
@@ -166,8 +171,7 @@ enum Qwen4ExpQSAQKLanes {
                 out[d + HALF] = static_cast<T>(rx2);
               }
             }
-            """,
-        ensureRowContiguous: false)
+            """
 
     /// Load-time comparison with the stock launch on one attention layer's
     /// q/k norm weights (`Qwen4ExpTextModel.prepare`).
@@ -211,5 +215,91 @@ enum Qwen4ExpQSAQKLanes {
             }
             return differing
         }
+    }
+}
+
+/// K1, `QSA_QK_PROLOGUE` (`CBv2QSAQKPrologue`): `Qwen4ExpQSAQKLanes.source`
+/// run as the direct paged SDPA's prologue, so a dense B1 QSA window of one
+/// to four tokens takes one launch where it took this kernel's and the
+/// SDPA's. The q/k launch is still built, lazily, for any path that
+/// declines; when the prologue runs nothing reads it and MLX never encodes it.
+///
+/// At load, on the first attention layer's q/k norm weights, per width:
+/// every output word, the whole mutated segment, the fence and the next
+/// offsets must equal this kernel + the served SDPA kernel's (frontiers 0,
+/// 15, 16, 577, 1019; scales 0.5, 4, 0.01; strided keys; NaN / Inf / -0
+/// rows; tables under 8 pages), then `Qwen4ExpKernelChoice` must time it
+/// below 0.98 of them. A difference, a failed launch or a slower time keeps
+/// the two launches. Kill: `DARKBLOOM_QWEN4_QSA_QK_PROLOGUE=0`.
+enum Qwen4ExpQSAQKPrologue {
+    /// The raw rows for `PagedLayerCache.qwen4AttendDenseGated`; nil where
+    /// K1 is off for this width.
+    static func raw(
+        q: MLXArray, k: MLXArray, attention a: Qwen4ExpAttention, offsets: MLXArray
+    ) -> CBv2QSARawQK? {
+        guard q.ndim == 4, CBv2QSAQKPrologue.accepts(width: q.dim(1)),
+            Qwen4ExpQSAQKLanes.active, Qwen4ExpQSAQKKernel.contractOverride == nil
+        else { return nil }
+        return CBv2QSARawQK(
+            xq: q, xk: k, wq: a.qNorm.weight, wk: a.kNorm.weight,
+            eps: Qwen4ExpRMSNormKernel.cachedScalar(a.qNorm.eps),
+            logBase: Qwen4ExpRMSNormKernel.cachedScalar(log2(a.ropeBase)),
+            offsets: offsets, rotaryDim: a.ropeDims)
+    }
+
+    /// Load (`Qwen4ExpTextModel.prepare`), after the SDPA tail / lanes and
+    /// q/k lanes checks: builds, checks and races K1 per width.
+    static func prepare(_ layer: Qwen4ExpAttention?) {
+        CBv2QSAQKPrologue.enable(widths: [])
+        guard CBv2QSAQKPrologue.isEnabled, Qwen4ExpQSAQKKernel.isEnabled,
+            Qwen4ExpRMSNormKernel.isEnabled, Qwen4ExpQSAQKLanes.active,
+            Qwen4ExpQSAQKKernel.contractOverride == nil,
+            let layer, layer.rope is RoPE, layer.attentionHeads == 16, layer.kvHeads == 2,
+            layer.headDim == 256, layer.ropeDims == 64,
+            layer.qNorm.weight.dtype == .bfloat16, layer.kNorm.weight.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        guard let built = CBv2QSAQKPrologue.register(rowSource: Qwen4ExpQSAQKLanes.source) else {
+            FileHandle.standardError.write(
+                Data("[qwen4-qsa-qk-prologue] kernel text not built: kept the q/k launch\n".utf8))
+            return
+        }
+        let weights = CBv2QSAQKPrologue.Weights(
+            wq: layer.qNorm.weight, wk: layer.kNorm.weight,
+            eps: Qwen4ExpRMSNormKernel.cachedScalar(layer.qNorm.eps),
+            logBase: Qwen4ExpRMSNormKernel.cachedScalar(log2(layer.ropeBase)))
+        let incumbent: CBv2QSAQKPrologue.IncumbentQK = { xq, xk, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: xq, k: xk, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+                eps: layer.qNorm.eps, offsets: offsets, rotaryDim: layer.ropeDims,
+                base: layer.ropeBase)
+        }
+        var widths = Set<Int>()
+        for width in 1 ... 4 {
+            let exact = qwen4PromptLaunchMatches("qwen4-qsa-qk-prologue L=\(width)") {
+                try CBv2QSAQKPrologue.differing(
+                    width: width, weights: weights, incumbent: incumbent)
+            }
+            guard exact,
+                let race = CBv2QSAQKPrologue.Probe(
+                    width: width, frontier: 577, seed: UInt64(41_000 + width), scale: 1,
+                    weights: weights, incumbent: incumbent),
+                (try? withError { try race.prepareRace() }) != nil
+            else { continue }
+            let chosen =
+                (try? withError {
+                    try Qwen4ExpKernelChoice.preferAlternative(
+                        "QSA QK prologue L=\(width)", outputs: 3
+                    ) { prologue, index in
+                        race.raceRun(prologue: prologue, index: index)
+                    }
+                }) ?? false
+            if chosen { widths.insert(width) }
+        }
+        CBv2QSAQKPrologue.enable(widths: widths)
+        let line =
+            "[qwen4-qsa-qk-prologue] base \(built.base) (\(built.bytes) B a threadgroup),"
+            + " widths \(widths.sorted())\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 }

@@ -80,6 +80,14 @@ enum PagedDirectVectorSDPA {
         width >= 3 ? (2, 2) : (1, 1)
     }
 
+    /// K1 builds on the fast launch (UNR 1) once its bit check passed.
+    /// `DARKBLOOM_QWEN4_QSA_QK_PROLOGUE_FAST=0` keeps K1 on the tail kernel.
+    static let prologueFastEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PROLOGUE_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Direct verify can use the current table for both reads and reserved
     /// writes, and publish the next RoPE offset alongside the write fence.
     private static let verifyPlanEnabled: Bool = {
@@ -175,6 +183,10 @@ enum PagedDirectVectorSDPA {
     ///   - writeSlots: Physical slot indices `page * 16 + slot` reserved for `frontier ..< frontier + L`.
     ///   - frontier: Logical token count BEFORE writing these `L` tokens.
     ///   - scale: Attention scale (`headDim^-0.5`).
+    ///   - rawQK: K1 (`CBv2QSAQKPrologue`): the raw q/k projection rows. When
+    ///     K1 is verified for this width the launch normalizes and rotates
+    ///     them itself (`queries` / `keys` are then never read); otherwise,
+    ///     or if its launch cannot be built, the incumbent launch runs.
     /// - Returns: Gated output and, when fused, the advanced position. Nil
     ///   (without touching `group.writeFence`) if not eligible.
     static func writeAndAttendGated(
@@ -189,7 +201,8 @@ enum PagedDirectVectorSDPA {
         offsets: MLXArray,
         writeSlots: [Int32],
         frontier: Int,
-        scale: Float
+        scale: Float,
+        rawQK: CBv2QSARawQK? = nil
     ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
         guard isEnabled,
             Device.defaultDevice().deviceType == .gpu,
@@ -247,7 +260,8 @@ enum PagedDirectVectorSDPA {
         }
 
         // The fast launch addresses a page's rows with 32-bit offsets.
-        let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
+        let pagesFit = segPageCount <= fastMaximumPages
+        let fast = verifyPlan && fastActive(queries.dtype) && pagesFit
 
         let meta = verifyPlan
             ? windowMeta(frontier: frontier, width: qL, bound: bound0)
@@ -256,7 +270,25 @@ enum PagedDirectVectorSDPA {
         let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
         let scaleArray = cachedScale(scale)
 
-        let launch = launch(
+        // K1: the q/k RMSNorm + rope in this launch's prologue, from the raw
+        // rows. Nil (nothing built, nothing published) keeps the launch below.
+        if let rawQK,
+            let outputs = prologueOutputs(
+                rawQK, values: values, gate: gate, storage: segment.storage, table: plan.table,
+                offsets: offsets, meta: meta, vbase: vbase, previous: group.writeFence,
+                scale: scaleArray, dtype: queries.dtype, qH: qH, kvH: kvH, qL: qL,
+                addressed: (pagesFit || !prologueOnFast)
+                    && (verifyPlan
+                        || tableAddresses(
+                            pages: pages, tableSize: plan.table.size, writeSlots: writeSlots,
+                            frontier: frontier)))
+        {
+            group.writeFence = outputs[1]
+            record(width: qL)
+            recordPrologue()
+            return (outputs[0], outputs[2])
+        }
+        let launch = incumbentLaunch(
             dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast)
         // This only builds a lazy node. Decline before publishing the fence
         // if construction fails. Never retry a write after evaluation starts.
@@ -273,8 +305,10 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], verifyPlan ? outputs[2] : nil)
     }
 
-    private static func launch(
-        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool
+    /// The incumbent window launch (`writeAndAttendGated`'s, moved here so
+    /// K1's load-time check runs exactly what serving would).
+    static func incumbentLaunch(
+        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch {
         cachedLaunch(
             for: LaunchKey(
@@ -301,6 +335,23 @@ enum PagedDirectVectorSDPA {
                 outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
                 outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
         }
+    }
+
+    /// Every reserved slot is the one the host table addresses: K1 serves one
+    /// token with the verify kernels' table addressing (`verifyPlan` checked
+    /// this for two to four). Bounds-checked; false declines K1 only.
+    private static func tableAddresses(
+        pages: [Int32], tableSize: Int, writeSlots: [Int32], frontier: Int
+    ) -> Bool {
+        guard pages.count == tableSize else { return false }
+        for (t, physical) in writeSlots.enumerated() {
+            let position = frontier + t
+            guard position >= 0, position / pageSize < pages.count,
+                pages[position / pageSize] == physical / Int32(pageSize),
+                position % pageSize == Int(physical % Int32(pageSize))
+            else { return false }
+        }
+        return true
     }
 
     private static let kernelHeader = """
@@ -450,7 +501,7 @@ enum PagedDirectVectorSDPA {
     /// `verifyKernel` at load (`preCheckLanes`); a difference or a failed
     /// launch keeps it. Kill: `DARKBLOOM_QWEN4_SDPA_GATE_LANES=0`.
     nonisolated(unsafe) private static var lanesVerified = false
-    private static let lanesKernel: MLXFast.MLXFastKernel? = {
+    private static let lanesSource: String? = {
         func replacing(_ text: String, _ old: String, _ new: String) -> String? {
             text.components(separatedBy: old).count == 2
                 ? text.replacingOccurrences(of: old, with: new) : nil
@@ -461,15 +512,7 @@ enum PagedDirectVectorSDPA {
             let end = both.range(of: "if (simd_lid == 0) {\n    const int qh"),
             both.components(separatedBy: "if (simd_lid == 0) {\n    const int qh").count == 2
         else { return nil }
-        return MLXFast.metalKernel(
-            name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
-            inputNames: [
-                "q", "k", "v", "gate", "segment",
-                "table", "offsets", "meta", "vbase",
-                "previous", "scale",
-            ],
-            outputNames: ["out", "fence", "next_offsets"],
-            source: both[..<end.lowerBound] + """
+        return String(both[..<end.lowerBound]) + """
                 float mine = out_vals[0];
                   _Pragma("clang loop unroll(full)")
                   for (int j = 1; j < 8; ++j) mine = simd_lid == uint(j) ? out_vals[j] : mine;
@@ -486,7 +529,19 @@ enum PagedDirectVectorSDPA {
                     out[o_base + size_t(simd_lid)] = attn_val * sig(g_val);
                   }
                 }
-                """,
+                """
+    }()
+    private static let lanesKernel: MLXFast.MLXFastKernel? = {
+        guard let lanesSource else { return nil }
+        return MLXFast.metalKernel(
+            name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
+            inputNames: [
+                "q", "k", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale",
+            ],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: lanesSource,
             header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
             ensureRowContiguous: false,
             mutableInputs: ["segment"])
@@ -504,7 +559,7 @@ enum PagedDirectVectorSDPA {
     /// `verifyKernel` at load (`preCheckTail`); a difference or a failed launch
     /// keeps the lanes or stock kernel. Kill: `DARKBLOOM_QWEN4_SDPA_TAIL=0`.
     nonisolated(unsafe) private static var tailVerified = false
-    private static let tailKernel: MLXFast.MLXFastKernel? = {
+    private static let tailSource: String? = {
         func replacing(_ text: String, _ old: String, _ new: String) -> String? {
             text.components(separatedBy: old).count == 2
                 ? text.replacingOccurrences(of: old, with: new) : nil
@@ -539,15 +594,7 @@ enum PagedDirectVectorSDPA {
                 """),
             let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
         else { return nil }
-        return MLXFast.metalKernel(
-            name: "cbv2_paged_verify_sdpa_vector_gated_tail",
-            inputNames: [
-                "q", "k", "v", "gate", "segment",
-                "table", "offsets", "meta", "vbase",
-                "previous", "scale",
-            ],
-            outputNames: ["out", "fence", "next_offsets"],
-            source: paged[..<end.lowerBound] + """
+        return String(paged[..<end.lowerBound]) + """
                 // Cross-simdgroup reduction: every head's eight value chunks go through
                 // threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
                 const int64_t g_s1 = gate_strides[1];
@@ -622,7 +669,19 @@ enum PagedDirectVectorSDPA {
                   out[o_base + size_t(j)] = attn_val * sig(g_val);
                 }
 
-                """,
+                """
+    }()
+    private static let tailKernel: MLXFast.MLXFastKernel? = {
+        guard let tailSource else { return nil }
+        return MLXFast.metalKernel(
+            name: "cbv2_paged_verify_sdpa_vector_gated_tail",
+            inputNames: [
+                "q", "k", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale",
+            ],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: tailSource,
             header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
             ensureRowContiguous: false,
             mutableInputs: ["segment"])
@@ -1313,7 +1372,7 @@ enum PagedDirectVectorSDPA {
         let scale = MLXArray([Float(1.0 / 16.0)])
         eval(segmentA, segmentB, table, queries, keys, values, gate)
         func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
-            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
+            incumbentLaunch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
                 queries, keys, values, gate, storage, table, offsets, meta, vbase,
                 previous, scale,
             ])
@@ -1357,6 +1416,291 @@ enum PagedDirectVectorSDPA {
         return (checked, failed)
     }
 
+    // MARK: - K1: QSA q/k RMSNorm + partial rope in the prologue
+
+    /// Widths serving takes K1 at: written only by `CBv2QSAQKPrologue.enable`
+    /// at load, after the bit check and the race.
+    nonisolated(unsafe) static var prologueWidths: Set<Int> = []
+    /// K1's base is the fast launch (its bit check passed at load).
+    nonisolated(unsafe) static var prologueOnFast = false
+    nonisolated(unsafe) private static var prologueKernel: MLXFast.MLXFastKernel?
+    nonisolated(unsafe) private static var prologueLaunches:
+        [PrologueKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private struct PrologueKey: Hashable {
+        let dtype: DType
+        let qL: Int
+    }
+
+    /// Threadgroup bytes, base + K1 (Apple GPUs allow 32,768). Stock / lanes:
+    /// `outputs[4][1024]` + two `[32]` floats = 16,640. Tail: `xch[6 * 1024]`
+    /// + `xms[2 * HPT * 32]` floats = 24,832 / 25,088. Fast: `outputs[6][32 * 33]`
+    /// + two `[HPT][32]` floats = 25,600 / 25,856. K1: `tq[HPT][256]` +
+    /// `tk[2][4][256]` of T = 4,608 / 5,120. Largest: fast + K1, HPT 2 = 30,976.
+    static func prologueThreadgroupBytes(tail: Bool, hpt: Int, fast: Bool = false) -> Int {
+        let base =
+            fast
+            ? (6 * 32 * 33 + 2 * hpt * 32) * 4
+            : tail ? (6 * 1024 + 2 * hpt * 32) * 4 : (4 * 1024 + 64) * 4
+        return base + (hpt + 2 * 4) * headDim * 2
+    }
+
+    /// Replaces the row kernel's indexing: SIMD group `task` < HPT takes query
+    /// row (q_head_base + task, q_seq_idx); the next KVH * qL take key row
+    /// (h, l) = ((task - HPT) / qL, (task - HPT) % qL). Writes its own row.
+    private static let prologueRowHeader = """
+        const uint lane = simd_lid;
+        const uint L = min(uint(qL), 4u);
+        const bool is_q = task < q_tasks;
+        const uint heads = is_q ? uint(HQ) : uint(KVH);
+        const uint kt = is_q ? 0u : task - q_tasks;
+        const uint l = is_q ? uint(q_seq_idx) : kt % L;
+        const uint h = is_q ? uint(hg_idx * HPT) + task : kt / L;
+        const uint b = 0u;
+        const int64_t base = is_q
+            ? int64_t(l) * q_strides[1] + int64_t(h) * q_strides[2]
+            : int64_t(l) * k_strides[1] + int64_t(h) * k_strides[2];
+        const int64_t step = is_q ? q_strides[3] : k_strides[3];
+        threadgroup T* qk_dst = is_q ? &tq[task][0] : &tk[h][l][0];
+        """
+
+    private static let prologueBlockHead = """
+        // K1 prologue (QSA q/k RMSNorm + partial rope). SIMD group `task` < HPT
+        // normalizes query row (q_head_base + task, q_seq_idx); the next KVH * qL
+        // groups normalize every key row of the window (the writer needs all of
+        // them). Each runs `qwen4_qsa_qk_norm_rope_lanes`' row body verbatim on its
+        // own threadgroup row (its only scratch): simdgroup barriers only inside.
+        threadgroup T tq[HPT][D];
+        threadgroup T tk[KVH][4][D];
+        {
+          const uint task = simd_gid;
+          const uint q_tasks = uint(HPT);
+          if (task < q_tasks + uint(KVH) * min(uint(qL), 4u)) {
+
+        """
+
+    private static let prologueBlockTail = """
+
+          }
+        }
+        // One unconditional barrier: all 32 SIMD groups, after every row is written.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        """
+
+    /// The writer's copy from a threadgroup row: the same eight 16-bit words
+    /// in one 16-byte store as `paged_direct_copy8_to_seg`.
+    private static let prologueHelper = """
+
+        template <typename T>
+        inline void paged_direct_copy8_tg_to_seg(device T* dst, const threadgroup T* src) {
+          ushort2 a = ushort2(as_type<ushort>(src[0]), as_type<ushort>(src[1]));
+          ushort2 b = ushort2(as_type<ushort>(src[2]), as_type<ushort>(src[3]));
+          ushort2 c = ushort2(as_type<ushort>(src[4]), as_type<ushort>(src[5]));
+          ushort2 d = ushort2(as_type<ushort>(src[6]), as_type<ushort>(src[7]));
+          uint4 packed;
+          packed.x = as_type<uint>(a);
+          packed.y = as_type<uint>(b);
+          packed.z = as_type<uint>(c);
+          packed.w = as_type<uint>(d);
+          *((device uint4*)(dst)) = packed;
+        }
+
+        """
+
+    /// Builds K1's kernel: `row` (`qwen4_qsa_qk_norm_rope_lanes`' source) as
+    /// the prologue of the verify kernel this process serves (`fast` when
+    /// `fastActive(.bfloat16)`, else `tail`, `lanes`, or stock). Every edit
+    /// must find its one anchor; the row body may hold no threadgroup
+    /// barrier. Returns the base and its threadgroup bytes; nil: K1 stays off.
+    static func buildPrologue(rowSource row: String) -> (base: String, bytes: Int)? {
+        prologueWidths = []
+        prologueKernel = nil
+        prologueOnFast = false
+        cacheLock.withLock { prologueLaunches = [:] }
+        func once(_ text: String, _ old: String, _ new: String) -> String? {
+            text.components(separatedBy: old).count == 2
+                ? text.replacingOccurrences(of: old, with: new) : nil
+        }
+        let first = "const uint lane = thread_index_in_simdgroup;"
+        let last = "const int64_t step = is_q ? xq_strides[3] : xk_strides[3];"
+        guard row.components(separatedBy: first).count == 2,
+            row.components(separatedBy: last).count == 2,
+            let lo = row.range(of: first), let hi = row.range(of: last),
+            lo.lowerBound < hi.lowerBound
+        else { return nil }
+        let rows: String =
+            String(row[..<lo.lowerBound]) + prologueRowHeader + String(row[hi.upperBound...])
+        guard
+            let r1 = once(
+                rows,
+                "const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);",
+                "const int offset = int(offsets[0]);"),
+            let r2 = once(
+                r1, "const device T* xr = (is_q ? xq : xk) + base;",
+                "const device T* xr = (is_q ? q : k) + base;"),
+            let r3 = once(r2, "threadgroup T normed[ROT];", "threadgroup T* normed = qk_dst;"),
+            let body = once(
+                r3, "device T* out = (is_q ? yq : yk) + size_t(orow) * D;",
+                "threadgroup T* out = qk_dst;"),
+            ![
+                "threadgroup_barrier", "xq", "xk", "offs_", "yq", "yk",
+                "thread_index_in_simdgroup", "threadgroup_position_in_grid",
+            ].contains(where: { body.contains($0) })
+        else { return nil }
+        // The fast launch once its bf16 bit check passed (K1's own check and
+        // race then gate each width), else the verify kernel serving chose.
+        let onFast = fastActive(.bfloat16) && prologueFastEnabled
+        let fast = onFast ? fastKernelSource : nil
+        let tail = fast == nil && tailVerified ? tailSource : nil
+        let lanes = fast == nil && lanesVerified ? lanesSource : nil
+        let base = fast ?? tail ?? lanes ?? kernelSource
+        let bytes = prologueThreadgroupBytes(tail: tail != nil, hpt: 2, fast: fast != nil)
+        let marker =
+            fast != nil
+            ? "// Fused single-writer in-place KV write, as in the verify launch."
+            : "// Fused single-writer in-place KV write for the window's L tokens."
+        // The newest keys: the fast launch reads its one key before the loop.
+        let newest = fast != nil ? "kn[j]" : "kv[j]"
+        guard bytes <= 32_768,
+            let p0 = once(base, marker, prologueBlockHead + body + prologueBlockTail + marker),
+            let p1 = once(
+                p0, "qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);",
+                "qv[h][j] = q_scale * static_cast<float>(tq[h][d0 + j]);"),
+            let p2 = once(
+                p1, newest + " = static_cast<float>(k[kb + int64_t(j) * k_s3]);",
+                newest + " = static_cast<float>(tk[kv_head_idx][local_t][d0 + j]);"),
+            let p3 = once(
+                p2, "paged_direct_copy8_to_seg<T>(segment + dst, k, k_base, k_s3);",
+                "paged_direct_copy8_tg_to_seg<T>(segment + dst, &tk[wh][wt][vec_d * 8]);")
+        else { return nil }
+        let source: String = p3
+        prologueKernel = MLXFast.metalKernel(
+            name: "cbv2_paged_verify_sdpa_qk_prologue",
+            inputNames: [
+                "q", "k", "v", "gate", "segment",
+                "table", "offsets", "meta", "vbase",
+                "previous", "scale", "wq", "wk", "eps", "log_base",
+            ],
+            outputNames: ["out", "fence", "next_offsets"],
+            source: source,
+            header: (fast != nil ? fastHeader : kernelHeader) + prologueHelper
+                + "#define CBV2_PAGED_VERIFY_PLAN 1\n",
+            ensureRowContiguous: false,
+            mutableInputs: ["segment"])
+        prologueOnFast = fast != nil
+        return (fast != nil ? "fast" : tail != nil ? "tail" : lanes != nil ? "lanes" : "stock", bytes)
+    }
+
+    /// K1's launch for a width: HPT 1 (L 1, 2) or 2 (L 3, 4), DO_CAUSAL L > 1.
+    private static func prologueLaunch(dtype: DType, qL: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard let prologueKernel, (1 ... 4).contains(qL) else { return nil }
+        return cacheLock.withLock {
+            if let cached = prologueLaunches[PrologueKey(dtype: dtype, qL: qL)] { return cached }
+            let hpt = qL >= 3 ? 2 : 1
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", hpt),
+                ("DO_CAUSAL", qL > 1), ("ROT", 64), ("CONTRACT", 2),
+            ]
+            // One key per load batch: with the prologue, UNR 2 at HPT 2 ran 15-25%
+            // slower than K1 on the tail kernel (M3 Max); UNR 1 runs about 10% faster.
+            if prologueOnFast { template.append(("UNR", 1)) }
+            let launch = prologueKernel.prepare(
+                template: template,
+                grid: (1024 * 16 / hpt, qL, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [[1, qL, 16 * headDim], [1], [1]],
+                outputDTypes: [dtype, .int32, .int32])
+            if prologueLaunches.count < launchCacheLimit {
+                prologueLaunches[PrologueKey(dtype: dtype, qL: qL)] = launch
+            }
+            return launch
+        }
+    }
+
+    /// Serving: K1 where its width passed the load-time check and race, the
+    /// window is table-addressed and the layer is Qwen4 A3B's (16 / 2 heads).
+    private static func prologueOutputs(
+        _ raw: CBv2QSARawQK, values: MLXArray, gate: MLXArray, storage: MLXArray,
+        table: MLXArray, offsets: MLXArray, meta: MLXArray, vbase: MLXArray,
+        previous: MLXArray, scale: MLXArray, dtype: DType, qH: Int, kvH: Int, qL: Int,
+        addressed: Bool
+    ) -> [MLXArray]? {
+        guard addressed, prologueWidths.contains(qL), qH == 16, kvH == 2,
+            !prologueOnFast || fastActive(dtype)
+        else { return nil }
+        return launchPrologue(
+            raw, values: values, gate: gate, storage: storage, table: table, offsets: offsets,
+            meta: meta, vbase: vbase, previous: previous, scale: scale, dtype: dtype, qL: qL)
+    }
+
+    /// K1's lazy launch node (serving and the load-time check): nil before
+    /// anything is built when an operand does not have the checked form.
+    static func launchPrologue(
+        _ raw: CBv2QSARawQK, values: MLXArray, gate: MLXArray, storage: MLXArray,
+        table: MLXArray, offsets: MLXArray, meta: MLXArray, vbase: MLXArray,
+        previous: MLXArray, scale: MLXArray, dtype: DType, qL: Int
+    ) -> [MLXArray]? {
+        guard verifyPlanEnabled, (1 ... 4).contains(qL),
+            offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
+            raw.xq.shape == [1, qL, 16, headDim], raw.xk.shape == [1, qL, 2, headDim],
+            raw.xq.dtype == dtype, raw.xk.dtype == dtype,
+            raw.wq.shape == [headDim], raw.wk.shape == [headDim],
+            raw.wq.dtype == dtype, raw.wk.dtype == dtype,
+            raw.eps.dtype == .float32, raw.eps.size == 1,
+            raw.logBase.dtype == .float32, raw.logBase.size == 1,
+            raw.rotaryDim == 64,
+            let launch = prologueLaunch(dtype: dtype, qL: qL),
+            let outputs = try? withError({
+                launch([
+                    raw.xq, raw.xk, values, gate, storage, table, offsets, meta, vbase,
+                    previous, scale, raw.wq, raw.wk, raw.eps, raw.logBase,
+                ])
+            }), outputs.count == 3
+        else { return nil }
+        return outputs
+    }
+
+    /// Local pages of K1's load-time segment: table entries are 1...71.
+    static let probePages = 72
+    static var probeHalf: Int { probePages * 2 * pageSize * headDim }
+
+    /// K1's load-time window: the incumbent (`incumbentQK`, then the launch
+    /// `writeAndAttendGated` would build) or K1, on the same operands.
+    /// [out, fence, next offsets]; nil when a launch could not be built.
+    static func probeWindow(
+        prologue: Bool, raw: CBv2QSARawQK, incumbentQK: CBv2QSAQKPrologue.IncumbentQK,
+        values: MLXArray, gate: MLXArray, storage: MLXArray, table: MLXArray,
+        slots: MLXArray, meta: MLXArray, previous: MLXArray, qL: Int
+    ) -> [MLXArray]? {
+        let vbase = cachedVBase(probeHalf)
+        let scale = cachedScale(0.0625)
+        if prologue {
+            return launchPrologue(
+                raw, values: values, gate: gate, storage: storage, table: table,
+                offsets: raw.offsets, meta: meta, vbase: vbase, previous: previous, scale: scale,
+                dtype: raw.xq.dtype, qL: qL)
+        }
+        guard let qk = incumbentQK(raw.xq, raw.xk, raw.offsets) else { return nil }
+        let plan = verifyPlanEnabled && (2 ... 4).contains(qL)
+        let launch = incumbentLaunch(
+            dtype: raw.xq.dtype, kvH: 2, qH: 16, qL: qL, verifyPlan: plan,
+            fast: plan && fastActive(raw.xq.dtype))
+        guard
+            let outputs = try? withError({
+                launch([
+                    qk.queries, qk.keys, values, gate, storage, table, plan ? raw.offsets : slots,
+                    meta, vbase, previous, scale,
+                ])
+            }), outputs.count == (plan ? 3 : 2)
+        else { return nil }
+        return [outputs[0], outputs[1], plan ? outputs[2] : raw.offsets + Int32(qL)]
+    }
+
+    nonisolated(unsafe) private static var prologueCount = 0
+    static func recordPrologue() { lock.withLock { prologueCount += 1 } }
+    static func prologueSnapshot() -> Int { lock.withLock { prologueCount } }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)
     static func record(width: Int) {
@@ -1389,5 +1733,268 @@ public enum CBv2SDPATail {
 public enum Qwen4PagedVerifySDPA {
     public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
         PagedDirectVectorSDPA.preCheckFast(dtypes: dtypes)
+    }
+}
+
+/// The raw QSA q/k rows and the q/k norm + rope operands K1
+/// (`CBv2QSAQKPrologue`) reads in place of the normalized, rotated q/k.
+public struct CBv2QSARawQK {
+    /// `[1, L, HQ, 256]`: the query half of the projection's [query, gate] pairs.
+    public let xq: MLXArray
+    /// `[1, L, KVH, 256]`: the key projection rows.
+    public let xk: MLXArray
+    /// q_norm / k_norm weights, `[256]` in the activation dtype.
+    public let wq: MLXArray
+    public let wk: MLXArray
+    /// `[1]` float32 epsilon and log2(rope base), the q/k kernel's own arrays.
+    public let eps: MLXArray
+    public let logBase: MLXArray
+    /// The rope offsets the q/k kernel read: the layer cache's own
+    /// `positionOffsets` array (`PagedLayerCache` checks identity).
+    public let offsets: MLXArray
+    public let rotaryDim: Int
+
+    public init(
+        xq: MLXArray, xk: MLXArray, wq: MLXArray, wk: MLXArray, eps: MLXArray,
+        logBase: MLXArray, offsets: MLXArray, rotaryDim: Int
+    ) {
+        self.xq = xq
+        self.xk = xk
+        self.wq = wq
+        self.wk = wk
+        self.eps = eps
+        self.logBase = logBase
+        self.offsets = offsets
+        self.rotaryDim = rotaryDim
+    }
+}
+
+/// K1, `QSA_QK_PROLOGUE`: the QSA q/k RMSNorm + partial rope run by the
+/// direct paged SDPA's own threadgroups before they attend, so a dense B1
+/// window of one to four tokens takes one launch where it took two. Off
+/// until `enable` lists a width that passed the bit check and the race.
+/// Kill: `DARKBLOOM_QWEN4_QSA_QK_PROLOGUE=0` (also `false/no/off`).
+public enum CBv2QSAQKPrologue {
+    public static let isEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PROLOGUE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// The incumbent q/k launch: (xq, xk, offsets) -> rotated `[1, H, L, D]` q / k.
+    public typealias IncumbentQK = (MLXArray, MLXArray, MLXArray) -> (
+        queries: MLXArray, keys: MLXArray
+    )?
+
+    /// One attention layer's q/k norm weights and the q/k kernel's scalars.
+    public struct Weights {
+        public let wq: MLXArray
+        public let wk: MLXArray
+        public let eps: MLXArray
+        public let logBase: MLXArray
+        public init(wq: MLXArray, wk: MLXArray, eps: MLXArray, logBase: MLXArray) {
+            self.wq = wq
+            self.wk = wk
+            self.eps = eps
+            self.logBase = logBase
+        }
+    }
+
+    /// Builds the kernel from the q/k lanes row source (one text for both).
+    public static func register(rowSource: String) -> (base: String, bytes: Int)? {
+        guard isEnabled, PagedDirectVectorSDPA.isEnabled else { return nil }
+        return PagedDirectVectorSDPA.buildPrologue(rowSource: rowSource)
+    }
+
+    /// The widths serving may take (load only; empty turns K1 off).
+    public static func enable(widths: Set<Int>) {
+        PagedDirectVectorSDPA.prologueWidths =
+            isEnabled ? widths.filter { (1 ... 4).contains($0) } : []
+    }
+
+    public static func accepts(width: Int) -> Bool {
+        PagedDirectVectorSDPA.prologueWidths.contains(width)
+    }
+
+    /// K1 launches so far (bench logs and tests).
+    public static func launches() -> Int { PagedDirectVectorSDPA.prologueSnapshot() }
+
+    /// Every load-time window of `width`: differing words of the output, the
+    /// fence, the next offsets and the whole mutated segment, summed; -1 when
+    /// a launch failed or a window left its segment unchanged.
+    public static func differing(
+        width: Int, weights: Weights, incumbent: @escaping IncumbentQK
+    ) throws -> Int {
+        // (frontier, scale, NaN / Inf / -0 rows, strided keys, table under 8 pages)
+        let cases: [(Int, Float, Bool, Bool, Bool)] = [
+            (0, 0.5, false, false, false), (15, 4, false, false, false),
+            (16, 0.01, false, false, false), (577, 0.5, false, true, false),
+            (1019, 4, false, false, false), (15, 1, true, false, false),
+            (577, 0.01, true, true, false), (0, 4, false, false, true),
+            (15, 0.5, true, false, true),
+        ]
+        var total = 0
+        for (index, c) in cases.enumerated() {
+            guard
+                let probe = Probe(
+                    width: width, frontier: c.0, seed: UInt64(31_000 + width * 100 + index),
+                    scale: c.1, poison: c.2, stridedKeys: c.3, shortTable: c.4,
+                    weights: weights, incumbent: incumbent)
+            else { return -1 }
+            let differing = try probe.differing()
+            guard differing >= 0 else { return -1 }
+            total += differing
+        }
+        return total
+    }
+
+    /// One synthetic window, bounds-safe by construction: a 72-page segment, a
+    /// table of local pages 1...71 (64 entries, or just the pages the window
+    /// reaches), frontier + width <= 1023 (`maximumKeys`), the layer's real
+    /// q/k norm weights. `meta` and `table` have serving's element counts,
+    /// so each check compiles and runs serving's kernel variant.
+    public final class Probe {
+        let width: Int
+        let raw: CBv2QSARawQK
+        let incumbent: IncumbentQK
+        let values: MLXArray
+        let gate: MLXArray
+        let table: MLXArray
+        let slots: MLXArray
+        let meta: MLXArray
+        let storageSeed: UInt64
+        private var racers: [MLXArray] = []
+        private var chain: MLXArray?
+
+        public init?(
+            width: Int, frontier: Int, seed: UInt64, scale: Float, poison: Bool = false,
+            stridedKeys: Bool = false, shortTable: Bool = false, weights: Weights,
+            incumbent: @escaping IncumbentQK
+        ) {
+            let pageSize = PagedDirectVectorSDPA.pageSize
+            let totalKeys = frontier + width
+            guard (1 ... 4).contains(width), frontier >= 0,
+                totalKeys <= PagedDirectVectorSDPA.maximumKeys,
+                weights.wq.dtype == .bfloat16 || weights.wq.dtype == .float16
+            else { return nil }
+            let dtype = weights.wq.dtype
+            func normal(_ shape: [Int], _ key: UInt64) -> MLXArray {
+                (MLXRandom.normal(shape, key: MLXRandom.key(key)) * scale).asType(dtype)
+            }
+            var pair = normal([1, width, 16, 512], seed)
+            var keyRows =
+                stridedKeys
+                ? normal([1, width, 256, 2], seed + 1) : normal([1, width, 2, 256], seed + 1)
+            if poison {
+                // A NaN payload, +Inf and -0 in query rows, a NaN gate; -Inf and
+                // a NaN in key rows (positions in the generated layout).
+                pair = Self.poison(
+                    pair,
+                    [
+                        (3 * 512 + 7, 0x7FA5), (3 * 512 + 100, 0x7F80),
+                        (((width - 1) * 16 + 9) * 512 + 200, 0x8000), (5 * 512 + 259, 0x7FB0),
+                    ])
+                keyRows = Self.poison(
+                    keyRows, [(((width - 1) * 2 + 1) * 256 + 40, 0xFF80), (255, 0x7FC1)])
+            }
+            let halves = pair.split(parts: 2, axis: -1)
+            raw = CBv2QSARawQK(
+                xq: halves[0], xk: stridedKeys ? keyRows.transposed(0, 1, 3, 2) : keyRows,
+                wq: weights.wq, wk: weights.wk, eps: weights.eps, logBase: weights.logBase,
+                offsets: MLXArray([Int32(frontier)]), rotaryDim: 64)
+            gate = halves[1]
+            values = normal([1, width, 2, 256], seed + 2).transposed(0, 2, 1, 3)
+            let reached = (totalKeys + pageSize - 1) / pageSize
+            let host = (0 ..< (shortTable ? reached : 64)).map { Int32(1 + ($0 * 29) % 71) }
+            table = MLXArray(host)
+            var packed = [Int32](repeating: 0, count: max(8, width * 2))
+            for t in 0 ..< width {
+                packed[t * 2] = host[(frontier + t) / pageSize]
+                packed[t * 2 + 1] = Int32((frontier + t) % pageSize)
+            }
+            slots = MLXArray(packed)
+            meta =
+                width == 1
+                ? MLXArray([Int32(totalKeys), Int32(frontier), 1, 0, 0, 0, 0, 0])
+                : MLXArray([Int32(totalKeys), Int32(frontier), Int32(width), 0])
+            storageSeed = seed + 3
+            self.width = width
+            self.incumbent = incumbent
+        }
+
+        static func poison(_ x: MLXArray, _ marks: [(Int, UInt16)]) -> MLXArray {
+            let positions = MLXArray((0 ..< x.size).map { Int32($0) }).reshaped(x.shape)
+            var bits = x.view(dtype: .uint16)
+            for (at, value) in marks where at < x.size {
+                bits = which(positions .== Int32(at), MLXArray(value), bits)
+            }
+            return bits.view(dtype: x.dtype)
+        }
+
+        func storage(_ offset: UInt64 = 0) -> MLXArray {
+            MLXRandom.normal(
+                [2 * PagedDirectVectorSDPA.probeHalf], key: MLXRandom.key(storageSeed + offset)
+            ).asType(raw.xq.dtype)
+        }
+
+        func window(prologue: Bool, raw: CBv2QSARawQK, storage: MLXArray, previous: MLXArray)
+            -> [MLXArray]?
+        {
+            PagedDirectVectorSDPA.probeWindow(
+                prologue: prologue, raw: raw, incumbentQK: incumbent, values: values, gate: gate,
+                storage: storage, table: table, slots: slots, meta: meta, previous: previous,
+                qL: width)
+        }
+
+        /// Both arms on segments of the same bytes: differing words (output,
+        /// fence, next offsets, whole segment); -1 if either failed to build
+        /// or left its segment as it was.
+        public func differing() throws -> Int {
+            let zero = MLXArray([Int32(0)])
+            let initial = storage()
+            let first = storage()
+            let second = storage()
+            guard let a = window(prologue: false, raw: raw, storage: first, previous: zero),
+                let b = window(prologue: true, raw: raw, storage: second, previous: zero)
+            else { return -1 }
+            let segmentA = depends(input: first, dependencies: [a[1]])
+            let segmentB = depends(input: second, dependencies: [b[1]])
+            try checkedEval(a + b + [segmentA, segmentB, initial])
+            func count(_ x: MLXArray, _ y: MLXArray) -> Int {
+                notEqual(x, y).asType(.int32).sum().item(Int.self)
+            }
+            func words(_ x: MLXArray) -> MLXArray { x.view(dtype: .uint16) }
+            guard count(words(initial), words(segmentA)) > 0,
+                count(words(initial), words(segmentB)) > 0
+            else { return -1 }
+            return count(words(a[0]), words(b[0])) + count(a[1], b[1]) + count(a[2], b[2])
+                + count(words(segmentA), words(segmentB))
+        }
+
+        /// The race's three segments and operands, evaluated before timing.
+        public func prepareRace() throws {
+            racers = (0 ..< 3).map { storage(UInt64(10 + $0)) }
+            try checkedEval(racers + [raw.xq, raw.xk, values, gate, table, slots, meta])
+        }
+
+        /// One `Qwen4ExpKernelChoice` run. The three runs of a sample are
+        /// chained as consecutive layers are: each window's q/k rows and fence
+        /// wait on the previous window's fence, so the incumbent's q/k launch
+        /// cannot overlap the previous attention.
+        public func raceRun(prologue: Bool, index: Int) -> [MLXArray] {
+            if index == 0 { chain = nil }
+            let link = CBv2QSARawQK(
+                xq: chain.map { depends(input: raw.xq, dependencies: [$0]) } ?? raw.xq,
+                xk: chain.map { depends(input: raw.xk, dependencies: [$0]) } ?? raw.xk,
+                wq: raw.wq, wk: raw.wk, eps: raw.eps, logBase: raw.logBase,
+                offsets: raw.offsets, rotaryDim: raw.rotaryDim)
+            guard !racers.isEmpty,
+                let out = window(
+                    prologue: prologue, raw: link, storage: racers[index % racers.count],
+                    previous: chain ?? MLXArray([Int32(0)]))
+            else { return [] }
+            chain = out[1]
+            return out
+        }
     }
 }

@@ -42,11 +42,32 @@ enum Qwen4ExpGDNDeferred {
         let device = Device.defaultDevice()
     }
 
+    fileprivate struct StageBin: Hashable {
+        let steps: Int
+        let keep: Int
+        let carry: Bool
+
+        init(_ steps: Int, _ keep: Int) {
+            self.steps = steps
+            self.keep = keep
+            carry = Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: keep)
+        }
+    }
+
+    private static let stageEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_REPLAY_STAGE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     // Publish only decisions. A keep of zero means the ordinary window.
     private struct Selection {
         let key: ReplayKey
         let replay: Bool
         let packed: [Int: Set<Int>]
+        let staged: Set<StageBin>
+        let layers: Set<ObjectIdentifier>
+        let stream = MLX.Stream.defaultStream
     }
 
     nonisolated(unsafe) private static var selection: Selection?
@@ -56,14 +77,20 @@ enum Qwen4ExpGDNDeferred {
         lock.withLock { selection?.packed.values.reduce(0) { $0 + $1.count } ?? 0 }
     }
 
-    fileprivate static func options(hk: Int, hv: Int, channels: Int, steps: Int)
-        -> (replay: Bool, packed: Set<Int>)
+    static var stagedCount: Int { lock.withLock { selection?.staged.count ?? 0 } }
+
+    fileprivate static func options(
+        layer: Qwen35GatedDeltaNet, hk: Int, hv: Int, channels: Int, steps: Int
+    ) -> (replay: Bool, packed: Set<Int>, staged: Set<StageBin>)
     {
         let key = ReplayKey(hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         return lock.withLock {
-            guard let selection, selection.key == key else { return (false, []) }
-            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
+            guard let selection, selection.key == key else { return (false, [], []) }
+            let eligible = !selection.staged.isEmpty && selection.layers.contains(ObjectIdentifier(layer))
+                && selection.stream == MLX.Stream.defaultStream
+            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [],
+                eligible ? selection.staged : [])
         }
     }
 
@@ -141,16 +168,18 @@ enum Qwen4ExpGDNDeferred {
     }
 
     private static func makeStepKernel(
-        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false
+        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
+        staged: Bool = false
     ) -> MLXFast.MLXFastKernel? {
         let source = packed
-            ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
+            ? Qwen4ExpGDNPackedWindow.source(carry: carry, staged: staged) : deferredSource(vec: vec)
         guard let source,
-            let src = replay ? deferredReplaySource(source, packed: packed) : source
+            let src = replay ? deferredReplaySource(source, packed: packed, staged: staged) : source
         else { return nil }
         let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
         return MLXFast.metalKernel(
-            name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
+            name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix
+                + (staged ? "_stage" : ""),
             inputNames: [
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
@@ -171,6 +200,11 @@ enum Qwen4ExpGDNDeferred {
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
 
+    private static let stepReplayStage = makeStepKernel(
+        vec: true, replay: true, packed: true, staged: true)
+    private static let stepReplayStagePrefix = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, staged: true)
+
     private struct StepLaunchKey: Hashable {
         let kernel: ObjectIdentifier
         let keyHeads: Int
@@ -190,7 +224,8 @@ enum Qwen4ExpGDNDeferred {
 
     // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
     // Leave room for both ordinary kernels at widths 9 through 16.
-    private static let stepLaunchCacheLimit = 96
+    // Include staged replay and the forced noncarry checks.
+    private static let stepLaunchCacheLimit = 144
     private static let foldLaunchCacheLimit = 64
     private static let launchCacheLock = NSLock()
     nonisolated(unsafe) private static var stepLaunchCache:
@@ -224,16 +259,18 @@ enum Qwen4ExpGDNDeferred {
         }
     }
 
-    static func deferredReplaySource(_ source: String, packed: Bool) -> String? {
+    static func deferredReplaySource(_ source: String, packed: Bool, staged: Bool = false) -> String? {
         let anchor = packed
             ? "threadgroup_barrier(mem_flags::mem_threadgroup); // inputs ready"
             : "for (int s = 0; s < S; ++s) {"
         guard source.components(separatedBy: anchor).count == 2 else { return nil }
         let row = packed ? "sg * RPS + uint(r)" : "sg + NSG * uint(r)"
-        let replayLoop = """
-            // Fused previous-round prefix replay in registers (eliminates
-            // standalone fold DRAM write + reload on partial-acceptance rounds).
-            for (int ps = 0; ps < PREV_KEEP; ++ps) {
+        let loads = staged ? """
+              const float g_v = pg[ps].x;
+              const float beta_v = pg[ps].y;
+              const V k_reg = pk[ps * NSG + lane];
+              const V v_ = pv[ps * NSG + sg];
+            """ : """
               const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2];
               const float beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
               const device T* k_ = prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D;
@@ -246,6 +283,13 @@ enum Qwen4ExpGDNDeferred {
               } else {
                 for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
               }
+            """
+        let replayRow = staged ? "uint(r)" : row
+        let replayLoop = """
+            // Fused previous-round prefix replay in registers (eliminates
+            // standalone fold DRAM write + reload on partial-acceptance rounds).
+            for (int ps = 0; ps < PREV_KEEP; ++ps) {
+            \(loads)
               float kv_mem[RPS];
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = 0.0f;
@@ -267,7 +311,7 @@ enum Qwen4ExpGDNDeferred {
                 kv_mem[r] = simd_sum(kv_mem[r]);
               }
               for (int r = 0; r < RPS; ++r) {
-                const uint dv_idx = \(row);
+                const uint dv_idx = \(replayRow);
                 auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
                 for (int i = 0; i < n_per_t; ++i) {
                   state[r][i] = state[r][i] + k_reg[i] * delta;
@@ -275,7 +319,8 @@ enum Qwen4ExpGDNDeferred {
               }
             }
             """
-        return source.replacingOccurrences(of: anchor, with: replayLoop + "\n" + anchor)
+        let replacement = staged ? anchor + "\n" + replayLoop : replayLoop + "\n" + anchor
+        return source.replacingOccurrences(of: anchor, with: replacement)
     }
 
     // A runtime scalar lets the packed replay share one pipeline across
@@ -293,7 +338,7 @@ enum Qwen4ExpGDNDeferred {
         prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, staged: Bool = false, suppressCarry: Bool = false
     ) -> Step? {
         guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
@@ -316,12 +361,19 @@ enum Qwen4ExpGDNDeferred {
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let usePacked = packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
-        let carry = usePacked && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
+        guard !staged || (usePacked && channels == 8192 && prevKeep <= 6) else { return nil }
+        let carry = usePacked && !suppressCarry
+            && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
         let tapeSteps = steps + (carry ? prevKeep : 0)
-        guard let kernel = usePacked
-            ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
-            : (vec ? stepReplayKernelVec : stepReplayKernel)
-        else { return nil }
+        let kernel: MLXFast.MLXFastKernel?
+        if staged {
+            kernel = carry ? stepReplayStagePrefix : stepReplayStage
+        } else if usePacked {
+            kernel = carry ? stepReplayKernelPrefix : stepReplayKernelPacked
+        } else {
+            kernel = vec ? stepReplayKernelVec : stepReplayKernel
+        }
+        guard let kernel else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
             for: StepLaunchKey(
@@ -720,12 +772,163 @@ enum Qwen4ExpGDNDeferred {
         }) ?? false
     }
 
+    private enum ReplayPath { case vector, packed, staged }
+    private typealias ReplayBank = (ReplayPath) -> Step?
+
+    // Isolated, seeded projections. The returned closure retains only the inputs
+    // for this bin, never a checked result or a request's recurrent cache.
+    private static func replayBank(
+        _ gdn: Qwen35GatedDeltaNet, bin: StageBin, scale: MLXArray, seed: UInt64, cold: Bool
+    ) throws -> ReplayBank? {
+        let s = bin.steps, p = bin.keep, hv = 32, c = 8192
+        func random(_ shape: [Int], _ offset: UInt64) -> MLXArray {
+            MLXRandom.normal(shape, key: MLXRandom.key(seed + offset))
+        }
+        typealias Inputs = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
+        func project(_ width: Int, _ offset: UInt64) -> Inputs {
+            let hidden = random([1, width, gdn.hiddenSize], offset).asType(.bfloat16)
+            return gdn.projectInputs(hidden, B: 1, S: width)
+        }
+        func plain(_ x: Inputs, _ conv: MLXArray, _ state: MLXArray) -> Step? {
+            step(qkv: x.qkv, z: x.z, a: x.a, b: x.b, convState: conv,
+                convWeight: gdn.conv1d.weight, ssm: state, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                eps: gdn.norm.eps, keyHeads: 16, valueHeads: hv, vec: true)
+        }
+        func stacked(_ x: Inputs, _ conv: MLXArray, _ state: MLXArray)
+            -> Qwen4ExpGDNFusedStep.Output?
+        {
+            Qwen4ExpGDNFusedStep.apply(
+                qkv: x.qkv, z: x.z, a: x.a, b: x.b, convState: conv,
+                convWeight: gdn.conv1d.weight, ssm: state, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                eps: gdn.norm.eps, keyHeads: 16, valueHeads: hv)
+        }
+        let shape = [1, hv, 128, 128]
+        let base = cold ? MLXArray.zeros(shape, dtype: .float32) : random(shape, 0) * Float(0.1)
+        let initial = cold ? MLXArray.zeros([1, 3, c], dtype: .bfloat16)
+            : random([1, 3, c], 1).asType(.bfloat16)
+        let prev = project(6, 2)
+        guard let history = plain(prev, initial, base),
+            let committed = stacked(prev, initial, base)
+        else { return nil }
+        guard bitEqual([committed.convStack], [history.convStack]) else { return nil }
+        let conv = history.convStack[0..., (p - 1) ..< p].reshaped(1, 3, c)
+        let state = committed.stateStack[0..., (p - 1) ..< p].reshaped(1, hv, 128, 128)
+
+        let accepted = fold(base: base, tape: history.tape, tapeGB: history.tapeGB,
+            keep: p, valueHeads: hv)
+        guard bitEqual([state], [accepted]) else { return nil }
+
+        // Exercise fused row strides even if this projection used separate linears.
+        let x = project(s, 3)
+        let separate: Inputs = (contiguous(x.qkv), contiguous(x.z), contiguous(x.b), contiguous(x.a))
+        let end = c + hv * 128
+        let rows = concatenated([x.qkv, x.z.reshaped(1, s, hv * 128), x.b, x.a], axis: 2)
+        let views: Inputs = (
+            rows[0..., 0..., 0 ..< c], rows[0..., 0..., c ..< end].reshaped(1, s, hv, 128),
+            rows[0..., 0..., end ..< (end + hv)], rows[0..., 0..., (end + hv) ..< (end + 2 * hv)])
+        try checkedEval([base, conv, history.tape, history.tapeGB, views.qkv, views.z, views.b, views.a])
+        func run(_ path: ReplayPath, _ input: Inputs, suppress: Bool = false) -> Step? {
+            stepWithPrevReplay(
+                qkv: input.qkv, z: input.z, a: input.a, b: input.b, convState: conv,
+                convWeight: gdn.conv1d.weight, baseSSM: base, prevTape: history.tape,
+                prevTapeGB: history.tapeGB, prevKeep: p, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                eps: gdn.norm.eps, keyHeads: 16, valueHeads: hv, vec: true,
+                packed: path != .vector, staged: path == .staged, suppressCarry: suppress)
+        }
+        guard let ref = plain(separate, conv, state), let stack = stacked(separate, conv, state),
+            let vector = run(.vector, views), let packed = run(.packed, views),
+            let staged = run(.staged, views), let dense = run(.staged, separate),
+            bitEqual(ref.outputs, vector.outputs)
+        else { return nil }
+        var expected = ref.outputs
+        if bin.carry {
+            expected[3] = concatenated([history.tape[0..., 0 ..< p], ref.tape], axis: 1)
+            expected[4] = concatenated([history.tapeGB[0..., 0 ..< p], ref.tapeGB], axis: 1)
+            guard let off = run(.staged, views, suppress: true),
+                bitEqual(ref.outputs, off.outputs)
+            else { return nil }
+        }
+        guard bitEqual(expected, packed.outputs), bitEqual(expected, staged.outputs),
+            bitEqual(expected, dense.outputs),
+            bitEqual([stack.normed, stack.convStack,
+                stack.stateStack[0..., (s - 1) ..< s].reshaped(1, hv, 128, 128)],
+                [staged.normed, staged.convStack, staged.stateFinal])
+        else { return nil }
+        let next = project(s, 4)
+        for k in 1 ..< s {
+            let folded = fold(base: bin.carry ? base : state, tape: staged.tape,
+                tapeGB: staged.tapeGB, keep: (bin.carry ? p : 0) + k, valueHeads: hv)
+            let target = stack.stateStack[0..., (k - 1) ..< k].reshaped(1, hv, 128, 128)
+            let tail = staged.convStack[0..., (k - 1) ..< k].reshaped(1, 3, c)
+            guard bitEqual([target], [folded]), let following = plain(next, tail, folded),
+                let truth = stacked(next, tail, target),
+                bitEqual([truth.normed, truth.convStack,
+                    truth.stateStack[0..., (s - 1) ..< s].reshaped(1, hv, 128, 128)],
+                    [following.normed, following.convStack, following.stateFinal])
+            else { return nil }
+        }
+        return { run($0, views) }
+    }
+
+    // No pin lookup. Beating both verified comparators also covers the
+    // fastest one, even when the serving pin picked the slower path.
+    private static func preferStage(
+        _ bin: StageBin, layers: [Qwen35GatedDeltaNet], scale: MLXArray
+    ) -> Bool {
+        guard layers.count >= 3, (2 ... 4).contains(bin.steps), (1 ... 6).contains(bin.keep) else { return false }
+        return (try? withError { error -> Bool in
+            for seed: UInt64 in [20100, 30100] {
+                var banks = [ReplayBank]()
+                for (i, index) in [0, layers.count / 2, layers.count - 1].enumerated() {
+                    guard let bank = try replayBank(layers[index], bin: bin, scale: scale,
+                        seed: seed + UInt64(i * 10), cold: i == 0)
+                    else { return false }
+                    try error.check()
+                    banks.append(bank)
+                }
+                func sample(_ path: ReplayPath) throws -> Double? {
+                    var outputs = [MLXArray]()
+                    outputs.reserveCapacity(15)
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    for bank in banks {
+                        guard let result = bank(path) else { return nil }
+                        outputs += result.outputs
+                    }
+                    try error.check()
+                    try checkedEval(outputs)
+                    let ns = DispatchTime.now().uptimeNanoseconds - start
+                    return ns > 0 ? Double(ns) : nil
+                }
+                for _ in 0 ..< 3 {
+                    for path in [ReplayPath.vector, .packed, .staged] {
+                        guard try sample(path) != nil else { return false }
+                    }
+                }
+                for baseline in [ReplayPath.vector, .packed] {
+                    var ratios = [Double]()
+                    for trial in 0 ..< 12 {
+                        let first = trial % 2 == 1
+                        guard let a = try sample(first ? .staged : baseline),
+                            let b = try sample(first ? baseline : .staged)
+                        else { return false }
+                        ratios.append(first ? a / b : b / a)
+                    }
+                    guard ratios.sorted()[6] < 0.98 else { return false }
+                }
+            }
+            return true
+        }) ?? false
+    }
+
     /// Compares, on this model's own GDN parameters and random inputs, the
     /// stacked launch against the deferred launch + fold: outputs, conv stack,
     /// the last state and the fold for every keep, S = 2...8, both state-load
     /// kernels. Sets `verified`.
     static func selfCheck(
-        _ gdn: Qwen35GatedDeltaNet, vectorState: Bool = true
+        _ gdn: Qwen35GatedDeltaNet, vectorState: Bool = true, layers: [Qwen35GatedDeltaNet] = []
     ) -> (checked: Int, failed: Int) {
         guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
             gdn.qkNormalization == .qwen4L2, gdn.conv1d.bias == nil
@@ -880,8 +1083,18 @@ enum Qwen4ExpGDNDeferred {
             }
         }
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
+        var staged = Set<StageBin>()
+        if stageEnabled, replayOK, probePacked, channels == 8192 {
+            for s in 2 ... 4 {
+                for p in 1 ... maxFusedReplayKeep where packed[s]?.contains(p) == true {
+                    let bin = StageBin(s, p)
+                    if preferStage(bin, layers: layers, scale: scale) { staged.insert(bin) }
+                }
+            }
+        }
         lock.withLock {
-            selection = ordinaryOK ? Selection(key: key, replay: replayOK, packed: packed) : nil
+            selection = ordinaryOK ? Selection(key: key, replay: replayOK, packed: packed,
+                staged: staged, layers: Set(layers.map { ObjectIdentifier($0) })) : nil
         }
         return (checked, failed)
     }
@@ -896,13 +1109,25 @@ extension Qwen4ExpTextModel {
             let gdn = layer.linearAttn
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
-        let result = Qwen4ExpGDNDeferred.selfCheck(gdn, vectorState: layer.vecGDNState)
+        let layers = model.layers.compactMap { block -> Qwen35GatedDeltaNet? in
+            guard block.vecGDNState, let net = block.linearAttn,
+                net.numKHeads == 16, net.numVHeads == 32, net.convDim == 8192,
+                net.headKDim == 128, net.headVDim == 128, net.convKernelSize == 4,
+                net.qkNormalization == .qwen4L2, net.conv1d.bias == nil,
+                case .sigmoid = net.norm.gateActivation,
+                !(net.inProjQKV is HadamardQuantizedLinear)
+            else { return nil }
+            return net
+        }
+        let result = Qwen4ExpGDNDeferred.selfCheck(
+            gdn, vectorState: layer.vecGDNState, layers: layers)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-gdn-deferred] load-time self-check: \(result.checked) probes, "
             + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
+            + "staged=\(Qwen4ExpGDNDeferred.stagedCount), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
@@ -940,22 +1165,27 @@ extension Qwen35GatedDeltaNet {
         let vec = Qwen4ExpGDNVecState.scope
         let options = vec
             ? Qwen4ExpGDNDeferred.options(
-                hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
-            : (replay: false, packed: Set<Int>())
+                layer: self, hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
+            : (replay: false, packed: Set<Int>(), staged: Set<Qwen4ExpGDNDeferred.StageBin>())
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
         var fused: Qwen4ExpGDNDeferred.Step?
         if let pending = candidate {
-            func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
+            func replay(_ packed: Bool, staged: Bool = false) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.stepWithPrevReplay(
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
                     convWeight: conv1d.weight, baseSSM: pending.base,
                     prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
                     aLog: aLog, dtBias: dtBias, qScale: qScale,
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed)
+                    valueHeads: numVHeads, vec: vec, packed: packed, staged: staged)
             }
-            if options.packed.contains(pending.keep) { fused = replay(true) }
+            if options.packed.contains(pending.keep) {
+                if options.staged.contains(.init(S, pending.keep)) {
+                    fused = replay(true, staged: true)
+                }
+                if fused == nil { fused = replay(true) }
+            }
             if fused == nil { fused = replay(false) }
         }
         // A replay guard miss must use the committed lazy fold for both step and commit.

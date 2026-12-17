@@ -14,7 +14,7 @@ extension Qwen4ExpExpertFront {
         && Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8) == 1
 
     // eligible() already checked bits, groups, weight shapes and activation geometry.
-    func wordProducts(_ x: MLXArray, shuffle: Bool) -> Output? {
+    func wordProducts(_ x: MLXArray, shuffle: Bool, coldGroups: Int = 0) -> Output? {
         func valid(_ bank: Packed, _ shape: [Int]) -> Bool {
             bank.weight.dtype == .uint32 && bank.scales.dtype == .bfloat16
                 && bank.biases.dtype == .bfloat16 && bank.scales.shape == shape
@@ -28,22 +28,33 @@ extension Qwen4ExpExpertFront {
             route.scores.shape == [rows, 8], route.scores.dtype == .bfloat16
         else { return nil }
         let out = Self.project(
-            x, gate, up, gateLogit, routed, ids: route.ids, shuffle: shuffle)
+            x, gate, up, gateLogit, routed, ids: route.ids, shuffle: shuffle, coldGroups: coldGroups)
         guard out.count == 3 else { return nil }
         return (out[0], out[1], out[2], route.ids, route.scores)
     }
 
     private static func project(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
-        ids: MLXArray, shuffle: Bool
+        ids: MLXArray, shuffle: Bool, coldGroups: Int = 0
     ) -> [MLXArray] {
         let rows = x.dim(1)
+        let inputs = [
+            x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+            gateLogit.weight, gateLogit.scales, gateLogit.biases,
+            routed.weight, routed.scales, routed.biases, ids,
+        ]
+        if coldGroups != 0 {
+            // 256 shared SIMD groups, one logit TG, then 256 groups per slot.
+            let tiles = 256 / coldGroups
+            return coldKernel(
+                inputs, template: [("T", DType.bfloat16), ("W", rows), ("SG", coldGroups)],
+                grid: (32, coldGroups, tiles + 1 + tiles * 8 * rows),
+                threadGroup: (32, coldGroups, 1),
+                outputShapes: [[1, rows, 512], [1, rows, 1], [rows * 8, 512]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+        }
         return wordKernel(
-            [
-                x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
-                gateLogit.weight, gateLogit.scales, gateLogit.biases,
-                routed.weight, routed.scales, routed.biases, ids,
-            ],
+            inputs,
             template: [("T", DType.bfloat16), ("W", rows), ("SHUFFLE", shuffle)],
             grid: (32, 2, 128 + 1 + 64 * 8 * rows), threadGroup: (32, 2, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1], [rows * 8, 512]],
@@ -96,12 +107,22 @@ extension Qwen4ExpExpertFront {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + wordHeader,
         ensureRowContiguous: true)
 
+    private static let coldKernel = MLXFast.metalKernel(
+        name: "qwen4_front_cold_pairs",
+        inputNames: [
+            "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+            "w_r", "s_r", "b_r", "idx",
+        ],
+        outputNames: ["y", "yl", "yr"], source: coldSource,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + wordHeader,
+        ensureRowContiguous: true)
+
     private static let wordHeader = """
         static_assert(alignof(packed_uint2) == 4, "scalar-aligned weight pairs");
 
         // A SIMD group owns P gate rows and the matching P up rows. It needs
         // no threadgroup exchange. The shared rows serve all W input tokens.
-        template <typename T, int BITS, int P, int ROWS, bool SHUFFLE>
+        template <typename T, int BITS, int P, int ROWS, bool SHUFFLE, bool LANES = false>
         inline void front_words(
             const device T* x, const device uint* wg, const device T* sg, const device T* bg,
             const device uint* wu, const device T* su, const device T* bu,
@@ -166,7 +187,8 @@ extension Qwen4ExpExpertFront {
             for (uint r = 0; r < P; ++r) {
               const T g = T(simd_sum(acc[t][r]));
               const T u = T(simd_sum(acc[t][P + r]));
-              if (lane == 0) {
+              // Cold variants distribute independent sigmoid/store work.
+              if (lane == (LANES ? t * P + r : 0u)) {
                 const T a = g * DedupSharedSigmoid()(g);
                 out[t * 512 + n + r] = a * u;
               }
@@ -183,8 +205,24 @@ extension Qwen4ExpExpertFront {
           front_words<T, 8, 2, W, SHUFFLE>(
               x, w_g, s_g, b_g, w_u, s_u, b_u, task * 4 + sg * 2, lane, y);
         } else if (task == 128) {
+          \(logitSource("2"))
+        } else {
+          // Visit the same output tile across all slots before advancing.
+          const uint slot = (task - 129) % (8 * W);
+          const uint n = (task - 129) / (8 * W) * 8 + sg * 4;
+          const uint base = idx[slot] * 1024;
+          front_words<T, 4, 4, 1, SHUFFLE>(
+              x + (slot / 8) * 2048,
+              w_r + base * 256, s_r + base * 32, b_r + base * 32,
+              w_r + (base + 512) * 256, s_r + (base + 512) * 32, b_r + (base + 512) * 32,
+              n, lane, yr + slot * 512);
+        }
+        """
+
+    private static func logitSource(_ stride: String) -> String {
+        """
           // The single shared gate logit has one pack per lane, not two.
-          for (uint t = sg; t < W; t += 2) {
+          for (uint t = sg; t < W; t += \(stride)) {
             float acc = 0.0f;
             for (uint col = lane * 4; col < 2048; col += 128) {
               float xv[4];
@@ -196,12 +234,27 @@ extension Qwen4ExpExpertFront {
             const T value = T(simd_sum(acc));
             if (lane == 0) yl[t] = value;
           }
+        """
+    }
+
+    // Keep adjacent 2-pair tiles together within a slot. Each lane loads
+    // two packed words per projection and row per 512-column iteration.
+    private static let coldSource = """
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint task = threadgroup_position_in_grid.z;
+        constexpr uint tiles = 256 / SG;
+        if (task < tiles) {
+          front_words<T, 8, 2, W, false, true>(
+              x, w_g, s_g, b_g, w_u, s_u, b_u, (task * SG + sg) * 2, lane, y);
+        } else if (task == tiles) {
+          \(logitSource("SG"))
         } else {
-          // Visit the same output tile across all slots before advancing.
-          const uint slot = (task - 129) % (8 * W);
-          const uint n = (task - 129) / (8 * W) * 8 + sg * 4;
+          const uint tile = task - tiles - 1;
+          const uint slot = tile / tiles;
+          const uint n = ((tile % tiles) * SG + sg) * 2;
           const uint base = idx[slot] * 1024;
-          front_words<T, 4, 4, 1, SHUFFLE>(
+          front_words<T, 4, 2, 1, false, true>(
               x + (slot / 8) * 2048,
               w_r + base * 256, s_r + base * 32, b_r + base * 32,
               w_r + (base + 512) * 256, s_r + (base + 512) * 32, b_r + (base + 512) * 32,

@@ -86,8 +86,41 @@ enum Qwen4ExpGDNPackedWindow {
         tape_gb += PREV_KEEP * HV * 2;
         """
 
-    static func source(carry: Bool) -> String {
+    // Current Q/K/V occupy [0, 3*S). Even without carry the last
+    // replay writer is below group 24. Norm starts at 27 or later.
+    private static func stagePrefix(carry: Bool) -> String {
         """
+        static_assert(3 * S + 2 * 6 <= 31 - S, "disjoint replay producers");
+        constexpr uint kinds = \(carry ? 3 : 2);
+        const uint j = sg - 3 * uint(S);
+        if (j < kinds * uint(PREV_KEEP)) {
+          const uint ps = j / kinds;
+          const uint kind = 3 - kinds + j % kinds;
+          const uint offset = ((3 * ps + kind) * HV + hv) * D + 4 * lane;
+          const V v = qwen4_gdn_read4(prev_tape + offset, 1);
+          \(carry ? "*(device V*)(tape + offset) = v;" : "")
+          if (kind == 1) pk[ps * NSG + lane] = v;
+          if (kind == 2) pv[ps * NSG + lane] = v;
+        }
+        if (sg == NSG - 1 && lane < uint(PREV_KEEP)) {
+          const uint offset = (lane * HV + hv) * 2;
+          const float2 pair = float2(prev_gb[offset], prev_gb[offset + 1]);
+          pg[lane] = pair;
+          \(carry ? "tape_gb[offset] = pair.x; tape_gb[offset + 1] = pair.y;" : "")
+        }
+        \(carry ? "tape += PREV_KEEP * 3 * HV * D; tape_gb += PREV_KEEP * HV * 2;" : "")
+        """
+    }
+
+    static func source(carry: Bool, staged: Bool = false) -> String {
+        let prefix = staged ? stagePrefix(carry: carry) : (carry ? copyPrefix : "")
+        // 1,032*S + 3,120 bytes, including the current window below.
+        let storage = staged ? """
+            threadgroup V pk[6 * 32];
+            threadgroup V pv[6 * 32];
+            threadgroup float2 pg[6];
+            """ : ""
+        return """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");
         constexpr int D = 128;
         constexpr int n_per_t = 4;
@@ -105,6 +138,7 @@ enum Qwen4ExpGDNPackedWindow {
         threadgroup V ty[S * NSG];
         threadgroup float tg_g[S];
         threadgroup float tg_beta[S];
+        \(storage)
 
         \(stateLate ? "" : stateLoad)// Separate SIMD groups for the conv, gates and norm inputs. The last
         // S groups before the decay group can compute z's sigmoid up front.
@@ -119,7 +153,8 @@ enum Qwen4ExpGDNPackedWindow {
             gate[i] = Qwen4StepSigmoid()(static_cast<float>(z[i]));
           }
         }
-        \(carry ? copyPrefix + "\n" : "")if (sg < 3 * uint(S)) {
+        \(prefix)
+        if (sg < 3 * uint(S)) {
           const int s = int(sg / 3);
           const uint which = sg % 3;
           const uint channel = (which == 0 ? hk : (which == 1 ? HK + hk : 2 * HK + hv))
@@ -188,8 +223,7 @@ enum Qwen4ExpGDNPackedWindow {
           tape_gb[(s * HV + hv) * 2 + 1] = beta;
         }
 
-        // A pending prefix uses only the incoming state and the previous
-        // tape. It can start before the new window's producers rendezvous.
+        // Device replay precedes the rendezvous. Staged replay follows it.
         \(stateLate ? stateLoad : "")float state[RPS][n_per_t];
         for (int r = 0; r < RPS; ++r) {
           for (int i = 0; i < n_per_t; ++i) state[r][i] = state_rows[r][i];
