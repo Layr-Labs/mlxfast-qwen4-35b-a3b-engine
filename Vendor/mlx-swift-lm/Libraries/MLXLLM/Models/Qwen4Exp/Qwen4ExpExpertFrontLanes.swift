@@ -234,6 +234,239 @@ extension Qwen4ExpExpertFront {
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    private static func pairedRouteSnippet() -> String? {
+        let select = "const device T* in = logits + size_t(b_idx) * 256;"
+        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
+        guard routeSource.components(separatedBy: select).count == 2 else { return nil }
+        return routeSource.replacingOccurrences(
+            of: select,
+            with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
+    }
+
+    private static func pairedOneGroupReduceSnippet(qr: Int) -> String {
+        if Qwen4ExpLaneSums.on("front"), oneGroupKernelSpec.header.contains("qwen4_lane_sum") {
+            if qr == 4 {
+                return """
+                    float v8[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};
+                    const float s8 = qwen4_lane_sum<8>(v8, lane);
+                    const T g = T(s8);
+                    const T u = T(simd_shuffle_down(s8, ushort(4)));
+                    """
+            }
+            return """
+                float v4[4] = {gate[0], gate[1], up[0], up[1]};
+                const float s4 = qwen4_lane_sum<4>(v4, lane);
+                const T g = T(s4);
+                const T u = T(simd_shuffle_down(s4, ushort(2)));
+                """
+        }
+        return """
+            T g = T(0), u = T(0);
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < QR; ++r) {
+              const T a = T(simd_sum(gate[r])); const T b = T(simd_sum(up[r]));
+              if (int(lane) == r) { g = a; u = b; }
+            }
+            """
+    }
+
+    /// Two-launch paired front (shared+route, then routed-only): eliminates
+    /// all redundant 256-way softmaxes per paired layer by routing the 8 token
+    /// rows once alongside the shared-expert SIMD groups, then running a
+    /// branchless routed-only pass reading `ids[slot]`.
+    static func pairedSplitLaunches(qr: Int = 4)
+        -> (sharedRoute: MLXFast.MLXFastKernel.Launch, routed: MLXFast.MLXFastKernel.Launch)?
+    {
+        guard (qr == 2 || qr == 4), lanesEnabled, bandFolded, oneGroup,
+            let route = pairedRouteSnippet()
+        else { return nil }
+        let tiles = 512 / qr
+        let suffix = qr == 4 ? "_r4" : ""
+        let reduce = pairedOneGroupReduceSnippet(qr: qr)
+        let sharedRouteSrc = """
+            constexpr int QR = \(qr);
+            constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64;
+            constexpr int K_SIZE = 2048, N_SIZE = 512, N2_SIZE = 1;
+            constexpr bool EARLY_RANKS = true;
+            constexpr int N_TILES = N_SIZE / QR;
+            const uint n_tile = threadgroup_position_in_grid.z;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint sg = 0;
+            const uint lane = thread_index_in_simdgroup;
+            const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;
+            if (int(n_tile) < N_TILES) {
+              float gate[QR] = {}; float up[QR] = {};
+              const int out_row = int(n_tile) * QR;
+              pair_rows<T, BITS, GS, PPT, K_SIZE, QR>(x_row, w_g, s_g, b_g, w_u, s_u, b_u, out_row, lane, gate, up);
+              \(reduce)
+              if (lane < QR) {
+                const T sv = Qwen4SharedSigmoid()(g);
+                const T v = g * sv;
+                y[int(b_idx) * N_SIZE + out_row + int(lane)] = v * u;
+              }
+            } else if (int(n_tile) == N_TILES) {
+              float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              qwen4_qmv_rows<T, BITS2, GS2, PPT2, K_SIZE, N2_SIZE>(x_row, w_l, s_l, b_l, 0, lane, logit);
+              const float r = simd_sum(logit[0]);
+              if (lane == 0) { yl[int(b_idx)] = T(r); }
+            } else {
+              const int t = 0;
+              const int k = 0;
+              \(route)
+              (void)expert;
+            }
+            """
+        let routedSrc = """
+            constexpr int QR = \(qr);
+            constexpr int BITS_R = 4, GS_R = 64;
+            constexpr int K_SIZE = 2048, I_SIZE = 512, TOPK = 8;
+            const uint n_tile = threadgroup_position_in_grid.z;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;
+            float gate[QR] = {}; float up[QR] = {};
+            const int t = int(n_tile);
+            constexpr int BT = BAND * 4 / QR;
+            const int in_band = t % (BT * TOPK);
+            const int k = in_band / BT;
+            const int out_row = (t / (BT * TOPK) * BT + in_band % BT) * QR;
+            const int slot = int(b_idx) * TOPK + k;
+            const uint expert = ids[slot];
+            const size_t base = size_t(expert) * size_t(2 * I_SIZE);
+            const device uint32_t* we = w_r + base * 256;
+            const device T* se = s_r + base * 32;
+            const device T* be = b_r + base * 32;
+            \(stockRoutedPairSource)
+            \(reduce)
+            if (lane < QR) {
+              const T sv = Qwen4SharedSigmoid()(g);
+              const T v = g * sv;
+              yr[size_t(slot) * I_SIZE + out_row + int(lane)] = v * u;
+            }
+            """
+        guard !sharedRouteSrc.contains("/*"), !routedSrc.contains("/*") else { return nil }
+        let sharedNames = [
+            "x", "x2", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u",
+            "w_l", "s_l", "b_l", "logits", "logits2",
+        ]
+        let sharedKernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_shared_route\(suffix)", inputNames: sharedNames,
+            outputNames: ["y", "yl", "ids_out", "scores_out"], source: sharedRouteSrc,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let routedKernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_routed\(suffix)",
+            inputNames: ["x", "x2", "w_r", "s_r", "b_r", "ids"],
+            outputNames: ["yr"], source: routedSrc,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let sharedLaunch = sharedKernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, 8, tiles + 1 + 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 8, 512], [1, 8, 1], [8, 8], [8, 8]],
+            outputDTypes: [.bfloat16, .bfloat16, .uint32, .bfloat16])
+        let routedLaunch = routedKernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand)],
+            grid: (32, 8, 8 * tiles), threadGroup: (32, 1, 1),
+            outputShapes: [[64, 512]],
+            outputDTypes: [.bfloat16])
+        return (sharedLaunch, routedLaunch)
+    }
+
+    /// Alternative two-launch paired front: an 8-SIMD-group route launch
+    /// followed by one combined indexed front (shared + gateLogit + routed
+    /// reading `ids[slot]`). Supports `qr = 4` (128 tiles, `qwen4_lane_sum<8>`)
+    /// or `qr = 2` (256 tiles), keeping shared and routed in one wave while
+    /// eliminating all redundant softmaxes.
+    static func pairedRouteIndexedLaunches(qr: Int = 4)
+        -> (route: MLXFast.MLXFastKernel.Launch, indexed: MLXFast.MLXFastKernel.Launch)?
+    {
+        guard (qr == 2 || qr == 4), lanesEnabled, bandFolded, oneGroup,
+            let route = pairedRouteSnippet()
+        else { return nil }
+        let tiles = 512 / qr
+        let suffix = qr == 4 ? "_r4" : ""
+        let reduce = pairedOneGroupReduceSnippet(qr: qr)
+        let routeSrc = """
+            constexpr bool EARLY_RANKS = true;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint sg = 0;
+            const uint lane = thread_index_in_simdgroup;
+            const int t = 0;
+            const int k = 0;
+            \(route)
+            (void)expert;
+            """
+        let indexedSrc = """
+            constexpr int QR = \(qr);
+            constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64, BITS_R = 4, GS_R = 64;
+            constexpr int K_SIZE = 2048, N_SIZE = 512, N2_SIZE = 1, I_SIZE = 512, TOPK = 8;
+            constexpr int N_TILES = N_SIZE / QR;
+            const uint n_tile = threadgroup_position_in_grid.z;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;
+            float gate[QR] = {}; float up[QR] = {};
+            if (int(n_tile) < N_TILES) {
+              const int out_row = int(n_tile) * QR;
+              pair_rows<T, BITS, GS, PPT, K_SIZE, QR>(x_row, w_g, s_g, b_g, w_u, s_u, b_u, out_row, lane, gate, up);
+              \(reduce)
+              if (lane < QR) {
+                const T sv = Qwen4SharedSigmoid()(g);
+                const T v = g * sv;
+                y[int(b_idx) * N_SIZE + out_row + int(lane)] = v * u;
+              }
+            } else if (int(n_tile) == N_TILES) {
+              float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              qwen4_qmv_rows<T, BITS2, GS2, PPT2, K_SIZE, N2_SIZE>(x_row, w_l, s_l, b_l, 0, lane, logit);
+              const float r = simd_sum(logit[0]);
+              if (lane == 0) { yl[int(b_idx)] = T(r); }
+            } else {
+              const int t = int(n_tile) - N_TILES - 1;
+              constexpr int BT = BAND * 4 / QR;
+              const int in_band = t % (BT * TOPK);
+              const int k = in_band / BT;
+              const int out_row = (t / (BT * TOPK) * BT + in_band % BT) * QR;
+              const int slot = int(b_idx) * TOPK + k;
+              const uint expert = ids[slot];
+              const size_t base = size_t(expert) * size_t(2 * I_SIZE);
+              const device uint32_t* we = w_r + base * 256;
+              const device T* se = s_r + base * 32;
+              const device T* be = b_r + base * 32;
+              \(stockRoutedPairSource)
+              \(reduce)
+              if (lane < QR) {
+                const T sv = Qwen4SharedSigmoid()(g);
+                const T v = g * sv;
+                yr[size_t(slot) * I_SIZE + out_row + int(lane)] = v * u;
+              }
+            }
+            """
+        guard !routeSrc.contains("/*"), !indexedSrc.contains("/*") else { return nil }
+        let routeKernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_route_only", inputNames: ["logits", "logits2"],
+            outputNames: ["ids_out", "scores_out"], source: routeSrc,
+            header: "using namespace metal;", ensureRowContiguous: true)
+        let indexedNames = ["x", "x2"] + lanesInputs.dropFirst() + ["ids"]
+        let indexedKernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_indexed\(suffix)", inputNames: indexedNames,
+            outputNames: ["y", "yl", "yr"], source: indexedSrc,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let routeLaunch = routeKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 8, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[8, 8], [8, 8]],
+            outputDTypes: [.uint32, .bfloat16])
+        let indexedLaunch = indexedKernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, 8, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+        return (routeLaunch, indexedLaunch)
+    }
+
     /// `contractionMatches` for these kernels: the bank where a different
     /// contraction in the row loops would change the result. Eight equal
     /// synthetic experts, so that the routing form can select them.
@@ -279,6 +512,20 @@ extension Qwen4ExpExpertFront {
     /// `lanesContractionMatches` for the launch over two windows: its eight
     /// rows against two four-row launches of the one-group front.
     static func pairedContractionMatches(_ launch: MLXFast.MLXFastKernel.Launch) throws -> Bool {
+        try pairedContractionMatches { first, second, g, u, l, r, l0, l1 in
+            var inputs = [first, second]
+            for q in [g, u, l, r] { inputs += [q.weight, q.scales, q.biases] }
+            inputs += [l0, l1]
+            return launch(inputs)
+        }
+    }
+
+    static func pairedContractionMatches(
+        run: (
+            _ first: MLXArray, _ second: MLXArray, _ gate: Packed, _ up: Packed,
+            _ gateLogit: Packed, _ routed: Packed, _ l0: MLXArray, _ l1: MLXArray
+        ) -> [MLXArray]
+    ) throws -> Bool {
         var values = [Float](repeating: 0, count: 8 * 2048)
         var scores = [Float](repeating: 0, count: 8 * 256)
         for t in 0 ..< 8 {
@@ -310,10 +557,9 @@ extension Qwen4ExpExpertFront {
             guard one.count == 5 else { return false }
             reference.append(one)
         }
-        var inputs = [window(x, 0), window(x, 1)]
-        for q in [g, u, l, r] { inputs += [q.weight, q.scales, q.biases] }
-        inputs += [window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)]
-        let got = launch(inputs)
+        let got = run(
+            window(x, 0), window(x, 1), g, u, l, r,
+            window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256))
         guard got.count == 5 else { return false }
         let axes = [1, 1, 0, 0, 0]
         let joined = axes.enumerated().map { i, axis in
