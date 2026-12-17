@@ -1244,11 +1244,34 @@ public final class EngineLoopV2: @unchecked Sendable {
         for commit in pending { commit() }
     }
 
-    /// Frees what recurrent commits dropped during this step
-    /// (`CBv2MTPGapReorder`), after the step's work was submitted.
+    /// Speculatively pre-computed target leading recurrent layers (0..1,
+    /// including layer 1's resident PLE) for the next predicted long-match
+    /// copy verify window, launched right after submitting verify N.
+    /// Engine-queue only; consumed or discarded on the next verify build.
+    var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// Consumed/dropped copy prefixes deferred until after the step submits
+    /// (`CBv2MTPGapReorder`), so MLX graph frees stay off the critical gap.
+    private var heldMTPCopyPrefixes: [any CBv2MTPSpeculativeVerifyPrefix] = []
+
+    func holdReleasedMTPCopyPrefix(_ prefix: (any CBv2MTPSpeculativeVerifyPrefix)?) {
+        guard let prefix, CBv2MTPGapReorder.enabled else { return }
+        heldMTPCopyPrefixes.append(prefix)
+    }
+
+    func clearPendingMTPCopyPrefix() {
+        let existing = pendingMTPCopyPrefix
+        pendingMTPCopyPrefix = nil
+        holdReleasedMTPCopyPrefix(existing)
+    }
+
+    /// Frees what recurrent commits and copy-prefix handoffs dropped during
+    /// this step (`CBv2MTPGapReorder`), after the step's work was submitted.
     func releaseHeldRecurrentArrays() {
         for state in recurrentStates.values where state.holdsReleasedArrays {
             state.releaseHeldArrays()
+        }
+        if !heldMTPCopyPrefixes.isEmpty {
+            heldMTPCopyPrefixes.removeAll(keepingCapacity: true)
         }
     }
 

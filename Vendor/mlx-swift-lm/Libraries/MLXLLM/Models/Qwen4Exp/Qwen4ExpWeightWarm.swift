@@ -26,12 +26,15 @@
 // (`0`: off at every width). `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR`: the mask for
 // four rows, where the attention already fills the cores.
 // `DARKBLOOM_QWEN4_WEIGHT_WARM_KB`: bytes read per window.
+// `DARKBLOOM_QWEN4_WARM_ONCE`: warm packed `lm_head` payload (8 MiB) and PLE
+// `key_proj` (4 MiB) once per verify round when self-qualified at load (`0`: off).
 
 import Cmlx
 import Foundation
 import MLX
 import MLXFast
 import MLXLMCommon
+import MLXNN
 
 enum Qwen4ExpWeightWarm {
     struct Window: OptionSet {
@@ -55,6 +58,12 @@ enum Qwen4ExpWeightWarm {
     static let fourRowWindows: Window =
         windows.isEmpty ? [] : mask("DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR", 23)
 
+    static let warmOnceEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WARM_ONCE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static let maximumBytes: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_KB"]
         return max(128, raw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 4096) << 10
@@ -76,6 +85,8 @@ enum Qwen4ExpWeightWarm {
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var launches: [Span: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var warmPackedHeadSelected = false
+    nonisolated(unsafe) private static var warmPLEKeyProjSelected = false
 
     private static func launch(_ span: Span) -> MLXFast.MLXFastKernel.Launch {
         lock.withLock {
@@ -140,6 +151,125 @@ enum Qwen4ExpWeightWarm {
 
     private static let soloMixer = mixerLaunch(shared: false)
     private static let jointMixer = mixerLaunch(shared: true)
+    private static let warmHead8MB: MLXFast.MLXFastKernel.Launch = {
+        let threads = groups * threadsPerGroup
+        return kernel.prepare(
+            template: [("LINES0", 65536 as any KernelTemplateArg)],
+            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+    }()
+    private static let warmPLE4MB: MLXFast.MLXFastKernel.Launch = {
+        let threads = groups * threadsPerGroup
+        return kernel.prepare(
+            template: [("LINES0", 32768 as any KernelTemplateArg)],
+            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+    }()
+
+    /// Warm the first 8 MiB of the packed 6-bit `lm_head` payload anchored on
+    /// the final residual right before `final_hc` -> `lm_head`.
+    static func warmPackedHead(
+        _ input: MLXArray, payload: MLXArray, anchor: MLXArray, forceProbe: Bool = false
+    ) -> MLXArray {
+        guard warmOnceEnabled, forceProbe || lock.withLock({ warmPackedHeadSelected }),
+            Device.defaultDevice().deviceType == .gpu,
+            payload.dtype == .uint32, payload.nbytes >= 8 * 1_048_576
+        else { return input }
+        var available = false
+        var contiguous = false
+        guard _mlx_array_is_available(&available, payload.ctx) == 0, available,
+            _mlx_array_is_row_contiguous(&contiguous, payload.ctx) == 0, contiguous,
+            let touch = warmHead8MB([payload, anchor]).first
+        else { return input }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    /// Warm the first 4 MiB of PLE's `key_proj` weight bank anchored on the
+    /// PLE input hidden tensor beside the n-gram gather.
+    static func warmPLEKeyProj(
+        _ input: MLXArray, weight: MLXArray, anchor: MLXArray, forceProbe: Bool = false
+    ) -> MLXArray {
+        guard warmOnceEnabled, forceProbe || lock.withLock({ warmPLEKeyProjSelected }),
+            Device.defaultDevice().deviceType == .gpu,
+            weight.dtype == .uint32, weight.nbytes >= 4 * 1_048_576
+        else { return input }
+        var available = false
+        var contiguous = false
+        guard _mlx_array_is_available(&available, weight.ctx) == 0, available,
+            _mlx_array_is_row_contiguous(&contiguous, weight.ctx) == 0, contiguous,
+            let touch = warmPLE4MB([weight, anchor]).first
+        else { return input }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    /// Self-qualify one-shot `lm_head` packed payload (8 MiB) and PLE
+    /// `key_proj` (4 MiB) touches at load time.
+    static func prepareWarmOnce(
+        packedHead: Qwen4ExpPackedHead, lmHead: Linear?, mixer: Qwen4ExpGatedResidual,
+        pleLayer: Qwen4ExpDecoderLayer?
+    ) {
+        lock.withLock {
+            warmPackedHeadSelected = false
+            warmPLEKeyProjSelected = false
+        }
+        guard warmOnceEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        if let headQ = lmHead as? QuantizedLinear, let biases = headQ.biases,
+            let payload = packedHead.warmablePayload(for: lmHead, rows: 4)
+        {
+            let headSelected = (try? withError { error -> Bool in
+                let res = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5742_0000 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                try checkedEval(res)
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "warm packed head (8MB, W=4)", outputs: 1, timeGraphConstruction: false
+                ) { alt, i in
+                    let r = res[i]
+                    let mixed = mixer.mix(r)
+                    let inp = alt ? warmPackedHead(mixed, payload: payload, anchor: r, forceProbe: true) : mixed
+                    guard let out = packedHead.apply(headQ, x: inp, biases: biases) else { return [] }
+                    return [out]
+                }
+                try error.check()
+                return wins
+            }) ?? false
+            lock.withLock { warmPackedHeadSelected = headSelected }
+            FileHandle.standardError.write(
+                Data("[qwen4-weight-warm] packed-head-8mb self-check: \(headSelected ? "selected" : "kept original")\n".utf8))
+        }
+        if let ple = pleLayer?.ple,
+            ple.keyProj.weight.dtype == .uint32,
+            ple.keyProj.weight.nbytes >= 4 * 1_048_576
+        {
+            let pleSelected = (try? withError { error -> Bool in
+                let inDim = (ple.keyProj as? QuantizedLinear).map { $0.weight.dim(1) * 32 / $0.bits }
+                    ?? ple.keyProj.weight.dim(1)
+                let h = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5743_0000 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                let emb = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, inDim], key: MLXRandom.key(UInt64(0x5743_0100 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                try checkedEval(h + emb)
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "warm ple key_proj (4MB, W=4)", outputs: 1, timeGraphConstruction: false
+                ) { alt, i in
+                    let x = alt
+                        ? warmPLEKeyProj(emb[i], weight: ple.keyProj.weight, anchor: h[i], forceProbe: true)
+                        : emb[i]
+                    return [Qwen4ExpAffineQMM.apply(ple.keyProj, x)]
+                }
+                try error.check()
+                return wins
+            }) ?? false
+            lock.withLock { warmPLEKeyProjSelected = pleSelected }
+            FileHandle.standardError.write(
+                Data("[qwen4-weight-warm] ple-key-proj-4mb self-check: \(pleSelected ? "selected" : "kept original")\n".utf8))
+        }
+    }
 
     private static func mixerLaunch(shared: Bool) -> MLXFast.MLXFastKernel.Launch {
         let lines = shared ? [16384, 8192, 8192] : [16384]

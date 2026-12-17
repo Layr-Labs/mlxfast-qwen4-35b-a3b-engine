@@ -38,7 +38,9 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
-        packedTokens: MLXArray? = nil
+        packedTokens: MLXArray? = nil,
+        hostVerifyTokens: [Int]? = nil,
+        copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -49,6 +51,9 @@ extension EngineLoopV2 {
         logprobs: CBv2Logprobs.Gathered?,
         joined: CBv2ParallelArgMax.Window?
     ) {
+        let candidateCopyPrefix = pendingMTPCopyPrefix
+        pendingMTPCopyPrefix = nil
+        defer { holdReleasedMTPCopyPrefix(candidateCopyPrefix) }
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
@@ -428,18 +433,38 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
+                var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
+                if let prefix = candidateCopyPrefix,
+                    rows.count == 1,
+                    prefix.requestID == rows[0].rec.id,
+                    positionIds == nil,
+                    let actualTokens = hostVerifyTokens,
+                    actualTokens.count == tokens.dim(1),
+                    actualTokens == prefix.expectedTokens
+                {
+                    let actualPosition = Self.positionOffset(kvStates[rows[0].rec.id]!)
+                    if actualPosition == prefix.expectedPosition {
+                        copyPrefixAdoption = CBv2MTPCopyPrefixScope.Adoption(
+                            prefix: prefix,
+                            actualTokens: actualTokens,
+                            actualPosition: actualPosition)
+                    }
+                }
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
-                    try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
-                        try SwitchGLUSortScope.$minimumAssignments.withValue(
-                            mtp.drafter.verifySortMinimumAssignments
-                        ) {
-                            try self.withQwen4PositionScope(
-                                ids: rows.map(\.rec.id), positionIds: positionIds
+                    try CBv2MTPCopyPrefixScope.$current.withValue(copyPrefixAdoption) {
+                        try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
+                            try SwitchGLUSortScope.$minimumAssignments.withValue(
+                                mtp.drafter.verifySortMinimumAssignments
                             ) {
-                                try self.checkedModelForward(phase: .mtpVerification) {
-                                    recurrentModel.forwardWithHiddenCaptured(
-                                        tokens: tokens, caches: caches, recurrentState: evaluations,
-                                        positionIds: positionIds)
+                                try self.withQwen4PositionScope(
+                                    ids: rows.map(\.rec.id), positionIds: positionIds
+                                ) {
+                                    try self.checkedModelForward(phase: .mtpVerification) {
+                                        recurrentModel.forwardWithHiddenCaptured(
+                                            tokens: tokens, caches: caches,
+                                            recurrentState: evaluations,
+                                            positionIds: positionIds)
+                                    }
                                 }
                             }
                         }
@@ -451,6 +476,15 @@ extension EngineLoopV2 {
                     } else {
                         try runRecurrentForward()
                     }
+                if let prefix = candidateCopyPrefix,
+                    rows.count == 1,
+                    prefix.requestID == rows[0].rec.id,
+                    let state = copyPrefixAssistantState,
+                    let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
+                {
+                    predictor.recordCopyPrefixOutcome(
+                        requestState: state, hit: copyPrefixAdoption?.adopted == true)
+                }
                 for (row, evaluation) in zip(rows, evaluations) {
                     precondition(
                         evaluation.isCaptured,

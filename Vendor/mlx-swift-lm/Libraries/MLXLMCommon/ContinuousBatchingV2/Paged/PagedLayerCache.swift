@@ -2374,11 +2374,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             {
                 return fused
             }
+            let maskMode: MLXFast.ScaledDotProductAttentionMaskMode
+            if window == nil, !kind.isBidirectional, queries.dim(3) == 256,
+                let shared = CBv2Qwen4PrefillSharedMasks.mask(
+                    queryLength: queries.dim(2), keyLength: keys.dim(2))
+            {
+                maskMode = .array(shared)
+            } else {
+                maskMode = CBv2AttentionV1.maskMode(
+                    L: queries.dim(2), kL: keys.dim(2), window: window,
+                    bidirectional: kind.isBidirectional)
+            }
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale,
-                mask: CBv2AttentionV1.maskMode(
-                    L: queries.dim(2), kL: keys.dim(2), window: window,
-                    bidirectional: kind.isBidirectional),
+                mask: maskMode,
                 sinks: sinks)
         }
 
@@ -3774,5 +3783,91 @@ extension PagedLayerCache {
         qwen4PooledIndexKeys = nil
         qwen4PooledIndexBlocks = 0
         if !held.isEmpty { CBv2Qwen4IndexerRelease.hand(held) }
+    }
+}
+
+/// Prebuilt boolean causal masks for Qwen4's 128-query prefill blocks over
+/// chunks up to 512 tokens (`[128, 128]`, `[128, 256]`, `[128, 384]`,
+/// `[128, 512]`). Reusing the 4 immutable evaluated masks eliminates 40
+/// redundant host+GPU mask constructions per 512-token prompt chunk while
+/// preserving bit-exact `scaledDotProductAttention` arithmetic (load-time
+/// verified against `CBv2AttentionV1.maskMode`).
+/// Kill: `DARKBLOOM_QWEN4_PREFILL_SHARED_MASKS=0`.
+public enum CBv2Qwen4PrefillSharedMasks {
+    public static let envFlag = "DARKBLOOM_QWEN4_PREFILL_SHARED_MASKS"
+    public static let enabledByEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private struct Key: Hashable {
+        let q: Int
+        let k: Int
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var ready = false
+    nonisolated(unsafe) private static var masks: [Key: MLXArray] = [:]
+
+    /// Build, evaluate, and bit-verify the 4 canonical 128-query causal masks
+    /// against `CBv2AttentionV1.maskMode` at model load.
+    public static func preCheck() {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu else {
+            lock.withLock {
+                ready = false
+                masks.removeAll()
+            }
+            return
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let geometries = [(128, 128), (128, 256), (128, 384), (128, 512)]
+        var built: [Key: MLXArray] = [:]
+        var ok = true
+        for (qLen, kLen) in geometries {
+            let offset = kLen - qLen
+            let qIdx = MLXArray(Int32(offset) ..< Int32(offset + qLen)).reshaped([qLen, 1])
+            let kIdx = MLXArray(Int32(0) ..< Int32(kLen)).reshaped([1, kLen])
+            let mask = contiguous(kIdx .<= qIdx)
+            eval(mask)
+            // Bit-verify against stock `.causal` on a synthetic BF16 probe.
+            let q = (MLXRandom.normal([1, 4, qLen, 256], key: MLXRandom.key(UInt64(8100 + kLen)))
+                * 0.25).asType(.bfloat16)
+            let k = (MLXRandom.normal([1, 2, kLen, 256], key: MLXRandom.key(UInt64(8200 + kLen)))
+                * 0.25).asType(.bfloat16)
+            let v = (MLXRandom.normal([1, 2, kLen, 256], key: MLXRandom.key(UInt64(8300 + kLen)))
+                * 0.25).asType(.bfloat16)
+            let ref = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: 1.0 / 16.0,
+                mask: CBv2AttentionV1.maskMode(L: qLen, kL: kLen, window: nil, bidirectional: false))
+            let cand = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: 1.0 / 16.0,
+                mask: .array(mask))
+            eval(ref, cand)
+            let same = arrayEqual(ref.view(dtype: .uint16), cand.view(dtype: .uint16))
+                .item(Bool.self)
+            if !same {
+                ok = false
+                break
+            }
+            built[Key(q: qLen, k: kLen)] = mask
+        }
+        lock.withLock {
+            ready = ok
+            masks = ok ? built : [:]
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let msg =
+            "[qwen4-prefill-shared-masks] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
+    static func mask(queryLength: Int, keyLength: Int) -> MLXArray? {
+        guard enabledByEnvironment else { return nil }
+        return lock.withLock {
+            guard ready else { return nil }
+            return masks[Key(q: queryLength, k: keyLength)]
+        }
     }
 }

@@ -563,6 +563,158 @@ enum Qwen4ExpHCFused {
     nonisolated(unsafe) private static var sharedBranchWeight: DType?
     nonisolated(unsafe) private static var sharedBranchLaunches:
         [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var doubleInjectWeight: DType?
+    nonisolated(unsafe) private static var normOnlyLaunches:
+        [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var doubleInjectLaunches:
+        [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    static let doubleInjectEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_DOUBLE_INJECT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static func canDoubleInject(tokens: Int, weight: DType) -> Bool {
+        guard doubleInjectEnabled, tokens >= 128 else { return false }
+        return launchCacheLock.withLock { doubleInjectWeight == weight }
+    }
+
+    private static func normOnlyLaunch(tokens: Int, weight: DType, probe: Bool = false)
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        launchCacheLock.withLock {
+            guard probe || doubleInjectWeight == weight else { return nil }
+            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            if let cached = normOnlyLaunches[key] { return cached }
+            let launch = sharedBranchNormOnlyKernel.prepare(
+                template: [("T", DType.bfloat16), ("H", 2048)],
+                grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192]],
+                outputDTypes: [.bfloat16])
+            if normOnlyLaunches.count < launchCacheLimit { normOnlyLaunches[key] = launch }
+            return launch
+        }
+    }
+
+    private static func doubleInjectLaunch(tokens: Int, weight: DType, probe: Bool = false)
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        launchCacheLock.withLock {
+            guard probe || doubleInjectWeight == weight else { return nil }
+            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            if let cached = doubleInjectLaunches[key] { return cached }
+            let launch = doubleInjectKernel.prepare(
+                template: [("T", DType.bfloat16), ("H", 2048)],
+                grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if doubleInjectLaunches.count < launchCacheLimit { doubleInjectLaunches[key] = launch }
+            return launch
+        }
+    }
+
+    /// Prefill attention-mixer norm skipping the 8 MiB `hidden` stream write;
+    /// the same layer's MLP mixer applies both injections in `normalizeDoubleInject`.
+    static func normalizeSkippingHidden(
+        _ plan: PrefillPlan, hyper: MLXArray,
+        pending: (branch: MLXArray, injection: MLXArray), norm: Qwen4ExpRMSNorm
+    ) -> MLXArray? {
+        let tokens = hyper.dim(1)
+        guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+            hyper.dtype == .bfloat16, pending.branch.dtype == .bfloat16,
+            pending.injection.dtype == .bfloat16,
+            let launch = normOnlyLaunch(tokens: tokens, weight: norm.weight.dtype)
+        else { return nil }
+        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        return launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse]).first
+    }
+
+    /// Prefill MLP-mixer double injection (`T(T(h + T(b1*i1)) + T(b2*i2))`)
+    /// writing the updated stream `hidden` and its RMS-normed output.
+    static func normalizeDoubleInject(
+        _ plan: PrefillPlan, hyper: MLXArray,
+        first: (branch: MLXArray, injection: MLXArray),
+        second: (branch: MLXArray, injection: MLXArray),
+        norm: Qwen4ExpRMSNorm
+    ) -> (MLXArray, MLXArray)? {
+        let tokens = hyper.dim(1)
+        guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+            hyper.dtype == .bfloat16,
+            first.branch.dtype == .bfloat16, first.injection.dtype == .bfloat16,
+            second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16,
+            let launch = doubleInjectLaunch(tokens: tokens, weight: norm.weight.dtype)
+        else { return nil }
+        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let outputs = launch([
+            hyper, first.branch, first.injection, second.branch, second.injection,
+            norm.weight, eps, inverse,
+        ])
+        guard outputs.count == 2 else { return nil }
+        return (outputs[0], outputs[1])
+    }
+
+    /// Bitwise (0-ULP uint16) and timing self-check for skipping the attention
+    /// mixer's 8 MiB `hidden` write on prompt layers without PLE.
+    static func preCheckDoubleInject(_ norm: Qwen4ExpRMSNorm?) {
+        launchCacheLock.withLock { doubleInjectWeight = nil }
+        guard doubleInjectEnabled, isPrefillEnabled(),
+            Qwen4ExpHyperConnectionCompile.residualFusionEnabled(),
+            Device.defaultDevice().deviceType == .gpu, let norm, norm.dimensions == 8192,
+            norm.groupSize == 2048, norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32
+        else { return }
+        let tokens = 512
+        let wt = norm.weight.dtype
+        let ok = (try? withError { error -> Bool in
+            guard let n1 = normOnlyLaunch(tokens: tokens, weight: wt, probe: true),
+                let n2 = doubleInjectLaunch(tokens: tokens, weight: wt, probe: true)
+            else { return false }
+            func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+            }
+            let h = sample(8192, 8600)
+            let b1 = sample(2048, 8601)
+            let i1 = sample(4, 8602)
+            let b2 = sample(2048, 8603)
+            let i2 = sample(4, 8604)
+            let eps = MLXArray([norm.eps])
+            let inv = MLXArray([Float(1) / 2048])
+            let plan = PrefillPlan(hidden: 2048, hcCount: 4)
+            func baseline() -> [MLXArray] {
+                let (h1, normed1) = normalize(plan, hyper: h, pending: (b1, i1), norm: norm)
+                let (h2, normed2) = normalize(plan, hyper: h1, pending: (b2, i2), norm: norm)
+                return [normed1, h2, normed2]
+            }
+            func candidate() -> [MLXArray] {
+                guard let normed1 = n1([h, b1, i1, norm.weight, eps, inv]).first else { return [] }
+                let step2 = n2([h, b1, i1, b2, i2, norm.weight, eps, inv])
+                guard step2.count == 2 else { return [] }
+                return [normed1, step2[0], step2[1]]
+            }
+            let ref = baseline()
+            let got = candidate()
+            try error.check()
+            guard ref.count == 3, got.count == 3 else { return false }
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            try checkedEval(ref, got)
+            for (a, b) in zip(ref, got) {
+                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                    arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                else { return false }
+            }
+            let useDouble = try Qwen4ExpKernelChoice.preferAlternative(
+                "double-inject residual norm", outputs: 3
+            ) { alt, _ in alt ? candidate() : baseline() }
+            try error.check()
+            return useDouble
+        }) ?? false
+        launchCacheLock.withLock { doubleInjectWeight = ok ? wt : nil }
+        let result = ok ? "selected" : "keeping the original norm"
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-double-inject] load-time self-check: \(result)\n".utf8))
+    }
 
     private static func sharedBranchLaunch(tokens: Int, weight: DType, probe: Bool = false)
         -> MLXFast.MLXFastKernel.Launch?
@@ -673,6 +825,18 @@ enum Qwen4ExpHCFused {
         outputNames: ["hidden", "normed"],
         source: sharedBranchSource, header: "", ensureRowContiguous: true)
 
+    private static let sharedBranchNormOnlyKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_shared_branch_norm_only",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+        outputNames: ["normed"],
+        source: sharedBranchNormOnlySource, header: "", ensureRowContiguous: true)
+
+    private static let doubleInjectKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_double_inject",
+        inputNames: ["hyper", "branch1", "inject1", "branch2", "inject2", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: doubleInjectSource, header: "", ensureRowContiguous: true)
+
     private static let upmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix",
         inputNames: ["combined", "w", "scales", "biases", "normed"],
@@ -775,6 +939,75 @@ private let sharedBranchSource = """
         for (short i = 0; i < 4; ++i) {
             T weighted = b[i] * g;
             T h = hyper[offset + i] + weighted;
+            hidden[offset + i] = h;
+            float y = static_cast<float>(h);
+            xs[s][i] = y;
+            float sq = y * y;
+            total = sq + total;
+        }
+        float partial = simd_sum(total);
+        if (lane == 0) partials[s * 16 + gid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid < 4) {
+        float value = lane < 16 ? partials[gid * 16 + lane] : 0.0f;
+        float sum = simd_sum(value);
+        if (lane == 0) {
+            float mean = sum * inv[0];
+            float shifted = mean + eps[0];
+            rms[gid] = metal::precise::rsqrt(shifted);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        float r = rms[s];
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            float scaled = xs[s][i] * r;
+            float factor = 1.0f + static_cast<float>(weight[s * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed[base + s * H + i] = static_cast<T>(out);
+        }
+    }
+    """
+
+// Same as `sharedBranchSource` without writing the intermediate 8 MiB `hidden`
+// stream (consumed directly in registers by `doubleInjectSource`).
+private let sharedBranchNormOnlySource = sharedBranchSource.replacingOccurrences(
+    of: "hidden[offset + i] = h;\n", with: "")
+
+// Two sequential BF16 injections in exact rounding order
+// `T(T(hyper + T(b1 * g1)) + T(b2 * g2))`, writing the final stream + norm.
+private let doubleInjectSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tok = threadgroup_position_in_grid.z;
+    const size_t base = size_t(tok) * 4 * H + lid * 4;
+    T b1[4];
+    T b2[4];
+    float xs[4][4];
+    threadgroup float partials[4 * 16];
+    threadgroup float rms[4];
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 4; ++i) {
+        const size_t boff = size_t(tok) * H + lid * 4 + i;
+        b1[i] = branch1[boff];
+        b2[i] = branch2[boff];
+    }
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        const size_t offset = base + s * H;
+        T g1 = inject1[tok * 4 + s];
+        T g2 = inject2[tok * 4 + s];
+        float total = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            T w1 = b1[i] * g1;
+            T h1 = hyper[offset + i] + w1;
+            T w2 = b2[i] * g2;
+            T h = h1 + w2;
             hidden[offset + i] = h;
             float y = static_cast<float>(h);
             xs[s][i] = y;
