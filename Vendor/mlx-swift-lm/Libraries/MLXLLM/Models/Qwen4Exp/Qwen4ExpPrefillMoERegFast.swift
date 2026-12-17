@@ -25,6 +25,10 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Preparation only (nil: `enabled`).
     @TaskLocal static var prepareOverride: Bool?
     nonisolated(unsafe) private static var verified = false
+    /// The routed banks' scales and biases from the packed copy
+    /// (`DARKBLOOM_QWEN4_PACKED_SCALES_PROMPT=1`, off by default): taken only when
+    /// the load-time check below matched the register kernel bit for bit.
+    nonisolated(unsafe) private static var packedVerified = false
     /// Tile-major launch order (the kernel's GX = 0 mapping): neighbouring
     /// threadgroups take neighbouring column blocks of one tile instead of the
     /// same column block of 32 tiles. Same threadgroups, same bits. M5 Max
@@ -44,6 +48,7 @@ enum Qwen4ExpPrefillMoERegFast {
 
     static func disable(_ reason: String) {
         verified = false
+        packedVerified = false
         log("off: \(reason)")
     }
 
@@ -65,12 +70,17 @@ enum Qwen4ExpPrefillMoERegFast {
     private static let earlyX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_EARLY_X")
 
     private static let kernel = makeKernel(earlyX: false)
+    private static let packedKernel =
+        Qwen4ExpPackedScales.promptEnabled ? makeKernel(earlyX: false, packed: true) : nil
+    private static let packedDownKernel =
+        Qwen4ExpPackedScales.promptEnabled && splitRows && earlyX
+        ? makeKernel(earlyX: true, packed: true) : nil
     /// The down projection's kernel: both halves of a step's activations are
     /// loaded before its weights are unpacked. nil: use `kernel`.
     private static let downKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
-    private static func makeKernel(earlyX: Bool) -> MLXFast.MLXFastKernel? {
+    private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
         let edits = [
@@ -160,6 +170,67 @@ enum Qwen4ExpPrefillMoERegFast {
                 header = header.replacingOccurrences(of: c, with: earlyLoads + c)
             }
         }
+        if packed {
+            // The same text with the loader's scale and bias rebuilt from the
+            // packed copy: `scales` is the u16 array, `biases` the nibble words.
+            var source = Qwen4ExpPrefillMoENax.source
+            let headerEdits = [
+                ("const device T* scales;", "const device uint16_t* scales;"),
+                (
+                    "const device T* biases;",
+                    "const device uint32_t* biases;\n  const device uint32_t* tbl;\n  int esLo;\n  int dLo;"
+                ),
+                ("const device T* scales_,", "const device uint16_t* scales_,"),
+                (
+                    "const device T* biases_,",
+                    "const device uint32_t* biases_,\n      const device uint32_t* tbl_,\n      const device int32_t* qprm,"
+                ),
+                (
+                    "biases = biases_ + wr * size_t(K / kGS);",
+                    "biases = biases_ + (wr * size_t(K / kGS)) / 8;\n    tbl = tbl_;\n    esLo = qprm[0];\n    dLo = qprm[1];"
+                ),
+                (
+                    "s = float(scales[g]);",
+                    "const float2 sb = qwen4_sb20(uint(scales[g]), (biases[g >> 3] >> (4u * uint(g & 7))) & 15u, esLo, dLo, tbl);\n    s = sb.x;"
+                ),
+                ("b = float(biases[g]);", "b = sb.y;"),
+                ("const device T* scales,", "const device uint16_t* scales,"),
+                (
+                    "const device T* biases,",
+                    "const device uint32_t* biases,\n    const device uint32_t* tbl,\n    const device int32_t* qprm,"
+                ),
+                (
+                    "AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);",
+                    "AffineTileLoader<T, EPI> loader(w, scales, biases, tbl, qprm, expert, N, K, col_block, lid);"
+                ),
+            ]
+            let sourceEdit = (
+                "x, w, scales, biases, tiles, row_map, y, N, K, tile, col_block, Ws,",
+                "x, w, scales, biases, tbl, qprm, tiles, row_map, y, N, K, tile, col_block, Ws,"
+            )
+            for (old, new) in headerEdits {
+                guard header.components(separatedBy: old).count == 2 else {
+                    log("packed scales: kernel text changed, pattern not found once: off")
+                    return nil
+                }
+                header = header.replacingOccurrences(of: old, with: new)
+            }
+            guard source.components(separatedBy: sourceEdit.0).count == 2 else {
+                log("packed scales: kernel body changed: off")
+                return nil
+            }
+            source = source.replacingOccurrences(of: sourceEdit.0, with: sourceEdit.1)
+            return MLXFast.metalKernel(
+                name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf_sb20" + (earlyX ? "_ex" : ""),
+                inputNames: [
+                    "x", "w", "scales", "biases", "tiles", "tile_count", "params", "row_map",
+                    "tbl", "qprm",
+                ],
+                outputNames: ["y"], source: source,
+                header: MiMoV26NAXMetalSources.mlxHeader + "\n" + Qwen4ExpPackedScales.header
+                    + "\n" + header + "\n",
+                ensureRowContiguous: true)
+        }
         return Qwen4ExpPrefillMoENax.build(
             name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : ""),
             source: Qwen4ExpPrefillMoENax.source, header: header)
@@ -206,7 +277,7 @@ enum Qwen4ExpPrefillMoERegFast {
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil
+        tileMajor major: Bool? = nil, packed: Bool? = nil
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
@@ -216,6 +287,33 @@ enum Qwen4ExpPrefillMoERegFast {
             byTile
             ? (n / 64 * 32, sorted.maxTiles * 2, 1)
             : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
+        if packed ?? (packedVerified && Qwen4ExpPackedScales.promptEnabled),
+            let copy = Qwen4ExpPackedScales.bank(for: weight),
+            let found = swiGLU ? packedKernel : packedDownKernel ?? packedKernel
+        {
+            return found(
+                [
+                    x.reshaped([-1, k]), weight, copy.p, copy.nibbles, sorted.tiles,
+                    sorted.tileCount, MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+                    copy.table, copy.params,
+                ],
+                template: [
+                    ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
+                    ("GX", gx),
+                ],
+                grid: grid, threadGroup: (32, 2, 1),
+                outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]],
+                outputDTypes: [x.dtype])[0]
+        }
+        // An opt-in form (`Qwen4ExpPromptExpertForms`) of the dense path only: where the packed
+        // scales above apply, they win. The load-time runs name an order (`major`) and skip it.
+        if major == nil, packed == nil,
+            let y = Qwen4ExpPromptExpertForms.launch(
+                x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
+                biases: biases, gateUp: swiGLU)
+        {
+            return y
+        }
         let project = swiGLU ? kernel! : downKernel ?? kernel!
         return project(
             [
@@ -316,6 +414,8 @@ enum Qwen4ExpPrefillMoERegFast {
         ]
         var lines = [String]()
         var tileMajorOK = true
+        var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
+        Qwen4ExpPromptExpertForms.begin()
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -359,9 +459,29 @@ enum Qwen4ExpPrefillMoERegFast {
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
                             swiGLU: gateUp, tileMajor: true)
+                        // The packed form, when its switch is on: same bits as `want`.
+                        var packedGot: MLXArray?
+                        if Qwen4ExpPackedScales.promptEnabled {
+                            if packedOK, Qwen4ExpPackedScales.bank(for: bank.weight) != nil {
+                                packedGot = launch(
+                                    x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
+                                    weight: bank.weight, scales: bank.scales,
+                                    biases: bank.biases, swiGLU: gateUp, tileMajor: false,
+                                    packed: true)
+                            } else {
+                                packedOK = false
+                            }
+                        }
                         try error.check()
                         CBv2DeferredHostFill.resolveBeforeEvaluation()
                         try checkedEval(want, got, byTile, s64.ids, s32.ids)
+                        if let packedGot {
+                            try checkedEval(packedGot)
+                            if !Qwen4ExpPrefillMoE.sameBits(want, packedGot) {
+                                packedOK = false
+                                lines.append("\(name) \(gateUp ? "gateup" : "down") packed scales: DIFFERENT")
+                            }
+                        }
                         let same =
                             Qwen4ExpPrefillMoE.sameBits(s64.ids, s32.ids)
                             && Qwen4ExpPrefillMoE.sameBits(want, got)
@@ -373,16 +493,23 @@ enum Qwen4ExpPrefillMoERegFast {
                             "\(name) \(gateUp ? "gateup" : "down") \(got.shape): "
                                 + (same ? "same" : "DIFFERENT"))
                         if !same { return false }
+                        Qwen4ExpPromptExpertForms.compare(
+                            want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
+                            gateUp: gateUp)
                     }
                 }
                 return true
             }) ?? false
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
+        Qwen4ExpPromptExpertForms.finish(ok)
+        packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
+                + (Qwen4ExpPackedScales.promptEnabled
+                    ? "packed scales \(packedVerified ? "same" : "off"); " : "")
                 + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)
                 + "; switch \(enabled ? "on" : "off")")
         return ok

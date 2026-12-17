@@ -5490,6 +5490,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             CBv2ParallelArgMax.prepareGreedyWindows()
         }
+        // Packed scales and biases of the routed banks: a no-op unless a switch is 1.
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpPackedScales.prepare(model.layers)
+        }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0"
@@ -6538,7 +6542,7 @@ enum Qwen4ExpCopyPrefix {
 
     /// The pair lead's early layers start beside the paired round in flight,
     /// in their own command buffers on the same queue, instead of behind its
-    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but three). Their
+    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but two). Their
     /// inputs are the paired window's states of the lead layers, which the
     /// previous lead (or this round's own early layers) staged, so nothing but
     /// the order of submission puts them after the round. Late layers
@@ -6555,7 +6559,7 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 3) }
+        else { return max(0, pairLeadLayers - 2) }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()

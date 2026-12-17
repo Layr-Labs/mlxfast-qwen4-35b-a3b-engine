@@ -25,6 +25,8 @@ struct Qwen4ExpExpertTail {
         let compact: Launch?
         let launch: Launch
         let stream: StreamOrDevice
+        /// The routed down bank is read from the packed copy.
+        var packed = false
     }
 
     private static let lock = NSLock()
@@ -73,6 +75,13 @@ struct Qwen4ExpExpertTail {
         _ plan: Plan, _ xs: MLXArray, _ xr: MLXArray, _ ids: MLXArray,
         _ scores: MLXArray, _ gate: MLXArray
     ) -> MLXArray? {
+        if plan.packed {
+            guard let copy = Qwen4ExpPackedScales.bank(for: routed.weight) else { return nil }
+            return plan.launch([
+                xs, shared.weight, shared.scales, shared.biases, xr, ids,
+                routed.weight, copy.p, copy.nibbles, copy.table, copy.params, scores, gate,
+            ]).first
+        }
         if plan.method == .dedup4 || plan.method == .dedup2 {
             guard let compact = plan.compact else { return nil }
             let c = compact([ids])
@@ -209,7 +218,91 @@ struct Qwen4ExpExpertTail {
             }
             if let trial { (winner, best) = trial }
         }
+        // Packed scales and biases (a switch, off by default): the schedule that
+        // won, over the packed copy, taken on a bit match on every probe. No timing.
+        if Qwen4ExpPackedScales.decodeEnabled, let won = winner,
+            problems.allSatisfy({ Qwen4ExpPackedScales.bank(for: $0.routed.weight) != nil }),
+            let plan = try? withError({ error -> Plan? in
+                guard let made = makePackedPlan(won.method, rows: rows) else { return nil }
+                try error.check()
+                let runs = problems.map { $0.runner(made) }
+                for p in probes {
+                    for _ in 0 ..< 2 {
+                        guard let result = runs[p.bank](p.args).first else { return nil }
+                        try error.check()
+                        try checkedEval(result)
+                        guard Qwen4ExpPrefillMoE.sameBits(result, p.reference) else { return nil }
+                    }
+                }
+                return made
+            })
+        {
+            return plan
+        }
+        // An opt-in shape for two or three rows (`Qwen4ExpSmallRows`): every probe
+        // above, bit for bit, and no trial.
+        if forced == nil, let shape = Qwen4ExpSmallRows.tailShape(rows: rows) {
+            var other: Plan?
+            if let launch = smallLaunch(rows: rows, shape: shape) {
+                let plan = Plan(method: .parallelR2, compact: nil, launch: launch, stream: .default)
+                let same = Qwen4ExpSmallRows.passes {
+                    let runs = problems.map { $0.runner(plan) }
+                    for p in probes {
+                        guard let y = runs[p.bank](p.args).first,
+                            try Qwen4ExpSmallRows.same([y], [p.reference])
+                        else { return false }
+                    }
+                    return true
+                }
+                if same { other = plan }
+            }
+            Qwen4ExpSmallRows.report(
+                "expert tail rows=\(rows) \(shape.rows)x\(shape.tokens)", other != nil)
+            if let other { return other }
+        }
         return winner
+    }
+
+    /// `.parallelR2` with R output rows a threadgroup, for one row of the window or
+    /// for all of them side by side: nine SIMD groups a row, each row its own
+    /// products. The inputs and the output of `.parallelR2`.
+    private static func smallLaunch(rows: Int, shape: (rows: Int, tokens: Int))
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        guard Qwen4ExpLaneSums.on("tail") else { return nil }
+        let tokens = shape.tokens
+        var source = parallelLaneSource
+        let edits = [
+            (
+                "const uint t = threadgroup_position_in_grid.y;",
+                "const uint t = threadgroup_position_in_grid.y * \(tokens) + simdgroup_index_in_threadgroup / 9;"
+            ),
+            (
+                "const uint sg = simdgroup_index_in_threadgroup;",
+                "const uint sg = simdgroup_index_in_threadgroup % 9;"
+            ),
+            (
+                "threadgroup T products[8 * R];",
+                """
+                threadgroup T all_products[\(tokens) * 8 * R];
+                  threadgroup T* products = all_products + (t % \(tokens)) * 8 * R;
+                """
+            ),
+        ]
+        for (old, new) in edits {
+            guard source.components(separatedBy: old).count == 2 else { return nil }
+            source = source.replacingOccurrences(of: old, with: new)
+        }
+        return MLXFast.metalKernel(
+            name: "qwen4_tail_small_r\(shape.rows)_t\(tokens)",
+            inputNames: names + ["scores", "gate"], outputNames: ["y"], source: source,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n"
+                + downLaneHeader,
+            ensureRowContiguous: true
+        ).prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", shape.rows)],
+            grid: (32, 9 * rows, 2048 / shape.rows), threadGroup: (32, 9 * tokens, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
     }
 
     // Synthetic rows, real banks. Cover disjoint and overlapping expert sets
@@ -263,6 +356,51 @@ struct Qwen4ExpExpertTail {
                 + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader),
             ensureRowContiguous: true)
     }()
+    private static let packedNames = [
+        "xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "p_r", "n_r", "t_r", "q_r", "scores", "gate",
+    ]
+
+    /// `src` with the routed down call reading `p_r`, `n_r`, `t_r`, `q_r` in place of
+    /// `s_r`, `b_r`; nil unless exactly one routed call is found.
+    private static func packedTailSource(_ src: String) -> String? {
+        let calls = [
+            (
+                "tail_down<T, 4, 1, R>(xr + slot * 512, w_r, s_r, b_r, first, lane, &quad);",
+                "tail_down_sb20<T, R>(xr + slot * 512, w_r, p_r, n_r, t_r, q_r, first, lane, &quad);"
+            ),
+            (
+                "tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);",
+                "tail_down_lane_sb20<T, R>(xr + slot * 512, w_r, p_r, n_r, t_r, q_r, first, lane);"
+            ),
+        ]
+        for (old, new) in calls where src.components(separatedBy: old).count == 2 {
+            return src.replacingOccurrences(of: old, with: new)
+        }
+        return nil
+    }
+
+    private static func packedHeader(laneSum: Bool) -> String {
+        Qwen4ExpMoEFrontDedup.frontDedupHeader
+            + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
+            + "\n" + Qwen4ExpPackedScales.header + "\n"
+            + (laneSum ? Qwen4ExpPackedScales.tailLaneHeader : Qwen4ExpPackedScales.tailHeader)
+    }
+
+    private static func packedKernel(source: String, name: String, outputs: [String])
+        -> MLXFast.MLXFastKernel?
+    {
+        guard let text = packedTailSource(source) else { return nil }
+        return MLXFast.metalKernel(
+            name: name, inputNames: packedNames, outputNames: outputs, source: text,
+            header: packedHeader(laneSum: Qwen4ExpLaneSums.on("tail")), ensureRowContiguous: true)
+    }
+    private static let packedParallel = packedKernel(
+        source: Qwen4ExpLaneSums.on("tail") ? parallelLaneSource : parallelSource,
+        name: "qwen4_tail_packed_parallel_sb20", outputs: ["y"])
+    private static let packedBalanced = packedKernel(
+        source: Qwen4ExpLaneSums.on("tail") ? balancedLaneSource : balancedSource,
+        name: "qwen4_tail_balanced_packed_parallel_sb20", outputs: ["y"])
+
     private static let split = MLXFast.metalKernel(
         name: "qwen4_tail_packed_split", inputNames: names,
         outputNames: ["ys", "yr"], source: splitSource,
@@ -286,41 +424,71 @@ struct Qwen4ExpExpertTail {
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED")
 
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
-    static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    /// `packed`: the routed down bank from the packed copy
+    /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
+    static func pairedWindowsLaunch(packed: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
-        let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
+        let balancedForm = method == .balanced4 || pairBalanced
+        let store = balancedForm ? "y[t * N + n + channel] = " : "y[t * N + n + lane] = "
+        var src =
+            balancedForm
+            ? (laneSum ? balancedLaneSource : balancedSource)
+            : (laneSum ? parallelLaneSource : parallelSource)
+        var inputs = names + ["scores", "gate"]
+        var hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
             + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
-        if method == .balanced4 || pairBalanced {
-            let store = "y[t * N + n + channel] = "
-            let src = laneSum ? balancedLaneSource : balancedSource
-            guard src.components(separatedBy: store).count == 2 else { return nil }
-            let kernel = MLXFast.metalKernel(
-                name: "qwen4_tail_paired_balanced4", inputNames: names + ["scores", "gate"],
-                outputNames: ["y", "y2"],
-                source: src.replacingOccurrences(
-                    of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = "),
-                header: hdr, ensureRowContiguous: true)
+        if packed {
+            guard let rewritten = packedTailSource(src) else { return nil }
+            src = rewritten
+            inputs = packedNames
+            hdr = packedHeader(laneSum: laneSum)
+        }
+        guard src.components(separatedBy: store).count == 2 else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows")
+                + (packed ? "_sb20" : ""),
+            inputNames: inputs, outputNames: ["y", "y2"],
+            source: src.replacingOccurrences(
+                of: store,
+                with: balancedForm
+                    ? "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = "
+                    : "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
+            header: hdr, ensureRowContiguous: true)
+        if balancedForm {
             return kernel.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
                 grid: (32, 10 * 8, 512), threadGroup: (32, 10, 1),
                 outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
         }
-        let store = "y[t * N + n + lane] = "
-        let src = laneSum ? parallelLaneSource : parallelSource
-        guard src.components(separatedBy: store).count == 2 else { return nil }
-        let kernel = MLXFast.metalKernel(
-            name: "qwen4_tail_paired_windows", inputNames: names + ["scores", "gate"],
-            outputNames: ["y", "y2"],
-            source: src.replacingOccurrences(
-                of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
-            header: hdr, ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("N", 2048), ("R", 2)],
             grid: (32, 9 * 8, 1024), threadGroup: (32, 9, 1),
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static func makePackedPlan(_ method: Method, rows: Int) -> Plan? {
+        let launch: Launch
+        switch method {
+        case .balanced4:
+            guard let kernel = packedBalanced else { return nil }
+            launch = kernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
+                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .parallel, .parallelR2:
+            guard let kernel = packedParallel else { return nil }
+            let r = method == .parallelR2 ? 2 : 4
+            launch = kernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
+                grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        default:
+            return nil
+        }
+        return Plan(method: method, compact: nil, launch: launch, stream: .default, packed: true)
     }
 
     private static func makePlan(_ method: Method, rows: Int) -> Plan {

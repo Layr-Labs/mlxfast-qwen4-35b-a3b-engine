@@ -281,9 +281,12 @@ enum Qwen4ExpSparseMoePrefill {
                 [sort.ids, sort.inverse] + [sort.rows, sort.rowMap].compactMap { $0 }
             })
         let ids = sorted.ids
-        let early =
+        // Opt-in (`Qwen4ExpPromptExpertForms.sharedLast`): the shared expert behind the
+        // routed launch of each stage, where it runs while that one drains.
+        let sharedLast = besideExperts && Qwen4ExpPromptExpertForms.sharedLast
+        var early =
             routerEarly
-            ?? (besideExperts
+            ?? (besideExperts && !sharedLast
                 ? Qwen4ExpPrefillShared.early(block, depends(input: x, dependencies: [ids])) : nil)
         let inverseOrder = sorted.inverse
         let rows: () -> MLXArray = {
@@ -389,8 +392,16 @@ enum Qwen4ExpSparseMoePrefill {
             activated = P.substage("moe.swiglu") { swiGLU(gateUp) }
         }
         // Beside the experts: the shared down projection in the routed down's epoch.
-        if besideExperts, routerEarly == nil, let early {
+        if besideExperts, routerEarly == nil, !sharedLast, let early {
             activated = depends(input: activated, dependencies: [early.output])
+        }
+        if sharedLast {
+            early = Qwen4ExpPrefillShared.early(
+                block, depends(input: x, dependencies: [activated]))
+            // The routed down waits for this stage, the shared down for the routed one.
+            if let early {
+                activated = depends(input: activated, dependencies: [early.act, early.gate])
+            }
         }
         let down: MLXArray
         if let nax, nax.down,
@@ -408,6 +419,14 @@ enum Qwen4ExpSparseMoePrefill {
             }
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
+        }
+        if sharedLast, let first = early {
+            early = (
+                first.act,
+                Qwen4ExpPrefillShared.down(
+                    block.sharedExpert, depends(input: first.act, dependencies: [down])),
+                first.gate
+            )
         }
         // Shared expert, its N = 1 gate (kept on full x so split-K matches
         // bit-for-bit, then sliced to the active tail), and the gated combine.
