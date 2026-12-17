@@ -210,6 +210,21 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
     }
 
+    /// `pairOutput` for two windows that already lie in one `[1, 8, 4096]`
+    /// buffer (the eight-step recurrent launch's rows): the same launch on the
+    /// same eight rows, without the joining copy.
+    static func pairOutput(_ linear: Linear, joined: MLXArray) -> (MLXArray, MLXArray)? {
+        guard let launch = window?.pairedOutput, let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.bias == nil, q.mode == .affine,
+            joined.shape == [1, 8, 4096], joined.dtype == .bfloat16,
+            let (w, scales, biases) = packed(q, k: 4096, n: 2048)
+        else { return nil }
+        let outputs = launch([joined, w, scales, biases])
+        guard outputs.count == 1, let y = checked(outputs[0], rows: 8, n: 2048) else { return nil }
+        return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
+    }
+
     private static func qualifyPairOutput(_ banks: [QuantizedLinear], four: Window)
         -> MLXFast.MLXFastKernel.Launch?
     {

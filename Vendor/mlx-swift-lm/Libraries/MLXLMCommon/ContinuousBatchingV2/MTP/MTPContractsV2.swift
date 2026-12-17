@@ -1238,12 +1238,16 @@ package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
 extension CBv2MTPSpeculativeVerifyPrefix {
     package var isAdjacent: Bool { false }
     package var opensPair: Bool { false }
+    package var carriesPairLead: Bool { false }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     var isAdjacent: Bool { get }
     /// A short prefix (`pairFillLayers`): the round that adopts it may pair.
     var opensPair: Bool { get }
+    /// The first layers of a copied window two rounds ahead, together with the
+    /// same layers of the window after it (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`).
+    var carriesPairLead: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1267,11 +1271,35 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
         after: MLXArray?,
         caches: [any CBv2AttendingLayerCache]
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// Layers of the pair lead (0: none).
+    var cbv2MTPPairLeadLayers: Int { get }
+    /// The first `cbv2MTPPairLeadLayers` recurrent layers of the two copied
+    /// windows after `source` (a paired window computed ahead), started when
+    /// `after` is ready. Nil where it does not apply.
+    func cbv2BuildMTPPairLead(
+        requestID: CBv2RequestID,
+        first: [Int],
+        second: [Int],
+        firstPosition: Int,
+        source: any CBv2MTPSpeculativeVerifyPrefix,
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
 extension CBv2MTPCopyPrefixTargetProviding {
     package var cbv2MTPCopyPrefixStateIndices: [Int] { [0, 1] }
     package var cbv2MTPCopyPrefixAttends: Bool { false }
+    package var cbv2MTPPairLeadLayers: Int { 0 }
+    package func cbv2BuildMTPPairLead(
+        requestID: CBv2RequestID,
+        first: [Int],
+        second: [Int],
+        firstPosition: Int,
+        source: any CBv2MTPSpeculativeVerifyPrefix,
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
 }
 
 /// Drafter seam for predicting the next long-match copy verify window on host
@@ -1281,6 +1309,14 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
     func predictNextCopyVerifyWindow(
         requestState: any CBv2MTPRequestState,
         depth: Int
+    ) -> [Int]?
+
+    /// The copied verify window `ahead` rounds after the one in flight
+    /// (1: `predictNextCopyVerifyWindow`).
+    func predictCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int,
+        ahead: Int
     ) -> [Int]?
 
     func roundCopiedHostDrafts(
@@ -1313,6 +1349,16 @@ extension CBv2MTPCopyPrefixPredicting {
         requestState: any CBv2MTPRequestState,
         hit: Bool
     ) {}
+}
+
+extension CBv2MTPCopyPrefixPredicting {
+    package func predictCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int,
+        ahead: Int
+    ) -> [Int]? {
+        ahead == 1 ? predictNextCopyVerifyWindow(requestState: requestState, depth: depth) : nil
+    }
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into
