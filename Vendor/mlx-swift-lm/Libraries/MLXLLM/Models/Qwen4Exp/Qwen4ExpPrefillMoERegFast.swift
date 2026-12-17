@@ -26,6 +26,8 @@ enum Qwen4ExpPrefillMoERegFast {
     @TaskLocal static var prepareOverride: Bool?
     nonisolated(unsafe) private static var verified = false
     static let tileRows = 32
+    /// `DARKBLOOM_QWEN4_PFMOE_SPLIT_ROWS` (default on), read at first use.
+    private static let splitRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_SPLIT_ROWS")
 
     private static func log(_ message: String) {
         FileHandle.standardError.write(Data("[qwen4-pfmoe-reg-fast] \(message)\n".utf8))
@@ -83,6 +85,42 @@ enum Qwen4ExpPrefillMoERegFast {
                 return nil
             }
             header = header.replacingOccurrences(of: old, with: new)
+        }
+        // Optional third change: a tile's 16-row fragment count picks one of
+        // two K loops up front instead of being tested inside every step. The
+        // same MMA chain runs; a text mismatch keeps the kernel above.
+        if splitRows {
+            let split = [
+                (
+                    "auto k_step = [&](const threadgroup T* wb, const int kb) {",
+                    """
+                    auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
+                        constexpr short kF = decltype(frags)::value;
+                    """
+                ),
+                (
+                    "for (short i = 0; i < kTM; i++) {\n        if (i < m_frags) {",
+                    "for (short i = 0; i < kF; i++) {\n        if (kF > 1 || i < m_frags) {"
+                ),
+                (
+                    "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);",
+                    """
+                      if (m_frags <= 1) {
+                        for (int kb = 0; kb < K_it; kb++) {
+                          k_step(Ws, kb, metal::integral_constant<short, 1>{});
+                        }
+                      } else for (int kb = 0; kb < K_it; kb++) {
+                        k_step(Ws, kb, metal::integral_constant<short, kTM>{});
+                    """
+                ),
+            ]
+            if split.allSatisfy({ header.components(separatedBy: $0.0).count == 2 }) {
+                for (old, new) in split {
+                    header = header.replacingOccurrences(of: old, with: new)
+                }
+            } else {
+                log("split: kernel text changed, pattern not found once: off")
+            }
         }
         return Qwen4ExpPrefillMoENax.build(
             name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf", source: Qwen4ExpPrefillMoENax.source,

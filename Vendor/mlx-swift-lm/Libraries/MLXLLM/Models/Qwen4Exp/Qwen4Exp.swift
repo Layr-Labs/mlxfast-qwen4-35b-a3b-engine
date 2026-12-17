@@ -3678,6 +3678,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
@@ -4559,6 +4560,13 @@ enum Qwen4ExpCopyPrefix {
         return 2
     }()
 
+    /// Start behind the verify pass in flight, not beside it.
+    static let afterVerify: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_AFTER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static let logEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4681,7 +4689,8 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         guard Qwen4ExpCopyPrefix.enabledByEnvironment,
             configuration.modelType.hasPrefix("qwen4_moe"),
@@ -4694,7 +4703,14 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
             guard let id = Int32(exactly: token), id >= 0 else { return nil }
             tokenIDs.append(id)
         }
-        let inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        var inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        // Without a data dependency the GPU runs these layers beside the middle
+        // of the verify pass in flight, and still idles while the host reads
+        // that pass back. Adding zero times its last output keeps the ids and
+        // makes the layers start when that pass ends, inside the idle time.
+        if Qwen4ExpCopyPrefix.afterVerify, let after {
+            inputIds = inputIds + after.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+        }
         return hcWindow.withWindow(inputIds) {
             verifyTile8.withWindow(inputIds) {
                 model.buildSpeculativeCopyVerifyPrefix(
@@ -4723,14 +4739,15 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         languageModel.cbv2BuildMTPCopyVerifyPrefix(
             requestID: requestID,
             tokens: tokens,
             expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
-            sortMinimumAssignments: sortMinimumAssignments)
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }
 
