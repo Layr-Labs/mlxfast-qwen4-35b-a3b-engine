@@ -1196,11 +1196,12 @@ enum CBv2MTPMarginalDepthPolicy {
 
 /// Acceptance gate of a fixed draft depth: picks 1...cap by expected committed tokens per unit round cost.
 /// Drafts are only proposals; the target verifies each one, so committed tokens do not depend on the depth.
+/// Opt-in (DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE=1); unset, the drafter's own width gate narrows one-row rounds.
 struct CBv2MTPFixedDepthGate {
     static let enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FIXED_DEPTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
     }()
     /// Conditional acceptance each position starts from and drifts back to.
     static let prior = 0.9
