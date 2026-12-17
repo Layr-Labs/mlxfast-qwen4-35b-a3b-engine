@@ -3343,7 +3343,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_SKIP_SHORT"])
         ?? false
 
-    /// Lockstep gate (`DARKBLOOM_QWEN4_MTP_PAIR_GATE`, default 2; 0 leaves
+    /// Lockstep gate (`DARKBLOOM_QWEN4_MTP_PAIR_GATE`, default 0; 0 leaves
     /// pairing ungated): a paired next window, and the head work deferred
     /// for it, only after this many confirmed full-depth long-copy rounds in
     /// a row; after a paired window is discarded, `pairRearmStreak`.
@@ -3351,8 +3351,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// start behind readback). Changes no target value.
     static let pairArmStreak: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_GATE"]
-        else { return 2 }
-        guard let count = Int(raw), (0 ... 64).contains(count) else { return 2 }
+        else { return 0 }
+        guard let count = Int(raw), (0 ... 64).contains(count) else { return 0 }
         return count
     }()
     static let pairRearmStreak: Int = 8

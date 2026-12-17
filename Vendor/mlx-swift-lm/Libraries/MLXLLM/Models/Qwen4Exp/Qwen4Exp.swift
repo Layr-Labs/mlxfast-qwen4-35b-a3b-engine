@@ -1391,7 +1391,8 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray? = nil,
         batchedQSAEnabled: Bool? = nil,
         promptTail: Bool = false, assistantRow: MLXArray? = nil,
-        deferCopyQuery: Bool = false
+        deferCopyQuery: Bool = false,
+        projected: [MLXArray]? = nil, beforeOutput: Bool = false
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -1435,7 +1436,7 @@ final class Qwen4ExpAttention: Module {
             denseIndexKeyOnly && L <= 2 ? indexer.denseKeyOnlyLinear() : nil
         let localDenseFold: [MLXArray]? =
             denseIndexKeyOnly && L >= 3 && tileProjectionFold
-            ? indexer.denseKeyOnlyLinear().flatMap {
+            ? projected ?? indexer.denseKeyOnlyLinear().flatMap {
                 Qwen4ExpLocalTileFold.project(
                     projectionInput, [qProj, kProj, vProj, $0], tile: true)
             }
@@ -1621,6 +1622,8 @@ final class Qwen4ExpAttention: Module {
         } else {
             gated = output * sigmoid(gateSlice.reshaped(B, gatedRows, -1))
         }
+        // The caller projects this window together with the next one.
+        if beforeOutput, assistantRow == nil, tailAttendedRows == 0, !trims.output { return gated }
         // `o_proj`'s first weights, read beside the attention.
         let warmed = Qwen4ExpWeightWarm.before(
             gated, .attentionOut, weights: [oProj.weight], anchor: queries)
@@ -2278,6 +2281,35 @@ final class Qwen4ExpAttention: Module {
         }
     }
 
+    /// The input projections of two four-row windows in one eight-row launch
+    /// (`Qwen4ExpLocalTileFold`, checked at load), split by window.
+    func pairedProjections(_ first: MLXArray, _ second: MLXArray)
+        -> ([MLXArray], [MLXArray])?
+    {
+        guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
+            let key = indexer.denseKeyOnlyLinear(),
+            let folded = Qwen4ExpLocalTileFold.project(
+                concatenated([first, second], axis: 1), [qProj, kProj, vProj, key], tile: true),
+            folded.count == 4
+        else { return nil }
+        let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
+        let right: [MLXArray] = folded.map { $0[0..., 4 ..< 8, 0...] }
+        return (left, right)
+    }
+
+    /// The output projection of two windows, together where the eight-row
+    /// launch was checked.
+    func pairedOutput(_ first: MLXArray, _ second: MLXArray) -> (MLXArray, MLXArray) {
+        if tileOutProjection,
+            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second)
+        {
+            return pair
+        }
+        return (outProjection(first), outProjection(second))
+    }
+
+    func verifyOutput(_ gated: MLXArray) -> MLXArray { outProjection(gated) }
+
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         Qwen4ExpAffineQMM.apply(linear, x)
     }
@@ -2780,7 +2812,31 @@ final class Qwen4ExpDecoderLayer: Module {
 
     struct PreparedInput {
         let mixer: (MLXArray, MLXArray, MLXArray)
-        let projection: Qwen35GatedDeltaNet.PairedProjection
+        let projection: Qwen35GatedDeltaNet.PairedProjection?
+    }
+
+    private static let pairsAttention = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ATTENTION")
+
+    /// An attention layer's mixers and input projections for both windows.
+    func pairedAttentionInput(_ current: Residual, _ next: Residual)
+        -> (left: PreparedInput, right: PreparedInput, projected: ([MLXArray], [MLXArray]))?
+    {
+        guard Self.pairsAttention, !isLinear, !hasPLE, ple == nil, let selfAttn,
+            Qwen4ExpVerifyTile8.window?.pairedOutput != nil,
+            case .pending(let ab, let ah, let ai) = current,
+            case .pending(let bb, let bh, let bi) = next,
+            !attnHyperConnection.canPrefillDoubleInject(ah),
+            !attnHyperConnection.canPrefillDoubleInject(bh),
+            attnHyperConnection.canInjectThenProject(branch: ab, hyper: ah, injection: ai),
+            attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
+        else { return nil }
+        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
+        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
+        return (
+            PreparedInput(mixer: left, projection: nil),
+            PreparedInput(mixer: right, projection: nil), projected
+        )
     }
 
     /// Prepare just the token-local pieces. The ordinary decoder still owns
@@ -2805,6 +2861,31 @@ final class Qwen4ExpDecoderLayer: Module {
         )
     }
 
+    /// Both windows' DeltaNet steps, the second from the state the first one
+    /// staged (`seed`), and one output projection for the two. The second
+    /// branch is nil where its state was not available; nil (nothing staged)
+    /// where the first step is not covered.
+    func pairedRecurrent(
+        _ prepared: (PreparedInput, PreparedInput), modelLayerIndex: Int,
+        first: CBv2RecurrentStateEvaluation, second: CBv2RecurrentStateEvaluation,
+        seed: () -> Bool
+    ) -> (MLXArray, MLXArray?)? {
+        guard let gdn = linearAttn else { return nil }
+        func step(_ input: PreparedInput, _ state: CBv2RecurrentStateEvaluation) -> MLXArray? {
+            Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
+                gdn.qwen4DeferredVerify(
+                    input.mixer.1, modelLayerIndex: modelLayerIndex, recurrentState: [state],
+                    projected: input.projection, beforeOutput: true)
+            }
+        }
+        guard let a = step(prepared.0, first) else { return nil }
+        guard seed(), let b = step(prepared.1, second) else {
+            return (gdn.qwen4VerifyOutput(a), nil)
+        }
+        if let pair = Qwen4ExpVerifyTile8.pairOutput(gdn.outProj, a, b) { return pair }
+        return (gdn.qwen4VerifyOutput(a), gdn.qwen4VerifyOutput(b))
+    }
+
     /// `cbv2Forward` that takes and returns a `Residual`: a pending
     /// injection from the previous layer runs inside this layer's attention
     /// mixer call where `canInjectThenProject` holds (no PLE). Bit-identical
@@ -2823,7 +2904,8 @@ final class Qwen4ExpDecoderLayer: Module {
         selectOutputRow: MLXArray? = nil,
         deferCopyQuery: Bool = false,
         submitFirstMixer: ((MLXArray) -> Void)? = nil,
-        preparedInput: PreparedInput? = nil
+        preparedInput: PreparedInput? = nil,
+        attentionBranch: MLXArray? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -2894,7 +2976,9 @@ final class Qwen4ExpDecoderLayer: Module {
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
         let attnBranch: MLXArray
-        if isLinear {
+        if let attentionBranch {
+            attnBranch = attentionBranch
+        } else if isLinear {
             precondition(attentionCache == nil, "Qwen4 recurrent layer received attention KV")
             // Its window step may move the FP32 state rows as float4s
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
@@ -3363,7 +3447,23 @@ final class Qwen4ExpTextModelInner: Module {
             }
             if deferInjection {
                 let active = adjacent.flatMap { $0.alive && modelLayerIndex < $0.depth ? $0 : nil }
-                let prepared = active.flatMap { layer.pairedInput(residual, $0.residual) }
+                var prepared = active.flatMap { layer.pairedInput(residual, $0.residual) }
+                var branches: (MLXArray, MLXArray?)?
+                if let active, !layer.isLinear, let attentionCache,
+                    let pair = active.attend(layer, current: residual, cache: attentionCache)
+                {
+                    prepared = pair.prepared
+                    branches = pair.branches
+                }
+                if let active, let prepared, layer.isLinear,
+                    Qwen4ExpVerifyTile8.window?.pairedOutput != nil,
+                    submitFirstMixer == nil || modelLayerIndex != 0
+                {
+                    branches = layer.pairedRecurrent(
+                        prepared, modelLayerIndex: modelLayerIndex, first: recurrentState[0],
+                        second: active.second,
+                        seed: { active.second.seedAdjacent(modelLayerIndex, from: recurrentState[0]) })
+                }
                 residual = layer.cbv2ForwardDeferred(
                     residual,
                     inputIds: inputs,
@@ -3377,8 +3477,10 @@ final class Qwen4ExpTextModelInner: Module {
                         && !captureRecurrentWindow,
                     decodePLE: decodePLE,
                     submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
-                    preparedInput: prepared?.0)
-                if let active {
+                    preparedInput: prepared?.0, attentionBranch: branches?.0)
+                if let active, let branches {
+                    active.advance(layer, at: modelLayerIndex, prepared: prepared?.1, branch: branches.1)
+                } else if let active {
                     active.advance(
                         layer, at: modelLayerIndex, first: recurrentState[0], cache: attentionCache,
                         prepared: prepared?.1)
@@ -3512,6 +3614,53 @@ final class Qwen4ExpTextModelInner: Module {
                 else { return }
             }
             if prepared != nil { shared += 1 }
+            completed += 1
+            alive = true
+        }
+
+        /// Both windows' attention: one launch for the input projections, the
+        /// current window's write and read, then this window's on a view opened
+        /// after that write, and one launch for the output projections. nil,
+        /// with nothing written, where the projections cannot be shared.
+        func attend(
+            _ layer: Qwen4ExpDecoderLayer, current: Qwen4ExpDecoderLayer.Residual,
+            cache: any CBv2AttendingLayerCache
+        ) -> (
+            prepared: (Qwen4ExpDecoderLayer.PreparedInput, Qwen4ExpDecoderLayer.PreparedInput),
+            branches: (MLXArray, MLXArray?)
+        )? {
+            guard let attention = layer.selfAttn, let owner = cache as? PagedLayerCache,
+                let input = layer.pairedAttentionInput(current, residual)
+            else { return nil }
+            let prepared = (input.left, input.right)
+            let first: MLXArray = attention.cbv2Forward(
+                input.left.mixer.1, cache: owner, projected: input.projected.0, beforeOutput: true)
+            // Only the current window's real write opens the next one's view.
+            guard !owner.qwen4HasWriteFault, owner.offset == position,
+                let view = owner.speculativeWindowView(width: 4)
+            else { return (prepared, (attention.verifyOutput(first), nil)) }
+            scope.views.append(view)
+            let second: MLXArray = attention.cbv2Forward(
+                input.right.mixer.1, cache: view, projected: input.projected.1, beforeOutput: true)
+            guard let w = view.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
+                !view.qwen4HasWriteFault
+            else { return (prepared, (attention.verifyOutput(first), nil)) }
+            let pair = attention.pairedOutput(first, second)
+            return (prepared, (pair.0, pair.1))
+        }
+
+        /// The rest of a layer whose branch was built with the current window's.
+        func advance(
+            _ layer: Qwen4ExpDecoderLayer, at i: Int,
+            prepared: Qwen4ExpDecoderLayer.PreparedInput?, branch: MLXArray?
+        ) {
+            alive = false
+            guard i == completed, let prepared, let branch else { return }
+            residual = layer.cbv2ForwardDeferred(
+                residual, inputIds: ids, modelLayerIndex: i, attentionCache: nil,
+                recurrentState: [second], positionIds: nil, captureRecurrentWindow: true,
+                preparedInput: prepared, attentionBranch: branch)
+            shared += 1
             completed += 1
             alive = true
         }
