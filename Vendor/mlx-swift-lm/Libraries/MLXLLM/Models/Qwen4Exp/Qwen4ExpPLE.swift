@@ -1843,8 +1843,13 @@ final class Qwen4ExpPLELayer: Module {
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
         Qwen4ExpDecodeProfile.dumpTensor("ple.embeddings", layer: modelLayerIndex, embeddings)
+        let mixEmbeddings =
+            batch == 1 && (2 ... 4).contains(width)
+            ? Qwen4ExpWeightWarm.warmPLEKeyProj(
+                embeddings, weight: keyProj.weight, anchor: hidden)
+            : embeddings
         let (gated, normed) = mix(
-            hidden: hidden, embeddings: embeddings, mask: nil, fused: fused)
+            hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused)
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)

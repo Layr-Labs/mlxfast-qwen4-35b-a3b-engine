@@ -1226,6 +1226,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// Sole writer: `mtpFinalize` in EngineLoopV2+MTPFinalize.swift.
     var eagerCompositionStale = false
 
+    /// Speculative pre-computed leading pure-DeltaNet layers (0..1) of the next
+    /// predicted long-match copy verify window. Engine-queue only. Single-use:
+    /// popped at the next verify or cleared on non-MTP steps / request finish.
+    var pendingMTPCopyPrefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+
     /// Host-gap reorder (`DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT=0` disables): an
     /// MTP round's captured recurrent commits (device-side slices of the
     /// accepted position) are queued at finalize and run just before the next
@@ -4760,6 +4765,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// `executeMTPRound` (this function's `rec.tokens` slicing and
     /// `samples` predicate are structurally wrong for speculative tokens).
     func executeMixed(_ plan: CBv2StepPlan) throws -> CBv2InFlightStep? {
+        pendingMTPCopyPrefix = nil
         try requireNativeWork()
         let nativeMark = nativeShutdownState?.rootMark ?? 0
         let shapes = beginForwardShapeStep()
@@ -6057,6 +6063,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         clearUsageSnapshot(id)
         // MTP: ids are reusable, so every per-id trace (carry, marks) must
         // go on every finish path.
+        if pendingMTPCopyPrefix?.requestID == id {
+            pendingMTPCopyPrefix = nil
+        }
         mtp?.requestDidFinish(id)
         guard let rec = scheduler.finish(id: id, reason: reason) else {
             // A duplicate finish can arrive after the scheduler row was

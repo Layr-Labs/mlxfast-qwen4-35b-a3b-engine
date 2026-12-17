@@ -271,6 +271,16 @@ extension PagedKVPool {
         }
     }
 
+    /// Kill: `DARKBLOOM_QWEN4_STEPPER_HOST_ZEROED=0`.
+    /// Materializes lazy stepper KV segments from kernel zero-filled anonymous
+    /// pages (`cbv2ZeroFilledPages`) so the first KV write during timed prefill
+    /// never triggers a GPU zero-fill + `synchronize()`.
+    private static let lazyHostZeroed: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_STEPPER_HOST_ZEROED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Materialize one segment chunk on demand for a standalone stepper pool
     /// whose reservation already passed `reserveSegments`.
     func materializeLazyStepperSegment(for key: PagedKVGroupKey) throws {
@@ -291,7 +301,7 @@ extension PagedKVPool {
         }
         let prepared = try g.prepareGrowth(
             plan, evaluate: slabEval, admission: memoryAdmission,
-            hostZeroed: config.hostZeroedSegments)
+            hostZeroed: config.hostZeroedSegments || Self.lazyHostZeroed)
         let actual = otherPhysical + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
         let accepted = segmentGrant.publish(
             expected: grant, physicalBytes: actual, existingPhysicalBytes: bytesMaterialized

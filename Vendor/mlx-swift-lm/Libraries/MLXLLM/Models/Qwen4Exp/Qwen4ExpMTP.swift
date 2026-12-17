@@ -891,6 +891,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// Adaptive cooldown after a speculative copy-prefix miss; decrements
+        /// on a confirmed full-accept long-copy round.
+        var copyPrefixMissCooldown = 0
         /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
         var roundLogTokens: [MLXArray] = []
         /// Committed ids (prompt and output) at or past the draft list's
@@ -1045,6 +1048,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundCopyShort = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
+            copyPrefixMissCooldown = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             draftListIDs.removeAll(keepingCapacity: false)
             draftListStale = false
@@ -3081,6 +3085,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         if !state.roundCopy.isEmpty {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
+            if !state.roundCopyShort, state.roundDraftSteps > 0,
+                committedDraftCount == state.roundDraftSteps,
+                state.copyPrefixMissCooldown > 0
+            {
+                state.copyPrefixMissCooldown -= 1
+            }
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
@@ -3441,6 +3451,46 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return
         }
         state.clearAll()
+    }
+}
+
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
+    package func predictNextCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]? {
+        guard !Self.forceDoubleForward,
+            let state = requestState as? RequestState,
+            !state.isReleased, state.roundInFlight,
+            state.copiesFullLongWindow,
+            state.singleRequestCopyDepth == depth,
+            state.roundDraftSteps == depth,
+            state.copyPrefixMissCooldown == 0,
+            let copy = state.contextCopy
+        else { return nil }
+        return copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth)
+    }
+
+    package func roundCopiedHostDrafts(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]? {
+        guard !Self.forceDoubleForward,
+            let state = requestState as? RequestState,
+            !state.isReleased, state.roundInFlight,
+            depth > 0,
+            state.roundDraftSteps == depth,
+            state.roundCopy.count >= depth
+        else { return nil }
+        return Array(state.roundCopy.prefix(depth))
+    }
+
+    package func recordCopyPrefixOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    ) {
+        guard let state = requestState as? RequestState, !state.isReleased else { return }
+        state.copyPrefixMissCooldown = hit ? 0 : 1
     }
 }
 

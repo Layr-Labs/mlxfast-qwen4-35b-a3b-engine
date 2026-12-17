@@ -1220,3 +1220,76 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         return Array(storage[head...]) + Array(storage[..<head])
     }
 }
+
+// MARK: - Speculative Copy-Window Leading-Layer Prefix (Pure DeltaNet)
+
+/// Opaque handle holding pre-computed leading pure-DeltaNet layers (e.g.
+/// layers 0..1) of a predicted next long-match copy verify window.
+package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
+    var requestID: CBv2RequestID { get }
+    var expectedTokens: [Int] { get }
+    var expectedPosition: Int { get }
+    var evaluationRoots: [MLXArray] { get }
+}
+
+/// Target model seam for speculatively pre-running leading recurrent layers
+/// (including any resident PLE layer before the first KV-writing attention
+/// layer) of a predicted next copy verify window immediately after verify N.
+package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
+    var cbv2MTPCopyPrefixEnabled: Bool { get }
+    var cbv2MTPCopyPrefixStateIndices: [Int] { get }
+    func cbv2BuildMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+}
+
+extension CBv2MTPCopyPrefixTargetProviding {
+    package var cbv2MTPCopyPrefixStateIndices: [Int] { [0, 1] }
+}
+
+/// Drafter seam for predicting the next long-match copy verify window on host
+/// and reporting the current round's exact host copied draft tokens without
+/// GPU readback.
+package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
+    func predictNextCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]?
+
+    func roundCopiedHostDrafts(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]?
+
+    func recordCopyPrefixOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    )
+}
+
+/// Task-local handoff carrying a candidate pre-computed copy verify prefix into
+/// the target's captured verify forward for strict bit-exact adoption checks.
+package enum CBv2MTPCopyPrefixScope {
+    package final class Adoption: @unchecked Sendable {
+        package let prefix: any CBv2MTPSpeculativeVerifyPrefix
+        package let actualTokens: [Int]
+        package let actualPosition: Int
+        package var adopted = false
+
+        package init(
+            prefix: any CBv2MTPSpeculativeVerifyPrefix,
+            actualTokens: [Int],
+            actualPosition: Int
+        ) {
+            self.prefix = prefix
+            self.actualTokens = actualTokens
+            self.actualPosition = actualPosition
+        }
+    }
+
+    @TaskLocal package static var current: Adoption?
+}
