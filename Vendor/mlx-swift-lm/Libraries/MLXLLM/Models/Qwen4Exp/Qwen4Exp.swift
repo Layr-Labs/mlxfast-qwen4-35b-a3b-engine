@@ -796,6 +796,33 @@ final class Qwen4ExpGatedResidual: Module {
         return (out[0], out[1], out[2])
     }
 
+    /// Paired two-window `injectThenProject` (`R=2` two-phase down + 32-lane
+    /// oct up-mix + 8-row norm). Falls back to two independent calls when not
+    /// qualified or ineligible.
+    func pairedInjectThenProject(
+        first: (branch: MLXArray, hyper: MLXArray, injection: MLXArray),
+        second: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+    ) -> ((MLXArray, MLXArray, MLXArray), (MLXArray, MLXArray, MLXArray)) {
+        if let pair = Qwen4ExpHCWindow.currentPair,
+            !foldsRows(first.hyper), !foldsRows(second.hyper),
+            first.hyper.shape == [1, 4, 8192], second.hyper.shape == [1, 4, 8192],
+            let plan = fusedPlan(first.hyper), plan.hidden == 2048, plan.hcCount == 4,
+            plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64,
+            let bank = plan.validatedBank,
+            let out = pair(
+                first: first, second: second, normLayer: hcNorm,
+                down: bank.down, injection: bank.injection, up: plan.up)
+        {
+            Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+            Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+            return out
+        }
+        return (
+            injectThenProject(branch: first.branch, hyper: first.hyper, injection: first.injection),
+            injectThenProject(branch: second.branch, hyper: second.hyper, injection: second.injection)
+        )
+    }
+
     /// The three-launch mixer (`Qwen4ExpHCFused`) where it reproduces this
     /// mixer's compiled trace exactly.
     func fusedPlan(_ hyper: MLXArray, foldedRows: Bool = false) -> Qwen4ExpHCFused.Plan? {
@@ -2833,6 +2860,43 @@ final class Qwen4ExpDecoderLayer: Module {
         return (out.0, out.1)
     }
 
+    /// Completes deferred paired `mlp_hc` and/or paired MoE held across two
+    /// adjacent verify windows.
+    func finishHeldPair(
+        _ heldA: Qwen4ExpPairExperts.Held, _ heldB: Qwen4ExpPairExperts.Held,
+        residualA: Residual, residualB: Residual, aliveB: Bool
+    ) -> (residualA: Residual, residualB: Residual, aliveB: Bool) {
+        if let hcA = heldA.mlpHC {
+            if aliveB, let hcB = heldB.mlpHC {
+                let (left, right) = mlpHyperConnection.pairedInjectThenProject(first: hcA, second: hcB)
+                let out = pairedBranches(left.1, right.1)
+                if let branchB = out.1 {
+                    return (
+                        .pending(branch: out.0, hyper: left.0, injection: left.2),
+                        .pending(branch: branchB, hyper: right.0, injection: right.2),
+                        true
+                    )
+                }
+                return (.pending(branch: out.0, hyper: left.0, injection: left.2), residualB, false)
+            }
+            let left = mlpHyperConnection.injectThenProject(
+                branch: hcA.branch, hyper: hcA.hyper, injection: hcA.injection)
+            return (.pending(branch: routedMLP(left.1), hyper: left.0, injection: left.2), residualB, false)
+        }
+        if let rowsA = heldA.rows {
+            let next = aliveB ? heldB.rows : nil
+            let out = pairedBranches(rowsA, next)
+            if let branchB = out.1 {
+                return (residualA.replacingBranch(out.0), residualB.replacingBranch(branchB), true)
+            }
+            return (residualA.replacingBranch(out.0), residualB, false)
+        }
+        if heldB.rows != nil || heldB.mlpHC != nil {
+            return (residualA, residualB, false)
+        }
+        return (residualA, residualB, aliveB)
+    }
+
     struct PreparedInput {
         let mixer: (MLXArray, MLXArray, MLXArray)
         let projection: Qwen35GatedDeltaNet.PairedProjection?
@@ -2855,8 +2919,8 @@ final class Qwen4ExpDecoderLayer: Module {
             attnHyperConnection.canInjectThenProject(branch: ab, hyper: ah, injection: ai),
             attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
         else { return nil }
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        let (left, right) = attnHyperConnection.pairedInjectThenProject(
+            first: (ab, ah, ai), second: (bb, bh, bi))
         guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
@@ -2877,8 +2941,8 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        let (left, right) = attnHyperConnection.pairedInjectThenProject(
+            first: (ab, ah, ai), second: (bb, bh, bi))
         guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
@@ -3118,6 +3182,17 @@ final class Qwen4ExpDecoderLayer: Module {
             hcAttnBranch = attnBranch
             hcAttnHyper = attnHyper
             hcAttnInject = attnInject
+        }
+        if let expertsInput, Qwen4ExpHCWindow.pairMLPEnabled,
+            Qwen4ExpHCWindow.currentPair != nil, moeTailRows == 0,
+            selectOutputRow == nil, deferredFirstInjection == nil,
+            P.dumpDirectory == nil, !P.evaluatingHooksArmed,
+            Qwen4ExpStageRepeat.spec == nil,
+            mlpHyperConnection.canInjectThenProject(
+                branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
+        {
+            expertsInput.mlpHC = (hcAttnBranch, hcAttnHyper, hcAttnInject)
+            return .pending(branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
         }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
@@ -3586,20 +3661,12 @@ final class Qwen4ExpTextModelInner: Module {
                     }
                 }
                 if let active, let held {
-                    if let rows = held.first.rows {
-                        let next = active.alive ? held.second.rows : nil
-                        let out = layer.pairedBranches(rows, next)
-                        residual = residual.replacingBranch(out.0)
-                        if let branch = out.1 {
-                            active.residual = active.residual.replacingBranch(branch)
-                        } else {
-                            active.alive = false
-                        }
-                    } else if held.second.rows != nil {
-                        // The first window did not stop before its experts, so
-                        // the second one's held input has no partner.
-                        active.alive = false
-                    }
+                    let done = layer.finishHeldPair(
+                        held.first, held.second, residualA: residual,
+                        residualB: active.residual, aliveB: active.alive)
+                    residual = done.residualA
+                    active.residual = done.residualB
+                    active.alive = done.aliveB
                 }
                 if let layerSubmission, case .pending(let branch, _, _) = residual {
                     var pairedBranch: MLXArray?
@@ -4182,11 +4249,11 @@ final class Qwen4ExpTextModelInner: Module {
                 }
                 guard seeded else { return false }
                 if let held {
-                    guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
-                    let out = layer.pairedBranches(rowsA, rowsB)
-                    guard let branchB = out.1 else { return false }
-                    a = a.replacingBranch(out.0)
-                    b = b.replacingBranch(branchB)
+                    let done = layer.finishHeldPair(
+                        held.first, held.second, residualA: a, residualB: b, aliveB: true)
+                    guard done.aliveB else { return false }
+                    a = done.residualA
+                    b = done.residualB
                 }
                 if submits, i + 1 < range.upperBound, case .pending(let branchA, _, _) = a,
                     case .pending(let branchB, _, _) = b,
@@ -4804,6 +4871,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        hcWindow.preparePair(Array(model.layers.prefix(24).map(\.mlpHyperConnection)))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -5561,12 +5629,19 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         // of the logits but their first maximum and the non-finite flag.
         if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
             P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
         {
-            deferredMask.picked = picked
-            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            let drafts: MLXArray? =
+                Qwen4ExpPlaneHead.draftSeedEnabled && tokens.ndim == 2 && tokens.dim(0) == 1
+                && tokens.dim(1) >= 2 && tokens.dtype == .int32
+                ? concatenated([tokens[0, 1...], MLXArray([Int32(-1)])], axis: 0) : nil
+            if let picked = planeHead.pick(
+                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                drafts: drafts)
+            {
+                deferredMask.picked = picked
+                return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
         }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),

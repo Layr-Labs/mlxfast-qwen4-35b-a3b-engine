@@ -68,7 +68,7 @@ extension Qwen4ExpExpertFront {
     /// `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND=128` restores the slot order.
     static let band: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXPERT_FRONT_BAND"].flatMap { Int($0) }
-        return raw.flatMap { [1, 2, 4, 8, 16, 32, 64, 128].contains($0) ? $0 : nil } ?? 8
+        return raw.flatMap { [1, 2, 4, 8, 16, 32, 64, 128].contains($0) ? $0 : nil } ?? 4
     }()
 
     /// In bands the folded lanes form is the fastest at every width in the whole

@@ -505,7 +505,7 @@ enum Qwen4ExpHCFused {
     }
     nonisolated(unsafe) private static var lastNormConstants: NormConstants?
 
-    private static func decodeConstants(hidden: Int, eps: Float, short: Bool)
+    static func decodeConstants(hidden: Int, eps: Float, short: Bool)
         -> (MLXArray, MLXArray)
     {
         if short, let pair = scalarLock.withLock({ lastNormConstants }),
@@ -3051,10 +3051,60 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         }
     }
 
+    /// Paired two-window HC mixer (`R=2` two-phase down projection + 32-lane
+    /// `oct` up-mix + 8-row grouped RMS norm). Loads down/inject/up weights
+    /// once across both 4-token windows while keeping `grid.y == 132` and
+    /// `31,744 B` threadgroup memory (`R=2`). Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC=0`.
+    static let pairEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_HC")
+    static let pairMLPEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_HC_MLP")
+
+    struct Pair: Sendable {
+        let weightType: DType
+        let norm: MLXFast.MLXFastKernel.Launch
+        let project: MLXFast.MLXFastKernel.Launch
+        let upmix: MLXFast.MLXFastKernel.Launch
+
+        func callAsFunction(
+            first: (branch: MLXArray, hyper: MLXArray, injection: MLXArray),
+            second: (branch: MLXArray, hyper: MLXArray, injection: MLXArray),
+            normLayer: Qwen4ExpRMSNorm,
+            down: QuantizedLinear,
+            injection: QuantizedLinear,
+            up: QuantizedLinear
+        ) -> ((MLXArray, MLXArray, MLXArray), (MLXArray, MLXArray, MLXArray))? {
+            guard normLayer.weight.dtype == weightType,
+                let downB = down.biases, let injB = injection.biases, let upB = up.biases
+            else { return nil }
+            let (inv, eps) = Qwen4ExpHCFused.decodeConstants(
+                hidden: 2048, eps: normLayer.eps, short: Qwen4ExpHCFused.shortHost)
+            let n = norm([
+                first.hyper, first.branch, first.injection,
+                second.hyper, second.branch, second.injection,
+                normLayer.weight, eps, inv,
+            ])
+            guard n.count == 4 else { return nil }
+            let p = project([
+                n[1], n[3],
+                down.weight, down.scales, downB,
+                injection.weight, injection.scales, injB,
+            ])
+            guard p.count == 4 else { return nil }
+            let u = upmix([
+                p[0], p[2],
+                up.weight, up.scales, upB,
+                n[1], n[3], p[1], p[3],
+            ])
+            guard u.count == 4 else { return nil }
+            return ((n[0], u[0], u[1]), (n[2], u[2], u[3]))
+        }
+    }
+
     @TaskLocal static var current: Window?
+    @TaskLocal static var currentPair: Pair?
     private let lock = NSLock()
     private var generation: UInt = 0
     private var prepared: (device: Device, windows: [Int: Window])?
+    private var preparedPair: (device: Device, pair: Pair)?
 
     // An explicit choice of split, grid or folded kernel always wins.
     private static var overridden: Bool {
@@ -3069,15 +3119,24 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             let ready = lock.withLock({ prepared }), let window = ready.windows[tokens.dim(1)],
             ready.device == Device.defaultDevice(), !Self.overridden
         else {
-            if Self.current == nil { return body() }
-            return Self.$current.withValue(nil, operation: body)
+            if Self.current == nil && Self.currentPair == nil { return body() }
+            return Self.$current.withValue(nil) {
+                Self.$currentPair.withValue(nil, operation: body)
+            }
         }
-        return Self.$current.withValue(window, operation: body)
+        let pair: Pair? =
+            tokens.dim(1) == 4 && Self.pairEnabled
+            ? lock.withLock({ preparedPair }).flatMap { $0.device == ready.device ? $0.pair : nil }
+            : nil
+        return Self.$current.withValue(window) {
+            Self.$currentPair.withValue(pair, operation: body)
+        }
     }
 
     func prepare(_ mixers: [Qwen4ExpGatedResidual]) {
         let current = lock.withLock {
             prepared = nil
+            preparedPair = nil
             generation &+= 1
             return generation
         }
@@ -3104,6 +3163,28 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         lock.withLock {
             if generation == current { prepared = (device, windows) }
         }
+    }
+
+    /// Must run after `prepare(_:)` and `Qwen4ExpHCFused.preCheckQuadUpmix(_:)`
+    /// so the 4-row reference matches the active serving kernels.
+    func preparePair(_ mixers: [Qwen4ExpGatedResidual]) {
+        guard Self.pairEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count >= 3,
+            !Self.overridden
+        else { return }
+        let (gen, window4) = lock.withLock { (generation, prepared?.windows[4]) }
+        let device = Device.defaultDevice()
+        let start = DispatchTime.now().uptimeNanoseconds
+        let found = Self.$current.withValue(window4) { Self.choosePair(mixers) }
+        if let found {
+            lock.withLock {
+                if generation == gen { preparedPair = (device, found) }
+            }
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let msg =
+            "[qwen4-pair-hc] R2 pair8: \(found != nil ? "selected" : "kept 2x4"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(msg.utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -3178,6 +3259,412 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 let result = alternative ? trial(inputs) : reference(inputs)
                 try error.check()
                 return result
+            }
+            try error.check()
+            return faster ? trial : nil
+        }
+    }
+
+    private static let pairNormKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_pair8",
+        inputNames: [
+            "hyper0", "branch0", "inject0",
+            "hyper1", "branch1", "inject1",
+            "weight", "eps", "inv",
+        ],
+        outputNames: ["hidden0", "normed0", "hidden1", "normed1"],
+        source: pairNormSource, header: "", ensureRowContiguous: true)
+
+    private static let pairProjectKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8_r2",
+        inputNames: ["x0", "x1", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined0", "act0", "combined1", "act1"],
+        source: pairWindowProjectionSource,
+        header: qwen4HCActHeader + pairWindowProjectionHeader,
+        ensureRowContiguous: true)
+
+    private static let pairUpmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_oct_rf",
+        inputNames: [
+            "combined0", "combined1", "w", "scales", "biases",
+            "normed0", "normed1", "act0", "act1",
+        ],
+        outputNames: ["mixed0", "injection0", "mixed1", "injection1"],
+        source: pairUpmixOctSource,
+        header: upmixHeader + Qwen4ExpLaneSums.header,
+        ensureRowContiguous: true)
+
+    private static let pairNormSource = """
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint nthreads = threads_per_threadgroup.x;
+        const uint stream = threadgroup_position_in_grid.y;
+        const uint raw_tok = threadgroup_position_in_grid.z;
+        const bool second = raw_tok >= 4u;
+        const uint tok = raw_tok & 3u;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint nsimd = nthreads / 32;
+        const device T* hy = second ? hyper1 : hyper0;
+        const device T* br = second ? branch1 : branch0;
+        const device T* ij = second ? inject1 : inject0;
+        device T* hi = second ? hidden1 : hidden0;
+        device T* nm = second ? normed1 : normed0;
+        const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
+        const size_t branch_base = size_t(tok) * H + lid * 4;
+        float xs[4];
+        float total = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            T b = br[branch_base + i];
+            T g = ij[tok * 4 + stream];
+            T weighted = b * g;
+            T h = hy[base + i] + weighted;
+            hi[base + i] = h;
+            float y = static_cast<float>(h);
+            xs[i] = y;
+            float sq = y * y;
+            total = sq + total;
+        }
+        threadgroup float shared[32];
+        threadgroup float row_sum[1];
+        float partial = simd_sum(total);
+        if (lane == 0) shared[simd_gid] = partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float value = (lid < nsimd) ? shared[lid] : 0.0f;
+        float sum = simd_sum(value);
+        if (lid == 0) row_sum[0] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = row_sum[0] * inv[0];
+        float shifted = mean + eps[0];
+        float r = metal::precise::rsqrt(shifted);
+        for (int i = 0; i < 4; ++i) {
+            float scaled = xs[i] * r;
+            float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+            float out = scaled * factor;
+            nm[base + i] = static_cast<T>(out);
+        }
+        """
+
+    private static let pairWindowProjectionHeader = """
+        using namespace metal;
+        template <typename T, int N, int R>
+        inline void hc_window_project_pair8_r2(
+            const device T* x0, const device T* x1,
+            const device uint* w, const device T* scales, const device T* biases,
+            device T* combined0, device T* act0, device T* combined1, device T* act1,
+            threadgroup float* partial, uint row0, uint sg, uint lane) {
+            constexpr int W = 4;
+            constexpr int blocks = 8192 / (32 * N);
+            constexpr int step = blocks / 16;
+            constexpr int pitch = blocks - step + 1;
+            static_assert(R * pitch <= 62, "HC pair8 R2 staging");
+            static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
+            float lead0[W * R] = {};
+            float lead1[W * R] = {};
+            float hold1[step][W * R];
+            uchar4 qa[step][R][N / 4];
+            float sa[step][R], ba[step][R];
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < step; ++u) {
+                const uint col = ((sg * step + u) * 32 + lane) * N;
+                for (int r = 0; r < R; ++r) {
+                    const uint p = (row0 + r) * 8192 + col;
+                    for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
+                    sa[u][r] = float(scales[p / 64]);
+                    ba[u][r] = float(biases[p / 64]);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < step; ++u) {
+                const uint b = sg * step + u;
+                const uint col = (b * 32 + lane) * N;
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < W; ++t) {
+                    const device packed_ushort4* a = (const device packed_ushort4*)(x0 + t * 8192 + col);
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    for (int j = 0; j < N / 4; ++j) {
+                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                    }
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        for (int j = 0; j < N / 4; ++j)
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * qa[u][r][j][k];
+                        const float value = sa[u][r] * dot + sum * ba[u][r];
+                        const int output = t * R + r;
+                        if (sg == 0) lead0[output] += value;
+                        else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < W; ++t) {
+                    const device packed_ushort4* a = (const device packed_ushort4*)(x1 + t * 8192 + col);
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    for (int j = 0; j < N / 4; ++j) {
+                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                    }
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        for (int j = 0; j < N / 4; ++j)
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * qa[u][r][j][k];
+                        const float value = sa[u][r] * dot + sum * ba[u][r];
+                        const int output = t * R + r;
+                        if (sg == 0) lead1[output] += value;
+                        else hold1[u][output] = value;
+                    }
+                }
+            }
+            if (sg == 0) {
+                for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead0[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < W * R) {
+                float acc = partial[sg * pitch * 32 + lane];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                    const uint token = sg / R;
+                    const uint row = row0 + sg % R;
+                    const T value = T(acc);
+                    combined0[token * 260 + (N == 8 ? 0 : 256) + row] = value;
+                    if (N == 8) act0[token * 256 + row] = hca_activate(value);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead1[i];
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < step; ++u) {
+                    const uint b = sg * step + u;
+                    for (int output = 0; output < W * R; ++output) {
+                        partial[(output * pitch + b - step + 1) * 32 + lane] = hold1[u][output];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < W * R) {
+                float acc = partial[sg * pitch * 32 + lane];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                    const uint token = sg / R;
+                    const uint row = row0 + sg % R;
+                    const T value = T(acc);
+                    combined1[token * 260 + (N == 8 ? 0 : 256) + row] = value;
+                    if (N == 8) act1[token * 256 + row] = hca_activate(value);
+                }
+            }
+        }
+        """
+
+    private static let pairWindowProjectionSource = """
+        const uint tg = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup float partial[4 * 62 * 32];
+        if (tg < 4) {
+            hc_window_project_pair8_r2<T, 4, 1>(
+                x0, x1, inject_w, inject_s, inject_b,
+                combined0, act0, combined1, act1, partial, tg, sg, lane);
+        } else {
+            hc_window_project_pair8_r2<T, 8, 2>(
+                x0, x1, down_w, down_s, down_b,
+                combined0, act0, combined1, act1, partial, 2 * (tg - 4), sg, lane);
+        }
+        """
+
+    private static let pairUpmixOctSource = """
+        const uint tg = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tg == 512) {
+            if (sg == 0) {
+                const bool second = lane >= 16u;
+                const uint l = lane & 15u;
+                const device T* c = second ? combined1 : combined0;
+                device T* inj = second ? injection1 : injection0;
+                T raw = c[(l / 4) * 260 + 256 + l % 4];
+                T scaled = raw / T(4.0f);
+                T gate = hcu_sigmoid(scaled);
+                inj[l] = T(2.0f) * gate;
+            }
+            return;
+        }
+        const uint column = tg * 4 + sg;
+        const uint lt = lane / 4;
+        const uint ls = lane % 4;
+        uchar4 lo[4], hi[4];
+        float scale[4], bias[4];
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            const uint row = column + s * 2048;
+            const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
+            lo[s] = as_type<uchar4>(words.x);
+            hi[s] = as_type<uchar4>(words.y);
+            scale[s] = float(scales[row * 4 + lane / 8]);
+            bias[s] = float(biases[row * 4 + lane / 8]);
+        }
+        const device T* nm = (lt >= 4u) ? normed1 : normed0;
+        const T stream_v = nm[(lt & 3u) * 8192 + column + ls * 2048];
+        float v[32];
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 8; ++t) {
+            const device T* ac = (t >= 4) ? act1 : act0;
+            const device packed_ushort4* a = (const device packed_ushort4*)(ac + (t & 3) * 256 + lane * 8);
+            const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+            const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+            float xv[8];
+            float sum = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                float accum = 0.0f;
+                for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
+                for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+                v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+            }
+        }
+        const T up = T(qwen4_lane_sum<32>(v, lane));
+        const T gate = hcu_sigmoid(up);
+        const T product = gate * stream_v;
+        const T lifted = product + T(0);
+        const float l1 = quad_broadcast(float(lifted), ushort(1));
+        const float l2 = quad_broadcast(float(lifted), ushort(2));
+        const float l3 = quad_broadcast(float(lifted), ushort(3));
+        if (ls == 0) {
+            T total = lifted;
+            total = T(l1) + total;
+            total = T(l2) + total;
+            total = T(l3) + total;
+            device T* mx = (lt >= 4u) ? mixed1 : mixed0;
+            mx[(lt & 3u) * 2048 + column] = total * T(0.25f);
+        }
+        """
+
+    private static func choosePair(_ mixers: [Qwen4ExpGatedResidual]) -> Pair? {
+        try? withError { error -> Pair? in
+            guard mixers.count >= 3 else { return nil }
+            let wt = mixers[0].hcNorm.weight.dtype
+            let x4 = [1, 4, 8192]
+            let trial = Pair(
+                weightType: wt,
+                norm: pairNormKernel.prepare(
+                    template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048)],
+                    grid: (512, 4, 8), threadGroup: (512, 1, 1),
+                    outputShapes: [x4, x4, x4, x4],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
+                project: pairProjectKernel.prepare(
+                    template: [("T", DType.bfloat16)],
+                    grid: (512, 132, 1), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
+                upmix: pairUpmixKernel.prepare(
+                    template: [("T", DType.bfloat16)],
+                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+            try error.check()
+            struct Sample {
+                let mixer: Qwen4ExpGatedResidual
+                let plan: Qwen4ExpHCFused.Plan
+                let down: QuantizedLinear
+                let injection: QuantizedLinear
+                let up: QuantizedLinear
+                let a: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+                let b: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+            }
+            var samples = [Sample]()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (i, mixer) in mixers.enumerated() {
+                let a: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+                let b: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+                if i < 3 {
+                    let seed = UInt64(9800 + i * 16)
+                    func make(_ n: Int, _ off: UInt64) -> MLXArray {
+                        MLXRandom.normal([1, 4, n], key: MLXRandom.key(seed + off)).asType(.bfloat16)
+                    }
+                    a = (make(2048, 1), make(8192, 0), (sigmoid(make(4, 2)) * 2).asType(.bfloat16))
+                    b = (make(2048, 5), make(8192, 4), (sigmoid(make(4, 6)) * 2).asType(.bfloat16))
+                    try error.check()
+                } else {
+                    a = samples[i % 3].a
+                    b = samples[i % 3].b
+                }
+                guard let plan = mixer.fusedPlan(a.hyper), plan.hidden == 2048, plan.hcCount == 4,
+                    plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64,
+                    let bank = plan.validatedBank, mixer.hcNorm.weight.dtype == wt
+                else { return nil }
+                let s = Sample(
+                    mixer: mixer, plan: plan, down: bank.down, injection: bank.injection,
+                    up: plan.up, a: a, b: b)
+                if i < 3 {
+                    guard
+                        let r0 = Qwen4ExpHCFused.apply(
+                            plan, hyper: a.hyper, pending: (a.branch, a.injection), norm: mixer.hcNorm,
+                            down: mixer.inputMixWeightDown, injection: bank.injection),
+                        let r1 = Qwen4ExpHCFused.apply(
+                            plan, hyper: b.hyper, pending: (b.branch, b.injection), norm: mixer.hcNorm,
+                            down: mixer.inputMixWeightDown, injection: bank.injection),
+                        let got = trial(
+                            first: s.a, second: s.b, normLayer: mixer.hcNorm,
+                            down: bank.down, injection: bank.injection, up: plan.up)
+                    else { return nil }
+                    let refArr = [r0.0, r0.1, r0.2, r1.0, r1.1, r1.2]
+                    let gotArr = [got.0.0, got.0.1, got.0.2, got.1.0, got.1.1, got.1.2]
+                    try error.check()
+                    try checkedEval(refArr, gotArr)
+                    for (u, v) in zip(refArr, gotArr) {
+                        guard u.shape == v.shape, u.dtype == .bfloat16, v.dtype == .bfloat16
+                        else { return nil }
+                        let same = arrayEqual(u.view(dtype: .uint16), v.view(dtype: .uint16))
+                        try error.check()
+                        try checkedEval(same)
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                }
+                samples.append(s)
+            }
+            // Sweep distinct real layers per sample (3 * perSlot = up to 24 banks = 96 MiB)
+            // so timing measures real cold-DRAM weight reuse rather than 6 MiB L2-hot hits.
+            let perSlot = max(1, samples.count / 3)
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "paired HC R2 rows=8", outputs: 6 * perSlot, timeGraphConstruction: false
+            ) { alternative, i in
+                var out = [MLXArray]()
+                out.reserveCapacity(6 * perSlot)
+                let base = (i * perSlot) % samples.count
+                for k in 0 ..< perSlot {
+                    let s = samples[(base + k) % samples.count]
+                    if alternative {
+                        guard
+                            let got = trial(
+                                first: s.a, second: s.b, normLayer: s.mixer.hcNorm,
+                                down: s.down, injection: s.injection, up: s.up)
+                        else { return [] }
+                        out += [got.0.0, got.0.1, got.0.2, got.1.0, got.1.1, got.1.2]
+                    } else {
+                        guard
+                            let r0 = Qwen4ExpHCFused.apply(
+                                s.plan, hyper: s.a.hyper, pending: (s.a.branch, s.a.injection),
+                                norm: s.mixer.hcNorm, down: s.mixer.inputMixWeightDown,
+                                injection: s.injection),
+                            let r1 = Qwen4ExpHCFused.apply(
+                                s.plan, hyper: s.b.hyper, pending: (s.b.branch, s.b.injection),
+                                norm: s.mixer.hcNorm, down: s.mixer.inputMixWeightDown,
+                                injection: s.injection)
+                        else { return [] }
+                        out += [r0.0, r0.1, r0.2, r1.0, r1.1, r1.2]
+                    }
+                }
+                return out
             }
             try error.check()
             return faster ? trial : nil

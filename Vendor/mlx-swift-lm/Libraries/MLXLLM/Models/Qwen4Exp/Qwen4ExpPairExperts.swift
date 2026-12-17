@@ -28,10 +28,12 @@ enum Qwen4ExpPairExperts {
     /// Joint blocks built (the lab's proof that the switch acts).
     nonisolated(unsafe) static var served = 0
 
-    /// One window's input of its sparse block, handed out by
-    /// `Qwen4ExpDecoderLayer.cbv2ForwardDeferred` instead of the block's result.
+    /// One window's deferred `mlp_hc` inputs or sparse-block input, handed out
+    /// by `Qwen4ExpDecoderLayer.cbv2ForwardDeferred` so both windows run paired
+    /// `mlp_hc` and paired MoE together.
     final class Held {
         var rows: MLXArray?
+        var mlpHC: (branch: MLXArray, hyper: MLXArray, injection: MLXArray)?
     }
 
     typealias Launch = MLXFast.MLXFastKernel.Launch
