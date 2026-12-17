@@ -278,6 +278,13 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
+    /// The tail of two windows takes the `.balanced4` schedule whatever won for
+    /// one window: on an M5 Max it was 1 % faster on copied text for eight rows
+    /// and slower for four. `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED=0` follows
+    /// the four-row choice.
+    private static let pairBalanced =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED")
+
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     static func pairedWindowsLaunch() -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
@@ -286,7 +293,7 @@ struct Qwen4ExpExpertTail {
         let laneSum = Qwen4ExpLaneSums.on("tail")
         let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
             + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
-        if method == .balanced4 {
+        if method == .balanced4 || pairBalanced {
             let store = "y[t * N + n + channel] = "
             let src = laneSum ? balancedLaneSource : balancedSource
             guard src.components(separatedBy: store).count == 2 else { return nil }
