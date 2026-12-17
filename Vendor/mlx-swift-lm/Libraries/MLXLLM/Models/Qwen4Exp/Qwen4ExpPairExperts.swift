@@ -37,10 +37,36 @@ enum Qwen4ExpPairExperts {
     typealias Launch = MLXFast.MLXFastKernel.Launch
     typealias Packed = Qwen4ExpMoEDecodeFolds.Packed
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var selected: (stream: StreamOrDevice, front: Launch, tail: Launch)?
+    /// Split-route paired front: route the 8 token rows once instead of
+    /// 8,192 / 16,384 times across every routed SIMD group. Load-time
+    /// bit-checked and timed against the single fused front over the complete
+    /// paired block. Kill: `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=0`.
+    static let splitRouteEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE")
 
-    private static func current() -> (front: Launch, tail: Launch)? {
+    private enum FrontPlan {
+        case fused(Launch)
+        case splitSharedRoute(sharedRoute: Launch, routed: Launch, qr: Int)
+        case splitRouteFirst(route: Launch, indexed: Launch, qr: Int)
+
+        var label: String {
+            switch self {
+            case .fused: "fused"
+            case .splitSharedRoute(_, _, let qr): "split-shared-route-r\(qr)"
+            case .splitRouteFirst(_, _, let qr): "split-route-first-r\(qr)"
+            }
+        }
+
+        var isIncumbent: Bool {
+            if case .fused = self { return true }
+            return false
+        }
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var selected:
+        (stream: StreamOrDevice, front: FrontPlan, tail: Launch)?
+
+    private static func current() -> (front: FrontPlan, tail: Launch)? {
         guard live, let found = lock.withLock({ selected }), found.stream == .default
         else { return nil }
         return (found.front, found.tail)
@@ -107,7 +133,7 @@ enum Qwen4ExpPairExperts {
     }
 
     private static func front(
-        _ launch: Launch, _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
+        _ plan: FrontPlan, _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
         _ logits: (MLXArray, MLXArray)
     ) -> [MLXArray]? {
         guard first.shape == [1, 4, 2048], second.shape == [1, 4, 2048],
@@ -115,12 +141,38 @@ enum Qwen4ExpPairExperts {
             logits.0.size == 4 * 256, logits.1.size == 4 * 256,
             logits.0.dtype == .bfloat16, logits.1.dtype == .bfloat16
         else { return nil }
-        let weights = [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp]
-        var inputs = [first, second]
-        for q in weights { inputs += [q.weight, q.scales, q.biases] }
-        inputs += [logits.0.reshaped(4, 256), logits.1.reshaped(4, 256)]
-        let out = launch(inputs)
-        return out.count == 5 ? out : nil
+        let l0 = logits.0.reshaped(4, 256)
+        let l1 = logits.1.reshaped(4, 256)
+        switch plan {
+        case .fused(let launch):
+            let weights = [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp]
+            var inputs = [first, second]
+            for q in weights { inputs += [q.weight, q.scales, q.biases] }
+            inputs += [l0, l1]
+            let out = launch(inputs)
+            return out.count == 5 ? out : nil
+        case .splitSharedRoute(let sharedRoute, let routed, _):
+            let sharedWeights = [banks.gate, banks.up, banks.gateLogit]
+            var srInputs = [first, second]
+            for q in sharedWeights { srInputs += [q.weight, q.scales, q.biases] }
+            srInputs += [l0, l1]
+            let sr = sharedRoute(srInputs)
+            guard sr.count == 4 else { return nil }
+            let r = banks.routed.gateUp
+            let yr = routed([first, second, r.weight, r.scales, r.biases, sr[2]])
+            guard yr.count == 1 else { return nil }
+            return [sr[0], sr[1], yr[0], sr[2], sr[3]]
+        case .splitRouteFirst(let route, let indexed, _):
+            let rt = route([l0, l1])
+            guard rt.count == 2 else { return nil }
+            let weights = [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp]
+            var fInputs = [first, second]
+            for q in weights { fInputs += [q.weight, q.scales, q.biases] }
+            fInputs.append(rt[0])
+            let fr = indexed(fInputs)
+            guard fr.count == 3 else { return nil }
+            return [fr[0], fr[1], fr[2], rt[0], rt[1]]
+        }
     }
 
     private static func tail(
@@ -165,14 +217,26 @@ enum Qwen4ExpPairExperts {
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let layers = spread(model.layers)
         if let pair = attempt({ try expertLaunches(layers.map(\.mlp)) }) {
-            lock.withLock { selected = (.default, pair.front, pair.tail) }
+            let fusedPlan: FrontPlan = .fused(pair.front)
+            lock.withLock { selected = (.default, fusedPlan, pair.tail) }
             // Decided before the traces below are built: a trace keeps the
-            // router it was built with.
+            // router and front plan it was built with.
             let wins: Bool? =
                 routerEnabled
                 ? attempt { try routerPairWins(layers.map(\.mlp), pair.front) ? true : nil } : nil
             if wins == true { lock.withLock { routerJoint = true } }
+            let chosenFront: FrontPlan =
+                splitRouteEnabled
+                ? (attempt { try chooseSplitFront(layers.map(\.mlp), fused: pair.front, tailLaunch: pair.tail) }
+                    ?? fusedPlan)
+                : fusedPlan
+            lock.withLock { selected = (.default, chosenFront, pair.tail) }
             var same: Bool? = attempt { try replayMatches(layers) ? true : nil }
+            if same != true, !chosenFront.isIncumbent {
+                lock.withLock { selected = (.default, fusedPlan, pair.tail) }
+                for layer in layers { layer.pairedExperts.reset() }
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
             if same != true, wins == true {
                 // Back to one router launch a window, as before this choice.
                 lock.withLock { routerJoint = false }
@@ -187,13 +251,16 @@ enum Qwen4ExpPairExperts {
             if same == true { _ = attempt { try warmTraces(model.layers) ? true : nil } }
         }
         served = 0
-        let ok = lock.withLock { selected != nil }
+        let chosen = lock.withLock { selected }
+        let ok = chosen != nil
         let routerOn = ok && lock.withLock { routerJoint }
+        let frontMode = chosen?.front.label ?? "off"
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-pair-experts] load-time self-check: "
             + "\(ok ? "bit-exact" : "kept two launches"), \(String(format: "%.0f", ms)) ms\n"
             + "[qwen4-pair-router] \(routerOn ? "on" : "off")\n"
+            + "[qwen4-pair-front] \(frontMode)\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 
@@ -257,8 +324,8 @@ enum Qwen4ExpPairExperts {
                 guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
                     let lb = Qwen4ExpRouterGEMV.apply(block.gate, b),
                     let joint = Qwen4ExpRouterGEMV.applyPair(block.gate, a, b),
-                    let want = front(frontLaunch, banks, a, b, (la, lb)),
-                    let got = front(frontLaunch, banks, a, b, joint)
+                    let want = front(.fused(frontLaunch), banks, a, b, (la, lb)),
+                    let got = front(.fused(frontLaunch), banks, a, b, joint)
                 else { return false }
                 guard try Qwen4ExpExpertFront.matches([la, lb], [joint.0, joint.1]),
                     try Qwen4ExpExpertFront.matches(want, got)
@@ -287,6 +354,139 @@ enum Qwen4ExpPairExperts {
         }
     }
 
+    /// Bit-check and time split-route paired fronts (`routeFirst_R4`,
+    /// `sharedRoute_R4`, `routeFirst_R2`) against the incumbent fused front
+    /// over the complete paired block (`scores -> front -> tail`) sequentially
+    /// across the spread layers. Any bit mismatch or non-winning median keeps
+    /// the incumbent.
+    private static func chooseSplitFront(
+        _ blocks: [Qwen35SparseMoeBlock], fused: Launch, tailLaunch: Launch
+    ) throws -> FrontPlan {
+        let fusedPlan: FrontPlan = .fused(fused)
+        var candidates = [(label: String, plan: FrontPlan)]()
+        if let ri4 = Qwen4ExpExpertFront.pairedRouteIndexedLaunches(qr: 4) {
+            candidates.append(
+                ("pair front route+indexed r4 vs fused",
+                 .splitRouteFirst(route: ri4.route, indexed: ri4.indexed, qr: 4)))
+        }
+        if let sr4 = Qwen4ExpExpertFront.pairedSplitLaunches(qr: 4) {
+            candidates.append(
+                ("pair front shared+route r4 vs current",
+                 .splitSharedRoute(sharedRoute: sr4.sharedRoute, routed: sr4.routed, qr: 4)))
+        }
+        if let ri2 = Qwen4ExpExpertFront.pairedRouteIndexedLaunches(qr: 2) {
+            candidates.append(
+                ("pair front route+indexed r2 vs current",
+                 .splitRouteFirst(route: ri2.route, indexed: ri2.indexed, qr: 2)))
+        }
+        guard !candidates.isEmpty else { return fusedPlan }
+        struct ProbeCase {
+            let gate: Linear
+            let banks: ExpertBanks
+            let a: MLXArray
+            let b: MLXArray
+            let routes: [(MLXArray, MLXArray)]
+        }
+        var cases = [ProbeCase]()
+        var layerCases = [ProbeCase]()
+        for (i, block) in blocks.enumerated() {
+            guard let banks = ExpertBanks(block) else { return fusedPlan }
+            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                let key = MLXRandom.key(UInt64(0x5041_6100 + 8 * i + j))
+                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let logits = scores(block.gate, a, b) else { return fusedPlan }
+                var routes = [logits]
+                if i == 0, j == 0 { routes += syntheticLogits() }
+                let probe = ProbeCase(gate: block.gate, banks: banks, a: a, b: b, routes: routes)
+                cases.append(probe)
+                if j == 0 { layerCases.append(probe) }
+            }
+        }
+        guard !layerCases.isEmpty else { return fusedPlan }
+        var winner = fusedPlan
+        for candidate in candidates {
+            guard try planContractionMatches(candidate.plan) else { continue }
+            var exact = true
+            for probe in cases {
+                for logits in probe.routes {
+                    guard let want = front(fusedPlan, probe.banks, probe.a, probe.b, logits),
+                        let got = front(candidate.plan, probe.banks, probe.a, probe.b, logits),
+                        let wantTail = tail(tailLaunch, probe.banks, want),
+                        let gotTail = tail(tailLaunch, probe.banks, got),
+                        try Qwen4ExpExpertFront.matches(
+                            want + [wantTail.0, wantTail.1], got + [gotTail.0, gotTail.1])
+                    else {
+                        exact = false
+                        break
+                    }
+                }
+                if !exact { break }
+            }
+            guard exact else { continue }
+            let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                candidate.label, outputs: 2, timeGraphConstruction: false,
+                trials: 12, cutoff: winner.isIncumbent ? 0.985 : 0.992
+            ) { alternative, i in
+                let plan = alternative ? candidate.plan : winner
+                var outA: MLXArray?
+                var outB: MLXArray?
+                for step in 0 ..< layerCases.count {
+                    let c = layerCases[(i + step) % layerCases.count]
+                    let inA: MLXArray
+                    let inB: MLXArray
+                    if let prevA = outA, let prevB = outB {
+                        inA = c.a + (prevA - prevA)
+                        inB = c.b + (prevB - prevB)
+                    } else {
+                        inA = c.a
+                        inB = c.b
+                    }
+                    guard let logits = scores(c.gate, inA, inB),
+                        let products = front(plan, c.banks, inA, inB, logits),
+                        let y = tail(tailLaunch, c.banks, products)
+                    else { return [] }
+                    outA = y.0
+                    outB = y.1
+                }
+                guard let outA, let outB else { return [] }
+                return [outA, outB]
+            }
+            if wins { winner = candidate.plan }
+        }
+        return winner
+    }
+
+    private static func planContractionMatches(_ plan: FrontPlan) throws -> Bool {
+        try Qwen4ExpExpertFront.pairedContractionMatches { first, second, g, u, l, r, l0, l1 in
+            switch plan {
+            case .fused(let launch):
+                var inputs = [first, second]
+                for q in [g, u, l, r] { inputs += [q.weight, q.scales, q.biases] }
+                inputs += [l0, l1]
+                return launch(inputs)
+            case .splitSharedRoute(let sharedRoute, let routed, _):
+                var srInputs = [first, second]
+                for q in [g, u, l] { srInputs += [q.weight, q.scales, q.biases] }
+                srInputs += [l0, l1]
+                let sr = sharedRoute(srInputs)
+                guard sr.count == 4 else { return [] }
+                let yr = routed([first, second, r.weight, r.scales, r.biases, sr[2]])
+                guard yr.count == 1 else { return [] }
+                return [sr[0], sr[1], yr[0], sr[2], sr[3]]
+            case .splitRouteFirst(let route, let indexed, _):
+                let rt = route([l0, l1])
+                guard rt.count == 2 else { return [] }
+                var fInputs = [first, second]
+                for q in [g, u, l, r] { fInputs += [q.weight, q.scales, q.biases] }
+                fInputs.append(rt[0])
+                let fr = indexed(fInputs)
+                guard fr.count == 3 else { return [] }
+                return [fr[0], fr[1], fr[2], rt[0], rt[1]]
+            }
+        }
+    }
+
     /// Scores of eight rows: tied, and four experts shared by every row at
     /// changing ranks beside four of its own.
     private static func syntheticLogits() -> [(MLXArray, MLXArray)] {
@@ -309,7 +509,7 @@ enum Qwen4ExpPairExperts {
         _ frontLaunch: Launch, _ tailLaunch: Launch, _ banks: ExpertBanks,
         _ a: MLXArray, _ b: MLXArray, _ logits: (MLXArray, MLXArray)
     ) throws -> Bool {
-        guard let joint = front(frontLaunch, banks, a, b, logits),
+        guard let joint = front(.fused(frontLaunch), banks, a, b, logits),
             let combined = tail(tailLaunch, banks, joint)
         else { return false }
         var fronts = [Qwen4ExpExpertFront.Output]()
