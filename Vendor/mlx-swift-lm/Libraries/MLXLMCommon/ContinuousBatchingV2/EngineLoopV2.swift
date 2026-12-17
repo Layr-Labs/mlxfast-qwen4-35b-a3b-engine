@@ -3225,8 +3225,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         markStepStarted()
         // The step's host work joins the engine work interval (scheduling only).
         let workInterval = CBv2EngineWorkInterval.shared
-        workInterval?.enterStep()
-        defer { workInterval?.exitStep() }
+        let enteredWorkInterval = workInterval?.enterStep() ?? false
+        defer { workInterval?.exitStep(entered: enteredWorkInterval) }
         // Instruments-only step interval: both ends gated on `isEnabled`, so
         // an unattached process pays one static bool read per step.
         let signposter = Self.signposter

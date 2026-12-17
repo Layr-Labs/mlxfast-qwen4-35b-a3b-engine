@@ -112,6 +112,7 @@ enum Qwen4ExpHCPrefillNax {
         let inject: Bool
         let tokens: Int
         let staged: Bool
+        var late = false
     }
 
     private static let launchLock = NSLock()
@@ -124,6 +125,75 @@ enum Qwen4ExpHCPrefillNax {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
     nonisolated(unsafe) private static var stagedVerified = false
+
+    /// LATE: the plain up-tail kernel with its normed-stream loads moved from
+    /// before the up projection to after it. The same loads, products and sums;
+    /// fewer registers live through the projection. M5 Max bench, 512 tokens:
+    /// 58.5 -> 48.3 us. Checked at load against the plain kernel whatever the
+    /// switch says. `DARKBLOOM_QWEN4_HC_UP_TAIL_LATE` -> `lateEnabled`, read per call.
+    nonisolated(unsafe) static var lateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TAIL_LATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var lateVerified = false
+
+    static func preCheckLate(_ mixer: Qwen4ExpGatedResidual?) {
+        guard lateKernel != nil, Qwen4ExpHCFused.isPrefillEnabled(), let mixer,
+            mixer.useCombine
+        else { return }
+        var lines = [String]()
+        let ok = (try? withError { error -> Bool in
+            for (i, tokens) in [512, 500, 64].enumerated() {
+                guard
+                    let up = bank(
+                        mixer.inputMixWeightUp, tokens: tokens, rows: mixer.hcLowrank,
+                        hidden: mixer.hiddenSize, hcCount: mixer.hcCount)
+                else {
+                    lines.append("\(tokens): no bank")
+                    return false
+                }
+                func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed))
+                        .asType(.bfloat16)
+                }
+                let act = sample(mixer.hcLowrank, UInt64(8500 + 3 * i))
+                let normed = sample(mixer.hcCount * mixer.hiddenSize, UInt64(8501 + 3 * i))
+                let raw = sample(mixer.hcCount, UInt64(8502 + 3 * i))
+                for inject in [true, false] {
+                    func run(_ late: Bool) -> [MLXArray] {
+                        upTailOutputs(
+                            act, up: up, normed: normed, injectRaw: inject ? raw : nil,
+                            hidden: mixer.hiddenSize, staged: false, late: late)
+                    }
+                    let ref = run(false)
+                    let got = run(true)
+                    try error.check()
+                    guard ref.count == 2, got.count == 2 else { return false }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(ref, got)
+                    let outputs = inject ? 2 : 1
+                    for (a, b) in zip(ref.prefix(outputs), got.prefix(outputs)) {
+                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                            arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                                .item(Bool.self)
+                        else {
+                            lines.append("\(tokens) inject=\(inject): DIFFERENT")
+                            return false
+                        }
+                    }
+                    lines.append("\(tokens) inject=\(inject): same")
+                }
+            }
+            return true
+        }) ?? false
+        launchLock.withLock { lateVerified = ok }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-hc-up-tail-late] load-time check against the plain kernel: "
+                    + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
+                    + "; switch \(lateEnabled ? "on" : "off")\n").utf8))
+    }
 
     /// One kernel specialization for full 64-row decoder tiles. Compare both
     /// outputs of eight tiles against the original NAX mixer on a real up bank.
@@ -186,7 +256,7 @@ enum Qwen4ExpHCPrefillNax {
 
     private static func upTailOutputs(
         _ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int,
-        staged probe: Bool? = nil
+        staged probe: Bool? = nil, late lateProbe: Bool? = nil
     ) -> [MLXArray] {
         let tokens = act.dim(1)
         let rows = act.dim(2)
@@ -197,11 +267,13 @@ enum Qwen4ExpHCPrefillNax {
             && up.biases?.shape == up.scales.shape
         let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
             let staged = probe ?? (eligible && stagedVerified)
+            let late = !staged && lateKernel != nil
+                && (lateProbe ?? (lateEnabled && lateVerified))
             let key = LaunchKey(
                 dtype: act.dtype, bits: up.bits, rows: rows, hidden: hidden,
-                inject: hasInject, tokens: tokens, staged: staged)
+                inject: hasInject, tokens: tokens, staged: staged, late: late)
             if let cached = launchCache[key] { return cached }
-            let built = (staged ? stagedKernel : kernel).prepare(
+            let built = (staged ? stagedKernel : (late ? lateKernel! : kernel)).prepare(
                 template: [
                     ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden),
                     ("INJECT", hasInject),
@@ -231,6 +303,29 @@ enum Qwen4ExpHCPrefillNax {
         // keep its trailing newline.
         header: header,
         ensureRowContiguous: true)
+
+    // The plain kernel's text with the normed-stream loads after the up
+    // projection; nil if the text no longer has the expected blocks.
+    private static let lateKernel: MLXFast.MLXFastKernel? = {
+        let loads = "        vec<T, 4> xq[2][2][2];"
+        let gemm = "        hcn_acc C[2][2]"
+        let tail = "        // qwen4_hc_tail per element"
+        guard source.components(separatedBy: loads).count == 2,
+            source.components(separatedBy: gemm).count == 2,
+            source.components(separatedBy: tail).count == 2,
+            let a = source.range(of: loads), let b = source.range(of: gemm),
+            let c = source.range(of: tail), a.lowerBound < b.lowerBound,
+            b.lowerBound < c.lowerBound
+        else { return nil }
+        let late =
+            String(source[..<a.lowerBound]) + String(source[b.lowerBound ..< c.lowerBound])
+            + String(source[a.lowerBound ..< b.lowerBound]) + String(source[c.lowerBound...])
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_up_tail_nax_late",
+            inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+            outputNames: ["mixed", "inj"],
+            source: late, header: header, ensureRowContiguous: true)
+    }()
 
     private static let stagedKernel = MLXFast.metalKernel(
         name: "qwen4_hc_up_tail_nax_staged",
