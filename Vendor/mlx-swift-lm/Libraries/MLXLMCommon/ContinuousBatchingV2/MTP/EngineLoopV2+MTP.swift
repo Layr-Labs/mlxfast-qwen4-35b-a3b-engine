@@ -158,9 +158,6 @@ extension EngineLoopV2 {
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)
             }
             step.nativeRootIDs = nativeShutdownState?.rootIDs(since: nativeMark) ?? []
-            if graph.verify == nil {
-                pendingMTPCopyPrefix = nil
-            }
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
             // host reads the acceptance back. The head state owns its arrays.
@@ -203,73 +200,6 @@ extension EngineLoopV2 {
                 if CBv2StepProfiler.enabled {
                     CBv2StepProfiler.record(
                         "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
-                }
-            }
-            // Speculatively pre-run target leading recurrent layers (0..1,
-            // including layer 1's resident PLE recurrent state) of the
-            // predicted next long-match copy window while the host reads
-            // acceptance back and plans. Writes zero paged KV; on any mismatch
-            // the next round discards it cleanly with zero rollback.
-            if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
-                verify.constraintLogits == nil, verify.logprobs == nil,
-                verify.diagnostics.isEmpty,
-                CBv2DeferredHostFill.current == nil,
-                mtp.config.acceptance == .exact,
-                mtp.config.verificationMode != .serialTarget,
-                logitDiagnostic == nil,
-                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
-                targetProvider.cbv2MTPCopyPrefixEnabled,
-                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
-                let assistantState = verify.rows[0].assistantState,
-                let record = scheduler.record(for: verify.rows[0].id),
-                record.generatedTokenCount + 1 + verify.k < record.request.maxTokens,
-                record.request.tokenConstraint == nil,
-                record.request.multimodal == nil,
-                record.request.positionState == nil,
-                record.request.sampling.temperature == 0,
-                record.request.sampling.topLogprobs == 0,
-                record.request.sampling.logitBias.isEmpty,
-                !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
-                let nextTokens = predictor.predictNextCopyVerifyWindow(
-                    requestState: assistantState, depth: verify.k),
-                nextTokens.count == 1 + verify.k,
-                !record.request.stopTokens.contains(nextTokens[0]),
-                let kvState = kvStates[verify.rows[0].id],
-                let recurrentState = recurrentStates[verify.rows[0].id],
-                let stateIndices = Optional(targetProvider.cbv2MTPCopyPrefixStateIndices),
-                !stateIndices.isEmpty,
-                let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
-                    layerIndices: stateIndices)
-            {
-                let expectedPosition = Self.positionOffset(kvState)
-                if let prefix = targetProvider.cbv2BuildMTPCopyVerifyPrefix(
-                    requestID: verify.rows[0].id,
-                    tokens: nextTokens,
-                    expectedPosition: expectedPosition,
-                    detachedEvaluation: detachedEvaluation,
-                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments)
-                {
-                    if (try? requireNativeWork()) != nil {
-                        if let handle = retainNativeWork(
-                            prefix.evaluationRoots, owners: [prefix])
-                        {
-                            step.nativeRootIDs.append(handle)
-                        }
-                        var submitted = false
-                        do {
-                            try withError { fault in
-                                asyncEval(prefix.evaluationRoots)
-                                try fault.check()
-                            }
-                            submitted = true
-                        } catch {
-                            submitted = false
-                        }
-                        if submitted {
-                            _ = try? nativeWorkSubmitted()
-                            pendingMTPCopyPrefix = prefix
-                        }
-                    }
                 }
             }
             shapes?.attach()

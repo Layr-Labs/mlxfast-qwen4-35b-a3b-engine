@@ -72,20 +72,6 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         return launch.run(x, bank.payload).first
     }
 
-    /// Packed 6-bit payload ready for read-only SLC warming on verify windows
-    /// (`rows` in `2...4`), or nil when packed head is inactive for this head.
-    func warmablePayload(for linear: Linear?, rows: Int) -> MLXArray? {
-        guard let head = linear as? QuantizedLinear,
-            head.bits == 6, head.groupSize == 64, head.globalScale == nil,
-            let biases = head.biases,
-            let bank = lock.withLock({ checked }),
-            bank.launches[rows] != nil,
-            bank.stream == .default,
-            Self.identities([head.weight, head.scales, biases]) == bank.identities
-        else { return nil }
-        return bank.payload
-    }
-
     /// Compare every unmasked logit with the promoted target projection.
     /// Only publish successful widths, and never evaluate while holding the lock.
     func prepare(_ linear: Linear) {

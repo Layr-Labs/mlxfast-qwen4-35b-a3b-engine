@@ -645,34 +645,6 @@ public final class CBv2RecurrentRequestState {
         pending.removeLast()
     }
 
-    /// Create a detached evaluation over `layerIndices` seeded with the exact
-    /// full-acceptance post-verify recurrent states (`finalConv`, `finalSSM`)
-    /// staged in the newest pending prefix-replay generation. The returned
-    /// evaluation does NOT hold `bindingOpen` and its `deinit` never calls
-    /// `abandonBinding()`, so discarding it on a speculative prefix miss has
-    /// zero side effects on `self`.
-    package func makeDetachedFullAcceptPrefixEvaluation(
-        layerIndices: [Int]
-    ) -> CBv2RecurrentStateEvaluation? {
-        guard !isReleased, !layerIndices.isEmpty,
-            let newest = pending.last,
-            let replays = newest.prefixReplay
-        else { return nil }
-        var input: [Int: CBv2RecurrentLayerState] = [:]
-        input.reserveCapacity(layerIndices.count)
-        for index in layerIndices {
-            guard requiredLayers.contains(index),
-                let stage = replays[index],
-                let finalConv = stage.finalState.conv,
-                let finalSSM = stage.finalState.ssm
-            else { return nil }
-            input[index] = CBv2RecurrentLayerState(conv: finalConv, ssm: finalSSM)
-        }
-        return CBv2RecurrentStateEvaluation(
-            detachedInput: input,
-            requiredLayers: Set(layerIndices))
-    }
-
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         let layer = pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]
@@ -706,7 +678,7 @@ public final class CBv2RecurrentRequestState {
 /// then calls `evaluate()` before submitting the arrays to MLX and later
 /// chooses exactly one of `commit()` or `rollback()` at finalization.
 public final class CBv2RecurrentStateEvaluation {
-    private weak var owner: CBv2RecurrentRequestState?
+    private unowned let owner: CBv2RecurrentRequestState
     private let generation: UInt64
     private var input: [Int: CBv2RecurrentLayerState]
     private let requiredLayers: Set<Int>
@@ -716,7 +688,6 @@ public final class CBv2RecurrentStateEvaluation {
     private var stagedPrefixReplay: [Int: CBv2RecurrentPrefixReplayStage] = [:]
     private var evaluated = false
     private var finalized = false
-    private let isDetached: Bool
 
     /// True when this transaction staged per-position captured stacks
     /// (MTP capture-verify) and must be finalized via
@@ -735,93 +706,10 @@ public final class CBv2RecurrentStateEvaluation {
         self.input = input
         self.requiredLayers = requiredLayers
         self.sortedLayerIndices = sortedLayerIndices
-        self.isDetached = false
-    }
-
-    fileprivate init(
-        detachedInput: [Int: CBv2RecurrentLayerState],
-        requiredLayers: Set<Int>
-    ) {
-        self.owner = nil
-        self.generation = 0
-        self.input = detachedInput
-        self.requiredLayers = requiredLayers
-        self.sortedLayerIndices = nil
-        self.isDetached = true
     }
 
     deinit {
-        if !isDetached && !evaluated { owner?.abandonBinding() }
-    }
-
-    /// Collect the exact arrays that must be asynchronously evaluated for a
-    /// detached speculative prefix over `layerIndices`. Returns `nil` unless
-    /// every layer in `layerIndices` staged a compact prefix replay.
-    package func detachedStagedEvaluationRoots(for layerIndices: [Int]) -> [MLXArray]? {
-        guard isDetached, !layerIndices.isEmpty else { return nil }
-        var roots: [MLXArray] = []
-        roots.reserveCapacity(layerIndices.count * 5)
-        for index in layerIndices {
-            guard let stage = stagedPrefixReplay[index] else { return nil }
-            if let finalConv = stage.finalState.conv { roots.append(finalConv) }
-            if let finalSSM = stage.finalState.ssm { roots.append(finalSSM) }
-            roots.append(contentsOf: stage.evaluationRoots)
-        }
-        return roots
-    }
-
-    /// Strict object-identity check confirming that every layer in
-    /// `layerIndices` sees the exact same input `conv` and `ssm` `MLXArray`
-    /// instances (`===`) as `detached` (and neither carries a `PendingReplay`),
-    /// proving round N committed full acceptance on the exact states that
-    /// `detached` computed from.
-    package func matchesInputIdentity(
-        with detached: CBv2RecurrentStateEvaluation,
-        layerIndices: [Int]
-    ) -> Bool {
-        guard !isDetached, detached.isDetached, !evaluated, !layerIndices.isEmpty else {
-            return false
-        }
-        for index in layerIndices {
-            guard let ours = input[index], let theirs = detached.input[index] else {
-                return false
-            }
-            guard ours.pendingReplay == nil, theirs.pendingReplay == nil else { return false }
-            guard let oc = ours.conv, let tc = theirs.conv, oc === tc,
-                let os = ours.ssm, let ts = theirs.ssm, os === ts
-            else { return false }
-        }
-        return true
-    }
-
-    /// Adopt pre-staged prefix-replay entries from `detached` into `self` for
-    /// `layerIndices`. All checks run up front so a failure mutates nothing.
-    package func adoptPrefixReplayStages(
-        from detached: CBv2RecurrentStateEvaluation,
-        layerIndices: [Int]
-    ) -> Bool {
-        guard !isDetached, detached.isDetached, !evaluated,
-            staged.isEmpty, stagedCapturedPositions == nil,
-            !layerIndices.isEmpty
-        else { return false }
-        var stages: [(Int, CBv2RecurrentPrefixReplayStage)] = []
-        stages.reserveCapacity(layerIndices.count)
-        var expectedPositions: Int?
-        for index in layerIndices {
-            guard requiredLayers.contains(index),
-                stagedPrefixReplay[index] == nil,
-                let stage = detached.stagedPrefixReplay[index]
-            else { return false }
-            if let existing = expectedPositions, existing != stage.positions {
-                return false
-            }
-            expectedPositions = stage.positions
-            stages.append((index, stage))
-        }
-        for (index, stage) in stages {
-            stagedPrefixReplay[index] = stage
-        }
-        return true
+        if !evaluated { owner.abandonBinding() }
     }
 
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
@@ -929,10 +817,6 @@ public final class CBv2RecurrentStateEvaluation {
 
     @discardableResult
     public func evaluate() throws -> [MLXArray] {
-        guard !isDetached, let owner else {
-            throw CBv2RecurrentStateError.lifecycleViolation(
-                "detached recurrent evaluation cannot be evaluated via request transaction")
-        }
         let replayMode = !stagedPrefixReplay.isEmpty
         if let ordered = sortedLayerIndices {
             guard !evaluated,
@@ -993,7 +877,7 @@ public final class CBv2RecurrentStateEvaluation {
     }
 
     public func commit() throws {
-        guard !isDetached, let owner, evaluated, !finalized, stagedCapturedPositions == nil,
+        guard evaluated, !finalized, stagedCapturedPositions == nil,
             stagedPrefixReplay.isEmpty
         else {
             throw CBv2RecurrentStateError.lifecycleViolation("invalid recurrent commit")
@@ -1008,7 +892,7 @@ public final class CBv2RecurrentStateEvaluation {
     /// `keepPositions` consumed window tokens (1-based; the accepted prefix
     /// length including the seed column).
     public func commit(keepPositions: Int) throws {
-        guard !isDetached, let owner, evaluated, !finalized,
+        guard evaluated, !finalized,
             stagedCapturedPositions != nil || !stagedPrefixReplay.isEmpty
         else {
             throw CBv2RecurrentStateError.lifecycleViolation(
@@ -1025,7 +909,7 @@ public final class CBv2RecurrentStateEvaluation {
     }
 
     public func rollback() throws {
-        guard !isDetached, let owner, evaluated, !finalized else {
+        guard evaluated, !finalized else {
             throw CBv2RecurrentStateError.lifecycleViolation("invalid recurrent rollback")
         }
         try owner.rollback(generation: generation)

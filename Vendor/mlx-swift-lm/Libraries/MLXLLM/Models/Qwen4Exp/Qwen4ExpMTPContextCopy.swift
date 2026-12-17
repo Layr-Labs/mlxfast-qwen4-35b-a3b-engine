@@ -163,56 +163,6 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[first ..< last].map(Int.init)
     }
 
-    /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
-    /// `1 + depth`) when the newest committed tokens have a high-confidence
-    /// long match (`>= minimumMatch`, default `enterMatch = 12`), proposals are
-    /// neither paused nor recovering from a recent long-copy miss, the current
-    /// round's `depth` drafts match `tokens[bestEnd+1 ..< bestEnd+1+depth]`,
-    /// and the matched source stretch extends through the entire next window.
-    /// Pure: reads only the already-committed host token index.
-    func predictNextLongCopyWindow(
-        currentDrafts: [Int],
-        depth: Int,
-        minimumMatch: Int = Qwen4ExpMTPContextCopy.enterMatch
-    ) -> [Int]? {
-        guard quiet == 0, misses == 0, depth >= Self.minimumCopy,
-            currentDrafts.count >= depth,
-            tokens.count > minimumMatch
-        else { return nil }
-        let tail = tokens.count - 1
-        guard tail >= 2,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
-        var bestEnd = -1
-        var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var length = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
-            }
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
-            }
-        }
-        guard bestLength >= minimumMatch else { return nil }
-        let currentFirst = bestEnd + 1
-        let nextFirst = currentFirst + depth
-        let nextLast = nextFirst + 1 + depth
-        guard nextLast <= tokens.count else { return nil }
-        for i in 0 ..< depth {
-            if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
-        }
-        return tokens[nextFirst ..< nextLast].map(Int.init)
-    }
-
     /// A proposal was skipped because proposals are paused.
     func notePausedProposal() {
         if quiet > 0 { quiet -= 1 }
