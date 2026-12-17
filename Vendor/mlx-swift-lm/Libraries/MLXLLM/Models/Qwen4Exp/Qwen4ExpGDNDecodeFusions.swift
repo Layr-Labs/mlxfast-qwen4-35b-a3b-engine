@@ -254,6 +254,82 @@ enum Qwen4ExpGDNGatedNorm {
         _ = ResidualRMSNorm.Constants.shared.epsilon(eps)
     }
 
+    /// Prompt windows (more than 16 positions, one request): the same
+    /// per-row arithmetic in one launch, the gate read through its strides
+    /// (the input projection's view), no copy. The first window of a process
+    /// is compared bit for bit with `rmsNorm` + `gatedNormFinish`; a mismatch
+    /// keeps the two launches. Kill: DARKBLOOM_QWEN4_GDN_PREFILL_FUSED_NORM=0.
+    static let prefillEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FUSED_NORM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private static let prefillLock = NSLock()
+    nonisolated(unsafe) private static var prefillVerdict: Bool?
+
+    static func applyPrefill(
+        out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float,
+        stock: () -> MLXArray
+    ) -> MLXArray? {
+        guard prefillEnabled, isEnabled, prefillLock.withLock({ prefillVerdict }) != false,
+            Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            out.ndim == 4, out.dim(0) == 1, out.dim(1) > 16, out.dim(-1) == 128,
+            out.dtype == .bfloat16, gate.shape == out.shape, gate.dtype == .bfloat16,
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
+        else { return nil }
+        let rows = out.size / 128
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        let got = prefillKernel(
+            [out, gate, weight, epsilon],
+            template: [("T", out.dtype), ("HEADS", out.dim(2))],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+        if prefillLock.withLock({ prefillVerdict }) == true { return got }
+        let want = stock()
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(got, want)
+        let same =
+            got.shape == want.shape && got.dtype == want.dtype
+            && notEqual(got.view(dtype: .uint16), want.view(dtype: .uint16)).asType(.int32)
+                .sum().item(Int.self) == 0
+        prefillLock.withLock { prefillVerdict = same }
+        FileHandle.standardError.write(
+            Data(("[qwen4-gdn-prefill-norm] self-check " + (same ? "ok" : "MISMATCH; off") + "\n").utf8))
+        return want
+    }
+
+    private static let prefillKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_gated_rms_norm_prefill", inputNames: ["x", "gate", "w", "eps"],
+        outputNames: ["y"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint t = row / uint(HEADS);
+            const uint h = row % uint(HEADS);
+            const device T* xr = x + size_t(row) * D + lane * N_READS;
+            const device T* gr = gate + size_t(t) * gate_strides[1] + size_t(h) * gate_strides[2];
+            device T* yr = y + size_t(row) * D + lane * N_READS;
+            float thread_x[N_READS];
+            float acc = 0;
+            for (int i = 0; i < N_READS; i++) {
+              thread_x[i] = xr[i];
+              acc += thread_x[i] * thread_x[i];
+            }
+            acc = simd_sum(acc);
+            acc = simd_sum(lane == 0 ? acc : 0.0f);
+            const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+            for (int i = 0; i < N_READS; i++) {
+              const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
+              const float g = Qwen4NormSigmoid()(
+                  static_cast<float>(gr[size_t(lane * N_READS + i) * gate_strides[3]]));
+              yr[i] = static_cast<T>(g * static_cast<float>(normed));
+            }
+            """,
+        header: header, ensureRowContiguous: false)
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
         outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)

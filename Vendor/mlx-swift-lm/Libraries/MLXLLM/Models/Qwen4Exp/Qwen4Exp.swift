@@ -3408,6 +3408,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpPromptTailHead.prepare(lmHead)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -3433,6 +3434,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+        Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
@@ -3869,7 +3871,8 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             Qwen4ExpStageRepeat.spec == nil
         {
             logits = maskReserved(
-                Qwen4ExpPromptTailHead.logits(hidden, head: unmaskedHeadLogits))
+                Qwen4ExpPromptTailHead.logits(
+                    hidden, linear: lmHead as? QuantizedLinear, head: unmaskedHeadLogits))
         } else {
             logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
         }
