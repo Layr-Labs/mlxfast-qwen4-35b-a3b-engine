@@ -902,6 +902,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// A paired next window was dropped or could not be built in this
         /// request: no further pairing, the ordinary early start resumes.
         var copyPairDropped = false
+        /// Paired windows dropped so far in this request; each one raises
+        /// the streak needed to pair again (`copyPairNeededStreak`).
+        var copyPairDrops = 0
         /// The early start was left out for a paired round that has not
         /// been seen to launch yet (`copyPairExpectedNext`).
         var copyPairAwaited = false
@@ -1073,6 +1076,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             copyPrefixMissCooldown = 0
             copyPairStreak = 0
             copyPairDropped = false
+            copyPairDrops = 0
             copyPairAwaited = false
             roundLogTokens.removeAll(keepingCapacity: false)
             draftListIDs.removeAll(keepingCapacity: false)
@@ -3689,6 +3693,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     /// other parity than ungated pairing (`s, s + 2, ...`).
     static let copyPairMinimumStreak = 3
 
+    /// After a dropped paired window the request pairs again only after
+    /// this many fully accepted full-depth long copies in a row, and never
+    /// after `copyPairMaximumDrops` drops (the early start then stays).
+    static let copyPairRearmStreak = 6
+    static let copyPairMaximumDrops = 3
+
+    /// Streak this request needs before a round may pair; nil once pairing
+    /// has ended for the request.
+    fileprivate static func copyPairNeededStreak(_ state: RequestState) -> Int? {
+        guard state.copyPairDropped else { return copyPairMinimumStreak }
+        guard state.copyPairDrops < copyPairMaximumDrops else { return nil }
+        return copyPairRearmStreak
+    }
+
     /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_DEFER=1/true/yes/on`: `27e16b69`'s head
     /// that leaves paired copy rounds in its backlog. Unset: off, the head
     /// folds every copied round ahead as the record's does. Read once.
@@ -3703,7 +3721,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     /// newest finalized round, and no pair dropped so far.
     fileprivate static func copyPairActive(_ state: RequestState) -> Bool {
         guard copyPairGate else { return true }
-        return !state.copyPairDropped && state.copyPairStreak >= copyPairMinimumStreak
+        guard let needed: Int = copyPairNeededStreak(state) else { return false }
+        return state.copyPairStreak >= needed
     }
 
     package func copyPairAllowed(requestState: any CBv2MTPRequestState) -> Bool {
@@ -3723,9 +3742,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         else { return false }
         // Ungated pairing starts in the first predicted round by itself.
         guard Self.copyPairGate else { return false }
-        let expected: Bool =
-            !state.copyPairDropped
-            && state.copyPairStreak + 1 >= Self.copyPairMinimumStreak
+        let needed: Int? = Self.copyPairNeededStreak(state)
+        let expected: Bool = needed.map { state.copyPairStreak + 1 >= $0 } ?? false
         guard expected else {
             state.copyPairAwaited = false
             return false
@@ -3733,6 +3751,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         if state.copyPairAwaited {
             state.copyPairAwaited = false
             state.copyPairDropped = true
+            state.copyPairDrops += 1
             state.copyPairStreak = 0
             return false
         }
@@ -3744,6 +3763,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
         guard Self.copyPairGate else { return }
         state.copyPairDropped = true
+        state.copyPairDrops += 1
         state.copyPairStreak = 0
         state.copyPairAwaited = false
     }
