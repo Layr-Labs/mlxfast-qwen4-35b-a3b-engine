@@ -3203,7 +3203,8 @@ final class Qwen4ExpTextModelInner: Module {
         inputIds: MLXArray? = nil,
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray? = nil
     ) -> Qwen4ExpSpeculativeVerifyPrefix? {
         let layerIndices = copyPrefixLayerIndices()
         let stateIndices = copyPrefixStateIndices()
@@ -3238,6 +3239,15 @@ final class Qwen4ExpTextModelInner: Module {
         let residual = SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
             var current = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(resolvedInputIds))
             for layerIndex in layerIndices {
+                if layerIndex == 2, Qwen4ExpCopyPrefix.holdsLayer2, let after {
+                    let hold = { (x: MLXArray) in Qwen4ExpCopyPrefix.hold(x, after: after) }
+                    switch current {
+                    case .hidden(let h): current = .hidden(hold(h))
+                    case .pending(let branch, let hyper, let injection):
+                        current = .pending(
+                            branch: hold(branch), hyper: hold(hyper), injection: hold(injection))
+                    }
+                }
                 current = layers[layerIndex].cbv2ForwardDeferred(
                     current,
                     inputIds: resolvedInputIds,
@@ -4560,6 +4570,32 @@ enum Qwen4ExpCopyPrefix {
         return 2
     }()
 
+    /// `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_HOLD=2`: with three layers, 0 and 1
+    /// run beside the pass in flight and only layer 2 waits for its end.
+    static let holdsLayer2: Bool = layerCount == 3
+        && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_HOLD"] == "2"
+
+    private static let holdKernel = MLXFast.metalKernel(
+        name: "qwen4_copy_prefix_hold", inputNames: ["x", "after"], outputNames: ["y"],
+        source: "y[thread_position_in_grid.x] = x[thread_position_in_grid.x];",
+        ensureRowContiguous: true)
+
+    /// The same bits as `x`, available only once `after` has been computed.
+    static func hold(_ x: MLXArray, after: MLXArray) -> MLXArray {
+        guard x.dtype == .bfloat16 else { return x }
+        let held = holdKernel(
+            [x.view(dtype: .uint16), after], grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [x.shape], outputDTypes: [.uint16])
+        return held[0].view(dtype: .bfloat16)
+    }
+
+    /// Start behind the verify pass in flight, not beside it.
+    static let afterVerify: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_AFTER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static let logEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4682,7 +4718,8 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         guard Qwen4ExpCopyPrefix.enabledByEnvironment,
             configuration.modelType.hasPrefix("qwen4_moe"),
@@ -4695,7 +4732,14 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
             guard let id = Int32(exactly: token), id >= 0 else { return nil }
             tokenIDs.append(id)
         }
-        let inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        var inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        // Without a data dependency the GPU runs these layers beside the middle
+        // of the verify pass in flight, and still idles while the host reads
+        // that pass back. Adding zero times its last output keeps the ids and
+        // makes the layers start when that pass ends, inside the idle time.
+        if Qwen4ExpCopyPrefix.afterVerify, !Qwen4ExpCopyPrefix.holdsLayer2, let after {
+            inputIds = inputIds + after.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+        }
         return hcWindow.withWindow(inputIds) {
             verifyTile8.withWindow(inputIds) {
                 model.buildSpeculativeCopyVerifyPrefix(
@@ -4704,7 +4748,7 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
                     inputIds: inputIds,
                     expectedPosition: expectedPosition,
                     detachedEvaluation: detachedEvaluation,
-                    sortMinimumAssignments: sortMinimumAssignments)
+                    sortMinimumAssignments: sortMinimumAssignments, after: after)
             }
         }
     }
@@ -4724,14 +4768,15 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         languageModel.cbv2BuildMTPCopyVerifyPrefix(
             requestID: requestID,
             tokens: tokens,
             expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
-            sortMinimumAssignments: sortMinimumAssignments)
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }
 

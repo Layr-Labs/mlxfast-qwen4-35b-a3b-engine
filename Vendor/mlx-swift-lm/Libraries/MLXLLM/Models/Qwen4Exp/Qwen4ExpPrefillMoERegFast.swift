@@ -35,6 +35,8 @@ enum Qwen4ExpPrefillMoERegFast {
         "DARKBLOOM_QWEN4_PFMOE_REG_FAST_TILE_MAJOR")
     nonisolated(unsafe) private static var tileMajorVerified = false
     static let tileRows = 32
+    /// `DARKBLOOM_QWEN4_PFMOE_SPLIT_ROWS` (default on), read at first use.
+    private static let splitRows = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_SPLIT_ROWS")
 
     private static func log(_ message: String) {
         FileHandle.standardError.write(Data("[qwen4-pfmoe-reg-fast] \(message)\n".utf8))
@@ -55,8 +57,20 @@ enum Qwen4ExpPrefillMoERegFast {
             && Qwen4ExpPrefillMoENax.registersServe(rows: tokens * 8)
     }
 
+    /// Launches walk eight tiles per column block, ahead of the tile-major
+    /// order; off, the tile-major order serves (or 32 tiles without it).
+    /// `DARKBLOOM_QWEN4_PFMOE_GRID8` (default on), read at first use.
+    private static let gridX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GRID8") ? 8 : 32
+    /// `DARKBLOOM_QWEN4_PFMOE_EARLY_X` (default on), read at first use.
+    private static let earlyX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_EARLY_X")
+
+    private static let kernel = makeKernel(earlyX: false)
+    /// The down projection's kernel: both halves of a step's activations are
+    /// loaded before its weights are unpacked. nil: use `kernel`.
+    private static let downKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
+
     // The record's register kernel text with kBM 32 and the weight prefetch.
-    private static let kernel: MLXFast.MLXFastKernel? = {
+    private static func makeKernel(earlyX: Bool) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
         let edits = [
@@ -93,10 +107,85 @@ enum Qwen4ExpPrefillMoERegFast {
             }
             header = header.replacingOccurrences(of: old, with: new)
         }
+        // Optional third change: a tile's 16-row fragment count picks one of
+        // two K loops up front instead of being tested inside every step. The
+        // same MMA chain runs; a text mismatch keeps the kernel above.
+        if splitRows {
+            let split = [
+                (
+                    "auto k_step = [&](const threadgroup T* wb, const int kb) {",
+                    """
+                    auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
+                        constexpr short kF = decltype(frags)::value;
+                    """
+                ),
+                (
+                    "for (short i = 0; i < kTM; i++) {\n        if (i < m_frags) {",
+                    "for (short i = 0; i < kF; i++) {\n        if (kF > 1 || i < m_frags) {"
+                ),
+                (
+                    "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);",
+                    """
+                      if (m_frags <= 1) {
+                        for (int kb = 0; kb < K_it; kb++) {
+                          k_step(Ws, kb, metal::integral_constant<short, 1>{});
+                        }
+                      } else for (int kb = 0; kb < K_it; kb++) {
+                        k_step(Ws, kb, metal::integral_constant<short, kTM>{});
+                    """
+                ),
+            ]
+            if split.allSatisfy({ header.components(separatedBy: $0.0).count == 2 }) {
+                for (old, new) in split {
+                    header = header.replacingOccurrences(of: old, with: new)
+                }
+            } else {
+                log("split: kernel text changed, pattern not found once: off")
+                if earlyX { return nil }
+            }
+            if earlyX {
+                let a = "          NAXTile<T, 1, 2> Atile;"
+                let b = "          STEEL_PRAGMA_UNROLL\n          for (short kk = 0; kk < 2; kk++) {\n            BaseNAXFrag::mma("
+                let c = "    float4 scale, bias;\n"
+                guard [a, b, c].allSatisfy({ header.components(separatedBy: $0).count == 2 }),
+                    let from = header.range(of: a), let to = header.range(of: b),
+                    from.lowerBound < to.lowerBound
+                else {
+                    log("early activations: kernel text changed: off")
+                    return nil
+                }
+                header.replaceSubrange(
+                    from.lowerBound ..< to.lowerBound,
+                    with: "          thread NAXTile<T, 1, 2>& Atile = Aall[kk1 / kSK][i];\n")
+                header = header.replacingOccurrences(of: c, with: earlyLoads + c)
+            }
+        }
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf", source: Qwen4ExpPrefillMoENax.source,
-            header: header)
-    }()
+            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : ""),
+            source: Qwen4ExpPrefillMoENax.source, header: header)
+    }
+
+    private static let earlyLoads = """
+            NAXTile<T, 1, 2> Aall[kBK / kSK][kF];
+            STEEL_PRAGMA_UNROLL
+            for (short q = 0; q < kBK / kSK; q++) {
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < kF; i++) {
+                STEEL_PRAGMA_UNROLL
+                for (short h = 0; h < 2; h++) {
+                  const device T* xp = x + x_off[i][h] + kb * kBK + q * kSK;
+                  const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+                  const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; c++) {
+                    Aall[q][i].frag_at(0, 0)[h * 4 + c] = a0[c];
+                    Aall[q][i].frag_at(0, 1)[h * 4 + c] = a1[c];
+                  }
+                }
+              }
+            }
+
+        """
 
     static func supports(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
@@ -121,13 +210,14 @@ enum Qwen4ExpPrefillMoERegFast {
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
-        let byTile = major ?? (tileMajor && tileMajorVerified)
-        let gx = byTile ? 0 : 32
+        let byTile = major ?? (tileMajor && tileMajorVerified && gridX == 32)
+        let gx = byTile ? 0 : gridX
         let grid =
             byTile
             ? (n / 64 * 32, sorted.maxTiles * 2, 1)
             : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
-        return kernel!(
+        let project = swiGLU ? kernel! : downKernel ?? kernel!
+        return project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
                 MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,

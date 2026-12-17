@@ -1252,7 +1252,8 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
