@@ -618,3 +618,25 @@ extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
         (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false
     }
 }
+
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
+    package var cbv2MTPCopyPrefixEnabled: Bool {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPCopyPrefixEnabled ?? false
+    }
+
+    package func cbv2BuildMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        guard let provider = model as? any CBv2MTPCopyPrefixTargetProviding else { return nil }
+        return provider.cbv2BuildMTPCopyVerifyPrefix(
+            requestID: requestID,
+            tokens: tokens,
+            expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments)
+    }
+}

@@ -38,7 +38,9 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
-        packedTokens: MLXArray? = nil
+        packedTokens: MLXArray? = nil,
+        hostVerifyTokens: [Int]? = nil,
+        copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
     ) throws -> (
         scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
@@ -49,6 +51,18 @@ extension EngineLoopV2 {
         logprobs: CBv2Logprobs.Gathered?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
+        let stagedCopyPrefix = pendingMTPCopyPrefix
+        pendingMTPCopyPrefix = nil
+        var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
+        defer {
+            if stagedCopyPrefix != nil,
+                let state = copyPrefixAssistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
+            {
+                predictor.recordCopyPrefixOutcome(
+                    requestState: state, hit: copyPrefixAdoption?.adopted == true)
+            }
+        }
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
         // opted-in free span are scored on the masked window below.
@@ -426,6 +440,23 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
+                if let stagedCopyPrefix, rows.count == 1,
+                    stagedCopyPrefix.requestID == rows[0].rec.id,
+                    positionIds == nil,
+                    rows[0].rec.request.multimodal == nil,
+                    let hostVerifyTokens,
+                    hostVerifyTokens.count == tokens.dim(1),
+                    hostVerifyTokens == stagedCopyPrefix.expectedTokens
+                {
+                    let actualPosition = Self.positionOffset(kvStates[rows[0].rec.id]!)
+                    if actualPosition == stagedCopyPrefix.expectedPosition {
+                        copyPrefixAdoption = CBv2MTPCopyPrefixScope.Adoption(
+                            prefix: stagedCopyPrefix,
+                            actualTokens: hostVerifyTokens,
+                            actualPosition: actualPosition)
+                    }
+                }
+                let activeCopyPrefixAdoption = copyPrefixAdoption
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
@@ -434,10 +465,15 @@ extension EngineLoopV2 {
                             try self.withQwen4PositionScope(
                                 ids: rows.map(\.rec.id), positionIds: positionIds
                             ) {
-                                try self.checkedModelForward(phase: .mtpVerification) {
-                                    recurrentModel.forwardWithHiddenCaptured(
-                                        tokens: tokens, caches: caches, recurrentState: evaluations,
-                                        positionIds: positionIds)
+                                try CBv2MTPCopyPrefixScope.$current.withValue(
+                                    activeCopyPrefixAdoption
+                                ) {
+                                    try self.checkedModelForward(phase: .mtpVerification) {
+                                        recurrentModel.forwardWithHiddenCaptured(
+                                            tokens: tokens, caches: caches,
+                                            recurrentState: evaluations,
+                                            positionIds: positionIds)
+                                    }
                                 }
                             }
                         }

@@ -1121,9 +1121,22 @@ extension EngineLoopV2 {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
 
+        let copyPrefixAssistantState: (any CBv2MTPRequestState)? =
+            batch == 1 ? rowMetadata[0].assistantState : nil
+        var hostVerifyTokens: [Int]?
+        if batch == 1, let state = copyPrefixAssistantState,
+            let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+            let copiedDrafts = predictor.roundCopiedHostDrafts(requestState: state, depth: k),
+            copiedDrafts.count == k
+        {
+            hostVerifyTokens = [verifyRows[0].carry!.token] + copiedDrafts
+        }
+
         let target = try CBv2CopiedVerify.withWindow(copiedWindow, roots: assistantEvalTargets) {
             try mtpBuildTargetVerification(
-                columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
+                columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens,
+                hostVerifyTokens: hostVerifyTokens,
+                copyPrefixAssistantState: copyPrefixAssistantState)
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)

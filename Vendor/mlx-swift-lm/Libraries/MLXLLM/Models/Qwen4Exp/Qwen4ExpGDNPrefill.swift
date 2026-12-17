@@ -85,11 +85,14 @@ enum Qwen4ExpGDNPrefill {
         let (qkv, z, b, a) = P.substage(
             "gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
             arrays: { [$0.0, $0.1, $0.2, $0.3] })
+        let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
         let convState =
             states[0]?.conv
+            ?? coldStates?.conv
             ?? MLXArray.zeros([1, gdn.convKernelSize - 1, gdn.convDim], dtype: inputs.dtype)
         let ssmState =
             states[0]?.ssm
+            ?? coldStates?.ssm
             ?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
 
         let nKeep = gdn.convKernelSize - 1
@@ -433,4 +436,102 @@ enum Qwen4ExpGDNPrefillPrework {
             };
             """,
         ensureRowContiguous: false)
+}
+
+/// Model-prepared immutable zero initial states `(convState, ssmState)` shared
+/// across all 30 GDN layers on cold prompts (`states[0] == nil`), eliminating
+/// 64.4 MB of per-prompt zero fills while preserving buffer immutability (strong
+/// references retained so MLX never donates the shared zero arrays).
+/// Kill switch: `DARKBLOOM_QWEN4_GDN_PROMPT_PLAN=0`.
+enum Qwen4ExpGDNPromptPlan {
+    static let envFlag = "DARKBLOOM_QWEN4_GDN_PROMPT_PLAN"
+
+    static let enabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private struct Geometry: Hashable {
+        let convHistory: Int
+        let convDim: Int
+        let numVHeads: Int
+        let headVDim: Int
+        let headKDim: Int
+        let dtype: String
+    }
+
+    struct ColdStates {
+        let conv: MLXArray
+        let ssm: MLXArray
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [Geometry: ColdStates] = [:]
+
+    static func coldStates(for gdn: Qwen35GatedDeltaNet, dtype: DType) -> ColdStates? {
+        guard enabledInProcess else { return nil }
+        let key = Geometry(
+            convHistory: gdn.convKernelSize - 1, convDim: gdn.convDim,
+            numVHeads: gdn.numVHeads, headVDim: gdn.headVDim, headKDim: gdn.headKDim,
+            dtype: String(describing: dtype))
+        return lock.withLock { cache[key] }
+    }
+
+    /// Preallocate, evaluate, and verify immutability of the resident zero
+    /// `(convState, ssmState)` pair for `gdn` at model load.
+    static func prepare(_ gdn: Qwen35GatedDeltaNet?, dtype: DType = .bfloat16) {
+        guard enabledInProcess, let gdn else { return }
+        let key = Geometry(
+            convHistory: gdn.convKernelSize - 1, convDim: gdn.convDim,
+            numVHeads: gdn.numVHeads, headVDim: gdn.headVDim, headKDim: gdn.headKDim,
+            dtype: String(describing: dtype))
+        if lock.withLock({ cache[key] != nil }) { return }
+        let zeroConv = MLXArray.zeros([1, key.convHistory, key.convDim], dtype: dtype)
+        let zeroSSM = MLXArray.zeros(
+            [1, key.numVHeads, key.headVDim, key.headKDim], dtype: .float32)
+        eval(zeroConv, zeroSSM)
+        // Verify that running the selected prefill recurrence on `zeroSSM`
+        // preserves all zero bits in `zeroSSM` (no in-place buffer mutation)
+        // and produces bit-exact outputs against a fresh zero state.
+        let probeT = Qwen4ExpGDNPrefill.minimumTokens
+        let k0 = MLXRandom.split(key: MLXRandom.key(77_401), into: 5)
+        let q = (MLXRandom.normal([1, probeT, gdn.numKHeads, gdn.headKDim], key: k0[0]) * 0.2)
+            .asType(dtype)
+        let k = (MLXRandom.normal([1, probeT, gdn.numKHeads, gdn.headKDim], key: k0[1]) * 0.2)
+            .asType(dtype)
+        let v = (MLXRandom.normal([1, probeT, gdn.numVHeads, gdn.headVDim], key: k0[2]) * 0.2)
+            .asType(dtype)
+        let a = (MLXRandom.normal([1, probeT, gdn.numVHeads], key: k0[3]) * 0.1).asType(dtype)
+        let b = (MLXRandom.normal([1, probeT, gdn.numVHeads], key: k0[4]) * 0.1).asType(dtype)
+        let freshSSM = MLXArray.zeros(
+            [1, key.numVHeads, key.headVDim, key.headKDim], dtype: .float32)
+        eval(q, k, v, a, b, freshSSM)
+        let resShared =
+            Qwen4ExpGDNPrefillSeq.update(
+                q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias, state: zeroSSM)
+            ?? gatedDeltaUpdate(
+                q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                state: zeroSSM, mask: nil, useBlockedSeq: true)
+        let resFresh =
+            Qwen4ExpGDNPrefillSeq.update(
+                q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias, state: freshSSM)
+            ?? gatedDeltaUpdate(
+                q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                state: freshSSM, mask: nil, useBlockedSeq: true)
+        eval(resShared.0, resShared.1, resFresh.0, resFresh.1)
+        let outOK = arrayEqual(
+            resShared.0.view(dtype: .uint16), resFresh.0.view(dtype: .uint16)).item(Bool.self)
+        let ssmOK = arrayEqual(
+            resShared.1.view(dtype: .uint32), resFresh.1.view(dtype: .uint32)).item(Bool.self)
+        let untouched = (zeroSSM.view(dtype: .uint32).max().item(UInt32.self) == 0)
+        guard outOK && ssmOK && untouched else {
+            FileHandle.standardError.write(
+                Data("[qwen4-gdn-prompt-plan] load-time self-check: mismatched (off)\n".utf8))
+            return
+        }
+        lock.withLock { cache[key] = ColdStates(conv: zeroConv, ssm: zeroSSM) }
+        FileHandle.standardError.write(
+            Data("[qwen4-gdn-prompt-plan] load-time self-check: ok (resident zero states active)\n".utf8))
+    }
 }

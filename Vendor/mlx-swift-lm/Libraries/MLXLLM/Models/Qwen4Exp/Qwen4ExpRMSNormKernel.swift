@@ -581,6 +581,92 @@ enum Qwen4ExpQSAQKKernel {
         return (outputs[0], outputs[1])
     }
 
+    private struct AsymmetricLaunchKey: Hashable {
+        let dtype: DType
+        let batch: Int
+        let qLength: Int
+        let kLength: Int
+        let dimensions: Int
+        let queryHeads: Int
+        let keyHeads: Int
+        let rotaryDim: Int
+        let contract: Int
+    }
+
+    nonisolated(unsafe) private static var asymmetricLaunchCache:
+        [AsymmetricLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedAsymmetricLaunch(
+        for key: AsymmetricLaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchLock.withLock {
+            if let cached = asymmetricLaunchCache[key] { return cached }
+            let launch = build()
+            if asymmetricLaunchCache.count < launchCacheLimit {
+                asymmetricLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    /// Asymmetric-length Q/K norm + RoPE (`q [B, LQ, HQ, D]`, `k [B, LK, HK, D]`)
+    /// with separate `qOffsets` / `kOffsets`. Uses verbatim per-row arithmetic
+    /// from `qwen4_qsa_qk_norm_rope` so narrowed tail / last-query projections
+    /// match the full-window kernel bit for bit in a single launch.
+    static func applyAsymmetric(
+        q: MLXArray, k: MLXArray, qWeight: MLXArray, kWeight: MLXArray, eps: Float,
+        qOffsets: MLXArray, kOffsets: MLXArray, rotaryDim: Int, base: Float
+    ) -> (queries: MLXArray, keys: MLXArray)? {
+        guard isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
+            Device.defaultDevice().deviceType == .gpu, q.ndim == 4, k.ndim == 4,
+            q.dtype == .bfloat16 || q.dtype == .float16, k.dtype == q.dtype
+        else { return nil }
+        let batch = q.dim(0)
+        let qLength = q.dim(1)
+        let kLength = k.dim(1)
+        let dimensions = q.dim(3)
+        let queryHeads = q.dim(2)
+        let keyHeads = k.dim(2)
+        let rowCap = prefillWideEnabled ? prefillMaxRows : Qwen4ExpRMSNormKernel.maxRows
+        let totalRows = batch * (qLength * queryHeads + kLength * keyHeads)
+        guard [128, 256].contains(dimensions), k.dim(0) == batch, k.dim(3) == dimensions,
+            qLength > 0, kLength > 0,
+            qWeight.ndim == 1, qWeight.dim(0) == dimensions,
+            kWeight.ndim == 1, kWeight.dim(0) == dimensions,
+            qOffsets.ndim == 1, qOffsets.dim(0) == 1 || qOffsets.dim(0) == batch,
+            kOffsets.ndim == 1, kOffsets.dim(0) == 1 || kOffsets.dim(0) == batch,
+            [.int32, .int64, .uint32].contains(qOffsets.dtype),
+            [.int32, .int64, .uint32].contains(kOffsets.dtype),
+            rotaryDim % 2 == 0, rotaryDim >= 2, rotaryDim <= dimensions,
+            (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
+            totalRows <= rowCap
+        else { return nil }
+        let contract = contractOverride ?? 2
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let launch = cachedAsymmetricLaunch(
+            for: AsymmetricLaunchKey(
+                dtype: q.dtype, batch: batch, qLength: qLength, kLength: kLength,
+                dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads,
+                rotaryDim: rotaryDim, contract: contract)
+        ) {
+            asymmetricKernel.prepare(
+                template: [
+                    ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                    ("ROT", rotaryDim), ("CONTRACT", contract),
+                ],
+                grid: (32, 1, totalRows),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [batch, queryHeads, qLength, dimensions],
+                    [batch, keyHeads, kLength, dimensions],
+                ],
+                outputDTypes: [q.dtype, q.dtype])
+        }
+        let outputs = launch([q, k, qWeight, kWeight, epsArray, qOffsets, kOffsets, logBaseArray])
+        return (outputs[0], outputs[1])
+    }
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_qsa_qk_norm_rope",
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
@@ -651,6 +737,106 @@ enum Qwen4ExpQSAQKKernel {
                   out[d] = normed[d];
                 } else if (d < HALF) {
                   // rope_single_impl / rope_impl, verbatim.
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  float costheta = metal::fast::cos(theta);
+                  float sintheta = metal::fast::sin(theta);
+                  float x1 = static_cast<float>(normed[d]);
+                  float x2 = static_cast<float>(normed[d + HALF]);
+                  float rx1;
+                  float rx2;
+                  if (CONTRACT == 1) {
+                    rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
+                    rx2 = metal::fma(x1, sintheta, x2 * costheta);
+                  } else if (CONTRACT == 0) {
+                    #pragma clang fp contract(off)
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
+                  } else {
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
+                  }
+                  out[d] = static_cast<T>(rx1);
+                  out[d + HALF] = static_cast<T>(rx2);
+                }
+              }
+            }
+            """,
+        ensureRowContiguous: false)
+
+    private static let asymmetricKernel = MLXFast.metalKernel(
+        name: "qwen4_qsa_qk_norm_rope_asym",
+        inputNames: ["xq", "xk", "wq", "wk", "eps", "qoffs", "koffs", "log_base"],
+        outputNames: ["yq", "yk"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int BLOCKS = D / (32 * N_READS);
+            constexpr int HALF = ROT / 2;
+            const uint lane = thread_index_in_simdgroup;
+            const uint LQ = uint(xq_shape[1]);
+            const uint LK = uint(xk_shape[1]);
+            uint row = threadgroup_position_in_grid.z;
+            const uint total_q = uint(xq_shape[0]) * uint(HQ) * LQ;
+            const bool is_q = row < total_q;
+            if (!is_q) { row -= total_q; }
+            const uint heads = is_q ? uint(HQ) : uint(HK);
+            const uint curL = is_q ? LQ : LK;
+            const uint l = row % curL;
+            const uint h = (row / curL) % heads;
+            const uint b = row / (curL * heads);
+            const int64_t base = is_q
+                ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
+                : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
+            const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+            threadgroup T normed[D];
+            float values[BLOCKS * N_READS];
+            float total = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+                  const float v = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
+                  values[blk * N_READS + i] = v;
+                  const float squared = v * v;
+                  total = squared + total;
+                }
+              }
+              total = 0.0f + total;
+            }
+            total = simd_sum(total);
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const float mean = total * (1.0f / float(D));
+              const float shifted = mean + eps[0];
+              const float inv = metal::precise::rsqrt(shifted);
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+                  const float n = values[blk * N_READS + i] * inv;
+                  const float wv = static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+                  const float scale = 1.0f + wv;
+                  normed[idx] = static_cast<T>(n * scale);
+                }
+              }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint orow = b * heads * curL + h * curL + l;
+            device T* out = (is_q ? yq : yk) + size_t(orow) * D;
+            const int offset = is_q
+                ? int(qoffs[(qoffs_shape[0] == 1 ? 0 : b) * qoffs_strides[0]])
+                : int(koffs[(koffs_shape[0] == 1 ? 0 : b) * koffs_strides[0]]);
+            const float pos_l = static_cast<float>(int(l) + offset);
+            for (int blk = 0; blk < BLOCKS; ++blk) {
+              for (int i = 0; i < N_READS; ++i) {
+                const int d = blk * 32 * N_READS + int(lane) * N_READS + i;
+                if (d >= ROT) {
+                  out[d] = normed[d];
+                } else if (d < HALF) {
                   float dd = static_cast<float>(d) / static_cast<float>(HALF);
                   float inv_freq = metal::precise::exp2(-dd * log_base[0]);
                   float L_ = 1.0f * pos_l;

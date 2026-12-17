@@ -816,6 +816,81 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return finishAttentionCall(output)
     }
 
+    /// Read-only eligibility predicate for `updateAndAttendTailQueries`:
+    /// verifies that a single-row dense prompt chunk of `kvLength` tokens can
+    /// commit all `kvLength` K/V rows while attending only the final
+    /// `tailQueries` block (`kvLength % blockSize == 0`, `tailQueries == blockSize`)
+    /// with identical SDPA block arithmetic to full `updateAndAttend`.
+    public func canUpdateAndAttendTailQueries(
+        kvLength: Int, tailQueries: Int, queryDType: DType
+    ) -> Bool {
+        guard !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            attentionMetadata == nil, attentionPacket == nil,
+            kind.sharesKVWithLayer == nil, kind.headDim == kind.valueHeadDim,
+            pool.groupKey(forLayer: layerIndex).quantization == nil,
+            !mtpSerializesRectangularAttention, boundSpanContext == nil, !kind.isBidirectional,
+            pagedRows.count == 1,
+            kvLength > 1, tailQueries > 0, tailQueries < kvLength,
+            CBv2AttentionV1.shouldBlockQueries(kvLength)
+        else { return false }
+        let blockSize = CBv2AttentionV1.queryBlockSize
+        guard kvLength % blockSize == 0, tailQueries == blockSize else { return false }
+        if CBv2AttentionV1.fusedCausalPrefillEnabled, kind.attention == .full,
+            attentionSoftcap == nil,
+            CBv2AttentionV1.mlxFusesCausalAttention(
+                queryLength: kvLength, queryHeadDim: kind.headDim,
+                valueHeadDim: kind.valueHeadDim, dtype: queryDType,
+                naxAvailable: MiMoV26NAXGatherQMM.naxAvailable),
+            MiMoV26NAXGatherQMM.gpuStream(.default)
+        {
+            return false
+        }
+        return true
+    }
+
+    /// Last-layer prompt tail specialization (`Qwen4ExpLastLayerTail`): commit
+    /// the full `keys`/`values` chunk (`L` tokens) and advance offsets by `L`,
+    /// while executing SDPA only for the final `tailQueries` block (`queries`
+    /// already sliced to `[1, queryHeads, tailQueries, headDim]`). Returns `nil`
+    /// without mutating cache state when preconditions do not hold.
+    public func updateAndAttendTailQueries(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scale: Float, sinks: MLXArray?
+    ) -> MLXArray? {
+        guard queries.ndim == 4, keys.ndim == 4, values.ndim == 4,
+            queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1
+        else { return nil }
+        let qLen = queries.dim(2)
+        let kvLen = keys.dim(2)
+        guard values.dim(2) == kvLen,
+            canUpdateAndAttendTailQueries(
+                kvLength: kvLen, tailQueries: qLen, queryDType: queries.dtype)
+        else { return nil }
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values,
+                group: pool.groupKey(forLayer: layerIndex), rank: 4, batch: 1,
+                tokens: kvLen, layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        let effectiveSinks = kind.hasSinks ? sinks : nil
+        let chunkSinks = prefillSinks(effectiveSinks, queryDType: queries.dtype)
+        let row = pagedRows[0]
+        let rawKV = prefillKVWritingChunk(
+            row: row, chunkKeys: keys, chunkValues: values, dtype: queries.dtype)
+        let kv = prepareRetainedWork(rawKV, row: row)
+        let output = prefillAttendTailBlock(
+            queries: queries, kv: kv, fullQueryCount: kvLen, scale: scale, sinks: chunkSinks)
+        retainedPrefillKV = retainsChunkForBorrowers ? [kv] : []
+        advancePositionOffsets(by: kvLen)
+        return finishAttentionCall(output)
+    }
+
     /// Whether `writePromptKVWithoutAttention` may stand in for this layer's
     /// prompt-chunk `updateAndAttend`: plain native K/V whose attention call
     /// carries nothing beyond the write and the offset advance — no quantized
@@ -2269,6 +2344,38 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
     }
 
+    /// Execute only the final `queries.dim(2)`-row block of `prefillAttend`
+    /// over a `fullQueryCount`-token chunk (`offset = fullQueryCount - count`),
+    /// preserving the exact block bounds, masks, and SDPA call of the full loop.
+    private func prefillAttendTailBlock(
+        queries: MLXArray, kv: PrefillKV, fullQueryCount l: Int, scale: Float, sinks: MLXArray?
+    ) -> MLXArray {
+        let count = queries.dim(2)
+        let offset = l - count
+        let historyCount = kv.historyCount
+        precondition(
+            kv.queryCount == l,
+            "[PagedLayerCache] chunk view holds \(kv.queryCount) query columns, got \(l)")
+        let k = cast(kv.keys, to: queries.dtype)
+        let v = cast(kv.values, to: queries.dtype)
+        let qStart = kv.queryStart
+        let kStart = kv.start
+        var window: Int?
+        if case .slidingWindow(let w) = kind.attention { window = w }
+        let (visibleStart, visibleEnd) = CBv2AttentionV1.queryBlockBounds(
+            historyCount: historyCount, offset: offset, count: count, window: window)
+        let blockQPos = MLXArray(Int32(qStart + offset) ..< Int32(qStart + offset + count))
+            .expandedDimensions(axis: 1)
+        let blockKPos = MLXArray(Int32(kStart + visibleStart) ..< Int32(kStart + visibleEnd))
+            .expandedDimensions(axis: 0)
+        return attendQueryBlock(
+            queries: queries,
+            keys: k[0..., 0..., visibleStart ..< visibleEnd, 0...],
+            values: v[0..., 0..., visibleStart ..< visibleEnd, 0...],
+            qpos: blockQPos, kpos: blockKPos,
+            queryStart: qStart, scale: scale, sinks: sinks, preparedMask: nil)
+    }
+
     /// Whether uniform query blocks may share one SDPA call: one source row,
     /// the GPU stream, and a head geometry MLX serves with its fused
     /// full-attention kernel for an array mask (both the NAX and the legacy
@@ -2367,11 +2474,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         if kind.qwen4IndexerCompressRatio != nil,
             boundSpanContext == nil, attentionSoftcap == nil
         {
+            let maskMode: MLXFast.ScaledDotProductAttentionMaskMode
+            if window == nil, !kind.isBidirectional, queries.dim(3) == 256,
+                let shared = CBv2Qwen4PrefillSharedMasks.mask(
+                    queryLength: queries.dim(2), keyLength: keys.dim(2))
+            {
+                maskMode = .array(shared)
+            } else {
+                maskMode = CBv2AttentionV1.maskMode(
+                    L: queries.dim(2), kL: keys.dim(2), window: window,
+                    bidirectional: kind.isBidirectional)
+            }
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale,
-                mask: CBv2AttentionV1.maskMode(
-                    L: queries.dim(2), kL: keys.dim(2), window: window,
-                    bidirectional: kind.isBidirectional),
+                mask: maskMode,
                 sinks: sinks)
         }
 
@@ -3767,5 +3883,90 @@ extension PagedLayerCache {
         qwen4PooledIndexKeys = nil
         qwen4PooledIndexBlocks = 0
         if !held.isEmpty { CBv2Qwen4IndexerRelease.hand(held) }
+    }
+}
+
+/// Prebuilt immutable Boolean causal masks (`128 × {128, 256, ..., 1024}`)
+/// shared across all Qwen4 `D = 256` prefill query blocks, eliminating the
+/// per-block `arange + arange + greater_equal` dispatches inside MLX's composed
+/// SDPA path (`mlx/fast.cpp`). Verified bit-for-bit against `.causal` at load.
+/// Kill switch: `DARKBLOOM_QWEN4_PREFILL_SHARED_MASKS=0`.
+public enum CBv2Qwen4PrefillSharedMasks: Sendable {
+    public static let envFlag = "DARKBLOOM_QWEN4_PREFILL_SHARED_MASKS"
+    static let blockSize = 128
+
+    public static let enabledInProcess: Bool = {
+        let raw = ProcessInfo.processInfo.environment[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var verified = false
+    nonisolated(unsafe) private static var table: [Int: MLXArray] = [:]
+
+    public static var isVerified: Bool { lock.withLock { verified } }
+
+    static func buildCausalBoolMask(queryLength: Int, keyLength: Int) -> MLXArray {
+        let offset = keyLength - queryLength
+        let qIdx = MLXArray.arange(offset, offset + queryLength, dtype: .int32)
+            .expandedDimensions(axis: 1)
+        let kIdx = MLXArray.arange(0, keyLength, dtype: .int32)
+            .expandedDimensions(axis: 0)
+        return qIdx .>= kIdx
+    }
+
+    static func mask(queryLength: Int, keyLength: Int) -> MLXArray? {
+        guard enabledInProcess, queryLength == blockSize,
+            keyLength >= blockSize, keyLength <= 1024, keyLength % blockSize == 0
+        else { return nil }
+        return lock.withLock {
+            guard verified else { return nil }
+            return table[keyLength]
+        }
+    }
+
+    /// Build the prefill causal mask table and verify bit-for-bit BF16 parity
+    /// against `mask: .causal` on `D = 256` SDPA across all 4 core shapes
+    /// (`128 × {128, 256, 384, 512}`).
+    public static func preCheck() {
+        guard enabledInProcess else { return }
+        if lock.withLock({ verified }) { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let keyLengths = [128, 256, 384, 512, 640, 768, 896, 1024]
+        var built: [Int: MLXArray] = [:]
+        built.reserveCapacity(keyLengths.count)
+        for kL in keyLengths {
+            built[kL] = buildCausalBoolMask(queryLength: blockSize, keyLength: kL)
+        }
+        eval(Array(built.values))
+
+        let scale = Float(1.0 / sqrt(256.0))
+        var ok = true
+        for (idx, kL) in [128, 256, 384, 512].enumerated() {
+            let keys = MLXRandom.split(key: MLXRandom.key(UInt64(81_500 + idx * 17)), into: 3)
+            let q = (MLXRandom.normal([1, 16, blockSize, 256], key: keys[0]) * 0.25)
+                .asType(.bfloat16)
+            let k = (MLXRandom.normal([1, 2, kL, 256], key: keys[1]) * 0.25).asType(.bfloat16)
+            let v = (MLXRandom.normal([1, 2, kL, 256], key: keys[2]) * 0.25).asType(.bfloat16)
+            let ref = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, mask: .causal)
+            let cand = MLXFast.scaledDotProductAttention(
+                queries: q, keys: k, values: v, scale: scale, mask: .array(built[kL]!))
+            eval(ref, cand)
+            if !arrayEqual(ref.view(dtype: .uint16), cand.view(dtype: .uint16)).item(Bool.self) {
+                ok = false
+                break
+            }
+        }
+        lock.withLock {
+            verified = ok
+            table = ok ? built : [:]
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let message =
+            "[qwen4-prefill-shared-masks] load-time self-check: \(ok ? "ok" : "mismatched (off)"), "
+            + "\(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
     }
 }
