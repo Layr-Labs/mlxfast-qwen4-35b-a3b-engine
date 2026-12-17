@@ -1785,20 +1785,32 @@ final class Qwen4ExpPLELayer: Module {
         let fused = chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
-        var previousRows: [MLXArray] = []
-        var convRows: [MLXArray] = []
-        previousRows.reserveCapacity(batch)
-        convRows.reserveCapacity(batch)
-        for evaluation in recurrentState {
-            let state = evaluation.inputState(modelLayerIndex: pleIndex)
-            previousRows.append(contextFromSSM(state?.ssm, fused: fused))
-            convRows.append(
+        let previous: MLXArray
+        let convState: MLXArray
+        if batch == 1 {
+            let state = recurrentState[0].inputState(modelLayerIndex: pleIndex)
+            previous = contextFromSSM(state?.ssm, fused: fused)
+            convState =
                 state?.conv
-                    ?? MLXArray.zeros(
-                        [1, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype))
+                ?? MLXArray.zeros(
+                    [1, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype)
+        } else {
+            var previousRows: [MLXArray] = []
+            var convRows: [MLXArray] = []
+            previousRows.reserveCapacity(batch)
+            convRows.reserveCapacity(batch)
+            for evaluation in recurrentState {
+                let state = evaluation.inputState(modelLayerIndex: pleIndex)
+                previousRows.append(contextFromSSM(state?.ssm, fused: fused))
+                convRows.append(
+                    state?.conv
+                        ?? MLXArray.zeros(
+                            [1, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype))
+            }
+            previous =
+                previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
+            convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         }
-        let previous =
-            previousRows.count == 1 ? previousRows[0] : concatenated(previousRows, axis: 0)
         let history = concatenated([previous, tokens], axis: 1)
         let embeddings: MLXArray
         if Qwen4ExpPLEDeferred.isEnabled(),
@@ -1850,7 +1862,7 @@ final class Qwen4ExpPLELayer: Module {
             : embeddings
         let (gated, normed) = mix(
             hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused)
-        let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+        // `convState` resolved above with `previous`.
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
