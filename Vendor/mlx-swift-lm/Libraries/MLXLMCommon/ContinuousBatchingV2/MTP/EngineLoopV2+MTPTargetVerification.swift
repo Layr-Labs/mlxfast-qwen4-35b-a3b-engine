@@ -502,6 +502,21 @@ extension EngineLoopV2 {
                     let kv = kvStates[rows[0].rec.id]
                 {
                     adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
+                    // The lead's windows, for a lead woven into this round: the
+                    // same predictions and limits the lead takes after the round.
+                    if CBv2MTPCopyPrefixScope.pairLeadWeave,
+                        rows[0].rec.generatedTokenCount + 16 <= rows[0].rec.request.maxTokens,
+                        let first = predictor.predictCopyVerifyWindow(
+                            requestState: state, depth: 3, ahead: 2),
+                        let second = predictor.predictCopyVerifyWindow(
+                            requestState: state, depth: 3, ahead: 3),
+                        first.count == 4, second.count == 4,
+                        !(next + first + second).contains(where: {
+                            rows[0].rec.request.stopTokens.contains($0)
+                        })
+                    {
+                        adjacent.leadWindows = (first, second)
+                    }
                 }
                 let activeCopyPrefixAdoption = copyPrefixAdoption
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {

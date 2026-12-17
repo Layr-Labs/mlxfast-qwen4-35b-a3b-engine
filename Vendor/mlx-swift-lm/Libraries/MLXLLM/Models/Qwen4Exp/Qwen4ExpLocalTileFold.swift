@@ -96,10 +96,6 @@ enum Qwen4ExpLocalTileFold {
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
-        // Both windows read in place (`Qwen4ExpPairAttention`).
-        if rows == 8, let pair, let other = Qwen4ExpPairAttention.attention(pair, packed) {
-            return other
-        }
         if ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),
             outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048],
             let fast = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows)
@@ -160,11 +156,6 @@ enum Qwen4ExpLocalTileFold {
         if outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048] {
             _ = Qwen4ExpVerifyFold8.preCheckPacked(
                 packed, widths: outputDims.count == 2 ? [1, 2, 3, 4] : [2, 3, 4, 8])
-            if outputDims.count == 4 {
-                Qwen4ExpPairAttention.prepareAttention(packed) {
-                    Qwen4ExpVerifyFold8.projectPacked($0, packed, rows: 8)
-                }
-            }
         }
         var checked = 0
         var failed = 0

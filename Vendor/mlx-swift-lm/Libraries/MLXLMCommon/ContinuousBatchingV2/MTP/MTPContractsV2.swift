@@ -1407,8 +1407,21 @@ package enum CBv2MTPCopyPrefixScope {
 
     /// Lives only during one synchronous graph build. Publish the detached
     /// prefix to the engine only once the graph has been submitted successfully.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE=1`: the pair lead's early layers
+    /// are built inside the paired round's own forward, one command buffer
+    /// between two of the round's, instead of all after it. The engine then
+    /// hands the lead's two windows to the forward (`Adjacent.leadWindows`).
+    package static let pairLeadWeave: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     package final class Adjacent: @unchecked Sendable {
         package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        /// The two copied windows after the paired one (the pair lead's), when
+        /// the lead may be woven into this round (`pairLeadWeave`).
+        package var leadWindows: (first: [Int], second: [Int])?
         package var started = false
         package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
         package var views: [PagedLayerCache] = []

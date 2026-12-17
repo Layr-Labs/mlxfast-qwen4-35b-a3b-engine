@@ -270,6 +270,8 @@ final class Qwen4ExpMTPContextCopy {
         for i in 0 ..< depth {
             if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
         }
+        // A pair lead's windows: its depth may follow the match length.
+        if ahead >= 2 { Qwen4ExpCopyPrefix.noteLeadMatch(bestLength) }
         return tokens[nextFirst ..< nextLast].map(Int.init)
     }
 
