@@ -888,6 +888,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// The head's first draft and probability as the copy gates read them
         /// for the round whose newest committed token is at `count - 1`.
         var copyHead: (count: Int, head: (token: Int, probability: Float)?)?
+        /// The head's first draft and its probability, started at finalize
+        /// after a broken copy window (`launchEarlyHeadAfterBreak`), for the
+        /// prefold it was scored from. Used only where the next round would
+        /// score that same prefold's `mixed` itself.
+        var earlyHead: (prefold: Prefold, draft: MLXArray, confidence: MLXArray?)?
         var singleRequestCopyDepth: Int?
         var copiesFullLongWindow: Bool {
             guard let depth = singleRequestCopyDepth, depth > 0,
@@ -1085,6 +1090,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
         func clearAll() {
             prefold = nil
+            earlyHead = nil
             heldPrefold = nil
             primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
@@ -2241,6 +2247,54 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// head (`>= draftWidthGate.lo`) outvote a disagreeing short copy.
     static let copyVersusHead: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COPY_VS_HEAD")
 
+    /// `DARKBLOOM_QWEN4_MTP_EARLY_HEAD=1` (default off): after a round that
+    /// broke its window, the fold skipped the head (`Prefold.draft` nil) and the
+    /// next round will score `mixed` itself, so start that scoring at finalize
+    /// (`launchEarlyHeadAfterBreak`) instead of at the round's first draft step
+    /// or the realign consult. The same graph and the same arrays; only when it
+    /// is submitted moves. A copy the next round takes instead wastes one head
+    /// step. Read once.
+    static let earlyHeadAfterBreak: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_EARLY_HEAD"])
+        ?? false
+
+    /// `DARKBLOOM_QWEN4_MTP_CONSULT_SPIN=0` disables (default on): the realign
+    /// consult submits its head step with `asyncEval` and polls (bounded, 2 ms)
+    /// before the blocking `eval`, so a finished result needs no thread wake-up.
+    /// Same arrays and values. Read once.
+    static let consultSpins: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_CONSULT_SPIN")
+
+    private static func spinBriefly(_ arrays: [MLXArray], nanos: UInt64 = 2_000_000) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        for array in arrays {
+            while !isAvailableNow(array) {
+                if DispatchTime.now().uptimeNanoseconds &- start >= nanos { return }
+            }
+        }
+    }
+
+    public func launchEarlyHeadAfterBreak(requestState: any CBv2MTPRequestState) {
+        guard Self.earlyHeadAfterBreak, Qwen4ExpMTPContextCopy.gatesOnHead,
+            let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight,
+            state.earlyHead == nil, let copy = state.contextCopy, !copy.isPaused,
+            let prefold = state.prefold, prefold.keptRows != nil, prefold.draft == nil,
+            let mixed = prefold.mixed
+        else { return }
+        // The next round copies again (head unknown, as the plan will see it): the
+        // head step is not needed. Otherwise it is, by the realign consult or by
+        // the round's own first draft.
+        let limit = maximumDraftTokens ?? Self.defaultMaximumDraftTokens
+        guard copy.proposeRound(limit: limit, head: { nil }, consult: nil).drafts.isEmpty
+        else { return }
+        let (draft, confidence) = draftToken(
+            hidden: mixed, shortlist: nil, chained: true,
+            maximumHostToken: state.maximumHostToken,
+            recentHighTokens: state.recentHighTokens, requestState: state,
+            captureConfidence: Self.draftWidthGate != nil)
+        asyncEval([draft] + [confidence].compactMap { $0 })
+        state.earlyHead = (prefold, draft, confidence)
+    }
+
     private static func isAvailableNow(_ array: MLXArray) -> Bool {
         var available = false
         return _mlx_array_is_available(&available, array.ctx) == 0 && available
@@ -2310,12 +2364,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let prefold = state.prefold, prefold.keptRows != nil else { return nil }
         if prefold.draft == nil {
             guard let mixed = prefold.mixed else { return nil }
+            if let early = state.earlyHead, early.prefold === prefold {
+                // Already submitted at finalize; `prefoldedHead` waits for it.
+                state.earlyHead = nil
+                prefold.draft = early.draft
+                prefold.confidence = early.confidence
+                return prefoldedHead(state)
+            }
             let (draft, confidence) = draftToken(
                 hidden: mixed, shortlist: nil, chained: true,
                 maximumHostToken: state.maximumHostToken,
                 recentHighTokens: state.recentHighTokens, requestState: state,
                 captureConfidence: Self.draftWidthGate != nil)
-            eval([draft] + [confidence].compactMap { $0 })
+            let roots = [draft] + [confidence].compactMap { $0 }
+            if Self.consultSpins {
+                asyncEval(roots)
+                Self.spinBriefly(roots)
+            }
+            // Finished: returns at once. Not finished (or not spun): blocks as before.
+            eval(roots)
             prefold.draft = draft
             prefold.confidence = confidence
         }
@@ -2523,8 +2590,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         "Lightning MTP exceeded its five-step draft chain")
                     output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
                 }
-                let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-                let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+                let lastResidual =
+                    output.residual.dim(1) == 1
+                    ? output.residual : output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+                let lastMixed =
+                    output.mixed.dim(1) == 1
+                    ? output.mixed : output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
                 let draft =
                     isFirstStep && !state.roundCopy.isEmpty
                     ? MLXArray([Int32(state.roundCopy[0])])
@@ -3298,10 +3369,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
-        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
-            + state.backlogHidden + state.backlogTokens
-            + [state.targetHiddenFrontier].compactMap { $0 }
-            + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
+        var targets: [MLXArray] = []
+        targets.reserveCapacity(
+            state.caches.count * 2 + state.qwen4Sidecars.count
+                + state.backlogHidden.count + state.backlogTokens.count
+                + (state.targetHiddenFrontier == nil ? 0 : 1)
+                + state.roundTrustedHidden.count + state.roundTrustedTokens.count
+                + state.roundRoots.count)
+        for cache in state.caches {
+            targets.append(contentsOf: cache.innerState())
+        }
+        targets.append(contentsOf: state.qwen4Sidecars)
+        targets.append(contentsOf: state.backlogHidden)
+        targets.append(contentsOf: state.backlogTokens)
+        if let frontier = state.targetHiddenFrontier {
+            targets.append(frontier)
+        }
+        targets.append(contentsOf: state.roundTrustedHidden)
+        targets.append(contentsOf: state.roundTrustedTokens)
+        targets.append(contentsOf: state.roundRoots)
+        return targets
     }
 
     public func finalizeRound(
@@ -3655,10 +3742,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         } else if let folded = prefold.draft {
             draft = folded
         } else if let mixed = prefold.mixed {
-            draft = draftToken(
-                hidden: mixed, shortlist: nil, chained: true,
-                maximumHostToken: state.maximumHostToken,
-                recentHighTokens: state.recentHighTokens, requestState: state).token
+            if let early = state.earlyHead, early.prefold === prefold {
+                // The same scoring of the same `mixed`, submitted at finalize.
+                // Its confidence is left unused here, so the width gate sees
+                // what it saw before (`roundFirstConfidence` stays nil).
+                draft = early.draft
+                state.earlyHead = nil
+            } else {
+                draft = draftToken(
+                    hidden: mixed, shortlist: nil, chained: true,
+                    maximumHostToken: state.maximumHostToken,
+                    recentHighTokens: state.recentHighTokens, requestState: state).token
+            }
             Qwen4ExpPrefoldHeadSkip.record(skipped: false)
         } else {
             preconditionFailure("Lightning MTP prefold holds no head input")
