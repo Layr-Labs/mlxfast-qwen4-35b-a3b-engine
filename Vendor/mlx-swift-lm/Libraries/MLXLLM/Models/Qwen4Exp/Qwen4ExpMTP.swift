@@ -2832,7 +2832,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             head.bias == nil
         else { return }
         if let low = draftHeadRows(head), low.scales.dtype == .bfloat16,
-            let leading = Self.draftListLeadingRows, leading == 49_152, low.rows >= leading,
+            let leading = Self.draftListLeadingRows, leading == 32_768, low.rows >= leading,
             let prefix = draftVocabularyRows(maximumHostToken: 0, recentHighTokens: false),
             prefix > leading, prefix < head.weight.dim(0)
         {
@@ -2857,7 +2857,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return made
     }
 
-    private static let draftListDefaultRows = 49_152
+    private static let draftListDefaultRows = 32_768
 
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_LIST`: a one-row draft step scores the
     /// low-bit draft rows' first 49,152 rows plus the rows of
@@ -2877,7 +2877,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     /// Committed ids past the leading rows a request may list (one 64-row
     /// block); beyond that its drafts score the head-row prefix.
-    static let draftListMaximumIDs = 64
+    static let draftListMaximumIDs = 128
 
     private nonisolated(unsafe) static let draftListDefaultBase: MLXArray = {
         let base = MLXArray(Array(Int32(0) ..< Int32(draftListDefaultRows)))
@@ -2911,7 +2911,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             // Whole 64-row blocks: the last id repeats (a later column with
             // the same logit never wins the first-index argmax).
             if let last = ids.last {
-                while ids.count % 64 != 0 { ids.append(last) }
+                while ids.count % 128 != 0 { ids.append(last) }
             }
             state.draftListColumns = nil
             if ids.isEmpty {
@@ -2931,7 +2931,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let padded = state.draftListRows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
         // The three lazy gathers above are needed only on the stock path.
-        if leading == 49_152, padded == 0 || padded == 64,
+        if leading == 32_768, padded == 0 || padded == 128,
             let result = low.listQMV?.apply(
                 hidden, entries: state.draftListRows?.entries, confidence: captureConfidence)
         {
