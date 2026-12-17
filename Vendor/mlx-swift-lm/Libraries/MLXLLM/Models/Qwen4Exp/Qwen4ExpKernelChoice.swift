@@ -156,6 +156,14 @@ enum Qwen4ExpKernelChoice {
         // them by chance; their median time was above the separate launches'.
         "HC window pair rows=8": false,
         "HC upmix pair rows=8": false,
+        // Decode-path load-time choices only (plane head, one-window expert front,
+        // staged draft Q4 tail), pinned to the variant a 120-pair calibration chose.
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
+        "expert front folded-lanes-sums vs folded-lanes rows=2": true,
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
