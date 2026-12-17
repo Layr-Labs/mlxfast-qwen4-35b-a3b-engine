@@ -161,9 +161,11 @@ enum Qwen4ExpSparseMoePrefill {
                 if Qwen4ExpPrefillMoE.routerEnabled {
                     let routed = Qwen4ExpPrefillMoE.route(logits: logits)
                     guard let early else { return routed }
+                    // Sorting consumes IDs. Connect the early projections to
+                    // that input so they are scheduled before the expert sort.
                     return (
-                        routed.expertIDs,
-                        depends(input: routed.routeScores, dependencies: [early.output, early.gate])
+                        depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
+                        routed.routeScores
                     )
                 }
                 var probabilities = MLX.softmax(logits, axis: -1, precise: true)

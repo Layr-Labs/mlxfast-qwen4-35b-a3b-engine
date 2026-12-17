@@ -1583,7 +1583,10 @@ enum Qwen4ExpIndexCapacity: Sendable {
         let end = offset + length
         var bank: MLXArray
         if let buffer, buffer.dim(-1) >= end {
-            bank = buffer
+            // An explicit text window can follow an implicit one. A reshape
+            // creates a new writable Swift handle, preserving the old dtype.
+            // MLX slice_update leaves the sealed array's values untouched.
+            bank = buffer is MaterializedArray ? buffer.reshaped(buffer.shape) : buffer
         } else {
             let grown = growthCapacity(
                 current: buffer?.dim(-1) ?? 0, needed: end,
@@ -1608,5 +1611,45 @@ enum Qwen4ExpIndexCapacity: Sendable {
             bank[0..., 0..., offset ..< end] = rows
         }
         return bank
+    }
+}
+
+/// After dadon's 89f94a85. Only the integer ramp is shared. Never infer
+/// provenance from a shape, a raw address, or a checkpoint's contents.
+struct Qwen4ExpCanonicalIndexPositions: Sendable {
+    let bank: MaterializedArray
+
+    /// Called only at load, outside transformations. A failed initialization
+    /// leaves the original per-window synthesis in place.
+    static let prepared: Self? = {
+        guard Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+            "DARKBLOOM_QWEN4_CANONICAL_INDEX_POSITIONS"),
+            Qwen4ExpTextPositions.sharedRamp, Qwen4ExpIndexCapacity.isEnabled()
+        else { return nil }
+        return try? withError { fault -> Self? in
+            let count = Qwen4ExpPooledIndex.tokenStep
+            let ramp = MLXArray((0 ..< count).map(Int32.init), [1, count])
+            try fault.check()
+            let bank = ramp.materialized()
+            try fault.check()
+            guard bank.dtype == .int32, bank.shape == [1, count] else { return nil }
+            return Self(bank: bank)
+        }
+    }()
+
+    /// The caller has already checked the initialized frontier and reconciled
+    /// pooled blocks. Only install on an empty row, or continue the very same
+    /// ramp. An explicit, imported or batched history takes the old path.
+    func positions(_ cache: CBv2Qwen4GatheredCache, offset: Int, length: Int) -> MLXArray? {
+        guard length > 0, offset >= 0, offset <= Qwen4ExpPooledIndex.tokenStep - length
+        else { return nil }
+        if offset == 0, cache.qwen4IndexKeys == nil, cache.qwen4IndexPositionIds == nil,
+            cache.qwen4IndexTokenCount == nil
+        {
+            guard (cache as? PagedLayerCache)?.rows.count == 1
+                || (cache as? CBv2LayerCache)?.rows.count == 1 else { return nil }
+            return bank
+        }
+        return cache.qwen4IndexPositionIds === bank && cache.qwen4IndexKeys != nil ? bank : nil
     }
 }

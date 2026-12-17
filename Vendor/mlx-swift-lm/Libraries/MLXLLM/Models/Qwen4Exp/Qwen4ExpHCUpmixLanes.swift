@@ -23,7 +23,8 @@ enum Qwen4ExpHCUpmixLanes {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
-    nonisolated(unsafe) static var verified = false
+    private static let check = Qwen4ExpPromptLaunchCheck()
+    static var verified: Bool { check.enabled }
 
     private static func replacing(_ text: String, _ old: String, _ new: String) -> String? {
         text.components(separatedBy: old).count == 2
@@ -101,17 +102,16 @@ enum Qwen4ExpHCUpmixLanes {
     }
 
     static func preCheck(_ up: Linear, hidden: Int, hcCount: Int) {
-        guard enabled, hcCount == 4, let q = up as? QuantizedLinear,
-            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.bias == nil, q.mode == .affine, q.bits == 8, let biases = q.biases,
-            q.scales.dtype == .bfloat16, biases.dtype == .bfloat16, q.weight.dtype == .uint32,
-            q.weight.dim(0) == hcCount * hidden
-        else { return }
-        let rows = q.weight.dim(1) * 4
-        let packs = Qwen4ExpAffineQMV.packsPerThread(
-            inputDim: rows, outputDim: hcCount * hidden, bits: q.bits)
-        verified = qwen4PromptLaunchMatches("qwen4-hc-upmix-lanes") {
-            var differing = 0
+        check.qualify("qwen4-hc-upmix-lanes") { fault in
+            guard enabled, hcCount == 4, let q = up as? QuantizedLinear,
+                ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+                q.bias == nil, q.mode == .affine, q.bits == 8, let biases = q.biases,
+                q.scales.dtype == .bfloat16, biases.dtype == .bfloat16, q.weight.dtype == .uint32,
+                q.weight.dim(0) == hcCount * hidden
+            else { return false }
+            let rows = q.weight.dim(1) * 4
+            let packs = Qwen4ExpAffineQMV.packsPerThread(
+                inputDim: rows, outputDim: hcCount * hidden, bits: q.bits)
             for tokens in 1 ... 4 {
                 func random(_ width: Int, _ seed: Int, _ scale: Float) -> MLXArray {
                     (MLXRandom.normal([1, tokens, width], key: MLXRandom.key(UInt64(seed + tokens)))
@@ -124,7 +124,7 @@ enum Qwen4ExpHCUpmixLanes {
                     for grouped in [false, true] {
                         guard let stock = Qwen4ExpHCFused.stockUpmixKernel(act: act, grouped: grouped),
                             let lanes = kernel(act: act, grouped: grouped)
-                        else { return -1 }
+                        else { return false }
                         func launch(_ kernel: MLXFast.MLXFastKernel) -> [MLXArray] {
                             kernel(
                                 [combined, q.weight, q.scales, biases, normed]
@@ -140,14 +140,28 @@ enum Qwen4ExpHCUpmixLanes {
                                 outputShapes: [[1, tokens, hidden], [1, tokens, hcCount]],
                                 outputDTypes: [.bfloat16, .bfloat16])
                         }
-                        for (a, b) in zip(launch(stock), launch(lanes)) {
-                            differing += notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                                .asType(.int32).sum().item(Int.self)
+                        try fault.check()
+                        let original = launch(stock)
+                        try fault.check()
+                        let candidate = launch(lanes)
+                        try fault.check()
+                        guard original.count == 2, candidate.count == 2,
+                            original[0].shape == [1, tokens, hidden],
+                            original[1].shape == [1, tokens, hcCount]
+                        else { return false }
+                        try checkedEval(original, candidate)
+                        for (a, b) in zip(original, candidate) {
+                            guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == a.dtype
+                            else { return false }
+                            let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                            try fault.check()
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return false }
                         }
                     }
                 }
             }
-            return differing
+            return true
         }
     }
 }

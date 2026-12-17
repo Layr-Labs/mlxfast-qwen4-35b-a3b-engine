@@ -106,7 +106,16 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     /// Qwen4 QSA indexer sidecar. Lives on the row so `setRows` rebinds can
     /// restore gathered-QSA state after MTP finalize invalidates composition.
-    public var qwen4IndexKeys: MLXArray?
+    /// A positive B1 head rollback can keep capacity. The flag must travel
+    /// with the row through temporary cohort views. It holds no array.
+    package var qwen4RetainedIndexCapacity = false
+    public var qwen4IndexKeys: MLXArray? {
+        didSet {
+            if qwen4RetainedIndexCapacity, oldValue !== qwen4IndexKeys {
+                qwen4RetainedIndexCapacity = false
+            }
+        }
+    }
     public var qwen4IndexTokenCount: Int?
     public var qwen4IndexPositionIds: MLXArray?
     public var qwen4PooledIndexKeys: MLXArray?

@@ -1194,6 +1194,7 @@ final class Qwen4ExpAttention: Module {
     private var tile3Verified = false
     var projectionRows = Qwen4ExpAttentionRows()
     var copyCache = Qwen4ExpCopyCache()
+    var canonicalIndex: Qwen4ExpCanonicalIndexPositions?
 
     func prepareTile3() -> Bool {
         tile3Verified = tileProjectionFold && indexer.kvHeads == 1
@@ -1850,7 +1851,7 @@ final class Qwen4ExpAttention: Module {
                     hidden: x, cache: gatheredCache, offset: offset,
                     positionIds: positionIds, textPositions: textPositions, length: L,
                     indexProjection: indexProjection, rawIndexKeys: rawIndexKeys,
-                    needsQueries: needsSparse)
+                    needsQueries: needsSparse, batchedRow: batchedRow)
             }, arrays: { [$0.1].compactMap { $0 } + [queries, keys] })
         // A batched row needs its index history exactly where its one-row
         // call does: a window that must attend sparsely. A dense window
@@ -2318,9 +2319,9 @@ final class Qwen4ExpAttention: Module {
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
         positionIds: MLXArray?, textPositions: MLXArray?, length: Int,
         indexProjection: MLXArray? = nil, rawIndexKeys: MLXArray? = nil,
-        needsQueries: Bool = true, prepared: (() -> IndexerWindow)? = nil
+        needsQueries: Bool = true, batchedRow: Bool = false, prepared: (() -> IndexerWindow)? = nil
     ) -> (Bool, MLXArray?) {
-        guard let cache else { return (false, nil) }
+        guard let cache, !cache.qwen4HasWriteFault else { return (false, nil) }
         if asyncIndexerRelease { (cache as? PagedLayerCache)?.qwen4AsyncIndexerRelease = true }
         let B = hidden.dim(0)
         precondition(B == 1, "Qwen4 index state must be updated per request")
@@ -2343,6 +2344,10 @@ final class Qwen4ExpAttention: Module {
             cache: cache,
             committedTokens: offset,
             compressRatio: indexer.compressRatio)
+        let useCapacity = Qwen4ExpIndexCapacity.isEnabled()
+        let canonical = useCapacity && !needsQueries && !batchedRow && prepared == nil
+            && positionIds == nil && textPositions == nil
+            ? canonicalIndex?.positions(cache, offset: offset, length: length) : nil
         let indexQueries: MLXArray?
         let rawKeys: MLXArray
         let positions: MLXArray
@@ -2352,7 +2357,7 @@ final class Qwen4ExpAttention: Module {
             rawKeys = window.rawKeys
             positions = window.positions
         } else if !needsQueries {
-            positions = Qwen4ExpTextPositions.indexerPositions(
+            positions = canonical ?? Qwen4ExpTextPositions.indexerPositions(
                 positionIds: positionIds, textPositions: textPositions,
                 offset: offset, length: length)
             if let rawIndexKeys {
@@ -2383,7 +2388,24 @@ final class Qwen4ExpAttention: Module {
             positions = window.positions
         }
         let end = offset + length
-        if Qwen4ExpIndexCapacity.isEnabled() {
+        if let layer = cache as? CBv2LayerCache, layer.rows.count == 1,
+            let row = layer.rows[0] as? CBv2FullSequenceKV, row.qwen4RetainedIndexCapacity
+        {
+            row.qwen4RetainedIndexCapacity = false
+            // A rebuild takes the incoming dtype. Do not silently cast a new
+            // precision into the previous bank after a speculative rollback.
+            if rawKeys.dtype != .bfloat16 || positions.dtype != .int32 || positions.ndim != 2 {
+                layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(
+                    layer.qwen4IndexKeys, length: offset)
+                layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(
+                    layer.qwen4IndexPositionIds, length: offset)
+            }
+        }
+        if let canonical {
+            cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
+                buffer: cache.qwen4IndexKeys, offset: offset, rows: rawKeys)
+            cache.qwen4IndexPositionIds = canonical
+        } else if useCapacity {
             if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
                 guard stored.dim(1) >= offset, storedPos.dim(-1) >= offset else {
                     cache.clearQwen4IndexerState()
@@ -2435,11 +2457,11 @@ final class Qwen4ExpAttention: Module {
             return (false, nil)
         }
         let keysReady: Bool
-        if !needsQueries, positionIds == nil, (2 ... 4).contains(length),
-            Qwen4ExpDenseIndexKeyOnly.verifyIndexShapeCheck,
-            let paged = cache as? PagedLayerCache, paged.qwen4SerializesRectangularAttention,
-            let stored = paged.qwen4IndexKeys, stored.ndim == 3,
-            let storedPos = paged.qwen4IndexPositionIds, storedPos.ndim == 2
+        if !needsQueries, positionIds == nil, Qwen4ExpDenseIndexKeyOnly.verifyIndexShapeCheck,
+            canonical != nil || ((2 ... 4).contains(length)
+                && (cache as? PagedLayerCache)?.qwen4SerializesRectangularAttention == true),
+            let stored = cache.qwen4IndexKeys, stored.ndim == 3,
+            let storedPos = cache.qwen4IndexPositionIds, storedPos.ndim == 2
         {
             // After both appends the two logical views are discarded. For
             // these ranks their success is determined entirely by the extents.
@@ -3392,6 +3414,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             layer.ple?.prepareResidentGather()
         }
         Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            for layer in model.layers {
+                layer.selfAttn?.canonicalIndex = Qwen4ExpCanonicalIndexPositions.prepared
+            }
+        }
         Qwen4ExpMoEPrefillCombine.preCheck()
         if let inject = model.layers.first?.attnHyperConnection.blockInjectWeight {
             Qwen4ExpHCPrefillInject.preCheck(inject)
