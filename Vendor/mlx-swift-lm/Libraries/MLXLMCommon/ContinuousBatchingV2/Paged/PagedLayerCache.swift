@@ -2367,6 +2367,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         if kind.qwen4IndexerCompressRatio != nil,
             boundSpanContext == nil, attentionSoftcap == nil
         {
+            // `.causal` blocks MLX composes: the mask joins the softmax launch.
+            if window == nil, !kind.isBidirectional, sinks == nil, queries.dim(2) > 1,
+                let fused = CBv2Qwen4CausalSoftmax.attend(
+                    queries: queries, keys: keys, values: values, scale: scale)
+            {
+                return fused
+            }
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale,
                 mask: CBv2AttentionV1.maskMode(

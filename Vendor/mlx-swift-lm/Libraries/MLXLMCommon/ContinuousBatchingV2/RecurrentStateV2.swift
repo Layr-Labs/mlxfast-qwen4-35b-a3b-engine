@@ -398,6 +398,17 @@ public final class CBv2RecurrentRequestState {
     private var bindingOpen = false
     public private(set) var isReleased = false
 
+    /// What verify-window commits dropped while `CBv2MTPGapReorder` is on:
+    /// freeing it is host work that no launch waits for, so the engine frees
+    /// it after its step submitted (`releaseHeldArrays`). Never read.
+    private var held: [Any] = []
+    public var holdsReleasedArrays: Bool { !held.isEmpty }
+
+    fileprivate func hold(_ object: Any) { held.append(object) }
+
+    /// Frees what commits dropped since the last call.
+    public func releaseHeldArrays() { held.removeAll(keepingCapacity: true) }
+
     public init(spec: CBv2RecurrentStateSpec) throws {
         self.spec = spec
         self.byteCount = try spec.fixedBytesPerRequest()
@@ -527,10 +538,18 @@ public final class CBv2RecurrentRequestState {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "recurrent commits must follow evaluation order")
         }
+        let holds =
+            CBv2MTPGapReorder.enabled
+            && (first.capturedPositions != nil || first.prefixReplay != nil)
+        if holds {
+            hold(first)
+            hold(committed)
+        }
         func clearOlderTransitionRetention() {
             guard let retainedGeneration = committedTransitionGeneration,
                 generation > retainedGeneration
             else { return }
+            if holds { hold(committedTransitionRetainedRoots) }
             committedTransitionGeneration = nil
             committedTransitionRetainedByteCount = 0
             committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
@@ -649,6 +668,7 @@ public final class CBv2RecurrentRequestState {
         committedTransitionGeneration = nil
         committedTransitionRetainedByteCount = 0
         committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
+        held.removeAll(keepingCapacity: false)
         isReleased = true
     }
 }
@@ -880,6 +900,9 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.commit(generation: generation, keepPositions: keepPositions)
         finalized = true
+        if CBv2MTPGapReorder.enabled {
+            owner.hold((input, staged, stagedPrefixReplay))
+        }
         input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
         stagedPrefixReplay.removeAll(keepingCapacity: false)

@@ -65,7 +65,9 @@ public enum CBv2ParallelArgMax {
         let key = PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype)
         let plan = prepared(key)
         let partial = plan.reduce([logits, plan.bounds])
+        guard partial.count == 3 else { return nil }
         let final = plan.merge([partial[0], partial[1], partial[2], plan.parts])
+        guard final.count == 2 else { return nil }
         return (final[0], final[1])
     }
 
@@ -225,4 +227,169 @@ public enum CBv2ParallelArgMax {
             """,
         header: header,
         ensureRowContiguous: true)
+}
+
+/// Device results that are useful to an assistant, scoped to the very arrays
+/// used for this round. Finalization still reads the original acceptance packet.
+package struct CBv2MTPPrefoldSelection {
+    let targets: MLXArray
+    let drafts: MLXArray
+    let tokens: MLXArray
+    let position: MLXArray
+
+    package func inputs(matching targets: MLXArray, drafts: MLXArray)
+        -> (tokens: MLXArray, position: MLXArray)?
+    {
+        guard targets === self.targets, drafts === self.drafts else { return nil }
+        return (tokens, position)
+    }
+}
+
+extension CBv2ParallelArgMax {
+    struct Window {
+        let packet: MLXArray
+        let targets: MLXArray
+        let tokens: MLXArray
+        let position: MLXArray
+    }
+
+    private static let joinedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_JOIN_PICK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private static let joinLock = NSLock()
+    nonisolated(unsafe) private static var joins = [Int: MLXFast.MLXFastKernel.Launch]()
+
+    // A single group has one SIMD group per column. Each column uses the
+    // ordinary partial reduction and final comparator. The only inter-column
+    // reduction is the first disagreement, needed by the assistant alone.
+    private static let joinedKernel = MLXFast.metalKernel(
+        name: "cbv2_greedy_window_merge",
+        inputNames: ["pidx", "pval", "pbad", "dims", "window_ids"],
+        outputNames: ["packet", "targets", "safe_ids", "position"],
+        source: """
+            constexpr uint EMPTY = 0xFFFFFFFFu;
+            const uint lane = thread_index_in_simdgroup;
+            const uint row = simdgroup_index_in_threadgroup;
+            const uint parts = uint(dims[0]);
+            threadgroup int mismatch[WIDTH];
+            float bv = -metal::numeric_limits<float>::infinity();
+            uint bi = EMPTY;
+            int bad = 0;
+            for (uint p = lane; p < parts; p += 32) {
+              const size_t at = size_t(row) * parts + p;
+              bad |= pbad[at];
+              if (qwen4_pick_takes(bv, bi, pval[at], pidx[at])) {
+                bv = pval[at];
+                bi = pidx[at];
+              }
+            }
+            qwen4_pick_simd(bv, bi);
+            bad = simd_max(bad);
+            if (lane == 0) {
+              const int target = bad ? \(CBv2NonFiniteLogits.invalidTarget) : int(bi);
+              const int safe = metal::max(0, target);
+              targets[row] = target;
+              packet[WIDTH - 1 + row] = target;
+              safe_ids[row] = safe;
+              int miss = WIDTH - 1;
+              if (row + 1 < uint(WIDTH)) {
+                const int draft = window_ids[row + 1];
+                packet[row] = draft;
+                if (draft != safe) { miss = int(row); }
+              }
+              mismatch[row] = miss;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row == 0 && lane == 0) {
+              int first = WIDTH - 1;
+              for (int j = 0; j < WIDTH - 1; ++j) {
+                first = metal::min(first, mismatch[j]);
+              }
+              position[0] = first;
+            }
+            """,
+        header: header, ensureRowContiguous: true)
+
+    /// Qualify each width with synthetic partial results at model load.
+    /// No logits, draft IDs or request data survive a trial.
+    package static func prepareGreedyWindows() {
+        guard joinedEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        var checked = [Int: MLXFast.MLXFastKernel.Launch]()
+        for width in 2 ... 4 {
+            let passed = try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+                let launch = joinedKernel.prepare(
+                    template: [("WIDTH", width)],
+                    grid: (32, width, 1), threadGroup: (32, width, 1),
+                    outputShapes: [[2 * width - 1], [1, width], [1, width], [1]],
+                    outputDTypes: [.int32, .int32, .int32, .int32])
+                try fault.check()
+                for (probe, parts) in [31, 32, 1, 7, 31].enumerated() {
+                    let k = width - 1
+                    var ids = [UInt32](), values = [Float](), flags = [Int32]()
+                    var expected = [Int32](), drafts = [Int32]()
+                    for row in 0 ..< width {
+                        let id = Int32(100 + row)
+                        let bad = probe == 4 && row == k / 2
+                        for part in 0 ..< parts {
+                            ids.append(UInt32(id) + UInt32((parts - part - 1) * 256))
+                            values.append(bad && part == 1 ? .nan : Float(part / 2))
+                            flags.append(bad && part == 1 ? 1 : 0)
+                        }
+                        expected.append(bad ? CBv2NonFiniteLogits.invalidTarget : id)
+                        if row < k { drafts.append(probe == row ? id + 7 : id) }
+                    }
+                    let safe = expected.map { max(0, $0) }
+                    let mismatch = (0 ..< k).first { drafts[$0] != safe[$0] } ?? k
+                    let partials = [
+                        MLXArray(ids).reshaped(width, parts), MLXArray(values).reshaped(width, parts),
+                        MLXArray(flags).reshaped(width, parts), MLXArray([Int32(parts)]),
+                        MLXArray([Int32(6)] + drafts).reshaped(1, width),
+                    ]
+                    try fault.check()
+                    let out = launch(partials)
+                    try fault.check()
+                    guard out.count == 4 else { return nil }
+                    try checkedEval(out)
+                    let wanted = [drafts + expected, expected, safe, [Int32(mismatch)]]
+                    for (tensor, reference) in zip(out, wanted) {
+                        guard tensor.dtype == .int32, tensor.size == reference.count,
+                            tensor.asArray(Int32.self) == reference
+                        else { return nil }
+                    }
+                }
+                return launch
+            }
+            if let passed { checked[width] = passed }
+        }
+        joinLock.withLock { joins = checked }
+    }
+
+    static func greedyWindow(_ logits: MLXArray, packed: MLXArray, validVocab: Int?) -> Window? {
+        guard joinedEnabled, Device.defaultDevice().deviceType == .gpu,
+            logits.ndim == 3, logits.dim(0) == 1, (2 ... 4).contains(logits.dim(1)),
+            [.bfloat16, .float16, .float32].contains(logits.dtype),
+            packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == logits.dim(1),
+            packed.dtype == .int32
+        else { return nil }
+        let rows = logits.dim(1), vocab = logits.dim(2)
+        let limit = validVocab ?? vocab
+        guard limit >= 1, limit <= vocab, limit <= chunk * 32,
+            vocab < Int(Int32.max) - chunk,
+            let merge = joinLock.withLock({ joins[rows] })
+        else { return nil }
+        let plan = prepared(PickKey(rows: rows, width: vocab, limit: limit, dtype: logits.dtype))
+        let partial = plan.reduce([logits.reshaped(rows, vocab), plan.bounds])
+        guard partial.count == 3 else { return nil }
+        // The C bridge calls its error handler before returning a failed
+        // launch. Scope the new primitive so construction can fall back to
+        // the ordinary reduction on these same logits.
+        guard let result = try? withError({ fault in
+            let out = merge([partial[0], partial[1], partial[2], plan.parts, packed])
+            try fault.check()
+            return out
+        }), result.count == 4 else { return nil }
+        return Window(packet: result[0], targets: result[1], tokens: result[2], position: result[3])
+    }
 }

@@ -239,6 +239,12 @@ enum Qwen4ExpGDNGatedNorm {
             weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16,
             out.dim(1) >= 1, out.dim(1) <= 16
         else { return nil }
+        return launch(out: out, gate: gate, weight: weight, eps: eps)
+    }
+
+    private static func launch(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray
+    {
         let rows = out.size / 128
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         return kernel(
@@ -246,6 +252,88 @@ enum Qwen4ExpGDNGatedNorm {
             template: [("T", out.dtype)],
             grid: (32, rows, 1), threadGroup: (32, 1, 1),
             outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+    }
+
+    // MARK: Prompt windows
+
+    /// Prompt windows (more than 16 rows) take the same launch where the
+    /// load-time check matched the two launches at prompt widths. MLX picks
+    /// `rms_single_row` with one SIMD group for a 128-value axis at any row
+    /// count. `DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM=0` keeps two launches.
+    static let promptFlag = "DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM"
+    /// The switch, read once. A lab process may flip it between requests.
+    nonisolated(unsafe) static var promptEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[promptFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private static let promptLock = NSLock()
+    nonisolated(unsafe) private static var promptVerified = false
+
+    /// `gdn.gatedOutputNorm(out, gate:)` for a prompt window of a `qwen4L2`
+    /// layer with a sigmoid gate; nil where not covered or not verified.
+    static func applyPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray?
+    {
+        guard promptEnabled, promptLock.withLock({ promptVerified }), Qwen4ExpFusions.isEnabled,
+            Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            out.ndim == 4, out.dim(1) > 16, out.dim(-1) == 128, out.dtype == .bfloat16,
+            gate.shape == out.shape, gate.dtype == .bfloat16,
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
+        else { return nil }
+        return launch(out: out, gate: gate, weight: weight, eps: eps)
+    }
+
+    /// Load-time check at prompt widths against `MLXFast.rmsNorm` plus
+    /// `Qwen4ExpFusions.gatedNormFinish` (the two launches it replaces), on
+    /// the layer's norm weight. Inside `withError`: a mismatch or a launch
+    /// error keeps the two launches.
+    @discardableResult
+    static func preCheckPrompt(weight: MLXArray, eps: Float, valueHeads: Int) -> Bool {
+        promptLock.withLock { promptVerified = false }
+        guard promptEnabled, Qwen4ExpFusions.isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads > 0
+        else { return false }
+        prepare(eps: eps)
+        var failed = 0
+        let widths = [17, 77, 512]
+        let ok: Bool? = try? withError { error -> Bool in
+            for (index, width) in widths.enumerated() {
+                for (trial, magnitude) in [Float(0.02), 1, 40].enumerated() {
+                    let key = MLXRandom.split(
+                        key: MLXRandom.key(UInt64(0x4E4F_0000 + index * 8 + trial)), into: 2)
+                    let out = (MLXRandom.normal([1, width, valueHeads, 128], key: key[0])
+                        * magnitude).asType(.bfloat16)
+                    let gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
+                        .asType(.bfloat16)
+                    let got = launch(out: out, gate: gate, weight: weight, eps: eps)
+                    let want = Qwen4ExpFusions.gatedNormFinish(
+                        MLXFast.rmsNorm(out, weight: weight, eps: eps), gate
+                    ).asType(out.dtype)
+                    try error.check()
+                    let same =
+                        got.shape == want.shape && got.dtype == want.dtype
+                        ? all(got.view(dtype: .uint16) .== want.view(dtype: .uint16))
+                        : MLXArray(false)
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(same)
+                    if !same.item(Bool.self) { failed += 1 }
+                }
+            }
+            return failed == 0
+        }
+        let passed = ok == true
+        promptLock.withLock { promptVerified = passed }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-gdn-prompt-norm] load-time check: "
+                    + (passed
+                        ? "\(widths.count * 3) probes matched\n"
+                        : (ok == nil ? "launch error" : "\(failed) probes mismatched")
+                            + ", two launches kept\n")).utf8))
+        return passed
     }
 
     /// The epsilon constant evaluates on first use; create it before any

@@ -1244,6 +1244,14 @@ public final class EngineLoopV2: @unchecked Sendable {
         for commit in pending { commit() }
     }
 
+    /// Frees what recurrent commits dropped during this step
+    /// (`CBv2MTPGapReorder`), after the step's work was submitted.
+    func releaseHeldRecurrentArrays() {
+        for state in recurrentStates.values where state.holdsReleasedArrays {
+            state.releaseHeldArrays()
+        }
+    }
+
     /// Telemetry / test hooks.
     // Engine-queue-only. Opt-in observation, never a stream/device override.
     private var reportedFirstCheckedForwardStream = false
@@ -3195,7 +3203,10 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
-        defer { flushDeferredRecurrentCommits() }
+        defer {
+            flushDeferredRecurrentCommits()
+            releaseHeldRecurrentArrays()
+        }
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
