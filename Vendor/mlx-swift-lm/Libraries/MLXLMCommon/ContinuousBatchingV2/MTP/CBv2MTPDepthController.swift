@@ -1208,7 +1208,12 @@ struct CBv2MTPFixedDepthGate {
     /// Share of the gap to the prior an unobserved position closes per round.
     static let relaxation = 1.0 / 16
     /// Cost of one more draft step and verify row, relative to a depth-1 round.
-    static let stepCost = 0.19
+    /// 0.24 (was 0.19): above the measured cost of the row itself, because a
+    /// planned second draft is also paid for when it is built and then
+    /// dropped or rejected. Plans one draft more often; drafts only. From
+    /// the prior the gate still plans two after two rejected second drafts
+    /// in a row, as at 0.19.
+    static let stepCost = 0.24
     static let maximumDepth = 7
 
     private(set) var probabilities = [Double](repeating: prior, count: maximumDepth)

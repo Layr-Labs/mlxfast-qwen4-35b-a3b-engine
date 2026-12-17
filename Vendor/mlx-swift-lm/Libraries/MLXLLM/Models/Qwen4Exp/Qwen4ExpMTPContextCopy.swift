@@ -60,6 +60,73 @@ final class Qwen4ExpMTPContextCopy {
     }()
     static let defaultShortEnterMatch = 6
 
+    /// `DARKBLOOM_QWEN4_MTP_COPY_TEXT_END=0/off/false/no` disables. A request
+    /// that holds one text and then the start of the same text again (the
+    /// text repeated once) is copied up to the end of the text, and the
+    /// output most often leaves the copy there. `textEnd` is the index of
+    /// the last token before the repeat begins, or nil when the committed
+    /// tokens do not repeat their start exactly once. Used to decide
+    /// whether the next copied window is predicted (`predictNextLongCopyWindow`)
+    /// and, with `skipsTextEndSeparator`, which tokens a copy proposes there.
+    /// Read once.
+    static let stopsPredictionAtTextEnd: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TEXT_END"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_COPY_TEXT_END_SKIP=0/off/false/no` disables. A
+    /// copy that reaches `textEnd` proposes the tokens after the separator
+    /// instead of the separator (`proposal`). Read once.
+    static let skipsTextEndSeparator: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TEXT_END_SKIP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    /// Tokens of the text's start (from its second token: the first may be
+    /// tokenized differently after a separator) that must repeat.
+    static let textRepeatMatch = 16
+    /// The earliest index at which a repeat of the start is looked for.
+    static let textRepeatMinimumStart = 32
+    private var textEndTokenCount = -1
+    private var textEndIndex: Int?
+
+    /// The source index a copy of a once-repeated text should not be
+    /// predicted across: two tokens before the index where
+    /// `tokens[1 ..< 1 + textRepeatMatch]` appears again (the separator in
+    /// front of the repeated first token). nil when the start repeats never
+    /// or more than once (a text repeated many times is followed through its
+    /// ends), or when the repeat begins with the request's own first token
+    /// (an exact cycle). Depends only on `tokens`; cached per token count.
+    private func textEnd() -> Int? {
+        guard Self.stopsPredictionAtTextEnd else { return nil }
+        if textEndTokenCount == tokens.count { return textEndIndex }
+        textEndTokenCount = tokens.count
+        textEndIndex = nil
+        let span = Self.textRepeatMatch
+        guard tokens.count >= Self.textRepeatMinimumStart + span else { return nil }
+        let lastStart = tokens.count - span
+        var found = -1
+        var start = Self.textRepeatMinimumStart
+        while start <= lastStart {
+            var length = 0
+            while length < span && tokens[start + length] == tokens[1 + length] {
+                length += 1
+            }
+            if length == span {
+                if found >= 0 { return nil }
+                found = start
+                start += span
+            } else {
+                start += 1
+            }
+        }
+        // Only the shape this rule was read from: the repeat's first token
+        // differs from the request's first token (it follows a separator).
+        // An exact cycle is left alone.
+        if found >= 2, tokens[found - 1] != tokens[0] { textEndIndex = found - 2 }
+        return textEndIndex
+    }
+
     var count: Int { tokens.count }
 
     private static func key(_ a: Int32, _ b: Int32, _ c: Int32) -> UInt64 {
@@ -94,6 +161,8 @@ final class Qwen4ExpMTPContextCopy {
 
     private func truncate(to length: Int) {
         tokens.removeSubrange(length...)
+        textEndTokenCount = -1
+        textEndIndex = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -160,6 +229,19 @@ final class Qwen4ExpMTPContextCopy {
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
         guard last - first >= Self.minimumCopy else { return [] }
+        // The copy reaches the end of a once-repeated text: the separator
+        // there is the token the output most often leaves out, so the drafts
+        // step over it and go on with the tokens after it. Same number of
+        // drafts; the target verifies each one as before.
+        if Self.skipsTextEndSeparator, let end = textEnd(), first <= end, end < last {
+            let stop = min(tokens.count, last + 1)
+            let before: ArraySlice<Int32> = tokens[first ..< end]
+            let after: ArraySlice<Int32> = tokens[(end + 1) ..< stop]
+            var drafts: [Int] = before.map { Int($0) }
+            drafts.append(contentsOf: after.map { Int($0) })
+            guard drafts.count >= Self.minimumCopy else { return [] }
+            return drafts
+        }
         return tokens[first ..< last].map(Int.init)
     }
 
@@ -207,6 +289,16 @@ final class Qwen4ExpMTPContextCopy {
         let nextFirst = currentFirst + depth
         let nextLast = nextFirst + 1 + depth
         guard nextLast <= tokens.count else { return nil }
+        // This round's drafts, or the bonus token the next window would
+        // start from, reach the end of a once-repeated text: the output most
+        // often leaves the copy there, so the next window is not predicted.
+        // With `skipsTextEndSeparator` the next round's drafts differ from
+        // the tokens predicted here as soon as they reach it, so a window
+        // whose drafts would include it is not predicted either.
+        if let end = textEnd(), currentFirst <= end {
+            if end <= nextFirst { return nil }
+            if Self.skipsTextEndSeparator, end < nextLast { return nil }
+        }
         for i in 0 ..< depth {
             if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
         }

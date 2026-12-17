@@ -3008,7 +3008,8 @@ final class Qwen4ExpDecoderLayer: Module {
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
         let mlpBranch = P.stage("moe") {
             if moeTailRows > 0 {
-                return routedMLP(mlpMixed, tailRows: moeTailRows)
+                let oneRow: Bool = Qwen4ExpLastLayerTail.oneRowMoEVerified
+                return routedMLP(mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow)
             }
             let mlpInput = Qwen4ExpWeightWarm.beforeMLP(
                 mlpMixed,
@@ -3030,11 +3031,17 @@ final class Qwen4ExpDecoderLayer: Module {
     /// differently from the unsorted reduction every smaller cohort and the
     /// one-request call use. Unsorted, each (row, expert) pair stays its own
     /// M = 1 gathered product and per-assignment down-projection QMV.
-    func routedMLP(_ x: MLXArray, tailRows: Int = 0) -> MLXArray {
+    ///
+    /// `replicateLastRow` (with `tailRows > 0`, `Qwen4ExpLastLayerTail.oneRowMoEVerified`):
+    /// the routed experts of the tail see only the last row, repeated, so only
+    /// that row's output is meaningful (checked at load against the tail).
+    func routedMLP(_ x: MLXArray, tailRows: Int = 0, replicateLastRow: Bool = false) -> MLXArray {
         guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
-            if let fast = Qwen4ExpSparseMoePrefill.apply(mlp, x, tailRows: tailRows) {
+            if let fast = Qwen4ExpSparseMoePrefill.apply(
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+            {
                 return fast
             }
             if tailRows > 0 {
@@ -3974,6 +3981,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
+        Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         if configuration.modelType.hasPrefix("qwen4_moe") {
