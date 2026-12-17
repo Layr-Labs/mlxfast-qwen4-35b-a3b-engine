@@ -1,0 +1,121 @@
+// Copyright © 2026 Eigen Labs / Darkbloom.
+
+import MLX
+import MLXLMCommon
+import MLXNN
+
+/// A full context-copy streak can evaluate the assistant's cache writes
+/// without evaluating its attention result. Keep the wide query projection
+/// off the cache graph. The original query graph remains available on a miss.
+struct Qwen4ExpCopyCache {
+    typealias Rows = (keys: MLXArray, values: MLXArray, index: MLXArray)
+
+    private static let enabled =
+        Qwen4ExpInlineMTPAssistant.cacheOnlyOnCopy
+        && Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LAZY_COPY_QUERY")
+        && !Qwen4ExpMTPDraftProfile.enabled
+    private var widths = Set<Int>()
+    private var stream: StreamOrDevice?
+
+    func project(_ layer: Qwen4ExpAttention, _ x: MLXArray, offsets: MLXArray) -> Rows? {
+        guard x.ndim == 3, widths.contains(x.dim(1)), stream == StreamOrDevice.default,
+            x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16,
+            let key = layer.indexer.denseKeyOnlyLinear()
+        else { return nil }
+        return Self.project(layer, x, key: key, offsets: offsets, split: true)
+    }
+
+    private static func project(
+        _ layer: Qwen4ExpAttention, _ x: MLXArray, key: Linear, offsets: MLXArray, split: Bool
+    ) -> Rows? {
+        let w = x.dim(1)
+        let q, k, v, index: MLXArray
+        if split {
+            guard let p = Qwen4ExpQSAProjectionFold.project(x, [layer.kProj, layer.vProj, key]),
+                p.count == 3
+            else { return nil }
+            k = p[0].reshaped(1, w, 2, 256)
+            v = p[1]
+            index = p[2]
+            // Each head of the fused norm/RoPE kernel is independent. Reuse
+            // the two key heads for its unused Q output, with no Q weights.
+            q = k
+        } else {
+            let banks = [layer.qProj, layer.kProj, layer.vProj, key]
+            let result = w <= 2
+                ? Qwen4ExpQSAProjectionFold.project(x, banks, tile: true)
+                : Qwen4ExpLocalTileFold.project(x, banks, tile: true)
+            guard let p = result, p.count == 4 else { return nil }
+            let halves = p[0].reshaped(1, w, 16, 512).split(parts: 2, axis: -1)
+            guard halves.count == 2 else { return nil }
+            q = halves[0]
+            k = p[1].reshaped(1, w, 2, 256)
+            v = p[2]
+            index = p[3]
+        }
+        guard let rotated = Qwen4ExpQSAQKKernel.apply(
+            q: q, k: k, qWeight: split ? layer.kNorm.weight : layer.qNorm.weight,
+            kWeight: layer.kNorm.weight, eps: layer.qNorm.eps, offsets: offsets,
+            rotaryDim: layer.ropeDims, base: layer.ropeBase)
+        else { return nil }
+        return (rotated.keys, v, index)
+    }
+
+    static func prepare(_ layer: Qwen4ExpAttention) -> Self {
+        var result = Self()
+        guard enabled, Device.defaultDevice().deviceType == .gpu, layer.tileProjectionFold,
+            layer.rope is RoPE, layer.attentionHeads == 16, layer.kvHeads == 2,
+            layer.headDim == 256, layer.indexer.kvHeads == 1, layer.indexer.headDim == 128,
+            Qwen4ExpDenseIndexKeyOnly.isEnabled, Qwen4ExpQSAQKKernel.isEnabled,
+            let key = layer.indexer.denseKeyOnlyLinear(),
+            [layer.qProj, layer.kProj, layer.vProj, key].map({ $0.weight.dim(0) })
+                == [8192, 512, 512, 128]
+        else { return result }
+        result.stream = .default
+        for width in 2 ... 4 {
+            if preferSplit(layer, key: key, width: width) { result.widths.insert(width) }
+        }
+        return result
+    }
+
+    private static func preferSplit(_ layer: Qwen4ExpAttention, key: Linear, width: Int) -> Bool {
+        (try? withError { fault -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            let probes = try [0, 113, 1_023].enumerated().map { i, offset in
+                let seed = MLXRandom.key(UInt64(0x514b_5600 + 4 * width + i))
+                let x = MLXRandom.normal([1, width, 2048], key: seed).asType(.bfloat16)
+                let position = MLXArray([Int32(offset)])
+                try fault.check()
+                return (x, position)
+            }
+            func outputs(_ split: Bool, _ i: Int) throws -> [MLXArray] {
+                let (x, position) = probes[i]
+                guard let p = project(layer, x, key: key, offsets: position, split: split) else {
+                    return []
+                }
+                try fault.check()
+                return [p.keys, p.values, p.index]
+            }
+            for i in probes.indices {
+                let stock = try outputs(false, i)
+                let other = try outputs(true, i)
+                guard stock.count == 3, other.count == 3 else { return false }
+                try checkedEval(stock, other)
+                for (a, b) in zip(stock, other) {
+                    guard Qwen4ExpPrefillMoE.sameBits(a, b) else { return false }
+                }
+            }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "copy KV and raw index width=\(width)", outputs: 3
+            ) { alternative, i in
+                // The ordinary projection graph is built even on a hit. It is
+                // only evaluated if the next round actually needs the draft.
+                let original = try outputs(false, i)
+                guard original.count == 3 else { return [] }
+                return alternative ? try outputs(true, i) : original
+            }
+            try fault.check()
+            return faster
+        }) ?? false
+    }
+}

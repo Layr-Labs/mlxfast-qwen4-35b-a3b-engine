@@ -3939,6 +3939,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             // aliases before releasing request state and refunding capacity.
             previous.recurrentEvaluations.removeAll()
         }
+        // An empty preemption list can leave the preceding confirmed
+        // generation queued. A pre-bind failure must settle it before
+        // discarding pending generations owned by this failed step.
+        flushDeferredRecurrentCommits()
         for assignment in plan.assignments {
             // Earlier successful forwards/serial target columns in this failed
             // step may have queued recurrent generations. Their GPU work is

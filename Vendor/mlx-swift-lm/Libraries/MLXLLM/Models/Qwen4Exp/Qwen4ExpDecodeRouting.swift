@@ -98,6 +98,7 @@ enum Qwen4ExpFusedRouter {
             threadGroup: (64, 1, 1),
             outputShapes: [[rows, 8], [rows, 8]],
             outputDTypes: [.uint32, .bfloat16])
+        guard outputs.count == 2 else { return nil }
         let shape = Array(logits.shape.dropLast()) + [8]
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
     }
@@ -340,7 +341,7 @@ enum Qwen4ExpRouterGEMV {
             if launchCache.count < 64 { launchCache[lkey] = built }
             return built
         }
-        return launch([x, weight])[0]
+        return launch([x, weight]).first
     }
 
     /// Load-time bit-exact check of `multiTokenKernel` against `kernel` for
@@ -365,28 +366,27 @@ enum Qwen4ExpRouterGEMV {
         for rows in 1 ... multiTokenMaxRows {
             let x = (MLXRandom.normal([1, rows, inputs], key: MLXRandom.key(UInt64(9_100 + rows)))
                 * Float(0.5)).asType(weight.dtype)
-            let got = multiTokenKernel(
-                [x, weight],
-                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                grid: (32, outputs, 1), threadGroup: (32, 2, 1),
-                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])[0]
-            let want = kernel(
-                [x, weight],
-                template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
-                outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])[0]
-            eval(got, want)
             checked += 1
-            let ok: Bool
-            if weight.dtype.size == 2 {
-                ok =
-                    notEqual(got.view(dtype: .uint16), want.view(dtype: .uint16))
-                    .asType(.int32).sum().item(Int.self) == 0
-            } else {
-                ok =
-                    notEqual(got.view(dtype: .uint32), want.view(dtype: .uint32))
-                    .asType(.int32).sum().item(Int.self) == 0
-            }
+            let ok = (try? withError { fault -> Bool in
+                let got = multiTokenKernel(
+                    [x, weight],
+                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                    grid: (32, outputs, 1), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
+                let want = kernel(
+                    [x, weight],
+                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+                    grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
+                try fault.check()
+                guard let got, let want else { return false }
+                try checkedEval(got, want)
+                let bits: DType = weight.dtype.size == 2 ? .uint16 : .uint32
+                let a = got.view(dtype: bits)
+                let b = want.view(dtype: bits)
+                try fault.check()
+                return Qwen4ExpPrefillMoE.sameBits(a, b)
+            }) ?? false
             if !ok { failed += 1 }
         }
         let key = MultiTokenKey(dtype: weight.dtype, inputs: inputs, outputs: outputs)

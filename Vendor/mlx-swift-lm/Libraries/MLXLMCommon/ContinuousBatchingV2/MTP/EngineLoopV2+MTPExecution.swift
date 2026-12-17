@@ -2,6 +2,7 @@
 //
 // MTP row classification and lazy MLX graph construction.
 
+import Cmlx
 import Foundation
 import MLX
 
@@ -10,6 +11,56 @@ import MLX
 /// keeps the ordinary chain, including when a request joins a cohort.
 package protocol CBv2MTPCopyWindowState: CBv2MTPRequestState {
     var singleRequestCopyDepth: Int? { get set }
+}
+
+/// Only the exact, already-built singleton window can opt into an earlier
+/// first layer. No token, request or MLX object survives the synchronous call.
+package enum CBv2CopiedVerify {
+    static let enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_PACK", default: "1"] == "1"
+    private static let earlyMixer =
+        ProcessInfo.processInfo.environment[
+            "DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT", default: "1"] == "1"
+    @TaskLocal private static var window: ObjectIdentifier?
+
+    package static func matches(_ tokens: MLXArray) -> Bool {
+        window == ObjectIdentifier(tokens)
+    }
+
+    static func withWindow<R>(
+        _ tokens: MLXArray?, roots: [MLXArray], _ body: () throws -> R
+    ) throws -> R {
+        // A missing or pending K buffer keeps the ordinary schedule.
+        // A thrown error may consume a failed GPU event, so propagate it.
+        guard let tokens, earlyMixer, let prior = roots.first(where: { $0.ndim == 4 }),
+            try prior.evaluatedBufferInfo() != nil
+        else { return try body() }
+        return try $window.withValue(ObjectIdentifier(tokens), operation: body)
+    }
+
+    /// Direct-copy draft steps already returned one host-created Int32 each.
+    /// Read only available backing, never evaluate a lazy view or wait on a
+    /// proposal. A miss keeps the original concatenation and submission order.
+    static func pack(seed: Int32, drafts: [MLXArray]) throws -> MLXArray? {
+        guard (1 ... 3).contains(drafts.count) else { return nil }
+        return try withError { fault -> MLXArray? in
+            var ids = [seed]
+            ids.reserveCapacity(1 + drafts.count)
+            for token in drafts {
+                guard token.dtype == .int32, token.ndim == 1, token.dim(0) == 1,
+                    let info = try token.evaluatedBufferInfo(), info.isRowContiguous,
+                    info.dataOffset == 0, info.dataElements == 1, info.allocatedBytes >= 4,
+                    let data = mlx_array_data_int32(token.ctx)
+                else { return nil }
+                ids.append(withExtendedLifetime(token) { data.pointee })
+            }
+            let packed = MLXArray(ids, [1, ids.count])
+            try fault.check()
+            guard packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == ids.count,
+                packed.dtype == .int32 else { return nil }
+            return packed
+        }
+    }
 }
 
 struct CBv2MTPRowWork {
@@ -604,7 +655,7 @@ extension EngineLoopV2 {
         try CBv2NativePagedMTPWork.current?.finishOrdinaryConstruction()
         let verifyRows = work.filter { $0.carry != nil }
         let verify = try mtpBuildVerifyGraph(
-            verifyRows, driver: mtp, cacheInnerState: &cacheInnerState)
+            verifyRows, driver: mtp, singleton: work.count == 1, cacheInnerState: &cacheInnerState)
 
         // Plain sampled tokens stay in plan order. Verify rows are finalized
         // from the target-authoritative acceptance packet instead.
@@ -764,6 +815,7 @@ extension EngineLoopV2 {
     private func mtpBuildVerifyGraph(
         _ verifyRows: [CBv2MTPRowWork],
         driver mtp: CBv2MTPRoundDriver,
+        singleton: Bool,
         cacheInnerState: inout [MLXArray]
     ) throws -> CBv2MTPRoundInFlight.Verify? {
         guard !verifyRows.isEmpty else { return nil }
@@ -856,6 +908,7 @@ extension EngineLoopV2 {
         let seedColumn = MLXArray(seedTokens).reshaped([batch, 1])
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
+        var copiedWindow: MLXArray?
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
@@ -891,6 +944,7 @@ extension EngineLoopV2 {
                 seedColumn[$0 ..< $0 + 1, 0...]
             }
             var currentHidden = carryHiddens
+            var allDirect = singleton && batch == 1
             for draftIndex in 0 ..< k {
                 var nextRows: [MLXArray] = []
                 var nextHiddens: [MLXArray] = []
@@ -958,6 +1012,7 @@ extension EngineLoopV2 {
                 let submitsStep =
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
+                if submitsStep { allDirect = false }
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -982,6 +1037,19 @@ extension EngineLoopV2 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
                 }
+            }
+            if allDirect, draftSteps.count == plannedDepth, CBv2CopiedVerify.enabled,
+                let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,
+                state.singleRequestCopyDepth == plannedDepth, stateful.roundUsesCopiedDrafts(state),
+                !verifyRows[0].rec.cancelRequested, !verifyRows[0].rec.isPaused,
+                scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                nativeShutdownState == nil, CBv2NativePagedMTPWork.current == nil,
+                attentionPacket == nil, attentionMetadata == nil, buildingForwardShapes == nil,
+                CBv2DeferredHostFill.current == nil, let pool = (backend as? PagedKVBackend)?.pool,
+                !pool.usesStepOwnedAttention, pool.nativeModelBinding == nil,
+                !pool.writeValidation.isFaulted, Device.defaultDevice().deviceType == .gpu
+            {
+                copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
             }
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
@@ -1033,7 +1101,7 @@ extension EngineLoopV2 {
         let packedTokens: MLXArray?
         let draftIDs: MLXArray
         if canPackTokens {
-            let packed = concatenated(targetColumns, axis: 1)
+            let packed = copiedWindow ?? concatenated(targetColumns, axis: 1)
             packedTokens = packed
             draftIDs = packed[0..., 1...]
         } else {
@@ -1053,8 +1121,10 @@ extension EngineLoopV2 {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
+        let target = try CBv2CopiedVerify.withWindow(copiedWindow, roots: assistantEvalTargets) {
+            try mtpBuildTargetVerification(
+                columns: targetColumns, rows: verifyRows, driver: mtp, packedTokens: packedTokens)
+        }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
