@@ -226,7 +226,9 @@ enum PagedDirectVectorSDPA {
             for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan)
         ) {
             let shape = [1, qL, qH * headDim]
-            return (verifyPlan ? (lanesVerified ? lanesKernel ?? verifyKernel : verifyKernel) : kernel).prepare(
+            let verified = lanesVerified && queries.dtype == .bfloat16
+            let verify = verified ? lanesKernel ?? verifyKernel : verifyKernel
+            return (verifyPlan ? verify : kernel).prepare(
                 template: [
                     ("T", queries.dtype),
                     ("KVH", kvH),
@@ -401,7 +403,10 @@ enum PagedDirectVectorSDPA {
     /// turn. The same operations on the same values. Compared with
     /// `verifyKernel` at load (`preCheckLanes`); a difference or a failed
     /// launch keeps it. Kill: `DARKBLOOM_QWEN4_SDPA_GATE_LANES=0`.
+    // Read under cacheLock while choosing a launch. A new measurement
+    // invalidates any cached verify descriptor associated with the old one.
     nonisolated(unsafe) private static var lanesVerified = false
+    nonisolated(unsafe) private static var laneGeneration: UInt = 0
     private static let lanesKernel: MLXFast.MLXFastKernel? = {
         func replacing(_ text: String, _ old: String, _ new: String) -> String? {
             text.components(separatedBy: old).count == 2
@@ -444,17 +449,35 @@ enum PagedDirectVectorSDPA {
             mutableInputs: ["segment"])
     }()
 
-    /// Both kernels on random windows of two to four tokens at two history
-    /// lengths, every output word. Returns the differing values; nil: not run.
+    /// Compare all three outputs and the backing segments on identical,
+    /// independently allocated inputs. A failure keeps the ordinary launch.
     static func preCheckLanes() throws -> Int? {
-        lanesVerified = false
+        let generation = cacheLock.withLock {
+            laneGeneration &+= 1
+            if lanesVerified {
+                lanesVerified = false
+                launchCache = launchCache.filter { !$0.key.verifyPlan }
+            }
+            return laneGeneration
+        }
+        let count = try withError { fault in try compareLanes(fault) }
+        if count == 0 {
+            cacheLock.withLock {
+                guard generation == laneGeneration else { return }
+                launchCache = launchCache.filter { !$0.key.verifyPlan }
+                lanesVerified = true
+            }
+        }
+        return count
+    }
+
+    private static func compareLanes(_ fault: ErrorBox) throws -> Int? {
         guard let lanes = lanesKernel else { return nil }
         let (heads, kvHeads, pages) = (16, 2, 48)
         let half = pages * kvHeads * pageSize * headDim
         func random(_ shape: [Int], _ seed: Int, _ scale: Float) -> MLXArray {
             (MLXRandom.normal(shape, key: MLXRandom.key(UInt64(seed))) * scale).asType(.bfloat16)
         }
-        var differing = 0
         for width in 2 ... 4 {
             for frontier in [509, 630] {
                 let seed = 8_000 + width * 100 + frontier
@@ -466,9 +489,11 @@ enum PagedDirectVectorSDPA {
                 let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), 0])
                 let perTile = width >= 3 ? 2 : 1
                 let shape = [1, width, heads * headDim]
-                func run(_ kernel: MLXFast.MLXFastKernel) -> MLXArray {
+                try fault.check()
+                func run(_ kernel: MLXFast.MLXFastKernel) throws -> [MLXArray] {
                     let storage = random([2 * half], seed + 4, 1)
-                    return kernel(
+                    try fault.check()
+                    let valuesOut = kernel(
                         [
                             queries, keys, values, gate, storage, table, MLXArray([Int32(frontier)]),
                             meta, cachedVBase(half), MLXArray([Int32(0)]), cachedScale(0.0625),
@@ -478,16 +503,24 @@ enum PagedDirectVectorSDPA {
                             ("GQA", heads / kvHeads), ("HPT", perTile), ("DO_CAUSAL", true),
                         ],
                         grid: (1024 * heads / perTile, width, 1), threadGroup: (1024, 1, 1),
-                        outputShapes: [shape, [1], [1]], outputDTypes: [.bfloat16, .int32, .int32])[0]
+                        outputShapes: [shape, [1], [1]], outputDTypes: [.bfloat16, .int32, .int32])
+                    try fault.check()
+                    guard valuesOut.count == 3 else { return [] }
+                    return valuesOut + [storage]
                 }
-                let (stock, spread) = (run(verifyKernel), run(lanes))
-                eval(stock, spread)
-                differing += notEqual(stock.view(dtype: .uint16), spread.view(dtype: .uint16))
-                    .asType(.int32).sum().item(Int.self)
+                let stock = try run(verifyKernel)
+                let spread = try run(lanes)
+                guard stock.count == 4, spread.count == 4 else { return -1 }
+                try checkedEval(stock, spread)
+                for (a, b) in zip(stock, spread) {
+                    guard a.dtype == b.dtype, a.shape == b.shape,
+                        a.asData(access: .copy).data == b.asData(access: .copy).data
+                    else { return 1 }
+                    try fault.check()
+                }
             }
         }
-        lanesVerified = differing == 0
-        return differing
+        return 0
     }
 
     private static let kernelSource = """

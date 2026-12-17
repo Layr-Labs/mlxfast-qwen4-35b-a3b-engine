@@ -1,7 +1,8 @@
 // Copyright © 2026 Eigen Labs / Darkbloom.
 //
-// A3B short windows. Both schedules use the original slots from any front.
+// A3B short windows. All schedules use the original slots from any front.
 // DARKBLOOM_QWEN4_MOE_PACKED_TAIL=0 keeps tryMoETail at every width.
+// DARKBLOOM_QWEN4_MOE_MATCHED_TAIL=0 excludes only SIMD-local weight reuse.
 
 import Foundation
 import MLX
@@ -17,7 +18,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split
+        case parallel, split, matched
     }
 
     private struct Plan {
@@ -161,13 +162,36 @@ struct Qwen4ExpExpertTail {
             probes.append((0, args, reference))
         }
 
+        let stock = best[0]
         var winner: Plan?
-        for method in [Method.parallel, .split] {
+        for method in [Method.parallel, .split, .matched] {
+            if method == .matched && !Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_MATCHED_TAIL") {
+                continue
+            }
             let trial = try? withError { error -> (Plan, [Run])? in
                 let plan = makePlan(method, rows: rows)
                 try error.check()
                 let runs = problems.map { $0.runner(plan) }
-                for p in probes {
+                var checks = probes
+                if method == .matched {
+                    // Check each nonempty subset of tokens, including experts
+                    // first seen after row zero. Keep it out of the timings.
+                    var ids = (0 ..< rows * 8).map { UInt32(224 + $0) }
+                    for t in 0 ..< rows {
+                        var rank = 3 * t
+                        for mask in 1 ..< (1 << rows) where mask & (1 << t) != 0 {
+                            ids[t * 8 + rank % 8] = UInt32(mask - 1)
+                            rank += 1
+                        }
+                    }
+                    var args = overlap
+                    args[2] = MLXArray(ids).reshaped(rows, 8)
+                    guard let reference = stock(args).first else { return nil }
+                    try error.check()
+                    try checkedEval(reference)
+                    checks.append((0, args, reference))
+                }
+                for p in checks {
                     guard let result = runs[p.bank](p.args).first else { return nil }
                     try error.check()
                     try checkedEval(result)
@@ -224,6 +248,12 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
+    private static let matched = MLXFast.metalKernel(
+        name: "qwen4_tail_matched", inputNames: names,
+        outputNames: ["ys", "yr"], source: matchedSource,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+        ensureRowContiguous: true)
+
     private static func makePlan(_ method: Method, rows: Int) -> Plan {
         let launch: Launch
         switch method {
@@ -232,10 +262,11 @@ struct Qwen4ExpExpertTail {
                 template: [("T", DType.bfloat16), ("N", 2048)],
                 grid: (32, 9 * rows, 512), threadGroup: (32, 9, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
-        case .split:
-            launch = split.prepare(
+        case .split, .matched:
+            let jobs = method == .matched ? 2 + 8 * rows : 1 + 8 * rows
+            launch = (method == .matched ? matched : split).prepare(
                 template: [("T", DType.bfloat16), ("N", 2048), ("W", rows)],
-                grid: (32, 2 * (1 + 8 * rows), 256), threadGroup: (32, 2, 1),
+                grid: (32, 2 * jobs, method == .matched ? 128 : 256), threadGroup: (32, 2, 1),
                 outputShapes: [[rows, 2048], [rows, 8, 2048]],
                 outputDTypes: [.bfloat16, .bfloat16])
         }
@@ -335,6 +366,80 @@ struct Qwen4ExpExpertTail {
           vec<T, 4> quad;
           tail_down4<T, 4, 1>(xr + slot * 512, w_r, s_r, b_r, first, lane, &quad);
           if (lane == 0) *(device vec<T, 4>*)(yr + slot * N + n) = quad;
+        }
+        """
+
+    // Two shared jobs cover sixteen channels. Each routed job covers the
+    // same channels for one slot and every other slot with its expert ID.
+    // Only the first occurrence loads weights. There is no global map.
+    private static let matchedSource = """
+        static_assert(W >= 2 && W <= 4 && N == 2048, "one lane per assignment");
+        const uint job = threadgroup_position_in_grid.y;
+        const uint tile = threadgroup_position_in_grid.z * 16;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (job < 2) {
+          const uint n = tile + job * 8 + sg * 4;
+          vec<T, 4> shared[W];
+          tail_down4<T, 8, W>(xs, w_s, s_s, b_s, n, lane, shared);
+          if (lane == 0) {
+            #pragma unroll
+            for (uint t = 0; t < W; ++t) *(device vec<T, 4>*)(ys + t * N + n) = shared[t];
+          }
+          return;
+        }
+
+        // All lanes agree on the bit set and owner, including at slot 31.
+        const uint slot = job - 2;
+        const uint id = lane < W * 8 ? idx[lane] : 256u;
+        const uint expert = simd_shuffle(id, ushort(slot));
+        uint slots = simd_or(id == expert ? (1u << lane) : 0u);
+        if ((slots & ((1u << slot) - 1u)) != 0u) return;
+
+        // K=512 is a single 16-value step. Issue all eight independent
+        // weight reads before the first dot. Each lane owns one scale/bias
+        // pair per four channels, shared by four neighboring lanes.
+        const uint n = tile + sg * 8;
+        const uint first = expert * N + n;
+        uint2 words[8];
+        #pragma unroll
+        for (uint r = 0; r < 8; ++r) {
+          const uint pos = (first + r) * 64 + lane * 2;
+          words[r] = uint2(*(const device packed_uint2*)(w_r + pos));
+        }
+        float scales[8], biases[8];
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+          const uint pos = first * 8 + j * 32 + lane;
+          const uint pair = as_type<uint>(vec<T, 2>(s_r[pos], b_r[pos]));
+          #pragma unroll
+          for (uint q = 0; q < 4; ++q) {
+            const auto v = as_type<vec<T, 2>>(simd_shuffle(pair, ushort(q * 8 + lane / 4)));
+            scales[j * 4 + q] = float(v.x);
+            biases[j * 4 + q] = float(v.y);
+          }
+        }
+
+        // One independent dot per (slot, channel). Scatter each rounded
+        // projection to its original rank for the existing ordered combine.
+        while (slots != 0u) {
+          const uint s = ctz(slots);
+          slots &= slots - 1u;
+          float xv[16];
+          const float sum = dedup_qmv_load_vector<T, 16, 4>(xr + s * 512 + lane * 16, xv);
+          #pragma unroll
+          for (uint j = 0; j < 2; ++j) {
+            vec<T, 4> quad;
+            #pragma unroll
+            for (uint q = 0; q < 4; ++q) {
+              const uint r = j * 4 + q;
+              float acc = 0.0f;
+              acc += dedup_qmv_qdot_bytes<16, 4>(
+                  (const thread uint8_t*)&words[r], xv, scales[r], biases[r], sum);
+              quad[q] = T(simd_sum(acc));
+            }
+            if (lane == 0) *(device vec<T, 4>*)(yr + s * N + n + j * 4) = quad;
+          }
         }
         """
 }

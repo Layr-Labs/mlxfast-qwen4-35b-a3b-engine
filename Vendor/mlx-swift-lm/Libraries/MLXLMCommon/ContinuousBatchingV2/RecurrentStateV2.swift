@@ -716,6 +716,20 @@ public final class CBv2RecurrentStateEvaluation {
         staged[modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
     }
 
+    // A compact verification can still need the ordinary stack producer
+    // for an individual layer. Scope that conversion to just this layer
+    // and width so unrelated stages keep their lifecycle checks.
+    private var stackReplay: (layer: Int, positions: Int)?
+
+    package func withStackReplay<R>(
+        layer: Int, positions: Int, _ build: () throws -> R
+    ) rethrows -> R {
+        let saved = stackReplay
+        stackReplay = (layer, positions)
+        defer { stackReplay = saved }
+        return try build()
+    }
+
     /// Stage one layer's CAPTURED per-position states for an MTP verify
     /// window: `conv`/`ssm` carry a leading position axis of length
     /// `positions` (`[S, ...]`) where index `s` is the state after consuming
@@ -728,6 +742,35 @@ public final class CBv2RecurrentStateEvaluation {
         guard positions >= 1 else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "captured stage requires at least one position")
+        }
+        if let request = stackReplay {
+            guard request.layer == modelLayerIndex, request.positions == positions,
+                positions >= 2, conv.ndim > 0, ssm.ndim > 0,
+                conv.dim(0) == positions, ssm.dim(0) == positions
+            else {
+                throw CBv2RecurrentStateError.lifecycleViolation(
+                    "captured replay fallback requires the expected layer and position axis")
+            }
+            let (bytes, overflow) = conv.nbytes.addingReportingOverflow(ssm.nbytes)
+            guard !overflow else {
+                throw CBv2RecurrentStateError.lifecycleViolation("captured replay size overflow")
+            }
+            // Both the last row and a strict prefix are views into the same
+            // two stacks. The normal committed-state charge covers one row.
+            let extra = bytes - bytes / positions
+            let roots = [conv, ssm]
+            try stagePrefixReplay(
+                modelLayerIndex: modelLayerIndex, positions: positions,
+                finalConv: conv[(positions - 1) ..< positions],
+                finalSSM: ssm[(positions - 1) ..< positions],
+                materializedByteCount: bytes, evaluationRoots: roots,
+                strictReplayRetainedByteCount: extra, strictReplayRetainedRoots: roots,
+                fullAcceptanceRetainedByteCount: extra, fullAcceptanceRetainedRoots: roots,
+                replay: { keep in
+                    CBv2RecurrentLayerState(
+                        conv: conv[(keep - 1) ..< keep], ssm: ssm[(keep - 1) ..< keep])
+                })
+            return
         }
         if let existing = stagedCapturedPositions, existing != positions {
             throw CBv2RecurrentStateError.lifecycleViolation(

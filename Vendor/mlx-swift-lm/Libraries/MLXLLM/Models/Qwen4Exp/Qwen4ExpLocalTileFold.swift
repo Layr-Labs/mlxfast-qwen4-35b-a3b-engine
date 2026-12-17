@@ -309,6 +309,21 @@ enum Qwen4ExpLocalTileFold {
         return Array(outputs[0 ..< used])
     }
 
+    // Assistant-only split. Each SIMD group unpacks two weight rows once
+    // across the window. Stop at T3 so bank four is never read or written.
+    static func copyLaunch(width: Int) -> MLXFast.MLXFastKernel.Launch {
+        kernel.prepare(
+            template: [
+                ("T", DType.bfloat16), ("K_SIZE", 2048),
+                ("N0", 512), ("N1", 512), ("N2", 128), ("N3", 512),
+                ("T1", 128), ("T2", 256), ("T3", 288),
+                ("ROWS", 2), ("TOKENS_PER_TG", width), ("PARTIAL", 0),
+            ],
+            grid: (32, 2, 288), threadGroup: (32, 2, 1),
+            outputShapes: [[1, width, 512], [1, width, 512], [1, width, 128], [1]],
+            outputDTypes: Array(repeating: .bfloat16, count: 4))
+    }
+
     private static let kernelHeader = """
         using namespace metal;
 

@@ -159,10 +159,24 @@ enum Qwen4ExpWeightWarm {
     static func before(
         _ input: MLXArray, _ window: Window, weights: [MLXArray], anchor: MLXArray
     ) -> MLXArray {
-        guard input.ndim == 3, input.dim(0) == 1, (1 ... 4).contains(input.dim(1)),
-            (input.dim(1) < 4 ? windows : fourRowWindows).contains(window),
-            (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
+        guard input.ndim == 3, input.dim(0) == 1,
+            let plan = plan(window, rows: input.dim(1), weights: weights)
         else { return input }
+        let outputs = weights.count == 1
+            ? plan([weights[0], anchor]) : plan([weights[0], weights[1], anchor])
+        guard outputs.count == 1 else { return input }
+        return depends(input: input, dependencies: outputs)
+    }
+
+    // Resolve readiness and physical layout on actual weights. A compiler
+    // placeholder has neither. The launch itself carries no weight reference.
+    static func plan(_ window: Window, rows: Int, weights: [MLXArray])
+        -> MLXFast.MLXFastKernel.Launch?
+    {
+        guard (1 ... 4).contains(rows),
+            (rows < 4 ? windows : fourRowWindows).contains(window),
+            (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
+        else { return nil }
         let threads = groups * threadsPerGroup
         let budget = maximumBytes / weights.count
         // The named QKV bank is a lazy leading view of the fused allocation.
@@ -171,12 +185,8 @@ enum Qwen4ExpWeightWarm {
         let view = weights.count == 1 && window == .inProjection
         let first = lines(weights[0], budget: budget, checkedByKernel: view)
         let second = weights.count == 2 ? lines(weights[1], budget: budget) : 0
-        guard first >= threads, weights.count == 1 || second >= threads else { return input }
-        let plan = launch(Span(first: first, second: second, checkLayoutOnDevice: view))
-        let outputs = weights.count == 1
-            ? plan([weights[0], anchor]) : plan([weights[0], weights[1], anchor])
-        guard outputs.count == 1 else { return input }
-        return depends(input: input, dependencies: outputs)
+        guard first >= threads, weights.count == 1 || second >= threads else { return nil }
+        return launch(Span(first: first, second: second, checkLayoutOnDevice: view))
     }
 
     private static func source(banks: Int) -> String {

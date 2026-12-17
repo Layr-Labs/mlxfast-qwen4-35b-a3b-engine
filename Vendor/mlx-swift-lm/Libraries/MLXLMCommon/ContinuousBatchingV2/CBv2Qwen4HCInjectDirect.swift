@@ -27,7 +27,7 @@ package enum CBv2Qwen4HCInjectDirect {
     package static func launch(
         x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray, partitions: Int,
         simdGroups: Int = 8
-    ) -> MLXArray {
+    ) -> MLXArray? {
         let (m, k) = (x.dim(0), x.dim(1))
         precondition(partitions % simdGroups == 0 && weight.dim(0) == 4)
         return kernel(
@@ -36,7 +36,7 @@ package enum CBv2Qwen4HCInjectDirect {
                 ("T", x.dtype), ("P", partitions), ("S", simdGroups), ("K", k),
             ],
             grid: ((m + 7) / 8 * 32 * simdGroups, 1, 1), threadGroup: (32 * simdGroups, 1, 1),
-            outputShapes: [[m, 4]], outputDTypes: [x.dtype])[0]
+            outputShapes: [[m, 4]], outputDTypes: [x.dtype]).first
     }
 
     private static let kernel = MLXFast.metalKernel(

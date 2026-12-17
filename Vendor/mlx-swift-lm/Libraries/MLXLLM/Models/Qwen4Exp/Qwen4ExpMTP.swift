@@ -484,6 +484,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         {
             attention.projectionRows = .prepare(attention, assistant: true)
             attention.copyCache = .prepare(attention)
+            attention.canonicalIndex = Qwen4ExpCanonicalIndexPositions.prepared
         }
         return assistant
     }
@@ -1684,8 +1685,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// - The QSA index side-state of each head layer: raw keys and position
     ///   ids grow in `Qwen4ExpPooledIndex.tokenStep` steps with at most one
     ///   step of headroom (`Qwen4ExpIndexCapacity.growthCapacity`), and a
-    ///   rollback leaves a logical view whose next append rebuilds the bank:
-    ///   current, successor and a non-donated copy. Pooled keys double from
+    ///   rollback may leave a logical view whose next append rebuilds the
+    ///   bank. Even when retaining capacity, charge current, successor and
+    ///   a non-donated copy. Pooled keys double from
     ///   one step of blocks: four. Priced at `index`: the dtypes the head
     ///   stores (`headIndexPricing`), or float32 keys and three int64
     ///   position planes (`IndexPricing.envelope`).
@@ -3413,6 +3415,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return 1
     }
 
+    private static let keepIndexCapacity =
+        enabledUnlessOff("DARKBLOOM_QWEN4_MTP_KEEP_INDEX_CAPACITY")
+        && Qwen4ExpIndexCapacity.isEnabled()
+
+    /// After dadon's 89f94a85. Only a padded, live first bank can survive
+    /// rollback. An exact-width array might itself be a snapshot handle.
+    private func canKeepIndex(_ layer: CBv2LayerCache, from count: Int) -> Bool {
+        let capacity = Qwen4ExpPooledIndex.tokenStep
+        guard Self.keepIndexCapacity, count > 0, count < capacity,
+            Self.isMoETarget(modelType: target.configuration.modelType),
+            layer.rows.count == 1, let row = layer.rows[0] as? CBv2FullSequenceKV,
+            row.absoluteOffset == count, !layer.qwen4HasWriteFault,
+            layer.qwen4PooledIndexKeys == nil, layer.qwen4PooledIndexBlocks == 0,
+            layer.qwen4IndexTokenCount == count, row.qwen4IndexTokenCount == count,
+            row.qwen4PooledIndexKeys == nil, row.qwen4PooledIndexBlocks == 0,
+            let keys = layer.qwen4IndexKeys, keys === row.qwen4IndexKeys, !(keys is MaterializedArray),
+            keys.dtype == .bfloat16, keys.shape == [1, capacity, target.configuration.indexerHeadDim],
+            let ids = layer.qwen4IndexPositionIds, ids === row.qwen4IndexPositionIds,
+            ids.dtype == .int32, ids.shape == [1, capacity]
+        else { return false }
+        return true
+    }
+
     private func trim(state: RequestState, to offset: Int) {
         let rollback = state.cacheOffset - offset
         precondition(rollback >= 0, "Lightning MTP cache checkpoint moved forward")
@@ -3423,11 +3448,30 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             }
             let keys = layer.qwen4IndexKeys
             let positions = layer.qwen4IndexPositionIds
+            // A second trim can drop a retained bank to zero before the next
+            // append. Match the width that a trim without retention left behind
+            // so a larger append still adopts its incoming key/position dtype.
+            if offset == 0, layer.rows.count == 1,
+                (layer.rows[0] as? CBv2FullSequenceKV)?.qwen4RetainedIndexCapacity == true
+            {
+                layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(keys, length: rollback)
+                layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(
+                    positions, length: rollback)
+            }
+            // Doubling a logical bank up to half a page and rounding it up
+            // reaches one page, exactly the capacity retained here.
+            let keep = offset > 0 && offset <= Qwen4ExpPooledIndex.tokenStep / 2
+                && state.owner == ObjectIdentifier(self)
+                && canKeepIndex(layer, from: offset + rollback)
             for row in layer.rows {
                 row.rollback(rollback)
+                (row as? CBv2FullSequenceKV)?.qwen4RetainedIndexCapacity = keep
             }
+            // setRows harvests min(initialized, row.absoluteOffset), rebinds
+            // that same bank, and rebuilds the device's RoPE offset. Rejected
+            // columns stay outside the frontier until overwritten by append.
             layer.setRows(layer.rows)
-            if offset > 0 {
+            if offset > 0, !keep {
                 layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(
                     keys, length: offset)
                 layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(

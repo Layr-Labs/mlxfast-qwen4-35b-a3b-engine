@@ -16,7 +16,9 @@
 //     pages. Qwen4 text blocks use `CBv2AttentionV1.maskMode` — the same
 //     `.causal` / window-array choice as the contiguous backend — so a
 //     multi-chunk Qwen4 prefill cannot drift across MLX's mask
-//     specializations (MLX #3384). Other models and vision keep absolute BOOL
+//     specializations (MLX #3384). Cold D=256 Qwen4 blocks can reuse the
+//     identical Boolean matrix after a device check on composed SDPA.
+//     Other models and vision keep absolute BOOL
 //     overlay; softcap still uses the composed reference (SDPA cannot
 //     express softcap). The chunk is attended in QUERY BLOCKS
 //     (`CBv2AttentionV1.queryBlockSize`, shared kill switch
@@ -657,6 +659,44 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         scale: Float, sinks: MLXArray?
     ) -> MLXArray {
+        updateAndAttendImpl(
+            queries: queries, keys: keys, values: values, scale: scale, sinks: sinks, prompt: nil)
+    }
+
+    /// The caller can specialize the pure SDPA part of a cold, full, dense
+    /// Qwen4 text chunk. Keep validation, layer submission, every K/V write,
+    /// its fence and the device offset advance on the ordinary path. Nil is
+    /// possible only before entering it. The result may be one query block.
+    package func qwen4AttendPromptBlocks(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        attend: @escaping (MLXArray, MLXArray, MLXArray) -> MLXArray?
+    ) -> MLXArray? {
+        guard queries.ndim == 4, CBv2AttentionV1.queryBlockSize == 128,
+            CBv2AttentionV1.shouldBlockQueries(queries.dim(2)), acceptsPromptKVWithoutAttention,
+            kind.qwen4IndexerCompressRatio != nil, kind.attention == .full, !kind.isBidirectional,
+            !kind.hasSinks, attentionSoftcap == nil, !prefillMirrorAllowed, pagedRows.count == 1,
+            kind.queryHeads == 16, kind.kvHeads == 2, kind.headDim == 256,
+            pool.layerDTypes[layerIndex] == .bfloat16, scale == 0.0625,
+            queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,
+            queries.shape == [1, 16, queries.dim(2), 256],
+            keys.shape == [1, 2, queries.dim(2), 256], values.shape == keys.shape,
+            !CBv2AttentionV1.usesFusedCausalPrefill(
+                kind: kind, queries: queries, values: values, softcap: nil, hasSpanContext: false)
+        else { return nil }
+        let row = pagedRows[0]
+        guard !row.isReleased, row.absoluteOffset == 0, row.baseOffset == 0,
+            row.frozenHighWater == 0, row.windowSize == nil, row.ringPages == nil,
+            row.maxLength >= queries.dim(2), row.groupKey == pool.groupKey(forLayer: layerIndex),
+            row.pool === pool
+        else { return nil }
+        return updateAndAttendImpl(
+            queries: queries, keys: keys, values: values, scale: scale, sinks: nil, prompt: attend)
+    }
+
+    private func updateAndAttendImpl(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scale: Float, sinks: MLXArray?, prompt: ((MLXArray, MLXArray, MLXArray) -> MLXArray?)?
+    ) -> MLXArray {
         guard
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
@@ -802,6 +842,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     dtype: queries.dtype)
                 let kv = prepareRetainedWork(rawKV, row: row)
                 views.append(kv)
+                // A failed optional graph must use this same K/V view. Re-entering
+                // updateAndAttend would write and advance this row a second time.
+                if let prompt, !pool.writeValidation.isFaulted, kv.historyCount == 0,
+                    kv.queryCount == l, let output = prompt(slice(queries), kv.keys, kv.values)
+                {
+                    return output
+                }
                 return prefillAttend(
                     queries: slice(queries), kv: kv, scale: scale, sinks: chunkSinks)
             }
@@ -2367,12 +2414,21 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         if kind.qwen4IndexerCompressRatio != nil,
             boundSpanContext == nil, attentionSoftcap == nil
         {
+            let mode = CBv2AttentionV1.maskMode(
+                L: queries.dim(2), kL: keys.dim(2), window: window,
+                bidirectional: kind.isBidirectional)
+            if case .causal = mode, kind.attention == .full, !kind.isBidirectional, !kind.hasSinks,
+                sinks == nil, preparedMask == nil, pagedRows.count == 1,
+                !mtpSerializesRectangularAttention, !mtpBatchesRectangularAttention,
+                kind.sharesKVWithLayer == nil, kind.queryHeads == 16, kind.kvHeads == 2,
+                kind.headDim == 256, kind.valueHeadDim == 256,
+                let output = CBv2Qwen4CausalSoftmax.attend(queries, keys, values, scale: scale)
+            {
+                return output
+            }
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: keys, values: values, scale: scale,
-                mask: CBv2AttentionV1.maskMode(
-                    L: queries.dim(2), kL: keys.dim(2), window: window,
-                    bidirectional: kind.isBidirectional),
-                sinks: sinks)
+                mask: mode, sinks: sinks)
         }
 
         var mask = preparedMask ?? prefillCausalMask(qpos: qpos, kpos: kpos, window: window)

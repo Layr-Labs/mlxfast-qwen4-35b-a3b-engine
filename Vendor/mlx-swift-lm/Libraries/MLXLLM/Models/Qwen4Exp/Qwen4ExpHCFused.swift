@@ -205,8 +205,15 @@ enum Qwen4ExpHCFused {
             Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
             Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
             Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
-            let original = groupedUpmixActKernel
+            let grouped = groupedUpmixActKernel
         else { return }
+        // Calibrate against the active grouped implementation. Keep the
+        // canonical result for the correctness check, including the edge case.
+        let original = Qwen4ExpHCUpmixLanes.verified
+            ? Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true) ?? grouped : grouped
+        let stripes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_LANES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let splitStreams = !["0", "false", "off", "no"].contains(stripes ?? "")
         for width in 2 ... 4 {
             let key = UpmixLaunchKey(
                 kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
@@ -235,40 +242,88 @@ enum Qwen4ExpHCFused {
                     ])
                 }
                 let reference = upmixLaunch(key, kernel: original, allowPair: false)
-                let groups = 2 * ((width + 1) / 2)
-                let candidate = pairedUpmixKernel.prepare(
-                    template: [("T", DType.bfloat16), ("TOKENS", width)],
-                    grid: (32, groups * 1025, 1), threadGroup: (32, groups, 1),
-                    outputShapes: [[1, width, 2048], [1, width, 4]],
-                    outputDTypes: [.bfloat16, .bfloat16])
+                let canonical = original === grouped ? reference : upmixLaunch(
+                    UpmixLaunchKey(
+                        kernel: ObjectIdentifier(grouped), tokens: width, hidden: 2048, hcCount: 4,
+                        rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
+                        grouped: true), kernel: grouped, allowPair: false)
                 try error.check()
                 CBv2DeferredHostFill.resolveBeforeEvaluation()
-                for inputs in samples {
-                    let ref = reference(inputs)
-                    let got = candidate(inputs)
-                    try error.check()
-                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
-                        ref[1].shape == [1, width, 4]
-                    else { return nil }
-                    try checkedEval(ref, got)
-                    for (a, b) in zip(ref, got) {
-                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
-                        else { return nil }
-                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                        try error.check()
-                        try checkedEval(same)
-                        guard same.item(Bool.self) else { return nil }
+                // A finite dot cannot distinguish lane-dependent propagation
+                // of competing NaN payloads. Keep these raw BF16 sentinels out
+                // of the timing samples and compare both outputs as UInt16.
+                var checks = samples
+                if splitStreams, let first = samples.first {
+                    var streams = [UInt16](repeating: 0x3f80, count: width * 8192)
+                    for (i, bits) in [UInt16(0x7fc1), 0x7fc2, 0xffc3, 0xffc4].enumerated() {
+                        streams[i * 2048] = bits
                     }
-                }
-                try error.check()
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    "paired HC upmix rows=\(width)", outputs: 2
-                ) { paired, i in
-                    let out = (paired ? candidate : reference)(samples[i])
+                    var dots = [UInt16](repeating: 0, count: width * 256)
+                    for lane in 0 ..< 32 { dots[256 + lane * 8] = UInt16(0x7fc1 + lane) }
+                    let h = MLXArray(streams, [1, width, 8192])
+                    let x = MLXArray(dots, [1, width, 256])
                     try error.check()
-                    return out
+                    var edge = first
+                    edge[4] = h.view(dtype: .bfloat16)
+                    edge[5] = x.view(dtype: .bfloat16)
+                    try error.check()
+                    checks.append(edge)
                 }
-                return faster ? candidate : nil
+                var winner: MLXFast.MLXFastKernel.Launch?
+                // First resolve the existing paired route. Compare every new tile
+                // with the stock outputs and time it against the current winner.
+                // A failed probe must not invalidate an earlier successful choice.
+                func consider(_ tile: Int, lanes: Bool) {
+                    let incumbent = winner ?? reference
+                    let better = try? withError { probe -> MLXFast.MLXFastKernel.Launch? in
+                        let groups = 2 * ((width + tile - 1) / tile)
+                        let candidate = pairedUpmixKernel.prepare(
+                            template: [
+                                ("T", DType.bfloat16), ("TOKENS", width),
+                                ("TILE", tile), ("LANES", lanes ? 1 : 0),
+                            ],
+                            grid: (32, groups * 1025, 1), threadGroup: (32, groups, 1),
+                            outputShapes: [[1, width, 2048], [1, width, 4]],
+                            outputDTypes: [.bfloat16, .bfloat16])
+                        try probe.check()
+                        for inputs in checks {
+                            let ref = canonical(inputs)
+                            try probe.check()
+                            let got = candidate(inputs)
+                            try probe.check()
+                            guard ref.count == 2, got.count == 2,
+                                ref[0].shape == [1, width, 2048], ref[1].shape == [1, width, 4]
+                            else { return nil }
+                            try checkedEval(ref, got)
+                            for (a, b) in zip(ref, got) {
+                                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                                else { return nil }
+                                let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                                try probe.check()
+                                try checkedEval(same)
+                                guard same.item(Bool.self) else { return nil }
+                            }
+                        }
+                        try probe.check()
+                        let label = lanes ? "HC stream lanes tile=\(tile)" : "paired HC upmix"
+                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                            "\(label) rows=\(width)", outputs: 2, timeGraphConstruction: !lanes
+                        ) { alternative, i in
+                            let out = (alternative ? candidate : incumbent)(samples[i])
+                            try probe.check()
+                            return out
+                        }
+                        return faster ? candidate : nil
+                    }
+                    if let better { winner = better }
+                }
+                consider(2, lanes: false)
+                if splitStreams {
+                    consider(1, lanes: true)
+                    consider(2, lanes: true)
+                    if width == 4 { consider(4, lanes: true) }
+                }
+                return winner
             }
             if let selected { launchCacheLock.withLock { upmixLaunchCache[key]?.paired = selected } }
         }
@@ -444,8 +499,7 @@ enum Qwen4ExpHCFused {
         // `actOnce`: the up-mix reads launch A's activations.
         let actKernel = activated == nil ? nil : (grouped ? groupedUpmixActKernel : upmixActKernel)
         let stockUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
-        // `Qwen4ExpHCUpmixLanes`: the four stream gates side by side; it also
-        // replaces the paired launch, which takes them in turn.
+        // Attach the chosen tile to the exact grouped kernel used in serving.
         let lanesKernel =
             Qwen4ExpHCUpmixLanes.verified && plan.up.bits == 8
             ? Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped) : nil
@@ -456,7 +510,7 @@ enum Qwen4ExpHCFused {
                 hcCount: plan.hcCount, rows: plan.rows, dtype: hyper.dtype, bits: plan.up.bits,
                 groupSize: plan.up.groupSize, packsPerThread: plan.packsPerThread, grouped: grouped),
             kernel: selectedUpmixKernel,
-            allowPair: lanesKernel == nil && plan.windowLimit == maxTokens && actKernel != nil && grouped
+            allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
                 && tokenGrouped == nil && actOnceOverride == nil)
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if actKernel != nil, let activated {
@@ -717,16 +771,16 @@ enum Qwen4ExpHCFused {
                 ensureRowContiguous: true)
         }
 
-    /// The stock up-mix kernel of a kind (`Qwen4ExpHCUpmixLanes.preCheck`).
-    static func stockUpmixKernel(act: Bool, grouped: Bool) -> MLXFast.MLXFastKernel? {
-        act ? (grouped ? groupedUpmixActKernel : upmixActKernel)
-            : (grouped ? groupedUpmixKernel : upmixKernel)
-    }
-
     /// Tests only: whether both act-once up-mix kernels exist.
     static var actKernelsAvailable: Bool {
         upmixActKernel != nil && groupedUpmixActKernel != nil
             && qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: false) != nil
+    }
+
+    /// The stock up-mix kernel of a kind (`Qwen4ExpHCUpmixLanes.preCheck`).
+    static func stockUpmixKernel(act: Bool, grouped: Bool) -> MLXFast.MLXFastKernel? {
+        act ? (grouped ? groupedUpmixActKernel : upmixActKernel)
+            : (grouped ? groupedUpmixKernel : upmixKernel)
     }
 }
 
@@ -2286,7 +2340,9 @@ private let tailSource = """
     }
     """
 
-// W8 g64, K=256. Each SIMD group owns one column and up to two tokens.
+// W8 g64, K=256. One SIMD group per column and TILE consecutive tokens.
+// The lane schedule extends akki-rock05's four-way stream epilogue to
+// multiple tokens. Quad t computes the four products of token t.
 // Read the two native uint words independently. A row-contiguous view can
 // begin four bytes from a buffer boundary, so uint2* would over-align it.
 private let pairedUpmixSource = """
@@ -2304,12 +2360,21 @@ private let pairedUpmixSource = """
         return;
     }
     const uint column = tg * 2 + sg % 2;
-    const uint first = (sg / 2) * 2;
-    float xv[2][8];
-    float sum[2];
-    T up[2][4];
+    static_assert(TILE == 1 || TILE == 2 || TILE == 4, "upmix rows per SIMD");
+    const uint first = (sg / 2) * TILE;
+    const uint stream = lane % 4;
+    const uint slot = (lane / 4) % TILE;
+    const uint tok = first + slot;
+    T own = T(0);
+    T input = T(0);
+    if (LANES && tok < TOKENS) {
+        input = normed[tok * 8192 + column + stream * 2048];
+    }
+    float xv[TILE][8];
+    float sum[TILE];
+    T up[TILE][4];
     _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < 2; ++t) {
+    for (int t = 0; t < TILE; ++t) {
         if (first + t >= TOKENS) continue;
         T xb[8];
         for (int i = 0; i < 8; ++i) xb[i] = act[(first + t) * 256 + lane * 8 + i];
@@ -2324,7 +2389,7 @@ private let pairedUpmixSource = """
         const float scale = float(scales[row * 4 + lane / 8]);
         const float bias = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < TILE; ++t) {
             if (first + t >= TOKENS) continue;
             // hcu_qdot<8, 8>, then the original one-block accumulation.
             float accum = 0.0f;
@@ -2332,12 +2397,33 @@ private let pairedUpmixSource = """
             for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
             float result = 0.0f;
             result += scale * accum + sum[t] * bias;
-            up[t][s] = T(simd_sum(result));
+            T z = T(simd_sum(result));
+            if (LANES) {
+                if (uint(t) == slot && uint(s) == stream) own = z;
+            } else {
+                up[t][s] = z;
+            }
         }
     }
-    if (lane == 0) {
+    if (LANES) {
+        T gate = hcu_sigmoid(own);
+        T product = gate * input;
+        T lifted = product + T(0);
+        // Keep the shuffles uniform, even for the short last tile. Only
+        // the first lane of a live quad writes. Shuffle bits, not FP values.
+        const uint bits = uint(as_type<ushort>(lifted));
+        T next1 = as_type<T>(ushort(simd_shuffle_xor(bits, ushort(1))));
+        T next2 = as_type<T>(ushort(simd_shuffle_xor(bits, ushort(2))));
+        T next3 = as_type<T>(ushort(simd_shuffle_xor(bits, ushort(3))));
+        if (lane < 4 * TILE && stream == 0 && tok < TOKENS) {
+            T total = next1 + lifted;
+            total = next2 + total;
+            total = next3 + total;
+            mixed[tok * 2048 + column] = total * T(0.25f);
+        }
+    } else if (lane == 0) {
         _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < TILE; ++t) {
             if (first + t >= TOKENS) continue;
             T zero = T(0);
             T total = zero;

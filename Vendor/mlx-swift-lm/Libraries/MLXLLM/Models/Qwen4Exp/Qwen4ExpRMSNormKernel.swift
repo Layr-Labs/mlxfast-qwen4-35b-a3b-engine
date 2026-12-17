@@ -581,6 +581,18 @@ enum Qwen4ExpQSAQKKernel {
         return (outputs[0], outputs[1])
     }
 
+    // Reuse the key branch unchanged. With HQ=0 the query slot supplies
+    // only the batch and length metadata, and the query output stays unused.
+    static func copyLaunch(width: Int) -> MLXFast.MLXFastKernel.Launch {
+        kernel.prepare(
+            template: [
+                ("T", DType.bfloat16), ("D", 256), ("HQ", 0), ("HK", 2),
+                ("ROT", 64), ("CONTRACT", 2),
+            ],
+            grid: (32, 1, 2 * width), threadGroup: (32, 1, 1),
+            outputShapes: [[1], [1, 2, width, 256]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_qsa_qk_norm_rope",
         inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
