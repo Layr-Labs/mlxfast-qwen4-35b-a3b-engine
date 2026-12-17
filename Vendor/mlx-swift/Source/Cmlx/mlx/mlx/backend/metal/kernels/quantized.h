@@ -880,6 +880,58 @@ inline float qdot6_fast_pair(
   return scale * accum + sum * bias;
 }
 
+// Compile-time switches for the short affine QMV paths. No extra buffers,
+// dispatches or threadgroup storage. Set the master to 0 for the prior code.
+#ifndef MLX_QMV_STRIP19
+#define MLX_QMV_STRIP19 1
+#endif
+#ifndef MLX_QMV_STRIP19_FACTORS
+#define MLX_QMV_STRIP19_FACTORS MLX_QMV_STRIP19
+#endif
+#ifndef MLX_QMV_STRIP19_WEIGHTS
+#define MLX_QMV_STRIP19_WEIGHTS MLX_QMV_STRIP19
+#endif
+#ifndef MLX_QMV_STRIP19_WIDE
+#define MLX_QMV_STRIP19_WIDE MLX_QMV_STRIP19
+#endif
+
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_WEIGHTS
+// Exactly eight weight bytes per lane. Preserve the two different qdot
+// accumulator trees. Packed vectors only require the original scalar alignment.
+template <int bits>
+inline float qdot_packed_lane8(
+    const device uint8_t* w,
+    const thread float* x,
+    float scale,
+    float bias,
+    float sum) {
+  static_assert(bits == 4 || bits == 8, "eight bytes per lane");
+  float accum = 0;
+  if constexpr (bits == 4) {
+    const ushort4 words = ushort4(*(const device packed_ushort4*)w);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      accum +=
+          (x[4 * i] * (words[i] & 0x000f) +
+           x[4 * i + 1] * (words[i] & 0x00f0) +
+           x[4 * i + 2] * (words[i] & 0x0f00) +
+           x[4 * i + 3] * (words[i] & 0xf000));
+    }
+  } else {
+    const uint2 words = uint2(*(const device packed_uint2*)w);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uchar4 bytes = as_type<uchar4>(words[i]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        accum += x[4 * i + j] * bytes[j];
+      }
+    }
+  }
+  return scale * accum + sum * bias;
+}
+#endif
+
 template <typename T, int group_size, int bits, bool partial_rows = false>
 METAL_FUNC void qmv_fast_impl(
     const device uint32_t* w,
@@ -927,6 +979,15 @@ METAL_FUNC void qmv_fast_impl(
     last_row = min(last_row, out_vec_size - 1 - out_row);
   }
 
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_FACTORS
+  constexpr bool strip = sizeof(T) == 2 &&
+      (group_size == 64 || group_size == 128) &&
+      (bits == 4 || bits == 6 || bits == 8);
+  const device T* scale_base = scales;
+  const device T* bias_base = biases;
+  uint factor = 0;
+#endif
+
   ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
   scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
   biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
@@ -936,6 +997,21 @@ METAL_FUNC void qmv_fast_impl(
   const int aligned_end = (in_vec_size / block_size) * block_size;
 
   for (int k = 0; k < aligned_end; k += block_size) {
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_FACTORS
+    // Each octet publishes eight consecutive groups of one output row.
+    // The full SIMD group enters the shuffle, even on a partial row tile.
+    if constexpr (strip) {
+      static_assert(results_per_simdgroup == 4 && SIMD_SIZE == 32, "four octets");
+      static_assert((8 * group_size) % block_size == 0, "whole blocks per strip");
+      if (k % (8 * group_size) == 0) {
+        const int sr = min(int(simd_lid >> 3), last_row);
+        const int g = min(k / group_size + int(simd_lid & 7u), in_vec_size_g - 1);
+        const int idx = (out_row + sr) * in_vec_size_g + g;
+        factor = as_type<uint>(ushort2(
+            as_type<ushort>(scale_base[idx]), as_type<ushort>(bias_base[idx])));
+      }
+    }
+#endif
     U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
 
     for (int row = 0; row < results_per_simdgroup; row++) {
@@ -947,8 +1023,29 @@ METAL_FUNC void qmv_fast_impl(
       const device T* sl = scales + src * in_vec_size_g;
       const device T* bl = biases + src * in_vec_size_g;
 
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_FACTORS
+      U s, b;
+      if constexpr (strip) {
+        const ushort owner = ushort(
+            8 * row + ((k / group_size) & 7) + simd_lid / scale_step_per_thread);
+        const ushort2 sb = as_type<ushort2>(simd_shuffle(factor, owner));
+        s = as_type<T>(sb.x);
+        b = as_type<T>(sb.y);
+      } else {
+        s = sl[0];
+        b = bl[0];
+      }
+#else
       U s = sl[0];
       U b = bl[0];
+#endif
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_WEIGHTS
+      if constexpr ((bits == 4 || bits == 8) && sizeof(T) == 2 &&
+                    (group_size == 64 || group_size == 128)) {
+        static_assert(values_per_thread * bits == 64, "one packed load");
+        result[row] += qdot_packed_lane8<bits>(wl, x_thread, s, b, sum);
+      } else
+#endif
       if constexpr (bits == 6 && sizeof(T) == 2 &&
                     (group_size == 64 || group_size == 128)) {
         static_assert(values_per_thread == 8, "one pair of six-bit packs");
@@ -1273,9 +1370,29 @@ METAL_FUNC void qmv_wide_impl(
       for (int v = 0; v < vecs_per_tg; v++) {
         const device T* xc = xv[v] + k0;
         U acc = 0;
+#if MLX_QMV_STRIP19 && MLX_QMV_STRIP19_WIDE
+        if constexpr (sizeof(T) == 2 && k_lanes == 8 &&
+                      vecs_per_tg >= 2 && vecs_per_tg <= 4 &&
+                      (group_size == 64 || group_size == 128) &&
+                      (bits == 4 || bits == 6 || bits == 8)) {
+          // Two scalar-aligned reads. Retain the eight serial FP32 updates
+          // and the independent per-chunk rounding boundary.
 #pragma unroll
-        for (int i = 0; i < sub; i++) {
-          acc += static_cast<U>(xc[i]) * w_dq[i];
+          for (int h = 0; h < 2; ++h) {
+            const ushort4 raw = ushort4(*(const device packed_ushort4*)(xc + 4 * h));
+            const vec<T, 4> act = as_type<vec<T, 4>>(raw);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              acc += static_cast<U>(act[j]) * w_dq[4 * h + j];
+            }
+          }
+        } else
+#endif
+        {
+#pragma unroll
+          for (int i = 0; i < sub; i++) {
+            acc += static_cast<U>(xc[i]) * w_dq[i];
+          }
         }
         result[v] += acc;
       }
