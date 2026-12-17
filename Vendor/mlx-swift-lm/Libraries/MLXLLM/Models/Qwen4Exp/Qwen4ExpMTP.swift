@@ -476,7 +476,6 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         }
         Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
         Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
-        Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
         assistant.prepareDraftHeadRows()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
@@ -2150,11 +2149,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let tokens =
             state.backlogTokens.count == 1
             ? state.backlogTokens[0] : concatenated(state.backlogTokens, axis: 1)
-        // Only the cache arrays below are evaluated: no Q projection
-        // (`Qwen4ExpPrimeQueryFree`, checked at load).
-        _ = Qwen4ExpPrimeQueryFree.$active.withValue(Qwen4ExpPrimeQueryFree.enabled) {
-            moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
-        }
+        _ = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
         state.primedPrompt = (hidden, tokens, frontier)
         state.backlogHidden.removeAll(keepingCapacity: true)
         state.backlogTokens.removeAll(keepingCapacity: true)
@@ -2322,6 +2317,33 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 return consumed
             }
             revertPrefold(state)
+        }
+        // A whole context-copy round consumes no head proposals. Keep the
+        // ordinary trusted carry in the backlog until a head round needs it.
+        // Cold priming and shorter copies still take the standard path.
+        if isFirstStep, state.prefold == nil, !state.coldPromptReplayEligible,
+            state.primedPrompt == nil, state.cacheOffset > 0,
+            state.copiesFullLongWindow, state.copyPrefixMissCooldown == 0,
+            let depth = state.singleRequestCopyDepth, state.backlogInputCount < 96,
+            let copy = state.contextCopy,
+            copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth) != nil
+        {
+            state.roundBaseOffset = state.cacheOffset
+            state.roundValidHistoryOffset = state.cacheOffset
+            state.roundDraftSteps = 1
+            state.roundSkippedColdInputCount = 0
+            state.roundInFlight = true
+            state.targetHiddenFrontier = nil
+            state.backlogHidden.append(hidden)
+            state.backlogTokens.append(tokens)
+            let draft = MLXArray([Int32(state.roundCopy[0])])
+            state.roundRoots.append(draft)
+            if Self.roundLog {
+                state.roundLogTokens.append(tokens.reshaped([-1]))
+                state.roundLogTokens.append(draft)
+            }
+            state.roundStepCopied = true
+            return (draft, hidden)
         }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
@@ -3338,6 +3360,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
+        // A prefold can only start from a fully current head cache.
+        // Consecutive predicted copies can share the next batched catch-up.
+        if !state.backlogTokens.isEmpty
+            || (state.copiesFullLongWindow && state.copyPrefixMissCooldown == 0
+                && predictNextCopyVerifyWindow(
+                    requestState: state, depth: draftTokens.dim(1)) != nil)
+        {
+            return nil
+        }
         let width = targetHidden.dim(1)
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
@@ -3486,37 +3517,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
     /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), else two: a head round never builds a third draft (`hi` is
-    /// infinite). Copied rounds (no gate) keep their planned depth.
+    /// dropped), below 0.995 two, else the planned depth.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, .infinity)
+        return (0.6, 0.995)
     }()
-
-    /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head
-    /// round whose first proposal has no probability to read (the request's
-    /// first round, or the round after a copied window whose fold ahead
-    /// skipped the head) used to draft the whole planned depth. The width
-    /// gate keeps a third head draft only at `hi`; with nothing to read
-    /// there, such a round now stops at two. Drafts only: the target
-    /// verifies every one, so committed tokens are unchanged. Read once.
-    static let blindRoundCap = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP")
 
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
         guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
-            state.roundCopy.isEmpty, state.roundDraftSteps == drafted
+            state.roundCopy.isEmpty, state.roundDraftSteps == drafted,
+            let confidence = state.roundFirstConfidence
         else { return nil }
-        guard let confidence = state.roundFirstConfidence else {
-            // Two drafts are built and no third yet: nothing to trim.
-            return Self.blindRoundCap && drafted == 2 && planned > 2 ? 2 : nil
-        }
         if drafted == 1 {
             guard Self.earlyWidthGateEnabled else { return nil }
             // Nonblocking probe: if the prefolded confidence is already ready

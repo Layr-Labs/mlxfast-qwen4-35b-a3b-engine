@@ -105,7 +105,8 @@ enum Qwen4ExpGDNPrefill {
         }
 
         let (qkv, z, b, a) = P.substage(
-            "gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
+            "gdn.proj",
+            { Qwen4ExpPromptAffineQMM.gdnProject(gdn, inputs, B: 1, S: S) },
             arrays: { [$0.0, $0.1, $0.2, $0.3] })
         // GDNPromptPlan (918cc1fa-7de2-4204-9525-f7de9d1df4ed): shared zeros on cold windows.
         let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
@@ -182,7 +183,10 @@ enum Qwen4ExpGDNPrefill {
             return gdn.gatedOutputNorm(out, gate: z)
         }
         let output = P.substage("gdn.out_proj") {
-            Qwen4ExpAffineQMM.apply(gdn.outProj, normedOut.reshaped(1, S, -1))
+            Qwen4ExpPromptAffineQMM.apply(
+                gdn.outProj, normedOut.reshaped(1, S, -1))
+                ?? Qwen4ExpAffineQMM.apply(
+                    gdn.outProj, normedOut.reshaped(1, S, -1))
         }
         return (
             tieStates ? tie(output, to: [newConvState, newSsmState]) : output,

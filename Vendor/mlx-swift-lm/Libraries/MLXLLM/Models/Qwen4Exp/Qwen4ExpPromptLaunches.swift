@@ -171,7 +171,10 @@ enum Qwen4ExpPrefillShared {
     }
 
     static func output(_ mlp: Qwen3NextMLP, _ x: MLXArray) -> MLXArray {
-        act(mlp, x).map { Qwen4ExpAffineQMM.apply(mlp.downProj, $0) } ?? mlp.qwen4AffinePrefill(x)
+        act(mlp, x).map {
+            Qwen4ExpPromptAffineQMM.apply(mlp.downProj, $0)
+                ?? Qwen4ExpAffineQMM.apply(mlp.downProj, $0)
+        } ?? mlp.qwen4AffinePrefill(x)
     }
 
     static func early(_ block: Qwen35SparseMoeBlock, _ x: MLXArray)

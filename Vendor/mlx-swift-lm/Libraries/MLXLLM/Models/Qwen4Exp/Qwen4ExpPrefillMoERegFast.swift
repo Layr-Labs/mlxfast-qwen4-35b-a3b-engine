@@ -73,16 +73,20 @@ enum Qwen4ExpPrefillMoERegFast {
     private static func makeKernel(earlyX: Bool) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
+        // Keep one group of eight words per lane. Once a 32-column half
+        // has been turned into the B fragments it can be overwritten with
+        // the next group's half. Scale and bias are captured before reuse.
         let edits = [
             (
                 "    loader.fetch(kb);\n    float4 scale, bias;",
                 """
-                    // Step kb's weights were loaded during step kb - 1.
-                    uint32_t cur[kWords];
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) cur[i] = loader.raw[i];
+                    static_assert(kWords == 8 && kSK == 32, "two 4-word halves");
                     const float cur_s = loader.s, cur_b = loader.b;
-                    if (kb + 1 < K_it) loader.fetch(kb + 1);
+                    if (kb + 1 < K_it) {
+                      const int ix = ((kb + 1) * kBK + loader.col) / kGS;
+                      loader.s = float(loader.scales[ix]);
+                      loader.b = float(loader.biases[ix]);
+                    }
                     float4 scale, bias;
                 """
             ),
@@ -92,8 +96,20 @@ enum Qwen4ExpPrefillMoERegFast {
             ),
             ("bias[r] = simd_shuffle(loader.b, src);", "bias[r] = simd_shuffle(cur_b, src);"),
             (
-                "transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);",
-                "transpose_packs(uint2(cur[p], cur[p + 1]), lane);"
+                "      #else\n      Btile.template load<T, BKP, 1>(wb + kk1);",
+                """
+                      if (kb + 1 < K_it) {
+                        const short i0 = kk1 / 8;
+                        const device uint32_t* next = loader.src + (kb + 1) * kWords + i0;
+                        const uint4 four = *reinterpret_cast<const device uint4*>(next);
+                        loader.raw[i0]     = four.x;
+                        loader.raw[i0 + 1] = four.y;
+                        loader.raw[i0 + 2] = four.z;
+                        loader.raw[i0 + 3] = four.w;
+                      }
+                      #else
+                      Btile.template load<T, BKP, 1>(wb + kk1);
+                """
             ),
             (
                 "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);",
@@ -161,7 +177,7 @@ enum Qwen4ExpPrefillMoERegFast {
             }
         }
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : ""),
+            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_roll" + (earlyX ? "_ex" : ""),
             source: Qwen4ExpPrefillMoENax.source, header: header)
     }
 
