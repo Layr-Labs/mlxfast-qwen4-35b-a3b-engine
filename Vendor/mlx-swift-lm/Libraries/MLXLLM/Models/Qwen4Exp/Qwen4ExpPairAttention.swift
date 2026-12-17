@@ -188,6 +188,62 @@ enum Qwen4ExpPairAttention {
 
         """
 
+    // MARK: The q/k norm and rope
+
+    /// One q/k norm and rope launch for both windows of a pair
+    /// (`Qwen4ExpAttention.pairedRotation`): `DARKBLOOM_QWEN4_PAIR_QK` for the
+    /// round's own windows (A, B), `DARKBLOOM_QWEN4_PAIR_QK_LEAD` for the lead's
+    /// (C, D). On unless `0`; either needs the load check below to pass.
+    nonisolated(unsafe) private static var rotationSame = false
+    private static func onUnlessZero(_ key: String) -> Bool {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_" + key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+    private static let rotatesRound = onUnlessZero("QK")
+    private static let rotatesLead = onUnlessZero("QK_LEAD")
+    static func rotatesTogether(lead: Bool) -> Bool {
+        rotationSame && (lead ? rotatesLead : rotatesRound)
+    }
+
+    /// The eight-row launch at one offset against the two four-row launches
+    /// serving makes, at that offset and four later: every bit of q and k, on
+    /// this checkpoint's norm weights, three input scales, four offsets.
+    static func prepareRotation(_ layer: Qwen4ExpAttention?) {
+        rotationSame = false
+        guard rotatesRound || rotatesLead, let layer, Qwen4ExpCopyPrefix.adjacentLayers > 0,
+            layer.rope is RoPE, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let (heads, kvHeads, width) = (layer.attentionHeads, layer.kvHeads, layer.headDim)
+        func launch(_ q: MLXArray, _ k: MLXArray, at offset: Int) -> [MLXArray]? {
+            Qwen4ExpQSAQKKernel.apply(
+                q: q.reshaped(1, q.dim(1), heads, -1).split(parts: 2, axis: -1)[0],
+                k: k.reshaped(1, k.dim(1), kvHeads, -1), qWeight: layer.qNorm.weight,
+                kWeight: layer.kNorm.weight, eps: layer.qNorm.eps,
+                offsets: MLXArray([Int32(offset)]), rotaryDim: layer.ropeDims,
+                base: layer.ropeBase
+            ).map { [$0.queries, $0.keys] }
+        }
+        rotationSame = passes {
+            let qs = probes(heads * width * 2, seed: 5)
+            let ks = probes(kvHeads * width, seed: 6)
+            for (q, k) in zip(qs, ks) {
+                for offset in [0, 13, 512, 1015] {
+                    guard let both = launch(q.both, k.both, at: offset),
+                        let a = launch(q.a, k.a, at: offset),
+                        let b = launch(q.b, k.b, at: offset + 4)
+                    else { return false }
+                    let got = [0 ..< 4, 4 ..< 8].flatMap { rows in
+                        both.map { contiguous($0[0..., 0..., rows, 0...]) }
+                    }
+                    guard try same(got, a + b) else { return false }
+                }
+            }
+            return true
+        }
+        report("q/k norm and rope", rotationSame ? "bit-exact, one launch a pair" : "DIFFERENT or failed, one a window")
+    }
+
     // MARK: The attention's input projections
 
     private static let attentionSizes = [8192, 512, 512, 128]
