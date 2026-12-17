@@ -229,6 +229,37 @@ extension EngineLoopV2 {
                         "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
                 }
             }
+            // The paired window's last layer runs behind this round's result, in
+            // the time the host needs to read it back, not beside the round. It
+            // is the same window, so nothing further ahead is started.
+            let pairTail = adjacent.tail
+            adjacent.tail = nil
+            if let pairTail, let prediction = adjacent.prediction,
+                let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
+                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
+                let kvState = kvStates[prediction.id],
+                Self.positionOffset(kvState) == prediction.position,
+                (try? requireNativeWork()) != nil,
+                let built = pairTail(verify.targetTokens),
+                built.prefix.requestID == prediction.id,
+                built.prefix.expectedTokens == prediction.tokens,
+                built.prefix.expectedPosition == prediction.position
+            {
+                if let handle = retainNativeWork(built.roots, owners: [built.prefix]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(built.roots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    pendingMTPCopyPrefix = built.prefix
+                } catch {
+                    // Not adopted: the next round runs the whole window itself.
+                }
+            }
             // If the next round is expected to pair, start only its first
             // recurrent layers: it can adopt those and still pair. Nothing is
             // started in a round that computed a paired window itself, so at most

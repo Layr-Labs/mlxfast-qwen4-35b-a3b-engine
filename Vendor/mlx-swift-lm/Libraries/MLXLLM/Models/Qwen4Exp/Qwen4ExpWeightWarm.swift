@@ -120,6 +120,17 @@ enum Qwen4ExpWeightWarm {
         return min(budget / lineBytes, bank.nbytes / lineBytes, Int(UInt32.max) / 32)
     }
 
+    /// One layer of two paired windows: the second window's MLP mixer runs
+    /// beside the first one's and needs the same banks. It waits for the first
+    /// window's read and does not issue the same 4 MiB again.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_WARM=0`.
+    final class PairTouch: @unchecked Sendable {
+        static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_WARM")
+        fileprivate var weight: MLXArray?
+        fileprivate var sink: MLXArray?
+    }
+    @TaskLocal static var pairTouch: PairTouch?
+
     // At A3B geometry the entire HC up bank fits in 2 MiB. Share a single
     // 4 MiB read with the two 1 MiB shared banks when that window is active.
     // A smaller budget keeps the previous schedule, including its byte cap.
@@ -139,8 +150,15 @@ enum Qwen4ExpWeightWarm {
             Device.defaultDevice().deviceType == .gpu, ready(mixerUp, 8192, 64),
             !shared || (weights.count == 2 && weights.allSatisfy { ready($0, 512, 512) })
         else { return original() }
+        // Both windows have four rows, so both take the same mask and banks.
+        let pair = input.dim(1) == 4 ? pairTouch : nil
+        if let pair, let sink = pair.sink, pair.weight === mixerUp {
+            return depends(input: input, dependencies: [sink])
+        }
         let args = shared ? [mixerUp, weights[0], weights[1], anchor] : [mixerUp, anchor]
         guard let touch = (shared ? jointMixer : soloMixer)(args).first else { return original() }
+        pair?.weight = mixerUp
+        pair?.sink = touch
         return depends(input: input, dependencies: [touch])
     }
 

@@ -144,11 +144,15 @@ enum Qwen4ExpKernelChoice {
         "expert front words vs deduplicated rows=3": false,
         "expert front shuffled vs deduplicated rows=3": false,
         "expert front deduplicated vs folded rows=4": false,
+        // Over 45 M5 Max loads the four-row form of the first won its trial in
+        // about four of ten loads, and those loads decoded fully copied text
+        // about 2 % slower.
+        "8-bit pair K=2048 N=12352 four rows": false,
+        "8-bit pair K=4096 N=2048 four rows": false,
     ]
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
-        trials customTrials: Int? = nil, cutoff: Double = 0.98,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
         if let pinned = pins[label] {
@@ -156,7 +160,6 @@ enum Qwen4ExpKernelChoice {
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
         }
-        let pairCount = customTrials.map { max(trials, min($0, 400)) } ?? trials
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
@@ -174,17 +177,17 @@ enum Qwen4ExpKernelChoice {
             return elapsed == 0 ? nil : Double(elapsed)
         }
 
-        // Balance ordering and require a margin in at least half of pairs.
+        // Balance ordering and require a margin in at least four of six pairs.
         var ratios = [Double]()
-        for trial in 0 ..< pairCount {
+        for trial in 0 ..< trials {
             let alternativeFirst = trial % 2 == 1
             guard let first = try sample(alternativeFirst),
                 let second = try sample(!alternativeFirst)
             else { return false }
             ratios.append(alternativeFirst ? first / second : second / first)
         }
-        let ratio = ratios.sorted()[pairCount / 2]
-        let chosen = ratio < cutoff
+        let ratio = ratios.sorted()[trials / 2]
+        let chosen = ratio < 0.98
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))

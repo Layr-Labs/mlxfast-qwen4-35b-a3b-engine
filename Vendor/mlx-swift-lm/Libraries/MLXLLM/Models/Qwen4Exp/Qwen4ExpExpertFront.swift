@@ -15,8 +15,6 @@ struct Qwen4ExpExpertFront {
         case folded, separate, deduplicated, words, shuffled
         case foldedLanes = "folded-lanes"
         case separateLanes = "separate-lanes"
-        case foldedLanesSums = "folded-lanes-sums"
-        case foldedLanesPrepX = "folded-lanes-prep-x"
     }
 
     let gate: Packed
@@ -91,12 +89,6 @@ struct Qwen4ExpExpertFront {
         case .foldedLanes, .separateLanes:
             guard eligible(input) else { return nil }
             return laneProducts(input, routeOnce: method == .separateLanes)
-        case .foldedLanesSums:
-            guard eligible(input) else { return nil }
-            return laneProducts(input, routeOnce: false, activationPrep: .sums)
-        case .foldedLanesPrepX:
-            guard eligible(input) else { return nil }
-            return laneProducts(input, routeOnce: false, activationPrep: .prepared)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -132,10 +124,7 @@ struct Qwen4ExpExpertFront {
             FileHandle.standardError.write(Data(message.utf8))
         }
         let lanes = (2 ... 4).filter {
-            switch choices.methods[$0] {
-            case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX: true
-            default: false
-            }
+            choices.methods[$0] == .foldedLanes || choices.methods[$0] == .separateLanes
         }
         FileHandle.standardError.write(
             Data("[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n".utf8))
@@ -321,21 +310,16 @@ struct Qwen4ExpExpertFront {
             wordsEnabled
             ? (try? withError { _ in try selectWords(probes, rows: rows, incumbent: best) })
                 ?? .folded : best
-        return (try? withError { _ in
-            try selectLanes(probes, blocks: blocks, rows: rows, incumbent: winner)
-        }) ?? winner
+        return (try? withError { _ in try selectLanes(probes, rows: rows, incumbent: winner) })
+            ?? winner
     }
 
-    /// The winner's form with the SwiGLU over lanes (including `oneGroup`),
-    /// where all five outputs match the folded front on the real banks, rank
-    /// ties, experts shared between rows and the contraction case. When
-    /// `foldedLanes` is active, also bit-checks and 24-pair-times
-    /// `EXPERT_FRONT_LANE_SUMS` (2 KiB FP32) and `EXPERT_FRONT_PREP_X` (34 KiB
-    /// FP32) directly against the active `oneGroup` / `foldedLanes` incumbent
-    /// over the full compiled `routerGEMV + front` chain.
-    private static func selectLanes(
-        _ original: [Probe], blocks: [Qwen35SparseMoeBlock], rows: Int, incumbent: Method
-    ) throws -> Method {
+    /// The winner's form with the SwiGLU over lanes, where all five outputs
+    /// match the folded front on the real banks, rank ties, experts shared
+    /// between rows and the contraction case. No timing decides it.
+    private static func selectLanes(_ original: [Probe], rows: Int, incumbent: Method) throws
+        -> Method
+    {
         let method: Method
         if bandFolded {
             method = .foldedLanes
@@ -358,63 +342,8 @@ struct Qwen4ExpExpertFront {
                 }
             }
         }
-        guard try lanesContractionMatches(rows: rows, routeOnce: method == .separateLanes) else {
-            return incumbent
-        }
-        var best = method
-        guard best == .foldedLanes, laneSumsEnabled || lanePrepXEnabled else { return best }
-
-        func routedRunner(_ candidate: Method, index: Int) -> Run {
-            let block = blocks[index]
-            let p = original[index].problem
-            let run: Run = { args in
-                guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, args[0]) else {
-                    return []
-                }
-                return p.withLogits(projected.reshaped(1, rows, 256)).outputs(candidate, args[0])
-            }
-            return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
-        }
-        var bestRunners = (0 ..< 3).map { routedRunner(best, index: $0) }
-        for (candidate, prep, enabled) in [
-            (Method.foldedLanesSums, ActivationPrep.sums, laneSumsEnabled),
-            (Method.foldedLanesPrepX, ActivationPrep.prepared, lanePrepXEnabled),
-        ] where enabled {
-            let trial = try? withError { error -> [Run]? in
-                for p in probes {
-                    let run = p.problem.runner(candidate)
-                    for _ in 0 ..< 2 {
-                        let out = run([p.x, p.problem.logits])
-                        try error.check()
-                        guard try matches(p.reference, out) else { return nil }
-                    }
-                }
-                guard
-                    try lanesContractionMatches(
-                        rows: rows, routeOnce: false, activationPrep: prep)
-                else { return nil }
-                let candRunners = (0 ..< 3).map { routedRunner(candidate, index: $0) }
-                for i in 0 ..< 3 {
-                    let out = candRunners[i]([original[i].x])
-                    try error.check()
-                    guard try matches(original[i].reference, out) else { return nil }
-                }
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    "expert front \(candidate.rawValue) vs \(best.rawValue) rows=\(rows)",
-                    outputs: 5, timeGraphConstruction: !Qwen4ExpCompiledMoE.isEnabled,
-                    trials: 24, cutoff: 0.985
-                ) { useCandidate, i in
-                    (useCandidate ? candRunners[i] : bestRunners[i])([original[i].x])
-                }
-                try error.check()
-                return faster ? candRunners : nil
-            }
-            if let winners = trial {
-                best = candidate
-                bestRunners = winners
-            }
-        }
-        return best
+        return try lanesContractionMatches(rows: rows, routeOnce: method == .separateLanes)
+            ? method : incumbent
     }
 
     // Evaluate the bit differences together. A failed MLX operation can

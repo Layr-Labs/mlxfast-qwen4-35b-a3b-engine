@@ -47,11 +47,14 @@ enum Qwen4ExpGDNDeferred {
         let key: ReplayKey
         let replay: Bool
         let packed: [Int: Set<Int>]
+        /// Two four-row windows may take one step launch (`pairStep`).
+        let pair: Bool
     }
 
     nonisolated(unsafe) private static var selection: Selection?
     static var verified: Bool { lock.withLock { selection != nil } }
     static var fusedReplayVerified: Bool { lock.withLock { selection?.replay == true } }
+    static var pairVerified: Bool { lock.withLock { selection?.pair == true } }
     static var packedCount: Int {
         lock.withLock { selection?.packed.values.reduce(0) { $0 + $1.count } ?? 0 }
     }
@@ -601,6 +604,133 @@ enum Qwen4ExpGDNDeferred {
         return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
     }
 
+    // MARK: two windows in one launch
+
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_STEP=0` keeps one step launch a window.
+    static let pairEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_STEP")
+
+    struct PairStep {
+        /// [1, 8, HV, 128]: both windows' gated outputs, contiguous.
+        let normed: MLXArray
+        let first: Step
+        let second: Step
+    }
+
+    private static let pairKernel: MLXFast.MLXFastKernel? = {
+        guard let source = Qwen4ExpGDNPackedWindow.pairSource() else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_pair",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps",
+            ],
+            outputNames: ["y", "conv_stack", "state_mid", "state_final", "tape", "tape_gb"],
+            source: source, header: Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    /// Eight rows as two four-row windows, the second starting from the first
+    /// one's final state: each window's `Step` as its own launch would give it.
+    /// nil where not covered. The caller checks `pairVerified`.
+    static func pairStep(
+        _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, ssm: MLXArray
+    ) -> PairStep? {
+        let hk = gdn.numKHeads
+        let hv = gdn.numVHeads
+        let channels = gdn.convDim
+        let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+        guard pairEnabled, let kernel = pairKernel,
+            Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
+            qkv.shape == [1, 8, channels],
+            convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
+            ssm.shape == [1, hv, 128, 128], ssm.dtype == .float32,
+            Qwen4ExpGDNFusedStep.eligible(
+                qkv: qkv, z: z, a: a, b: b, convWeight: gdn.conv1d.weight, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                keyHeads: hk, valueHeads: hv)
+        else { return nil }
+        let launch = cachedStepLaunch(
+            for: StepLaunchKey(
+                kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
+                channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
+                    ("C", channels), ("S", 8), ("RPS", rps),
+                ],
+                grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+                outputShapes: [
+                    [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                    [1, hv, 128, 128], [1, 8, 3, hv, 128], [1, 8, hv, 2],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .float32, .bfloat16, .float32])
+        }
+        let o = launch([
+            qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+            qScale.reshaped([1]), gdn.norm.weight,
+            ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+        ])
+        guard o.count == 6 else { return nil }
+        func window(_ rows: Range<Int>, _ state: MLXArray) -> Step {
+            Step(
+                normed: o[0][0..., rows], convStack: o[1][0..., rows], stateFinal: state,
+                tape: o[4][0..., rows], tapeGB: o[5][0..., rows])
+        }
+        return PairStep(
+            normed: o[0], first: window(0 ..< 4, o[2]), second: window(4 ..< 8, o[3]))
+    }
+
+    /// Every output of `pairStep`, bit for bit, against two ordinary four-row
+    /// launches on this model's own parameters: the projection laid out as
+    /// `projectInputs` returns it, three input and state scales.
+    private static func pairSelfCheck(_ gdn: Qwen35GatedDeltaNet) -> Bool {
+        let hv = gdn.numVHeads
+        let channels = gdn.convDim
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+        return (try? withError { error -> Bool in
+            let scales: [(input: Float, state: Float)] = [(1, 0.1), (4, 1), (0.05, 0)]
+            for (i, scale) in scales.enumerated() {
+                func rnd(_ shape: [Int], _ k: Int, _ factor: Float) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5053_0000 + i * 16 + k))
+                    let noise: MLXArray = MLXRandom.normal(shape, key: key)
+                    return noise * factor
+                }
+                let end = channels + hv * 128
+                let projection = rnd([1, 8, end + 2 * hv], 1, scale.input).asType(.bfloat16)
+                let conv = rnd([1, 3, channels], 2, scale.input).asType(.bfloat16)
+                let state = rnd([1, hv, 128, 128], 3, scale.state).asType(.float32)
+                try checkedEval([projection, conv, state])
+                let qkv = projection[0..., 0..., 0 ..< channels]
+                let z = projection[0..., 0..., channels ..< end].reshaped(1, 8, hv, 128)
+                let b = projection[0..., 0..., end ..< (end + hv)]
+                let a = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                func single(_ rows: Range<Int>, _ conv: MLXArray, _ state: MLXArray) -> Step? {
+                    step(
+                        qkv: qkv[0..., rows], z: z[0..., rows], a: a[0..., rows],
+                        b: b[0..., rows], convState: conv, convWeight: gdn.conv1d.weight,
+                        ssm: state, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true)
+                }
+                guard let first = single(0 ..< 4, conv, state),
+                    let second = single(
+                        4 ..< 8, first.convStack.reshaped(4, 3, channels)[3 ..< 4],
+                        first.stateFinal),
+                    let pair = pairStep(
+                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
+                else { return false }
+                try error.check()
+                guard bitEqual(
+                    first.outputs + second.outputs, pair.first.outputs + pair.second.outputs)
+                else { return false }
+            }
+            return true
+        }) ?? false
+    }
+
     // MARK: staging
 
     private static func bytes(_ arrays: [MLXArray]) -> Int {
@@ -881,8 +1011,11 @@ enum Qwen4ExpGDNDeferred {
             }
         }
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
+        let pairOK = ordinaryOK && probePacked && pairEnabled
+            && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
         lock.withLock {
-            selection = ordinaryOK ? Selection(key: key, replay: replayOK, packed: packed) : nil
+            selection = ordinaryOK
+                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
         }
         return (checked, failed)
     }
@@ -904,6 +1037,7 @@ extension Qwen4ExpTextModel {
             + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
+            + "pair=\(Qwen4ExpGDNDeferred.pairVerified), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
@@ -913,8 +1047,9 @@ extension Qwen4ExpTextModel {
 extension Qwen35GatedDeltaNet {
     typealias PairedProjection = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
 
+    /// Each window's input projection, and both as the one array they share.
     func pairedInputs(_ first: MLXArray, _ second: MLXArray)
-        -> (PairedProjection, PairedProjection)?
+        -> (PairedProjection, PairedProjection, both: PairedProjection)?
     {
         guard qwen4Tile, hasFusedInputProjection, convDim == 8192,
             valueDim == 4096, numVHeads == 32, headVDim == 128,
@@ -922,8 +1057,12 @@ extension Qwen35GatedDeltaNet {
             first.dtype == .bfloat16, second.dtype == first.dtype,
             let launch = Qwen4ExpVerifyTile8.window?.pairedInput
         else { return nil }
+        // With the two-input launch this join only names the call. It is
+        // never evaluated.
         let joined = concatenated([first, second], axis: 1)
-        let ticket = Qwen4ExpVerifyTile8.PairTicket(joined, launch)
+        let ticket = Qwen4ExpVerifyTile8.PairTicket(
+            joined, launch, split: Qwen4ExpVerifyTile8.window?.pairedInputSplit,
+            parts: (first, second))
         let p = Qwen4ExpVerifyTile8.$pair.withValue(ticket) {
             projectInputs(joined, B: 1, S: 8)
         }
@@ -944,7 +1083,24 @@ extension Qwen35GatedDeltaNet {
                 precondition(checks.allSatisfy { $0.item(Bool.self) }, "paired GDN input mismatch")
             }
         }
-        return (left, right)
+        return (left, right, both: p)
+    }
+
+    /// Both windows' recurrent steps in one launch, from the state the first
+    /// window starts with; nil where that state still has a replay pending or
+    /// the launch was not verified at load.
+    func qwen4PairStep(
+        _ projected: PairedProjection, modelLayerIndex: Int,
+        recurrentState: CBv2RecurrentStateEvaluation
+    ) -> Qwen4ExpGDNDeferred.PairStep? {
+        guard Qwen4ExpGDNDeferred.pairVerified, Qwen4ExpGDNVecState.scope,
+            qkNormalization == .qwen4L2,
+            let state = recurrentState.inputState(modelLayerIndex: modelLayerIndex),
+            state.pendingReplay == nil, let conv = state.conv, let ssm = state.ssm
+        else { return nil }
+        return Qwen4ExpGDNDeferred.pairStep(
+            self, qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+            convState: conv, ssm: ssm)
     }
 
     /// The output projection `qwen4DeferredVerify` ends with.
@@ -965,6 +1121,7 @@ extension Qwen35GatedDeltaNet {
         _ inputs: MLXArray, modelLayerIndex: Int,
         recurrentState: [CBv2RecurrentStateEvaluation],
         projected: PairedProjection? = nil,
+        computed: Qwen4ExpGDNDeferred.Step? = nil,
         beforeOutput: Bool = false
     ) -> MLXArray? {
         let B = inputs.dim(0)
@@ -993,8 +1150,9 @@ extension Qwen35GatedDeltaNet {
             : (replay: false, packed: Set<Int>())
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
-        var fused: Qwen4ExpGDNDeferred.Step?
-        if let pending = candidate {
+        // `computed` (`qwen4PairStep`) started from this very state.
+        var fused = state?.pendingReplay == nil ? computed : nil
+        if fused == nil, let pending = candidate {
             func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.stepWithPrevReplay(
                     qkv: qkv, z: z, a: a, b: b, convState: convState,

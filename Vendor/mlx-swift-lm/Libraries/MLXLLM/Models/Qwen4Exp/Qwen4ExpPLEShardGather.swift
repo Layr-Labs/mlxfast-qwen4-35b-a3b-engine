@@ -192,31 +192,19 @@ final class Qwen4ExpPLEShardGather {
             shards.compactMap { $0 as? QuantizedEmbedding }.flatMap {
                 [$0.weight, $0.scales] + ($0.biases.map { [$0] } ?? [])
             })
-        let wantGrouped =
-            Qwen4ExpPLEGroupedGather.enabledByEnvironment && Self.scaledEnabledByEnvironment
-            && windows != nil && Device.defaultDevice().deviceType == .gpu
-        if wantGrouped, grouped == nil {
-            if !bound.isEmpty || !windowOperandPrefixes.isEmpty || layout != nil || declined != nil {
-                bound = []
-                windowOperandPrefixes = []
-                layout = nil
-                scaledChecked = false
-                groupedScaledChecked = false
-                declined = nil
-                Memory.clearCache()
-            }
-            if let groups = consolidate(shards) {
-                let ranges = Qwen4ExpPLEGroupedGather.partition(
-                    shards: shards.count, groups: Qwen4ExpPLEGroupedGather.maxGroups)
-                if let operands = Self.groupedOperands(
-                    groups: groups, shardOffsets: shardOffsets, ranges: ranges)
-                {
-                    grouped = Grouped(
-                        groups: groups.count,
-                        tokens: shards.map(Token.init),
-                        operands: operands,
-                        backing: groups)
-                }
+        if Qwen4ExpPLEGroupedGather.enabledByEnvironment, grouped == nil,
+            let groups = consolidate(shards)
+        {
+            let ranges = Qwen4ExpPLEGroupedGather.partition(
+                shards: shards.count, groups: Qwen4ExpPLEGroupedGather.maxGroups)
+            if let operands = Self.groupedOperands(
+                groups: groups, shardOffsets: shardOffsets, ranges: ranges)
+            {
+                grouped = Grouped(
+                    groups: groups.count,
+                    tokens: shards.map(Token.init),
+                    operands: operands,
+                    backing: groups)
             }
         }
         return bindings(shards) != nil
@@ -445,7 +433,6 @@ final class Qwen4ExpPLEShardGather {
                 + (groupedScaledChecked ? "ok" : "mismatched (per-column launches kept)")
                 + ", \(grouped?.groups ?? 0) groups\n"
             FileHandle.standardError.write(Data(message.utf8))
-            Memory.clearCache()
         }
         return same
     }
@@ -640,7 +627,7 @@ final class Qwen4ExpPLEShardGather {
         return view
     }
 
-    static func isRowContiguous(_ array: MLXArray) -> Bool {
+    private static func isRowContiguous(_ array: MLXArray) -> Bool {
         var result = false
         return _mlx_array_is_row_contiguous(&result, array.ctx) == 0 && result
     }
