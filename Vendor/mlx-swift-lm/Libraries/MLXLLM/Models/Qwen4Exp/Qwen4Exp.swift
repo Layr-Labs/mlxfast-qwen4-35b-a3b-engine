@@ -1015,11 +1015,6 @@ enum Qwen4ExpDenseIndexKeyOnly {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
-    static let verifyIndexShapeCheck: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_INDEX_SHAPE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledInProcess }
 
@@ -2379,22 +2374,10 @@ final class Qwen4ExpAttention: Module {
             cache.clearQwen4IndexerState()
             return (false, nil)
         }
-        let keysReady: Bool
-        if !needsQueries, positionIds == nil, (2 ... 4).contains(length),
-            Qwen4ExpDenseIndexKeyOnly.verifyIndexShapeCheck,
-            let paged = cache as? PagedLayerCache, paged.qwen4SerializesRectangularAttention,
-            let stored = paged.qwen4IndexKeys, stored.ndim == 3,
-            let storedPos = paged.qwen4IndexPositionIds, storedPos.ndim == 2
-        {
-            // After both appends the two logical views are discarded. For
-            // these ranks their success is determined entirely by the extents.
-            keysReady = end > 0 && stored.dim(1) >= end && storedPos.dim(-1) >= end
-        } else {
-            keysReady =
-                Qwen4ExpIndexCapacity.logicalTokens(cache.qwen4IndexKeys, length: end) != nil
-                && Qwen4ExpIndexCapacity.logicalPositions(cache.qwen4IndexPositionIds, length: end)
-                    != nil
-        }
+        let keysReady =
+            Qwen4ExpIndexCapacity.logicalTokens(cache.qwen4IndexKeys, length: end) != nil
+            && Qwen4ExpIndexCapacity.logicalPositions(cache.qwen4IndexPositionIds, length: end)
+                != nil
         if keysReady {
             cache.qwen4IndexTokenCount = end
         }
@@ -2862,15 +2845,10 @@ final class Qwen4ExpTextModelInner: Module {
         var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
             embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
         }
-        let layers = self.layers
-        let verifyLayers =
-            captureRecurrentWindow && configuration.modelType.hasPrefix("qwen4_moe")
-            ? layers.count : 0
         let layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
-            caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1,
-            verifyLayers: verifyLayers)
+            caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1)
         var attentionIndex = 0
         let earlyPromptLayers =
             layerSubmission == nil && inputs.dim(0) == 1
@@ -2986,9 +2964,6 @@ public class Qwen4ExpTextModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpTextConfiguration
-    // CBv2 asks for this immutable metadata several times while building a
-    // step. Cache only the BF16 layout and still read the live embedding dtype.
-    private let bfloatRecurrentSpec: CBv2RecurrentStateSpec?
     /// Where the n-gram table lives, fixed at construction.
     public let pleResidency: Qwen4ExpPLEResidencyMode
     public var mmapPLE: Bool { pleResidency == .ssd }
@@ -3026,10 +3001,6 @@ public class Qwen4ExpTextModel:
     public init(_ args: Qwen4ExpTextConfiguration, pleResidency: Qwen4ExpPLEResidencyMode) {
         Qwen4ExpWiredResidency.ensureInstalled(modelType: args.modelType)
         self.configuration = args
-        self.bfloatRecurrentSpec =
-            args.modelType.hasPrefix("qwen4_moe")
-            && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RECURRENT_SPEC_CACHE"] != "0"
-            ? args.cbv2RecurrentStateSpec(activationDType: .bfloat16) : nil
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
         self.pleResidency = pleResidency
@@ -3120,9 +3091,8 @@ public class Qwen4ExpTextModel:
     public var cbv2LayerKinds: [CBv2LayerKind] { configuration.cbv2LayerKinds }
 
     public var cbv2RecurrentStateSpec: CBv2RecurrentStateSpec {
-        let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
-        if dtype == .bfloat16, let bfloatRecurrentSpec { return bfloatRecurrentSpec }
-        return configuration.cbv2RecurrentStateSpec(activationDType: dtype)
+        configuration.cbv2RecurrentStateSpec(
+            activationDType: Qwen4ExpActivation.hiddenDType(from: model.embedTokens))
     }
 
     public var cbv2Capabilities: CBv2ModelCapabilities { configuration.cbv2Capabilities }
@@ -4215,3 +4185,4 @@ extension Qwen4ExpTextModel {
                     .utf8))
     }
 }
+private let gauntletRedraw_cba9deab_20261217T000737Z: Int = 0

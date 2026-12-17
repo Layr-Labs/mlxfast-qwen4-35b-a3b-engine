@@ -45,20 +45,11 @@ enum PagedDirectVectorSDPA {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabled }
 
-    /// Direct verify can use the current table for both reads and reserved
-    /// writes, and publish the next RoPE offset alongside the write fence.
-    private static let verifyPlanEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGED_VERIFY_PLAN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
     private struct LaunchKey: Hashable {
         let dtype: DType
         let kvH: Int
         let qH: Int
         let qL: Int
-        let verifyPlan: Bool
     }
 
     private static let launchCacheLimit = 64
@@ -68,24 +59,6 @@ enum PagedDirectVectorSDPA {
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
     nonisolated(unsafe) private static var vbaseCache: [Int: MLXArray] = [:]
-    // The allocator can alternate segments between layers. Keep the latest
-    // immutable four integers per segment base, never a row, table or fence.
-    nonisolated(unsafe) private static var windows:
-        [Int32: (frontier: Int, width: Int, meta: MLXArray)] = [:]
-
-    private static func windowMeta(frontier: Int, width: Int, bound: Int32) -> MLXArray {
-        cacheLock.withLock {
-            let last = windows[bound]
-            if let last, last.frontier == frontier, last.width == width {
-                return last.meta
-            }
-            let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), bound])
-            if last != nil || windows.count < scalarCacheLimit {
-                windows[bound] = (frontier, width, meta)
-            }
-            return meta
-        }
-    }
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
@@ -134,13 +107,11 @@ enum PagedDirectVectorSDPA {
     ///   - group: Owning segmented native `PagedKVGroup`.
     ///   - segment: The single `PagedKVSegment` holding every page in `plan.table`.
     ///   - plan: Cached page-table plan for `row` (already covering `0 ..< frontier + L`).
-    ///   - pages: Host table of that same row after the reservation.
-    ///   - offsets: The layer's pre-write device position snapshot.
     ///   - writeSlots: Physical slot indices `page * 16 + slot` reserved for `frontier ..< frontier + L`.
     ///   - frontier: Logical token count BEFORE writing these `L` tokens.
     ///   - scale: Attention scale (`headDim^-0.5`).
-    /// - Returns: Gated output and, when fused, the advanced position. Nil
-    ///   (without touching `group.writeFence`) if not eligible.
+    /// - Returns: Contiguous gated output `[1, L, HQ * 256]` in `queries.dtype`,
+    ///   or `nil` (without touching `group.writeFence`) if not eligible.
     static func writeAndAttendGated(
         queries: MLXArray,
         keys: MLXArray,
@@ -149,12 +120,10 @@ enum PagedDirectVectorSDPA {
         group: PagedKVGroup,
         segment: PagedKVSegment,
         plan: PagedSelectedGather.Plan,
-        pages: [Int32],
-        offsets: MLXArray,
         writeSlots: [Int32],
         frontier: Int,
         scale: Float
-    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+    ) -> MLXArray? {
         guard isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             group.key.quantization == nil,
@@ -186,10 +155,7 @@ enum PagedDirectVectorSDPA {
 
         let bound0 = Int32(segment.pages.lowerBound)
         let segPageCount = Int32(segment.pages.count)
-        let verifyPlan = verifyPlanEnabled && (2 ... 4).contains(qL) && qH == 16 && kvH == 2
-            && offsets.dtype == .int32 && offsets.ndim == 1 && offsets.dim(0) == 1
-            && pages.count == plan.table.size
-        var packedWriteSlots = [Int32](repeating: 0, count: verifyPlan ? 0 : max(8, qL * 2))
+        var packedWriteSlots = [Int32](repeating: 0, count: max(8, qL * 2))
         for t in 0 ..< qL {
             let physical = writeSlots[t]
             let physPage = physical / Int32(pageSize)
@@ -197,17 +163,8 @@ enum PagedDirectVectorSDPA {
             let slot = physical % Int32(pageSize)
             guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize)
             else { return nil }
-            if verifyPlan {
-                // The plan is keyed by this row's tableVersion. Check every
-                // address against the slot granted by reserveNativeWriteSlots,
-                // including a window crossing discontiguous physical pages.
-                let position = frontier + t
-                guard pages[position / pageSize] == physPage, position % pageSize == Int(slot)
-                else { return nil }
-            } else {
-                packedWriteSlots[t * 2] = localPage
-                packedWriteSlots[t * 2 + 1] = slot
-            }
+            packedWriteSlots[t * 2] = localPage
+            packedWriteSlots[t * 2 + 1] = slot
         }
 
         let gqa = qH / kvH
@@ -215,18 +172,18 @@ enum PagedDirectVectorSDPA {
         let headGroups = qH / hpt
         let doCausal = qL > 1
 
-        let meta = verifyPlan
-            ? windowMeta(frontier: frontier, width: qL, bound: bound0)
-            : MLXArray([Int32(totalKeys), Int32(frontier), Int32(qL), bound0, 0, 0, 0, 0])
+        let meta = MLXArray([
+            Int32(totalKeys), Int32(frontier), Int32(qL), bound0,
+            Int32(0), Int32(0), Int32(0), Int32(0),
+        ])
         let vbase = cachedVBase(segment.valueOffset)
-        let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
+        let writeSlotsArray = MLXArray(packedWriteSlots)
         let scaleArray = cachedScale(scale)
 
         let launch = cachedLaunch(
-            for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan)
+            for: LaunchKey(dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL)
         ) {
-            let shape = [1, qL, qH * headDim]
-            return (verifyPlan ? verifyKernel : kernel).prepare(
+            kernel.prepare(
                 template: [
                     ("T", queries.dtype),
                     ("KVH", kvH),
@@ -237,22 +194,18 @@ enum PagedDirectVectorSDPA {
                 ],
                 grid: (1024 * headGroups, qL, 1),
                 threadGroup: (1024, 1, 1),
-                outputShapes: verifyPlan ? [shape, [1], [1]] : [shape, [1]],
-                outputDTypes: verifyPlan ? [queries.dtype, .int32, .int32] : [queries.dtype, .int32])
+                outputShapes: [[1, qL, qH * headDim], [1]],
+                outputDTypes: [queries.dtype, .int32])
         }
-        // This only builds a lazy node. Decline before publishing the fence
-        // if construction fails. Never retry a write after evaluation starts.
-        guard let outputs = try? withError({
-            launch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, positionsOrSlots, meta, vbase,
-                group.writeFence, scaleArray,
-            ])
-        }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
+        let outputs = launch([
+            queries, keys, values, gate, segment.storage,
+            plan.table, writeSlotsArray, meta, vbase,
+            group.writeFence, scaleArray,
+        ])
 
         group.writeFence = outputs[1]
         record(width: qL)
-        return (outputs[0], verifyPlan ? outputs[2] : nil)
+        return outputs[0]
     }
 
     private static let kernelHeader = """
@@ -378,25 +331,7 @@ enum PagedDirectVectorSDPA {
             "previous", "scale",
         ],
         outputNames: ["out", "fence"],
-        source: kernelSource,
-        header: kernelHeader,
-        ensureRowContiguous: false,
-        mutableInputs: ["segment"])
-
-    private static let verifyKernel = MLXFast.metalKernel(
-        name: "cbv2_paged_verify_sdpa_vector_gated",
-        inputNames: [
-            "q", "k", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale",
-        ],
-        outputNames: ["out", "fence", "next_offsets"],
-        source: kernelSource,
-        header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n",
-        ensureRowContiguous: false,
-        mutableInputs: ["segment"])
-
-    private static let kernelSource = """
+        source: """
             constexpr int BN = 32;
             constexpr int BD = 32;
             constexpr int D = 256;
@@ -434,14 +369,8 @@ enum PagedDirectVectorSDPA {
                 const int row_t = vidx >> 5;
                 const int wh = row_t / qL;
                 const int wt = row_t % qL;
-            #ifdef CBV2_PAGED_VERIFY_PLAN
-                const int pos = frontier + wt;
-                const int wpage = table[pos >> 4] - bound0;
-                const int wslot = pos & 15;
-            #else
                 const int wpage = write_slots[wt * 2];
                 const int wslot = write_slots[wt * 2 + 1];
-            #endif
                 const size_t dst =
                     (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D
                     + size_t(vec_d) * 8;
@@ -454,9 +383,6 @@ enum PagedDirectVectorSDPA {
               }
               if (lin == 0) {
                 fence[0] = previous[0] + 1;
-            #ifdef CBV2_PAGED_VERIFY_PLAN
-                next_offsets[0] = offsets[0] + qL;
-            #endif
               }
             }
 
@@ -578,27 +504,17 @@ enum PagedDirectVectorSDPA {
                 max_scores[simd_gid] = max_score[h];
                 sum_exp_scores[simd_gid] = sum_exp_score[h];
               }
-            #ifdef CBV2_PAGED_VERIFY_PLAN
-              // These stores are independent of max_scores and sum_exp_scores.
-              // Publish all three arrays across the same barrier.
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 4; ++j) {
-                outputs[j][simd_lid * BD + simd_gid] = o[h][j];
-              }
-            #endif
               threadgroup_barrier(mem_flags::mem_threadgroup);
               float ms = max_scores[simd_lid];
               float new_max = simd_max(ms);
               float factor = metal::fast::exp(ms - new_max);
               float total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
 
-            #ifndef CBV2_PAGED_VERIFY_PLAN
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 4; ++j) {
                 outputs[j][simd_lid * BD + simd_gid] = o[h][j];
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
-            #endif
               float out_vals[8];
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 4; ++j) {
@@ -632,7 +548,10 @@ enum PagedDirectVectorSDPA {
                 }
               }
             }
-            """
+            """,
+        header: kernelHeader,
+        ensureRowContiguous: false,
+        mutableInputs: ["segment"])
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)

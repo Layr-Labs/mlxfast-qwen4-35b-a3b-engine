@@ -1,4 +1,3 @@
-import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -33,17 +32,12 @@ enum Qwen4ExpLayerSubmission {
         return value
     }
 
-    /// Group up to three layers only when the GPU is still behind. An explicit
-    /// layer stride (including 1) or `DARKBLOOM_QWEN4_VERIFY_COALESCE=0`
-    /// keeps the fixed cadence.
-    static let coalesceFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE"
-
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
     /// enqueue points move.
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
-        caches: [any CBv2AttendingLayerCache], maximumRows: Int = 1, verifyLayers: Int = 0,
+        caches: [any CBv2AttendingLayerCache], maximumRows: Int = 1,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Plan? {
         let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
@@ -54,12 +48,9 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        let coalesce = verifyLayers > 4 && batchSize == 1 && (2 ... 4).contains(sequenceWidth)
-            && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
-            && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
-            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0)
+            every: every(environment: environment))
     }
 
     final class Plan {
@@ -69,77 +60,30 @@ enum Qwen4ExpLayerSubmission {
         let every: Int
         private var layersSinceSubmit = 0
 
-        private var failed = false
-        private var verifyLayersLeft: Int
-        private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
-        private let sharedFaultCache: PagedLayerCache?
-
-        init(
-            batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1,
-            verifyLayers: Int = 0
-        ) {
+        init(batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1) {
             self.batchSize = batchSize
             self.sequenceWidth = sequenceWidth
             self.caches = caches
             self.every = max(1, every)
-            self.verifyLayersLeft = verifyLayers
-            // Pool identity is fixed. Each pool shares a single write-fault latch.
-            if verifyLayers > 0, let first = caches.first,
-                caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
-            {
-                sharedFaultCache = first
-            } else {
-                sharedFaultCache = nil
-            }
         }
 
-        private var healthy: Bool {
-            if let sharedFaultCache { return !sharedFaultCache.qwen4HasWriteFault }
-            return caches.allSatisfy { !$0.qwen4HasWriteFault }
-        }
-
-        /// Enqueue the current valid layer or let the next one consume it. The
+        /// Enqueue only the current valid layer (every `every`-th call). The
         /// engine continues to own final evaluation roots, recurrent commit,
         /// page fences and retirement.
         @discardableResult
         func submit(_ hidden: MLXArray) -> Bool {
-            guard !failed else { return false }
             layersSinceSubmit += 1
             guard layersSinceSubmit >= every else { return false }
-            if verifyLayersLeft > 0 {
-                verifyLayersLeft -= 1
-                // Keep the first four submissions and the final one. If even
-                // the oldest of four submitted branches is unfinished, three
-                // newer submissions are queued behind it. Check once per
-                // boundary, never wait. A ready branch or probe error submits.
-                if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
-                    var ready = false
-                    if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
-                }
-            }
             layersSinceSubmit = 0
-            guard hidden.ndim == 3, hidden.dim(0) == batchSize,
-                hidden.dim(1) == sequenceWidth, healthy
+            guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
+                caches.allSatisfy({ !$0.qwen4HasWriteFault })
             else { return false }
             // Chained decode can reference unfilled host-backed PLE inputs.
             // Drain registered fills, but leave the engine's scope OPEN so
             // later layers can register more. Never submit a stale placeholder.
             CBv2DeferredHostFill.resolveBeforeEvaluation()
-            guard healthy else { return false }
-            do {
-                try withError { error in
-                    asyncEval([hidden])
-                    try error.check()
-                }
-            } catch {
-                // Stop early submissions on this plan. The engine retains the
-                // original roots for its final checked evaluation.
-                failed = true
-                return false
-            }
-            if verifyLayersLeft > 0 {
-                recent = (recent.1, recent.2, recent.3, hidden)
-            }
+            guard caches.allSatisfy({ !$0.qwen4HasWriteFault }) else { return false }
+            asyncEval(hidden)
             Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
             return true
         }
