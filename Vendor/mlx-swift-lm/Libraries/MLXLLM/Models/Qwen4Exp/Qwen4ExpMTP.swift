@@ -912,6 +912,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// (`prefoldVerifyWindow`), until the next round consumes it or any
         /// other use of the state reverts it (`revertPrefold`).
         var prefold: Prefold?
+        /// A full copy round's consumed cache-only prefold (`CBv2MTPGapReorder`):
+        /// dropping its lazy head tail is host work the verify window does not
+        /// need. Dropped at the next `prefoldVerifyWindow` (the round is
+        /// submitted), before any later head step, at discard or release.
+        /// Never read.
+        var heldPrefold: Prefold?
         /// The prompt pairs folded into the head by `primeObservedPromptHistory`
         /// (kept until the first round finalizes, for prefix checkpoints).
         var primedPrompt: (hidden: MLXArray, tokens: MLXArray, frontier: MLXArray)?
@@ -986,7 +992,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // Priming and the gathered shortlist can also retain buffers beyond
         // the measured roots. Keep the partial-byte flag until release.
         var hasUnmeasuredResidency: Bool {
-            prefold?.cacheOnly == true || primedPrompt != nil
+            prefold?.cacheOnly == true || heldPrefold != nil || primedPrompt != nil
                 || draftListRows != nil || draftListColumns != nil
         }
 
@@ -1033,6 +1039,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         func clearAll() {
             prefold = nil
+            heldPrefold = nil
             primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
@@ -2292,6 +2299,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.roundDraftSteps += 1
             return (draft, hidden)
         }
+        if isFirstStep { state.heldPrefold = nil }
         if isFirstStep, state.prefold != nil {
             if let consumed = consumePrefold(tokens: tokens, hidden: hidden, state: state) {
                 return consumed
@@ -3130,6 +3138,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         if Self.roundLog { logRound(state, kept: 0, outcome: "discard") }
 
         state.prefold = nil
+        state.heldPrefold = nil
         trim(state: state, to: state.roundBaseOffset)
         state.backlogHidden =
             state.roundTrustedHidden + state.backlogHidden
@@ -3216,6 +3225,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]? {
+        // The round is submitted: drop the prefold it consumed.
+        (requestState as? RequestState)?.heldPrefold = nil
         guard
             prefoldStorage.forTesting
                 ?? Self.resolvedPrefold(
@@ -3334,6 +3345,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         // full copy consumes neither output, so pass the trusted carry through
         // the copy steps. A partial copy can still chain into a model step.
         let copyOnly = prefold.cacheOnly && state.copiesFullLongWindow
+        if copyOnly, CBv2MTPGapReorder.enabled { state.heldPrefold = prefold }
         if copyOnly {
             state.roundRoots.append(draft)
         } else {
