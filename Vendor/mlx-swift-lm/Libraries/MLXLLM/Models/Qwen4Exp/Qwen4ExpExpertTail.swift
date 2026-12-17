@@ -17,7 +17,7 @@ struct Qwen4ExpExpertTail {
     let rows: Int
 
     private enum Method: String {
-        case parallel, split, parallelR2, splitR2, dedup4, dedup2
+        case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
     }
 
     private struct Plan {
@@ -90,7 +90,7 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 {
+        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 {
             inputs.append(contentsOf: [scores, gate])
             return plan.launch(inputs).first
         }
@@ -184,7 +184,7 @@ struct Qwen4ExpExpertTail {
         }
 
         let forced = pick(rows: rows)
-        let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2]
+        let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2, .balanced4]
         var winner: Plan?
         for method in candidates {
             let trial = try? withError { error -> (Plan, [Run])? in
@@ -241,10 +241,15 @@ struct Qwen4ExpExpertTail {
         "xs", "w_s", "s_s", "b_s", "xr", "u_expert", "u_slot_mask", "u_count",
         "w_r", "s_r", "b_r",
     ]
+    private static let balanced = MLXFast.metalKernel(
+        name: "qwen4_tail_balanced_packed_parallel", inputNames: names + ["scores", "gate"],
+        outputNames: ["y"], source: balancedSource,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + reducedHeader,
+        ensureRowContiguous: true)
     private static let parallel = MLXFast.metalKernel(
         name: "qwen4_tail_packed_parallel", inputNames: names + ["scores", "gate"],
         outputNames: ["y"], source: parallelSource,
-        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + reducedHeader,
         ensureRowContiguous: true)
     private static let split = MLXFast.metalKernel(
         name: "qwen4_tail_packed_split", inputNames: names,
@@ -265,6 +270,11 @@ struct Qwen4ExpExpertTail {
         var compact: Launch?
         let launch: Launch
         switch method {
+        case .balanced4:
+            launch = balanced.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
+                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         case .parallel, .parallelR2:
             let r = method == .parallelR2 ? 2 : 4
             launch = parallel.prepare(
@@ -333,11 +343,20 @@ struct Qwen4ExpExpertTail {
           }
           #pragma unroll
           for (uint t = 0; t < ROWS; ++t) {
+            #ifdef QWEN4_TAIL_LANES
+            const T value = T(qwen4_lane_sum<R>(acc[t], lane));
+            if (lane < R) out[t][lane] = value;
+            #else
             #pragma unroll
             for (uint r = 0; r < R; ++r) out[t][r] = T(simd_sum(acc[t][r]));
+            #endif
           }
         }
         """
+
+    // The fused paths consume one output channel per lane.
+    private static let reducedHeader =
+        "#define QWEN4_TAIL_LANES 1\n" + Qwen4ExpLaneSums.header + "\n" + downHeader
 
     // Round and weight each routed result in its producing SIMD group. Only
     // those products cross the barrier. The shared group keeps its projection
@@ -365,6 +384,37 @@ struct Qwen4ExpExpertTail {
           const T s = DedupSharedSigmoid()(gate[t]);
           const T weighted = s * quad[lane];
           y[t * N + n + lane] = acc + weighted;
+        }
+        """
+
+    // A shared 8-bit projection takes two passes per channel. Distribute its
+    // four channels across two SIMD groups, matching the eight one-pass
+    // routed groups. The channel reduction order stays fixed.
+    private static let balancedSource = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint n = threadgroup_position_in_grid.z * R;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[8 * R];
+        vec<T, R> quad;
+        vec<T, 2> sharedPair;
+        if (sg < 8) {
+          const uint slot = t * 8 + sg;
+          const uint first = idx[slot] * N + n;
+          tail_down<T, 4, 1, R>(xr + slot * 512, w_r, s_r, b_r, first, lane, &quad);
+          if (lane < R) products[sg * R + lane] = T(float(quad[lane]) * float(scores[slot]));
+        } else {
+          tail_down<T, 8, 1, 2>(xs + t * 512, w_s, s_s, b_s, n + 2 * (sg - 8), lane, &sharedPair);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= 8 && lane < 2) {
+          const uint channel = 2 * (sg - 8) + lane;
+          T acc = T(0.0f);
+          #pragma unroll
+          for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + channel]));
+          const T s = DedupSharedSigmoid()(gate[t]);
+          const T weighted = s * sharedPair[lane];
+          y[t * N + n + channel] = acc + weighted;
         }
         """
 

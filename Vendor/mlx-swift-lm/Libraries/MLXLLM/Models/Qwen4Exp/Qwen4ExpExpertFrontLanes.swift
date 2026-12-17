@@ -178,7 +178,7 @@ extension Qwen4ExpExpertFront {
     private static let oneGroupKernel = MLXFast.metalKernel(
         name: "qwen4_moe_front_one_group", inputNames: lanesInputs + ["logits"],
         outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
-        source: oneGroupSource.replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource),
+        source: oneGroupSource.replacingOccurrences(of: "/*EXPERT*/", with: scalarLaneRoute),
         header: lanesHeader + "\n" + pairHeader, ensureRowContiguous: true)
 
     private static let oneGroupSource = """
@@ -369,7 +369,81 @@ extension Qwen4ExpExpertFront {
         }
         """
 
-    // `qwen4FrontRouteSource`, unchanged.
+    // One-group route. Rank information is distributed over output lanes.
+    private static let scalarLaneRoute = """
+        // MLX's block_softmax_precise of the 256-wide row runs on 64
+        // threads (two SIMD groups, four values a thread). Each SIMD group
+        // here plays both: lane l holds thread l's values (v0) and thread
+        // 32 + l's (v1), so every simd_max / simd_sum sees MLX's values in
+        // its lane order, and the two partials meet in lanes 0 and 1 as in
+        // MLX's threadgroup step. No barrier, no threadgroup memory.
+        uint expert = 0u;
+        {
+          float v0[4];
+          float v1[4];
+          const device T* in = logits + size_t(b_idx) * 256;
+          for (int i = 0; i < 4; i++) {
+            v0[i] = float(in[int(lane) * 4 + i]);
+            v1[i] = float(in[(32 + int(lane)) * 4 + i]);
+          }
+          float m0 = -metal::numeric_limits<float>::max();
+          float m1 = -metal::numeric_limits<float>::max();
+          for (int i = 0; i < 4; i++) {
+            m0 = (m0 < v0[i]) ? v0[i] : m0;
+            m1 = (m1 < v1[i]) ? v1[i] : m1;
+          }
+          m0 = simd_max(m0);
+          m1 = simd_max(m1);
+          const float maxval = simd_max(
+              lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+          float n0 = 0;
+          float n1 = 0;
+          for (int i = 0; i < 4; i++) {
+            float e0 = metal::fast::exp(v0[i] - maxval);
+            v0[i] = e0;
+            n0 += e0;
+            float e1 = metal::fast::exp(v1[i] - maxval);
+            v1[i] = e1;
+            n1 += e1;
+          }
+          n0 = simd_sum(n0);
+          n1 = simd_sum(n1);
+          const float normalizer = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+          // Packed keys (see the fused router): probability bits with the
+          // expert index, plus one; one simd_max a rank.
+          uint keys[8];
+          for (int i = 0; i < 4; i++) {
+            const float p0 = float(bfloat(v0[i] * normalizer));
+            const float p1 = float(bfloat(v1[i] * normalizer));
+            keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
+            keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
+          }
+          // Only tile zero needs all eight results. Keep each rank in its
+          // final output lane, retaining a single scalar for the local expert.
+          uint own = 0u;
+          const int ranks = 8 - k;
+          for (int rank = 0; rank < ranks; ++rank) {
+            uint best = 0u;
+            for (int j=0; j<8; ++j) { best = max(best, keys[j]); }
+            const uint winner = simd_max(best);
+            for (int j=0; j<8; ++j) { if (keys[j] == winner) keys[j] = 0u; }
+            if (int(lane) == 7 - rank) own = winner - 1u;
+            if (rank == ranks - 1) expert = (winner - 1u) & 0xFFFFu;
+          }
+          if (t == 0 && sg == 0) {
+            const float prob = as_type<float>(own & 0xFFFF0000u);
+            bfloat denominator = bfloat(0.0f);
+            for (int output=0; output<8; ++output) {
+              denominator = bfloat(float(denominator) + simd_shuffle(prob, ushort(output)));
+            }
+            if (lane < 8) {
+              ids_out[int(b_idx) * 8 + int(lane)] = own & 0xFFFFu;
+              scores_out[int(b_idx) * 8 + int(lane)] = bfloat(prob / float(denominator));
+            }
+          }
+        }
+        """
+
     private static let lanesRouteSource = """
         // MLX's block_softmax_precise of the 256-wide row runs on 64
         // threads (two SIMD groups, four values a thread). Each SIMD group

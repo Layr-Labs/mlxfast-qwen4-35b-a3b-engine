@@ -895,6 +895,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
         /// on a confirmed full-accept long-copy round.
         var copyPrefixMissCooldown = 0
+        /// Lockstep gate (`pairArmStreak`): confirmed full-depth long-copy
+        /// rounds in a row, and paired next windows this request discarded.
+        var fullCopyStreak = 0
+        var pairMisses = 0
+        /// Pairing (and the head work it defers) runs only inside a run of
+        /// confirmed full copies, and much later again after a paired miss.
+        var pairingArmed: Bool {
+            let arm: Int = Qwen4ExpInlineMTPAssistant.pairArmStreak
+            guard arm > 0 else { return true }
+            let needed: Int = pairMisses == 0 ? arm : Qwen4ExpInlineMTPAssistant.pairRearmStreak
+            return fullCopyStreak >= needed
+        }
         /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
         var roundLogTokens: [MLXArray] = []
         /// Committed ids (prompt and output) at or past the draft list's
@@ -1061,6 +1073,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             singleRequestCopyDepth = nil
             roundStepCopied = false
             copyPrefixMissCooldown = 0
+            fullCopyStreak = 0
+            pairMisses = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             draftListIDs.removeAll(keepingCapacity: false)
             draftListStale = false
@@ -2323,6 +2337,33 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
+        // A whole context-copy round consumes no head proposals. Keep the
+        // ordinary trusted carry in the backlog until a head round needs it.
+        // Cold priming and shorter copies still take the standard path.
+        if isFirstStep, state.prefold == nil, !state.coldPromptReplayEligible,
+            state.primedPrompt == nil, state.cacheOffset > 0,
+            state.copiesFullLongWindow, state.copyPrefixMissCooldown == 0, state.pairingArmed,
+            let depth = state.singleRequestCopyDepth, state.backlogInputCount < 96,
+            let copy = state.contextCopy,
+            copy.predictNextLongCopyWindow(currentDrafts: state.roundCopy, depth: depth) != nil
+        {
+            state.roundBaseOffset = state.cacheOffset
+            state.roundValidHistoryOffset = state.cacheOffset
+            state.roundDraftSteps = 1
+            state.roundSkippedColdInputCount = 0
+            state.roundInFlight = true
+            state.targetHiddenFrontier = nil
+            state.backlogHidden.append(hidden)
+            state.backlogTokens.append(tokens)
+            let draft = MLXArray([Int32(state.roundCopy[0])])
+            state.roundRoots.append(draft)
+            if Self.roundLog {
+                state.roundLogTokens.append(tokens.reshaped([-1]))
+                state.roundLogTokens.append(draft)
+            }
+            state.roundStepCopied = true
+            return (draft, hidden)
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -3165,6 +3206,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.backlogHidden.append(committedTargetHidden)
             }
         }
+        let fullLongCopy: Bool =
+            state.copiesFullLongWindow && state.roundDraftSteps > 0
+            && state.singleRequestCopyDepth == state.roundDraftSteps
+            && committedDraftCount == state.roundDraftSteps
+        state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
         if !state.roundCopy.isEmpty {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
             if !state.roundCopyShort, state.roundDraftSteps > 0,
@@ -3249,6 +3295,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         parseSwitch(
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_SKIP_SHORT"])
         ?? false
+
+    /// Lockstep gate (`DARKBLOOM_QWEN4_MTP_PAIR_GATE`, default 3; 0 leaves
+    /// pairing ungated): a paired next window, and the head work deferred
+    /// for it, only after this many confirmed full-depth long-copy rounds in
+    /// a row; after a paired window is discarded, `pairRearmStreak`.
+    /// Elsewhere the request runs as before lockstep (the 20-layer early
+    /// start behind readback). Changes no target value.
+    static let pairArmStreak: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_GATE"]
+        else { return 3 }
+        guard let count = Int(raw), (0 ... 64).contains(count) else { return 3 }
+        return count
+    }()
+    static let pairRearmStreak: Int = 16
 
     static let prefoldSkipsHeadOnCopy: Bool =
         parseSwitch(
@@ -3338,6 +3398,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
+        // A prefold can only start from a fully current head cache.
+        // Consecutive predicted copies can share the next batched catch-up.
+        if !state.backlogTokens.isEmpty
+            || (state.pairingArmed && state.copiesFullLongWindow
+                && state.copyPrefixMissCooldown == 0
+                && predictNextCopyVerifyWindow(
+                    requestState: state, depth: draftTokens.dim(1)) != nil)
+        {
+            return nil
+        }
         let width = targetHidden.dim(1)
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
@@ -3607,6 +3677,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     ) {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
         state.copyPrefixMissCooldown = hit ? 0 : 1
+    }
+
+    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool {
+        guard let state = requestState as? RequestState, !state.isReleased else { return false }
+        return state.pairingArmed
+    }
+
+    package func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    ) {
+        guard let state = requestState as? RequestState, !state.isReleased, !hit else { return }
+        state.pairMisses += 1
+        state.fullCopyStreak = 0
     }
 }
 

@@ -1234,7 +1234,13 @@ package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
 
 /// Opaque handle holding pre-computed leading pure-DeltaNet layers (e.g.
 /// layers 0..1) of a predicted next long-match copy verify window.
+
+extension CBv2MTPSpeculativeVerifyPrefix {
+    package var isAdjacent: Bool { false }
+}
+
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
+    var isAdjacent: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1283,11 +1289,40 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         requestState: any CBv2MTPRequestState,
         hit: Bool
     )
+
+    /// Whether a paired (lockstep) next window may start this round.
+    func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// Outcome of a staged paired next window (adopted or discarded).
+    func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    )
+}
+
+extension CBv2MTPCopyPrefixPredicting {
+    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
+    package func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    ) {}
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into
 /// the target's captured verify forward for strict bit-exact adoption checks.
 package enum CBv2MTPCopyPrefixScope {
+    /// Lives only during one synchronous graph build. Publish the detached
+    /// prefix to the engine only once the graph has been submitted successfully.
+    package final class Adjacent: @unchecked Sendable {
+        package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        package var started = false
+        package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+        package var views: [PagedLayerCache] = []
+        package var extraRoots: [MLXArray] = []
+    }
+
+    @TaskLocal package static var adjacent: Adjacent?
+
     package final class Adoption: @unchecked Sendable {
         package let prefix: any CBv2MTPSpeculativeVerifyPrefix
         package let actualTokens: [Int]
