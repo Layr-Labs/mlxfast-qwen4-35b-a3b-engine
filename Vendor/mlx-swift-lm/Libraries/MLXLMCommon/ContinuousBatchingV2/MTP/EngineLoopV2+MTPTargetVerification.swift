@@ -462,7 +462,8 @@ extension EngineLoopV2 {
                     }
                 }
                 if let adjacent = CBv2MTPCopyPrefixScope.adjacent,
-                    stagedCopyPrefix == nil, rows.count == 1, columns.count == 4,
+                    stagedCopyPrefix == nil || stagedCopyPrefix?.carriesPairLead == true,
+                    rows.count == 1, columns.count == 4,
                     hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
                     !useTargetPrefix, !hasConstraints, spanSampler == nil,
                     logprobK == 0, logitDiagnostic == nil, positionIds == nil,

@@ -185,6 +185,14 @@ extension EngineLoopV2 {
             {
                 pendingMTPCopyPrefix = prefix
             }
+            // The round that consumed a paired window hands the pair lead built
+            // beside that paired pass on to the next round; any other drops it.
+            if consumingPair, graph.verify != nil, pendingMTPCopyPrefix == nil,
+                let lead = pendingMTPPairLead
+            {
+                pendingMTPCopyPrefix = lead
+            }
+            pendingMTPPairLead = nil
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
             // host reads the acceptance back. The head state owns its arrays.
@@ -228,6 +236,44 @@ extension EngineLoopV2 {
                     CBv2StepProfiler.record(
                         "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
                 }
+            }
+            // A paired pass: the first recurrent layers of the two copied
+            // windows after its paired window, started when this pass ends, to
+            // fill the GPU while the host reads it back and runs the next
+            // round. They are the first layers of the pass after next.
+            if let source = adjacent.prefix, let pending = pendingMTPCopyPrefix,
+                pending === source,
+                let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                targetProvider.cbv2MTPPairLeadLayers > 0,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = verify.rows[0].assistantState,
+                let record = scheduler.record(for: verify.rows[0].id),
+                record.generatedTokenCount + 16 <= record.request.maxTokens,
+                let first = predictor.predictCopyVerifyWindow(
+                    requestState: assistantState, depth: 3, ahead: 2),
+                let second = predictor.predictCopyVerifyWindow(
+                    requestState: assistantState, depth: 3, ahead: 3),
+                first.count == 4, second.count == 4,
+                !(first + second).contains(where: { record.request.stopTokens.contains($0) }),
+                (try? requireNativeWork()) != nil,
+                let lead = targetProvider.cbv2BuildMTPPairLead(
+                    requestID: verify.rows[0].id, first: first, second: second,
+                    firstPosition: source.expectedPosition + 4, source: source,
+                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
+                    after: verify.targetTokens)
+            {
+                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(lead.evaluationRoots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    pendingMTPPairLead = lead
+                } catch {}
             }
             // Speculatively pre-run target leading recurrent layers (0..1,
             // including layer 1's resident PLE recurrent state) of the
