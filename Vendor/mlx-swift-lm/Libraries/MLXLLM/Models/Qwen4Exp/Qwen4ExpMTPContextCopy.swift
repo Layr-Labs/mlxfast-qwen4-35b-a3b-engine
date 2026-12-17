@@ -227,13 +227,15 @@ final class Qwen4ExpMTPContextCopy {
     /// neither paused nor recovering from a recent long-copy miss, the current
     /// round's `depth` drafts match `tokens[bestEnd+1 ..< bestEnd+1+depth]`,
     /// and the matched source stretch extends through the entire next window.
+    /// `ahead`: how many windows after the current one (1: the next).
     /// Pure: reads only the already-committed host token index.
     func predictNextLongCopyWindow(
         currentDrafts: [Int],
         depth: Int,
+        ahead: Int = 1,
         minimumMatch: Int = Qwen4ExpMTPContextCopy.enterMatch
     ) -> [Int]? {
-        guard quiet == 0, misses == 0, depth >= Self.minimumCopy,
+        guard ahead >= 1, quiet == 0, misses == 0, depth >= Self.minimumCopy,
             currentDrafts.count >= depth,
             tokens.count > minimumMatch
         else { return nil }
@@ -262,7 +264,7 @@ final class Qwen4ExpMTPContextCopy {
         }
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
-        let nextFirst = currentFirst + depth
+        let nextFirst = currentFirst + depth + (ahead - 1) * (1 + depth)
         let nextLast = nextFirst + 1 + depth
         guard nextLast <= tokens.count else { return nil }
         for i in 0 ..< depth {

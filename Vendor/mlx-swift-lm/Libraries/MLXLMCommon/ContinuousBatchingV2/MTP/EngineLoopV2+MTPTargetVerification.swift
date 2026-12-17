@@ -56,14 +56,20 @@ extension EngineLoopV2 {
         pendingMTPCopyPrefix = nil
         var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
         defer {
+            // The pair lead goes on only behind an adopted paired window. If that
+            // window broke, the lead starts at a position that never comes: it
+            // is dropped with it and not counted as a second break.
+            if copyPrefixAdoption?.adopted == true, let lead = stagedCopyPrefix?.pairLead {
+                CBv2MTPCopyPrefixScope.adjacent?.adoptedLead = lead
+            }
             if stagedCopyPrefix != nil,
                 let state = copyPrefixAssistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
             {
                 let adopted: Bool = copyPrefixAdoption?.adopted == true
                 predictor.recordCopyPrefixOutcome(requestState: state, hit: adopted)
-                // A dropped filler cost two layers: it counts as a break but does
-                // not hold back the next pair.
+                // A dropped filler cost two layers, a dropped pair lead at most
+                // six: it counts as a break but does not hold back the next pair.
                 if !adopted, stagedCopyPrefix?.isFiller == true {
                     predictor.releaseCopyPrefixHold(requestState: state)
                 }
@@ -468,7 +474,10 @@ extension EngineLoopV2 {
                 }
                 if let adjacent = CBv2MTPCopyPrefixScope.adjacent,
                     stagedCopyPrefix == nil
-                        || (copyPrefixAdoption != nil && stagedCopyPrefix?.opensPair == true),
+                        || (copyPrefixAdoption != nil && stagedCopyPrefix?.opensPair == true)
+                        // A pair lead that does not fit leaves this round free to pair.
+                        || (stagedCopyPrefix?.carriesPairLead == true
+                            && stagedCopyPrefix?.isFiller == true),
                     rows.count == 1, columns.count == 4,
                     hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
                     !useTargetPrefix, !hasConstraints, spanSampler == nil,
