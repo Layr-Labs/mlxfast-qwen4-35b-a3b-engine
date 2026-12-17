@@ -17,6 +17,8 @@ struct Qwen4ExpExpertFront {
         case separateLanes = "separate-lanes"
         case foldedLanesSums = "folded-lanes-sums"
         case foldedLanesPrepX = "folded-lanes-prep-x"
+        /// The one-group front over the packed routed scales and biases.
+        case foldedLanesPacked = "folded-lanes-packed"
     }
 
     let gate: Packed
@@ -97,6 +99,9 @@ struct Qwen4ExpExpertFront {
         case .foldedLanesPrepX:
             guard eligible(input) else { return nil }
             return laneProducts(input, routeOnce: false, activationPrep: .prepared)
+        case .foldedLanesPacked:
+            guard eligible(input) else { return nil }
+            return laneProducts(input, routeOnce: false, packedScales: true)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -133,7 +138,8 @@ struct Qwen4ExpExpertFront {
         }
         let lanes = (2 ... 4).filter {
             switch choices.methods[$0] {
-            case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX: true
+            case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX,
+                .foldedLanesPacked: true
             default: false
             }
         }
@@ -321,9 +327,22 @@ struct Qwen4ExpExpertFront {
             wordsEnabled
             ? (try? withError { _ in try selectWords(probes, rows: rows, incumbent: best) })
                 ?? .folded : best
-        return (try? withError { _ in
-            try selectLanes(probes, blocks: blocks, rows: rows, incumbent: winner)
-        }) ?? winner
+        let dense =
+            (try? withError { _ in
+                try selectLanes(probes, blocks: blocks, rows: rows, incumbent: winner)
+            }) ?? winner
+        // Packed scales and biases (a switch, off by default): the one-group lanes
+        // form over the packed copy, taken when its five outputs match on every
+        // probe and on the compiled replay. No timing.
+        if Qwen4ExpPackedScales.decodeEnabled,
+            [Method.foldedLanes, .foldedLanesSums, .foldedLanesPrepX].contains(dense),
+            let packed = try? withError({ _ in
+                try selectPackedLanes(probes, blocks: blocks, rows: rows)
+            })
+        {
+            return packed
+        }
+        return dense
     }
 
     /// The winner's form with the SwiGLU over lanes (including `oneGroup`),
@@ -415,6 +434,40 @@ struct Qwen4ExpExpertFront {
             }
         }
         return best
+    }
+
+    /// `.foldedLanesPacked` when every routed bank of the probes has a checked
+    /// packed copy and the kernel's five outputs equal the reference bit for
+    /// bit (real banks, rank ties, experts shared between rows, trace replay).
+    private static func selectPackedLanes(
+        _ original: [Probe], blocks: [Qwen35SparseMoeBlock], rows: Int
+    ) throws -> Method? {
+        guard lanesEnabled, oneGroup, original.count == 4 else { return nil }
+        for p in original {
+            guard Qwen4ExpPackedScales.bank(for: p.problem.routed.weight) != nil else { return nil }
+        }
+        let probes = original + [try overlapProbe(original[0], rows: rows)]
+        for p in probes {
+            guard p.reference.count == 5 else { return nil }
+            let run = p.problem.runner(.foldedLanesPacked)
+            for _ in 0 ..< 2 {
+                guard try matches(p.reference, run([p.x, p.problem.logits])) else { return nil }
+            }
+        }
+        for i in 0 ..< min(3, blocks.count) {
+            let block = blocks[i]
+            let problem = original[i].problem
+            let run: Run = { args in
+                guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, args[0]) else { return [] }
+                return problem.withLogits(projected.reshaped(1, rows, 256))
+                    .outputs(.foldedLanesPacked, args[0])
+            }
+            let replay = Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
+            guard try matches(original[i].reference, replay([original[i].x])) else { return nil }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-expert-front] rows=\(rows) packed scales checked\n".utf8))
+        return .foldedLanesPacked
     }
 
     // Evaluate the bit differences together. A failed MLX operation can

@@ -24,6 +24,13 @@
 // own, stricter pause (`shortMissesBeforeQuiet` first-token misses pause it
 // for `shortQuietRounds` rounds) so text whose short matches do not continue
 // falls back to the head. `propose` keeps the 12-token rule unchanged.
+//
+// A third source (`realignedProposal`) covers the rounds after a break: a
+// substitution, insertion or deletion in a copied stretch leaves the source
+// continuing a few positions on, but the backward match restarts at the edit
+// and needs 3 to 12 new tokens before any rule above fires. After such a break
+// the head's first draft chooses where the source resumes. See
+// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN` (on by default; `=0` turns it off).
 
 import Foundation
 
@@ -86,6 +93,19 @@ final class Qwen4ExpMTPContextCopy {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["0", "off", "false", "no"].contains(raw ?? "")
     }
+    /// Realigned copy after a break (`realignedProposal`), on by default.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN=0/off` keeps the proposals of the
+    /// tree without it. Read once.
+    nonisolated(unsafe) static var realignEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    /// A break is looked for in the newest `realignLookback + 1` tokens; the
+    /// head's token is looked for `realignWindow` source positions either side
+    /// of where a one-token substitution would put the source.
+    static let realignLookback = 8
+    static let realignWindow = 8
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
         shortNeedsAgreement || (tinyEnterMatch >= 3 && tinyEnterMatch < shortEnterMatch)
@@ -155,7 +175,21 @@ final class Qwen4ExpMTPContextCopy {
     /// first draft and its probability, or nil when unknown; it is called
     /// only when a short or tiny match needs it. `tiny`: the copy came from
     /// a `tinyEnterMatch` match (`short` is true as well).
+    /// `consult`, when given, reads the head's first draft even where the
+    /// fold skipped it (after a full long copy), at the cost of a host wait; it
+    /// is called only when a realigned copy is possible, never twice per round.
     func proposeRound(
+        limit: Int, head: (() -> (token: Int, probability: Float)?)?,
+        consult: (() -> (token: Int, probability: Float)?)? = nil
+    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+        let base = proposeBase(limit: limit, head: head)
+        if !base.drafts.isEmpty || quiet > 0 { return base }
+        guard Self.realignEnabled, let consult else { return base }
+        let drafts = realignedProposal(limit: limit, consult: consult)
+        return drafts.isEmpty ? base : (drafts, true, true)
+    }
+
+    private func proposeBase(
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
@@ -176,6 +210,81 @@ final class Qwen4ExpMTPContextCopy {
         guard let known = head?(), known.token == first, known.probability >= Self.tinyConfidence
         else { return ([], false, false) }
         return (drafts, true, true)
+    }
+
+    /// Copy after a break. A long match (`enterMatch` tokens) that ended up to
+    /// `realignLookback` tokens ago and was followed by a different token
+    /// (an edit: substitution, insertion or deletion) usually resumes a few
+    /// source positions on. The nominal resume point is the one a one-token
+    /// substitution gives; the head's first draft picks the source position
+    /// within `realignWindow` of it that holds the same token (most tokens
+    /// since the break matched, then the source token before it equal to the
+    /// replaced one, then nearest), and the tokens after it are the drafts. The
+    /// head must be at least `tinyConfidence` sure, so a round copies only
+    /// where the head and a long earlier match agree on the first token.
+    /// Pure given `consult`'s answer; never pauses a source.
+    private func realignedProposal(
+        limit: Int, consult: () -> (token: Int, probability: Float)?
+    ) -> [Int] {
+        guard limit >= Self.minimumCopy, tokens.count > Self.enterMatch + 3 else { return [] }
+        let tail = tokens.count - 1
+        var found: (since: Int, end: Int, replaced: Int32)?
+        for since in 0 ... Self.realignLookback {
+            let prefixEnd = tail - since - 1
+            guard prefixEnd >= Self.enterMatch + 2 else { break }
+            let replaced = tokens[tail - since]
+            guard
+                let ends = index[
+                    Self.key(tokens[prefixEnd - 2], tokens[prefixEnd - 1], tokens[prefixEnd])]
+            else { continue }
+            var bestEnd = -1
+            var bestLength = 0
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= prefixEnd { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var length = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while length < cap && tokens[end - length] == tokens[prefixEnd - length] {
+                    length += 1
+                }
+                if length >= Self.enterMatch, tokens[end + 1] != replaced, length > bestLength {
+                    bestEnd = end
+                    bestLength = length
+                }
+            }
+            if bestEnd >= 0 {
+                found = (since, bestEnd, replaced)
+                break
+            }
+        }
+        guard let hit = found else { return [] }
+        let nominal = hit.end + 2 + hit.since
+        let low = max(1, nominal - Self.realignWindow)
+        let high = min(tokens.count - 2, nominal + Self.realignWindow, tail - 1)
+        guard low <= high, let head = consult(), head.probability >= Self.tinyConfidence,
+            let headToken = Int32(exactly: head.token)
+        else { return [] }
+        var bestStart = -1
+        var bestKey = (0, 0, 0)
+        for q in low ... high where tokens[q] == headToken {
+            var back = 0
+            while back < hit.since && q - 1 - back >= 0 && tokens[tail - back] == tokens[q - 1 - back] {
+                back += 1
+            }
+            let fits = q - 1 - hit.since >= 0 && tokens[q - 1 - hit.since] == hit.replaced
+            let key = (-back, fits ? 0 : 1, abs(q - nominal))
+            if bestStart < 0 || key < bestKey {
+                bestStart = q
+                bestKey = key
+            }
+        }
+        guard bestStart >= 0 else { return [] }
+        let last = min(tokens.count, bestStart + limit)
+        guard last - bestStart >= Self.minimumCopy else { return [] }
+        return tokens[bestStart ..< last].map(Int.init)
     }
 
     /// A round began with no copied drafts while the short source was
