@@ -1455,8 +1455,18 @@ final class Qwen4ExpAttention: Module {
         let trims: (query: Bool, output: Bool) =
             promptTail && positionIds == nil && folded == nil && assistantRow == nil
             ? projectionRows.prompt(x, cache: cache, budget: indexer.tokenBudget) : (false, false)
-        let q =
-            trims.query
+        // Prompt prime-ahead (`Qwen4ExpPrimeQueryFree`): only the cache arrays
+        // are evaluated. The keys take `q = k` in the fused q/k launch below
+        // and every query reader gets a zero view, never evaluated.
+        let queryFree: Bool =
+            Qwen4ExpPrimeQueryFree.active && B == 1 && folded == nil && !trims.query
+            && positionIds == nil && cache is CBv2LayerCache && rope is RoPE
+            && Qwen4ExpNativeSparseGQA.activationType(x.dtype) == x.dtype
+            && Qwen4ExpPrimeQueryFree.covers(length: L, heads: attentionHeads + kvHeads)
+        let q: MLXArray =
+            queryFree
+            ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
+            : trims.query
             ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
                 qwen4Linear(qProj, $0)
             } : (folded?[0] ?? qwen4Linear(qProj, x))
@@ -1469,12 +1479,16 @@ final class Qwen4ExpAttention: Module {
         let prepared =
             (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
             ? Qwen4ExpQSAQKKernel.apply(
-                q: qSplit[0], k: keyProjection, qWeight: qNorm.weight, kWeight: kNorm.weight,
+                q: queryFree ? keyProjection : qSplit[0], k: keyProjection,
+                qWeight: queryFree ? kNorm.weight : qNorm.weight, kWeight: kNorm.weight,
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
                 base: ropeBase)
             : nil
-        let queries =
-            prepared?.queries ?? qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
+        if queryFree, prepared != nil { Qwen4ExpPrimeQueryFree.record() }
+        let queries: MLXArray =
+            queryFree
+            ? broadcast(MLXArray(0, dtype: qsaType), to: [B, attentionHeads, L, headDim])
+            : prepared?.queries ?? qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
         // Preserve the usual query graph in case copying stops. Only the
         // assistant's verified, single-row cache path can request this split.
         let copied = deferCopyQuery && assistantRow != nil && denseIndexKeyOnly

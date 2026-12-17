@@ -61,10 +61,33 @@ enum Qwen4ExpGDNPrefillSeq {
         let valueHeadDim: Int
     }
 
+    private struct PreparedKey: Hashable {
+        let batch: Int
+        let tokens: Int
+        let dtype: String
+        let keyDim: Int
+        let valueDim: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let valueBlock: Int
+        let deferY: Bool
+    }
+
+    private struct PreparedLaunch {
+        let launch: MLXFast.MLXFastKernel.Launch
+        let tokensScalar: MLXArray
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
         [Geometry: (variant: Variant?, paired: Bool)] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    /// Launches bound once per shape (`MLXFastKernel.prepare`): the same
+    /// kernel, template, grid and outputs, so the same bits; only the
+    /// per-call config rebuild drops. Bounded.
+    nonisolated(unsafe) private static var preparedLaunches: [PreparedKey: PreparedLaunch] = [:]
+    nonisolated(unsafe) private static var pairLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    private static let preparedLaunchLimit = 64
 
     private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
         Geometry(
@@ -95,6 +118,43 @@ enum Qwen4ExpGDNPrefillSeq {
         return built
     }
 
+    private static func cachedPreparedLaunch(
+        B: Int, T: Int, dtype: DType, Dk: Int, Dv: Int, Hk: Int, Hv: Int,
+        stateShape: [Int], valueBlock: Int, deferY: Bool
+    ) -> PreparedLaunch {
+        let key = PreparedKey(
+            batch: B, tokens: T, dtype: String(describing: dtype), keyDim: Dk, valueDim: Dv,
+            keyHeads: Hk, valueHeads: Hv, valueBlock: valueBlock, deferY: deferY)
+        if let existing = lock.withLock({ preparedLaunches[key] }) {
+            return existing
+        }
+        let built = kernel(blockT: blockT(for: dtype), valueBlock: valueBlock, deferY: deferY)
+        let template: [(String, any KernelTemplateArg)] = [
+            ("InT", dtype),
+            ("Dk", Dk),
+            ("Dv", Dv),
+            ("Hk", Hk),
+            ("Hv", Hv),
+        ]
+        let grid: (Int, Int, Int) = (threads * (Dv / valueBlock), Hv, B)
+        let threadGroup: (Int, Int, Int) = (threads, 1, 1)
+        let outputShapes: [[Int]] = [[B, T, Hv, Dv], stateShape]
+        let outputDTypes: [DType] = [dtype, .float32]
+        let launch: MLXFast.MLXFastKernel.Launch = built.prepare(
+            template: template, grid: grid, threadGroup: threadGroup,
+            outputShapes: outputShapes, outputDTypes: outputDTypes)
+        let tokensScalar = MLXArray(T)
+        eval(tokensScalar)
+        let entry = PreparedLaunch(launch: launch, tokensScalar: tokensScalar)
+        lock.withLock {
+            if preparedLaunches.count >= preparedLaunchLimit {
+                preparedLaunches.removeAll(keepingCapacity: true)
+            }
+            preparedLaunches[key] = entry
+        }
+        return entry
+    }
+
     /// The recurrence over `[B, T, H, D]` windows with `valueBlock` rows per
     /// threadgroup; grid `(threads * Dv / valueBlock, Hv, B)`.
     static func run(
@@ -105,6 +165,14 @@ enum Qwen4ExpGDNPrefillSeq {
         let T = q.dim(1)
         let Hv = v.dim(2)
         let Dv = v.dim(3)
+        if Qwen4ExpGDNPromptPlan.enabled {
+            let prepared = cachedPreparedLaunch(
+                B: B, T: T, dtype: q.dtype, Dk: q.dim(3), Dv: Dv, Hk: q.dim(2), Hv: Hv,
+                stateShape: state.shape, valueBlock: valueBlock, deferY: deferY)
+            let inputs: [MLXArray] = [q, k, v, g, beta, state, prepared.tokensScalar]
+            let outputs = prepared.launch(inputs)
+            return (outputs[0], outputs[1])
+        }
         let built = kernel(blockT: blockT(for: q.dtype), valueBlock: valueBlock, deferY: deferY)
         let outputs = built(
             [q, k, v, g, beta, state, MLXArray(T)],
@@ -178,6 +246,30 @@ enum Qwen4ExpGDNPrefillSeq {
         outputNames: ["y", "state_out"], source: gdnPrefillPairSource,
         header: gdnPrefillSeqHeader)
 
+    /// `pairKernel`'s launch for `t` tokens, bound once (see `preparedLaunches`).
+    private static func pairLaunch(tokens t: Int) -> MLXFast.MLXFastKernel.Launch {
+        if let existing = lock.withLock({ pairLaunches[t] }) {
+            return existing
+        }
+        let template: [(String, any KernelTemplateArg)] = [
+            ("InT", DType.bfloat16), ("Dk", 128), ("Dv", 128), ("Hk", 16), ("Hv", 32),
+        ]
+        let grid: (Int, Int, Int) = (32, 64, 32)
+        let threadGroup: (Int, Int, Int) = (32, 4, 1)
+        let outputShapes: [[Int]] = [[1, t, 32, 128], [1, 32, 128, 128]]
+        let outputDTypes: [DType] = [.bfloat16, .float32]
+        let launch: MLXFast.MLXFastKernel.Launch = pairKernel.prepare(
+            template: template, grid: grid, threadGroup: threadGroup,
+            outputShapes: outputShapes, outputDTypes: outputDTypes)
+        lock.withLock {
+            if pairLaunches.count >= preparedLaunchLimit {
+                pairLaunches.removeAll(keepingCapacity: true)
+            }
+            pairLaunches[t] = launch
+        }
+        return launch
+    }
+
     private static func pair(_ w: Window) -> [MLXArray] {
         let t = w.q.dim(1)
         guard t >= minT, t.isMultiple(of: 4), w.q.shape == [1, t, 16, 128],
@@ -187,11 +279,10 @@ enum Qwen4ExpGDNPrefillSeq {
             w.g.dtype == .float32, w.beta.dtype == .float32,
             w.state.shape == [1, 32, 128, 128], w.state.dtype == .float32
         else { return [] }
-        let outputs = pairKernel(
-            [w.q, w.k, w.v, w.g, w.beta, w.state],
-            template: [("InT", DType.bfloat16), ("Dk", 128), ("Dv", 128), ("Hk", 16), ("Hv", 32)],
-            grid: (32, 64, 32), threadGroup: (32, 4, 1),
-            outputShapes: [w.v.shape, w.state.shape], outputDTypes: [.bfloat16, .float32])
+        // The guard fixes the shapes `pairLaunch` binds: y = v's, state's.
+        let inputs: [MLXArray] = [w.q, w.k, w.v, w.g, w.beta, w.state]
+        let launch: MLXFast.MLXFastKernel.Launch = pairLaunch(tokens: t)
+        let outputs = launch(inputs)
         guard outputs.count == 2, outputs[0].shape == w.v.shape, outputs[0].dtype == .bfloat16,
             outputs[1].shape == w.state.shape, outputs[1].dtype == .float32
         else { return [] }
@@ -351,6 +442,17 @@ enum Qwen4ExpGDNPrefillSeq {
             valueHeadDim: valueDim)
         let paired = choosePair(w, incumbent: candidates[winner].body)
         lock.withLock { selected[geometry] = (chosen, paired) }
+        // Bind the serving launches now: the split prompt's 256-token halves
+        // (`Qwen4ExpGDNPrefill`) and whole 512-token windows.
+        for t in [256, 512] {
+            if paired { _ = pairLaunch(tokens: t) }
+            if Qwen4ExpGDNPromptPlan.enabled, let chosen {
+                _ = cachedPreparedLaunch(
+                    B: 1, T: t, dtype: dtype, Dk: keyDim, Dv: valueDim, Hk: keyHeads,
+                    Hv: valueHeads, stateShape: [1, valueHeads, valueDim, keyDim],
+                    valueBlock: chosen.valueBlock, deferY: chosen.deferY)
+            }
+        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let timings = candidates.indices.map {
             "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
