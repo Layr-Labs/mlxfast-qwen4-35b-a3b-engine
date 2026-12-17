@@ -24,6 +24,13 @@
 // own, stricter pause (`shortMissesBeforeQuiet` first-token misses pause it
 // for `shortQuietRounds` rounds) so text whose short matches do not continue
 // falls back to the head. `propose` keeps the 12-token rule unchanged.
+//
+// A third source (`realignedProposal`) covers the rounds after a break: a
+// substitution, insertion or deletion in a copied stretch leaves the source
+// continuing a few positions on, but the backward match restarts at the edit
+// and needs 3 to 12 new tokens before any rule above fires. After such a break
+// the head's first draft chooses where the source resumes. See
+// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN` (on by default; `=0` turns it off).
 
 import Foundation
 
@@ -86,6 +93,97 @@ final class Qwen4ExpMTPContextCopy {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["0", "off", "false", "no"].contains(raw ?? "")
     }
+    /// Realigned copy after a break (`realignedProposal`), on by default.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN=0/off` keeps the proposals of the
+    /// tree without it. Read once.
+    nonisolated(unsafe) static var realignEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    /// A break is looked for in the newest `realignLookback + 1` tokens; the
+    /// head's token is looked for `realignWindow` source positions either side
+    /// of where a one-token substitution would put the source.
+    static let realignLookback = 8
+    static let realignWindow = 8
+    /// Resumed match after a confirmed realignment (`Resume`), on by default
+    /// (needs `realignEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_RESUME=0/off`
+    /// counts the match from the break, as without it. Read once.
+    nonisolated(unsafe) static var resumeEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_RESUME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
+    /// The match before the break must be at least this long (the deep-lead
+    /// rule's 28 tokens), and resumes are at least `resumeSpacing` tokens apart:
+    /// a second break closer than that carries nothing.
+    static let resumeMinimum = 28
+    static let resumeSpacing = 64
+
+    /// A realigned copy whose match may count from before the break. Target
+    /// position `p >= start` corresponds to source position `p - delta`. The
+    /// carry applies only once `confirm` tokens from `start` on are committed
+    /// (verified by the target) and equal to the source, and only while the
+    /// backward match at that alignment still reaches back to `start`; any
+    /// later break ends it for good.
+    private struct Resume {
+        let start: Int
+        let delta: Int
+        let confirm: Int
+        let carry: Int
+    }
+    private var resume: Resume?
+    private var lastResumeStart = Int.min / 2
+
+    /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
+    /// (needs `resumeEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR=0/off`:
+    /// the round after it runs a single window, as without it. Read once.
+    nonisolated(unsafe) static var resumePairsEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR")
+
+    /// The newest tokens continue a confirmed realigned copy: at least
+    /// `confirm` committed tokens since the resume, every one equal to the
+    /// source. The break before it then no longer holds back the next window
+    /// (the one-round cooldown after a dropped window, and `misses` of the
+    /// round that broke). Any later break makes this false for good.
+    var resumesCopy: Bool {
+        guard Self.resumePairsEnabled, let r = resume, r.delta > 0, r.start >= r.delta,
+            tokens.count - r.start >= r.confirm
+        else { return false }
+        for p in r.start ..< tokens.count where tokens[p] != tokens[p - r.delta] { return false }
+        return true
+    }
+
+    /// `length`, the backward match of the newest token at `tail` against the
+    /// source token at `end`, plus the carried pre-break match when this is
+    /// the confirmed resumed alignment.
+    private func carried(length: Int, end: Int, tail: Int) -> Int {
+        guard let r = resume, length < Self.maximumMatch, tail - end == r.delta else {
+            return length
+        }
+        let run = tail + 1 - r.start
+        guard run >= r.confirm, length >= run else { return length }
+        return min(Self.maximumMatch, length + r.carry)
+    }
+
+    /// Note a realigned proposal (`realignedProposal`): `start` the target
+    /// position of its first draft, `source` the source position of it,
+    /// `drafts` its length, `before` the match that ended at the break,
+    /// `single` whether the break was a one-token edit.
+    private func noteRealigned(start: Int, source: Int, drafts: Int, before: Int, single: Bool) {
+        guard Self.resumeEnabled else { return }
+        if let r = resume, r.start == start, r.delta == start - source { return }
+        guard single, before >= Self.resumeMinimum,
+            start - lastResumeStart >= Self.resumeSpacing
+        else {
+            // A break too close to the last resume, or not a clean one-token
+            // edit: no carry, and the last resume (if any) is over.
+            resume = nil
+            return
+        }
+        resume = Resume(start: start, delta: start - source, confirm: drafts, carry: before)
+        lastResumeStart = start
+    }
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
         shortNeedsAgreement || (tinyEnterMatch >= 3 && tinyEnterMatch < shortEnterMatch)
@@ -125,6 +223,7 @@ final class Qwen4ExpMTPContextCopy {
 
     private func truncate(to length: Int) {
         tokens.removeSubrange(length...)
+        resume = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -155,7 +254,21 @@ final class Qwen4ExpMTPContextCopy {
     /// first draft and its probability, or nil when unknown; it is called
     /// only when a short or tiny match needs it. `tiny`: the copy came from
     /// a `tinyEnterMatch` match (`short` is true as well).
+    /// `consult`, when given, reads the head's first draft even where the
+    /// fold skipped it (after a full long copy), at the cost of a host wait; it
+    /// is called only when a realigned copy is possible, never twice per round.
     func proposeRound(
+        limit: Int, head: (() -> (token: Int, probability: Float)?)?,
+        consult: (() -> (token: Int, probability: Float)?)? = nil
+    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+        let base = proposeBase(limit: limit, head: head)
+        if !base.drafts.isEmpty || quiet > 0 { return base }
+        guard Self.realignEnabled, let consult else { return base }
+        let drafts = realignedProposal(limit: limit, consult: consult)
+        return drafts.isEmpty ? base : (drafts, true, true)
+    }
+
+    private func proposeBase(
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
@@ -176,6 +289,90 @@ final class Qwen4ExpMTPContextCopy {
         guard let known = head?(), known.token == first, known.probability >= Self.tinyConfidence
         else { return ([], false, false) }
         return (drafts, true, true)
+    }
+
+    /// Copy after a break. A long match (`enterMatch` tokens) that ended up to
+    /// `realignLookback` tokens ago and was followed by a different token
+    /// (an edit: substitution, insertion or deletion) usually resumes a few
+    /// source positions on. The nominal resume point is the one a one-token
+    /// substitution gives; the head's first draft picks the source position
+    /// within `realignWindow` of it that holds the same token (most tokens
+    /// since the break matched, then the source token before it equal to the
+    /// replaced one, then nearest), and the tokens after it are the drafts. The
+    /// head must be at least `tinyConfidence` sure, so a round copies only
+    /// where the head and a long earlier match agree on the first token.
+    /// Pure given `consult`'s answer; never pauses a source.
+    private func realignedProposal(
+        limit: Int, consult: () -> (token: Int, probability: Float)?
+    ) -> [Int] {
+        guard limit >= Self.minimumCopy, tokens.count > Self.enterMatch + 3 else { return [] }
+        let tail = tokens.count - 1
+        var found: (since: Int, end: Int, replaced: Int32, length: Int)?
+        for since in 0 ... Self.realignLookback {
+            let prefixEnd = tail - since - 1
+            guard prefixEnd >= Self.enterMatch + 2 else { break }
+            let replaced = tokens[tail - since]
+            guard
+                let ends = index[
+                    Self.key(tokens[prefixEnd - 2], tokens[prefixEnd - 1], tokens[prefixEnd])]
+            else { continue }
+            var bestEnd = -1
+            var bestLength = 0
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= prefixEnd { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var length = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while length < cap && tokens[end - length] == tokens[prefixEnd - length] {
+                    length += 1
+                }
+                if length >= Self.enterMatch, tokens[end + 1] != replaced, length > bestLength {
+                    bestEnd = end
+                    bestLength = length
+                }
+            }
+            if bestEnd >= 0 {
+                found = (since, bestEnd, replaced, bestLength)
+                break
+            }
+        }
+        guard let hit = found else { return [] }
+        let nominal = hit.end + 2 + hit.since
+        let low = max(1, nominal - Self.realignWindow)
+        let high = min(tokens.count - 2, nominal + Self.realignWindow, tail - 1)
+        guard low <= high, let head = consult(), head.probability >= Self.tinyConfidence,
+            let headToken = Int32(exactly: head.token)
+        else { return [] }
+        var bestStart = -1
+        var bestKey = (0, 0, 0)
+        var bestBack = 0
+        for q in low ... high where tokens[q] == headToken {
+            var back = 0
+            while back < hit.since && q - 1 - back >= 0 && tokens[tail - back] == tokens[q - 1 - back] {
+                back += 1
+            }
+            let fits = q - 1 - hit.since >= 0 && tokens[q - 1 - hit.since] == hit.replaced
+            let key = (-back, fits ? 0 : 1, abs(q - nominal))
+            if bestStart < 0 || key < bestKey {
+                bestStart = q
+                bestKey = key
+                bestBack = back
+            }
+        }
+        guard bestStart >= 0 else { return [] }
+        let last = min(tokens.count, bestStart + limit)
+        guard last - bestStart >= Self.minimumCopy else { return [] }
+        // One-token substitution, insertion or deletion: the source resumes
+        // within one position of the nominal point, and every token since the
+        // break (after the edited one) already follows it.
+        noteRealigned(
+            start: tokens.count, source: bestStart, drafts: last - bestStart,
+            before: hit.length,
+            single: abs(bestStart - nominal) <= 1 && bestBack == hit.since)
+        return tokens[bestStart ..< last].map(Int.init)
     }
 
     /// A round began with no copied drafts while the short source was
@@ -208,6 +405,7 @@ final class Qwen4ExpMTPContextCopy {
             while length < cap && tokens[end - length] == tokens[tail - length] {
                 length += 1
             }
+            length = carried(length: length, end: end, tail: tail)
             if length > bestLength {
                 bestEnd = end
                 bestLength = length
@@ -224,7 +422,8 @@ final class Qwen4ExpMTPContextCopy {
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
     /// `1 + depth`) when the newest committed tokens have a high-confidence
     /// long match (`>= minimumMatch`, default `enterMatch = 12`), proposals are
-    /// neither paused nor recovering from a recent long-copy miss, the current
+    /// neither paused nor recovering from a recent long-copy miss (unless the
+    /// copy was found again and confirmed since, `resumesCopy`), the current
     /// round's `depth` drafts match `tokens[bestEnd+1 ..< bestEnd+1+depth]`,
     /// and the matched source stretch extends through the entire next window.
     /// `ahead`: how many windows after the current one (1: the next).
@@ -235,7 +434,7 @@ final class Qwen4ExpMTPContextCopy {
         ahead: Int = 1,
         minimumMatch: Int = Qwen4ExpMTPContextCopy.enterMatch
     ) -> [Int]? {
-        guard ahead >= 1, quiet == 0, misses == 0, depth >= Self.minimumCopy,
+        guard ahead >= 1, quiet == 0, misses == 0 || resumesCopy, depth >= Self.minimumCopy,
             currentDrafts.count >= depth,
             tokens.count > minimumMatch
         else { return nil }
@@ -256,6 +455,7 @@ final class Qwen4ExpMTPContextCopy {
             while length < cap && tokens[end - length] == tokens[tail - length] {
                 length += 1
             }
+            length = carried(length: length, end: end, tail: tail)
             if length > bestLength {
                 bestEnd = end
                 bestLength = length

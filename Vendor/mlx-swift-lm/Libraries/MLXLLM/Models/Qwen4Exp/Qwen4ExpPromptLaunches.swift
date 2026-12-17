@@ -174,6 +174,11 @@ enum Qwen4ExpPrefillShared {
         act(mlp, x).map { Qwen4ExpAffineQMM.apply(mlp.downProj, $0) } ?? mlp.qwen4AffinePrefill(x)
     }
 
+    /// The second half of `output`: the shared down projection of `act`.
+    static func down(_ mlp: Qwen3NextMLP, _ act: MLXArray) -> MLXArray {
+        Qwen4ExpAffineQMM.apply(mlp.downProj, act)
+    }
+
     static func early(_ block: Qwen35SparseMoeBlock, _ x: MLXArray)
         -> (act: MLXArray, output: MLXArray, gate: MLXArray)?
     {
