@@ -3412,7 +3412,8 @@ extension PagedLayerCache {
     /// taken after slot reservation or on a validation fault, or `nil` before
     /// any state change when ineligible.
     public func qwen4AttendDenseGated(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        rawQK: CBv2QSARawQK? = nil
     ) -> (output: MLXArray, gated: Bool)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
@@ -3463,7 +3464,10 @@ extension PagedLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return (faultOutput(queries), false) }
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        // K1: a partial submission takes the raw q/k rows, so it never forces
+        // the q/k launch the prologue replaces.
+        CBv2LayerSubmission.layerBoundary(
+            layer: layerIndex, rawQK.map { [$0.xq, $0.xk, values] } ?? [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3493,7 +3497,8 @@ extension PagedLayerCache {
                 queries: queries, keys: keys, values: values, gate: gate,
                 group: group, segment: segment, plan: plan,
                 pages: row.table, offsets: cachedPositionOffsets,
-                writeSlots: writeSlots, frontier: frontier, scale: scale)
+                writeSlots: writeSlots, frontier: frontier, scale: scale,
+                rawQK: rawQK.flatMap { $0.offsets === cachedPositionOffsets ? $0 : nil })
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             advancePositionOffsets(by: l, fused: direct.nextOffsets)

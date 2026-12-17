@@ -247,7 +247,8 @@ extension EngineLoopV2 {
                     tokens: nextTokens,
                     expectedPosition: expectedPosition,
                     detachedEvaluation: detachedEvaluation,
-                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments)
+                    sortMinimumAssignments: mtp.drafter.verifySortMinimumAssignments,
+                    after: verify.targetTokens)
                 {
                     if (try? requireNativeWork()) != nil {
                         if let handle = retainNativeWork(

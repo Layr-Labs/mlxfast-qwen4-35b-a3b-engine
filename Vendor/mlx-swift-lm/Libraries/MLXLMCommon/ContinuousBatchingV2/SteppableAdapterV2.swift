@@ -633,7 +633,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         guard let provider = model as? any CBv2MTPCopyPrefixTargetProviding else { return nil }
         return provider.cbv2BuildMTPCopyVerifyPrefix(
@@ -641,6 +642,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
             tokens: tokens,
             expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
-            sortMinimumAssignments: sortMinimumAssignments)
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }

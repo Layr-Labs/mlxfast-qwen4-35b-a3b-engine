@@ -1474,6 +1474,17 @@ final class Qwen4ExpAttention: Module {
         let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
+        // K1 (`Qwen4ExpQSAQKPrologue`): the raw q/k rows for the direct paged
+        // SDPA's prologue, where `fusedGate` below is set and the rows are the
+        // ones `prepared` normalized. `queries` / `keys` stay the graph every
+        // declining path reads; when the prologue runs nothing reads them.
+        let rawQK: CBv2QSARawQK? =
+            B == 1 && prepared != nil && copied == nil && !trims.query
+                && Qwen4ExpFusions.isEnabled && denseDecodeRead && qsaType == x.dtype
+                && qSplit[1].dtype == x.dtype
+            ? Qwen4ExpQSAQKPrologue.raw(
+                q: qSplit[0], k: keyProjection, attention: self, offsets: cache.positionOffsets)
+            : nil
         var alreadyGated = false
         let output: MLXArray
         if B == 1 {
@@ -1509,6 +1520,7 @@ final class Qwen4ExpAttention: Module {
                 skipIndexQueries: denseIndexKeyOnly,
                 roped: prepared != nil,
                 fusedGate: fusedGate,
+                rawQK: rawQK,
                 alreadyGated: &alreadyGated)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
@@ -1581,7 +1593,7 @@ final class Qwen4ExpAttention: Module {
         }
         // `o_proj`'s first weights, read beside the attention.
         let warmed = Qwen4ExpWeightWarm.before(
-            gated, .attentionOut, weights: [oProj.weight], anchor: queries)
+            gated, .attentionOut, weights: [oProj.weight], anchor: rawQK?.xq ?? queries)
         if let assistantRow, positionIds == nil, assistantRow.dtype == .int32,
             assistantRow.ndim == 1, assistantRow.dim(0) == 1,
             projectionRows.assistant(gated, cache: cache)
@@ -1851,7 +1863,7 @@ final class Qwen4ExpAttention: Module {
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
-        fusedGate: MLXArray? = nil, alreadyGated: inout Bool
+        fusedGate: MLXArray? = nil, rawQK: CBv2QSARawQK? = nil, alreadyGated: inout Bool
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -2147,7 +2159,8 @@ final class Qwen4ExpAttention: Module {
                 "qsa.dense",
                 { () -> (output: MLXArray, gated: Bool) in
                     if let res = paged.qwen4AttendDenseGated(
-                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale)
+                        queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
+                        rawQK: rawQK)
                     {
                         if res.gated {
                             return (res.output.asType(x.dtype), true)
@@ -2599,12 +2612,12 @@ final class Qwen4ExpDecoderLayer: Module {
             (mlpHyper, mlpMixed, mlpInject) = mlpHyperConnection.injectThenProject(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
         } else {
-            hiddenStates = applyHyperInjection(
+            hiddenStates = Self.applyHyperInjection(
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
             (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
         }
         let mlpBranch = Qwen4ExpSparseMoePrefill.apply(mlp, mlpMixed) ?? mlp(mlpMixed)
-        return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+        return Self.applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
     func cbv2Forward(
@@ -2643,7 +2656,7 @@ final class Qwen4ExpDecoderLayer: Module {
             return hidden
         case .pending(let branch, let hyper, let injection):
             return Qwen4ExpDecodeProfile.stage("mlp_residual") {
-                applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
+                Self.applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
             }
         }
     }
@@ -2849,7 +2862,8 @@ final class Qwen4ExpDecoderLayer: Module {
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
         } else {
             hiddenStates = P.stage("attn_residual") {
-                applyHyperInjection(branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
+                Self.applyHyperInjection(
+                    branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
             }
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
             hiddenStates = Qwen4ExpStageRepeat.chained("hc", hiddenStates) {
@@ -2899,7 +2913,7 @@ final class Qwen4ExpDecoderLayer: Module {
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 
-    private func applyHyperInjection(
+    static func applyHyperInjection(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
     ) -> MLXArray {
         if Qwen4ExpFusions.isEnabled {
@@ -3010,6 +3024,23 @@ final class Qwen4ExpTextModelInner: Module {
         lastLayerTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
+        cbv2Tail(
+            inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+            recurrentState: recurrentState, positionIds: positionIds,
+            captureRecurrentWindow: captureRecurrentWindow,
+            lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE, fuse: false).hidden
+    }
+
+    func cbv2Tail(
+        _ inputs: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        caches: [any CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray? = nil,
+        captureRecurrentWindow: Bool = false,
+        lastLayerTailRows: Int = 0,
+        decodePLE: Bool = false, fuse: Bool = true
+    ) -> (hidden: MLXArray, mixed: MLXArray?) {
         // The engine's step forward (`cbv2Forward` and MTP verify enter here).
         cpuPreramp?.forwardBegan()
         defer { cpuPreramp?.forwardEnded() }
@@ -3169,9 +3200,16 @@ final class Qwen4ExpTextModelInner: Module {
             }
         }
         guard let last = layers.last else {
-            return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            return (embedAndTile(inputs, inputEmbeddings: inputEmbeddings), nil)
         }
-        return last.materialize(residual)
+        if fuse, lastLayerTailRows == 0,
+            case .pending(let b, let h, let g) = residual,
+            let out = Qwen4ExpFinalHCFused.applyPending(
+                hyperConnectionMixer, branch: b, hyper: h, injection: g)
+        {
+            return (out.hidden, out.mixed)
+        }
+        return (last.materialize(residual), nil)
     }
 
     func copyPrefixLayerIndices() -> [Int] {
@@ -3285,11 +3323,12 @@ final class Qwen4ExpTextModelInner: Module {
         lastLayerTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
-        let residual = cbv2ForwardResidual(
+        let (residual, fused) = cbv2Tail(
             inputs, inputEmbeddings: inputEmbeddings, caches: caches,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE)
+        if let fused { return fused }
         return Qwen4ExpDecodeProfile.stage("final_hc") {
             // The stepper's long forward reads one row: mix the kept tail only.
             if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
@@ -3655,6 +3694,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpPromptTailHead.prepare(lmHead)
         Qwen4ExpQSAQKLanes.preCheck(model.layers.lazy.compactMap { $0.selfAttn }.first)
+        // K1, after the SDPA tail / lanes and q/k lanes checks: its base and its
+        // incumbent are what they chose.
+        Qwen4ExpQSAQKPrologue.prepare(model.layers.lazy.compactMap { $0.selfAttn }.first)
         if let targetRows = model.targetRows {
             let ok = targetRows.prepare(model.embedTokens)
             let msg =
@@ -3693,6 +3735,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             Qwen4ExpExpertFront.prepare(model.layers)
             Qwen4ExpExpertTail.prepare(model.layers)
+            Qwen4ExpExpertFront.prepareQuad(model.layers)
         }
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
@@ -4372,11 +4415,11 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             P.endDump(logits: logits)
             return (logits, residual)
         }
-        let residual = model.cbv2ForwardResidual(
+        let (residual, fused) = model.cbv2Tail(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
-        let mixed = model.hyperConnectionMixer.mix(residual)
+        let mixed = fused ?? model.hyperConnectionMixer.mix(residual)
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),
             let payload = packedHead.warmablePayload(for: lmHead, rows: mixed.dim(1))
@@ -4560,6 +4603,13 @@ enum Qwen4ExpCopyPrefix {
         return 2
     }()
 
+    /// Start behind the verify pass in flight, not beside it.
+    static let afterVerify: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_AFTER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static let logEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4682,7 +4732,8 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         guard Qwen4ExpCopyPrefix.enabledByEnvironment,
             configuration.modelType.hasPrefix("qwen4_moe"),
@@ -4695,7 +4746,14 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
             guard let id = Int32(exactly: token), id >= 0 else { return nil }
             tokenIDs.append(id)
         }
-        let inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        var inputIds = MLXArray(tokenIDs).reshaped([1, tokens.count])
+        // Without a data dependency the GPU runs these layers beside the middle
+        // of the verify pass in flight, and still idles while the host reads
+        // that pass back. Adding zero times its last output keeps the ids and
+        // makes the layers start when that pass ends, inside the idle time.
+        if Qwen4ExpCopyPrefix.afterVerify, let after {
+            inputIds = inputIds + after.reshaped([-1])[0 ..< 1].asType(.int32) * Int32(0)
+        }
         return hcWindow.withWindow(inputIds) {
             verifyTile8.withWindow(inputIds) {
                 model.buildSpeculativeCopyVerifyPrefix(
@@ -4724,14 +4782,15 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
         tokens: [Int],
         expectedPosition: Int,
         detachedEvaluation: CBv2RecurrentStateEvaluation,
-        sortMinimumAssignments: Int?
+        sortMinimumAssignments: Int?,
+        after: MLXArray?
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         languageModel.cbv2BuildMTPCopyVerifyPrefix(
             requestID: requestID,
             tokens: tokens,
             expectedPosition: expectedPosition,
             detachedEvaluation: detachedEvaluation,
-            sortMinimumAssignments: sortMinimumAssignments)
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }
 

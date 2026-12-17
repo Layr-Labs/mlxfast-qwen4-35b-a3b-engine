@@ -24,7 +24,7 @@ extension Qwen4ExpExpertFront {
 
     /// `routeOnce`: the ids come from their own launch (the separate front);
     /// else every routed threadgroup recomputes them (the folded front).
-    func laneProducts(_ x: MLXArray, routeOnce: Bool) -> Output? {
+    func laneProducts(_ x: MLXArray, routeOnce: Bool, quad: Bool = false) -> Output? {
         func valid(_ bank: Packed, _ shape: [Int]) -> Bool {
             bank.weight.dtype == .uint32 && bank.scales.dtype == .bfloat16
                 && bank.biases.dtype == .bfloat16 && bank.scales.shape == shape
@@ -37,7 +37,8 @@ extension Qwen4ExpExpertFront {
         let rows = x.dim(1)
         guard routeOnce else {
             let out = Self.lanes(
-                x, gate, up, gateLogit, routed, select: logits.reshaped(rows, 256), routes: true)
+                x, gate, up, gateLogit, routed, select: logits.reshaped(rows, 256), routes: true,
+                quad: quad)
             return out.count == 5 ? (out[0], out[1], out[2], out[3], out[4]) : nil
         }
         guard let route = Qwen4ExpRouteOnce.apply(logits), route.ids.shape == [rows, 8],
@@ -50,10 +51,10 @@ extension Qwen4ExpExpertFront {
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
-        select: MLXArray, routes: Bool
+        select: MLXArray, routes: Bool, quad: Bool = false
     ) -> [MLXArray] {
         let rows = x.dim(1)
-        return (routes ? routingLanesKernel : indexedLanesKernel)(
+        return (quad ? quadKernel : routes ? routingLanesKernel : indexedLanesKernel)(
             [
                 x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
@@ -70,7 +71,7 @@ extension Qwen4ExpExpertFront {
                     Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
                 ),
             ],
-            grid: (32, 2 * rows, 128 + 1 + 8 * 128), threadGroup: (32, 2, 1),
+            grid: (32, 2 * rows, quad ? 641 : 128 + 1 + 8 * 128), threadGroup: (32, 2, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1], [rows * 8, 512]]
                 + (routes ? [[rows, 8], [rows, 8]] : []),
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16]
@@ -80,7 +81,9 @@ extension Qwen4ExpExpertFront {
     /// `contractionMatches` for these kernels: the bank where a different
     /// contraction in the row loops would change the result. Eight equal
     /// synthetic experts, so that the routing form can select them.
-    static func lanesContractionMatches(rows: Int, routeOnce: Bool) throws -> Bool {
+    static func lanesContractionMatches(
+        rows: Int, routeOnce: Bool, quadTail: (([MLXArray]) -> [MLXArray])? = nil
+    ) throws -> Bool {
         var values = [Float](repeating: 0, count: rows * 2048)
         var scores = [Float](repeating: 0, count: rows * 256)
         for t in 0 ..< rows {
@@ -111,7 +114,16 @@ extension Qwen4ExpExpertFront {
         else { return false }
         let select =
             routeOnce ? ids : MLXArray(scores).reshaped(rows, 256).asType(.bfloat16)
-        let got = lanes(x, g, u, l, r, select: select, routes: !routeOnce)
+        let got = lanes(x, g, u, l, r, select: select, routes: !routeOnce, quad: quadTail != nil)
+        if let quadTail {
+            guard !routeOnce, let route = Qwen4ExpFusedRouter.apply(select) else { return false }
+            let reference = [
+                ref.swiglu, ref.gateLogit, ref.routed,
+                route.expertIDs.reshaped(rows, 8), route.routeScores.reshaped(rows, 8),
+            ]
+            guard try matches(reference, got) else { return false }
+            return try matches(quadTail(reference), quadTail(got))
+        }
         guard got.count >= 3 else { return false }
         return try matches([ref.swiglu, ref.gateLogit, ref.routed], Array(got.prefix(3)))
     }
@@ -131,7 +143,12 @@ extension Qwen4ExpExpertFront {
         source: lanesSource.replacingOccurrences(of: "/*EXPERT*/", with: lanesRouteSource),
         header: lanesHeader, ensureRowContiguous: true)
 
-    private static let lanesSource = """
+    private static let quadKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_folded_quad", inputNames: lanesInputs + ["logits"],
+        outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+        source: quadSource, header: lanesHeader, ensureRowContiguous: true)
+
+    private static let sharedSource = """
         constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64, BITS_R = 4, GS_R = 64;
         constexpr int K_SIZE = 2048, N_SIZE = 512, N2_SIZE = 1, I_SIZE = 512, TOPK = 8;
         constexpr bool EARLY_RANKS = true;
@@ -182,6 +199,10 @@ extension Qwen4ExpExpertFront {
             const float r = simd_sum(logit[0]);
             if (lane == 0) { yl[int(b_idx)] = T(r); }
         } else {
+        """
+
+    private static let lanesSource = """
+        \(sharedSource)
             const int t = int(n_tile) - N_TILES - 1;
             const int k = t / R_TILES;
             const int out_row = (t % R_TILES) * 4;
@@ -239,6 +260,11 @@ extension Qwen4ExpExpertFront {
         uint route_ids[8];
         bfloat route_scores[8];
         {
+        \(routeKeys)
+        \(routeRanks)
+        """
+
+    private static let routeKeys = """
           float v0[4];
           float v1[4];
           const device T* in = logits + size_t(b_idx) * 256;
@@ -278,6 +304,9 @@ extension Qwen4ExpExpertFront {
             keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
             keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
           }
+        """
+
+    private static let routeRanks = """
           float merged_probabilities[8];
           int merged_indices[8];
           // Slot k's expert is rank 7 - k (`route_ids` is the reversed rank
@@ -322,6 +351,65 @@ extension Qwen4ExpExpertFront {
               scores_out[int(b_idx) * 8 + output] = route_scores[output];
             }
           }
+        }
+        """
+
+    // Only the first SIMD group builds scores. All others need just the
+    // last winning key. Both branches are uniform within each SIMD group.
+    private static let quadSource = """
+        \(sharedSource)
+            const int t = int(n_tile) - N_TILES - 1;
+            const int k = t / 64;
+            const int slot = int(b_idx) * TOPK + k;
+            const int n = 8 * (t % 64) + 4 * int(sg);
+            uint selected;
+            if (t == 0 && sg == 0) {
+              \(lanesRouteSource)
+              selected = expert;
+            } else {
+              \(routeKeys)
+              uint winner = 0u;
+              for (int rank = 0; rank < 8 - k; ++rank) {
+                uint best = 0u;
+                for (int j = 0; j < 8; ++j) {
+                  best = keys[j] > best ? keys[j] : best;
+                }
+                winner = simd_max(best);
+                for (int j = 0; j < 8; ++j) {
+                  if (keys[j] == winner) { keys[j] = 0u; }
+                }
+              }
+              selected = (winner - 1u) & 0xFFFFu;
+            }
+
+            float acc[8] = {};
+            #pragma clang loop unroll(disable)
+            for (int col = 0; col < K_SIZE; col += 512) {
+              float xv[16];
+              const float sum = stock_load_vector<T, 16, 4>(
+                  x_row + col + 16 * lane, xv);
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < 4; ++r) {
+                #pragma clang loop unroll(full)
+                for (int h = 0; h < 2; ++h) {
+                  const uint row = selected * 1024 + h * 512 + n + r;
+                  const uint word = row * 256 + col / 8 + 2 * lane;
+                  const uint meta = row * 32 + col / 64 + lane / 4;
+                  const device uint8_t* wl = (const device uint8_t*)(w_r + word);
+                  acc[4*h + r] += qmv_qdot<16, 4>(
+                      wl, xv, float(s_r[meta]), float(b_r[meta]), sum);
+                }
+              }
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+              const T g = T(simd_sum(acc[r]));
+              const T u = T(simd_sum(acc[4 + r]));
+              if (int(lane) == r) {
+                const T activated = g * Qwen4SharedSigmoid()(g);
+                yr[slot * I_SIZE + n + r] = activated * u;
+              }
+            }
         }
         """
 
