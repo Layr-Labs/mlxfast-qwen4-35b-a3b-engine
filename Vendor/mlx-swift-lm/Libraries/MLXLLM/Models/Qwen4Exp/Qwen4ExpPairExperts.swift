@@ -164,7 +164,12 @@ enum Qwen4ExpPairExperts {
         let start = DispatchTime.now().uptimeNanoseconds
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let layers = spread(model.layers)
-        if let pair = attempt({ try expertLaunches(layers.map(\.mlp)) }) {
+        let blocks = layers.map(\.mlp)
+        // Keep the incumbent paired form rather than losing pairing if the
+        // taller front fails a compiler or exactness probe on this device.
+        let pair = attempt { try expertLaunches(blocks, legacyFront: false) }
+            ?? attempt { try expertLaunches(blocks, legacyFront: true) }
+        if let pair {
             lock.withLock { selected = (.default, pair.front, pair.tail) }
             // Decided before the traces below are built: a trace keeps the
             // router it was built with.
@@ -215,10 +220,12 @@ enum Qwen4ExpPairExperts {
         contiguous(x[0..., (window * 4) ..< (window * 4 + 4), 0...])
     }
 
-    private static func expertLaunches(_ blocks: [Qwen35SparseMoeBlock]) throws
+    private static func expertLaunches(
+        _ blocks: [Qwen35SparseMoeBlock], legacyFront: Bool
+    ) throws
         -> (front: Launch, tail: Launch)?
     {
-        guard blocks.count == 3, let frontLaunch = Qwen4ExpExpertFront.pairedWindowsLaunch(),
+        guard blocks.count == 3, let frontLaunch = Qwen4ExpExpertFront.pairedWindowsLaunch(legacy: legacyFront),
             let tailLaunch = Qwen4ExpExpertTail.pairedWindowsLaunch()
         else { return nil }
         for (i, block) in blocks.enumerated() {

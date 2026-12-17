@@ -126,6 +126,13 @@ final class Qwen4ExpPLEShardGather {
     /// Shards that could not be bound, so a declined table is not rechecked.
     private var declined: [Token]?
 
+    private struct HistoryBinding {
+        let operands: [MLXArray]
+        let scaleHandle: UnsafeMutableRawPointer?
+        let launches: [Int: MLXFast.MLXFastKernel.Launch]
+    }
+    private var historyBinding: HistoryBinding?
+
     struct Grouped {
         let groups: Int
         let tokens: [Token]
@@ -334,6 +341,100 @@ final class Qwen4ExpPLEShardGather {
             words: layout.words, groupsCount: layout.groups, groupSize: layout.groupSize,
             n: n, headEmbedDim: headEmbedDim)
         return launch(inputs)[0]
+    }
+
+    /// A fused launch is installed independently for each checked width.
+    /// Its synthetic probes run at model preparation, never on a request.
+    func prepareHistory(
+        shards: [Embedding], weightScale: MLXArray, tables: Qwen4ExpNGramTables
+    ) {
+        historyBinding = nil
+        let heads = tables.ngramHeads
+        let ng = tables.ngramSize
+        guard Qwen4ExpPLEHistoryGather.enabled, scaledChecked, groupedScaledChecked,
+            let grouped, let layout, layout.bits == 4, layout.scalesDType == .bfloat16,
+            layout.words * 8 == headEmbedDim, layout.groupSize > 0,
+            layout.groupSize % 8 == 0, layout.groups * layout.groupSize == headEmbedDim,
+            weightScale.dtype == .bfloat16, weightScale.size == 1,
+            (2 ... 8).contains(ng), tables.headsPerNgram > 0,
+            heads == (ng - 1) * tables.headsPerNgram, heads == columnRanges.count, heads <= 128,
+            tables.multipliers.count == ng, tables.contextLen == ng - 1,
+            tables.headOffsets.count == heads, tables.headVocabSizes.count == heads,
+            let rowEnd = shardOffsets.last, rowEnd > 0, rowEnd <= Int(Int32.max)
+        else { return }
+        for (offset, size) in zip(tables.headOffsets, tables.headVocabSizes) {
+            guard offset >= 0, size > 0, offset < rowEnd, size <= rowEnd - offset else {
+                return
+            }
+        }
+        let starts = grouped.operands[0].asArray(Int64.self)
+        let integerMetadata = starts + tables.multipliers
+            + tables.headVocabSizes.map { Int64($0) } + tables.headOffsets.map { Int64($0) }
+        let operands = [MLXArray(integerMetadata), weightScale.reshaped(1)]
+            + Array(grouped.operands[1...])
+        let kernel = Qwen4ExpPLEHistoryGather.kernel(groups: grouped.groups)
+        let eos = Int64(tables.eosTokenId)
+        var launches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+        for width in Qwen4ExpPLEHistoryGather.checkedWidths {
+            let n = width * heads
+            let checked: MLXFast.MLXFastKernel.Launch? = try? withError { fault in
+                let launch = kernel.prepare(
+                    template: [
+                        ("T", layout.scalesDType), ("WORDS", layout.words),
+                        ("GROUPS", layout.groups), ("GS", layout.groupSize),
+                        ("NG", ng), ("HPN", tables.headsPerNgram), ("EOS", tables.eosTokenId),
+                    ],
+                    grid: (32, n, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[n, headEmbedDim]], outputDTypes: [.bfloat16])
+                let length = tables.contextLen + width
+                let plain = (0 ..< length).map { Int64(($0 * 81_971 + 123_791) % 248_000) }
+                // Include no EOS, all EOS, and an EOS in every possible position,
+                // including the present token. Product overflow is intentional.
+                var histories = [plain, Array(repeating: eos, count: length)]
+                for i in 0 ..< length {
+                    var row = plain
+                    row[i] = eos
+                    histories.append(row)
+                }
+                for row in histories {
+                    let history = MLXArray(row).reshaped(1, length)
+                    let ids = Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: width, tables: tables)
+                    guard let expected = groupedScaledValues(ids, shards: shards, weightScale: weightScale)
+                    else { return nil }
+                    guard let actual = launch([history] + operands).first else { return nil }
+                    try fault.check()
+                    try checkedEval(expected, actual)
+                    if expected.shape != actual.shape
+                        || !all(expected.view(dtype: .uint16) .== actual.view(dtype: .uint16))
+                            .item(Bool.self)
+                    {
+                        return nil
+                    }
+                }
+                try fault.check()
+                return launch
+            }
+            if let checked { launches[width] = checked }
+        }
+        guard !launches.isEmpty else { return }
+        historyBinding = HistoryBinding(
+            operands: operands, scaleHandle: weightScale.ctx.ctx, launches: launches)
+    }
+
+    func historyScaledValues(
+        _ history: MLXArray, width: Int, contextLength: Int,
+        shards: [Embedding], weightScale: MLXArray
+    ) -> MLXArray? {
+        guard let binding = historyBinding, let grouped, scaledChecked, groupedScaledChecked,
+            Device.defaultDevice().deviceType == .gpu,
+            history.ndim == 2, history.dtype == .int64, history.dim(0) == 1,
+            history.dim(1) == contextLength + width,
+            binding.scaleHandle == weightScale.ctx.ctx,
+            let launch = binding.launches[width],
+            shards.count == grouped.tokens.count,
+            zip(grouped.tokens, shards).allSatisfy({ $0 == Token($1) })
+        else { return nil }
+        return launch([history] + binding.operands)[0]
     }
 
     private struct ScaledLaunchKey: Hashable {
@@ -557,6 +658,7 @@ final class Qwen4ExpPLEShardGather {
         }
         let tokens = shards.map(Token.init)
         if declined == tokens { return nil }
+        historyBinding = nil
         scaledChecked = false
         groupedScaledChecked = false
         layout = nil

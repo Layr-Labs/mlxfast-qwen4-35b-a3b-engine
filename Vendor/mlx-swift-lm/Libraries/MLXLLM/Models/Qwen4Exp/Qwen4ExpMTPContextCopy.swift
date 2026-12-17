@@ -38,6 +38,9 @@ final class Qwen4ExpMTPContextCopy {
     private(set) var tokens: [Int32] = []
     /// 3-gram key → end positions (index of the 3-gram's last token), ascending.
     private var index: [UInt64: [Int32]] = [:]
+    // Both the normal proposals and the ahead-window planners need the
+    // same longest match; only their thresholds, limits and admission differ.
+    private var cachedMatch: (end: Int, length: Int)?
     private var misses = 0
     private var quiet = 0
     private var shortMisses = 0
@@ -114,6 +117,7 @@ final class Qwen4ExpMTPContextCopy {
                 truncate(to: position)
             }
             guard position == tokens.count else { return }
+            cachedMatch = nil
             tokens.append(token)
             let end = tokens.count - 1
             if end >= 2 {
@@ -124,6 +128,7 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func truncate(to length: Int) {
+        cachedMatch = nil
         tokens.removeSubrange(length...)
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
@@ -192,33 +197,38 @@ final class Qwen4ExpMTPContextCopy {
         guard limit >= Self.minimumCopy, tokens.count > enter else {
             return ([], 0)
         }
+        let best = bestSuffixMatch()
+        guard best.length >= enter else { return ([], 0) }
+        let first = best.end + 1
+        let count = min(tokens.count - first, limit)
+        guard count >= Self.minimumCopy else { return ([], 0) }
+        return (tokens[first ..< (first + count)].map(Int.init), best.length)
+    }
+
+    private func bestSuffixMatch() -> (end: Int, length: Int) {
+        if let cachedMatch { return cachedMatch }
         let tail = tokens.count - 1
-        guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return ([], 0) }
-        var bestEnd = -1
-        var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var length = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
-            }
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
+        var best = (end: -1, length: 0)
+        if tail >= 2, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] {
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= tail { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var length = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while length < cap && tokens[end - length] == tokens[tail - length] {
+                    length += 1
+                }
+                if length > best.length {
+                    best = (end, length)
+                    if length == Self.maximumMatch { break }
+                }
             }
         }
-        guard bestLength >= enter else { return ([], 0) }
-        let first = bestEnd + 1
-        let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return ([], 0) }
-        return (tokens[first ..< last].map(Int.init), bestLength)
+        cachedMatch = best
+        return best
     }
 
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
@@ -239,34 +249,18 @@ final class Qwen4ExpMTPContextCopy {
             currentDrafts.count >= depth,
             tokens.count > minimumMatch
         else { return nil }
-        let tail = tokens.count - 1
-        guard tail >= 2,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
-        var bestEnd = -1
-        var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var length = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while length < cap && tokens[end - length] == tokens[tail - length] {
-                length += 1
-            }
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
-            }
-        }
-        guard bestLength >= minimumMatch else { return nil }
-        let currentFirst = bestEnd + 1
-        let nextFirst = currentFirst + depth + (ahead - 1) * (1 + depth)
-        let nextLast = nextFirst + 1 + depth
-        guard nextLast <= tokens.count else { return nil }
+        let best = bestSuffixMatch()
+        // A negative caller-supplied threshold must not turn an empty
+        // token-index match into an ahead-window hit.
+        guard best.end >= 0, best.length >= minimumMatch else { return nil }
+        let currentFirst = best.end + 1
+        let remaining = tokens.count - currentFirst
+        guard depth < remaining else { return nil }
+        let stride = depth + 1
+        let completeAheadWindows = (remaining - depth) / stride
+        guard ahead <= completeAheadWindows else { return nil }
+        let nextFirst = currentFirst + depth + (ahead - 1) * stride
+        let nextLast = nextFirst + stride
         for i in 0 ..< depth {
             if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
         }

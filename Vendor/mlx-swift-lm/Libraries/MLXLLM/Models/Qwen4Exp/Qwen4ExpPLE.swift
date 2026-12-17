@@ -920,14 +920,29 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// Bind a resident table's shards for the GPU gather (load time).
     /// Returns whether the GPU gather can serve this table.
     @discardableResult
-    func prepareResidentGather() -> Bool {
+    func prepareResidentGather(enableHistory: Bool = false) -> Bool {
         guard !mmap, let shardGather else { return false }
         let bound = shardGather.prepare(shards: ngramEmbedding.shards)
         if bound {
             shardGather.prepareScaled(
                 shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            if enableHistory {
+                shardGather.prepareHistory(
+                    shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale,
+                    tables: tables)
+            }
         }
         return bound
+    }
+
+    func gatherHistory(_ history: MLXArray, width: Int) -> MLXArray? {
+        guard !mmap,
+            let output = shardGather?.historyScaledValues(
+                history, width: width, contextLength: tables.contextLen,
+                shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+        else { return nil }
+        Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+        return output.reshaped(width, tables.ngramHeads * tables.headEmbedDim)
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -2018,6 +2033,12 @@ final class Qwen4ExpPLELayer: Module {
     private func embedGPU(
         hidden: MLXArray, history: MLXArray, inputWidth: Int, decode: Bool = false
     ) -> MLXArray {
+        if ngramIDKernel, (decode || Qwen4ExpPLEGroupedGather.prefillEnabledByEnvironment),
+            let gathered = pleEmbedding.gatherHistory(history, width: inputWidth)
+        {
+            return gathered.reshaped(hidden.dim(0), hidden.dim(1), tables.embedDim)
+                .asType(hidden.dtype)
+        }
         let ids =
             (ngramIDKernel
                 ? Qwen4ExpNGramIDKernel.apply(
@@ -2127,7 +2148,7 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     func prepareResidentGather() {
-        pleEmbedding.prepareResidentGather()
+        pleEmbedding.prepareResidentGather(enableHistory: ngramIDKernel)
         chainsChecked = Qwen4ExpPLEFusedChains.check(hiddenSize: hiddenSize, hcCount: hcCount)
         Qwen4ExpPLEMixKernel.preCheck(
             normKey: normKey, normQuery: normQuery, normConv: normConv,
