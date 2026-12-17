@@ -269,12 +269,10 @@ enum Qwen4ExpGDNPrefill {
         let fullForm =
             (splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
             && Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
-        // With the strided-gate norm (dadon's 2df37386) there is no copy to place.
-        let zCopy = fullForm && !Qwen4ExpGDNGatedNorm.promptZStridedEnabled
-        let zA = zCopy ? contiguous(a0.z) : a0.z
+        let zA = fullForm ? contiguous(a0.z) : a0.z
         let b0 = gdn.projectInputs(
             depends(
-                input: inputs[0..., h..., 0...], dependencies: zCopy ? [recA.0, zA] : [recA.0]),
+                input: inputs[0..., h..., 0...], dependencies: fullForm ? [recA.0, zA] : [recA.0]),
             B: 1, S: h)
         guard let preB = prework(contiguous(a0.qkv[0..., (h - nKeep)..., 0...]), b0.qkv)
         else { return nil }

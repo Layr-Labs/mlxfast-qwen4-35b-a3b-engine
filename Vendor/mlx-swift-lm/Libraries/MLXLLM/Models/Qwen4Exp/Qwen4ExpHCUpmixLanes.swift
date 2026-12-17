@@ -49,22 +49,7 @@ enum Qwen4ExpHCUpmixLanes {
                     const uchar4 b = as_type<uchar4>(*(const device uint*)(w + i));
                     for (int j = 0; j < 4; ++j) accum += xt[i + j] * b[j];
                 }
-        """).map { Qwen4ExpLaneSums.on("upmix") ? $0 + Qwen4ExpLaneSums.header : $0 }
-
-    /// Lane s's stream gate: four sums, then a pick by lane.
-    private static let stockGate = """
-        T up[4];
-                for (int s = 0; s < 4; ++s) {
-                    up[s] = T(simd_sum(result[s]));
-                }
-                const uint own = lane & 3u;
-                T gate = hcu_sigmoid(own == 0u ? up[0] : own == 1u ? up[1] : own == 2u ? up[2] : up[3]);
-        """
-    /// The same gate from `qwen4_lane_sum` (`Qwen4ExpLaneSums`): lane l
-    /// receives `simd_sum(result[l & 3])` directly.
-    private static let laneSumGate = """
-        T gate = hcu_sigmoid(T(qwen4_lane_sum<4>(result, lane)));
-        """
+        """)
 
     private static func source(_ stock: String) -> String? {
         let streams = """
@@ -79,7 +64,12 @@ enum Qwen4ExpHCUpmixLanes {
             loaded.components(separatedBy: "T up[4];").count == 2
         else { return nil }
         return loaded[..<end.lowerBound] + """
-                \(Qwen4ExpLaneSums.on("upmix") ? laneSumGate : stockGate)
+                T up[4];
+                for (int s = 0; s < 4; ++s) {
+                    up[s] = T(simd_sum(result[s]));
+                }
+                const uint own = lane & 3u;
+                T gate = hcu_sigmoid(own == 0u ? up[0] : own == 1u ? up[1] : own == 2u ? up[2] : up[3]);
                 T product = gate * stream_own;
                 T lifted = product + T(0);
                 const float l0 = simd_broadcast(float(lifted), 0);

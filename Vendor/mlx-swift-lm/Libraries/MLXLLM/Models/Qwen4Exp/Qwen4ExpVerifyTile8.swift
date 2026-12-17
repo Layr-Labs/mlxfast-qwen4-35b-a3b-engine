@@ -255,16 +255,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
     }
 
-    private static let shuffleKernel = laneSummed(
-        use: "v8s", name: "qwen4_verify_q8_shuffle", source: shuffleSource, rows: "ROWS",
-        store: #"if \(lane == 0 && base \+ r >= start\) y\[t \* N_SIZE \+ base \+ r\] = T\(value\);"#,
-        laneStore: """
-            if (lane < uint(NV)) {
-                const uint t = lane / uint(ROWS);
-                const uint r = lane % uint(ROWS);
-                if (base + r >= start) y[t * N_SIZE + base + r] = T(value);
-              }
-            """)
+    private static let shuffleKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_q8_shuffle",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: shuffleSource, ensureRowContiguous: true)
 
     // A 2048-column strip has 32 groups. Each lane loads one exact BF16
     // pair per row. In each step, eight lanes need the same 32-bit word.
@@ -332,48 +326,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
         """
 
-    private static let kernel = laneSummed(
-        use: "v8", name: "qwen4_verify_q8_packed_load", source: source, rows: "2",
-        store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
-        laneStore: """
-            if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-            """)
-
-    /// The launch with its `TC x rows` closing sums taken by
-    /// `Qwen4ExpLaneSums` (`DARKBLOOM_QWEN4_LANE_SUMS`): lane i < TC x rows
-    /// receives sum i and stores it (lane 0 stored all of them). The same
-    /// bits; `choose` compares every output with the stock and one-row routes
-    /// at load. `source` unchanged where the closing loop is not found once.
-    private static func laneSummed(
-        use: String, name: String, source: String, rows: String, store: String, laneStore: String
-    ) -> MLXFast.MLXFastKernel {
-        let loop =
-            #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int t = 0; t < TC; \+\+t\) \{\s*"#
-            + #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int r = 0; r < "#
-            + NSRegularExpression.escapedPattern(for: rows)
-            + #"; \+\+r\) \{\s*const float value = simd_sum\(result\[t\]\[r\]\);\s*"#
-            + store + #"\s*\}\s*\}"#
-        let summed = Qwen4ExpLaneSums.on(use)
-            ? Qwen4ExpLaneSums.replacingMatches(
-                source, loop,
-                """
-                {
-                  constexpr int NV = TC * \(rows);
-                  constexpr int NP = NV <= 2 ? 2 : (NV <= 4 ? 4 : (NV <= 8 ? 8 : 16));
-                  static_assert(NV <= 16, "lane sums: at most 16 values");
-                  float flat[NP];
-                  _Pragma("clang loop unroll(full)")
-                  for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / \(rows)][i % \(rows)] : 0.0f;
-                  const float value = qwen4_lane_sum<NP>(flat, lane);
-                  \(laneStore)
-                }
-                """, count: 1) : nil
-        if Qwen4ExpLaneSums.on(use) { Qwen4ExpLaneSums.report(name, applied: summed != nil) }
-        return MLXFast.metalKernel(
-            name: name, inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
-            source: summed ?? source, header: summed == nil ? "" : Qwen4ExpLaneSums.header,
-            ensureRowContiguous: true)
-    }
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_verify_q8_packed_load",
+        inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: source, ensureRowContiguous: true)
 
     // Keep the two weight fragments live and consume one token at a time.
     // Packed vectors allow views at any native element offset. An unsigned

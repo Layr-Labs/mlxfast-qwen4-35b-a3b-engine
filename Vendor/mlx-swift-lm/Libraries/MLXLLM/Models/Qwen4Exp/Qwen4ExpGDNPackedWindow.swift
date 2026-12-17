@@ -55,8 +55,7 @@ enum Qwen4ExpGDNPackedWindow {
             && previous <= Qwen4ExpGDNDeferred.maxFusedReplayKeep - (steps - 1)
     }
 
-    static let header = Qwen4ExpGDNFusedStep.header + "\n"
-        + (Qwen4ExpLaneSums.on("gdn") ? Qwen4ExpLaneSums.header : "") + """
+    static let header = Qwen4ExpGDNFusedStep.header + "\n" + """
         template <typename U>
         inline metal::vec<U, 4> qwen4_gdn_read4(const device U* p, int64_t stride) {
           if (stride == 1 && (reinterpret_cast<ulong>(p) & 7ul) == 0) {
@@ -67,40 +66,6 @@ enum Qwen4ExpGDNPackedWindow {
           return v;
         }
         """
-
-    /// `source` (with or without a replayed prefix) with each position's
-    /// four `kv_mem` sums and four output sums taken by `Qwen4ExpLaneSums`:
-    /// every lane still receives all four `kv_mem` sums, and lane r < 4
-    /// stores output row r (lane 0 stored all four). The same bits. The
-    /// packed launch is compared with the stock step at load
-    /// (`Qwen4ExpGDNDeferred.preferPacked`). Unchanged where a pattern is
-    /// not found once per position loop.
-    static func laneSummed(_ source: String) -> String {
-        guard Qwen4ExpLaneSums.on("gdn") else { return source }
-        let loops = source.components(separatedBy: "float kv_mem[RPS];").count - 1
-        guard loops >= 1,
-            let output = Qwen4ExpLaneSums.replacingMatches(
-                source,
-                #"V result;\s*for \(int r = 0; r < RPS; \+\+r\) \{\s*result\[r\] = static_cast<T>\(simd_sum\(out\[r\]\)\);\s*\}\s*if \(lane == 0\) ty\[s \* NSG \+ sg\] = result;"#,
-                """
-                {
-                  const float mine = qwen4_lane_sum<4>(out, lane);
-                  if (lane < 4u) {
-                    reinterpret_cast<threadgroup T*>(ty)[(s * NSG + sg) * 4 + lane] = static_cast<T>(mine);
-                  }
-                }
-                """, count: 1),
-            let sums = Qwen4ExpLaneSums.replacingMatches(
-                output,
-                #"for \(int r = 0; r < RPS; \+\+r\) \{\s*kv_mem\[r\] = simd_sum\(kv_mem\[r\]\);\s*\}"#,
-                "qwen4_all_sum4(kv_mem, lane);", count: loops)
-        else {
-            Qwen4ExpLaneSums.report("packed GDN window (\(loops) loops)", applied: false)
-            return source
-        }
-        Qwen4ExpLaneSums.report("packed GDN window (\(loops) loops)", applied: true)
-        return sums
-    }
 
     private static let copyPrefix = """
         // The first 3*S SIMD groups produce the new window. The next
