@@ -117,7 +117,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// its output. Nothing here has touched the owner's cursor, rope offsets or
     /// index history.
     package final class AheadWindow {
-        let owner: PagedLayerCache
+        package let owner: PagedLayerCache
         let ownerSerial: UInt64
         package let frontier: Int
         package let width: Int
@@ -2743,6 +2743,45 @@ extension PagedLayerCache {
         return view
     }
 
+    /// A window after this complete window computed ahead: the same layer for
+    /// the `width` tokens that follow it, ordered after this window's write
+    /// (the pair lead past its first attention layer, two and three windows
+    /// past the owner's frontier). It reads the owner's pages through its own
+    /// frontier, the earlier windows' slots included, and writes past them
+    /// into pages the owner's row reserves now. Its owner is the real cache, so
+    /// it is adopted like any window once the windows before it were
+    /// (`canAdoptAhead` then finds the owner's frontier at its own). Nil, with
+    /// nothing changed, where this window is not complete or the row refuses.
+    package func speculativeWindowViewAfter(width: Int) -> PagedLayerCache? {
+        guard let parent = aheadWindow, parent.isComplete, !parent.failed,
+            (2 ... 8).contains(width), pagedRows.count == 1, !qwen4HasWriteFault,
+            hostPositionOffsets.count == 1
+        else { return nil }
+        let owner = parent.owner
+        let start = parent.frontier + parent.width
+        let row = pagedRows[0]
+        guard let last = lastDirectWrite, last.serial == row.serial, last.frontier == start,
+            last.generation == row.mutationGeneration, row.absoluteOffset == start,
+            hostPositionOffsets[0] == Int32(start),
+            owner.pagedRows.count == 1, owner.pagedRows[0].serial == parent.ownerSerial,
+            !owner.qwen4HasWriteFault,
+            start + width <= PagedDirectVectorSDPA.maximumKeys,
+            let ahead = owner.pagedRows[0].reserveAhead(at: start, count: width)
+        else { return nil }
+        let view = PagedLayerCache(
+            layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
+        view.setRetainsChunkForBorrowers(false)
+        view.mtpSerializesRectangularAttention = true
+        view.pagedRows = [ahead]
+        // This window's offsets after its own write: the next one's start.
+        view.cachedPositionOffsets = cachedPositionOffsets
+        view.hostPositionOffsets = hostPositionOffsets
+        view.aheadWindow = AheadWindow(
+            owner: owner, serial: parent.ownerSerial, frontier: start, width: width,
+            fence: parent.fence)
+        return view
+    }
+
     /// The last window layer may wait for the end of the pass in flight, to
     /// run in the time the GPU would otherwise idle. Int32, so `* 0` is exact.
     package func delayAheadWindow(until root: MLXArray) {
@@ -2836,9 +2875,13 @@ extension PagedLayerCache {
     }
 
     /// Check mode: cursor and page table of the one bound row.
+    /// The table is given up to the cursor's page: pages reserved further
+    /// ahead (for later windows) are not this row's state yet.
     package var rowStateForCheck: (offset: Int, host: [Int32], table: [Int32], device: MLXArray) {
-        (
-            pagedRows[0].absoluteOffset, hostPositionOffsets, pagedRows[0].table,
+        let row = pagedRows[0]
+        let covered = (row.absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+        return (
+            row.absoluteOffset, hostPositionOffsets, Array(row.table.prefix(covered)),
             cachedPositionOffsets
         )
     }

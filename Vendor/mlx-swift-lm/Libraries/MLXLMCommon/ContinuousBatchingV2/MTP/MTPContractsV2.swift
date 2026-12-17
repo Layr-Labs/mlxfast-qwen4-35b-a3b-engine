@@ -1240,11 +1240,11 @@ extension CBv2MTPSpeculativeVerifyPrefix {
     package var isFiller: Bool { false }
     package var opensPair: Bool { false }
     package var carriesPairLead: Bool { false }
+    package var awaitsLateLayers: Bool { false }
     package var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? {
         get { nil }
         set {}
     }
-    package var continuesLead: Bool { false }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
@@ -1256,12 +1256,12 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// The first layers of a copied window two rounds ahead, together with the
     /// same layers of the window after it (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`).
     var carriesPairLead: Bool { get }
+    /// A pair lead whose last layers are still to be built
+    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`): not adoptable as it is.
+    var awaitsLateLayers: Bool { get }
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
-    /// The first part of a split pair lead: never staged; the round that
-    /// adopts its paired window builds the rest (`cbv2ContinueMTPPairLead`).
-    var continuesLead: Bool { get }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1299,9 +1299,9 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
         sortMinimumAssignments: Int?,
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
-    /// The rest of a split pair lead (`continuesLead`), started when `after`
-    /// is ready. Nil: the lead is dropped.
-    func cbv2ContinueMTPPairLead(
+    /// The late layers of a lead that `awaitsLateLayers`, started when `after` is
+    /// ready: the whole lead, or nil where it has to be dropped.
+    func cbv2FinishMTPPairLead(
         _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
@@ -1318,7 +1318,7 @@ extension CBv2MTPCopyPrefixTargetProviding {
         sortMinimumAssignments: Int?,
         after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
-    package func cbv2ContinueMTPPairLead(
+    package func cbv2FinishMTPPairLead(
         _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
 }

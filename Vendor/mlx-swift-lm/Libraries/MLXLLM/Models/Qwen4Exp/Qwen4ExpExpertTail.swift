@@ -278,7 +278,7 @@ struct Qwen4ExpExpertTail {
         header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + downHeader,
         ensureRowContiguous: true)
 
-    /// The tail of two windows takes the `.balanced4` schedule whatever won for
+    /// spariev (dd7e51a1): the tail of two windows takes the `.balanced4` schedule whatever won for
     /// one window: on an M5 Max it was 1 % faster on copied text for eight rows
     /// and slower for four. `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED=0` follows
     /// the four-row choice.

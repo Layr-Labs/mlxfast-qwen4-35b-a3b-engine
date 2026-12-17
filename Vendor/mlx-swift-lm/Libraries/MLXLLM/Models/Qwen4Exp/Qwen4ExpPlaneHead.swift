@@ -215,11 +215,40 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
             var routes: [Int: Route] = [:]
             for rows in 2 ... 4 {
-                let route = split
+                var route = split
                     ? Self.route3(rows: rows, limit: limit)
                     : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
+                // K2: the new seed / rescue launches against today's V3 route,
+                // every output (tokens, flags, the whole scan state) bit for bit
+                // on every probe; any difference keeps today's route. Two and three
+                // rows only: at four rows (copied text) the base's form was faster.
+                if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
+                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
+                    try error.check()
+                    var same = true
+                    for x in probes {
+                        let a = route.run(x, planes, sources)
+                        let b = k2.run(x, planes, sources)
+                        guard a.count == 3, b.count == 3 else {
+                            same = false
+                            break
+                        }
+                        let eq = zip(a, b).map { all($0.0 .== $0.1) }
+                        try error.check()
+                        try checkedEval(eq)
+                        if !eq.allSatisfy({ $0.item(Bool.self) }) {
+                            same = false
+                            break
+                        }
+                    }
+                    FileHandle.standardError.write(Data(
+                        ("[qwen4-k2] plane head v3 rows=\(rows) seed_wide=\(Self.k2SeedWide && Self.seedV3WideKernel != nil) "
+                            + "rescue_split=\(Self.k2RescueSplit && Self.rescueV3SplitKernel != nil) "
+                            + "\(same ? "bit-exact, served" : "MISMATCH, kept today's route")\n").utf8))
+                    if same { route = k2 }
+                }
                 var same = true
                 for x in probes {
                     let out = route.run(x, planes, sources)
@@ -301,8 +330,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]))
     }
 
-    private static func routeV3(rows: Int, limit: Int) -> Route {
+    /// `k2`: the K2 forms where their switch is on and their text was found.
+    private static func routeV3(rows: Int, limit: Int, k2: Bool = false) -> Route {
         let partCount = (limit + 15) / 16
+        let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
+        let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
         let shape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
         ]
@@ -317,12 +349,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
             top: nil,
-            seeds: seedV3Kernel.prepare(
-                template: shape, grid: (256, 1, rows), threadGroup: (256, 1, 1),
+            seeds: (seedWide ?? seedV3Kernel).prepare(
+                template: shape,
+                grid: (seedWide == nil ? 256 : 1024, 1, rows),
+                threadGroup: (seedWide == nil ? 256 : 1024, 1, 1),
                 outputShapes: [[rows]], outputDTypes: [.uint32]),
-            rescue: rescueV3Kernel.prepare(
+            rescue: (rescueSplit ?? rescueV3Kernel).prepare(
                 template: [("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit)],
-                grid: (32, 1, (limit + 127) / 128), threadGroup: (32, 1, 1),
+                grid: (32, rescueSplit == nil ? 1 : 4, (limit + 127) / 128),
+                threadGroup: (32, rescueSplit == nil ? 1 : 4, 1),
                 outputShapes: [[5 * rows + 1]], outputDTypes: [.uint32], initValue: 0),
             merge: mergeKernel.prepare(
                 template: [("TC", rows)],
@@ -1070,6 +1105,64 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         name: "qwen4_plane_head_rescue_v3",
         inputNames: ["terms", "limits", "seeds", "w", "scales", "biases"], outputNames: ["state"],
         source: rescueV3Source, header: headerV3, ensureRowContiguous: true, atomicOutputs: true)
+
+    // MARK: K2 head items (each on by default, `=0` keeps today's launch)
+
+    /// K2-1: the V3 rescue with four SIMD groups per 32 tiles. Every group
+    /// finds the same survivors; group g scores the hits whose rank is g mod 4,
+    /// so a cluster of survivors is scored four at a time instead of one after
+    /// another. Each tile's sums are unchanged and the results meet only in
+    /// `atomic_fetch_max` / a constant store, so the state is the same bits.
+    /// `DARKBLOOM_QWEN4_K2_RESCUE_SPLIT=0` keeps one SIMD group.
+    static let k2RescueSplit = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_K2_RESCUE_SPLIT")
+    /// K2-2: the V3 seed reduces `part_best` with 1,024 threads instead of 256
+    /// (a max, so any order gives the same word).
+    /// `DARKBLOOM_QWEN4_K2_SEED_WIDE=0` keeps 256.
+    static let k2SeedWide = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_K2_SEED_WIDE")
+
+    static let rescueV3SplitSource: String? = {
+        var text = rescueV3Source
+        for (old, new) in [
+            (
+                "const uint lane = thread_index_in_simdgroup;\n",
+                "const uint lane = thread_index_in_simdgroup;\nconst uint k2_sg = simdgroup_index_in_threadgroup;\n"
+            ),
+            ("if (lane == 0u) {\n  atomic_fetch_add_explicit", "if (lane == 0u && k2_sg == 0u) {\n  atomic_fetch_add_explicit"),
+            ("while (hits != 0u) {\n", "uint k2_rank = 0u;\nwhile (hits != 0u) {\n"),
+            ("hits &= hits - 1u;\n", "hits &= hits - 1u;\nif ((k2_rank++ & 3u) != k2_sg) continue;\n"),
+        ] {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }()
+
+    static let seedV3WideSource: String? = {
+        var text = seedV3Source
+        for (old, new) in [
+            ("threadgroup uint sg_best[8];", "threadgroup uint sg_best[32];"),
+            ("i += 256u)", "i += 1024u)"),
+            ("simd_max(lane < 8u ? sg_best[lane] : 0u)", "simd_max(sg_best[lane])"),
+        ] {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }()
+
+    private static let rescueV3SplitKernel: MLXFast.MLXFastKernel? = rescueV3SplitSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_rescue_v3_split4",
+            inputNames: ["terms", "limits", "seeds", "w", "scales", "biases"],
+            outputNames: ["state"],
+            source: $0, header: headerV3, ensureRowContiguous: true, atomicOutputs: true)
+    }
+    private static let seedV3WideKernel: MLXFast.MLXFastKernel? = seedV3WideSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_seed_v3_wide",
+            inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
+            source: $0, header: headerV3, ensureRowContiguous: true)
+    }
 
     private static let v3Helpers = """
         inline half plane_half_up(float v) {

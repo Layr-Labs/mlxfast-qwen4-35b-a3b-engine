@@ -195,15 +195,47 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
     }
 
+    /// `reserveAhead` for a window that follows windows computed ahead
+    /// themselves (a pair lead past its first attention layer): the pages for
+    /// `[start, start + n)`, where `[absoluteOffset, start)` belongs to those
+    /// earlier windows, whose pages are already in the table. The returned
+    /// view's cursor is `start`. The same refusals as `reserveAhead`.
+    func reserveAhead(at start: Int, count n: Int) -> PagedSequenceKV? {
+        let size = pool.config.pageSize
+        guard start > absoluteOffset, n > 0, !released, !isAheadView,
+            !pool.usesStepOwnedAttention,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
+            immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
+            absoluteOffset > 0, start + n <= maxLength,
+            (start + n - 1) / size < reservedPages,
+            // Every position the window reads before its own is on a page.
+            (start - 1) / size < table.count,
+            start + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+        else { return nil }
+        for logical in (start / size) ... ((start + n - 1) / size) {
+            _ = ensurePage(logicalPage: logical)
+        }
+        let view = PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
+        view.absoluteOffset = start
+        view.writtenHighWater = start
+        return view
+    }
+
     /// Whether `view` still describes the next `count` tokens of this row: same
-    /// frontier, same pages.
+    /// frontier, same pages. Pages the row added after the view was made (for
+    /// windows further ahead, `reserveAhead(at:count:)`) do not matter: only
+    /// the ones the view read and wrote, up to its cursor, must be the row's.
     func matchesAhead(_ view: PagedSequenceKV, count: Int) -> Bool {
-        view.isAheadView && view.pool === pool && view.groupKey == groupKey && !released
-            && !pool.usesStepOwnedAttention && !pool.writeValidation.isFaulted
-            && immutableCopyScratch == nil && frozenHighWater == 0
-            && view.absoluteOffset == absoluteOffset + count
-            && view.absoluteOffset <= maxLength
-            && view.tableVersion == tableVersion && view.table == table
+        guard view.isAheadView, view.pool === pool, view.groupKey == groupKey, !released,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            immutableCopyScratch == nil, frozenHighWater == 0,
+            view.absoluteOffset == absoluteOffset + count, view.absoluteOffset <= maxLength
+        else { return false }
+        if view.tableVersion == tableVersion { return view.table == table }
+        let covered: Int = (view.absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+        guard covered <= view.table.count, covered <= table.count else { return false }
+        return view.table[0 ..< covered] == table[0 ..< covered]
     }
 
     /// Pages this row holds at most at its bound, `maxLength` (a windowed
