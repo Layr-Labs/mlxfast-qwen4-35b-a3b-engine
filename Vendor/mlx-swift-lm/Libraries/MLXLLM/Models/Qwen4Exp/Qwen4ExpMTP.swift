@@ -2924,6 +2924,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let leadingSlices: [Int: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)]
         // Set only during load, before this assistant is published.
         fileprivate var listQMV: Qwen4ExpDraftListQMV?
+        fileprivate var panels: Qwen4DraftPanels?
 
         init(rows: Int, bits: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
             self.rows = rows
@@ -2999,6 +3000,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             Qwen4ExpDraftListPick.preCheck()
             low.listQMV = Qwen4ExpDraftListQMV.prepare(low, confidenceGate: Self.draftWidthGate != nil)
+            low.panels = Qwen4DraftPanels.prepare(low, confidenceGate: Self.draftWidthGate != nil)
         }
     }
 
@@ -3124,8 +3126,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
         // The three lazy gathers above are needed only on the stock path.
         if k == 0, leading == 49_152, padded == 0 || padded == 64,
-            let result = low.listQMV?.apply(
+            let result = low.panels?.apply(
                 hidden, entries: list.rows?.entries, confidence: captureConfidence)
+                ?? low.listQMV?.apply(
+                    hidden, entries: list.rows?.entries, confidence: captureConfidence)
         {
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return result
@@ -3930,4 +3934,332 @@ public enum Qwen4ExpPrefoldInvocation {
     public static func snapshot() -> (consumed: Int, reverted: Int) {
         lock.withLock { (consumed, reverted) }
     }
+}
+
+// Assistant-only affine Q4, g64. The draft logit sum and nibble order follow
+// MLX qmv_fast_impl (Apple Inc., MIT) and Qwen4ExpDraftListQMV. The immutable
+// leading bank is rearranged once. Listed rows still use the original bank.
+fileprivate struct Qwen4DraftPanels {
+    typealias Low = Qwen4ExpInlineMTPAssistant.DraftHeadRows
+    private typealias Launch = MLXFast.MLXFastKernel.Launch
+    private typealias Scores = (prefix: MLXArray, tail: MLXArray?)
+    typealias Pick = (token: MLXArray, confidence: MLXArray?)
+
+    private struct Mode: Hashable {
+        let listed: Bool
+        let confidence: Bool
+    }
+
+    private let device: Device
+    private let stream: StreamOrDevice
+    private let panels: MLXArray
+    private let weight, scales, biases: MLXArray
+    private var launches = [Mode: Launch]()
+
+    func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool) -> Pick? {
+        let mode = Mode(listed: entries != nil, confidence: confidence)
+        guard let launch = launches[mode], stream == .default, device == Device.defaultDevice(),
+            x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
+            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
+            let p = project(launch, x, entries)
+        else { return nil }
+        return Qwen4ExpDraftListPick.apply(
+            p.prefix, tail: p.tail, entries: entries, confidence: confidence)
+    }
+
+    private func project(_ launch: Launch, _ x: MLXArray, _ entries: MLXArray?) -> Scores? {
+        let out = try? withError {
+            if let entries {
+                return launch([x, panels, weight, scales, biases, entries])
+            }
+            return launch([x, panels])
+        }
+        guard let out, out.count == (entries == nil ? 1 : 2),
+            out[0].dtype == .bfloat16, out[0].shape == [1, 1, 49_152],
+            entries == nil || (out[1].dtype == .bfloat16 && out[1].shape == [1, 1, 64])
+        else { return nil }
+        return (out[0], entries == nil ? nil : out[1])
+    }
+
+    static func prepare(_ low: Low, confidenceGate: Bool) -> Self? {
+        let device = Device.defaultDevice()
+        guard Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_Q4_PANELS"),
+            Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LIST_QMV"),
+            Qwen4ExpInlineMTPAssistant.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LIST_QMV_STAGED"),
+            Qwen4ExpDraftListPick.enabled, device.deviceType == .gpu,
+            Qwen4ExpInlineMTPAssistant.draftHeadGroupSize == 64, low.bits == 4,
+            low.rows == 151_680 || low.rows == Qwen4ExpInlineMTPAssistant.qwen4ControlTokenStart,
+            low.weight.dtype == .uint32, low.weight.shape == [low.rows, 256],
+            low.scales.dtype == .bfloat16, low.scales.shape == [low.rows, 32],
+            let biases = low.biases, biases.dtype == .bfloat16, biases.shape == low.scales.shape,
+            let prefix = low.leadingSlices[49_152], let bias = prefix.biases
+        else { return nil }
+
+        return try? withError { error -> Self? in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            // [quad, k, group, row] + [quad, k, rowPair, lane, rowInPair, word].
+            // One packet = 8 uint4 of metadata and 2 x 32 uint4 of weights.
+            let pairs = stacked([prefix.scales, bias], axis: 2).view(dtype: .uint32)
+                .reshaped(12_288, 4, 4, 8).transposed(0, 2, 3, 1).reshaped(12_288, 4, 32)
+            let words = prefix.weight.reshaped(12_288, 2, 2, 4, 32, 2)
+                .transposed(0, 3, 1, 4, 2, 5).reshaped(12_288, 4, 256)
+            let packed = concatenated([pairs, words], axis: 2).contiguous()
+            try error.check()
+            try checkedEval(packed)
+            guard packed.shape == [12_288, 4, 288], packed.dtype == .uint32 else { return nil }
+            var plan = Self(
+                device: device, stream: .default, panels: packed,
+                weight: low.weight, scales: low.scales, biases: biases)
+            for listed in [false, true] {
+                let probes = try makeProbes(low, prefix.weight, prefix.scales, bias, listed, error)
+                guard probes.count == 4 else { continue }
+                var prior = [Mode: Int]()
+                for groups in [8, 16] {
+                    let checked = try? withError { fault -> Launch? in
+                        let candidate = makeLaunch(groups, listed, low.rows - 1)
+                        try fault.check()
+                        for probe in probes {
+                            guard let p = plan.project(candidate, probe.x, probe.entries),
+                                try probe.same(p, confidenceGate)
+                            else { return nil }
+                            try fault.check()
+                        }
+                        return candidate
+                    }
+                    guard let checked else {
+                        let msg = "tail=\(listed) groups=\(groups) check failed, kept previous"
+                        FileHandle.standardError.write(Data("[qwen4-q4-panels] \(msg)\n".utf8))
+                        continue
+                    }
+                    for gate in [false, true] where !gate || confidenceGate {
+                        let mode = Mode(listed: listed, confidence: gate)
+                        let previous = prior[mode].map { String($0) } ?? "current"
+                        var trial = plan
+                        trial.launches[mode] = checked
+                        let win = (try? withError { fault -> Bool in
+                            let label = "MTP Q4 panels tail=\(listed) confidence=\(gate)"
+                                + " groups=\(groups) vs \(previous)"
+                            return try Qwen4ExpKernelChoice.preferAlternative(
+                                label, outputs: gate ? 2 : 1
+                            ) { alternative, i in
+                                let probe = probes[i]
+                                let pick: Pick?
+                                if alternative || prior[mode] != nil {
+                                    pick = (alternative ? trial : plan).apply(
+                                        probe.x, entries: probe.entries, confidence: gate)
+                                } else {
+                                    pick = low.listQMV?.apply(
+                                        probe.x, entries: probe.entries, confidence: gate)
+                                        ?? probe.stockPick(gate)
+                                }
+                                try fault.check()
+                                guard let pick else { return [] }
+                                return [pick.token] + [pick.confidence].compactMap { $0 }
+                            }
+                        }) ?? false
+                        if win {
+                            plan.launches[mode] = checked
+                            prior[mode] = groups
+                        }
+                    }
+                }
+            }
+            return plan.launches.isEmpty ? nil : plan
+        }
+    }
+
+    private struct Bank {
+        let weight, scales, biases: MLXArray
+        func score(_ x: MLXArray) -> MLXArray {
+            quantizedMM(x, weight, scales: scales, biases: biases,
+                transpose: true, groupSize: 64, bits: 4, mode: .affine)
+        }
+    }
+
+    private struct Probe {
+        let x: MLXArray
+        let entries: MLXArray?
+        let prefix: Bank
+        let tail: Bank?
+        let reference: Scores
+
+        // Rebuild the graph for timing, reusing only the immutable bank views.
+        func stockPick(_ gate: Bool) -> Pick? {
+            Qwen4ExpDraftListPick.apply(
+                prefix.score(x), tail: tail?.score(x), entries: entries, confidence: gate)
+        }
+
+        func same(_ candidate: Scores, _ confidenceGate: Bool) throws -> Bool {
+            let lhs = [reference.prefix] + [reference.tail].compactMap { $0 }
+            let rhs = [candidate.prefix] + [candidate.tail].compactMap { $0 }
+            guard lhs.count == rhs.count else { return false }
+            try checkedEval(lhs, rhs)
+            for (p, q) in zip(lhs, rhs) {
+                guard p.dtype == .bfloat16, q.dtype == p.dtype, p.shape == q.shape else {
+                    return false
+                }
+                let match = arrayEqual(p.view(dtype: .uint16), q.view(dtype: .uint16))
+                try checkedEval(match)
+                guard match.item(Bool.self) else { return false }
+            }
+            for gate in [false, true] where !gate || confidenceGate {
+                guard let a = Qwen4ExpDraftListPick.apply(
+                    reference.prefix, tail: reference.tail, entries: entries, confidence: gate),
+                    let b = Qwen4ExpDraftListPick.apply(
+                        candidate.prefix, tail: candidate.tail, entries: entries, confidence: gate)
+                else { return false }
+                let scores = [a.confidence, b.confidence].compactMap { $0 }
+                guard scores.count == (gate ? 2 : 0) else { return false }
+                try checkedEval([a.token, b.token] + scores)
+                guard a.token.item(Int32.self) == b.token.item(Int32.self),
+                    a.confidence?.item(Float.self).bitPattern == b.confidence?.item(Float.self).bitPattern
+                else { return false }
+            }
+            return true
+        }
+    }
+
+    private static func makeProbes(
+        _ low: Low, _ w: MLXArray, _ s: MLXArray, _ b: MLXArray, _ listed: Bool, _ error: ErrorBox
+    ) throws -> [Probe] {
+        guard let bias = low.biases else { return [] }
+        var result = [Probe]()
+        let prefix = Bank(weight: w, scales: s, biases: b)
+        // The last case checks first-column ties, outside the three timing samples.
+        for (i, n) in [1, 11, 64, 63].enumerated() {
+            let scale: Float = [0.5, 4, 0.01, 0][i]
+            let x = i == 3 ? MLXArray.zeros([1, 1, 2048], dtype: .bfloat16)
+                : (MLXRandom.normal([1, 1, 2048], key: MLXRandom.key(UInt64(16600 + i)))
+                    * scale).asType(.bfloat16)
+            var entries: MLXArray?
+            var tail: Bank?
+            if listed {
+                let ids = (0 ..< 64).map { j in
+                    Int32(49_152 + min(j, n - 1) * (low.rows - 49_153) / max(1, n - 1))
+                }
+                let e = MLXArray([Int32(n)] + ids)
+                let index = e[1...]
+                entries = e
+                tail = Bank(
+                    weight: take(low.weight, index, axis: 0),
+                    scales: take(low.scales, index, axis: 0),
+                    biases: take(bias, index, axis: 0))
+            }
+            let ref: Scores = (prefix.score(x), tail?.score(x))
+            try error.check()
+            try checkedEval([ref.prefix] + [ref.tail].compactMap { $0 })
+            result.append(Probe(x: x, entries: entries, prefix: prefix, tail: tail, reference: ref))
+        }
+        return result
+    }
+
+    private static func makeLaunch(_ groups: Int, _ listed: Bool, _ last: Int) -> Launch {
+        let load = listed
+            ? "if (first < 49152u) {\n" + prefixLoad + "\n} else {\n" + tailLoad + "\n}"
+            : prefixLoad
+        let code = [stage, listed ? selectTail : "", start, load, dot].joined(separator: "\n")
+        let kernel = MLXFast.metalKernel(
+            name: listed ? "qwen4_mtp_panels_listed" : "qwen4_mtp_panels",
+            inputNames: ["x", "panels"] + (listed ? ["w", "scales", "biases", "entries"] : []),
+            outputNames: listed ? ["prefix", "tail"] : ["prefix"],
+            source: code, ensureRowContiguous: true, mathMode: .safe)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("GROUPS", groups), ("LAST", last)],
+            grid: (32, groups, (49_152 + (listed ? 64 : 0)) / (4 * groups)),
+            threadGroup: (32, groups, 1),
+            outputShapes: listed ? [[1, 1, 49_152], [1, 1, 64]] : [[1, 1, 49_152]],
+            outputDTypes: listed ? [.bfloat16, .bfloat16] : [.bfloat16])
+    }
+
+    private static let stage = """
+        static_assert(GROUPS == 8 || GROUPS == 16, "complete Q4 row tiles");
+        static_assert(alignof(packed_ushort4) == 2, "unaligned hidden view");
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        threadgroup float tile[4][17][32];
+        if (sg < 4) {
+            const device packed_ushort4* v =
+                (const device packed_ushort4*)(x + sg * 512 + lane * 16);
+            float sum = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const float4 a = float4(as_type<vec<T, 4>>(ushort4(v[j])));
+                sum += a.x + a.y + a.z + a.w;
+                tile[sg][4*j][lane] = a.x;
+                tile[sg][4*j+1][lane] = a.y / 16.0f;
+                tile[sg][4*j+2][lane] = a.z / 256.0f;
+                tile[sg][4*j+3][lane] = a.w / 4096.0f;
+            }
+            tile[sg][16][lane] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint first = (threadgroup_position_in_grid.z * GROUPS + sg) * 4;
+        device T* dst = prefix + (first < 49152u ? first : 0u);
+        """
+
+    private static let selectTail = """
+        uint4 ids = {};
+        if (first >= 49152u) {
+            const uint off = first - 49152u;
+            dst = tail + off;
+            for (uint r = 0; r < 4; ++r) {
+                ids[r] = metal::min(uint(entries[1 + off + r]), uint(LAST));
+            }
+        }
+        """
+
+    private static let start = """
+        float result[4] = {};
+        #pragma clang loop unroll_count(2)
+        for (uint k = 0; k < 4; ++k) {
+            uint4 sb;
+            uint2 words[4];
+        """
+
+    private static let prefixLoad = """
+            // first is four times the quartet number. k selects a 512-column packet.
+            const device uint4* p = ((const device uint4*)panels) + (first + k) * 72;
+            sb = p[lane / 4];
+            const uint4 lo = p[8 + lane];
+            const uint4 hi = p[40 + lane];
+            words[0] = lo.xy;
+            words[1] = lo.zw;
+            words[2] = hi.xy;
+            words[3] = hi.zw;
+        """
+
+    private static let tailLoad = """
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) {
+                const uint i = ids[r] * 32 + k * 8 + lane / 4;
+                sb[r] = as_type<uint>(ushort2(as_type<ushort>(scales[i]), as_type<ushort>(biases[i])));
+                const uint wi = ids[r] * 256 + k * 64 + lane * 2;
+                words[r] = uint2(*(const device packed_uint2*)(w + wi));
+            }
+        """
+
+    private static let dot = """
+            const float sum = tile[k][16][lane];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) {
+                const ushort4 ws = as_type<ushort4>(words[r]);
+                const ushort2 pair = as_type<ushort2>(sb[r]);
+                const float s = float(as_type<T>(pair.x));
+                const float b = float(as_type<T>(pair.y));
+                float accum = 0;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                    accum += (tile[k][4*j][lane] * (ws[j] & 0x000f)
+                        + tile[k][4*j+1][lane] * (ws[j] & 0x00f0)
+                        + tile[k][4*j+2][lane] * (ws[j] & 0x0f00)
+                        + tile[k][4*j+3][lane] * (ws[j] & 0xf000));
+                }
+                result[r] += s * accum + sum * b;
+            }
+        }
+        for (uint r = 0; r < 4; ++r) {
+            const float value = simd_sum(result[r]);
+            if (lane == 0) dst[r] = T(value);
+        }
+        """
 }

@@ -71,7 +71,14 @@ enum Qwen4ExpCompiledMoE {
 /// then takes the 8 largest probabilities (ties to the larger expert id,
 /// MLX argPartition's stable order) and the BF16 denominator and scores of
 /// `qwen35A3BRowOwnedRoute`. Two launches become one, the same ids, order
-/// and scores. Diagnostic only: `DARKBLOOM_QWEN4_FUSED_ROUTER=0`.
+/// and scores. Widths 2 and 4 that passed the load-time uint16 compare and
+/// the unpinned timing race share that 64-thread group
+/// (`qwen4_a3b_softmax_top8_bf16_shared`): each lane keeps its four experts
+/// and walks the rows in order, so the per-row max, exp, cast, top-8 and
+/// denominator are the one-row kernel's. Threadgroup is 2,304 bytes at two
+/// rows and 4,352 at four (`float probs[R][256]` plus the two 32-float
+/// reductions). Kill: `DARKBLOOM_QWEN4_FUSED_ROUTER=0` drops both;
+/// `DARKBLOOM_QWEN4_FUSED_ROUTER_SHARED=0` keeps the one-row launch.
 enum Qwen4ExpFusedRouter {
     static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
 
@@ -87,20 +94,126 @@ enum Qwen4ExpFusedRouter {
 
     /// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
     /// not covered.
+    /// Widths whose shared-row launch matched the one-row kernel bit for bit
+    /// and won the unpinned timing race. Empty until `preCheckShared` runs
+    /// on a GPU; a CPU prepare never fills it.
+    private static let sharedLock = NSLock()
+    nonisolated(unsafe) private static var sharedRows: Set<Int> = []
+
+    static let sharedFlag = "DARKBLOOM_QWEN4_FUSED_ROUTER_SHARED"
+    static let sharedByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[sharedFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Rows the shared launch covers. Eight rows would be 8,448 bytes and
+    /// still under 16 KB, but the serving window that misses the folded
+    /// front is the 2- and 4-row verify, so the race stops there.
+    static let sharedCandidates = [2, 4]
+    /// `32 * 4` reduction scratch plus `R * 256` staged probabilities.
+    static func sharedThreadgroupBytes(rows: Int) -> Int { (64 + rows * 256) * 4 }
+
     static func apply(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
         guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
         else { return nil }
         let rows = logits.size / 256
         guard rows >= 1, rows <= 16 else { return nil }
-        let outputs = kernel(
+        let shared = sharedLaunch(rows: rows)
+        let outputs = shared?(
             [logits],
-            grid: (rows * 64, 1, 1),
+            template: [("R", rows)],
+            grid: (64, 1, 1),
             threadGroup: (64, 1, 1),
             outputShapes: [[rows, 8], [rows, 8]],
             outputDTypes: [.uint32, .bfloat16])
+            ?? kernel(
+                [logits],
+                grid: (rows * 64, 1, 1),
+                threadGroup: (64, 1, 1),
+                outputShapes: [[rows, 8], [rows, 8]],
+                outputDTypes: [.uint32, .bfloat16])
         guard outputs.count == 2 else { return nil }
         let shape = Array(logits.shape.dropLast()) + [8]
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+    }
+
+    /// The shared launch for a width that passed both gates, or nil.
+    private static func sharedLaunch(rows: Int) -> MLXFast.MLXFastKernel? {
+        guard sharedByEnvironment, sharedCandidates.contains(rows) else { return nil }
+        let won = sharedLock.withLock { sharedRows.contains(rows) }
+        return won ? sharedKernel : nil
+    }
+
+    /// Three probes per width against the one-row kernel, then an unpinned
+    /// `preferAlternative`. A miss, a CPU device, or a lost race leaves that
+    /// width on the one-row launch. Does not touch `applyPair`.
+    static func preCheckShared() {
+        guard isEnabled, sharedByEnvironment, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        var won: Set<Int> = []
+        for rows in sharedCandidates {
+            guard sharedThreadgroupBytes(rows: rows) < 16_384 else { continue }
+            let matched = (try? withError { fault -> Bool in
+                for probe in 0 ..< 3 {
+                    let scale = [Float(0.7), Float(2.5), Float(0.02)][probe]
+                    let logits = (
+                        MLXRandom.normal(
+                            [1, rows, 256], key: MLXRandom.key(UInt64(0x5231_6000 + probe)))
+                        * scale
+                    ).asType(.bfloat16)
+                    let cand = sharedKernel(
+                        [logits],
+                        template: [("R", rows)],
+                        grid: (64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[rows, 8], [rows, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    let want = kernel(
+                        [logits],
+                        grid: (rows * 64, 1, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[rows, 8], [rows, 8]],
+                        outputDTypes: [.uint32, .bfloat16])
+                    try fault.check()
+                    guard cand.count == 2, want.count == 2 else { return false }
+                    try checkedEval(cand[0], cand[1], want[0], want[1])
+                    if !Qwen4ExpPrefillMoE.sameBits(cand[0], want[0]) { return false }
+                    if !Qwen4ExpPrefillMoE.sameBits(
+                        cand[1].view(dtype: .uint16), want[1].view(dtype: .uint16))
+                    {
+                        return false
+                    }
+                }
+                return true
+            }) ?? false
+            guard matched else { continue }
+            let faster = (try? Qwen4ExpKernelChoice.preferAlternative(
+                "fused router shared rows=\(rows)", outputs: 2
+            ) { alternative, trial -> [MLXArray] in
+                let logits = (
+                    MLXRandom.normal(
+                        [1, rows, 256], key: MLXRandom.key(UInt64(0x5231_6100 + trial)))
+                    * Float(1.1)
+                ).asType(.bfloat16)
+                let launch = alternative ? sharedKernel : kernel
+                let gridX = alternative ? 64 : rows * 64
+                let out = launch(
+                    [logits],
+                    template: alternative ? [("R", rows)] : [],
+                    grid: (gridX, 1, 1),
+                    threadGroup: (64, 1, 1),
+                    outputShapes: [[rows, 8], [rows, 8]],
+                    outputDTypes: [.uint32, .bfloat16])
+                guard out.count == 2 else { return [] }
+                return out
+            }) ?? false
+            if faster { won.insert(rows) }
+        }
+        sharedLock.withLock { sharedRows = won }
+        let ids = won.sorted().map(String.init).joined(separator: ",")
+        FileHandle.standardError.write(
+            Data("[qwen4-fused-router-shared] rows \(ids)\n".utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -222,6 +335,135 @@ enum Qwen4ExpFusedRouter {
                       merged_probabilities[source] / float(rounded_denominator));
                 }
               }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// One 64-thread group for `R` logit rows. Lane `lid` still owns experts
+    /// `lid*4 ..< lid*4+4` of every row, and the top-8 still runs in SIMD
+    /// group 0 after that row's probabilities are staged. `R` is 2 or 4.
+    /// Threadgroup: `float local_max[32]`, `float local_normalizer[32]`,
+    /// `float probs[R][256]` — 2,304 bytes at R=2, 4,352 at R=4.
+    private static let sharedKernel = MLXFast.metalKernel(
+        name: "qwen4_a3b_softmax_top8_bf16_shared",
+        inputNames: ["logits"],
+        outputNames: ["expert_ids", "route_scores"],
+        source: """
+            constexpr int N = 256;
+            constexpr int N_READS = 4;
+            constexpr int TOPK = 8;
+            constexpr int R = {{R}};
+            uint lid = thread_position_in_threadgroup.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+
+            threadgroup float local_max[32];
+            threadgroup float local_normalizer[32];
+            threadgroup float probs[R][N];
+
+            for (int row = 0; row < R; ++row) {
+              float ld[N_READS];
+              const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
+              for (int i = 0; i < N_READS; i++) {
+                ld[i] = float(in[i]);
+              }
+              if (simd_gid == 0) {
+                local_max[lane] = -metal::numeric_limits<float>::infinity();
+                local_normalizer[lane] = 0;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float maxval = -metal::numeric_limits<float>::max();
+              for (int i = 0; i < N_READS; i++) {
+                maxval = (maxval < ld[i]) ? ld[i] : maxval;
+              }
+              maxval = simd_max(maxval);
+              if (lane == 0) {
+                local_max[simd_gid] = maxval;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (simd_gid == 0) {
+                maxval = simd_max(local_max[lane]);
+                if (lane == 0) {
+                  local_max[0] = maxval;
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              maxval = local_max[0];
+              float normalizer = 0;
+              for (int i = 0; i < N_READS; i++) {
+                float exp_x = metal::fast::exp(ld[i] - maxval);
+                ld[i] = exp_x;
+                normalizer += exp_x;
+              }
+              normalizer = simd_sum(normalizer);
+              if (lane == 0) {
+                local_normalizer[simd_gid] = normalizer;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (simd_gid == 0) {
+                normalizer = simd_sum(local_normalizer[lane]);
+                if (lane == 0) {
+                  local_normalizer[0] = normalizer;
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              normalizer = 1 / local_normalizer[0];
+              for (int i = 0; i < N_READS; i++) {
+                probs[row][lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+
+              if (simd_gid == 0) {
+                float cand[8];
+                _Pragma("unroll")
+                for (int j = 0; j < 8; ++j) {
+                  cand[j] = probs[row][j * 32 + int(lane)];
+                }
+                float merged_probabilities[TOPK];
+                int merged_indices[TOPK];
+                _Pragma("unroll")
+                for (int rank = 0; rank < TOPK; ++rank) {
+                  float best = -INFINITY;
+                  int best_index = -1;
+                  _Pragma("unroll")
+                  for (int j = 0; j < 8; ++j) {
+                    int index = j * 32 + int(lane);
+                    if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                      best = cand[j];
+                      best_index = index;
+                    }
+                  }
+                  float winner_probability = simd_max(best);
+                  float winner_index_value = simd_max(
+                      best == winner_probability ? float(best_index) : -1.0f);
+                  int winner_index = int(winner_index_value);
+                  merged_probabilities[rank] = winner_probability;
+                  merged_indices[rank] = winner_index;
+                  if (best_index == winner_index) {
+                    _Pragma("unroll")
+                    for (int j = 0; j < 8; ++j) {
+                      if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                    }
+                  }
+                }
+                if (lane == 0) {
+                  bfloat rounded_denominator = bfloat(0.0f);
+                  _Pragma("unroll")
+                  for (int output = 0; output < TOPK; ++output) {
+                    rounded_denominator = bfloat(
+                        float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+                  }
+                  _Pragma("unroll")
+                  for (int output = 0; output < TOPK; ++output) {
+                    int source = TOPK - 1 - output;
+                    int destination = row * TOPK + output;
+                    expert_ids[destination] = uint(merged_indices[source]);
+                    route_scores[destination] = bfloat(
+                        merged_probabilities[source] / float(rounded_denominator));
+                  }
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
         ensureRowContiguous: true)
@@ -348,6 +590,10 @@ enum Qwen4ExpRouterGEMV {
     /// every row count up to `multiTokenMaxRows` on `linear`. Unchecked, or
     /// any mismatch, keeps `kernel`.
     static func preCheck(_ linear: Linear) -> (checked: Int, failed: Int) {
+        // Widths 2 and 4 of the fused softmax/top-8. Its own GPU and flag
+        // guards leave the one-row launch on a CPU prepare or a lost race.
+        // Independent of the GEMV multi-token check below.
+        Qwen4ExpFusedRouter.preCheckShared()
         guard isEnabled, multiTokenEnabledByEnvironment,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu

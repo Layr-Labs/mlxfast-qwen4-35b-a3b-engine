@@ -351,9 +351,121 @@ enum Qwen4ExpRMSNormKernel {
 enum Qwen4ExpIndexQueryKernel {
     static let enabledByEnvironment =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_INDEX_QUERY_KERNEL"] != "0"
+    static let fastEnabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_INDEX_QUERY_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    private struct LaunchKey: Hashable {
+        let fast: Bool
+        let dtype: DType
+        let batch: Int
+        let length: Int
+        let dimensions: Int
+        let heads: Int
+        let rotaryDim: Int
+        let sgPerTG: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var fastSelected: [DType: Bool] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    /// Load-time uint16 bit-exact check and timing race of `fastKernel`
+    /// (4 simdgroups/TG, 0 TG mem, 0 barriers, `simd_shuffle_xor`, `uint2` I/O)
+    /// against baseline `kernel`. Kill: `DARKBLOOM_QWEN4_INDEX_QUERY_FAST=0`.
+    static func preCheck(
+        dtype: DType = .bfloat16, dimensions: Int = 128, heads: Int = 4, rotaryDim: Int = 64,
+        eps: Float = 1e-6, base: Float = 10_000_000
+    ) {
+        guard isEnabled, fastEnabledByEnvironment, Qwen4ExpRMSNormKernel.isEnabled,
+            Device.defaultDevice().deviceType == .gpu,
+            dtype == .bfloat16 || dtype == .float16, dimensions == 128, rotaryDim % 8 == 0
+        else { return }
+        if launchLock.withLock({ fastSelected[dtype] != nil }) { return }
+        let half = rotaryDim / 2
+        let freqs = (0 ..< half).map { idx in
+            pow(base, -Float(2 * idx) / Float(rotaryDim))
+        }
+        let invFreq = MLXArray(freqs).asType(.float32)
+        let weight = (MLXRandom.normal([dimensions], key: MLXRandom.key(0x4951_5700)) * Float(0.2))
+            .asType(dtype)
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+
+        let won: Bool = (try? withError { fault -> Bool in
+            var probes: [(x: MLXArray, pos: MLXArray, len: Int)] = []
+            for (i, len) in [1, 4, 512].enumerated() {
+                let seed = UInt64(0x4951_0000 + i * 16)
+                let proj = (MLXRandom.normal([1, len, heads + 1, dimensions], key: MLXRandom.key(seed))
+                    * Float(0.5)).asType(dtype)
+                let pos = MLXArray((0 ..< len).map { Int32(1024 + $0) }).reshaped([1, len])
+                let refY = kernel(
+                    [proj, weight, epsArray, pos, invFreq],
+                    template: [("T", dtype), ("D", dimensions), ("H", heads), ("ROT", rotaryDim)],
+                    grid: (32, 1, len * heads), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, len, heads, dimensions]], outputDTypes: [dtype])[0]
+                let sgPerTG = (len * heads) % 4 == 0 ? 4 : 1
+                let candY = fastKernel(
+                    [proj, weight, epsArray, pos, invFreq],
+                    template: [("T", dtype), ("D", dimensions), ("H", heads), ("ROT", rotaryDim)],
+                    grid: (32, sgPerTG, (len * heads) / sgPerTG), threadGroup: (32, sgPerTG, 1),
+                    outputShapes: [[1, len, heads, dimensions]], outputDTypes: [dtype])[0]
+                let same = all(refY.view(dtype: .uint16) .== candY.view(dtype: .uint16))
+                try fault.check()
+                try checkedEval(same)
+                guard same.item(Bool.self) else { return false }
+                if len == 512 {
+                    for p in 0 ..< 3 {
+                        let px = (MLXRandom.normal(
+                            [1, len, heads + 1, dimensions], key: MLXRandom.key(seed + 1 + UInt64(p)))
+                            * Float(0.5)).asType(dtype)
+                        probes.append((px, pos, len))
+                    }
+                }
+            }
+            guard probes.count == 3 else { return false }
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "index query norm+rope 0-tg fast vs baseline", outputs: 1
+            ) { alt, i in
+                let p = probes[i]
+                if alt {
+                    return [fastKernel(
+                        [p.x, weight, epsArray, p.pos, invFreq],
+                        template: [("T", dtype), ("D", dimensions), ("H", heads), ("ROT", rotaryDim)],
+                        grid: (32, 4, (p.len * heads) / 4), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, p.len, heads, dimensions]], outputDTypes: [dtype])[0]]
+                }
+                return [kernel(
+                    [p.x, weight, epsArray, p.pos, invFreq],
+                    template: [("T", dtype), ("D", dimensions), ("H", heads), ("ROT", rotaryDim)],
+                    grid: (32, 1, p.len * heads), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, p.len, heads, dimensions]], outputDTypes: [dtype])[0]]
+            }
+        }) ?? false
+
+        launchLock.withLock { fastSelected[dtype] = won }
+        FileHandle.standardError.write(
+            Data("[qwen4-index-query] dtype=\(dtype) 0-tg fast \(won ? "selected" : "kept baseline")\n".utf8))
+    }
 
     /// `projected [B, L, heads + kv, D]` (the index projection), `positions
     /// [P, L]` integer text positions; nil where not covered.
@@ -376,16 +488,120 @@ enum Qwen4ExpIndexQueryKernel {
             rotaryDim <= dimensions, invFreq.shape == [rotaryDim / 2],
             batch * length * heads <= Qwen4ExpRMSNormKernel.maxRows
         else { return nil }
-        let outputs = kernel(
-            [projected, weight, MLXArray([eps]), positions, invFreq],
-            template: [
-                ("T", projected.dtype), ("D", dimensions), ("H", heads),
-                ("ROT", rotaryDim),
-            ],
-            grid: (32, 1, batch * length * heads), threadGroup: (32, 1, 1),
-            outputShapes: [[batch, length, heads, dimensions]], outputDTypes: [projected.dtype])
-        return outputs[0]
+        let totalRows = batch * length * heads
+        let useFast = dimensions == 128 && rotaryDim % 8 == 0 && fastEnabledByEnvironment
+            && launchLock.withLock { fastSelected[projected.dtype] == true }
+        let sgPerTG = useFast && totalRows % 4 == 0 ? 4 : 1
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let launch = cachedLaunch(
+            for: LaunchKey(
+                fast: useFast, dtype: projected.dtype, batch: batch, length: length,
+                dimensions: dimensions, heads: heads, rotaryDim: rotaryDim, sgPerTG: sgPerTG)
+        ) {
+            let chosen = useFast ? fastKernel : kernel
+            return chosen.prepare(
+                template: [
+                    ("T", projected.dtype), ("D", dimensions), ("H", heads),
+                    ("ROT", rotaryDim),
+                ],
+                grid: (32, sgPerTG, totalRows / sgPerTG),
+                threadGroup: (32, sgPerTG, 1),
+                outputShapes: [[batch, length, heads, dimensions]], outputDTypes: [projected.dtype])
+        }
+        return launch([projected, weight, epsArray, positions, invFreq])[0]
     }
+
+    private static let fastKernel = MLXFast.metalKernel(
+        name: "qwen4_index_query_norm_rope_fast",
+        inputNames: ["x", "w", "eps", "pos", "inv_freq"],
+        outputNames: ["y"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int HALF = ROT / 2;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint nsg = threads_per_threadgroup.y;
+            const uint row = threadgroup_position_in_grid.z * nsg + sg;
+            const uint L = uint(x_shape[1]);
+            const uint h = row % uint(H);
+            const uint bl = row / uint(H);
+            const uint l = bl % uint(L);
+            const uint b = bl / uint(L);
+            const int64_t base = b * x_strides[0] + l * x_strides[1] + h * x_strides[2];
+            const int64_t step = x_strides[3];
+            float values[N_READS];
+            float total = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const device T* xp = x + base + int64_t(lane) * N_READS;
+              if (step == 1 && (reinterpret_cast<ulong>(xp) & 7ul) == 0ul) {
+                const uint2 v2 = *((const device uint2*)xp);
+                const ushort2 u0 = as_type<ushort2>(v2.x);
+                const ushort2 u1 = as_type<ushort2>(v2.y);
+                values[0] = static_cast<float>(as_type<T>(u0.x));
+                values[1] = static_cast<float>(as_type<T>(u0.y));
+                values[2] = static_cast<float>(as_type<T>(u1.x));
+                values[3] = static_cast<float>(as_type<T>(u1.y));
+              } else {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = int(lane) * N_READS + i;
+                  values[i] = static_cast<float>(x[base + idx * step]);
+                }
+              }
+              for (int i = 0; i < N_READS; ++i) {
+                const float squared = values[i] * values[i];
+                total = squared + total;
+              }
+              total = 0.0f + total;
+            }
+            total = simd_sum(total);
+            T norm_reg[N_READS];
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const float mean = total * (1.0f / float(D));
+              const float shifted = mean + eps[0];
+              const float inv = metal::precise::rsqrt(shifted);
+              for (int i = 0; i < N_READS; ++i) {
+                const int idx = int(lane) * N_READS + i;
+                const float n = values[i] * inv;
+                const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
+                norm_reg[i] = static_cast<T>(n * scale);
+              }
+            }
+            const uint prow = pos_shape[0] == 1 ? 0 : b;
+            const float p = static_cast<float>(pos[prow * pos_strides[0] + l * pos_strides[1]]);
+            const ushort xor_mask = ushort(HALF / N_READS);
+            T out_reg[N_READS];
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int i = 0; i < N_READS; ++i) {
+                const int d = int(lane) * N_READS + i;
+                const T value = norm_reg[i];
+                const ushort pbits = simd_shuffle_xor(as_type<ushort>(value), xor_mask);
+                if (d < ROT) {
+                  const int f = d < HALF ? d : d - HALF;
+                  const float angle = p * inv_freq[f * inv_freq_strides[0]];
+                  const T c = static_cast<T>(metal::precise::cos(angle));
+                  const T s = static_cast<T>(metal::precise::sin(angle));
+                  const T partner_raw = as_type<T>(pbits);
+                  const T partner = d < HALF ? static_cast<T>(-partner_raw) : partner_raw;
+                  const T first = value * c;
+                  const T second = partner * s;
+                  out_reg[i] = first + second;
+                } else {
+                  out_reg[i] = value;
+                }
+              }
+            }
+            const ushort2 o0(as_type<ushort>(out_reg[0]), as_type<ushort>(out_reg[1]));
+            const ushort2 o1(as_type<ushort>(out_reg[2]), as_type<ushort>(out_reg[3]));
+            *((device uint2*)(y + size_t(row) * D + lane * N_READS)) =
+                uint2(as_type<uint>(o0), as_type<uint>(o1));
+            """,
+        ensureRowContiguous: false)
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_index_query_norm_rope",
