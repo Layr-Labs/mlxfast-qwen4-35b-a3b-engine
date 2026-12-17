@@ -5463,6 +5463,12 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         // check, which then covers it as well. Nothing runs with it off.
         preparePrefillDenseBanks()
         prepareGDNPrefillSeqSelfCheck()
+        // Prompt pieces of gunjoh001 (8b061e8e), compared and timed here.
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpPrefillMoE.preCheckRouter()
+            Qwen4ExpIndexQueryKernel.preCheck(eps: configuration.rmsNormEps)
+            Qwen4ExpGatheredQSA.preCheckPrefillTopK()
+        }
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         Qwen4ExpCopyPrefix.warmPairFill()
@@ -5530,6 +5536,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             return
         }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        if configuration.modelType.hasPrefix("qwen4_moe"), attention.kvHeads > 0 {
+            let gqa = attention.attentionHeads / attention.kvHeads
+            Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
+            Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
