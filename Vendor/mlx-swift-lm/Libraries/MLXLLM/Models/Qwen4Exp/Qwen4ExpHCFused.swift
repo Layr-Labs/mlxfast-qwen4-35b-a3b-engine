@@ -279,6 +279,105 @@ enum Qwen4ExpHCFused {
         }
     }
 
+    /// The act-once up-mix with one column for every token of a verify window
+    /// in a SIMD group (the window's activations loaded once per SIMD group)
+    /// and the stream gates of every token on lanes side by side
+    /// (`qwen4_hc_upmix_act_quad`). Every (token, column, stream) value keeps
+    /// the grouped kernel's lane loads, qdot, block accumulation, simd_sum and
+    /// rounding; lane 4t + s takes the gate and product of token t, stream s,
+    /// and lane 4t adds the four products in the stream order. Checked bit for
+    /// bit against the stock grouped kernel on three real up banks at load and
+    /// used for three- and four-token windows (two-token windows keep the
+    /// stream-gate lanes kernel).
+    /// Kill: `DARKBLOOM_QWEN4_HC_UPMIX_QUAD=0`.
+    static let quadUpmixEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_QUAD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let quadUpmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad",
+        inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+        outputNames: ["mixed", "injection"],
+        source: quadUpmixSource, header: upmixHeader, ensureRowContiguous: true)
+
+    /// Widths (tokens) whose up-mix takes the quad launch.
+    nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func quadUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { quadUpmixLaunches[tokens] }
+    }
+
+    static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
+        launchCacheLock.withLock { quadUpmixLaunches = [:] }
+        guard quadUpmixEnabled, Device.defaultDevice().deviceType == .gpu, mixers.count == 3,
+            Qwen4ExpHyperConnectionCompile.isEnabled(), isEnabled(), twoLaunch,
+            Qwen4ExpHCHybrid.isEnabled(), Qwen4ExpHCHybrid.tokenGrouped,
+            let original = groupedUpmixActKernel
+        else { return }
+        for width in 3 ... 4 {
+            let key = UpmixLaunchKey(
+                kernel: ObjectIdentifier(original), tokens: width, hidden: 2048, hcCount: 4,
+                rows: 256, dtype: .bfloat16, bits: 8, groupSize: 64, packsPerThread: 2,
+                grouped: true)
+            let selected = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+                var samples = [[MLXArray]]()
+                for (i, mixer) in mixers.enumerated() {
+                    let seed = UInt64(9100 + width * 16 + 4 * i)
+                    func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
+                        MLXRandom.normal([1, width, n], key: MLXRandom.key(seed + offset))
+                            .asType(.bfloat16)
+                    }
+                    let normed = sample(8192, 0)
+                    try error.check()
+                    guard let plan = mixer.fusedPlan(normed), plan.hidden == 2048,
+                        plan.hcCount == 4, plan.rows == 256, plan.packsPerThread == 2,
+                        plan.up.bits == 8, plan.up.groupSize == 64, let biases = plan.up.biases,
+                        let injection = mixer.blockInjectWeight,
+                        actOnceWanted(
+                            plan, tokens: width, tokenGrouped: nil, down: mixer.inputMixWeightDown,
+                            injection: injection)
+                    else { return nil }
+                    samples.append([
+                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
+                    ])
+                }
+                let reference = upmixLaunch(key, kernel: original, allowPair: false)
+                let candidate = quadUpmixKernel.prepare(
+                    template: [("T", DType.bfloat16), ("TOKENS", width)],
+                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, width, 2048], [1, width, 4]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                try error.check()
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for inputs in samples {
+                    let ref = reference(inputs)
+                    let got = candidate(inputs)
+                    try error.check()
+                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
+                        ref[1].shape == [1, width, 4]
+                    else { return nil }
+                    try checkedEval(ref, got)
+                    for (a, b) in zip(ref, got) {
+                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                        else { return nil }
+                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                        try error.check()
+                        try checkedEval(same)
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                }
+                try error.check()
+                return candidate
+            }
+            let chosen = selected ?? nil
+            if let chosen { launchCacheLock.withLock { quadUpmixLaunches[width] = chosen } }
+            FileHandle.standardError.write(Data(
+                "[qwen4-hc-upmix-quad] rows=\(width) \(chosen == nil ? "kept the current launch" : "bit-exact, selected")\n".utf8))
+        }
+    }
+
     private struct NormHybridWideLaunchKey: Hashable {
         let kernel: ObjectIdentifier
         let tokens: Int
@@ -461,7 +560,17 @@ enum Qwen4ExpHCFused {
             kernel: selectedUpmixKernel,
             allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
                 && tokenGrouped == nil && actOnceOverride == nil)
+        // `preCheckQuadUpmix`: the quad launch where it won at load.
+        let quad =
+            actKernel != nil && grouped && plan.windowLimit == maxTokens && tokenGrouped == nil
+                && actOnceOverride == nil && plan.hidden == 2048 && plan.hcCount == 4
+                && plan.rows == 256 && plan.packsPerThread == 2 && plan.up.bits == 8
+                && plan.up.groupSize == 64 && hyper.dtype == .bfloat16
+            ? quadUpmixLaunch(tokens: tokens) : nil
         func upmix(_ combined: MLXArray) -> [MLXArray] {
+            if let quad, let activated {
+                return quad([combined, plan.up.weight, plan.up.scales, upBiases, normed, activated])
+            }
             if actKernel != nil, let activated {
                 return upmixLaunch([
                     combined, plan.up.weight, plan.up.scales, upBiases, normed, activated,
@@ -2519,6 +2628,76 @@ private let tailSource = """
         T gate = hct_sigmoid(scaled);
         T doubled = T(2.0f) * gate;
         injection[size_t(tok) * 4 + column] = doubled;
+    }
+    """
+
+// W8 g64, K=256. Each SIMD group owns one column and every token of the window
+// (TOKENS <= 4); lane 4t + s gates stream s of token t. Native uint words as in
+// the paired kernel below.
+private let quadUpmixSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    if (tg == 512) {
+        if (sg == 0 && lane < TOKENS * 4) {
+            T raw = combined[(lane / 4) * 260 + 256 + lane % 4];
+            T scaled = raw / T(4.0f);
+            T gate = hcu_sigmoid(scaled);
+            T doubled = T(2.0f) * gate;
+            injection[lane] = doubled;
+        }
+        return;
+    }
+    const uint column = tg * 4 + sg;
+    float xv[TOKENS][8];
+    float sum[TOKENS];
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < TOKENS; ++t) {
+        T xb[8];
+        for (int i = 0; i < 8; ++i) xb[i] = act[t * 256 + lane * 8 + i];
+        sum[t] = hcu_load_vector<T, 8, 8>(xb, xv[t]);
+    }
+    const uint lt = lane / 4;
+    const uint ls = lane % 4;
+    T stream_v = T(0);
+    if (lane < uint(TOKENS * 4)) {
+        stream_v = normed[lt * 8192 + column + ls * 2048];
+    }
+    T mine = T(0);
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        const uint row = column + s * 2048;
+        const uint off = row * 64 + lane * 2;
+        const uchar4 lo = as_type<uchar4>(w[off]);
+        const uchar4 hi = as_type<uchar4>(w[off + 1]);
+        const float scale = float(scales[row * 4 + lane / 8]);
+        const float bias = float(biases[row * 4 + lane / 8]);
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TOKENS; ++t) {
+            // hcu_qdot<8, 8>, then the original one-block accumulation.
+            float accum = 0.0f;
+            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lo[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
+            float result = 0.0f;
+            result += scale * accum + sum[t] * bias;
+            const T up = T(simd_sum(result));
+            mine = (lt == uint(t) && ls == uint(s)) ? up : mine;
+        }
+    }
+    // Lane 4t + s takes stream s of token t: its gate and product, then lane
+    // 4t adds the four in the stream order.
+    T gate = hcu_sigmoid(mine);
+    T product = gate * stream_v;
+    T lifted = product + T(0);
+    const float l1 = simd_shuffle_down(float(lifted), ushort(1));
+    const float l2 = simd_shuffle_down(float(lifted), ushort(2));
+    const float l3 = simd_shuffle_down(float(lifted), ushort(3));
+    if (ls == 0 && lt < uint(TOKENS)) {
+        T total = lifted;
+        total = T(l1) + total;
+        total = T(l2) + total;
+        total = T(l3) + total;
+        mixed[lt * 2048 + column] = total * T(0.25f);
     }
     """
 

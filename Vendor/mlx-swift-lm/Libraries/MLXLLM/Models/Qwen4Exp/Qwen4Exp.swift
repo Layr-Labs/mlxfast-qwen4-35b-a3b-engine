@@ -3677,6 +3677,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCSelfChecks()
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
@@ -3715,6 +3716,26 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 packedHead: packedHead, lmHead: lmHead, mixer: model.hyperConnectionMixer,
                 pleLayer: model.layers.first(where: { $0.ple != nil }))
         }
+        prepareVerifySDPASelfCheck()
+    }
+
+    /// The fast paged verify attention's self-check (`Qwen4PagedVerifySDPA`;
+    /// one attention layer's dtype covers every layer), so serving never
+    /// syncs on a first-use check.
+    func prepareVerifySDPASelfCheck() {
+        guard let attention = model.layers.first(where: { $0.selfAttn != nil })?.selfAttn else {
+            return
+        }
+        let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        guard result.checked > 0 else { return }
+        let message: String =
+            "[qwen4-verify-sdpa] load-time self-check: \(result.checked) dtypes, "
+            + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
+            + "(those keep the verify launch), \(String(format: "%.0f", ms)) ms\n"
+        FileHandle.standardError.write(Data(message.utf8))
     }
 
     func prepareRouterGEMVSelfChecks() {
