@@ -2833,6 +2833,48 @@ final class Qwen4ExpDecoderLayer: Module {
         return (out.0, out.1)
     }
 
+    /// The `mlp_hc` calls `cbv2ForwardDeferred` held for both windows, side
+    /// by side, each with the inputs and the call its forward would have made;
+    /// where checked at load their norm and window projection run in one launch
+    /// each (`Qwen4ExpHCWindow.Pair`). Each result: the window's expert input
+    /// and its residual, as its forward would have returned them.
+    func pairedMLPMixers(_ first: Qwen4ExpHCWindow.MixerHold, _ second: Qwen4ExpHCWindow.MixerHold)
+        -> (first: (rows: MLXArray, residual: Residual)?, second: (rows: MLXArray, residual: Residual)?)
+    {
+        var upA: MLXArray?
+        var upB: MLXArray?
+        let mixer = mlpHyperConnection
+        func one(_ x: (branch: MLXArray, hyper: MLXArray, inject: MLXArray), _ up: inout MLXArray?)
+            -> (MLXArray, MLXArray, MLXArray)
+        {
+            mixer.injectThenProject(
+                branch: x.branch, hyper: x.hyper, injection: x.inject,
+                onFusedUpmix: { up = $0.weight })
+        }
+        var outA: (MLXArray, MLXArray, MLXArray)?
+        var outB: (MLXArray, MLXArray, MLXArray)?
+        if let a = first.inputs, let b = second.inputs, first.finish != nil, second.finish != nil {
+            let pair: ((MLXArray, MLXArray, MLXArray), (MLXArray, MLXArray, MLXArray)) =
+                Qwen4ExpHCWindow.pairing(hyper: b.hyper, branch: b.branch, inject: b.inject) {
+                    (one(a, &upA), one(b, &upB))
+                }
+            outA = pair.0
+            outB = pair.1
+        } else {
+            if let a = first.inputs { outA = one(a, &upA) }
+            if let b = second.inputs { outB = one(b, &upB) }
+        }
+        func done(_ out: (MLXArray, MLXArray, MLXArray)?, _ hold: Qwen4ExpHCWindow.MixerHold, _ up: MLXArray?)
+            -> (rows: MLXArray, residual: Residual)?
+        {
+            guard let out, let finish = hold.finish else { return nil }
+            // injectThenProject returns (hyper, mixed, inject).
+            let rows = finish(out.1, up)
+            return (rows, .pending(branch: rows, hyper: out.0, injection: out.2))
+        }
+        return (done(outA, first, upA), done(outB, second, upB))
+    }
+
     struct PreparedInput {
         let mixer: (MLXArray, MLXArray, MLXArray)
         let projection: Qwen35GatedDeltaNet.PairedProjection?
@@ -2855,8 +2897,14 @@ final class Qwen4ExpDecoderLayer: Module {
             attnHyperConnection.canInjectThenProject(branch: ab, hyper: ah, injection: ai),
             attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
         else { return nil }
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        // Where checked at load, A's and B's norm and window projection run
+        // in one launch each (`Qwen4ExpHCWindow.Pair`).
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
@@ -2877,8 +2925,12 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let left = attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai)
-        let right = attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+            (
+                attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+            )
+        }
         guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
@@ -2945,7 +2997,8 @@ final class Qwen4ExpDecoderLayer: Module {
         submitFirstMixer: ((MLXArray) -> Void)? = nil,
         preparedInput: PreparedInput? = nil,
         attentionBranch: MLXArray? = nil,
-        expertsInput: Qwen4ExpPairExperts.Held? = nil
+        expertsInput: Qwen4ExpPairExperts.Held? = nil,
+        mixerHold: Qwen4ExpHCWindow.MixerHold? = nil
     ) -> Residual {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
@@ -3118,6 +3171,26 @@ final class Qwen4ExpDecoderLayer: Module {
             hcAttnBranch = attnBranch
             hcAttnHyper = attnHyper
             hcAttnInject = attnInject
+        }
+        // Where this window's experts are held for a joint launch, its
+        // `mlp_hc` is held too: the caller makes both windows' calls side by
+        // side (`pairedMLPMixers`) with these same inputs, then `finish` does
+        // what follows here. The returned residual is replaced by the caller.
+        if let mixerHold, expertsInput != nil, deferredFirstInjection == nil,
+            moeTailRows == 0, selectOutputRow == nil, P.dumpDirectory == nil,
+            Qwen4ExpStageRepeat.spec == nil, Qwen4ExpHCWindow.pairsMLP,
+            mlpHyperConnection.canInjectThenProject(
+                branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
+        {
+            mixerHold.inputs = (hcAttnBranch, hcAttnHyper, hcAttnInject)
+            let warm = captureRecurrentWindow && !P.evaluatingHooksArmed
+            let weights = [mlp.sharedExpert.gateProj.weight, mlp.sharedExpert.upProj.weight]
+            let anchor = attnBranch
+            mixerHold.finish = { mixed, up in
+                Qwen4ExpWeightWarm.beforeMLP(
+                    mixed, mixerUp: warm ? up : nil, weights: weights, anchor: anchor)
+            }
+            return .pending(branch: hcAttnBranch, hyper: hcAttnHyper, injection: hcAttnInject)
         }
         let mlpMixed: MLXArray
         let mlpHyper: MLXArray
@@ -3553,6 +3626,10 @@ final class Qwen4ExpTextModelInner: Module {
                 // expert's weights serves the second window as well.
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     active != nil && Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
+                // Both windows' `mlp_hc` wait there too and are made side by side.
+                let holds =
+                    held != nil && Qwen4ExpHCWindow.pairsMLP
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
                 let current = residual
                 residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
                     layer.cbv2ForwardDeferred(
@@ -3569,20 +3646,38 @@ final class Qwen4ExpTextModelInner: Module {
                         decodePLE: decodePLE,
                         submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first)
+                        expertsInput: held?.first, mixerHold: holds?.first)
                 }
                 if let active {
                     Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
                         if let branches {
                             active.advance(
                                 layer, at: modelLayerIndex, prepared: prepared?.1,
-                                branch: branches.1, expertsInput: held?.second)
+                                branch: branches.1, expertsInput: held?.second,
+                                mixerHold: holds?.second)
                         } else {
                             active.advance(
                                 layer, at: modelLayerIndex, first: recurrentState[0],
                                 cache: attentionCache, prepared: prepared?.1,
-                                expertsInput: held?.second)
+                                expertsInput: held?.second, mixerHold: holds?.second)
                         }
+                    }
+                }
+                if let active, let held, let holds {
+                    // Whatever each window's forward held, alive or not: its
+                    // residual is then what that forward would have returned.
+                    // `finish` is each forward's own `beforeMLP`, so it runs
+                    // under the same pair touch, first window first.
+                    let mixed = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+                        layer.pairedMLPMixers(holds.first, holds.second)
+                    }
+                    if let a = mixed.first {
+                        held.first.rows = a.rows
+                        residual = a.residual
+                    }
+                    if let b = mixed.second {
+                        held.second.rows = b.rows
+                        active.residual = b.residual
                     }
                 }
                 if let active, let held {
@@ -3726,7 +3821,8 @@ final class Qwen4ExpTextModelInner: Module {
         func advance(
             _ layer: Qwen4ExpDecoderLayer, at i: Int, first: CBv2RecurrentStateEvaluation,
             cache: (any CBv2AttendingLayerCache)?, prepared: Qwen4ExpDecoderLayer.PreparedInput?,
-            expertsInput: Qwen4ExpPairExperts.Held? = nil
+            expertsInput: Qwen4ExpPairExperts.Held? = nil,
+            mixerHold: Qwen4ExpHCWindow.MixerHold? = nil
         ) {
             // A failed guard abandons only the detached lane. Its predecessor
             // has already been staged and is never executed a second time.
@@ -3751,7 +3847,7 @@ final class Qwen4ExpTextModelInner: Module {
             residual = layer.cbv2ForwardDeferred(
                 residual, inputIds: ids, modelLayerIndex: i, attentionCache: view,
                 recurrentState: [second], positionIds: nil, captureRecurrentWindow: true,
-                preparedInput: prepared, expertsInput: expertsInput)
+                preparedInput: prepared, expertsInput: expertsInput, mixerHold: mixerHold)
             if let view {
                 guard let w = view.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
                     !view.qwen4HasWriteFault
@@ -3797,14 +3893,16 @@ final class Qwen4ExpTextModelInner: Module {
         func advance(
             _ layer: Qwen4ExpDecoderLayer, at i: Int,
             prepared: Qwen4ExpDecoderLayer.PreparedInput?, branch: MLXArray?,
-            expertsInput: Qwen4ExpPairExperts.Held? = nil
+            expertsInput: Qwen4ExpPairExperts.Held? = nil,
+            mixerHold: Qwen4ExpHCWindow.MixerHold? = nil
         ) {
             alive = false
             guard i == completed, let prepared, let branch else { return }
             residual = layer.cbv2ForwardDeferred(
                 residual, inputIds: ids, modelLayerIndex: i, attentionCache: nil,
                 recurrentState: [second], positionIds: nil, captureRecurrentWindow: true,
-                preparedInput: prepared, attentionBranch: branch, expertsInput: expertsInput)
+                preparedInput: prepared, attentionBranch: branch, expertsInput: expertsInput,
+                mixerHold: mixerHold)
             shared += 1
             completed += 1
             alive = true
@@ -4797,6 +4895,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             attention.projectionRows = .prepare(attention, assistant: false)
         }
         prepareGDNDeferredSelfCheck()
+        // Launch order of the dense prompt projections: before the split
+        // check, which then covers it as well. Nothing runs with it off.
+        preparePrefillDenseBanks()
         prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
@@ -4804,6 +4905,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
+        Qwen4ExpHCFused.preCheckPairUpmix8(
+            model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)

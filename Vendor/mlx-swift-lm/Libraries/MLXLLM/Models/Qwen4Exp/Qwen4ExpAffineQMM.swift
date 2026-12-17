@@ -259,6 +259,12 @@ enum Qwen4ExpAffineQMM: Sendable {
         multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
         packedHead: Qwen4ExpPackedHead? = nil
     ) -> MLXArray {
+        // Launch order of the prompt projections (`Qwen4ExpPrefillDense`).
+        if Qwen4ExpPrefillDense.active, multiToken == nil, multiTokenRows == nil,
+            packedHead == nil, let y = Qwen4ExpPrefillDense.apply(linear, x)
+        {
+            return y
+        }
         if let y = tryMatmul(
             x, linear, environment: environment, multiToken: multiToken,
             multiTokenRows: multiTokenRows, tile: tile, packedHead: packedHead)
