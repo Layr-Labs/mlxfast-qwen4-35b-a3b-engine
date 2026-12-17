@@ -156,6 +156,23 @@ enum Qwen4ExpKernelChoice {
         // them by chance; their median time was above the separate launches'.
         "HC window pair rows=8": false,
         "HC upmix pair rows=8": false,
+        // Load-time choices of the plane head, prompt GDN XOR tiles, prompt MoE
+        // router, index query, prompt top-k, one-window expert front (rows 2) and
+        // staged draft Q4 tail: the choice each made at 120 balanced pairs in one
+        // M5 Max load (ratio <= 0.985 or >= 1.015).
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "pfmoe router sg vs 64t rows=512": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        "expert front folded-lanes-sums vs folded-lanes rows=2": true,
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
