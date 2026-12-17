@@ -652,6 +652,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
 
     package var cbv2MTPPairLeadLayers: Int { (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0 }
 
+    package func cbv2FinishMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2FinishMTPPairLead(lead, after: after)
+    }
+
     package func cbv2BuildMTPPairLead(
         requestID: CBv2RequestID,
         first: [Int],
@@ -663,12 +669,5 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
         (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2BuildMTPPairLead(
             requestID: requestID, first: first, second: second, source: source,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
-    }
-
-    package func cbv2ContinueMTPPairLead(
-        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
-    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
-        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2ContinueMTPPairLead(
-            lead, after: after)
     }
 }

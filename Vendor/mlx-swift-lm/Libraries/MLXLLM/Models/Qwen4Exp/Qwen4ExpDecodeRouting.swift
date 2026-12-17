@@ -406,7 +406,11 @@ enum Qwen4ExpRouterGEMV {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    private static let multiTokenSource = """
+    private static let multiTokenKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: """
             constexpr int TN = 4;
             constexpr int BLOCK_N = 32 * TN;
             const uint lane = thread_index_in_simdgroup;
@@ -444,63 +448,8 @@ enum Qwen4ExpRouterGEMV {
                 y[size_t(r) * N + n] = static_cast<T>(acc);
               }
             }
-            """
-
-    private static let multiTokenKernel = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_mt",
-        inputNames: ["x", "w"],
-        outputNames: ["y"],
-        source: multiTokenSource,
+            """,
         ensureRowContiguous: true)
-
-    /// `multiTokenKernel` reading rows `0 ..< R / 2` from `x` and the others
-    /// from `x2`: the paired round's two windows in one launch, each weight
-    /// row read once for both. Only the row address differs, so every row
-    /// keeps its sums in their order. nil if the source no longer has that
-    /// one address.
-    private static let pairKernel: MLXFast.MLXFastKernel? = {
-        let row = "(x + size_t(r) * K + bn)"
-        guard multiTokenSource.components(separatedBy: row).count == 2 else { return nil }
-        return MLXFast.metalKernel(
-            name: "qwen4_router_gemv_mt_pair",
-            inputNames: ["x", "x2", "w"],
-            outputNames: ["y"],
-            source: multiTokenSource.replacingOccurrences(
-                of: row, with: "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"),
-            ensureRowContiguous: true)
-    }()
-    nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
-
-    /// The router scores of two four-row windows `[1, 4, 2048]` from one
-    /// launch of `pairKernel`, split by window, or nil. Unchecked here:
-    /// `Qwen4ExpPairExperts` compares it with two `apply` launches and times
-    /// it at load before it serves.
-    static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
-        -> (MLXArray, MLXArray)?
-    {
-        guard isEnabled, let pairKernel,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
-            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
-        else { return nil }
-        let weight = linear.weight
-        guard weight.dtype == .bfloat16, weight.shape == [256, 2048],
-            first.dtype == .bfloat16, second.dtype == .bfloat16,
-            first.shape == [1, 4, 2048], second.shape == first.shape
-        else { return nil }
-        let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
-            if let pairLaunch { return pairLaunch }
-            let built = pairKernel.prepare(
-                template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-                grid: (32, 256, 1), threadGroup: (32, 2, 1),
-                outputShapes: [[1, 8, 256]], outputDTypes: [.bfloat16])
-            pairLaunch = built
-            return built
-        }
-        guard let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
-            return nil
-        }
-        return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
-    }
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_router_gemv_sg",
