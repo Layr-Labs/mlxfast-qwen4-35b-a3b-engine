@@ -27,10 +27,9 @@ enum Qwen4ExpGDNHalfOut {
         return q
     }
 
-    /// `x` `[M, K]` bf16 -> `[M, N]`.
-    static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
-        // Launch order (`Qwen4ExpPrefillDense`).
-        if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+    /// `x` `[M, K]` bf16 -> `[M, N]`. `rawLaunch` is this file's own kernel,
+    /// never routed through `Qwen4ExpPrefillDense`.
+    static func rawLaunch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
@@ -39,6 +38,12 @@ enum Qwen4ExpGDNHalfOut {
             template: [("T", x.dtype), ("K", k), ("N", n)],
             grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
+    }
+
+    static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
+        // Launch order (`Qwen4ExpPrefillDense`).
+        if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+        return rawLaunch(x, q)
     }
 
     /// Both halves of a 512-row window against MLX's whole-window result.
@@ -51,10 +56,17 @@ enum Qwen4ExpGDNHalfOut {
             for seed in 0 ..< 2 {
                 let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
-                let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
+                // Today's path without the Qwen4ExpPrefillDense hook: plain matmul or Linear.
+                // Never route the reference through apply/preCheck's own launch (a served
+                // bank would otherwise let this check compare the candidate with itself).
+                let wantRaw: MLXArray = Qwen4ExpAffineQMM.tryMatmul(x, linear)
+                    ?? Qwen4ExpActivation.keep(linear(x))
+                let want = wantRaw.reshaped([512, -1])
                 let flat = x.reshaped([512, k])
+                // This file's own half-output kernel, never the PrefillDense hook:
+                // `verified` must certify the launch that `launch` falls back to.
                 let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+                    [rawLaunch(flat[..<256], q), rawLaunch(flat[256...], q)], axis: 0)
                 try error.check()
                 try checkedEval(want, got)
                 guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
