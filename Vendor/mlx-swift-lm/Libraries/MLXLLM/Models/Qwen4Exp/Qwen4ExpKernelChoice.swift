@@ -114,6 +114,10 @@ enum Qwen4ExpKernelChoice {
         "expert tail split vs stock rows=3": true,
         "expert tail parallel vs stock rows=4": false,
         "expert tail split vs stock rows=4": true,
+        // Two-row tiles, timed in the whole model: decode about -0.4 %.
+        "expert tail parallelR2 vs split rows=2": true,
+        "expert tail parallelR2 vs split rows=3": true,
+        "expert tail parallelR2 vs split rows=4": true,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,
