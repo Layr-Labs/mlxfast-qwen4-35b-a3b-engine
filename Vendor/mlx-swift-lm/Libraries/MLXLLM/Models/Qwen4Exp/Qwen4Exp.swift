@@ -4894,6 +4894,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             attention.projectionRows = .prepare(attention, assistant: false)
         }
         prepareGDNDeferredSelfCheck()
+        // Launch order of the dense prompt projections: before the split
+        // check, which then covers it as well. Nothing runs with it off.
+        preparePrefillDenseBanks()
         prepareGDNPrefillSeqSelfCheck()
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
