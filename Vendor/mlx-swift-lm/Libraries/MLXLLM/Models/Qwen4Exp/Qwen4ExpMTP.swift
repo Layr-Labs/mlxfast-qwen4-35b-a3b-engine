@@ -146,7 +146,8 @@ final class Qwen4ExpMTPModule: Module {
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache],
-        selectOutputRow: MLXArray? = nil
+        selectOutputRow: MLXArray? = nil,
+        deferCopyQuery: Bool = false
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
@@ -173,7 +174,8 @@ final class Qwen4ExpMTPModule: Module {
                 attentionCache: layerCache,
                 recurrentState: [],
                 positionIds: nil,
-                selectOutputRow: canSelectEarly ? selectOutputRow : nil)
+                selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                deferCopyQuery: canSelectEarly && deferCopyQuery)
         }
         if let row = selectOutputRow, !canSelectEarly {
             residual = take(residual, row, axis: 1)
@@ -465,6 +467,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
         assistant.prepareDraftHeadRows()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
+        if Self.isMoETarget(modelType: target.configuration.modelType),
+            assistant.mtp.layers.count == 1, let attention = assistant.mtp.layers.first?.selfAttn
+        {
+            attention.projectionRows = .prepare(attention, assistant: true)
+            attention.copyCache = .prepare(attention)
+        }
         return assistant
     }
 
@@ -3204,7 +3212,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let residual = mtp.forwardResidual(
             hidden: targetHidden, nextTokenIds: tokens,
             embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
-            selectOutputRow: width > 1 ? accepted : nil)
+            selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(residual)
         }

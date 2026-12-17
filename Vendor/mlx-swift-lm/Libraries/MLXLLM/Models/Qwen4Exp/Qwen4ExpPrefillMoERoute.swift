@@ -63,7 +63,14 @@ enum Qwen4ExpPrefillMoE {
         guard a.shape == b.shape, a.dtype == b.dtype else { return false }
         let (x, y) =
             a.dtype == .bfloat16 ? (a.view(dtype: .uint16), b.view(dtype: .uint16)) : (a, b)
-        return notEqual(x, y).asType(.int32).sum().item(Int.self) == 0
+        let diff = notEqual(x, y).asType(.int32).sum()
+        guard diff.size == 1 else { return false }
+        do {
+            try checkedEval(diff)
+            return diff.item(Int.self) == 0
+        } catch {
+            return false
+        }
     }
 
     // MARK: Router finalizer

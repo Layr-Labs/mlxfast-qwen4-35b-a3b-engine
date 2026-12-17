@@ -577,6 +577,7 @@ enum Qwen4ExpQSAQKKernel {
                 outputDTypes: [q.dtype, q.dtype])
         }
         let outputs = launch([q, k, qWeight, kWeight, epsArray, offsets, logBaseArray])
+        guard outputs.count == 2 else { return nil }
         return (outputs[0], outputs[1])
     }
 
