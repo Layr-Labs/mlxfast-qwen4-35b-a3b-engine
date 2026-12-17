@@ -2523,8 +2523,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         "Lightning MTP exceeded its five-step draft chain")
                     output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
                 }
-                let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-                let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+                let lastResidual =
+                    output.residual.dim(1) == 1
+                    ? output.residual : output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+                let lastMixed =
+                    output.mixed.dim(1) == 1
+                    ? output.mixed : output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
                 let draft =
                     isFirstStep && !state.roundCopy.isEmpty
                     ? MLXArray([Int32(state.roundCopy[0])])
@@ -2949,6 +2953,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let leadingSlices: [Int: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)]
         // Set only during load, before this assistant is published.
         fileprivate var listQMV: Qwen4ExpDraftListQMV?
+        /// The verified 6-bit head for the fused first-draft rescoring (nil: off).
+        fileprivate var rescoreBank: Qwen4ExpDraftListRescore.Bank?
 
         init(rows: Int, bits: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
             self.rows = rows
@@ -3024,6 +3030,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             Qwen4ExpDraftListPick.preCheck()
             low.listQMV = Qwen4ExpDraftListQMV.prepare(low, confidenceGate: Self.draftWidthGate != nil)
+            low.rescoreBank = Qwen4ExpDraftListRescore.prepare(head: head)
         }
     }
 
@@ -3147,12 +3154,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let padded = list.rows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
         let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+        // `DARKBLOOM_QWEN4_MTP_RESCORE_FUSED`: the same launches, the pick keeps
+        // the two best columns and the target's 6-bit rows choose between them.
+        let fused = k == 0 && Qwen4ExpDraftListRescore.applies(depth: depth)
+            ? low.rescoreBank : nil
         // The three lazy gathers above are needed only on the stock path.
         if k == 0, leading == 49_152, padded == 0 || padded == 64,
             let result = low.listQMV?.apply(
-                hidden, entries: list.rows?.entries, confidence: captureConfidence)
+                hidden, entries: list.rows?.entries, confidence: captureConfidence, rescore: fused)
         {
-            Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
+            Qwen4ExpDraftDepthList.record(
+                depth: depth, leading: leading, rescoredStep: fused != nil)
             return result
         }
         // Only cache immutable views. Each call projects the current hidden row.
@@ -3174,6 +3186,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             quantizedMM(
                 hidden, listed.weight, scales: listed.scales, biases: listed.biases,
                 transpose: true, groupSize: Self.draftHeadGroupSize, bits: low.bits, mode: .affine)
+        }
+        if let fused, leading == 49_152,
+            let picked = Qwen4ExpDraftListRescore.apply(
+                logits, tail: tail, entries: list.rows?.entries, confidence: captureConfidence,
+                hidden: hidden, bank: fused)
+        {
+            Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: true)
+            return picked
         }
         if k == 0,
             let picked = Qwen4ExpDraftListPick.apply(
@@ -3298,10 +3318,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
-        return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
-            + state.backlogHidden + state.backlogTokens
-            + [state.targetHiddenFrontier].compactMap { $0 }
-            + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
+        var targets: [MLXArray] = []
+        targets.reserveCapacity(
+            state.caches.count * 2 + state.qwen4Sidecars.count
+                + state.backlogHidden.count + state.backlogTokens.count
+                + (state.targetHiddenFrontier == nil ? 0 : 1)
+                + state.roundTrustedHidden.count + state.roundTrustedTokens.count
+                + state.roundRoots.count)
+        for cache in state.caches {
+            targets.append(contentsOf: cache.innerState())
+        }
+        targets.append(contentsOf: state.qwen4Sidecars)
+        targets.append(contentsOf: state.backlogHidden)
+        targets.append(contentsOf: state.backlogTokens)
+        if let frontier = state.targetHiddenFrontier {
+            targets.append(frontier)
+        }
+        targets.append(contentsOf: state.roundTrustedHidden)
+        targets.append(contentsOf: state.roundTrustedTokens)
+        targets.append(contentsOf: state.roundRoots)
+        return targets
     }
 
     public func finalizeRound(

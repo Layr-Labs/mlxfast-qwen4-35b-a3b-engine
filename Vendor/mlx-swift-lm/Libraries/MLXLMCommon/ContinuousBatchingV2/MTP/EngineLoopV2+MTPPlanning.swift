@@ -22,9 +22,14 @@ extension EngineLoopV2 {
     /// its own opt-in (`mtpRepetitionPenaltyEligible`). Logprob capture and
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
-        mtpHistoryEligible(rec)
-            && (rec.request.tokenConstraint == nil || grammarMTPEnabled
-                || mtpFreeSpan(rec) != nil)
+        mtpHistoryEligible(rec) && mtpSpanEligible(rec)
+    }
+
+    /// Token-constraint, grammar and free-span gates shared by
+    /// `mtpBasicEligible` and the post-history check in `mtpPlanAction`.
+    private func mtpSpanEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        rec.request.tokenConstraint == nil || grammarMTPEnabled
+            || mtpFreeSpan(rec) != nil
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
@@ -204,7 +209,7 @@ extension EngineLoopV2 {
         }
 
         let remainingToLength = rec.request.maxTokens - rec.generatedTokenCount
-        if !mtpBasicEligible(rec) {
+        if !mtpSpanEligible(rec) {
             return mtp.tracksPersistentHistory && remainingToLength > 0 ? .seed : .none
         }
         if mtp.forceSeedPlan {
