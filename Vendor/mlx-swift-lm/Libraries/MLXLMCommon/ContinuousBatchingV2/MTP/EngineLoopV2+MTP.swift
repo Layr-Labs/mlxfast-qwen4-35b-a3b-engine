@@ -15,6 +15,15 @@ extension EngineLoopV2 {
         !constrained || freeSpan
     }
 
+    /// Coalesce behind-verify `asyncEval` submissions (`prefold` + `pairTail` /
+    /// `finishPairLead` / behind-verify `copyPrefix`) into one Metal commit.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_COALESCE_POST_EVAL=0`.
+    private static let coalescePostVerifyEvalEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COALESCE_POST_EVAL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Execute a plan containing MTP work. Graph construction includes seed
     /// decodes, frozen-KV drafting, target-authoritative verification, ordinary
     /// decode neighbors, and per-request prefill chunks.
@@ -198,6 +207,18 @@ extension EngineLoopV2 {
             // drafts need not be the target's) nor for a grammar-verified row
             // (its committed prefix is re-sampled under the grammar); a free
             // span's targets are already masked.
+            var deferredPrefoldTargets: [MLXArray]? = nil
+            func flushDeferredPrefold() {
+                guard let targets = deferredPrefoldTargets else { return }
+                deferredPrefoldTargets = nil
+                if (try? requireNativeWork()) != nil {
+                    try? withError { fault in
+                        asyncEval(targets)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                }
+            }
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
                 let record = scheduler.record(for: verify.rows[0].id),
                 record.generatedTokenCount + 1 < record.request.maxTokens,
@@ -223,7 +244,9 @@ extension EngineLoopV2 {
                 if let targets {
                     // The round is already submitted: never unwind it from
                     // here. Unsubmitted, the fold runs with the next round.
-                    if (try? requireNativeWork()) != nil {
+                    if Self.coalescePostVerifyEvalEnabled {
+                        deferredPrefoldTargets = targets
+                    } else if (try? requireNativeWork()) != nil {
                         asyncEval(targets)
                         _ = try? nativeWorkSubmitted()
                     }
@@ -254,18 +277,25 @@ extension EngineLoopV2 {
                 built.prefix.expectedTokens == prediction.tokens,
                 built.prefix.expectedPosition == prediction.position
             {
+                let prefold = deferredPrefoldTargets
+                deferredPrefoldTargets = nil
+                let evalRoots = prefold.map { $0 + built.roots } ?? built.roots
                 if let handle = retainNativeWork(built.roots, owners: [built.prefix]) {
                     step.nativeRootIDs.append(handle)
                 }
                 do {
                     try withError { fault in
-                        asyncEval(built.roots)
+                        asyncEval(evalRoots)
                         try fault.check()
                     }
                     _ = try? nativeWorkSubmitted()
                     pendingMTPCopyPrefix = built.prefix
                     leadAfter = built.roots.first ?? leadAfter
                 } catch {
+                    if let prefold {
+                        deferredPrefoldTargets = prefold
+                        flushDeferredPrefold()
+                    }
                     // Not adopted: the next round runs the whole window itself.
                 }
             }
@@ -284,21 +314,31 @@ extension EngineLoopV2 {
                     let whole = targetProvider.cbv2FinishMTPPairLead(
                         lead, after: verify.targetTokens)
                 {
+                    let prefold = deferredPrefoldTargets
+                    deferredPrefoldTargets = nil
+                    let evalRoots = prefold.map { $0 + whole.evaluationRoots } ?? whole.evaluationRoots
                     if let handle = retainNativeWork(whole.evaluationRoots, owners: [whole]) {
                         step.nativeRootIDs.append(handle)
                     }
                     do {
                         try withError { fault in
-                            asyncEval(whole.evaluationRoots)
+                            asyncEval(evalRoots)
                             try fault.check()
                         }
                         _ = try? nativeWorkSubmitted()
                         pendingMTPCopyPrefix = whole
                     } catch {
+                        if let prefold {
+                            deferredPrefoldTargets = prefold
+                            flushDeferredPrefold()
+                        }
                         // Dropped, as above.
                     }
                 }
             }
+            // Flush prefold before building 18 pair-lead layers on host so the GPU
+            // receives behind-verify draft work without waiting for graph build.
+            flushDeferredPrefold()
             // Pair lead (ArthurOstapenko, 948da374 and 2e3b1fe9): the first
             // recurrent layers of the two copied windows after the paired one, for
             // the pass after next, which then starts behind them with both
@@ -323,9 +363,9 @@ extension EngineLoopV2 {
                 let second = predictor.predictCopyVerifyWindow(
                     requestState: assistantState, depth: 3, ahead: 3),
                 first.count == 4, second.count == 4,
-                !(source.expectedTokens + first + second).contains(where: {
-                    record.request.stopTokens.contains($0)
-                }),
+                !source.expectedTokens.contains(where: { record.request.stopTokens.contains($0) }),
+                !first.contains(where: { record.request.stopTokens.contains($0) }),
+                !second.contains(where: { record.request.stopTokens.contains($0) }),
                 (try? requireNativeWork()) != nil,
                 let lead = targetProvider.cbv2BuildMTPPairLead(
                     requestID: prediction.id, first: first, second: second, source: source,
@@ -450,6 +490,7 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            flushDeferredPrefold()
             shapes?.attach()
             return step
         } catch {

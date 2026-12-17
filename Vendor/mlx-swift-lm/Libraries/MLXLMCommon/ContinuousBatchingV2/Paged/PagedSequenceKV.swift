@@ -166,6 +166,13 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// True only for `init(aheadOf:)` rows.
     private(set) var isAheadView = false
 
+    /// Ahead-window fast path (`DARKBLOOM_QWEN4_PAGED_AHEAD_FAST=0` disables).
+    private static let aheadFastEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGED_AHEAD_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Pages for `count` tokens past the frontier, allocated now and WITHOUT
     /// moving the cursor: the part of `reserveNativeWriteSlots` that the next
     /// window would do, one round early. It extends the same page plan and
@@ -181,16 +188,19 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// rejected tail, and `releaseStorage` frees what is left.
     func reserveAhead(count n: Int) -> PagedSequenceKV? {
         let size = pool.config.pageSize
+        let lastLogical = (absoluteOffset + n - 1) / size
         guard n > 0, !released, !isAheadView, !pool.usesStepOwnedAttention,
             groupKey.quantization == nil, !groupKey.isAsymmetric,
             windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
             immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
             absoluteOffset > 0, absoluteOffset + n <= maxLength,
-            (absoluteOffset + n - 1) / size < reservedPages,
+            lastLogical < reservedPages,
             absoluteOffset + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
         else { return nil }
-        for logical in (absoluteOffset / size) ... ((absoluteOffset + n - 1) / size) {
-            _ = ensurePage(logicalPage: logical)
+        if !Self.aheadFastEnabled || lastLogical >= table.count {
+            for logical in (absoluteOffset / size) ... lastLogical {
+                _ = ensurePage(logicalPage: logical)
+            }
         }
         return PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
     }
@@ -202,19 +212,22 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// view's cursor is `start`. The same refusals as `reserveAhead`.
     func reserveAhead(at start: Int, count n: Int) -> PagedSequenceKV? {
         let size = pool.config.pageSize
+        let lastLogical = (start + n - 1) / size
         guard start > absoluteOffset, n > 0, !released, !isAheadView,
             !pool.usesStepOwnedAttention,
             groupKey.quantization == nil, !groupKey.isAsymmetric,
             windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
             immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
             absoluteOffset > 0, start + n <= maxLength,
-            (start + n - 1) / size < reservedPages,
+            lastLogical < reservedPages,
             // Every position the window reads before its own is on a page.
             (start - 1) / size < table.count,
             start + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
         else { return nil }
-        for logical in (start / size) ... ((start + n - 1) / size) {
-            _ = ensurePage(logicalPage: logical)
+        if !Self.aheadFastEnabled || lastLogical >= table.count {
+            for logical in (start / size) ... lastLogical {
+                _ = ensurePage(logicalPage: logical)
+            }
         }
         let view = PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
         view.absoluteOffset = start

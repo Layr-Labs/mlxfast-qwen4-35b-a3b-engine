@@ -726,6 +726,7 @@ enum Qwen4ExpQSAQKKernel {
         let rotaryDim: Int
         let contract: Int
         let lanes: Bool
+        let shared: Bool
     }
 
     private static let launchCacheLimit = 128
@@ -774,21 +775,30 @@ enum Qwen4ExpQSAQKKernel {
         else { return nil }
         let contract = contractOverride ?? 2
         let lanes = Qwen4ExpQSAQKLanes.active
+        let shared = Qwen4ExpQSAQKLanes.sharedActive(
+            batch: batch, length: length, queryHeads: queryHeads, keyHeads: keyHeads,
+            rotaryDim: rotaryDim)
         let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
         let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let heads = queryHeads + keyHeads
         let launch = cachedLaunch(
             for: LaunchKey(
                 dtype: q.dtype, batch: batch, length: length, dimensions: dimensions,
                 queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
-                contract: contract, lanes: lanes)
+                contract: contract, lanes: lanes, shared: shared)
         ) {
-            (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel).prepare(
+            let chosen = shared
+                ? Qwen4ExpQSAQKLanes.sharedKernel
+                : (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel)
+            return chosen.prepare(
                 template: [
                     ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
                     ("ROT", rotaryDim), ("CONTRACT", contract),
                 ],
-                grid: (32, 1, batch * length * (queryHeads + keyHeads)),
-                threadGroup: (32, 1, 1),
+                grid: shared
+                    ? (32, heads, batch * length)
+                    : (32, 1, batch * length * heads),
+                threadGroup: shared ? (32, heads, 1) : (32, 1, 1),
                 outputShapes: [
                     [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],
                 ],

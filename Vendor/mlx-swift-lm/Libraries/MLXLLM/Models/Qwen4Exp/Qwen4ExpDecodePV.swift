@@ -69,12 +69,14 @@ enum Qwen4ExpDecodePV {
         enabled && modelType.hasPrefix("qwen4_moe")
     }
 
-    /// `DARKBLOOM_QWEN4_QSA_PV_TUNE=0`: disables load-time QK/PV tile & partition tuning.
+    /// Load-time QK/PV tile & partition tuning is OFF by default: on M5 Max
+    /// spariev's `c4994b68` measured the tuned read 0.5 to 1% slower on copied
+    /// text. `DARKBLOOM_QWEN4_QSA_PV_TUNE=1` enables it explicitly.
     static let tuneEnvironmentKey = "DARKBLOOM_QWEN4_QSA_PV_TUNE"
     static let tuneEnabledInProcess: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot[tuneEnvironmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
     }()
 
     struct TunedConfig: Sendable {

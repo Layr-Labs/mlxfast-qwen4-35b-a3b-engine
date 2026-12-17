@@ -152,6 +152,10 @@ enum Qwen4ExpKernelChoice {
         "expert tail balanced4 vs parallelR2 rows=4": false,
         // One launch for both windows' routers; its bits are still compared.
         "pair router two inputs": true,
+        // The joint mixers of a pair: 2 and 4 of 21 loads on an M5 Max picked
+        // them by chance; their median time was above the separate launches'.
+        "HC window pair rows=8": false,
+        "HC upmix pair rows=8": false,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
