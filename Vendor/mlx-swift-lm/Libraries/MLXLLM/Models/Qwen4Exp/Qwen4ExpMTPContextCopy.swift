@@ -393,13 +393,15 @@ final class Qwen4ExpMTPContextCopy {
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
-        let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
+        guard Self.shortEnterMatch > 0, shortQuiet == 0 else {
+            let long = proposal(limit: limit, enter: Self.enterMatch)
+            return (long, false, false)
+        }
         let tinyEnter = Self.tinyEnterMatch
         let tinyOn = head != nil && tinyEnter >= 3 && tinyEnter < Self.shortEnterMatch
         let (drafts, length) = proposalWithLength(
             limit: limit, enter: tinyOn ? tinyEnter : Self.shortEnterMatch)
+        if length >= Self.enterMatch { return (drafts, false, false) }
         guard let first = drafts.first else { return ([], false, false) }
         if length >= Self.shortEnterMatch {
             if Self.shortNeedsAgreement, let known = head?(), known.token != first {

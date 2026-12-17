@@ -24,9 +24,10 @@ struct Qwen4ExpDraftListQMV {
     private let factors: MLXArray
     private var launches = [Mode: MLXFast.MLXFastKernel.Launch]()
 
-    func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
-        -> (token: MLXArray, confidence: MLXArray?)?
-    {
+    func apply(
+        _ x: MLXArray, entries: MLXArray?, confidence: Bool,
+        rescore: Qwen4ExpDraftListRescore.Bank? = nil
+    ) -> (token: MLXArray, confidence: MLXArray?)? {
         let mode = Mode(tail: entries != nil, confidence: confidence)
         guard let launch = launches[mode], stream == .default,
             Device.defaultDevice().deviceType == .gpu,
@@ -34,6 +35,13 @@ struct Qwen4ExpDraftListQMV {
             entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
             let p = project(launch, x, entries)
         else { return nil }
+        if let rescore,
+            let rescored = Qwen4ExpDraftListRescore.apply(
+                p.prefix, tail: p.tail, entries: entries, confidence: confidence,
+                hidden: x, bank: rescore)
+        {
+            return rescored
+        }
         return Qwen4ExpDraftListPick.apply(
             p.prefix, tail: p.tail, entries: entries, confidence: confidence)
     }
