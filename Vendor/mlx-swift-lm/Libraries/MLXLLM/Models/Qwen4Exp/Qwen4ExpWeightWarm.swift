@@ -20,18 +20,25 @@
 //   4 shared expert gate/up, beside the HC launch
 //   8 attention out-projection, beside the attention
 //  16 MLP mixer up-projection, beside its down projection (captured verify)
-// Four rows combine the mixer with the existing shared-expert touch. For
-// two and three rows keep the previous window mask to avoid another launch.
+//  32 MoE router gate `[256, 2048]` BF16, beside `mlpHyperConnection`
+//  64 attention mixer up-projection, combined with in-projection on four rows
+// Four rows combine the mixer with the existing shared-expert touch and
+// router gate inside the same warm launch, and combine the attention mixer
+// with the in-projection touch. For two and three rows keep the previous
+// window mask to avoid another launch.
 // `DARKBLOOM_QWEN4_WEIGHT_WARM`: their mask for windows of up to three rows
 // (`0`: off at every width). `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR`: the mask for
 // four rows, where the attention already fills the cores.
 // `DARKBLOOM_QWEN4_WEIGHT_WARM_KB`: bytes read per window.
+// `DARKBLOOM_QWEN4_WARM_ONCE`: warm packed `lm_head` payload (8 MiB) and PLE
+// `key_proj` (4 MiB) once per verify round when self-qualified at load (`0`: off).
 
 import Cmlx
 import Foundation
 import MLX
 import MLXFast
 import MLXLMCommon
+import MLXNN
 
 enum Qwen4ExpWeightWarm {
     struct Window: OptionSet {
@@ -41,6 +48,8 @@ enum Qwen4ExpWeightWarm {
         static let sharedExpert = Window(rawValue: 4)
         static let attentionOut = Window(rawValue: 8)
         static let mixerUp = Window(rawValue: 16)
+        static let router = Window(rawValue: 32)
+        static let attnMixerUp = Window(rawValue: 64)
     }
 
     private static func mask(_ key: String, _ fallback: Int) -> Window {
@@ -53,7 +62,13 @@ enum Qwen4ExpWeightWarm {
     /// Windows of one to three rows, and of four. Read once.
     static let windows = mask("DARKBLOOM_QWEN4_WEIGHT_WARM", 11)
     static let fourRowWindows: Window =
-        windows.isEmpty ? [] : mask("DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR", 23)
+        windows.isEmpty ? [] : mask("DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR", 119)
+
+    static let warmOnceEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WARM_ONCE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 
     static let maximumBytes: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_KB"]
@@ -76,6 +91,9 @@ enum Qwen4ExpWeightWarm {
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var launches: [Span: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var attnMixerUpSelected = false
+    nonisolated(unsafe) private static var warmPackedHeadSelected = false
+    nonisolated(unsafe) private static var warmPLEKeyProjSelected = false
 
     private static func launch(_ span: Span) -> MLXFast.MLXFastKernel.Launch {
         lock.withLock {
@@ -93,7 +111,7 @@ enum Qwen4ExpWeightWarm {
     }
 
     private static func lines(_ bank: MLXArray, budget: Int, checkedByKernel: Bool = false) -> Int {
-        guard bank.dtype == .uint32 else { return 0 }
+        guard bank.dtype == .uint32 || bank.dtype == .bfloat16 else { return 0 }
         if !checkedByKernel {
             var ready = false
             var contiguous = false
@@ -101,18 +119,22 @@ enum Qwen4ExpWeightWarm {
                 _mlx_array_is_row_contiguous(&contiguous, bank.ctx) == 0, contiguous
             else { return 0 }
         }
-        // The Metal address is line * 32u in uint32 words.
+        // The Metal address is line * 32u in uint32 words (128 bytes/line).
         return min(budget / lineBytes, bank.nbytes / lineBytes, Int(UInt32.max) / 32)
     }
 
     // At A3B geometry the entire HC up bank fits in 2 MiB. Share a single
-    // 4 MiB read with the two 1 MiB shared banks when that window is active.
+    // warm launch with the two 1 MiB shared banks (and 1 MiB BF16 router bank
+    // when enabled) when that window is active.
     // A smaller budget keeps the previous schedule, including its byte cap.
     static func beforeMLP(
-        _ input: MLXArray, mixerUp: MLXArray?, weights: [MLXArray], anchor: MLXArray
+        _ input: MLXArray, mixerUp: MLXArray?, weights: [MLXArray], router: MLXArray? = nil,
+        anchor: MLXArray
     ) -> MLXArray {
         func original() -> MLXArray {
-            before(input, .sharedExpert, weights: weights, anchor: anchor)
+            let base = before(input, .sharedExpert, weights: weights, anchor: anchor)
+            guard let router else { return base }
+            return before(base, .router, weights: [router], anchor: anchor)
         }
         guard let mixerUp, input.ndim == 3, input.dim(0) == 1, input.dim(2) == 2048,
             (2 ... 4).contains(input.dim(1)), input.dtype == .bfloat16,
@@ -120,32 +142,268 @@ enum Qwen4ExpWeightWarm {
         else { return original() }
         let mask = input.dim(1) == 4 ? fourRowWindows : windows
         let shared = mask.contains(.sharedExpert)
+        let warmRouter = mask.contains(.router) && router.map { ready($0, 256, 2048, dtype: .bfloat16) } == true
         guard mask.contains(.mixerUp), maximumBytes >= (shared ? 4 : 2) * 1_048_576,
             Device.defaultDevice().deviceType == .gpu, ready(mixerUp, 8192, 64),
             !shared || (weights.count == 2 && weights.allSatisfy { ready($0, 512, 512) })
         else { return original() }
-        let args = shared ? [mixerUp, weights[0], weights[1], anchor] : [mixerUp, anchor]
-        guard let touch = (shared ? jointMixer : soloMixer)(args).first else { return original() }
+        var args = shared ? [mixerUp, weights[0], weights[1]] : [mixerUp]
+        if shared && warmRouter, let router { args.append(router) }
+        args.append(anchor)
+        let selected = shared
+            ? (warmRouter ? jointMixerWithRouter : jointMixer) : soloMixer
+        guard let touch = selected(args).first else { return original() }
         return depends(input: input, dependencies: [touch])
     }
 
     // Never force an eval or a contiguous copy for a speculative read.
-    private static func ready(_ weight: MLXArray, _ rows: Int, _ cols: Int) -> Bool {
+    private static func ready(
+        _ weight: MLXArray, _ rows: Int, _ cols: Int, dtype: DType = .uint32
+    ) -> Bool {
         var available = false
         var contiguous = false
-        return weight.dtype == .uint32 && weight.ndim == 2 && weight.shape2 == (rows, cols)
+        return weight.dtype == dtype && weight.ndim == 2 && weight.shape2 == (rows, cols)
             && _mlx_array_is_available(&available, weight.ctx) == 0 && available
             && _mlx_array_is_row_contiguous(&contiguous, weight.ctx) == 0 && contiguous
     }
 
-    private static let soloMixer = mixerLaunch(shared: false)
-    private static let jointMixer = mixerLaunch(shared: true)
-
-    private static func mixerLaunch(shared: Bool) -> MLXFast.MLXFastKernel.Launch {
-        let lines = shared ? [16384, 8192, 8192] : [16384]
+    private static let soloMixer = mixerLaunch(shared: false, router: false)
+    private static let jointMixer = mixerLaunch(shared: true, router: false)
+    private static let jointMixerWithRouter = mixerLaunch(shared: true, router: true)
+    private static let attnJointMixer: MLXFast.MLXFastKernel.Launch = {
         let threads = groups * threadsPerGroup
         return MLXFast.metalKernel(
-            name: shared ? "qwen4_weight_warm_hc_up_shared" : "qwen4_weight_warm_hc_up",
+            name: "qwen4_weight_warm_attn_hc_up",
+            inputNames: ["weight0", "weight1", "anchor"],
+            outputNames: ["sink"], source: source(banks: 2), ensureRowContiguous: true
+        ).prepare(
+            template: [("LINES0", 16384 as any KernelTemplateArg), ("LINES1", 16384 as any KernelTemplateArg)],
+            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+    }()
+    private static let warmHead8MB: MLXFast.MLXFastKernel.Launch = {
+        let threads = groups * threadsPerGroup
+        return kernel.prepare(
+            template: [("LINES0", 65536 as any KernelTemplateArg)],
+            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+    }()
+    private static let warmPLE4MB: MLXFast.MLXFastKernel.Launch = {
+        let threads = groups * threadsPerGroup
+        return kernel.prepare(
+            template: [("LINES0", 32768 as any KernelTemplateArg)],
+            grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
+            outputShapes: [[threads / 32]], outputDTypes: [.uint32])
+    }()
+
+    /// Combined four-row warm for the attention HC's 2 MiB up bank plus the
+    /// following in-projection bank (zero extra launches). Falls back to
+    /// `before(..., .inProjection, ...)` unless self-qualified and enabled.
+    static func beforeAttnIn(
+        _ input: MLXArray, mixerUp: MLXArray?, weights: [MLXArray], anchor: MLXArray,
+        forceProbe: Bool = false
+    ) -> MLXArray {
+        func original() -> MLXArray {
+            before(input, .inProjection, weights: weights, anchor: anchor)
+        }
+        guard let mixerUp, input.ndim == 3, input.dim(0) == 1, input.dim(1) == 4,
+            input.dim(2) == 2048, input.dtype == .bfloat16,
+            weights.count == 1,
+            forceProbe || lock.withLock({ attnMixerUpSelected }),
+            fourRowWindows.contains(.attnMixerUp),
+            Device.defaultDevice().deviceType == .gpu,
+            ready(mixerUp, 8192, 64)
+        else { return original() }
+        let includeInProj = fourRowWindows.contains(.inProjection)
+        let neededBytes = (includeInProj ? 4 : 2) * 1_048_576
+        guard maximumBytes >= neededBytes else { return original() }
+        if includeInProj {
+            let projLines = lines(weights[0], budget: 2 * 1_048_576, checkedByKernel: true)
+            guard projLines >= 16384 else { return original() }
+            guard let touch = attnJointMixer([mixerUp, weights[0], anchor]).first else {
+                return original()
+            }
+            return depends(input: input, dependencies: [touch])
+        }
+        guard let touch = soloMixer([mixerUp, anchor]).first else { return original() }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    /// Warm the first 8 MiB of the packed 6-bit `lm_head` payload anchored on
+    /// the final residual right before `final_hc` -> `lm_head`.
+    static func warmPackedHead(
+        _ input: MLXArray, payload: MLXArray, anchor: MLXArray, forceProbe: Bool = false
+    ) -> MLXArray {
+        guard warmOnceEnabled, forceProbe || lock.withLock({ warmPackedHeadSelected }),
+            Device.defaultDevice().deviceType == .gpu,
+            payload.dtype == .uint32, payload.nbytes >= 8 * 1_048_576
+        else { return input }
+        var available = false
+        var contiguous = false
+        guard _mlx_array_is_available(&available, payload.ctx) == 0, available,
+            _mlx_array_is_row_contiguous(&contiguous, payload.ctx) == 0, contiguous,
+            let touch = warmHead8MB([payload, anchor]).first
+        else { return input }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    /// Warm the first 4 MiB of PLE's `key_proj` weight bank anchored on the
+    /// PLE input hidden tensor beside the n-gram gather.
+    static func warmPLEKeyProj(
+        _ input: MLXArray, weight: MLXArray, anchor: MLXArray, forceProbe: Bool = false
+    ) -> MLXArray {
+        guard warmOnceEnabled, forceProbe || lock.withLock({ warmPLEKeyProjSelected }),
+            Device.defaultDevice().deviceType == .gpu,
+            weight.dtype == .uint32, weight.nbytes >= 4 * 1_048_576
+        else { return input }
+        var available = false
+        var contiguous = false
+        guard _mlx_array_is_available(&available, weight.ctx) == 0, available,
+            _mlx_array_is_row_contiguous(&contiguous, weight.ctx) == 0, contiguous,
+            let touch = warmPLE4MB([weight, anchor]).first
+        else { return input }
+        return depends(input: input, dependencies: [touch])
+    }
+
+    /// Self-qualify the combined attention-mixer-up + in-projection touch on
+    /// distinct layers' banks at load time so it activates only when faster.
+    static func prepareAttnMixerUp(_ layers: [Qwen4ExpDecoderLayer]) {
+        lock.withLock { attnMixerUpSelected = false }
+        guard fourRowWindows.contains(.attnMixerUp),
+            maximumBytes >= (fourRowWindows.contains(.inProjection) ? 4 : 2) * 1_048_576,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        var candidates: [(hc: Qwen4ExpGatedResidual, up: MLXArray, proj: Linear)] = []
+        for layer in layers {
+            guard layer.ple == nil, layer.isLinear, let gdn = layer.linearAttn,
+                let upQ = layer.attnHyperConnection.inputMixWeightUp as? QuantizedLinear,
+                ready(upQ.weight, 8192, 64),
+                lines(gdn.inProjQKV.weight, budget: 2 * 1_048_576, checkedByKernel: true) >= 16384
+            else { continue }
+            candidates.append((layer.attnHyperConnection, upQ.weight, gdn.inProjQKV))
+            if candidates.count >= 6 { break }
+        }
+        guard candidates.count >= 3 else { return }
+        let selected = (try? withError { error -> Bool in
+            var inputs: [(branch: MLXArray, hyper: MLXArray, injection: MLXArray)] = []
+            for i in 0 ..< candidates.count {
+                let b = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(UInt64(0x5741_0000 + i)))
+                    * 0.5).asType(.bfloat16)
+                let h = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5741_0100 + i)))
+                    * 0.5).asType(.bfloat16)
+                let inj = (MLXRandom.normal([1, 4, 4], key: MLXRandom.key(UInt64(0x5741_0200 + i)))
+                    * 0.5).asType(.bfloat16)
+                inputs.append((b, h, inj))
+            }
+            try checkedEval(inputs.flatMap { [$0.branch, $0.hyper, $0.injection] })
+            var offset = 0
+            let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                "attn mixer up warm (W=4)", outputs: 1, timeGraphConstruction: false
+            ) { alt, i in
+                let idx = (offset + i) % candidates.count
+                if i == 2 { offset = (offset + 3) % candidates.count }
+                let c = candidates[idx]
+                let inp = inputs[idx]
+                guard c.hc.canInjectThenProject(
+                    branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
+                else { return [] }
+                let (_, mixed, _) = c.hc.injectThenProject(
+                    branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
+                let warmed =
+                    alt
+                    ? beforeAttnIn(
+                        mixed, mixerUp: c.up, weights: [c.proj.weight], anchor: inp.branch,
+                        forceProbe: true)
+                    : before(mixed, .inProjection, weights: [c.proj.weight], anchor: inp.branch)
+                return [Qwen4ExpAffineQMM.apply(c.proj, warmed)]
+            }
+            try error.check()
+            return wins
+        }) ?? false
+        lock.withLock { attnMixerUpSelected = selected }
+        FileHandle.standardError.write(
+            Data("[qwen4-weight-warm] attn-mixer-up self-check: \(selected ? "selected" : "kept original")\n".utf8))
+    }
+
+    /// Self-qualify one-shot `lm_head` packed payload (8 MiB) and PLE
+    /// `key_proj` (4 MiB) touches at load time.
+    static func prepareWarmOnce(
+        packedHead: Qwen4ExpPackedHead, lmHead: Linear?, mixer: Qwen4ExpGatedResidual,
+        pleLayer: Qwen4ExpDecoderLayer?
+    ) {
+        lock.withLock {
+            warmPackedHeadSelected = false
+            warmPLEKeyProjSelected = false
+        }
+        guard warmOnceEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        if let headQ = lmHead as? QuantizedLinear, let biases = headQ.biases,
+            let payload = packedHead.warmablePayload(for: lmHead, rows: 4)
+        {
+            let headSelected = (try? withError { error -> Bool in
+                let res = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5742_0000 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                try checkedEval(res)
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "warm packed head (8MB, W=4)", outputs: 1, timeGraphConstruction: false
+                ) { alt, i in
+                    let r = res[i]
+                    let mixed = mixer.mix(r)
+                    let inp = alt ? warmPackedHead(mixed, payload: payload, anchor: r, forceProbe: true) : mixed
+                    guard let out = packedHead.apply(headQ, x: inp, biases: biases) else { return [] }
+                    return [out]
+                }
+                try error.check()
+                return wins
+            }) ?? false
+            lock.withLock { warmPackedHeadSelected = headSelected }
+            FileHandle.standardError.write(
+                Data("[qwen4-weight-warm] packed-head-8mb self-check: \(headSelected ? "selected" : "kept original")\n".utf8))
+        }
+        if let ple = pleLayer?.ple,
+            ple.keyProj.weight.dtype == .uint32,
+            ple.keyProj.weight.nbytes >= 4 * 1_048_576
+        {
+            let pleSelected = (try? withError { error -> Bool in
+                let inDim = (ple.keyProj as? QuantizedLinear).map { $0.weight.dim(1) * 32 / $0.bits }
+                    ?? ple.keyProj.weight.dim(1)
+                let h = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5743_0000 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                let emb = (0 ..< 3).map { i in
+                    (MLXRandom.normal([1, 4, inDim], key: MLXRandom.key(UInt64(0x5743_0100 + i))) * 0.5)
+                        .asType(.bfloat16)
+                }
+                try checkedEval(h + emb)
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "warm ple key_proj (4MB, W=4)", outputs: 1, timeGraphConstruction: false
+                ) { alt, i in
+                    let x = alt
+                        ? warmPLEKeyProj(emb[i], weight: ple.keyProj.weight, anchor: h[i], forceProbe: true)
+                        : emb[i]
+                    return [Qwen4ExpAffineQMM.apply(ple.keyProj, x)]
+                }
+                try error.check()
+                return wins
+            }) ?? false
+            lock.withLock { warmPLEKeyProjSelected = pleSelected }
+            FileHandle.standardError.write(
+                Data("[qwen4-weight-warm] ple-key-proj-4mb self-check: \(pleSelected ? "selected" : "kept original")\n".utf8))
+        }
+    }
+
+    private static func mixerLaunch(shared: Bool, router: Bool) -> MLXFast.MLXFastKernel.Launch {
+        let lines = shared
+            ? (router ? [16384, 8192, 8192, 8192] : [16384, 8192, 8192])
+            : [16384]
+        let threads = groups * threadsPerGroup
+        let name = shared
+            ? (router ? "qwen4_weight_warm_hc_up_shared_router" : "qwen4_weight_warm_hc_up_shared")
+            : "qwen4_weight_warm_hc_up"
+        return MLXFast.metalKernel(
+            name: name,
             inputNames: lines.indices.map { "weight\($0)" } + ["anchor"],
             outputNames: ["sink"], source: source(banks: lines.count), ensureRowContiguous: false
         ).prepare(
