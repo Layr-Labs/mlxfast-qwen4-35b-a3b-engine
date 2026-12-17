@@ -8,21 +8,17 @@ import MLX
 /// the original layout. No request state or model outputs survive a trial.
 enum Qwen4ExpKernelChoice {
     static func preferAlternative(
-        _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
-        run: (Bool, Int) throws -> [MLXArray]
+        _ label: String, outputs: Int, run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
-            // Compiled serving replays a cached graph. For those paths, build
-            // fresh lazy graphs first so per-call Swift setup cannot decide a win.
-            let beforeBuild = timeGraphConstruction ? DispatchTime.now().uptimeNanoseconds : nil
+            let start = DispatchTime.now().uptimeNanoseconds
             for i in 0 ..< 3 {
                 let arrays = try run(alternative, i)
                 guard arrays.count == outputs else { return nil }
                 results.append(contentsOf: arrays)
             }
-            let start = beforeBuild ?? DispatchTime.now().uptimeNanoseconds
             try checkedEval(results)
             let elapsed = DispatchTime.now().uptimeNanoseconds - start
             return elapsed == 0 ? nil : Double(elapsed)

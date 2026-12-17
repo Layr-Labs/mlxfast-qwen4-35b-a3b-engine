@@ -2,9 +2,7 @@
 //
 // Pack the original 6-bit target head bytes at model load. Reuse the four-row
 // verification tile from 9c0b7393 and its MLX arithmetic (Apple Inc., MIT).
-// Apply benbuschmann's cb073720 activation preparation to cba9deab's packed bank.
 // DARKBLOOM_QWEN4_PACKED_HEAD=0 keeps the original layout.
-// DARKBLOOM_QWEN4_PACKED_HEAD_PREP=0 keeps the original two-way choice.
 
 import Cmlx
 import Foundation
@@ -20,30 +18,13 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    private static let prepEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PACKED_HEAD_PREP"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    private struct Route {
-        let tile: MLXFast.MLXFastKernel.Launch
-        let prep: MLXFast.MLXFastKernel.Launch?
-
-        func run(_ x: MLXArray, _ payload: MLXArray) -> [MLXArray] {
-            guard let prep else { return tile([x, payload]) }
-            guard let terms = prep([x]).first else { return [] }
-            return tile([terms, payload])
-        }
-    }
-
     private struct Bank {
         // Independent handles pin the original descriptors across parameter updates.
         let sources: [MLXArray]
         let identities: [UInt]
         let stream: StreamOrDevice
         let payload: MLXArray
-        let launches: [Int: Route]
+        let launches: [Int: MLXFast.MLXFastKernel.Launch]
     }
 
     private let lock = NSLock()
@@ -69,7 +50,7 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
             bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
-        return launch.run(x, bank.payload).first
+        return launch([x, bank.payload]).first
     }
 
     /// Compare every unmasked logit with the promoted target projection.
@@ -103,95 +84,46 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
             try error.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(payload)
-            func stock(_ x: MLXArray, tile: Bool = true) -> MLXArray? {
-                Qwen4ExpAffineQMV.tryMatmul(
-                    x: x, weight: sources[0], scales: sources[1], biases: sources[2],
-                    bits: 6, groupSize: 64, multiToken: tile,
-                    multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: tile)
-            }
-            var launches: [Int: Route] = [:]
+            var launches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
             for rows in 2 ... 4 {
-                let tile = Self.tile.prepare(
+                let launch = Self.tile.prepare(
                     template: [("T", DType.bfloat16), ("TC", rows), ("N_SIZE", Self.n)],
                     grid: (32, 2, Self.n / 8), threadGroup: (32, 2, 1),
                     outputShapes: [[1, rows, Self.n]], outputDTypes: [.bfloat16])
-                try error.check()
-                let direct = Route(tile: tile, prep: nil)
                 var inputs = [MLXArray]()
                 for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
                     let x = (MLXRandom.normal(
                         [1, rows, 2048], key: MLXRandom.key(UInt64(0x4844_3600 + 16 * rows + i)))
                         * scale).asType(.bfloat16)
-                    guard let reference = stock(x), let result = direct.run(x, payload).first,
+                    guard let reference = Qwen4ExpAffineQMV.tryMatmul(
+                        x: x, weight: sources[0], scales: sources[1], biases: sources[2],
+                        bits: 6, groupSize: 64, multiToken: true,
+                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: true),
+                        let result = launch([x, payload]).first,
                         result.shape == reference.shape, result.dtype == reference.dtype
                     else {
                         break
                     }
                     try error.check()
                     let same = all(result.view(dtype: .uint16) .== reference.view(dtype: .uint16))
-                    try error.check()
                     try checkedEval(same)
                     guard same.item(Bool.self) else { break }
                     inputs.append(x)
                 }
                 guard inputs.count == 3 else { continue }
-                func wins(_ candidate: Route, over baseline: Route?, _ label: String) throws -> Bool {
-                    try Qwen4ExpKernelChoice.preferAlternative(label, outputs: 1) { alternative, i in
-                        let x = inputs[i]
-                        if alternative { return candidate.run(x, payload) }
-                        if let baseline { return baseline.run(x, payload) }
-                        guard let ref = stock(x) else { return [] }
-                        return [ref]
-                    }
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "6-bit head rows=\(rows)", outputs: 1
+                ) { packed, i in
+                    if packed { return launch([inputs[i], payload]) }
+                    guard let ref = Qwen4ExpAffineQMV.tryMatmul(
+                        x: inputs[i], weight: sources[0], scales: sources[1], biases: sources[2],
+                        bits: 6, groupSize: 64, multiToken: true,
+                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup, tile: true)
+                    else { return [] }
+                    return [ref]
                 }
-                let label = "6-bit head rows=\(rows)"
-                let faster = try wins(direct, over: nil, label)
                 try error.check()
-                if faster { launches[rows] = direct }
-                guard Self.prepEnabled else { continue }
-
-                // Isolate failures of the optional route from the existing choice.
-                let selected = try? withError { probe -> Route? in
-                    let prep = Self.prep.prepare(
-                        grid: (32, 8, rows), threadGroup: (32, 1, 1),
-                        outputShapes: [[rows, 8, 288]], outputDTypes: [.float32])
-                    try probe.check()
-                    let candidate = Route(tile: tile, prep: prep)
-                    for x in inputs {
-                        guard let y = candidate.run(x, payload).first, let reference = stock(x)
-                        else { return nil }
-                        try probe.check()
-                        guard y.shape == [1, rows, Self.n], y.dtype == .bfloat16,
-                            reference.shape == y.shape, reference.dtype == y.dtype
-                        else { return nil }
-                        var singles = [MLXArray]()
-                        for t in 0 ..< rows {
-                            guard let single = stock(x[0..., t ..< t + 1, 0...], tile: false)
-                            else { return nil }
-                            try probe.check()
-                            guard single.shape == [1, 1, Self.n], single.dtype == y.dtype
-                            else { return nil }
-                            singles.append(single)
-                        }
-                        let bits = y.view(dtype: .uint16)
-                        let same = all(bits .== reference.view(dtype: .uint16))
-                        let serial = all(bits .== concatenated(singles, axis: 1).view(dtype: .uint16))
-                        try probe.check()
-                        try checkedEval([same, serial])
-                        guard same.item(Bool.self), serial.item(Bool.self) else { return nil }
-                    }
-                    // First beat the incumbent, then the other exact route too
-                    // in case the original race retained stock on a near tie.
-                    for packed in [faster, !faster] {
-                        let opponent = packed ? "packed" : "stock"
-                        let won = try wins(
-                            candidate, over: packed ? direct : nil, "\(label) prep vs \(opponent)")
-                        try probe.check()
-                        guard won else { return nil }
-                    }
-                    return candidate
-                }
-                if let selected { launches[rows] = selected }
+                if faster { launches[rows] = launch }
             }
             guard !launches.isEmpty else { return nil }
             return Bank(
@@ -200,20 +132,14 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         }
         lock.withLock { checked = bank }
         let widths = bank?.launches.keys.sorted() ?? []
-        let prepared = widths.filter { bank?.launches[$0]?.prep != nil }
         FileHandle.standardError.write(
-            Data("[qwen4-packed-head] selected widths \(widths), prepared inputs \(prepared)\n".utf8))
+            Data("[qwen4-packed-head] selected widths \(widths), others use the original path\n".utf8))
     }
 
     private static let pack = MLXFast.metalKernel(
         name: "qwen4_pack_head_6bit",
         inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
         source: packSource, ensureRowContiguous: true)
-
-    private static let prep = MLXFast.metalKernel(
-        name: "qwen4_packed_head_prep",
-        inputNames: ["x"], outputNames: ["terms"],
-        source: prepSource, header: dotHeader, ensureRowContiguous: true)
 
     private static let tile = MLXFast.metalKernel(
         name: "qwen4_packed_head_r4",
@@ -249,26 +175,13 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         }
         """
 
-    // One 256-column block has 32 pairs of float4 and 32 contiguous lane sums.
-    private static let prepSource = """
-        const uint lane = thread_position_in_grid.x;
-        const uint block = thread_position_in_grid.z * 8 + thread_position_in_grid.y;
-        device float* p = terms + block * 288;
-        float xt[8];
-        p[256 + lane] = load_head_input(x, block, lane, xt);
-        device float4* v = (device float4*)p + 2 * lane;
-        v[0] = float4(xt[0], xt[1], xt[2], xt[3]);
-        v[1] = float4(xt[4], xt[5], xt[6], xt[7]);
-        """
-
     // Qwen4ExpAffineQMV and TileR4 specialized to two 6-bit packs.
     // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
     private static let dotHeader = """
         using namespace metal;
 
         template <typename T>
-        inline float load_head_input(const device T* src, uint block, uint lane, thread float* xt) {
-            const device T* x = src + block * 256 + lane * 8;
+        inline float load_head_input(const device T* x, thread float* xt) {
             float sum = 0.0f;
             for (int i = 0; i < 8; i += 4) {
                 sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
@@ -278,17 +191,6 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                 xt[i + 3] = x[i + 3] / 4.0f;
             }
             return sum;
-        }
-
-        // MLX specializes the same tile launch on the input dtype. Only the
-        // temporary FP32 buffer uses this overload. Factors and output stay T.
-        inline float load_head_input(const device float* src, uint block, uint lane, thread float* xt) {
-            const device float* p = src + block * 288;
-            const device float4* v = (const device float4*)p + 2 * lane;
-            const float4 a = v[0], b = v[1];
-            xt[0] = a.x; xt[1] = a.y; xt[2] = a.z; xt[3] = a.w;
-            xt[4] = b.x; xt[5] = b.y; xt[6] = b.z; xt[7] = b.w;
-            return p[256 + lane];
         }
 
         inline float head_dot(const thread float* wf, const thread float* xt,
@@ -322,7 +224,7 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
           float sums[TC];
           _Pragma("clang loop unroll(full)")
           for (int t = 0; t < TC; ++t) {
-            sums[t] = load_head_input(x, t * 8 + k, lane, xv[t]);
+            sums[t] = load_head_input<T>(x + t * 2048 + k * 256 + lane * 8, xv[t]);
           }
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < 4; ++r) {

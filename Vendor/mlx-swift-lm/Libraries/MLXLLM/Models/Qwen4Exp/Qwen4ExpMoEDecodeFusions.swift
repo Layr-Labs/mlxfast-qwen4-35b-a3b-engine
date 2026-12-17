@@ -171,8 +171,10 @@ enum Qwen4ExpMoEDecodeFolds {
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_ROUTER"] != "0"
     @TaskLocal static var routerFoldOverride: Bool?
 
-    /// Short windows use the front selected for this width at model load.
-    /// Other shapes and any declined launch keep the folded front.
+    /// The whole one/two-row MoE block after the router GEMV in two launches:
+    /// the front (router softmax/top-8 recomputed per routed threadgroup,
+    /// routed and shared gate/up/SwiGLU, shared gate logit) and the tail.
+    /// Nil where any part is not covered.
     static func routedBlock(
         _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
         sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int], multirow: Bool = false
@@ -189,31 +191,32 @@ enum Qwen4ExpMoEDecodeFolds {
             let shared = qmvPacking(sharedDown, rows: rows),
             let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32))
         else { return nil }
-        let problem = Qwen4ExpExpertFront(
-            gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: routerLogits,
-            adjacent: moeRowsAdjacent(multirow: multirow))
-        let method = multirow ? Qwen4ExpExpertFront.Method.folded : problem.method(for: x)
-        func runFront(_ input: MLXArray) -> Qwen4ExpExpertFront.Output? {
-            if let result = problem.run(method, input) { return result }
-            return method == .folded ? nil : problem.run(.folded, input)
+        let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
+            Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                x: $0, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256),
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow))?.routed ?? $0
         }
-        let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) { runFront($0)?.routed ?? $0 }
-        guard let front = runFront(frontInput) else { return nil }
-        let tail = Qwen4ExpExpertTail(shared: shared, routed: banks.down, rows: rows)
-        func runTail(_ input: MLXArray) -> MLXArray? {
-            if !multirow, problem.adjacent, x.dim(-1) == 2048,
-                let y = tail.apply(input, front: front)
-            {
-                return y
-            }
-            return Qwen4ExpAffineQMV.tryMoETail(
-                sharedX: input, shared: shared, routedX: front.routed,
+        guard
+            let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256),
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow))
+        else { return nil }
+        let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
+            Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: $0, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
                 gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
-                rowsAdjacent: problem.adjacent)
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow)) ?? $0
         }
-        let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) { runTail($0) ?? $0 }
-        guard let y = runTail(tailInput) else { return nil }
+        guard
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: tailInput, shared: shared, routedX: front.routed,
+                indices: front.ids, routed: banks.down, scores: front.scores,
+                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow))
+        else { return nil }
         return y.reshaped(outputShape)
     }
 
@@ -313,8 +316,8 @@ enum Qwen4ExpMoEDecodeFolds {
             grid: (rows * 2_048, 1, 1),
             threadGroup: (rows == 1 ? 128 : 64, 1, 1),
             outputShapes: [[rows, 2_048]],
-            outputDTypes: [.bfloat16]).first
-        return output?.reshaped(outputShape)
+            outputDTypes: [.bfloat16])[0]
+        return output.reshaped(outputShape)
     }
 
     private static let combineKernel = MLXFast.metalKernel(

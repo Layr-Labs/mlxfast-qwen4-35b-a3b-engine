@@ -151,8 +151,7 @@ final class Qwen4ExpMTPModule: Module {
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache],
-        selectOutputRow: MLXArray? = nil,
-        deferCopyQuery: Bool = false
+        selectOutputRow: MLXArray? = nil
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
@@ -179,8 +178,7 @@ final class Qwen4ExpMTPModule: Module {
                 attentionCache: layerCache,
                 recurrentState: [],
                 positionIds: nil,
-                selectOutputRow: canSelectEarly ? selectOutputRow : nil,
-                deferCopyQuery: canSelectEarly && deferCopyQuery)
+                selectOutputRow: canSelectEarly ? selectOutputRow : nil)
         }
         if let row = selectOutputRow, !canSelectEarly {
             residual = take(residual, row, axis: 1)
@@ -476,15 +474,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         }
         Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
         Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
-        Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
         assistant.prepareDraftHeadRows()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
-        if Self.isMoETarget(modelType: target.configuration.modelType),
-            assistant.mtp.layers.count == 1, let attention = assistant.mtp.layers.first?.selfAttn
-        {
-            attention.projectionRows = .prepare(attention, assistant: true)
-            attention.copyCache = .prepare(attention)
-        }
         return assistant
     }
 
@@ -2749,9 +2740,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let scales: MLXArray
         let biases: MLXArray?
         let leadingSlices: [Int: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)]
-        // Set only during load, before this assistant is published.
-        fileprivate var listQMV: Qwen4ExpDraftListQMV?
-
         init(rows: Int, bits: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
             self.rows = rows
             self.bits = bits
@@ -2820,12 +2808,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             head.bias == nil
         else { return }
         if let low = draftHeadRows(head), low.scales.dtype == .bfloat16,
-            let leading = Self.draftListLeadingRows, leading == 49_152, low.rows >= leading,
-            let prefix = draftVocabularyRows(maximumHostToken: 0, recentHighTokens: false),
-            prefix > leading, prefix < head.weight.dim(0)
+            let leading = Self.draftListLeadingRows, leading == 49_152, low.rows >= leading
         {
             Qwen4ExpDraftListPick.preCheck()
-            low.listQMV = Qwen4ExpDraftListQMV.prepare(low, confidenceGate: Self.draftWidthGate != nil)
         }
     }
 
@@ -2918,13 +2903,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         let padded = state.draftListRows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
-        // The three lazy gathers above are needed only on the stock path.
-        if leading == 49_152, padded == 0 || padded == 64,
-            let result = low.listQMV?.apply(
-                hidden, entries: state.draftListRows?.entries, confidence: captureConfidence)
-        {
-            return result
-        }
         // Only cache immutable views. Each call projects the current hidden row.
         let bank =
             state.draftListPrefix
@@ -3262,7 +3240,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let residual = mtp.forwardResidual(
             hidden: targetHidden, nextTokenIds: tokens,
             embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
-            selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
+            selectOutputRow: width > 1 ? accepted : nil)
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             mtp.hyperConnectionMixer.mix(residual)
         }
