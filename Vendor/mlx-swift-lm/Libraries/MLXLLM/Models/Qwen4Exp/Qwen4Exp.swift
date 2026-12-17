@@ -5463,6 +5463,12 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         // check, which then covers it as well. Nothing runs with it off.
         preparePrefillDenseBanks()
         prepareGDNPrefillSeqSelfCheck()
+        // Prompt pieces of gunjoh001 (8b061e8e), compared and timed here.
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpPrefillMoE.preCheckRouter()
+            Qwen4ExpIndexQueryKernel.preCheck(eps: configuration.rmsNormEps)
+            Qwen4ExpGatheredQSA.preCheckPrefillTopK()
+        }
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         Qwen4ExpCopyPrefix.warmPairFill()
@@ -5530,6 +5536,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             return
         }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(attention.qNorm.weight.dtype)
+        if configuration.modelType.hasPrefix("qwen4_moe"), attention.kvHeads > 0 {
+            let gqa = attention.attentionHeads / attention.kvHeads
+            Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
+            Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -6527,7 +6538,7 @@ enum Qwen4ExpCopyPrefix {
 
     /// The pair lead's early layers start beside the paired round in flight,
     /// in their own command buffers on the same queue, instead of behind its
-    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but three). Their
+    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but two). Their
     /// inputs are the paired window's states of the lead layers, which the
     /// previous lead (or this round's own early layers) staged, so nothing but
     /// the order of submission puts them after the round. Late layers
@@ -6544,7 +6555,7 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 3) }
+        else { return max(0, pairLeadLayers - 2) }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()

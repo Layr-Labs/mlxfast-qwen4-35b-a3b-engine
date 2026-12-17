@@ -69,9 +69,204 @@ enum Qwen4ExpDecodePV {
         enabled && modelType.hasPrefix("qwen4_moe")
     }
 
+    /// `DARKBLOOM_QWEN4_QSA_PV_TUNE=1`: load-time QK/PV tile & partition tuning.
+    /// Off by default: spariev measured copied text 0.5 to 1 % slower with it (c4994b68).
+    static let tuneEnvironmentKey = "DARKBLOOM_QWEN4_QSA_PV_TUNE"
+    static let tuneEnabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[tuneEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
+    struct TunedConfig: Sendable {
+        let scoresDimChunk: Int
+        let valuePartitions: Int
+        let useTilePosValues: Bool
+    }
+
+    private struct TuneKey: Hashable {
+        let gqa: Int
+        let queryTokens: Int
+    }
+
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var tilePosKernels: [Int: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var tunedConfigs: [TuneKey: TunedConfig] = [:]
+
+    static func tunedConfig(gqa: Int, queryTokens: Int) -> TunedConfig? {
+        guard tuneEnabledInProcess else { return nil }
+        return kernelLock.withLock {
+            tunedConfigs[TuneKey(gqa: gqa, queryTokens: queryTokens)]
+        }
+    }
+
+    static func valuesTilePosKernel(gqa: Int) -> MLXFast.MLXFastKernel {
+        kernelLock.withLock {
+            if let cached = tilePosKernels[gqa] { return cached }
+            let kernel = MLXFast.metalKernel(
+                name: "qwen4_ordered_pv_pipelined_tilepos_gqa\(gqa)",
+                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+                outputNames: ["output"],
+                source: valuesTilePosSource(gqa: gqa),
+                header: qwen4SparseGQASteelHeader,
+                ensureRowContiguous: true)
+            tilePosKernels[gqa] = kernel
+            return kernel
+        }
+    }
+
+    /// Load-time uint16 bit-exact verification and per-width race for QSA
+    /// decode/verify QK (`DC = 32` <= 12.8 KB vs `DC = 64` 22.8 KB) and PV
+    /// (`OPARTS in [8, 16, 32]` with double-buffered per-tile `selected_pos`
+    /// <= 10.5 KB vs baseline 32-partition `valuesKernel`).
+    static func preCheck(gqa: Int, dtype: DType) {
+        guard tuneEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
+            dtype == .bfloat16, qwen4SparseGQAGroups.contains(gqa)
+        else { return }
+        let alreadyChecked = kernelLock.withLock {
+            tunedConfigs[TuneKey(gqa: gqa, queryTokens: 1)] != nil
+        }
+        guard !alreadyChecked else { return }
+
+        let heads = gqa * 2
+        let kL = 4096
+        let slotsPerQuery = Qwen4ExpCompactQSA.slotsPerQuery
+        let keyTiles = (slotsPerQuery + 63) / 64
+        let scoresKernelRef = scoresKernel(gqa: gqa)
+        let baseValuesKernel = valuesKernel(gqa: gqa)
+        let tilePosValues = valuesTilePosKernel(gqa: gqa)
+
+        for qL in 1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
+            let offset = MLXArray([Int32(kL - qL), Int32(kL)])
+            var probes: [(q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray)] = []
+            for p in 0 ..< 3 {
+                let seed = UInt64(0x5153_4100 + qL * 16 + p)
+                let q = (MLXRandom.normal([1, heads, qL, 256], key: MLXRandom.key(seed))
+                    * Float(0.3)).asType(dtype)
+                let k = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 1))
+                    * Float(0.3)).asType(dtype)
+                let v = (MLXRandom.normal([1, 2, qL * slotsPerQuery, 256], key: MLXRandom.key(seed + 2))
+                    * Float(0.3)).asType(dtype)
+                let maxBlocks = kL / 4
+                let sel = MLXRandom.randInt(
+                    0 ..< maxBlocks, [1, 1, qL, 512], key: MLXRandom.key(seed + 3)
+                ).asType(.int32)
+                probes.append((q, k, v, sel))
+            }
+
+            func runScores(_ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray), dc: Int)
+                -> MLXArray
+            {
+                scoresKernelRef(
+                    [p.q, p.k, p.sel, offset],
+                    template: [("T", dtype), ("BK", 64), ("DC", dc)],
+                    grid: (qL * 32, 2 * 2, keyTiles), threadGroup: (32, 2, 1),
+                    outputShapes: [[qL, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
+            }
+
+            func runValues(
+                _ p: (q: MLXArray, k: MLXArray, v: MLXArray, sel: MLXArray),
+                bank: MLXArray, partitions: Int, tilePos: Bool
+            ) -> MLXArray {
+                let kernel = tilePos ? tilePosValues : baseValuesKernel
+                return kernel(
+                    [p.q, p.v, p.sel, offset, bank],
+                    template: [("T", dtype), ("BK", 64), ("DC", 256 / partitions), ("OPARTS", partitions)],
+                    grid: (qL * 32, 2 * 2, partitions), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, heads, qL, 256]], outputDTypes: [dtype])[0]
+            }
+
+            let chosen: TunedConfig? = try? withError { fault -> TunedConfig? in
+                // 1. Verify QK DC=32 bit-exact vs DC=64, then race per qL.
+                var dc32Ok = true
+                for p in probes {
+                    let refS = runScores(p, dc: 64)
+                    let candS = runScores(p, dc: 32)
+                    let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
+                    try fault.check()
+                    try checkedEval(same)
+                    if !same.item(Bool.self) {
+                        dc32Ok = false
+                        break
+                    }
+                }
+                var bestDC = 64
+                if dc32Ok {
+                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "qsa decode qk dc=32 vs dc=64 qL=\(qL)", outputs: 1
+                    ) { alt, i in
+                        [runScores(probes[i], dc: alt ? 32 : 64)]
+                    }
+                    try fault.check()
+                    if wins { bestDC = 32 }
+                }
+
+                // 2. Verify tilePos values kernel across OPARTS = 32, 16, 8 bit-exact vs baseline 32.
+                let baseBanks = probes.map { runScores($0, dc: bestDC) }
+                try checkedEval(baseBanks)
+                var validOparts: [Int] = []
+                for op in [32, 16, 8] {
+                    var opOk = true
+                    for (idx, p) in probes.enumerated() {
+                        let refV = runValues(p, bank: baseBanks[idx], partitions: 32, tilePos: false)
+                        let candV = runValues(p, bank: baseBanks[idx], partitions: op, tilePos: true)
+                        let same = all(refV.view(dtype: .uint16) .== candV.view(dtype: .uint16))
+                        try fault.check()
+                        try checkedEval(same)
+                        if !same.item(Bool.self) {
+                            opOk = false
+                            break
+                        }
+                    }
+                    if opOk { validOparts.append(op) }
+                }
+
+                var bestOparts = 32
+                var useTilePos = false
+                if validOparts.contains(32) {
+                    let tilePos32Wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "qsa decode pv tilepos oparts=32 qL=\(qL)", outputs: 1
+                    ) { alt, i in
+                        [runValues(probes[i], bank: baseBanks[i], partitions: 32, tilePos: alt)]
+                    }
+                    try fault.check()
+                    if tilePos32Wins { useTilePos = true }
+                }
+                for op in validOparts where op != 32 {
+                    let curOparts = bestOparts
+                    let curTilePos = useTilePos
+                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "qsa decode pv oparts=\(op) qL=\(qL)", outputs: 1
+                    ) { alt, i in
+                        if alt {
+                            return [runValues(probes[i], bank: baseBanks[i], partitions: op, tilePos: true)]
+                        }
+                        return [runValues(
+                            probes[i], bank: baseBanks[i], partitions: curOparts, tilePos: curTilePos)]
+                    }
+                    try fault.check()
+                    if wins {
+                        bestOparts = op
+                        useTilePos = true
+                    }
+                }
+                return TunedConfig(
+                    scoresDimChunk: bestDC, valuePartitions: bestOparts, useTilePosValues: useTilePos)
+            }
+            if let chosen {
+                kernelLock.withLock {
+                    tunedConfigs[TuneKey(gqa: gqa, queryTokens: qL)] = chosen
+                }
+            }
+        }
+        let summary = (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).map { qL in
+            let cfg = tunedConfig(gqa: gqa, queryTokens: qL)
+            return "qL=\(qL):(qkDC=\(cfg?.scoresDimChunk ?? 64),op=\(cfg?.valuePartitions ?? 32),tp=\(cfg?.useTilePosValues ?? false))"
+        }.joined(separator: " ")
+        FileHandle.standardError.write(Data("[qwen4-qsa-pv-tune] gqa=\(gqa) \(summary)\n".utf8))
+    }
 
     static func scoresKernel(gqa: Int) -> MLXFast.MLXFastKernel {
         kernelLock.withLock {
@@ -446,6 +641,213 @@ enum Qwen4ExpDecodePV {
                         STEEL_PRAGMA_UNROLL
                         for (short e = 0; e < 2; ++e) {
                             if (selected_pos[topk_off + col_pos + e] < 0) {
+                                Stile.frag_at(0, j)[e] = neg_inf;
+                            }
+                        }
+                    }
+                }
+
+                float new_max[1];
+                float factor[1];
+                new_max[0] = max_score[0];
+                Stile.template row_reduce<QsaMaxOp>(new_max);
+                Stile.template row_bin_op<QsaExpSubOp>(new_max);
+                factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
+                max_score[0] = new_max[0];
+                float sum_score_tmp[1] = {0};
+                Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
+                sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
+                Otile.template row_bin_op<QsaMulOp>(factor);
+
+                STEEL_PRAGMA_UNROLL
+                for (short id = 0; id < TDC; ++id) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short ik = 0; ik < TK; ++ik) {
+                        const short kk = ik * kFragSize;
+                        const short dd = id * kFragSize;
+                        Vtile.template load<T, 1, 1, LDV, 1>(
+                            &KVs[buf][Vs_offset + kk * LDV + dd]);
+                        Frag::mma(
+                            Otile.frag_at(0, id),
+                            Stile.frag_at(0, ik),
+                            Vtile.frag_at(0, 0),
+                            Otile.frag_at(0, id));
+                    }
+                }
+            }
+
+            Otile.template row_bin_op<QsaDivOp>(sum_score);
+            const int o_ld = int(qL) * D;
+            device T* out = output
+                + size_t(query_head_base + tm + sm) * size_t(o_ld)
+                + size_t(q_pos) * size_t(D)
+                + size_t(tid.z) * size_t(O_CHUNKS * DC)
+                + size_t(sn);
+            const short rows_left = short(GQA - (tm + sm));
+            if (rows_left > 0) {
+                Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
+            }
+        """
+    }
+
+    /// Pipelined values kernel with double-buffered per-tile `selected_pos[2][BK]`
+    /// (512 B instead of 8,448 B), allowing `OPARTS = 8` (`DC = 32`, 10.5 KB) and
+    /// `OPARTS = 16` (`DC = 16`, 6.5 KB) under 16 KB threadgroup memory.
+    static func valuesTilePosSource(gqa: Int) -> String {
+        """
+            uint simd_lane_id = thread_index_in_simdgroup;
+            uint simd_group_id = simdgroup_index_in_threadgroup;
+            uint3 tid = threadgroup_position_in_grid;
+            uint qL = uint(queries_shape[2]);
+            uint kL = uint(q_offset[1]);
+            if (tid.x >= qL || tid.y >= 2u || tid.z >= uint(OPARTS)) {
+                return;
+            }
+
+            constexpr int GQA = \(gqa);
+            constexpr int H_PAD = 16;
+            constexpr int D = 256;
+            constexpr int WM = 2;
+            constexpr short kFragSize = 8;
+            constexpr short pad = 16 / sizeof(T);
+            constexpr short LDV = DC + pad;
+            constexpr int TQ = 1;
+            constexpr int TK = BK / kFragSize;
+            constexpr int TDC = DC / kFragSize;
+            constexpr int D_CHUNKS = D / DC;
+            constexpr int O_CHUNKS = D_CHUNKS / OPARTS;
+            static_assert(O_CHUNKS == 1, "pipelined PV covers one value chunk per partition");
+            constexpr int tgp_size = WM * 32;
+            constexpr int kCompressRatio = 4;
+            constexpr int kTail = 3;
+            constexpr int kTopk = 512;
+            constexpr int selected_tokens = kTopk * kCompressRatio + kTail;
+            constexpr int n_tiles = (selected_tokens + BK - 1) / BK;
+            constexpr int padded_tokens = n_tiles * BK;
+            constexpr int V_ELEMS = BK * (DC / 8);
+            constexpr int VPT = (V_ELEMS + tgp_size - 1) / tgp_size;
+
+            const int lane = int(simd_group_id * 32 + simd_lane_id);
+            const int q_pos = int(tid.x);
+            const int kv_head = int(tid.y);
+
+            threadgroup int selected_pos[2][BK];
+            threadgroup T KVs[2][BK * LDV];
+
+            using Frag = QsaBaseMMAFrag<float>;
+            QsaMMATile<float, TQ, TK> Stile;
+            QsaMMATile<float, TQ, TK> Snext;
+            QsaMMATile<float, 1, 1> Vtile;
+            QsaMMATile<float, TQ, O_CHUNKS * TDC> Otile;
+            Otile.clear();
+
+            const short2 simd_coord = Frag::get_coord(ushort(simd_lane_id));
+            const short sm = simd_coord.y;
+            const short sn = simd_coord.x;
+            const short tm = kFragSize * TQ * short(simd_group_id);
+            const short Vs_offset = sm * LDV + sn;
+
+            const float scale = (1.0f / 16.0f) * M_LOG2E_F;
+            float max_score[1];
+            float sum_score[1] = {0};
+            max_score[0] = Limits<float>::finite_min;
+
+            const int query_head_base = kv_head * GQA;
+            const device T* v_base = values + int64_t(kv_head) * values_strides[1];
+            const size_t topk_row = size_t(q_pos) * size_t(selected_strides[2]);
+            const int q_abs = int(q_offset[0]) + q_pos;
+            const int complete_blocks = (q_abs + 1) / kCompressRatio;
+            const int valid_blocks = complete_blocks < kTopk ? complete_blocks : kTopk;
+            const int dbase = int(tid.z) * DC;
+            const device float* score_row = score_bank
+                + ((size_t(q_pos) * 2 + size_t(kv_head)) * H_PAD + size_t(tm + sm))
+                    * size_t(padded_tokens)
+                + size_t(sn);
+
+            uint4 vnext[VPT];
+            for (int ktile = -1; ktile < n_tiles; ++ktile) {
+                const int buf = ktile & 1;
+                const int next_buf = (ktile + 1) & 1;
+                const int topk_off = ktile * BK;
+                if (ktile >= 0) {
+                    STEEL_PRAGMA_UNROLL
+                    for (int i = 0; i < VPT; ++i) {
+                        const int elem = lane + i * tgp_size;
+                        if (elem < V_ELEMS) {
+                            const int k = elem / (DC / 8);
+                            const int d8 = elem - k * (DC / 8);
+                            *((threadgroup uint4*)(KVs[buf] + k * LDV) + d8) = vnext[i];
+                        }
+                    }
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
+                        Stile.val_frags[i] = Snext.val_frags[i];
+                    }
+                }
+                if (ktile + 1 < n_tiles) {
+                    const int slot = topk_off + BK + lane;
+                    int k_pos = -1;
+                    if (slot < kTopk * kCompressRatio) {
+                        const int block_slot = slot / kCompressRatio;
+                        if (block_slot < valid_blocks) {
+                            const uint raw_block = uint(selected[topk_row + size_t(block_slot)]);
+                            const ulong candidate = ulong(raw_block) * 4ul
+                                + ulong(slot % kCompressRatio);
+                            if (candidate < ulong(kL) && candidate <= ulong(q_abs)) {
+                                k_pos = int(candidate);
+                            }
+                        }
+                    } else if (slot < selected_tokens) {
+                        const int candidate = complete_blocks * 4
+                            + (slot - kTopk * kCompressRatio);
+                        if (candidate < int(kL) && candidate <= q_abs) {
+                            k_pos = candidate;
+                        }
+                    }
+                    selected_pos[next_buf][lane] = k_pos;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (ktile + 1 < n_tiles) {
+                    const int next_off = topk_off + BK;
+                    STEEL_PRAGMA_UNROLL
+                    for (int i = 0; i < VPT; ++i) {
+                        const int elem = lane + i * tgp_size;
+                        uint4 word = uint4(0);
+                        if (elem < V_ELEMS) {
+                            const int k = elem / (DC / 8);
+                            const int d8 = elem - k * (DC / 8);
+                            if (selected_pos[next_buf][k] >= 0) {
+                                const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                                    + size_t(next_off + k);
+                                word = *((const device uint4*)(v_base
+                                    + physical_row * size_t(values_strides[2])
+                                    + dbase) + d8);
+                            }
+                        }
+                        vnext[i] = word;
+                    }
+                    const device float* src = score_row + size_t(next_off);
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < TK; ++j) {
+                        Frag::load(Snext.frag_at(0, j), src + j * kFragSize, padded_tokens, 1);
+                    }
+                }
+                if (ktile < 0) {
+                    continue;
+                }
+
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+                    Stile.elems()[i] *= scale;
+                }
+                {
+                    constexpr float neg_inf = float(-INFINITY);
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
+                        const short col_pos = sn + j * 8;
+                        STEEL_PRAGMA_UNROLL
+                        for (short e = 0; e < 2; ++e) {
+                            if (selected_pos[buf][col_pos + e] < 0) {
                                 Stile.frag_at(0, j)[e] = neg_inf;
                             }
                         }
