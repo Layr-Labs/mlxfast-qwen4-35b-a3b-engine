@@ -2292,14 +2292,14 @@ final class Qwen4ExpAttention: Module {
 
     /// The input projections of two four-row windows in one eight-row launch
     /// (`Qwen4ExpLocalTileFold`, checked at load), split by window plus joined.
-    func pairedProjections(_ first: MLXArray, _ second: MLXArray)
+    func pairedProjections(_ first: MLXArray, _ second: MLXArray, sums: MLXArray? = nil)
         -> (left: [MLXArray], right: [MLXArray], joined: [MLXArray])?
     {
         guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
             let key = indexer.denseKeyOnlyLinear(),
             let folded = Qwen4ExpLocalTileFold.project(
                 concatenated([first, second], axis: 1), [qProj, kProj, vProj, key], tile: true,
-                pair: (first, second)),
+                pair: (first, second), pairSums: sums),
             folded.count == 4
         else { return nil }
         let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
@@ -2694,10 +2694,11 @@ final class Qwen4ExpAttention: Module {
                 }
                 let aligned = Qwen4ExpIndexCapacity.alignPositionRanks(
                     stored: storedPos, rows: positions)
-                cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
-                    buffer: stored, offset: offset, rows: rawKeys)
-                cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
-                    buffer: aligned.stored, offset: offset, rows: aligned.rows)
+                let appended = Qwen4ExpIndexCapacity.appendInPlaceOrCopy(
+                    keysBuffer: stored, posBuffer: aligned.stored, offset: offset,
+                    keysRows: rawKeys, posRows: aligned.rows)
+                cache.qwen4IndexKeys = appended.keys
+                cache.qwen4IndexPositionIds = appended.positions
             } else if offset == 0 {
                 cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
                     buffer: nil, offset: 0, rows: rawKeys)
@@ -2996,14 +2997,14 @@ final class Qwen4ExpDecoderLayer: Module {
             attnHyperConnection.canInjectThenProject(branch: bb, hyper: bh, injection: bi)
         else { return nil }
         // Where checked at load, A's and B's norm and window projection run
-        // in one launch each (`Qwen4ExpHCWindow.Pair`).
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        // in one launch each (`Qwen4ExpHCWindow.Pair` / `Qwen4ExpHCPairFuse`).
+        let ((left, right), mixedSums) = Qwen4ExpHCWindow.pairingWithSums(hyper: bh, branch: bb, inject: bi) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
+        guard let projected = selfAttn.pairedProjections(left.1, right.1, sums: mixedSums) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
             PreparedInput(mixer: right, projection: nil),
@@ -3024,13 +3025,13 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        let ((left, right), mixedSums) = Qwen4ExpHCWindow.pairingWithSums(hyper: bh, branch: bb, inject: bi) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
+        guard let pair = gdn.pairedInputs(left.1, right.1, precomputedSums: mixedSums) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
             PreparedInput(mixer: right, projection: pair.1)
@@ -5641,11 +5642,13 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpRouterGEMV.prepareBF12(model.layers)
             CBv2ParallelArgMax.prepareGreedyWindows()
         }
         // Packed scales and biases of the routed banks: a no-op unless a switch is 1.
         if configuration.modelType.hasPrefix("qwen4_moe") {
             Qwen4ExpPackedScales.prepare(model.layers)
+            Qwen4ExpHCPairFuse.prepareAll(layers: model.layers, incumbentPair: hcWindow.preparedPair())
         }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpFusions.isEnabled,
             Qwen4ExpRowOwnedRouter.enabled(),
@@ -5697,6 +5700,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let gqa = attention.attentionHeads / attention.kvHeads
             Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
             Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
+            _ = Qwen4ExpIndexCapacity.preCheckInPlace()
         }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
@@ -6406,9 +6410,11 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         {
             staged.pickedHead = nil
             deferredMask.picked = (prePicked.tokens, prePicked.nonFinite)
+            Qwen4ExpMTPNextState.clearCachedTargetMixed()
             return (MLXArray.zeros([1, residual.dim(1), 1], dtype: .bfloat16), residual)
         }
         let mixed = model.hyperConnectionMixer.mix(residual)
+        Qwen4ExpMTPNextState.recordTargetMixed(residual: residual, mixed: mixed)
         // Only a greedy verify window offers this scope, and it reads nothing
         // of the logits but their first maximum and the non-finite flag.
         if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,

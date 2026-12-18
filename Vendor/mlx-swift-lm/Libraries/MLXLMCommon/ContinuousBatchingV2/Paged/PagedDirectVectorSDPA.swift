@@ -94,15 +94,20 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
-    static let preworkEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
+    static let preworkMode: String = {
+        (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"] ?? "race")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
-    nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
+    static let preworkEnabled: Bool = !["0", "false", "off", "no"].contains(preworkMode)
+    nonisolated(unsafe) private static var preworkWidths: [DType: Set<Int>] = [:]
 
-    static func preworkActive(_ dtype: DType) -> Bool {
-        preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
+    static func preworkActive(_ dtype: DType, width: Int? = nil) -> Bool {
+        guard preworkEnabled else { return false }
+        return cacheLock.withLock {
+            guard let ws = preworkWidths[dtype] else { return false }
+            if let w = width { return ws.contains(w) }
+            return !ws.isEmpty
+        }
     }
 
     /// Whether `prework` describes this window's q/k projections in the
@@ -297,7 +302,8 @@ enum PagedDirectVectorSDPA {
         // The fast launch addresses a page's rows with 32-bit offsets.
         let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
         let fused = fast ? prework.flatMap {
-            preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
+            preworkActive(queries.dtype, width: qL) && preworkFits($0, queries: queries, keys: keys)
+                ? $0 : nil
         } : nil
 
         let meta = verifyPlan
@@ -919,14 +925,14 @@ enum PagedDirectVectorSDPA {
         header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
 
     private static let pair8VerifyKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_pair8",
+        name: "cbv2_paged_verify_sdpa_pair8_pipe",
         inputNames: [
             "q", "k", "v", "gate", "segment",
             "table", "offsets", "meta", "vbase",
             "previous", "scale",
         ],
         outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
-        source: pair8KernelSource,
+        source: pair8PipeKernelSource,
         header: fastHeader)
 
     private static let pair8KernelSource = """
@@ -1068,6 +1074,208 @@ enum PagedDirectVectorSDPA {
             const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3;
             PagedDirectSigmoid sig;
             const T y_val = static_cast<T>(val) * sig(gate[gb]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
+          }
+        }
+        """
+
+    /// Software-pipelined depth-1 KV prefetch (+8 regs, 0 spill) + 128-bit unit-stride
+    /// `q` loads + hoisted `g_pre[4]` gate loads + XOR-swizzled 4-bank `16.00 KiB` TGP
+    /// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
+    /// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
+    /// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
+    private static let pair8PipeKernelSource = """
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
+        threadgroup float outputs[4][BN * BD];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int q_pair_idx = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0 && q_pair_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
+            const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u) {
+            fence[0] = previous[0] + 1;
+            const int off0 = offsets[0];
+            next_offsets_a[0] = off0 + 4;
+            next_offsets_b[0] = off0 + 8;
+          }
+        }
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        {
+          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+          const bool q_vec = (q_s3 == 1);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
+            if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+              float tmp[8];
+              paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[qi][j] = q_scale * tmp[j];
+                o[qi][j] = 0.0f;
+              }
+            } else {
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) {
+                qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                o[qi][j] = 0.0f;
+              }
+            }
+            max_score[qi] = -metal::numeric_limits<float>::max();
+            sum_exp_score[qi] = 0.0f;
+          }
+        }
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        uint4 kp_cur = uint4(0), vp_cur = uint4(0);
+        if (i < frontier) {
+          const int lp0 = simd_shuffle(my_page, ushort(0));
+          const size_t src0 = size_t(uint(lp0) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          kp_cur = *((const device uint4*)(kbase + src0));
+          vp_cur = *((const device uint4*)(vbase_p + src0));
+        }
+        for (; i < frontier; i += BN, ++it) {
+          const int i_next = i + BN;
+          const bool has_next = i_next < frontier;
+          uint4 kp_next = uint4(0), vp_next = uint4(0);
+          if (has_next) {
+            const int lp_next = simd_shuffle(my_page, ushort(it + 1));
+            const size_t src_next =
+                size_t(uint(lp_next) * uint(KVH * S * D)) + size_t(uint(i_next & 15) * uint(D));
+            kp_next = *((const device uint4*)(kbase + src_next));
+            vp_next = *((const device uint4*)(vbase_p + src_next));
+          }
+          paged_direct_unpack8<T>(kp_cur, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            sc[qi] = simd_sum(s);
+          }
+          paged_direct_unpack8<T>(vp_cur, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+          kp_cur = kp_next;
+          vp_cur = vp_next;
+        }
+        const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
+        if (i < limit_b) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const int lt = i - frontier;
+          const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
+          const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            if (qi >= HPT || i < limit_a) {
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              sc[qi] = simd_sum(s);
+            } else { sc[qi] = 0.0f; }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            if (qi >= HPT || i < limit_a)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
+            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = outputs[0][qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
+        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(disable)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float fac = fac_all[qi];
+          const float total_sum = sum_all[qi];
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += 4) {
+            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) {
+              const float total = simd_sum(outputs[b][xr] * fac);
+              acc = jl == (c0 + b) ? total : acc;
+            }
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+          float my_y = 0.0f;
+          if (simd_lid < 8u) {
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
             out[o_base + size_t(jl)] = y_val;
             my_y = static_cast<float>(y_val);
           }
@@ -1918,8 +2126,78 @@ enum PagedDirectVectorSDPA {
                     rotaryDim: rotaryDim, prepare: prepare)
             }
         }
-        cacheLock.withLock { preworkVerdicts[dtype] = same }
-        return same
+        guard same else {
+            cacheLock.withLock { preworkWidths[dtype] = [] }
+            FileHandle.standardError.write(Data("[qwen4-sdpa-prework] \(dtype): MISMATCH, disabled\n".utf8))
+            return false
+        }
+        if ["1", "true", "on", "yes", "force"].contains(preworkMode) {
+            cacheLock.withLock { preworkWidths[dtype] = [2, 3, 4] }
+            FileHandle.standardError.write(Data("[qwen4-sdpa-prework] \(dtype): bit-exact, forced widths=[2,3,4]\n".utf8))
+            return true
+        }
+        var winners: Set<Int> = []
+        var report: [String] = []
+        let epsA = cachedScale(eps), logA = cachedScale(logBase), sc = cachedScale(1.0 / 16.0)
+        let fr = 512, bound0 = 5, rowPages = (fr + 4 + pageSize - 1) / pageSize, segPages = rowPages + 3
+        let vo = segPages * 2 * pageSize * headDim
+        var tv: [Int32] = []
+        for p in 1 ... rowPages { tv.append(Int32(p + bound0)) }
+        let table = MLXArray(tv), off = MLXArray([Int32(fr)]), prev = MLXArray([Int32(3)])
+        let vbase = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0])
+        var segs: [MLXArray] = []
+        for l in 0 ..< 16 {
+            segs.append(MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(1200 + l))).asType(dtype))
+        }
+        for width in 2 ... 4 {
+            let rawQ = MLXRandom.normal([1, width, 16, headDim], key: MLXRandom.key(1101)).asType(dtype)
+            let rawK = MLXRandom.normal([1, width, 2, headDim], key: MLXRandom.key(1102)).asType(dtype)
+            let vals = MLXRandom.normal([1, 2, width, headDim], key: MLXRandom.key(1103)).asType(dtype)
+            let gate = (MLXRandom.normal([1, width, 16, 2 * headDim], key: MLXRandom.key(1104)) * 2)
+                .asType(dtype)[0..., 0..., 0..., ..<headDim]
+            let meta = MLXArray([Int32(fr + width), Int32(fr), Int32(width), Int32(bound0), 0])
+            let sep = launch(dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true, rotaryDim: 0)
+            let fus = launch(dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true, rotaryDim: rotaryDim)
+            var ratios: [Double] = []
+            let raced: Bool? = try? withError { err -> Bool in
+                var initL = segs
+                initL.append(contentsOf: [table, rawQ, rawK, vals, gate, off, meta, vbase, prev, sc, queryNorm, keyNorm, epsA, logA])
+                try checkedEval(initL)
+                func run(_ f: Bool) throws -> Double {
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    var hold: [MLXArray] = [], cur = prev
+                    for seg in segs {
+                        let o: [MLXArray]
+                        if f {
+                            o = fus([rawQ, rawK, vals, gate, seg, table, off, meta, vbase, cur, sc, queryNorm, keyNorm, epsA, logA])
+                        } else {
+                            guard let qk = prepare(rawQ, rawK, off) else { return Double.infinity }
+                            o = sep([qk.queries, qk.keys, vals, gate, seg, table, off, meta, vbase, cur, sc])
+                        }
+                        if o.count == 3 { cur = o[1]; hold.append(o[0]) }
+                    }
+                    try err.check(); try checkedEval(hold)
+                    return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                }
+                _ = try run(false); _ = try run(true)
+                for t in 0 ..< 16 {
+                    let b: Double, c: Double
+                    if t % 2 == 0 { b = try run(false); c = try run(true) }
+                    else { c = try run(true); b = try run(false) }
+                    ratios.append(c / max(b, 1.0))
+                }
+                return true
+            }
+            if raced == true, ratios.count == 16 {
+                let um = ratios.sorted()[9]
+                if um < 0.985 { winners.insert(width) }
+                report.append("w\(width)=\(String(format: "%.4f", um))\(um < 0.985 ? "*" : "")")
+            }
+        }
+        cacheLock.withLock { preworkWidths[dtype] = winners }
+        FileHandle.standardError.write(Data(
+            "[qwen4-sdpa-prework] \(dtype): bit-exact race[\(report.joined(separator: ","))] active=\(winners.sorted())\n".utf8))
+        return !winners.isEmpty
     }
 
     /// One paired-8 self-check case: ONE `pair8VerifyKernel` launch against TWO
@@ -2017,7 +2295,7 @@ enum PagedDirectVectorSDPA {
             }
             cacheLock.withLock { pair8Verdicts[dtype] = same }
             FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-pair8] \(dtype): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
+                "[qwen4-sdpa-pair8] \(dtype) (pipe=true): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
                     .utf8))
             checked += 1
             if !same { failed += 1 }

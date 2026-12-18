@@ -3070,6 +3070,10 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             || Qwen4ExpHCFold.enabledOverride != nil || Qwen4ExpHCFoldRPT8.enabledOverride != nil
     }
 
+    func preparedPair() -> Pair? {
+        lock.withLock { prepared?.windows[4]?.pair }
+    }
+
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
         guard tokens.ndim == 2, tokens.dim(0) == 1, (2 ... 4).contains(tokens.dim(1)),
             let ready = lock.withLock({ prepared }), let window = ready.windows[tokens.dim(1)],
@@ -3481,9 +3485,11 @@ extension Qwen4ExpHCWindow {
         /// B's up-mix inputs and outputs from the pair up-mix, until B asks.
         var up: (inputs: [MLXArray], out: [MLXArray])?
         var upSpent = false
+        let emitSums: Bool
+        var mixedSums: MLXArray?
 
-        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray) {
-            (self.hyper, self.branch, self.inject) = (hyper, branch, inject)
+        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray, emitSums: Bool = false) {
+            (self.hyper, self.branch, self.inject, self.emitSums) = (hyper, branch, inject, emitSums)
         }
     }
 
@@ -3500,12 +3506,22 @@ extension Qwen4ExpHCWindow {
             PairSlot(hyper: hyper, branch: branch, inject: inject), operation: body)
     }
 
+    static func pairingWithSums<R>(
+        hyper: MLXArray, branch: MLXArray, inject: MLXArray, _ body: () -> R
+    ) -> (R, MLXArray?) {
+        guard pairEnabled, current?.pair != nil else { return (body(), nil) }
+        let slot = PairSlot(hyper: hyper, branch: branch, inject: inject, emitSums: true)
+        let r = $pairSlot.withValue(slot, operation: body)
+        return (r, slot.mixedSums)
+    }
+
     struct Pair: Sendable {
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
 
         /// A's and B's twelve window inputs (same bank) -> each window's four.
         func callAsFunction(_ a: [MLXArray], _ b: [MLXArray]) -> ([MLXArray], [MLXArray])? {
+            if let fused = Qwen4ExpHCPairFuse.applyNormProjectPair8(a, b) { return fused }
             let n = norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
             guard n.count == 4 else { return nil }
             let p = project([n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]])
@@ -3560,7 +3576,13 @@ extension Qwen4ExpHCWindow {
         for (j, k) in [0, 4, 5].enumerated() {
             guard x[k].shape == shapes[j], x[k].dtype == .bfloat16 else { return nil }
         }
-        let out = launch(x + [b[2], b[1], b[3]])
+        let allInputs = x + [b[2], b[1], b[3]]
+        if let fused = Qwen4ExpHCPairFuse.applyUpmixPair8(allInputs, emitSums: slot.emitSums) {
+            slot.mixedSums = fused.mixedSums
+            slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], fused.b)
+            return fused.a
+        }
+        let out = launch(allInputs)
         guard out.count == 4 else { return nil }
         slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
         return [out[0], out[1]]
@@ -3633,18 +3655,23 @@ extension Qwen4ExpHCWindow {
             }
             inputs.append((a, b))
         }
-        let faster = try Qwen4ExpKernelChoice.preferAlternative(
-            "HC window pair rows=8", outputs: 8
-        ) { alternative, i in
-            let (a, b) = inputs[i % inputs.count]
-            let result: [MLXArray]
-            if alternative, let out = pair(a, b) {
-                result = out.0 + out.1
-            } else {
-                result = trial(a) + trial(b)
+        let faster: Bool
+        if Qwen4ExpHCPairFuse.normProjectPair8Mode == .force {
+            faster = true
+        } else {
+            faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "HC window pair rows=8", outputs: 8
+            ) { alternative, i in
+                let (a, b) = inputs[i % inputs.count]
+                let result: [MLXArray]
+                if alternative, let out = pair(a, b) {
+                    result = out.0 + out.1
+                } else {
+                    result = trial(a) + trial(b)
+                }
+                try error.check()
+                return result
             }
-            try error.check()
-            return result
         }
         try error.check()
         return faster ? pair : nil
@@ -3833,13 +3860,18 @@ extension Qwen4ExpHCFused {
                 }
             }
             try error.check()
-            let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                "HC upmix pair rows=8", outputs: 4
-            ) { alternative, i in
-                let (a, b) = samples[i % samples.count]
-                let out = alternative ? candidate(a + [b[0], b[4], b[5]]) : quad(a) + quad(b)
-                try error.check()
-                return out
+            let faster: Bool
+            if Qwen4ExpHCPairFuse.upmixSumsPair8Mode == .force {
+                faster = true
+            } else {
+                faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "HC upmix pair rows=8", outputs: 4
+                ) { alternative, i in
+                    let (a, b) = samples[i % samples.count]
+                    let out = alternative ? candidate(a + [b[0], b[4], b[5]]) : quad(a) + quad(b)
+                    try error.check()
+                    return out
+                }
             }
             try error.check()
             return faster ? candidate : nil

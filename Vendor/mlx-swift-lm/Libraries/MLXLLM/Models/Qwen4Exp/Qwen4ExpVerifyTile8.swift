@@ -74,15 +74,18 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         /// The same launch reading the two windows where they are.
         let split: MLXFast.MLXFastKernel.Launch?
         let parts: (MLXArray, MLXArray)?
+        let precomputedSums: MLXArray?
         var used = false
         init(
             _ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch,
-            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil
+            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil,
+            precomputedSums: MLXArray? = nil
         ) {
             self.input = input
             self.launch = launch
             self.split = split
             self.parts = parts
+            self.precomputedSums = precomputedSums
         }
 
         func apply(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
@@ -91,9 +94,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             else { return nil }
             let outputs: [MLXArray]
             let sums = Qwen4ExpVerifyTile8.window?.inputSums.flatMap { $0.joined === launch ? $0 : nil }
+            let ps: MLXArray? = (precomputedSums?.shape == [2048] && precomputedSums?.dtype == .float32) ? precomputedSums : nil
             if let split, let parts {
-                outputs = sums?.split(parts.0, parts.1, w, scales, biases)
+                outputs = sums?.split(parts.0, parts.1, w, scales, biases, precomputedSums: ps)
                     ?? split([parts.0, parts.1, w, scales, biases])
+            } else if let sums, let ps {
+                outputs = sums(x, precomputedSums: ps, w, scales, biases)
             } else {
                 outputs = sums.map { $0(x, w, scales, biases) } ?? launch([x, w, scales, biases])
             }
@@ -1048,9 +1054,13 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
 
         /// Rows `0 ..< 4` from `a`, the others from `b`; nil without split launches.
         func split(
-            _ a: MLXArray, _ b: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
+            _ a: MLXArray, _ b: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray,
+            precomputedSums: MLXArray? = nil
         ) -> [MLXArray]? {
             guard let sumsSplit, let mainSplit else { return nil }
+            if let precomputedSums {
+                return mainSplit([a, b, precomputedSums, w, scales, biases])
+            }
             let s = sumsSplit([a, b])
             guard s.count == 1 else { return [] }
             return mainSplit([a, b, s[0], w, scales, biases])
