@@ -49,6 +49,7 @@ enum Qwen4ExpPrefillMoERegFast {
     static func disable(_ reason: String) {
         verified = false
         packedVerified = false
+        Qwen4ExpPrefillMoEAhead.disable()
         log("off: \(reason)")
     }
 
@@ -68,6 +69,9 @@ enum Qwen4ExpPrefillMoERegFast {
     private static let gridX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GRID8") ? 8 : 32
     /// `DARKBLOOM_QWEN4_PFMOE_EARLY_X` (default on), read at first use.
     private static let earlyX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_EARLY_X")
+    /// Coalesced 128-bit `uint4` weight loads in `AffineTileLoader::fetch`.
+    /// Kill: `DARKBLOOM_QWEN4_PFMOE_REGFAST_VEC=0`.
+    private static let vecLoad = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGFAST_VEC")
 
     private static let kernel = makeKernel(earlyX: false)
     private static let packedKernel =
@@ -116,6 +120,35 @@ enum Qwen4ExpPrefillMoERegFast {
                 return nil
             }
             header = header.replacingOccurrences(of: old, with: new)
+        }
+        if vecLoad {
+            let scalarFetch = """
+                    const device uint32_t* p = src + kb * (kBK / 8);
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < kWords; i++) {
+                      raw[i] = p[i];
+                    }
+                """
+            let vecFetch = """
+                    if constexpr (kWords == 8) {
+                      const device uint4* p4 = (const device uint4*)(src + kb * (kBK / 8));
+                      const uint4 r0 = p4[0];
+                      const uint4 r1 = p4[1];
+                      raw[0] = r0.x; raw[1] = r0.y; raw[2] = r0.z; raw[3] = r0.w;
+                      raw[4] = r1.x; raw[5] = r1.y; raw[6] = r1.z; raw[7] = r1.w;
+                    } else {
+                      const device uint32_t* p = src + kb * (kBK / 8);
+                      STEEL_PRAGMA_UNROLL
+                      for (short i = 0; i < kWords; i++) {
+                        raw[i] = p[i];
+                      }
+                    }
+                """
+            if header.components(separatedBy: scalarFetch).count == 2 {
+                header = header.replacingOccurrences(of: scalarFetch, with: vecFetch)
+            } else {
+                log("vecLoad: fetch pattern not found once: kept scalar")
+            }
         }
         // Optional third change: a tile's 16-row fragment count picks one of
         // two K loops up front instead of being tested inside every step. The
@@ -321,6 +354,14 @@ enum Qwen4ExpPrefillMoERegFast {
                 outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]],
                 outputDTypes: [x.dtype])[0]
         }
+        // Persistent-accumulator look-ahead (`Qwen4ExpPrefillMoEAhead`, raced at load).
+        if major == nil, packed == nil,
+            let y = Qwen4ExpPrefillMoEAhead.launch(
+                x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
+                biases: biases, gateUp: swiGLU)
+        {
+            return y
+        }
         // An opt-in form (`Qwen4ExpPromptExpertForms`) of the dense path only: where the packed
         // scales above apply, they win. The load-time runs name an order (`major`) and skip it.
         if major == nil, packed == nil,
@@ -432,6 +473,8 @@ enum Qwen4ExpPrefillMoERegFast {
         var tileMajorOK = true
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
         Qwen4ExpPromptExpertForms.begin()
+        Qwen4ExpPrefillMoEAhead.begin()
+        var aheadProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -512,6 +555,15 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPromptExpertForms.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
+                        Qwen4ExpPrefillMoEAhead.compare(
+                            want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
+                            gateUp: gateUp)
+                        if name == "random" {
+                            aheadProbes.append(
+                                .init(
+                                    gateUp: gateUp, x: x, sorted: s32,
+                                    rowMap: gateUp ? s32.rowMap : nil, bank: bank))
+                        }
                     }
                 }
                 return true
@@ -519,6 +571,7 @@ enum Qwen4ExpPrefillMoERegFast {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
         Qwen4ExpPromptExpertForms.finish(ok)
+        Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
         log(

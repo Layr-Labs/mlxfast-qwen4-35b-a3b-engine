@@ -40,8 +40,10 @@ enum Qwen4ExpKernelChoice {
     private static let calibrated: [String: Bool] = [
         "8-bit verify K=2048 N=12352 rows=2": false,
         "8-bit verify K=2048 N=12352 rows=2 shuffle vs stock": false,
+        "8-bit verify K=2048 N=12352 rows=2 vec_r2": true,
         "8-bit verify K=2048 N=12352 rows=3": false,
         "8-bit verify K=2048 N=12352 rows=3 shuffle vs stock": false,
+        "8-bit verify K=2048 N=12352 rows=3 vec_r2": true,
         "8-bit verify K=2048 N=12352 rows=4": false,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs stock": true,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs W8": true,
@@ -152,10 +154,10 @@ enum Qwen4ExpKernelChoice {
         "expert tail balanced4 vs parallelR2 rows=4": false,
         // One launch for both windows' routers; its bits are still compared.
         "pair router two inputs": true,
-        // The joint mixers of a pair: 2 and 4 of 21 loads on an M5 Max picked
-        // them by chance; their median time was above the separate launches'.
-        "HC window pair rows=8": false,
-        "HC upmix pair rows=8": false,
+        // Fixed weight-reusing 8-row paired HC mixers (16 KiB TGP, 513-TG upmix);
+        // bit-checked at load. Kill: DARKBLOOM_QWEN4_HC_PAIR_FIXED=0.
+        "HC window pair rows=8": true,
+        "HC upmix pair rows=8": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.

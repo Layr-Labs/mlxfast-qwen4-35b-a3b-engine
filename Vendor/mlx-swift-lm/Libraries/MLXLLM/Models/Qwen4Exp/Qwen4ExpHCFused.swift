@@ -3262,97 +3262,147 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
     }
 }
 
-// Both copied windows' `attn_hc` norm and window projection in one launch
-// each (`Qwen4ExpHCWindow.Pair`). Tokens 0-3 are window A's, 4-7 window B's,
-// read from and written to each window's own arrays: no concatenation.
-// `hc_window_project` with each token's x and outputs picked by window; the
-// per-output arithmetic and K order are `hc_window_project`'s.
+// Both copied windows' `attn_hc` / `mlp_hc` norm and window projection in one
+// launch each (`Qwen4ExpHCWindow.Pair`). Tokens 0-3 are window A's, 4-7 window
+// B's, read from and written to each window's own arrays: no concatenation.
+// Uses 8 SIMD groups (256 threads/TG), R=2 down rows (132 TGs total), 1x weight
+// read across all 8 tokens (both down and inject), per-pass hoisted reads
+// (`Qwen4ExpHCWindowHoist`), and 4 left-to-right K passes fitting in exactly
+// 16,384 B (16 KiB) TGP for >=2 TG/core occupancy on M5 Max (down from 31.7 KiB).
+// Every output preserves `hc_window_project`'s exact left-to-right K sum order.
 private let windowPairProjectionHeader = """
 
     using namespace metal;
-    template <typename T, int W, int N, int R>
+    template <typename T, int N, int R>
+    inline void hc_pair_load(
+        const device uint* w, const device T* scales, const device T* biases,
+        uint row0, uint col, thread uchar4 (&q)[R][N / 4], thread float (&s)[R], thread float (&b)[R]) {
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < R; ++r) {
+            const uint pos = (row0 + uint(r)) * 8192u + col;
+            if (N == 8) {
+                const uint2 pw = uint2(*(const device packed_uint2*)(w + pos / 4u));
+                q[r][0] = as_type<uchar4>(pw.x);
+                q[r][1] = as_type<uchar4>(pw.y);
+            } else {
+                q[r][0] = as_type<uchar4>(w[pos / 4u]);
+            }
+            s[r] = float(scales[pos / 64u]);
+            b[r] = float(biases[pos / 64u]);
+        }
+    }
+    template <typename T, int N, int R, bool HOIST>
     inline void hc_window_project_pair(
         const device T* x, const device T* x2, const device uint* w,
         const device T* scales, const device T* biases, device T* combined,
         device T* combined2, device T* act, device T* act2,
         threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int PASSES = 4;
         constexpr int blocks = 8192 / (32 * N);
-        constexpr int step = blocks / 16;
-        constexpr int pitch = blocks - step + 1;
-        static_assert(W >= 2 && W <= 8 && W * R * pitch <= 8 * 31, "HC pair staging");
-        static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
-        float lead[W * R] = {};
-        for (int u = 0; u < step; ++u) {
-            const uint b = sg * step + u;
-            const uint col = (b * 32 + lane) * N;
-            uchar4 q[R][N / 4];
-            float s[R], bias[R];
-            for (int r = 0; r < R; ++r) {
-                const uint p = (row0 + r) * 8192 + col;
-                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
-                s[r] = float(scales[p / 64]);
-                bias[r] = float(biases[p / 64]);
+        constexpr int PBLOCKS = blocks / PASSES;
+        constexpr int STEP = PBLOCKS / 8;
+        constexpr int OUTS = 8 * R;
+        constexpr int OWN = OUTS / 8;
+        static_assert(OUTS * PBLOCKS == 128, "HC pair 16 KiB staging");
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        float acc[OWN];
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int p = 0; p < PASSES; ++p) {
+            if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uchar4 qa[HOIST ? STEP : 1][R][N / 4];
+            float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
+            if (HOIST) {
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < STEP; ++u) {
+                    const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
+                                          qa[u], sa[u], ba[u]);
+                }
             }
             _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < W; ++t) {
-                const device T* xt = t < 4 ? x + t * 8192 : x2 + (t - 4) * 8192;
-                const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
-                float4 xv[N / 4];
-                float sum = 0.0f;
-                for (int j = 0; j < N / 4; ++j) {
-                    xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
-                    for (int k = 0; k < 4; ++k) sum += xv[j][k];
-                }
-                for (int r = 0; r < R; ++r) {
-                    float dot = 0.0f;
-                    for (int j = 0; j < N / 4; ++j) {
-                        for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+            for (int u = 0; u < STEP; ++u) {
+                const uint local_b = sg * uint(STEP) + uint(u);
+                const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+                uchar4 q[R][N / 4];
+                float s[R], bias[R];
+                if (HOIST) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                        s[r] = sa[u][r];
+                        bias[r] = ba[u][r];
                     }
-                    const float value = s[r] * dot + sum * bias[r];
-                    const int output = t * R + r;
-                    if (sg == 0) lead[output] += value;
-                    else partial[(output * pitch + b - step + 1) * 32 + lane] = value;
+                } else {
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < 8; ++t) {
+                    const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                    const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < N / 4; ++j) {
+                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < N / 4; ++j) {
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                        }
+                        const float value = s[r] * dot + sum * bias[r];
+                        partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int o = 0; o < OWN; ++o) {
+                const uint out_idx = uint(o * 8) + sg;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < PBLOCKS; ++i) {
+                    acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
                 }
             }
         }
-        if (sg == 0) {
-            for (int i = 0; i < W * R; ++i) partial[i * pitch * 32 + lane] = lead[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= uint(W * R)) return;
-        float acc = partial[sg * pitch * 32 + lane];
-        for (int i = 1; i < pitch; ++i) acc += partial[(sg * pitch + i) * 32 + lane];
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            const uint token = sg / R;
-            const uint row = row0 + sg % R;
-            const T value = T(acc);
-            device T* c = token < 4 ? combined : combined2;
-            device T* o = token < 4 ? act : act2;
-            const uint tk = token % 4;
-            c[tk * 260 + (N == 8 ? 0 : 256) + row] = value;
-            if (N == 8) o[tk * 256 + row] = hca_activate(value);
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) {
+            const float reduced = simd_sum(acc[o]);
+            if (lane == 0u) {
+                const uint out_idx = uint(o * 8) + sg;
+                const uint token = out_idx / uint(R);
+                const uint row = row0 + out_idx % uint(R);
+                const T value = T(reduced);
+                device T* c = token < 4u ? combined : combined2;
+                device T* act_p = token < 4u ? act : act2;
+                const uint tk = token & 3u;
+                c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
+                if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+            }
         }
     }
     """
 
-// 4 inject threadgroups (window A's four tokens, then B's: one 4-token pass
-// each, as in the 4-row launch) and 256 down threadgroups of one row and
-// eight tokens. Staging 8 x 31 x 32 floats = 31,744 B.
+// 4 inject threadgroups (all 8 tokens, 1x weight read) and 128 down
+// threadgroups (R=2 rows, all 8 tokens, 1x weight read). 8 SGs (256 threads),
+// staging 16 x 8 x 32 floats = 16,384 B (16 KiB exact).
 private let windowPairProjectionSource = """
     const uint tg = threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    threadgroup float partial[8 * 31 * 32];
-    if (tg < 4) {
-        hc_window_project_pair<T, 4, 4, 1>(x, x, inject_w, inject_s, inject_b,
-            combined, combined, act, act, partial, tg, sg, lane);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        hc_window_project_pair<T, 4, 4, 1>(x2, x2, inject_w, inject_s, inject_b,
-            combined2, combined2, act2, act2, partial, tg, sg, lane);
+    threadgroup float partial[16 * 8 * 32];
+    if (tg < 4u) {
+        hc_window_project_pair<T, 4, 1, HOIST>(x, x2, inject_w, inject_s, inject_b,
+            combined, combined2, act, act2, partial, tg, sg, lane);
     } else {
-        hc_window_project_pair<T, 8, 8, 1>(x, x2, down_w, down_s, down_b,
-            combined, combined2, act, act2, partial, tg - 4, sg, lane);
+        hc_window_project_pair<T, 8, 2, HOIST>(x, x2, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
     }
     """
 
@@ -3387,6 +3437,14 @@ extension Qwen4ExpHCWindow {
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC=0`.
     static let pairEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Kill for the weight-reusing 16 KiB paired HC kernels:
+    /// `DARKBLOOM_QWEN4_HC_PAIR_FIXED=0` keeps separate 4+4 launches.
+    static let pairFixedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PAIR_FIXED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
@@ -3532,7 +3590,7 @@ extension Qwen4ExpHCWindow {
     static func choosePair(
         _ trial: Window, _ samples: [[MLXArray]], _ error: ErrorBox
     ) throws -> Pair? {
-        guard pairEnabled, trial.tokens == 4, let normKernel = pairNormKernel,
+        guard pairEnabled, pairFixedEnabled, trial.tokens == 4, let normKernel = pairNormKernel,
             !samples.isEmpty
         else { return nil }
         let x = [1, 4, 8192]
@@ -3543,8 +3601,8 @@ extension Qwen4ExpHCWindow {
                 grid: (512, 4, 8), threadGroup: (512, 1, 1),
                 outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
             project: pairProjectKernel.prepare(
-                template: [("T", DType.bfloat16)],
-                grid: (512, 260, 1), threadGroup: (512, 1, 1),
+                template: [("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled)],
+                grid: (256, 132, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
         try error.check()
@@ -3593,12 +3651,11 @@ extension Qwen4ExpHCWindow {
     }
 }
 
-// Both copied windows' up-mix in one launch: the width-4 quad up-mix source
-// (`quadUpmixKernel`'s exact text) over 2 x 513 threadgroups. Threadgroups
-// 0-512 are window A's, 513-1025 window B's (same up bank); each reads and
-// writes only its window's combined, normed, act, mixed and injection, and
-// runs the stock threadgroup `tg % 513` unchanged: the same registers, no
-// threadgroup memory, the same per-thread arithmetic.
+// Both copied windows' up-mix in one launch with true 8-row weight reuse:
+// 513 threadgroups (half the old 1026-TG grid), loading `lo[4], hi[4],
+// scale[4], bias[4]` (2.23 MB) ONCE per column SIMD group, then computing
+// Window A (t=0..3) and Window B (t=4..7) in two rolled passes sharing `v[16]`
+// via `qwen4_lane_sum<16>` (0 B TGP, 0 B spill, identical per-element order).
 extension Qwen4ExpHCFused {
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC_UPMIX=0`.
     static let pairUpmixEnabled: Bool = {
@@ -3613,48 +3670,106 @@ extension Qwen4ExpHCFused {
         launchCacheLock.withLock { pairUpmix8 }
     }
 
-    /// `source` with every per-window buffer picked by threadgroup; nil if
-    /// the stock text changed shape.
-    static func pairUpmixSource(_ source: String) -> String? {
-        let head = "const uint tg = threadgroup_position_in_grid.y;"
-        var swaps = [
-            ("combined[", "combined_p["), ("normed[", "normed_p["), ("mixed[", "mixed_p["),
-            ("injection[", "injection_p["),
-        ]
-        swaps.append(source.contains("act + ") ? ("act + ", "act_p + ") : ("act[", "act_p["))
-        guard source.components(separatedBy: head).count == 2,
-            swaps.allSatisfy({ source.contains($0.0) }),
-            !source.contains("_p["), !source.contains("act_p")
-        else { return nil }
-        var text = source
-        for (from, to) in swaps { text = text.replacingOccurrences(of: from, with: to) }
-        return text.replacingOccurrences(
-            of: head,
-            with: """
-                const uint tg_pair = threadgroup_position_in_grid.y;
-                    const bool second = tg_pair >= 513;
-                    const uint tg = second ? tg_pair - 513 : tg_pair;
-                    const auto combined_p = second ? combined2 : combined;
-                    const auto normed_p = second ? normed2 : normed;
-                    const auto act_p = second ? act2 : act;
-                    const auto mixed_p = second ? mixed2 : mixed;
-                    const auto injection_p = second ? injection2 : injection;
-                """)
-    }
+    private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
+        ? "const T up = T(qwen4_lane_sum<16>(v, lane));"
+        : """
+          T up = T(0);
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 16; ++i) {
+              const T r = T(simd_sum(v[i]));
+              up = lane == uint(i) ? r : up;
+          }
+          """
 
-    private static let pairUpmixKernel: MLXFast.MLXFastKernel? = pairUpmixSource(
-        readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource
-    ).map {
-        MLXFast.metalKernel(
-            name: "qwen4_hc_upmix_act_quad_pair8" + (readsFirstUpmix ? "_rf" : ""),
-            inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2",
-                "normed2", "act2"],
-            outputNames: ["mixed", "injection", "mixed2", "injection2"],
-            source: $0,
-            header: readsFirstUpmix && laneSummedQuad != nil
-                ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
-            ensureRowContiguous: true)
-    }
+    private static let pairUpmixReuseSource = """
+        const uint tg = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tg == 512u) {
+            if (sg == 0u) {
+                const bool second = lane >= 16u;
+                const uint l = second ? lane - 16u : lane;
+                const device T* c_p = second ? combined2 : combined;
+                device T* inj_p = second ? injection2 : injection;
+                T raw = c_p[(l / 4u) * 260u + 256u + (l % 4u)];
+                T scaled = raw / T(4.0f);
+                T gate = hcu_sigmoid(scaled);
+                inj_p[l] = T(2.0f) * gate;
+            }
+            return;
+        }
+        const uint column = tg * 4u + sg;
+        const uint lt = (lane / 4u) % 4u;
+        const uint ls = lane % 4u;
+        uchar4 lo[4], hi[4];
+        float scale[4], bias[4];
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            const uint row = column + uint(s) * 2048u;
+            const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+            lo[s] = as_type<uchar4>(words.x);
+            hi[s] = as_type<uchar4>(words.y);
+            scale[s] = float(scales[row * 4u + lane / 8u]);
+            bias[s] = float(biases[row * 4u + lane / 8u]);
+        }
+        T stream_a = T(0), stream_b = T(0);
+        if (lane < 16u) {
+            const uint soff = lt * 8192u + column + ls * 2048u;
+            stream_a = normed[soff];
+            stream_b = normed2[soff];
+        }
+        #pragma clang loop unroll(disable)
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            const device T* act_p = half_idx == 0 ? act : act2;
+            device T* mixed_p = half_idx == 0 ? mixed : mixed2;
+            const T stream_v = half_idx == 0 ? stream_a : stream_b;
+            float v[16];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 4; ++t) {
+                const device packed_ushort4* a =
+                    (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
+                const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+                const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+                float xv[8];
+                float sum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 4; ++s) {
+                    float accum = 0.0f;
+                    for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
+                    for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+                    v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+                }
+            }
+            \(pairUpmixReduce)
+            const T gate = hcu_sigmoid(up);
+            const T product = gate * stream_v;
+            const T lifted = product + T(0);
+            const float l1 = quad_broadcast(float(lifted), ushort(1));
+            const float l2 = quad_broadcast(float(lifted), ushort(2));
+            const float l3 = quad_broadcast(float(lifted), ushort(3));
+            if (ls == 0u && lane < 16u) {
+                T total = lifted;
+                total = T(l1) + total;
+                total = T(l2) + total;
+                total = T(l3) + total;
+                mixed_p[lt * 2048u + column] = total * T(0.25f);
+            }
+        }
+        """
+
+    private static let pairUpmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_pair8_reuse",
+        inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2",
+            "normed2", "act2"],
+        outputNames: ["mixed", "injection", "mixed2", "injection2"],
+        source: pairUpmixReuseSource,
+        header: Qwen4ExpLaneSums.on("quad")
+            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
+        ensureRowContiguous: true)
 
     /// After `preCheckQuadUpmix`. The pair launch beside two width-4 quad
     /// launches on each real up bank (A and B: fresh inputs on the same
@@ -3668,14 +3783,14 @@ extension Qwen4ExpHCFused {
             FileHandle.standardError.write(
                 Data("[qwen4-hc-pair] upmix pair8 \(chosen != nil ? "on" : "off")\n".utf8))
         }
-        guard Qwen4ExpHCWindow.pairEnabled, pairUpmixEnabled,
+        guard Qwen4ExpHCWindow.pairEnabled, Qwen4ExpHCWindow.pairFixedEnabled, pairUpmixEnabled,
             Device.defaultDevice().deviceType == .gpu, !mixers.isEmpty,
-            let quad = quadUpmixLaunch(tokens: 4), let kernel = pairUpmixKernel
+            let quad = quadUpmixLaunch(tokens: 4)
         else { return }
         let selected = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
-            let candidate = kernel.prepare(
-                template: [("T", DType.bfloat16), ("TOKENS", 4)],
-                grid: (32, 4 * 1026, 1), threadGroup: (32, 4, 1),
+            let candidate = pairUpmixKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
                 outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4]],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
             try error.check()

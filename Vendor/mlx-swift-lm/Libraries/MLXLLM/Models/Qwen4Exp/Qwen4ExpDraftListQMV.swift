@@ -7,15 +7,43 @@ import MLX
 import MLXLMCommon
 
 /// Single-row projections from the assistant's existing immutable Q4 bank.
-/// Keep the two BF16 arrays consumed by DraftListPick in their original order.
+/// Supports fused single-pass QMV + argmax/online-softmax
+/// (`DARKBLOOM_QWEN4_DRAFT_LIST_FUSED=0` disables) raced against the unfused
+/// DraftListQMV + DraftListPick path at load.
 struct Qwen4ExpDraftListQMV {
     typealias Low = Qwen4ExpInlineMTPAssistant.DraftHeadRows
     private typealias Projection = (prefix: MLXArray, tail: MLXArray?)
     private typealias Pick = (token: MLXArray, confidence: MLXArray?)
 
+    static let fusedEnabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+        "DARKBLOOM_QWEN4_DRAFT_LIST_FUSED")
+
     private struct Mode: Hashable {
         let tail: Bool
         let confidence: Bool
+    }
+
+    private struct FusedPlan {
+        let partial: MLXFast.MLXFastKernel.Launch
+        let finish: MLXFast.MLXFastKernel.Launch
+        let confidence: Bool
+
+        func run(
+            _ x: MLXArray, bank: Bank, prefixWeight: MLXArray, factors: MLXArray, entries: MLXArray?
+        ) -> Pick? {
+            let partialOut = try? withError {
+                if let entries {
+                    return partial([x, bank.weight, factors, bank.scales, bank.biases, entries])
+                }
+                return partial([x, prefixWeight, factors])
+            }
+            guard let partialOut, partialOut.count == (confidence ? 3 : 2) else { return nil }
+            var finishInputs = partialOut
+            if let entries { finishInputs.append(entries) }
+            let out = try? withError { finish(finishInputs) }
+            guard let out, out.count == (confidence ? 2 : 1) else { return nil }
+            return (out[0], confidence ? out[1] : nil)
+        }
     }
 
     private let stream: StreamOrDevice
@@ -23,17 +51,22 @@ struct Qwen4ExpDraftListQMV {
     private let prefixWeight: MLXArray
     private let factors: MLXArray
     private var launches = [Mode: MLXFast.MLXFastKernel.Launch]()
+    private var fusedPlans = [Mode: FusedPlan]()
 
     func apply(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
         -> (token: MLXArray, confidence: MLXArray?)?
     {
         let mode = Mode(tail: entries != nil, confidence: confidence)
-        guard let launch = launches[mode], stream == .default,
+        guard stream == .default,
             Device.defaultDevice().deviceType == .gpu,
             x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
-            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
-            let p = project(launch, x, entries)
+            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65])
         else { return nil }
+        if let fused = fusedPlans[mode] {
+            return fused.run(
+                x, bank: bank, prefixWeight: prefixWeight, factors: factors, entries: entries)
+        }
+        guard let launch = launches[mode], let p = project(launch, x, entries) else { return nil }
         return Qwen4ExpDraftListPick.apply(
             p.prefix, tail: p.tail, entries: entries, confidence: confidence)
     }
@@ -187,8 +220,80 @@ struct Qwen4ExpDraftListQMV {
                         if won { plan.launches[mode] = staged }
                     }
                 }
+
+                if fusedEnabled {
+                    var edgeProbes = probes
+                    edgeProbes.append(
+                        Probe(
+                            x: MLXArray.zeros([1, 1, 2048], dtype: .bfloat16),
+                            bank: bank, count: listed ? 11 : 0))
+                    var nanVals = [Float](repeating: 0, count: 2048)
+                    nanVals[0] = .nan
+                    edgeProbes.append(
+                        Probe(
+                            x: MLXArray(nanVals, [1, 1, 2048]).asType(.bfloat16),
+                            bank: bank, count: listed ? 1 : 0))
+                    try error.check()
+                    let edgeStocks = edgeProbes.map { $0.stock(prefix) }
+                    try error.check()
+                    for confidence in [false, true] where !confidence || confidenceGate {
+                        guard
+                            let cand = try? withError({ probeErr -> FusedPlan? in
+                                let built = makeFusedPlan(
+                                    listed: listed, confidence: confidence, maxRow: low.rows - 1)
+                                try probeErr.check()
+                                for (probe, stock) in zip(edgeProbes, edgeStocks) {
+                                    guard
+                                        let alt = built.run(
+                                            probe.x, bank: bank, prefixWeight: prefix.weight,
+                                            factors: pairs, entries: probe.entries),
+                                        try probe.checkFused(stock, alt: alt, confidence: confidence)
+                                    else { return nil }
+                                }
+                                return built
+                            })
+                        else {
+                            FileHandle.standardError.write(
+                                Data(
+                                    "[qwen4-draft-list-fused] self-check failed tail=\(listed) confidence=\(confidence), keeping incumbent\n"
+                                        .utf8))
+                            continue
+                        }
+                        let mode = Mode(tail: listed, confidence: confidence)
+                        let incumbent = plan.launches[mode]
+                        var trialPlan = plan
+                        trialPlan.fusedPlans[mode] = cand
+                        let label = "draft Q4 fused tail=\(listed) confidence=\(confidence) vs "
+                            + (incumbent != nil ? "custom" : "stock")
+                        let won = try Qwen4ExpKernelChoice.preferAlternative(
+                            label, outputs: confidence ? 2 : 1
+                        ) { alternative, i in
+                            let probe = probes[i]
+                            let pick: Pick?
+                            if alternative {
+                                pick = trialPlan.apply(
+                                    probe.x, entries: probe.entries, confidence: confidence)
+                                try error.check()
+                            } else if incumbent != nil {
+                                pick = plan.apply(
+                                    probe.x, entries: probe.entries, confidence: confidence)
+                                try error.check()
+                            } else {
+                                let p = probe.stock(prefix)
+                                try error.check()
+                                pick = Qwen4ExpDraftListPick.apply(
+                                    p.prefix, tail: p.tail, entries: probe.entries,
+                                    confidence: confidence)
+                            }
+                            guard let pick else { return [] }
+                            return [pick.token] + [pick.confidence].compactMap { $0 }
+                        }
+                        try error.check()
+                        if won { plan.fusedPlans[mode] = cand }
+                    }
+                }
             }
-            return plan.launches.isEmpty ? nil : plan
+            return (plan.launches.isEmpty && plan.fusedPlans.isEmpty) ? nil : plan
         }
     }
 
@@ -233,6 +338,30 @@ struct Qwen4ExpDraftListQMV {
             (prefix.project(x), tail?.project(x))
         }
 
+        func checkFused(_ stock: Projection, alt: Pick, confidence: Bool) throws -> Bool {
+            guard
+                let ref = Qwen4ExpDraftListPick.apply(
+                    stock.prefix, tail: stock.tail, entries: entries, confidence: confidence)
+            else { return false }
+            let toEval = [ref.token, alt.token] + [ref.confidence, alt.confidence].compactMap { $0 }
+            try checkedEval(toEval)
+            guard ref.token.item(Int32.self) == alt.token.item(Int32.self) else { return false }
+            if confidence {
+                guard let refP = ref.confidence?.item(Float.self),
+                    let altP = alt.confidence?.item(Float.self)
+                else { return false }
+                if refP.isNaN || altP.isNaN {
+                    guard refP.isNaN && altP.isNaN else { return false }
+                } else {
+                    let tol = max(Float(1e-8), 1e-5 * max(abs(refP), abs(altP)))
+                    guard refP.isFinite && altP.isFinite && abs(refP - altP) <= tol else {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
         func check(_ a: Projection, _ b: Projection) throws -> Bool {
             let lhs = [a.prefix] + [a.tail].compactMap { $0 }
             let rhs = [b.prefix] + [b.tail].compactMap { $0 }
@@ -260,6 +389,220 @@ struct Qwen4ExpDraftListQMV {
             }
             return true
         }
+    }
+
+    private static func makeFusedPlan(
+        listed: Bool, confidence: Bool, maxRow: Int
+    ) -> FusedPlan {
+        let prefixRows = 49_152
+        let tiles = 8
+        let parts = prefixRows / (tiles * 32) + (listed ? 1 : 0)
+        let magic = Qwen4ExpMagicDecodeExt.draftList
+        let body = Qwen4ExpMagicDecodeExt.draftListText(
+            fusedPartialSource(listed: listed, confidence: confidence), on: magic)
+        let sfx = (listed ? "_tail" : "") + (confidence ? "_gate" : "")
+        let partial = MLXFast.metalKernel(
+            name: "qwen4_draft_list_q4_fused\(sfx)",
+            inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
+            outputNames: confidence ? ["out_peak", "out_best", "out_sum"] : ["out_peak", "out_best"],
+            source: body, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
+            ensureRowContiguous: true
+        ).prepare(
+            template: [
+                ("T", DType.bfloat16), ("MAX_ROW", maxRow),
+                ("PREFIX", prefixRows), ("TILES_PER_TG", tiles),
+            ],
+            grid: (32, 8, parts), threadGroup: (32, 8, 1),
+            outputShapes: confidence ? [[parts], [parts], [parts]] : [[parts], [parts]],
+            outputDTypes: confidence ? [.float32, .uint32, .float32] : [.float32, .uint32])
+        let finish = MLXFast.metalKernel(
+            name: "qwen4_draft_list_fused_finish\(sfx)",
+            inputNames: ["out_peak", "out_best"]
+                + (confidence ? ["out_sum"] : [])
+                + (listed ? ["entries"] : []),
+            outputNames: confidence ? ["token", "probability"] : ["token"],
+            source: fusedFinishSource(listed: listed, confidence: confidence)
+        ).prepare(
+            template: listed ? [("PARTS", parts), ("PREFIX", prefixRows)] : [("PARTS", parts)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: confidence ? [[1], [1]] : [[1]],
+            outputDTypes: confidence ? [.int32, .float32] : [.int32])
+        return FusedPlan(partial: partial, finish: finish, confidence: confidence)
+    }
+
+    private static let fusedDot4 = """
+        float accum = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i)
+          accum += (xt[4*i] * (ws[i] & 0x000f) + xt[4*i+1] * (ws[i] & 0x00f0)
+                + xt[4*i+2] * (ws[i] & 0x0f00) + xt[4*i+3] * (ws[i] & 0xf000));
+        result[r] += s * accum + sum * b;
+        """
+
+    private static func fusedTileReduce(tailGuard: Bool, confidence: Bool) -> String {
+        let g = tailGuard ? "if (off + r < cnt) " : ""
+        let gate = confidence
+            ? """
+            if (sm > 0.0f && prev != pk) sm *= metal::fast::exp(prev - pk);
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) { \(g)sm += metal::fast::exp(vals[r] - pk); }
+            """ : ""
+        return """
+        float vals[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0; r < 4; ++r) vals[r] = float(T(simd_sum(result[r])));
+        if (lane == 0) {
+          const float prev = pk;
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < 4; ++r) {
+            \(g){
+              const float v = vals[r]; const uint c = base + r;
+              if (col == 0xffffffffu) col = c;
+              if (metal::isnan(v)) nanC = metal::min(nanC, c);
+              if (pk < v) { pk = v; col = c; }
+            }
+          }
+          \(gate)
+        }
+        """
+    }
+
+    private static func fusedPartialSource(listed: Bool, confidence: Bool) -> String {
+        let tail = listed ? """
+        } else {
+          const uint cnt = uint(entries[0]);
+          for (uint tile = 0; tile < 2u; ++tile) {
+            const uint off = tile * 32u + simd * 4u;
+            if (off >= cnt) break;
+            const uint base = uint(PREFIX) + off;
+            uint4 rows;
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) rows[r] = metal::min(uint(entries[1u + off + r]), uint(MAX_ROW));
+            float result[4] = {};
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < 4; ++k) {
+              const uint grp = k * 8u + lane / 4u;
+              const float sum = tg_x[k][16][lane];
+              float xt[16];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
+              _Pragma("clang loop unroll(disable)")
+              for (uint r = 0; r < 4; ++r) {
+                const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + rows[r] * 256u + k * 64u + lane * 2u)));
+                const uint idx = rows[r] * 32u + grp;
+                const float s = float(scales[idx]), b = float(biases[idx]);
+                \(fusedDot4)
+              }
+            }
+            \(fusedTileReduce(tailGuard: true, confidence: confidence))
+          }
+        }
+        """ : "}"
+        let rSum = confidence
+            ? "const float s = lane < 8u ? tg_sum[lane] : 0.0f;\nconst float tgSum = simd_sum(s > 0.0f ? (p == tgPeak ? s : s * metal::fast::exp(p - tgPeak)) : 0.0f);"
+            : ""
+        return """
+        threadgroup float tg_x[4][17][32], tg_peak[8];
+        threadgroup uint tg_best[8];
+        \(confidence ? "threadgroup float tg_sum[8];" : "")
+        const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+        if (simd < 4u) {
+          const device T* v = x + simd * 512u + lane * 16u;
+          float sum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 16; i += 4) {
+            sum += float(v[i]) + float(v[i+1]) + float(v[i+2]) + float(v[i+3]);
+            tg_x[simd][i][lane] = float(v[i]); tg_x[simd][i+1][lane] = float(v[i+1]) / 16.0f;
+            tg_x[simd][i+2][lane] = float(v[i+2]) / 256.0f; tg_x[simd][i+3][lane] = float(v[i+3]) / 4096.0f;
+          }
+          tg_x[simd][16][lane] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint tgIdx = threadgroup_position_in_grid.z, tgBase = tgIdx * (uint(TILES_PER_TG) * 32u);
+        float pk = -metal::numeric_limits<float>::max();
+        uint col = 0xffffffffu, nanC = 0xffffffffu;
+        \(confidence ? "float sm = 0.0f;" : "")
+        \(listed ? "if (tgBase < uint(PREFIX)) {" : "{")
+          for (uint tile = 0; tile < uint(TILES_PER_TG); ++tile) {
+            const uint base = tgBase + tile * 32u + simd * 4u;
+            const device uint* wTile = w + base * 256u + lane * 2u;
+            const device uint4* pTile = ((const device uint4*)pairs) + (base / 4u) * 32u + (lane / 4u);
+            float result[4] = {};
+            _Pragma("clang loop unroll(disable)")
+            for (uint k = 0; k < 4; ++k) {
+              const uint4 sb = pTile[k * 8u];
+              const float sum = tg_x[k][16][lane];
+              float xt[16];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
+              uint2 raw[4];
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r) raw[r] = uint2(*(const device packed_uint2*)(wTile + r * 256u + k * 64u));
+              _Pragma("clang loop unroll(disable)")
+              for (uint r = 0; r < 4; ++r) {
+                const ushort4 ws = as_type<ushort4>(raw[r]);
+                const ushort2 pair = as_type<ushort2>(sb[r]);
+                const float s = float(as_type<T>(pair.x)), b = float(as_type<T>(pair.y));
+                \(fusedDot4)
+              }
+            }
+            \(fusedTileReduce(tailGuard: false, confidence: confidence))
+          }
+        \(tail)
+        if (lane == 0) {
+          tg_peak[simd] = pk;
+          tg_best[simd] = metal::min(nanC, col != 0xffffffffu ? (0x80000000u | col) : 0xffffffffu);
+          \(confidence ? "tg_sum[simd] = sm;" : "")
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+          const float p = lane < 8u ? tg_peak[lane] : -metal::numeric_limits<float>::max();
+          const float tgPeak = simd_max(p);
+          uint cand = 0xffffffffu;
+          if (lane < 8u) {
+            const uint b = tg_best[lane];
+            if (b < 0x80000000u || (b != 0xffffffffu && p == tgPeak)) cand = b;
+          }
+          const uint tgBest = simd_min(cand);
+          \(rSum)
+          if (lane == 0) {
+            out_peak[tgIdx] = tgPeak; out_best[tgIdx] = tgBest;
+            \(confidence ? "out_sum[tgIdx] = tgSum;" : "")
+          }
+        }
+        """
+    }
+
+    private static func fusedFinishSource(listed: Bool, confidence: Bool) -> String {
+        let tok = listed ? "token[0] = c < uint(PREFIX) ? int(c) : entries[1u + c - uint(PREFIX)];" : "token[0] = int(c);"
+        let conf = confidence ? """
+        float sum = 0.0f;
+        for (uint i = lane; i < uint(PARTS); i += 32u) {
+          const float s = out_sum[i];
+          if (s > 0.0f) { const float p = out_peak[i]; sum += p == peak ? s : s * metal::fast::exp(p - peak); }
+        }
+        sum = simd_sum(sum);
+        if (lane == 0) {
+          const float lse = metal::isinf(peak) ? peak : metal::log(sum) + peak;
+          const float rowMax = winner < 0x80000000u ? metal::numeric_limits<float>::quiet_NaN()
+              : (peak == -metal::numeric_limits<float>::max() ? -metal::numeric_limits<float>::infinity() : peak);
+          probability[0] = metal::precise::exp(rowMax - lse);
+        }
+        """ : ""
+        return """
+        const uint lane = thread_index_in_simdgroup;
+        float peak = -metal::numeric_limits<float>::max();
+        for (uint i = lane; i < uint(PARTS); i += 32u) peak = metal::max(peak, out_peak[i]);
+        peak = simd_max(peak);
+        uint winner = 0xffffffffu;
+        for (uint i = lane; i < uint(PARTS); i += 32u) {
+          const uint b = out_best[i];
+          if (b < 0x80000000u || (b != 0xffffffffu && out_peak[i] == peak)) winner = metal::min(winner, b);
+        }
+        winner = simd_min(winner);
+        if (lane == 0) { const uint c = winner & 0x7fffffffu; \(tok) }
+        \(conf)
+        """
     }
 
     private static func makeLaunch(listed: Bool, maxRow: Int) -> MLXFast.MLXFastKernel.Launch {
