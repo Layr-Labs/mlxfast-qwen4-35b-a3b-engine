@@ -708,8 +708,11 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     /// `packed`: the routed down bank from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
+    /// `decode2`: the same launch with `tail_qdot4` rewritten by `decode2Header`
+    /// (dense or interleaved factors; not the packed copy, which decodes bytes).
     static func pairedWindowsLaunch(
-        packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false
+        packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false,
+        decode2: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
@@ -734,6 +737,10 @@ struct Qwen4ExpExpertTail {
             guard let rewritten = sbTailSource(src) else { return nil }
             src = rewritten; inputs = sbNames; hdr = downLaneSBHeader; suffix = compactSB ? "_sb_c" : "_sb"
         }
+        if decode2 {
+            guard !packed, let rewritten = decode2Header(hdr) else { return nil }
+            hdr = rewritten; suffix += "_dec2"
+        }
         guard src.components(separatedBy: store).count == 2 else { return nil }
         let kernel = MLXFast.metalKernel(
             name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows") + suffix,
@@ -756,6 +763,46 @@ struct Qwen4ExpExpertTail {
     }
 
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_DECODE2`: `0` keeps the paired tail's
+    /// 4-bit decode, `force` skips the race (the bit checks stay).
+    static let pairDecode2Mode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_TAIL_DECODE2"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let raw, ["0", "false", "off", "no"].contains(raw) { return (false, false) }
+        return (true, raw == "force")
+    }()
+
+    /// `tail_qdot4` with the magic exponent put into each 16-bit word once:
+    /// `(0x4B000000 | w) & (0x4B000000 | m)` is `0x4B000000 | (w & m)` for a
+    /// 16-bit `w`, so every nibble's float is the same value from one AND and one
+    /// subtraction instead of AND, OR and subtraction. Products, sums and their
+    /// order are unchanged. Nil unless the body is found exactly once.
+    private static func decode2Header(_ header: String) -> String? {
+        let old = """
+            const ushort4 ws = as_type<ushort4>(packed);
+              float accum = 0.0f;
+              for (int i = 0; i < 4; ++i) {
+                accum +=
+                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+            """
+        let new = """
+            const ushort4 ws = as_type<ushort4>(packed);
+              float accum = 0.0f;
+              for (int i = 0; i < 4; ++i) {
+                const uint wm = 0x4B000000u | uint(ws[i]);
+                accum +=
+                    (xt[4 * i] * (as_type<float>(wm & 0x4B00000fu) - 8388608.0f)
+                     + xt[4 * i + 1] * (as_type<float>(wm & 0x4B0000f0u) - 8388608.0f)
+                     + xt[4 * i + 2] * (as_type<float>(wm & 0x4B000f00u) - 8388608.0f)
+                     + xt[4 * i + 3] * (as_type<float>(wm & 0x4B00f000u) - 8388608.0f));
+            """
+        guard header.components(separatedBy: old).count == 2 else { return nil }
+        return header.replacingOccurrences(of: old, with: new)
+    }
 
     private static let packDownSBKernel = MLXFast.metalKernel(
         name: "qwen4_pack_down_sb", inputNames: ["scales", "biases"], outputNames: ["sb"],

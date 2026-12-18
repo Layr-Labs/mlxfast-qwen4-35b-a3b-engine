@@ -3433,6 +3433,180 @@ private let windowPairNormSource: String? = {
             """)
 }()
 
+/// `windowPairNormSource` that also writes `lsums[tok8][c]`: the sum of the
+/// eight normed values `8c ..< 8c + 8` of that token, as the projection reads
+/// them (BF16 to float) and in its order. Two threads hold eight values; the
+/// right one continues the left one's sum. nil if the text changed shape.
+private let windowPairNormSumsSource: String? = windowPairNormSource.flatMap { text in
+    let tail = """
+        for (int i = 0; i < 4; ++i) {
+            float scaled = xs[i] * r;
+            float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed_p[base + i] = static_cast<T>(out);
+        }
+        """
+    guard text.components(separatedBy: tail).count == 2 else { return nil }
+    return text.replacingOccurrences(
+        of: tail,
+        with: """
+            float rounded[4];
+            for (int i = 0; i < 4; ++i) {
+                float scaled = xs[i] * r;
+                float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+                float out = scaled * factor;
+                const T stored = static_cast<T>(out);
+                normed_p[base + i] = stored;
+                rounded[i] = static_cast<float>(stored);
+            }
+            {
+                float sum = 0.0f;
+                for (int i = 0; i < 4; ++i) sum += rounded[i];
+                const float left = simd_shuffle_xor(sum, ushort(1));
+                if ((lid & 1u) != 0u) {
+                    float total = left;
+                    for (int i = 0; i < 4; ++i) total += rounded[i];
+                    lsums[tok8 * (4u * H / 8u) + (stream * H + lid * 4u) / 8u] = total;
+                }
+            }
+            """)
+}
+
+// `hc_window_project_pair` with NSG SIMD groups and PB blocks a pass, one
+// 16-byte activation load a token where `x` and `x2` are 16-byte aligned (WIDE), and
+// each token's eight-value sums read from `xs` (`windowPairNormSumsSource`) on
+// the down rows. Every lane still adds its blocks' terms in block order, pass
+// by pass, before the one simd_sum: the same bits.
+private let windowPairSumsProjectionHeader = """
+    template <typename T, int N, int R, bool HOIST, int NSG, int PB, bool WIDE>
+    inline void hc_window_project_sums(
+        const device T* x, const device T* x2, const device float* xs, const device uint* w,
+        const device T* scales, const device T* biases, device T* combined,
+        device T* combined2, device T* act, device T* act2,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int PBLOCKS = PB;
+        constexpr int PASSES = blocks / PBLOCKS;
+        constexpr int STEP = PBLOCKS / NSG;
+        constexpr int OUTS = 8 * R;
+        constexpr int OWN = OUTS / NSG;
+        static_assert(STEP >= 1 && OWN >= 1 && PASSES * PBLOCKS == blocks && OWN * NSG == OUTS,
+                      "HC pair sums geometry");
+        static_assert(OUTS * PBLOCKS <= 128, "HC pair 16 KiB staging");
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        float acc[OWN];
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int p = 0; p < PASSES; ++p) {
+            if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uchar4 qa[HOIST ? STEP : 1][R][N / 4];
+            float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
+            if (HOIST) {
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < STEP; ++u) {
+                    const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
+                                          qa[u], sa[u], ba[u]);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < STEP; ++u) {
+                const uint local_b = sg * uint(STEP) + uint(u);
+                const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+                uchar4 q[R][N / 4];
+                float s[R], bias[R];
+                if (HOIST) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                        s[r] = sa[u][r];
+                        bias[r] = ba[u][r];
+                    }
+                } else {
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < 8; ++t) {
+                    const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    if (N == 8) {
+                        if (WIDE) {
+                            const uint4 q4 = *(const device uint4*)(xt + col);
+                            xv[0] = float4(as_type<vec<T, 4>>(q4.xy));
+                            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(q4.zw));
+                        } else {
+                            const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                            xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(ushort4(a[N / 4 - 1])));
+                        }
+                        sum = xs[uint(t) * 1024u + col / 8u];
+                    } else {
+                        const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                        xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                        for (int k = 0; k < 4; ++k) sum += xv[0][k];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < N / 4; ++j) {
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                        }
+                        const float value = s[r] * dot + sum * bias[r];
+                        partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int o = 0; o < OWN; ++o) {
+                const uint out_idx = uint(o * NSG) + sg;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < PBLOCKS; ++i) {
+                    acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) {
+            const float reduced = simd_sum(acc[o]);
+            if (lane == 0u) {
+                const uint out_idx = uint(o * NSG) + sg;
+                const uint token = out_idx / uint(R);
+                const uint row = row0 + out_idx % uint(R);
+                const T value = T(reduced);
+                device T* c = token < 4u ? combined : combined2;
+                device T* act_p = token < 4u ? act : act2;
+                const uint tk = token & 3u;
+                c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
+                if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+            }
+        }
+    }
+    """
+
+// 4 SIMD groups (128 threads) a threadgroup, the same 132 threadgroups and
+// 16 KiB staging: inject PB=16 (4 passes), down R=2 rows PB=8 (4 passes).
+private let windowPairSumsProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[16 * 8 * 32];
+    if (tg < 4u) {
+        hc_window_project_sums<T, 4, 1, HOIST, 4, 16, false>(x, x2, xs, inject_w, inject_s,
+            inject_b, combined, combined2, act, act2, partial, tg, sg, lane);
+    } else if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(x2)) & 15ul) == 0) {
+        hc_window_project_sums<T, 8, 2, HOIST, 4, 8, true>(x, x2, xs, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
+    } else {
+        hc_window_project_sums<T, 8, 2, HOIST, 4, 8, false>(x, x2, xs, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
+    }
+    """
+
 extension Qwen4ExpHCWindow {
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC=0`.
     static let pairEnabled: Bool = {
@@ -3503,9 +3677,19 @@ extension Qwen4ExpHCWindow {
     struct Pair: Sendable {
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
+        /// The norm also writing the eight-value sums, and the projection
+        /// reading them (`qualifySums`); nil keeps `norm` and `project`.
+        var sums: (norm: MLXFast.MLXFastKernel.Launch, project: MLXFast.MLXFastKernel.Launch)? = nil
 
         /// A's and B's twelve window inputs (same bank) -> each window's four.
         func callAsFunction(_ a: [MLXArray], _ b: [MLXArray]) -> ([MLXArray], [MLXArray])? {
+            if let sums {
+                let n = sums.norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
+                guard n.count == 5 else { return nil }
+                let p = sums.project([n[1], n[3], n[4], a[6], a[7], a[8], a[9], a[10], a[11]])
+                guard p.count == 4 else { return nil }
+                return ([n[0], n[1], p[0], p[1]], [n[2], n[3], p[2], p[3]])
+            }
             let n = norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
             guard n.count == 4 else { return nil }
             let p = project([n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]])
@@ -3647,7 +3831,87 @@ extension Qwen4ExpHCWindow {
             return result
         }
         try error.check()
-        return faster ? pair : nil
+        return faster ? qualifySums(pair, inputs) : nil
+    }
+
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC_SUMS=0` keeps the pair projection
+    /// adding each token's eight activations in every threadgroup.
+    static let pairSumsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let pairNormSumsKernel: MLXFast.MLXFastKernel? = windowPairNormSumsSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_hc_norm_pair8_sums",
+            inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2",
+                "inject2"],
+            outputNames: ["hidden", "normed", "hidden2", "normed2", "lsums"], source: $0,
+            header: "", ensureRowContiguous: true)
+    }
+
+    private static let pairProjectSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8_sums",
+        inputNames: [
+            "x", "x2", "xs", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
+        ],
+        outputNames: ["combined", "act", "combined2", "act2"],
+        source: windowPairSumsProjectionSource,
+        header: qwen4HCActHeader + windowPairProjectionHeader + windowPairSumsProjectionHeader,
+        ensureRowContiguous: true)
+
+    /// `pair` with the sums launches where all eight outputs equal `pair`'s
+    /// bit for bit on every sample at three input scales; else `pair`.
+    private static func qualifySums(_ pair: Pair, _ inputs: [([MLXArray], [MLXArray])]) -> Pair {
+        guard pairSumsEnabled, let normKernel = pairNormSumsKernel, !inputs.isEmpty,
+            let first = inputs.first?.0, first.count == 12
+        else { return pair }
+        let x = [1, 4, 8192]
+        let qualified = try? withError { fault -> Pair? in
+            var candidate = pair
+            candidate.sums = (
+                norm: normKernel.prepare(
+                    template: [("T", DType.bfloat16), ("WT", first[3].dtype), ("H", 2048),
+                        ("RESIDUAL", true)],
+                    grid: (512, 4, 8), threadGroup: (512, 1, 1),
+                    outputShapes: [x, x, x, x, [8 * 1024]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32]),
+                project: pairProjectSumsKernel.prepare(
+                    template: [("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled)],
+                    grid: (128, 132, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (a, b) in inputs {
+                for scale in [Float(1), 30, 0.01] {
+                    func scaled(_ v: [MLXArray]) -> [MLXArray] {
+                        [(v[0] * scale).asType(.bfloat16), (v[1] * scale).asType(.bfloat16)]
+                            + Array(v[2...])
+                    }
+                    let (sa, sb) = scale == 1 ? (a, b) : (scaled(a), scaled(b))
+                    guard let want = pair(sa, sb), let got = candidate(sa, sb) else { return nil }
+                    let ref = want.0 + want.1
+                    let out = got.0 + got.1
+                    try fault.check()
+                    guard ref.count == 8, out.count == 8 else { return nil }
+                    let same = zip(ref, out).map { r, o in
+                        r.shape == o.shape && r.dtype == o.dtype
+                            ? arrayEqual(r.view(dtype: .uint16), o.view(dtype: .uint16))
+                            : MLXArray(false)
+                    }
+                    try checkedEval(same)
+                    try fault.check()
+                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+            return candidate
+        }
+        let chosen = qualified ?? nil
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-pair] window pair sums \(chosen != nil ? "bit-exact, used" : "off")\n".utf8))
+        return chosen ?? pair
     }
 }
 
