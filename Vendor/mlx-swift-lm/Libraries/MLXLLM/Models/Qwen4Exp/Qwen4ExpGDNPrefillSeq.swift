@@ -33,20 +33,47 @@ import MLXLMCommon
 /// tiles. DARKBLOOM_QWEN4_GDN_PREFILL_PAIR=0 keeps the first choice.
 enum Qwen4ExpGDNPrefillSeq {
     static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_SEQ"
+    static let tb16EnvFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_TB16"
     static let threads = 256
     static let minT = 64
     static let keyHeadDim = 128
 
     struct Variant: Hashable, CustomStringConvertible {
+        let blockT: Int
         let valueBlock: Int
         let deferY: Bool
-        var description: String { "db\(valueBlock)" + (deferY ? "-dy" : "") }
+        var description: String {
+            let prefix = blockT == 32 ? "" : "tb\(blockT)-"
+            return "\(prefix)db\(valueBlock)" + (deferY ? "-dy" : "")
+        }
     }
 
-    static let variants: [Variant] = [
-        Variant(valueBlock: 8, deferY: false), Variant(valueBlock: 16, deferY: false),
-        Variant(valueBlock: 8, deferY: true), Variant(valueBlock: 16, deferY: true),
-    ]
+    static let tb16Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[tb16EnvFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static func variants(for dtype: DType) -> [Variant] {
+        let baseT = blockT(for: dtype)
+        var list = [
+            Variant(blockT: baseT, valueBlock: 8, deferY: false),
+            Variant(blockT: baseT, valueBlock: 16, deferY: false),
+            Variant(blockT: baseT, valueBlock: 8, deferY: true),
+            Variant(blockT: baseT, valueBlock: 16, deferY: true),
+        ]
+        if tb16Enabled && baseT > 16 {
+            list += [
+                Variant(blockT: 16, valueBlock: 8, deferY: false),
+                Variant(blockT: 16, valueBlock: 16, deferY: false),
+                Variant(blockT: 16, valueBlock: 8, deferY: true),
+                Variant(blockT: 16, valueBlock: 16, deferY: true),
+            ]
+        }
+        return list
+    }
+
+    static var variants: [Variant] { variants(for: .bfloat16) }
 
     static let enabledInProcess: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
@@ -69,6 +96,7 @@ enum Qwen4ExpGDNPrefillSeq {
         let valueDim: Int
         let keyHeads: Int
         let valueHeads: Int
+        let blockT: Int
         let valueBlock: Int
         let deferY: Bool
     }
@@ -120,15 +148,15 @@ enum Qwen4ExpGDNPrefillSeq {
 
     private static func cachedPreparedLaunch(
         B: Int, T: Int, dtype: DType, Dk: Int, Dv: Int, Hk: Int, Hv: Int,
-        stateShape: [Int], valueBlock: Int, deferY: Bool
+        stateShape: [Int], blockT: Int, valueBlock: Int, deferY: Bool
     ) -> PreparedLaunch {
         let key = PreparedKey(
             batch: B, tokens: T, dtype: String(describing: dtype), keyDim: Dk, valueDim: Dv,
-            keyHeads: Hk, valueHeads: Hv, valueBlock: valueBlock, deferY: deferY)
+            keyHeads: Hk, valueHeads: Hv, blockT: blockT, valueBlock: valueBlock, deferY: deferY)
         if let existing = lock.withLock({ preparedLaunches[key] }) {
             return existing
         }
-        let built = kernel(blockT: blockT(for: dtype), valueBlock: valueBlock, deferY: deferY)
+        let built = kernel(blockT: blockT, valueBlock: valueBlock, deferY: deferY)
         let template: [(String, any KernelTemplateArg)] = [
             ("InT", dtype),
             ("Dk", Dk),
@@ -159,21 +187,22 @@ enum Qwen4ExpGDNPrefillSeq {
     /// threadgroup; grid `(threads * Dv / valueBlock, Hv, B)`.
     static func run(
         q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray,
-        valueBlock: Int, deferY: Bool
+        valueBlock: Int, deferY: Bool, blockT: Int? = nil
     ) -> (MLXArray, MLXArray) {
         let B = q.dim(0)
         let T = q.dim(1)
         let Hv = v.dim(2)
         let Dv = v.dim(3)
+        let tb = blockT ?? Self.blockT(for: q.dtype)
         if Qwen4ExpGDNPromptPlan.enabled {
             let prepared = cachedPreparedLaunch(
                 B: B, T: T, dtype: q.dtype, Dk: q.dim(3), Dv: Dv, Hk: q.dim(2), Hv: Hv,
-                stateShape: state.shape, valueBlock: valueBlock, deferY: deferY)
+                stateShape: state.shape, blockT: tb, valueBlock: valueBlock, deferY: deferY)
             let inputs: [MLXArray] = [q, k, v, g, beta, state, prepared.tokensScalar]
             let outputs = prepared.launch(inputs)
             return (outputs[0], outputs[1])
         }
-        let built = kernel(blockT: blockT(for: q.dtype), valueBlock: valueBlock, deferY: deferY)
+        let built = kernel(blockT: tb, valueBlock: valueBlock, deferY: deferY)
         let outputs = built(
             [q, k, v, g, beta, state, MLXArray(T)],
             template: [
@@ -227,7 +256,7 @@ enum Qwen4ExpGDNPrefillSeq {
         guard let variant = plan.variant else { return nil }
         return run(
             q: q, k: k, v: v, g: g, beta: beta, state: state, valueBlock: variant.valueBlock,
-            deferY: variant.deferY)
+            deferY: variant.deferY, blockT: variant.blockT)
     }
 
     private struct Window {
@@ -369,7 +398,8 @@ enum Qwen4ExpGDNPrefillSeq {
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         // Bit check: several lengths, a partial last block included.
-        var passing = variants.filter { valueDim % $0.valueBlock == 0 }
+        let allVariants = variants(for: dtype)
+        var passing = allVariants.filter { valueDim % $0.valueBlock == 0 }
         for (seed, T) in [(0, 512), (1, 77), (2, 160)] where !passing.isEmpty {
             let w = randomWindow(
                 seed: UInt64(9100 + seed), T: T, keyHeads: keyHeads, valueHeads: valueHeads,
@@ -381,7 +411,7 @@ enum Qwen4ExpGDNPrefillSeq {
             passing = passing.filter { variant in
                 let candidate = run(
                     q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
-                    valueBlock: variant.valueBlock, deferY: variant.deferY)
+                    valueBlock: variant.valueBlock, deferY: variant.deferY, blockT: variant.blockT)
                 let same =
                     arrayEqual(reference.0.view(dtype: .uint16), candidate.0.view(dtype: .uint16))
                     .item(Bool.self)
@@ -412,7 +442,8 @@ enum Qwen4ExpGDNPrefillSeq {
                     { w in
                         run(
                             q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
-                            valueBlock: variant.valueBlock, deferY: variant.deferY)
+                            valueBlock: variant.valueBlock, deferY: variant.deferY,
+                            blockT: variant.blockT)
                     }
                 ))
         }
@@ -450,7 +481,7 @@ enum Qwen4ExpGDNPrefillSeq {
                 _ = cachedPreparedLaunch(
                     B: 1, T: t, dtype: dtype, Dk: keyDim, Dv: valueDim, Hk: keyHeads,
                     Hv: valueHeads, stateShape: [1, valueHeads, valueDim, keyDim],
-                    valueBlock: chosen.valueBlock, deferY: chosen.deferY)
+                    blockT: chosen.blockT, valueBlock: chosen.valueBlock, deferY: chosen.deferY)
             }
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -459,7 +490,7 @@ enum Qwen4ExpGDNPrefillSeq {
         }.joined(separator: " ")
         let message =
             "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/"
-            + "\(variants.count) variants exact; T=512 \(timings); "
+            + "\(allVariants.count) variants exact; T=512 \(timings); "
             + "fallback=\(candidates[winner].name), paired tiles=\(paired), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))

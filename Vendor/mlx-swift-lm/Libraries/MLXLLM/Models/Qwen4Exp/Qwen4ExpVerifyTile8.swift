@@ -947,6 +947,101 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// eight activations in every SIMD group of the eight-row launches.
     private static let pairSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SUMS")
 
+    /// Use 4 SIMD groups per threadgroup (`128` threads, `8` rows/TG) in paired
+    /// `summedKernel`/`summedSplitKernel` so 4 SGs share `x[0..7]` in L1.
+    /// Kill: `DARKBLOOM_QWEN4_VERIFY_TILE8_SG4=0`.
+    private static let pairSumsSG4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_VERIFY_TILE8_SG4")
+
+    /// Hoist scale/bias loads once per 2048-element strip via `simd_shuffle` in
+    /// paired `summedKernel`/`summedSplitKernel` (8x fewer scale/bias loads).
+    /// Kill: `DARKBLOOM_QWEN4_VERIFY_TILE8_PAIR_SHUF=0`.
+    private static let pairSumsShufEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_VERIFY_TILE8_PAIR_SHUF")
+
+    private static func makeSummedBase(split: Bool) -> String {
+        let token = split
+            ? "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE"
+            : "x + t * K_SIZE"
+        let rowExpr = pairSumsSG4Enabled
+            ? "threadgroup_position_in_grid.z * 8 + simdgroup_index_in_threadgroup * 2"
+            : "threadgroup_position_in_grid.z * 4 + simdgroup_index_in_threadgroup * 2"
+        if pairSumsShufEnabled {
+            return """
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 2048 == 0 && N_SIZE % 4 == 0, "whole factor strips");
+                const uint lane = thread_index_in_simdgroup;
+                const uint row = \(rowExpr);
+                float result[TC][2] = {};
+                for (uint strip = 0; strip < uint(K_SIZE); strip += 2048) {
+                  uint factors[2];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const uint gi = (row + r) * (K_SIZE / 64) + strip / 64 + lane;
+                    factors[r] = as_type<uint>(ushort2(
+                        as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+                  }
+                  for (uint step = 0; step < 8; ++step) {
+                    const uint col = strip + step * 256 + lane * 8;
+                    const ushort owner = ushort(step * 4 + lane / 8);
+                    uint2 pw[2];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; ++r) {
+                      const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
+                      pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    }
+                    half4 lo[2], hi[2];
+                    float s[2], b[2];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; ++r) {
+                      lo[r] = half4(as_type<uchar4>(pw[r].x));
+                      hi[r] = half4(as_type<uchar4>(pw[r].y));
+                      const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                      s[r] = float(as_type<T>(sb.x));
+                      b[r] = float(as_type<T>(sb.y));
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < TC; ++t) {
+                      const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+                      const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                      const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                      float sum = 0.0f;
+                      for (int j = 0; j < 4; ++j) sum += u[j];
+                      for (int j = 0; j < 4; ++j) sum += v[j];
+                      _Pragma("clang loop unroll(full)")
+                      for (int r = 0; r < 2; ++r) {
+                        float dot8 = 0.0f;
+                        for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+                        for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+                        const float term = s[r] * dot8 + sum * b[r];
+                        result[t][r] += term;
+                      }
+                    }
+                  }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) {
+                    const float value = simd_sum(result[t][r]);
+                    if (lane == 0) y[t * N_SIZE + row + r] = T(value);
+                  }
+                }
+                """
+        }
+        var base = readsFirstEnabled ? readsFirstSource : source
+        if pairSumsSG4Enabled {
+            base = base.replacingOccurrences(
+                of: "threadgroup_position_in_grid.z * 4 + simdgroup_index_in_threadgroup * 2",
+                with: "threadgroup_position_in_grid.z * 8 + simdgroup_index_in_threadgroup * 2")
+        }
+        if split {
+            base = base.replacingOccurrences(
+                of: "(x + t * K_SIZE + col)",
+                with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)")
+        }
+        return base
+    }
+
     /// An eight-row launch whose sums of the eight activations under each lane
     /// (`sum` in `source`) come from one small launch, `sums[t * K_SIZE / 8 + c]`,
     /// instead of from every SIMD group. The sums are added in the same order,
@@ -1023,17 +1118,19 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             inputs: inputs)
     }
 
-    private static let summedKernel = summed(
-        readsFirstEnabled ? readsFirstSource : source, name: "qwen4_verify_q8_packed_load_summed",
-        inputs: ["x", "sums"])
-    private static let summedSplitKernel: MLXFast.MLXFastKernel? = {
-        let row = "(x + t * K_SIZE + col)"
-        let base = readsFirstEnabled ? readsFirstSource : source
-        guard base.components(separatedBy: row).count == 2 else { return nil }
+    private static let summedKernel: MLXFast.MLXFastKernel? = {
+        let suffix = (pairSumsSG4Enabled ? "_sg4" : "") + (pairSumsShufEnabled ? "_shuf" : "")
         return summed(
-            base.replacingOccurrences(
-                of: row, with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)"),
-            name: "qwen4_verify_q8_packed_load_split_summed", inputs: ["x", "x2", "sums"])
+            makeSummedBase(split: false),
+            name: "qwen4_verify_q8_packed_load_summed" + suffix,
+            inputs: ["x", "sums"])
+    }()
+    private static let summedSplitKernel: MLXFast.MLXFastKernel? = {
+        let suffix = (pairSumsSG4Enabled ? "_sg4" : "") + (pairSumsShufEnabled ? "_shuf" : "")
+        return summed(
+            makeSummedBase(split: true),
+            name: "qwen4_verify_q8_packed_load_split_summed" + suffix,
+            inputs: ["x", "x2", "sums"])
     }()
 
     /// `summedKernel` with three output rows in every SIMD group (two SIMD
@@ -1147,9 +1244,11 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     outputShapes: [[k]], outputDTypes: [.float32])
             }
             func main(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
-                kernel.prepare(
+                let sg = (rows == 2 && pairSumsSG4Enabled && n % 8 == 0) ? 4 : 2
+                let tilesZ = rows == 3 ? (n + 5) / 6 : (sg == 4 ? n / 8 : n / 4)
+                return kernel.prepare(
                     template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
-                    grid: (32, 2, rows == 3 ? (n + 5) / 6 : n / 4), threadGroup: (32, 2, 1),
+                    grid: (32, sg, tilesZ), threadGroup: (32, sg, 1),
                     outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
             }
             let plan = PairSums(

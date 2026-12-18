@@ -48,9 +48,16 @@ enum Qwen4ExpPLEConvKernel {
         let captured: Bool
     }
 
+    private struct Pair8LaunchKey: Hashable {
+        let channels: Int
+        let addResidual: Bool
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedChannels: Set<Int> = []
+    nonisolated(unsafe) private static var verifiedPair8Channels: Set<Int> = []
     nonisolated(unsafe) private static var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var pair8Launches: [Pair8LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var widthScalars: [Int: MLXArray] = [:]
 
     private static func cachedWidth(_ width: Int) -> MLXArray {
@@ -102,6 +109,66 @@ enum Qwen4ExpPLEConvKernel {
             hidden: hidden, gated: gated, normed: normed, convState: convState,
             weight: conv1d.weight, channels: channels, addResidual: addResidual, captured: false)
         return (outs[0], outs[1])
+    }
+
+    static func isPair8Ready(channels: Int) -> Bool {
+        enabledByEnvironment && Device.defaultDevice().deviceType == .gpu
+            && Qwen4ExpDecodeProfile.dumpDirectory == nil
+            && lock.withLock { verifiedPair8Channels.contains(channels) }
+    }
+
+    /// Paired 8-token PLE conv + SiLU + residual tail: reads `convState [1, 9, C]`,
+    /// `normed [1, 8, C]`, `gated [1, 8, C]`, `hiddenA [1, 4, C]`, `hiddenB [1, 4, C]`,
+    /// and writes `(outA, outB, newConvA, newConvB)` directly in ONE launch.
+    static func applyForwardPair8(
+        hiddenA: MLXArray, hiddenB: MLXArray, gated: MLXArray, normed: MLXArray,
+        convState: MLXArray, conv1d: Conv1d, shortConvStateLen: Int, convDilation: Int,
+        addResidual: Bool
+    ) -> (outA: MLXArray, outB: MLXArray, newConvA: MLXArray, newConvB: MLXArray)? {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            shortConvStateLen == stateLen, convDilation == 3,
+            conv1d.bias == nil, conv1d.stride == 1, conv1d.padding == 0, conv1d.dilation == 3,
+            hiddenA.ndim == 3, hiddenB.shape == hiddenA.shape,
+            hiddenA.dim(0) == 1, hiddenA.dim(1) == 4,
+            hiddenA.dtype == .bfloat16, hiddenB.dtype == .bfloat16,
+            gated.dtype == .bfloat16, normed.dtype == .bfloat16,
+            convState.dtype == .bfloat16, conv1d.weight.dtype == .bfloat16
+        else { return nil }
+        let channels = hiddenA.dim(2)
+        guard channels >= 256, channels % 256 == 0,
+            conv1d.groups == channels, conv1d.weight.shape == [channels, 4, 1],
+            gated.shape == [1, 8, channels], normed.shape == [1, 8, channels],
+            convState.shape == [1, stateLen, channels],
+            lock.withLock({ verifiedPair8Channels.contains(channels) })
+        else { return nil }
+        let outs = launchPair8Unchecked(
+            hiddenA: hiddenA, hiddenB: hiddenB, gated: gated, normed: normed,
+            convState: convState, weight: conv1d.weight, channels: channels,
+            addResidual: addResidual)
+        return (outs[0], outs[1], outs[2], outs[3])
+    }
+
+    private static func launchPair8Unchecked(
+        hiddenA: MLXArray, hiddenB: MLXArray, gated: MLXArray, normed: MLXArray,
+        convState: MLXArray, weight: MLXArray, channels: Int, addResidual: Bool
+    ) -> [MLXArray] {
+        let key = Pair8LaunchKey(channels: channels, addResidual: addResidual)
+        let launch: MLXFast.MLXFastKernel.Launch = lock.withLock {
+            if let hit = pair8Launches[key] { return hit }
+            let built = pair8Kernel.prepare(
+                template: [("C", channels), ("ADD_RES", addResidual)],
+                grid: (channels, 8, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [
+                    [1, 4, channels], [1, 4, channels],
+                    [1, stateLen, channels], [1, stateLen, channels],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+            if pair8Launches.count < 32 { pair8Launches[key] = built }
+            return built
+        }
+        return launch([convState, normed, weight, gated, hiddenA, hiddenB])
     }
 
     static func applyCaptured(
@@ -225,12 +292,52 @@ enum Qwen4ExpPLEConvKernel {
                 }
             }
         }
+        var pair8Ok = ok
+        if pair8Ok {
+            let st = (MLXRandom.normal([1, stateLen, channels], key: MLXRandom.key(0x5043_5680))
+                * 1.4).asType(.bfloat16)
+            let nm = (MLXRandom.normal([1, 8, channels], key: MLXRandom.key(0x5043_5681))
+                * 1.2).asType(.bfloat16)
+            let gt = (MLXRandom.normal([1, 8, channels], key: MLXRandom.key(0x5043_5682))
+                * 0.8).asType(.bfloat16)
+            let hA = (MLXRandom.normal([1, 4, channels], key: MLXRandom.key(0x5043_5683))
+                * 1.1).asType(.bfloat16)
+            let hB = (MLXRandom.normal([1, 4, channels], key: MLXRandom.key(0x5043_5684))
+                * 0.7).asType(.bfloat16)
+            for addRes in [true, false] where pair8Ok {
+                let refA = launchUnchecked(
+                    hidden: hA, gated: gt[0..., 0 ..< 4, 0...], normed: nm[0..., 0 ..< 4, 0...],
+                    convState: st, weight: conv1d.weight, channels: channels,
+                    addResidual: addRes, captured: false)
+                let refB = launchUnchecked(
+                    hidden: hB, gated: gt[0..., 4 ..< 8, 0...], normed: nm[0..., 4 ..< 8, 0...],
+                    convState: refA[1], weight: conv1d.weight, channels: channels,
+                    addResidual: addRes, captured: false)
+                let got = launchPair8Unchecked(
+                    hiddenA: hA, hiddenB: hB, gated: gt, normed: nm, convState: st,
+                    weight: conv1d.weight, channels: channels, addResidual: addRes)
+                let refs = [refA[0], refB[0], refA[1], refB[1]]
+                eval(refs + got)
+                for j in 0 ..< 4 {
+                    if !all(refs[j].view(dtype: .uint16) .== got[j].view(dtype: .uint16))
+                        .item(Bool.self)
+                    {
+                        pair8Ok = false
+                        break
+                    }
+                }
+            }
+        }
         if ok {
-            lock.withLock { _ = verifiedChannels.insert(channels) }
+            lock.withLock {
+                _ = verifiedChannels.insert(channels)
+                if pair8Ok { _ = verifiedPair8Channels.insert(channels) }
+            }
         }
         FileHandle.standardError.write(
             Data(
-                "[qwen4-ple-conv] load-time self-check: \(ok ? "ok" : "mismatched (off)")\n".utf8))
+                "[qwen4-ple-conv] load-time self-check: \(ok ? "ok" : "mismatched (off)"), pair8: \(pair8Ok ? "ok" : "off")\n"
+                    .utf8))
         return ok
     }
 
@@ -316,6 +423,44 @@ enum Qwen4ExpPLEConvKernel {
                     (pos < STATE_LEN)
                     ? st_b[size_t(pos) * size_t(CH) + size_t(c)]
                     : nm_b[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
+            }
+            """,
+        header: sharedHeader,
+        ensureRowContiguous: true)
+
+    private static let pair8Kernel = MLXFast.metalKernel(
+        name: "qwen4_ple_conv_pair8",
+        inputNames: ["state", "normed", "weight", "gated", "hidden_a", "hidden_b"],
+        outputNames: ["out_a", "out_b", "new_conv_a", "new_conv_b"],
+        source: """
+            constexpr uint CH = uint(C);
+            constexpr uint STATE_LEN = 9u;
+            const uint c = thread_position_in_grid.x;
+            const uint t = thread_position_in_grid.y;
+            const bfloat16_t sv = qwen4_ple_conv_silu_elem(state, normed, weight + size_t(c) * 4u, c, t, CH);
+            const bfloat16_t ple = gated[size_t(t) * size_t(CH) + size_t(c)] + sv;
+            if (t < 4u) {
+                const size_t oidx = size_t(t) * size_t(CH) + size_t(c);
+                out_a[oidx] = ADD_RES ? (hidden_a[oidx] + ple) : ple;
+                if (t == 3u) {
+                    for (uint s = 0u; s < STATE_LEN; ++s) {
+                        const uint pos = 4u + s;
+                        new_conv_a[size_t(s) * size_t(CH) + size_t(c)] =
+                            (pos < STATE_LEN) ? state[size_t(pos) * size_t(CH) + size_t(c)]
+                                              : normed[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
+                    }
+                }
+            } else {
+                const size_t oidx = size_t(t - 4u) * size_t(CH) + size_t(c);
+                out_b[oidx] = ADD_RES ? (hidden_b[oidx] + ple) : ple;
+                if (t == 7u) {
+                    for (uint s = 0u; s < STATE_LEN; ++s) {
+                        const uint pos = 8u + s;
+                        new_conv_b[size_t(s) * size_t(CH) + size_t(c)] =
+                            (pos < STATE_LEN) ? state[size_t(pos) * size_t(CH) + size_t(c)]
+                                              : normed[size_t(pos - STATE_LEN) * size_t(CH) + size_t(c)];
+                    }
+                }
             }
             """,
         header: sharedHeader,
