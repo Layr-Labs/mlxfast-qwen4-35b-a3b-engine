@@ -193,6 +193,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let routes: [Int: Route]
         let pair8: Pair8?
         let f16Factors: Bool
+        /// Rows (16 or 32) to the wide route verified against chained pair8 runs.
+        var wide: [Int: Wide] = [:]
     }
 
     private let lock = NSLock()
@@ -294,6 +296,41 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         guard out.count == 5 else { return nil }
         lock.withLock { lastPair8 = out[4] }
         return ((out[0], out[1]), (out[2], out[3]))
+    }
+
+    /// Whether `pickWide` serves a `width`-row window for `limit` (16 or 32 rows,
+    /// verified at load). Otherwise the caller takes `width / 8` `pickPair8` calls.
+    func supportsWide(width: Int, limit: Int) -> Bool {
+        lock.withLock {
+            guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
+            return bank.wide[width] != nil
+        }
+    }
+
+    /// Greedy tokens and non-finite flags (`[W]` int32 each) for one verify
+    /// window `mixed [1, W, 2048]` BF16 (W = 16 or 32): one NAX screening pass
+    /// over the bank for all rows, then `pickPair8`'s seeds, rescue and merge
+    /// for each eight rows. The bits of `W / 8` `pickPair8` calls on the same
+    /// rows. `seedTokens`: `[W]` int32 or nil. nil where the width was not
+    /// verified at load. Caller checks `admitPair8(limit:)` first.
+    func pickWide(
+        _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
+    ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
+        let width = mixed.ndim == 3 ? mixed.dim(1) : 0
+        guard let head = linear as? QuantizedLinear, let biases = head.biases,
+            mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
+            let bank = lock.withLock({ checked }), bank.limit == limit,
+            let wide = bank.wide[width], bank.stream == .default,
+            Self.identities([head.weight, head.scales, biases]) == bank.identities
+        else { return nil }
+        let windows = (0 ..< width / 4).map { mixed[0..., (4 * $0) ..< (4 * $0 + 4), 0...] }
+        let n = windows.count
+        let out = wide.run(windows, bank.sources, seedTokens: seedTokens)
+        guard out.count == 2 * n + n / 2 else { return nil }
+        lock.withLock { lastPair8 = out[2 * n] }
+        let tokens = concatenated((0 ..< n).map { out[2 * $0] }, axis: 0)
+        let flags = concatenated((0 ..< n).map { out[2 * $0 + 1] }, axis: 0)
+        return (tokens, flags)
     }
 
     /// Looks at the last round's survivor count without waiting for it. Three
@@ -542,9 +579,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 pair8 = Self.preparePair8(
                     sources: sources, planes: planes, route4: route4, limit: limit, full: full)
             }
-            return Bank(
+            var made = Bank(
                 sources: sources, identities: ids, stream: .default,
                 planes: planes, limit: limit, routes: routes, pair8: pair8, f16Factors: useF16Bank)
+            if let pair8, !CBv2CopiedWide.widths.isEmpty {
+                made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
+            }
+            return made
         }
         lock.withLock {
             checked = bank
@@ -2286,6 +2327,185 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           part_best[tg * 8u + t] = best_w;
         }
         """
+
+    // MARK: Four or eight windows: one NAX screening pass for 16 or 32 rows
+
+    /// `Pair8`'s terms, seeds, rescue and merge once per eight rows, around one
+    /// scan of the bank for all `rows`. The scan writes each eight-row plane
+    /// exactly where `Pair8`'s scan writes it.
+    private struct Wide {
+        let pair8: Pair8
+        let scan: MLXFast.MLXFastKernel.Launch
+        let rows: Int
+
+        /// Each plane's terms and the wide scan's `[limits, part_best]`, or nil.
+        func screen(_ windows: [MLXArray]) -> (prepared: [[MLXArray]], scanned: [MLXArray])? {
+            guard windows.count == rows / 4 else { return nil }
+            var prepared: [[MLXArray]] = []
+            for h in 0 ..< rows / 8 {
+                let p = pair8.terms([windows[2 * h], windows[2 * h + 1]])
+                guard p.count == 3 else { return nil }
+                prepared.append(p)
+            }
+            let scanned = scan([
+                concatenated(prepared.map { $0[1] }, axis: 0),
+                concatenated(prepared.map { $0[2] }, axis: 0),
+                pair8.wNAX, pair8.rowScale, pair8.bounds,
+            ])
+            return scanned.count == 2 ? (prepared, scanned) : nil
+        }
+
+        /// `[tokens, flags]` a window, then each plane's state; empty on error.
+        func run(_ windows: [MLXArray], _ sources: [MLXArray], seedTokens: MLXArray?)
+            -> [MLXArray]
+        {
+            guard sources.count == 3, let screened = screen(windows) else { return [] }
+            let (prepared, scanned) = screened
+            let seeds = seedTokens.flatMap {
+                $0.dtype == .int32 && $0.size == rows ? $0.reshaped([rows]) : nil
+            }
+            var picks: [MLXArray] = []
+            var states: [MLXArray] = []
+            for h in 0 ..< rows / 8 {
+                let hint = Route.normalizedSeeds(seeds?[(8 * h) ..< (8 * h + 8)], rows: 8)
+                guard
+                    let bar = pair8.seeds([
+                        prepared[h][0], scanned[1][h], hint, sources[0], sources[1], sources[2],
+                    ]).first,
+                    let state = pair8.rescue([
+                        prepared[h][0], scanned[0][h], bar, sources[0], sources[1], sources[2],
+                    ]).first
+                else { return [] }
+                let out = pair8.merge([state])
+                guard out.count == 4 else { return [] }
+                picks += out
+                states.append(state)
+            }
+            return picks + states
+        }
+    }
+
+    /// Each verified width: the scan's planes, every plane's rescue state and
+    /// every window's tokens and flags equal `Pair8.run` on each window pair, bit
+    /// for bit, over the pair8 probes (with and without draft seeds).
+    private static func prepareWide(_ pair8: Pair8, sources: [MLXArray], limit: Int) -> [Int: Wide] {
+        guard scanWideNAXFP4Source != nil, Qwen4ExpWideWindows.headEnabled else { return [:] }
+        let pc = (limit + 63) / 64
+        let limTiles = max(Self.tiles, pc * 16)
+        let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
+        var out: [Int: Wide] = [:]
+        for rows in Qwen4ExpWideWindows.widths {
+            let planes = rows / 8
+            let wide = Wide(
+                pair8: pair8,
+                scan: scanWideNAXFP4Kernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
+                        ("WD", rows), ("LT", limTiles), ("PC", pc),
+                    ],
+                    grid: (128, 1, pc), threadGroup: (128, 1, 1),
+                    outputShapes: [[planes, limTiles, 8], [planes, pc, 8]],
+                    outputDTypes: [.uint16, .uint32]),
+                rows: rows)
+            var groups = 0
+            let ok = (try? withError { error -> Bool in
+                while (groups + 1) * planes <= probes8.count {
+                    var windows: [MLXArray] = []
+                    for x in probes8[(groups * planes) ..< ((groups + 1) * planes)] {
+                        windows += [contiguous(x[0..., 0 ..< 4, 0...]), contiguous(x[0..., 4 ..< 8, 0...])]
+                    }
+                    let seeds: MLXArray? =
+                        groups % 3 == 1
+                        ? MLXArray((0 ..< rows).map { Int32(($0 * 7_919 + groups * 131) % limit) })
+                        : nil
+                    guard let screened = wide.screen(windows) else { return false }
+                    let got = wide.run(windows, sources, seedTokens: seeds)
+                    guard got.count == 2 * windows.count + planes else { return false }
+                    var want: [MLXArray] = []
+                    var have: [MLXArray] = []
+                    for h in 0 ..< planes {
+                        let p = screened.prepared[h]
+                        let alone = pair8.scan([p[1], p[2], pair8.wNAX, pair8.rowScale, pair8.bounds])
+                        let r = pair8.run(
+                            windows[2 * h], windows[2 * h + 1], sources,
+                            seedTokens: seeds?[(8 * h) ..< (8 * h + 8)])
+                        guard alone.count == 2, r.count == 5 else { return false }
+                        // Both scans write limit tiles below pc * 16 only; the rest is never read.
+                        want += [alone[0][0 ..< (pc * 16)], alone[1]] + r
+                        have += [screened.scanned[0][h][0 ..< (pc * 16)], screened.scanned[1][h]]
+                            + got[(4 * h) ..< (4 * h + 4)] + [got[2 * windows.count + h]]
+                    }
+                    try error.check()
+                    guard try Qwen4ExpWideWindows.bitEqual(want, have) else { return false }
+                    groups += 1
+                }
+                return groups > 0
+            }) ?? false
+            if ok { out[rows] = wide }
+            Qwen4ExpWideWindows.report(
+                "plane head \(rows) rows vs \(planes) pair8 runs (\(groups) probe groups)",
+                ok ? "bit-exact, used" : "DIFFERENT or failed, kept pairs")
+        }
+        return out
+    }
+
+    /// `scanPair8NAXFP4Source` for WD rows: the NAX descriptor, the activation
+    /// extents and the screening arrays take WD rows; the epilogue writes each
+    /// eight-row plane where the pair scan writes it (`[WD / 8][LT][8]` limits,
+    /// `[WD / 8][PC][8]` part bests).
+    private static let scanWideNAXFP4Source: String? = {
+        guard
+            let head = Qwen4ExpWideWindows.edited(
+                scanPair8NAXFP4Source,
+                [
+                    ("matmul2d_descriptor(\n    8, 64,", "matmul2d_descriptor(\n    WD, 64,"),
+                    ("dextents<int32_t, 2>(2048, 8)", "dextents<int32_t, 2>(2048, WD)"),
+                    ("if (m < 8u &&", "if (m < uint(WD) &&"),
+                    ("tg_key[8][64]", "tg_key[WD][64]"),
+                    ("tg_seed[8][64]", "tg_seed[WD][64]"),
+                    ("z < 512u", "z < uint(WD) * 64u"),
+                ]),
+            let tail = head.range(of: "{\n  const uint t = tid >> 4u;"),
+            head.components(separatedBy: "{\n  const uint t = tid >> 4u;").count == 2
+        else { return nil }
+        return String(head[..<tail.lowerBound]) + """
+            for (uint t = tid >> 4u; t < uint(WD); t += 8u) {
+              const uint lt = tid & 15u;
+              const uint tile = (row0 >> 2u) + lt;
+              device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+              if (tile * 4u < uint(LIMIT)) {
+                const uint base_n = lt * 4u;
+                ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+                ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+                *lim = metal::max(k0, k1);
+              } else {
+                *lim = 0;
+              }
+            }
+            for (uint t = tid; t < uint(WD); t += 128u) {
+              uint best_w = 0u;
+              for (uint lt = 0; lt < 16u; ++lt) {
+                const uint tile = (row0 >> 2u) + lt;
+                if (tile * 4u < uint(LIMIT)) {
+                  const uint base_n = lt * 4u;
+                  uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+                  uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+                  uint sm = metal::max(s0, s1);
+                  best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
+                }
+              }
+              part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
+            }
+            """
+    }()
+
+    private static let scanWideNAXFP4Kernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_scan_wide_nax_fp4",
+        inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+        outputNames: ["limits", "part_best"],
+        source: scanWideNAXFP4Source ?? scanPair8NAXFP4Source,
+        header: headerPair8NAX,
+        ensureRowContiguous: true)
 
     private static let mergePair8Source = """
         const uint t = thread_position_in_grid.x;

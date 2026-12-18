@@ -207,6 +207,7 @@ enum Qwen4ExpPairExperts {
             selected = nil
             routerJoint = false
         }
+        wideLock.withLock { wideSelected = [:] }
         // Single-window QR=4 check before any compiled MoE trace is created.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let layers = spread(model.layers)
@@ -317,6 +318,7 @@ enum Qwen4ExpPairExperts {
             _ = attempt { try warmTraces(model.layers) ? true : nil }
             break
         }
+        prepareWide(model, tailLabel: tailSBSelected)
         Qwen4ExpExpertTail.releaseDownSBIfUnused(tailSBSelected != nil)
         served = 0
         let ok = lock.withLock { selected != nil }
@@ -769,6 +771,175 @@ enum Qwen4ExpPairExperts {
             }
         }
         return true
+    }
+}
+
+// MARK: - Wide copy windows
+
+/// N adjacent 4-row copy windows (N = 4: 16 rows, N = 8: 32 rows) in one front
+/// and one tail over 4N rows. The router runs one launch a pair, as the paired
+/// block does; the front and tail keep each row's paired arithmetic, so every
+/// window's result has the one-window block's bits (checked at load).
+extension Qwen4ExpPairExperts {
+    /// Widest window count served (`CBv2CopiedWide`): 4 checks 16 rows, 8 also 32.
+    static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
+    private static let wideLock = NSLock()
+    nonisolated(unsafe) private static var wideSelected: [Int: (front: Launch, tail: Launch, sb: Bool)] = [:]
+    /// Wide blocks built (the lab's proof that the switch acts).
+    nonisolated(unsafe) static var wideServed = 0
+
+    static func wideIsServed(windows: Int) -> Bool {
+        live && wideLock.withLock { wideSelected[windows] != nil }
+    }
+
+    /// One result [1, 4, 2048] per window; nil where the wide launches are not
+    /// selected (the caller then runs the windows in pairs).
+    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ windows: [MLXArray]) -> [MLXArray]? {
+        let n = windows.count
+        guard live, n % 2 == 0, let sel = wideLock.withLock({ wideSelected[n] }),
+            windows.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 }),
+            let banks = ExpertBanks(block)
+        else { return nil }
+        var logits = [MLXArray]()
+        for p in 0 ..< n / 2 {
+            guard let l = scores(block.gate, windows[2 * p], windows[2 * p + 1]) else { return nil }
+            logits += [l.0.reshaped(4, 256), l.1.reshaped(4, 256)]
+        }
+        var inputs = [concatenated(windows, axis: 1)]
+        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+        let routed = banks.routed.gateUp
+        inputs += [routed.weight, routed.scales, routed.biases, concatenated(logits, axis: 0)]
+        let f = sel.front(inputs)
+        guard f.count == 5 else { return nil }
+        var tailInputs = [
+            f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
+            banks.routed.down.weight,
+        ]
+        if sel.sb {
+            guard let sb = Qwen4ExpExpertTail.downSB(for: banks.routed.down) else { return nil }
+            tailInputs.append(sb)
+        } else {
+            tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
+        }
+        tailInputs += [f[4], f[1]]
+        let out = sel.tail(tailInputs)
+        guard out.count == 1 else { return nil }
+        let y = out[0]
+        return (0 ..< n).map { y[(4 * $0) ..< (4 * $0 + 4), 0...].expandedDimensions(axis: 0) }
+    }
+
+    /// Built after the paired choice, with the same tail form. Each width is
+    /// kept only if every window's result equals the one-window block's.
+    fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?) {
+        wideLock.withLock { wideSelected = [:] }
+        for layer in model.layers { layer.wideExperts.reset() }
+        guard wideWindows > 0 else { return }
+        guard let cur = current(), !cur.packed else {
+            FileHandle.standardError.write(
+                Data("[qwen4-wide-experts] off: the paired block is not served or is packed\n".utf8))
+            return
+        }
+        let layers = spread(model.layers)
+        var report = [String]()
+        for n in CBv2CopiedWide.widths.map({ $0 / 4 }).sorted() where n >= 4 {
+            guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
+                let tail = Qwen4ExpExpertTail.wideWindowsLaunch(
+                    rows: 4 * n, interleavedSB: tailLabel != nil, compactSB: tailLabel == "sb_c")
+            else {
+                report.append("\(4 * n) rows unavailable")
+                continue
+            }
+            wideLock.withLock { wideSelected[n] = (front, tail, tailLabel != nil) }
+            let ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            if !ok {
+                wideLock.withLock { wideSelected[n] = nil }
+                for layer in model.layers { layer.wideExperts.reset() }
+            } else {
+                _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+            }
+            report.append("\(4 * n) rows \(ok ? "bit-exact" : "off")")
+        }
+        wideServed = 0
+        Memory.clearCache()
+        FileHandle.standardError.write(
+            Data("[qwen4-wide-experts] load-time self-check: \(report.joined(separator: ", "))\n".utf8))
+    }
+
+    /// Three layers, three input scales and one input whose windows repeat the
+    /// first (every row shares its experts): each window against `layer.mlp`.
+    private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+        for (i, layer) in layers.enumerated() {
+            for (j, factor) in [Float(1), 4, 0.05, 1].enumerated() {
+                let key = MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))
+                let x = (MLXRandom.normal([1, 4 * n, 2048], key: key) * factor).asType(.bfloat16)
+                var ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
+                if j == 3 { ws = Array(repeating: ws[0], count: n) }
+                let want = ws.map { layer.mlp($0) }
+                guard let got = wideExperts(layer.mlp, ws), got.count == n,
+                    try Qwen4ExpExpertFront.matches(want, got)
+                else { return false }
+                // The compiled trace serving takes: built, then replayed.
+                for _ in 0 ..< 2 {
+                    guard let traced = layer.wideExperts.run(layer.mlp, ws) else { break }
+                    guard try Qwen4ExpExpertFront.matches(want, traced) else { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Build and replay every layer's compiled wide trace once at load time,
+    /// so no layer traces lazily during a timed wide round.
+    private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+        for (i, layer) in layers.enumerated() {
+            for j in 0 ..< 2 {
+                let key = MLXRandom.key(UInt64(0x5749_5700 + 64 * n + 8 * i + j))
+                let x = MLXRandom.normal([1, 4 * n, 2048], key: key).asType(.bfloat16)
+                let ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
+                guard let out = layer.wideExperts.run(layer.mlp, ws) else { continue }
+                try checkedEval(out)
+            }
+        }
+        return true
+    }
+}
+
+/// A layer's sparse block over N copy windows, replayed as one compiled trace
+/// per width with the paired block's conditions.
+final class Qwen4ExpWideBlock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
+
+    /// Nil where the wide launches for this width are not selected or decline.
+    func run(_ block: Qwen35SparseMoeBlock, _ windows: [MLXArray]) -> [MLXArray]? {
+        let n = windows.count
+        guard Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled,
+            Qwen4ExpFusions.isEnabled,
+            SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
+            !CBv2ForwardShapeObservation.isActive,
+            windows.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 })
+        else { return nil }
+        let out = trace(block, windows: n)(windows)
+        guard out.count == n else { return nil }
+        Qwen4ExpPairExperts.wideServed += 1
+        return out
+    }
+
+    func reset() {
+        lock.withLock { compiled = [:] }
+    }
+
+    private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int) -> @Sendable ([MLXArray]) -> [MLXArray] {
+        lock.withLock {
+            if let found = compiled[n] { return found }
+            nonisolated(unsafe) let body = compile(inputs: [], outputs: []) {
+                [unowned block] (args: [MLXArray]) -> [MLXArray] in
+                Qwen4ExpPairExperts.wideExperts(block, args) ?? []
+            }
+            let run: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }
+            compiled[n] = run
+            return run
+        }
     }
 }
 
