@@ -1904,6 +1904,95 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
+    static let naxL2OptEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_NAX_L2OPT")
+    static let rescueTC8NoSpillEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_RESCUE_TC8_NOSPILL")
+
+    private static let rescueV3TC8NoSpillKernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_rescue_v3_tc8_nospill",
+        inputNames: ["terms", "limits", "seeds", "w", "scales", "biases"],
+        outputNames: ["state"],
+        source: rescueV3TC8NoSpillSource, header: headerV3, ensureRowContiguous: true, atomicOutputs: true)
+
+    private static let rescueV3TC8SplitNoSpillKernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_rescue_v3_tc8_split4_nospill",
+        inputNames: ["terms", "limits", "seeds", "w", "scales", "biases"],
+        outputNames: ["state"],
+        source: rescueV3TC8NoSpillSource,
+        header: "\(headerV3)#define RESCUE_SPLIT4 1\n",
+        ensureRowContiguous: true, atomicOutputs: true)
+
+    private static let rescueV3TC8NoSpillSource = """
+        const uint lane = thread_index_in_simdgroup;
+        #ifdef RESCUE_SPLIT4
+        const uint k2_sg = simdgroup_index_in_threadgroup;
+        #endif
+        const uint first = threadgroup_position_in_grid.z * 32u;
+        uint wanted = 0u;
+        if ((first + lane) * 4u < uint(LIMIT)) {
+          for (int t = 0; t < 8; ++t) {
+            if (uint(limits[(first + lane) * 8u + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+          }
+        }
+        uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+        if (hits == 0u) return;
+        #ifdef RESCUE_SPLIT4
+        if (lane == 0u && k2_sg == 0u) {
+        #else
+        if (lane == 0u) {
+        #endif
+          atomic_fetch_add_explicit(&state[40], popcount(hits), memory_order_relaxed);
+        }
+        #ifdef RESCUE_SPLIT4
+        uint work_rank = 0u;
+        #endif
+        while (hits != 0u) {
+          const uint at = ctz(hits);
+          hits &= hits - 1u;
+          const uint tile = first + at;
+          uint open = simd_shuffle(wanted, ushort(at));
+          const int ids = metal::min(4, LIMIT - int(tile) * 4);
+          const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+          while (open != 0u) {
+            const uint t = ctz(open);
+            open &= open - 1u;
+            #ifdef RESCUE_SPLIT4
+            if ((work_rank++ & 3u) != k2_sg) continue;
+            #endif
+            float res[4] = {};
+            for (uint k = 0; k < 8; ++k) {
+              const device float* p = terms + (t * 8u + k) * 288u;
+              float xt[8];
+              for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+              plane_scale(xt);
+              const float sum = p[256u + lane];
+              const device ushort* src = base_w + k * 96u;
+              _Pragma("clang loop unroll_count(2)")
+              for (uint r = 0; r < 4; ++r) {
+                const device ushort* v = src + r * 768u;
+                const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+                float wf[12];
+                plane_fragments_raw(bits, wf);
+                const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+                res[r] += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), sum);
+              }
+            }
+            const float val = qwen4_lane_sum<4>(res, lane);
+            if (int(lane) < ids) {
+              const T value = T(val);
+              if (!plane_finite(value)) {
+                atomic_store_explicit(&state[32 + t], 1u, memory_order_relaxed);
+                continue;
+              }
+              const uint id = tile * 4u + lane;
+              const uint key = plane_key(value);
+              if (key < seeds[t]) continue;
+              atomic_fetch_max_explicit(&state[t * 4 + int(id >> 16)],
+                  (key << 16) | (65535u - (id & 65535u)), memory_order_relaxed);
+            }
+          }
+        }
+        """
+
     // MARK: Paired 8-row Metal 4.1 NAX fp4_e2m1 screening + exact 6-bit rescue
 
     private static func preparePair8(
@@ -1911,7 +2000,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         full: @escaping (MLXArray) -> MLXArray
     ) -> Pair8? {
         let built: Pair8? = try? withError { error -> Pair8? in
-            let packed = packNAXFP4Kernel(
+            let packK = Self.naxL2OptEnabled ? packNAXFP4L2OptKernel : packNAXFP4Kernel
+            let packed = packK(
                 sources,
                 grid: (32, 8, Self.n), threadGroup: (32, 8, 1),
                 outputShapes: [[Self.n, 1024], [Self.n], [Self.n, 8]],
@@ -1923,6 +2013,33 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
             let pc = (limit + 63) / 64
             let limTiles = max(Self.tiles, pc * 16)
+            let useSeedWide = Self.k2SeedWide && Self.seedV3WideKernel != nil
+            let seedK = useSeedWide ? Self.seedV3WideKernel! : seedV3Kernel
+            let seedThreads = useSeedWide ? 1024 : 256
+            let seedsLaunch = seedK.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc),
+                ],
+                grid: (seedThreads, 1, 8), threadGroup: (seedThreads, 1, 1),
+                outputShapes: [[8]], outputDTypes: [.uint32])
+            let useRescueSplit = Self.k2RescueSplit
+            let rescueLaunch: MLXFast.MLXFastKernel.Launch
+            if Self.rescueTC8NoSpillEnabled {
+                let rk = useRescueSplit ? rescueV3TC8SplitNoSpillKernel : rescueV3TC8NoSpillKernel
+                let sgs = useRescueSplit ? 4 : 1
+                rescueLaunch = rk.prepare(
+                    template: [("T", DType.bfloat16), ("LIMIT", limit)],
+                    grid: (32, sgs, (limit + 127) / 128), threadGroup: (32, sgs, 1),
+                    outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0)
+            } else {
+                let splitStock = useRescueSplit && Self.rescueV3SplitKernel != nil
+                let rk = splitStock ? Self.rescueV3SplitKernel! : rescueV3Kernel
+                let sgs = splitStock ? 4 : 1
+                rescueLaunch = rk.prepare(
+                    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit)],
+                    grid: (32, sgs, (limit + 127) / 128), threadGroup: (32, sgs, 1),
+                    outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0)
+            }
             let cand = Pair8(
                 wNAX: packed[0], rowScale: packed[1], bounds: packed[2],
                 terms: termsPair8NAXKernel.prepare(
@@ -1937,16 +2054,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     grid: (128, 1, pc), threadGroup: (128, 1, 1),
                     outputShapes: [[limTiles, 8], [pc, 8]],
                     outputDTypes: [.uint16, .uint32]),
-                seeds: seedV3Kernel.prepare(
-                    template: [
-                        ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc),
-                    ],
-                    grid: (256, 1, 8), threadGroup: (256, 1, 1),
-                    outputShapes: [[8]], outputDTypes: [.uint32]),
-                rescue: rescueV3Kernel.prepare(
-                    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit)],
-                    grid: (32, 1, (limit + 127) / 128), threadGroup: (32, 1, 1),
-                    outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0),
+                seeds: seedsLaunch,
+                rescue: rescueLaunch,
                 merge: mergePair8Kernel.prepare(
                     grid: (8, 1, 1), threadGroup: (8, 1, 1),
                     outputShapes: [[4], [4], [4], [4]],
@@ -2016,10 +2125,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 return [ra[0], ra[1], rb[0], rb[1]]
             }
             try error.check()
-            FileHandle.standardError.write(
-                Data(
-                    ("[qwen4-plane-head-pair8] nax fp4: \(probes8.count)/\(probes8.count) probes ok, "
-                        + "selected=\(faster ? "yes" : "no")\n").utf8))
+            let l2s = Self.naxL2OptEnabled ? "on" : "off"
+            let rns = Self.rescueTC8NoSpillEnabled ? (useRescueSplit ? "split4" : "on") : "off"
+            let sws = useSeedWide ? "1024" : "256"
+            let sel = faster ? "yes" : "no"
+            let summary =
+                "[qwen4-plane-head-pair8] nax fp4: \(probes8.count)/\(probes8.count) probes ok, "
+                + "l2opt=\(l2s) seed=\(sws) rescue_nospill=\(rns) selected=\(sel)\n"
+            FileHandle.standardError.write(Data(summary.utf8))
             return faster ? cand : nil
         }
         if built == nil {
@@ -2061,6 +2174,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         header: headerV3 + "\n" + fp4QuantHelper + "\n",
         ensureRowContiguous: true)
 
+    private static let packNAXFP4L2OptKernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_pack_nax_fp4_l2opt",
+        inputNames: ["w", "scales", "biases"],
+        outputNames: ["w_out", "row_scale", "bounds"],
+        source: packNAXFP4Source,
+        header: headerV3 + "\n" + fp4QuantHelper + "\n#define PLANE_NAX_L2OPT 1\n",
+        ensureRowContiguous: true)
+
     private static let termsPair8NAXKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_terms_pair8_nax",
         inputNames: ["a", "b"],
@@ -2088,7 +2209,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const uint lane = thread_position_in_threadgroup.x;
         const uint block = thread_position_in_threadgroup.y;
         const uint row = threadgroup_position_in_grid.z;
+        #ifdef PLANE_NAX_L2OPT
+        threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1], tg_best[1];
+        #else
         threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1];
+        #endif
         const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
         const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
         const uint g = block * 4u + (lane >> 3u);
@@ -2108,13 +2233,26 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         if (lane == 0u && block == 0u) {
           float am = tg_m[0];
           for (uint k = 1; k < 8; ++k) am = metal::max(am, tg_m[k]);
+          #ifdef PLANE_NAX_L2OPT
+          tg_m[0] = am;
+          tg_sc[0] = am / 6.0f + 1.0e-12f;
+          tg_best[0] = -1.0f;
+          #else
           tg_sc[0] = (am * 0.72f) / 6.0f + 1.0e-12f;
+          #endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #ifdef PLANE_NAX_L2OPT
+        const float am = tg_m[0];
+        for (int pass = 0; pass < 11; ++pass) {
+          const float mult = (pass == 8) ? 1.00f : (0.38f + 0.0725f * float(pass));
+          const float inv_a = 1.0f / ((pass < 9) ? ((am * mult) / 6.0f + 1.0e-12f) : tg_sc[0]);
+        #else
         float alpha = tg_sc[0];
         for (int pass = 0; pass < 2; ++pass) {
-          float wc = 0.0f, cc = 0.0f;
           const float inv_a = 1.0f / alpha;
+        #endif
+          float wc = 0.0f, cc = 0.0f;
           for (uint i = 0; i < 8; ++i) {
             float qv;
             fp4_quant_code(wx[i] * inv_a, qv);
@@ -2128,11 +2266,24 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           if (lane == 0u && block == 0u) {
             float swc = 0.0f, scc = 0.0f;
             for (uint k = 0; k < 8; ++k) { swc += tg_wc[k]; scc += tg_cc[k]; }
+            #ifdef PLANE_NAX_L2OPT
+            if (scc > 0.0f && swc > 0.0f) {
+              const float a_opt = swc / scc;
+              const float score = swc * a_opt;
+              if (score > tg_best[0]) { tg_best[0] = score; tg_sc[0] = a_opt; }
+            }
+            #else
             tg_sc[0] = (scc > 0.0f) ? (swc / scc) : 1.0e-12f;
+            #endif
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
+          #ifndef PLANE_NAX_L2OPT
           alpha = tg_sc[0];
+          #endif
         }
+        #ifdef PLANE_NAX_L2OPT
+        const float alpha = tg_sc[0];
+        #endif
         const bool alpha_ok = isfinite(alpha) && alpha > 0.0f;
         const float inv_a = alpha_ok ? (1.0f / alpha) : 0.0f;
         float rest = alpha_ok ? 0.0f : INFINITY;
@@ -2237,10 +2388,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
               const float norm_t = mt[8u];
               uint kr = 0u, sr = 0u;
               if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
-                const device half* bd = bounds + (row0 + n) * 8u;
+                const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
+                const device float4* mt4 = (const device float4*)mt;
+                const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]);
+                const float4 m0 = mt4[0], m1 = mt4[1];
                 float err = 0x1p-19f;
-                _Pragma("clang loop unroll(full)")
-                for (uint bb = 0; bb < 8; ++bb) err += float(bd[bb]) * mt[bb];
+                err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
+                err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
                 kr = plane_key(bfloat((val_hat + err) * norm_t));
                 sr = plane_key(bfloat(val_hat * norm_t));
               } else {
