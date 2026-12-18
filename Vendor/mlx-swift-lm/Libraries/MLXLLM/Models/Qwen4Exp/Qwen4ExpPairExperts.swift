@@ -60,6 +60,35 @@ enum Qwen4ExpPairExperts {
     static let routerEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ROUTER")
     nonisolated(unsafe) private static var routerJoint = false
 
+    /// The deduplicated eight-row front (`pairedDedupFrontLaunch`) dispatches
+    /// one threadgroup for every row tile of all 64 slots, `128 + 1 + 64 * 128`
+    /// in all, and the `(64 - u_count) * 128` past the unique experts only read
+    /// `u_count` and leave (about 3,300 a layer at 38 unique experts, 40 layers a
+    /// paired pass). The strided form (`pairedDedupFrontStridedLaunch`) walks the
+    /// same `u_count * 128` routed items with `experts * 128` threadgroups in a
+    /// grid stride, in the same heavy-first order. Every item runs the stock
+    /// body: the same loads, products, order of additions, roundings and stores
+    /// to the same `yr` slot; only which threadgroup runs it changes. Compared
+    /// bit for bit with the stock dedup front at load (real router routes, the
+    /// realistic, heavy, cold, all-same, all-distinct and synthetic routes, three
+    /// input scales); a difference or an error keeps the
+    /// stock front. `DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE=0` disables, the default
+    /// selects it on the bit comparison alone (no timing race), `=race` races it
+    /// against the slot grid, `=N` (1...63) sets the stride to N experts of tiles
+    /// (default 16, 2,048 threadgroups).
+    static let dedupStrideMode: (enabled: Bool, force: Bool, experts: Int) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return (false, false, 0) }
+        // Default: bit-checked, no load-time timing race (deterministic across
+        // per-pair worker boots). `=race` opts into the warm-cache race.
+        if raw == "race" { return (true, false, 16) }
+        if let n = Int(raw), (1 ... 63).contains(n) { return (true, true, n) }
+        return (true, true, 16)
+    }()
+    /// Whether the strided dedup front was selected at the last load.
+    nonisolated(unsafe) private(set) static var dedupStrided = false
+
     private static func scores(_ gate: Linear, _ first: MLXArray, _ second: MLXArray)
         -> (MLXArray, MLXArray)?
     {
@@ -115,7 +144,7 @@ enum Qwen4ExpPairExperts {
     private static func front(
         _ launch: Launch, _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
         _ logits: (MLXArray, MLXArray), packed: Bool = false, route: Launch? = nil,
-        dedupRoute: Launch? = nil
+        dedupRoute: Launch? = nil, panel: Qwen4ExpGateUpPanel? = nil
     ) -> [MLXArray]? {
         guard first.shape == [1, 4, 2048], second.shape == [1, 4, 2048],
             first.dtype == .bfloat16, second.dtype == .bfloat16,
@@ -125,7 +154,10 @@ enum Qwen4ExpPairExperts {
         var inputs = [first, second]
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
-        if packed {
+        if let panel {
+            guard !packed, dedupRoute != nil, panel.matches(routed) else { return nil }
+            inputs.append(panel.data)
+        } else if packed {
             guard let copy = Qwen4ExpPackedScales.bank(for: routed.weight) else { return nil }
             inputs += [routed.weight, copy.p, copy.nibbles, copy.table, copy.params]
         } else {
@@ -184,13 +216,14 @@ enum Qwen4ExpPairExperts {
     /// window), then one front and one tail over eight rows. Nil: the block
     /// runs once a window.
     static func experts(
-        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
+        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray,
+        plan: PanelPlan? = nil
     ) -> (MLXArray, MLXArray)? {
         guard let found = current(), let banks = ExpertBanks(block),
             let logits = scores(block.gate, first, second),
             let products = front(
-                found.front, banks, first, second, logits, packed: found.packed,
-                route: found.route, dedupRoute: found.dedupRoute)
+                plan?.launch ?? found.front, banks, first, second, logits, packed: found.packed,
+                route: found.route, dedupRoute: found.dedupRoute, panel: plan?.panel)
         else { return nil }
         return tail(
             found.tail, banks, products, packed: found.packed, interleavedSB: found.tailSB)
@@ -206,7 +239,9 @@ enum Qwen4ExpPairExperts {
         lock.withLock {
             selected = nil
             routerJoint = false
+            dedupStrided = false
         }
+        for layer in model.layers { layer.pairedExperts.reset() }
         // Single-window QR=4 check before any compiled MoE trace is created.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let layers = spread(model.layers)
@@ -219,6 +254,7 @@ enum Qwen4ExpPairExperts {
         }
         let start = DispatchTime.now().uptimeNanoseconds
         var tailSBSelected: String?
+        var stridedSelected = false
         var coldBlocks = [Qwen35SparseMoeBlock]()
         for layer in spread(model.layers, count: 12) { coldBlocks.append(layer.mlp) }
         // With DARKBLOOM_QWEN4_PACKED_SCALES_JOINT=1 the launches over the packed
@@ -231,15 +267,43 @@ enum Qwen4ExpPairExperts {
             // unique-expert routed reuse. Bit-checked on all probes + contraction,
             // raced on realistic 38/64-unique overlapping routes.
             var dedupOn = false
+            // The stock dedup front, kept to fall back to from the strided one.
+            var stockDedupFront: Launch?
+            var stridedOn = false
             if !packed, Qwen4ExpExpertFront.pairDedupEnabled,
                 let dedupRoute = Qwen4ExpExpertFront.pairedDedupRouteLaunch(),
-                let dedupFront = Qwen4ExpExpertFront.pairedDedupFrontLaunch(),
-                attempt({
-                    try dedupFrontWins(layers.map(\.mlp), pair, dedupFront, dedupRoute) ? true : nil
-                }) == true
+                let dedupFront = Qwen4ExpExpertFront.pairedDedupFrontLaunch()
             {
-                lock.withLock { selected = (.default, dedupFront, pair.tail, false, nil, dedupRoute, false) }
-                dedupOn = true
+                // Grid-stride routed tiles (`DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE`)
+                // first: the same bit checks and race against the fused front as
+                // the stock dedup front, which is tried next if it loses or differs.
+                var fronts: [(front: Launch, strided: Bool)] = []
+                if dedupStrideMode.enabled,
+                    let strided = Qwen4ExpExpertFront.pairedDedupFrontStridedLaunch(
+                        experts: dedupStrideMode.experts)
+                {
+                    fronts.append((strided, true))
+                }
+                fronts.append((dedupFront, false))
+                for candidate in fronts {
+                    guard
+                        attempt({
+                            try dedupFrontWins(
+                                layers.map(\.mlp), pair, candidate.front, dedupRoute,
+                                label: candidate.strided
+                                    ? "pair dedup front strided vs fused front"
+                                    : "pair dedup front vs fused front")
+                                ? true : nil
+                        }) == true
+                    else { continue }
+                    lock.withLock {
+                        selected = (.default, candidate.front, pair.tail, false, nil, dedupRoute, false)
+                    }
+                    dedupOn = true
+                    stockDedupFront = dedupFront
+                    stridedOn = candidate.strided
+                    break
+                }
             }
             // Split route (off unless asked for): taken only if bit-equal and faster.
             var splitRoute: Launch?
@@ -288,9 +352,21 @@ enum Qwen4ExpPairExperts {
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
+            if same != true, stridedOn, let stock = stockDedupFront {
+                // Back to the stock dedup front, keeping every other choice.
+                lock.withLock {
+                    if let cur = selected {
+                        selected = (.default, stock, cur.tail, cur.packed, cur.route, cur.dedupRoute, cur.tailSB)
+                    }
+                }
+                stridedOn = false
+                for layer in layers { layer.pairedExperts.reset() }
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
             if same != true, dedupOn {
                 lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil, false) }
                 dedupOn = false
+                stridedOn = false
                 tailSBLabel = nil
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
@@ -312,7 +388,20 @@ enum Qwen4ExpPairExperts {
                 for layer in layers { layer.pairedExperts.reset() }
                 continue
             }
+            if dedupOn, let cur = current(), let route = cur.dedupRoute,
+                attempt({
+                    try installPanels(model.layers, incumbent: cur.front, route: route) ? true : nil
+                }) == true
+            {
+                let ok = attempt { try replayMatches(layers) ? true : nil } == true
+                if !ok {
+                    // All layers revert together, before any serving trace is warmed.
+                    for layer in model.layers { layer.pairedExperts.reset() }
+                }
+                FileHandle.standardError.write(Data("[qwen4-pair-gate-up-panel] replay=\(ok)\n".utf8))
+            }
             tailSBSelected = tailSBLabel
+            stridedSelected = stridedOn && dedupOn
             // The other layers' traces would be built in the first paired round.
             _ = attempt { try warmTraces(model.layers) ? true : nil }
             break
@@ -323,6 +412,8 @@ enum Qwen4ExpPairExperts {
         let routerOn = ok && lock.withLock { routerJoint }
         let splitOn = ok && lock.withLock { selected?.route.map { _ in true } ?? false }
         let dedupActive = ok && lock.withLock { selected?.dedupRoute.map { _ in true } ?? false }
+        let stridedActive = dedupActive && stridedSelected
+        lock.withLock { dedupStrided = stridedActive }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-pair-experts] load-time self-check: "
@@ -330,6 +421,7 @@ enum Qwen4ExpPairExperts {
             + "[qwen4-pair-router] \(routerOn ? "on" : "off")\n"
             + "[qwen4-pair-split-route] \(splitOn ? "on" : "off")\n"
             + "[qwen4-pair-dedup-front] \(dedupActive ? "on" : "off")\n"
+            + "[qwen4-pair-dedup-stride] \(stridedActive ? "on experts=\(dedupStrideMode.experts)" : "off")\n"
             + "[qwen4-pair-tail-sb] \(ok ? (tailSBSelected ?? "off") : "off")\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
@@ -429,7 +521,8 @@ enum Qwen4ExpPairExperts {
     /// race `dedupRoute + dedupFront + tail` against `fused.front + tail`.
     private static func dedupFrontWins(
         _ blocks: [Qwen35SparseMoeBlock], _ fused: (front: Launch, tail: Launch),
-        _ dedupFront: Launch, _ dedupRoute: Launch
+        _ dedupFront: Launch, _ dedupRoute: Launch,
+        label: String = "pair dedup front vs fused front"
     ) throws -> Bool {
         var cases = [(banks: ExpertBanks, a: MLXArray, b: MLXArray, logits: (MLXArray, MLXArray))]()
         for (i, block) in blocks.enumerated() {
@@ -462,7 +555,7 @@ enum Qwen4ExpPairExperts {
         else { return false }
         if Qwen4ExpExpertFront.pairDedupMode.force { return true }
         return try Qwen4ExpKernelChoice.preferAlternative(
-            "pair dedup front vs fused front", outputs: 2, timeGraphConstruction: false,
+            label, outputs: 2, timeGraphConstruction: false,
             trials: 12, cutoff: 0.99
         ) { alternative, i in
             var outA: MLXArray?
@@ -475,6 +568,90 @@ enum Qwen4ExpPairExperts {
                     let products = front(
                         alternative ? dedupFront : fused.front, c.banks, inA, inB, c.logits,
                         dedupRoute: alternative ? dedupRoute : nil),
+                    let y = tail(fused.tail, c.banks, products)
+                else { return [] }
+                outA = y.0
+                outB = y.1
+            }
+            guard let outA, let outB else { return [] }
+            return [outA, outB]
+        }
+    }
+
+    /// Eight rows of eight ranks with all 64 slots on distinct experts
+    /// (`u_count` 64, the most strided passes) or every row on the same eight
+    /// experts (`u_count` 8, threadgroups with no item).
+    private static func uniqueLogits(distinct: Bool, layerOffset: Int) -> (MLXArray, MLXArray) {
+        var scores = [Float](repeating: 0, count: 8 * 256)
+        for t in 0 ..< 8 {
+            for k in 0 ..< 8 {
+                let eid =
+                    distinct
+                    ? ((t * 8 + k) * 3 + layerOffset * 5) & 255
+                    : ((k * 31 + 5 + layerOffset * 3) & 255)
+                scores[t * 256 + eid] = 8.0 - Float(k) * 0.5 + Float(t) * 0.01
+            }
+        }
+        let both = MLXArray(scores).reshaped(1, 8, 256).asType(.bfloat16)
+        return (half(both, 0), half(both, 1))
+    }
+
+    /// The strided dedup front against the stock dedup front, all five outputs,
+    /// on real router routes at three input scales and on the realistic,
+    /// heavy, cold, all-distinct, all-same and synthetic routes; then
+    /// `dedupRoute + front + tail` chained over the probe layers on the
+    /// realistic routes. False keeps the stock dedup front.
+    private static func stridedDedupWins(
+        _ blocks: [Qwen35SparseMoeBlock], _ fused: (front: Launch, tail: Launch),
+        _ dedupFront: Launch, _ strided: Launch, _ dedupRoute: Launch
+    ) throws -> Bool {
+        var cases = [(banks: ExpertBanks, a: MLXArray, b: MLXArray, logits: (MLXArray, MLXArray))]()
+        for (i, block) in blocks.enumerated() {
+            guard let banks = ExpertBanks(block) else { return false }
+            let realistic = realisticOverlapLogits(layerOffset: i)
+            var extra: [(MLXArray, MLXArray)] = [
+                realistic,
+                overlapLogits(cnts: heavyCnts, layerOffset: i),
+                overlapLogits(cnts: coldCnts[i % coldCnts.count], layerOffset: i),
+                uniqueLogits(distinct: true, layerOffset: i),
+                uniqueLogits(distinct: false, layerOffset: i),
+            ]
+            if i == 0 { extra += syntheticLogits() }
+            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                let key = MLXRandom.key(UInt64(0x5044_5300 + 8 * i + j))
+                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
+                else { return false }
+                var routes = [(la, lb)]
+                if j == 0 { routes += extra }
+                for logits in routes {
+                    guard
+                        let want = front(dedupFront, banks, a, b, logits, dedupRoute: dedupRoute),
+                        let got = front(strided, banks, a, b, logits, dedupRoute: dedupRoute),
+                        try Qwen4ExpExpertFront.matches(want, got)
+                    else { return false }
+                }
+                if j == 0 { cases.append((banks, a, b, realistic)) }
+            }
+        }
+        guard cases.count == blocks.count, !cases.isEmpty else { return false }
+        if dedupStrideMode.force { return true }
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "pair dedup front strided vs slots", outputs: 2, timeGraphConstruction: false,
+            trials: 12, cutoff: 0.99
+        ) { alternative, i in
+            var outA: MLXArray?
+            var outB: MLXArray?
+            for step in 0 ..< 3 {
+                let c = cases[(i + step) % cases.count]
+                let inA = outA.map { c.a + ($0 - $0) } ?? c.a
+                let inB = outB.map { c.b + ($0 - $0) } ?? c.b
+                guard
+                    let products = front(
+                        alternative ? strided : dedupFront, c.banks, inA, inB, c.logits,
+                        dedupRoute: dedupRoute),
                     let y = tail(fused.tail, c.banks, products)
                 else { return [] }
                 outA = y.0
@@ -606,6 +783,115 @@ enum Qwen4ExpPairExperts {
         }
         let both = MLXArray(scores).reshaped(1, 8, 256).asType(.bfloat16)
         return (half(both, 0), half(both, 1))
+    }
+
+    /// A candidate runs only where the existing compact route passed. Keep
+    /// the alternate layout with the layer and let the compiled trace capture
+    /// it as a constant just like the original banks.
+    struct PanelPlan: @unchecked Sendable {
+        let panel: Qwen4ExpGateUpPanel
+        let launch: Launch
+    }
+
+    private struct PanelProbe {
+        let banks: ExpertBanks
+        let panel: Qwen4ExpGateUpPanel
+        let a: MLXArray
+        let b: MLXArray
+        let logits: (MLXArray, MLXArray)
+    }
+
+    private static func installPanels(
+        _ layers: [Qwen4ExpDecoderLayer], incumbent: Launch, route: Launch
+    ) throws -> Bool {
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PAIR_GATE_UP_PANEL"),
+            dedupStrideMode.enabled, layers.count == 40
+        else { return false }
+        let bytes = 256 * 512 * 576 * 4 * layers.count
+        let ram = Int(ProcessInfo.processInfo.physicalMemory)
+        guard Memory.activeMemory + bytes + (16 << 30) <= min(ram, Memory.memoryLimit)
+        else { return false }
+
+        // Only the probe layers need a copy unless a schedule wins.
+        var panels = [ObjectIdentifier: Qwen4ExpGateUpPanel]()
+        func copy(_ bank: Packed) throws -> Qwen4ExpGateUpPanel? {
+            let key = ObjectIdentifier(bank.weight)
+            if let hit = panels[key] { return hit.matches(bank) ? hit : nil }
+            guard let panel = try Qwen4ExpGateUpPanel.make(bank) else { return nil }
+            panels[key] = panel
+            return panel
+        }
+        var checks = [(PanelProbe, [MLXArray])]()
+        var race = [PanelProbe]()
+        for (i, layer) in spread(layers, count: 6).enumerated() {
+            guard let banks = ExpertBanks(layer.mlp), let panel = try copy(banks.routed.gateUp)
+            else { return false }
+            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                let key = MLXRandom.key(UInt64(0x4755_0000 + 8 * i + j))
+                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(layer.mlp.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(layer.mlp.gate, b)
+                else { return false }
+                var routes = [(la, lb)]
+                if j == 0 {
+                    let timed = i % 3 == 0 ? realisticOverlapLogits(layerOffset: i)
+                        : overlapLogits(cnts: coldCnts[i % 3], layerOffset: i)
+                    race.append(PanelProbe(banks: banks, panel: panel, a: a, b: b, logits: timed))
+                    routes.append(timed)
+                    if i == 0 {
+                        routes += syntheticLogits() + [
+                            uniqueLogits(distinct: true, layerOffset: i),
+                            uniqueLogits(distinct: false, layerOffset: i),
+                            overlapLogits(cnts: heavyCnts, layerOffset: i),
+                        ]
+                    }
+                }
+                for logits in routes {
+                    guard let want = front(incumbent, banks, a, b, logits, dedupRoute: route)
+                    else { return false }
+                    try checkedEval(want)
+                    checks.append((PanelProbe(banks: banks, panel: panel, a: a, b: b, logits: logits), want))
+                }
+            }
+        }
+        func run(_ p: PanelProbe, _ launch: Launch?) -> [MLXArray]? {
+            front(launch ?? incumbent, p.banks, p.a, p.b, p.logits, dedupRoute: route,
+                  panel: launch == nil ? nil : p.panel)
+        }
+        var best: Launch?
+        for schedule in [Qwen4ExpExpertFront.PanelSchedule.direct, .broadcast, .preload] {
+            guard let candidate = Qwen4ExpExpertFront.pairedDedupFrontStridedLaunch(
+                experts: dedupStrideMode.experts, panel: schedule),
+                try Qwen4ExpExpertFront.pairedDedupContractionMatches(candidate, route, panel: true)
+            else { continue }
+            var exact = true
+            for (p, want) in checks {
+                guard let got = run(p, candidate), try Qwen4ExpExpertFront.matches(want, got)
+                else { exact = false; break }
+            }
+            guard exact else { continue }
+            // Two independent banks per call, three calls per timed sample.
+            let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                "pair gate up panel " + schedule.rawValue, outputs: 10, timeGraphConstruction: false,
+                trials: 16, cutoff: best == nil ? 0.975 : 0.985
+            ) { alt, i in
+                let kernel = alt ? candidate : best
+                guard let a = run(race[2 * i], kernel), let b = run(race[2 * i + 1], kernel)
+                else { return [] }
+                return a + b
+            }
+            if wins { best = candidate }
+        }
+        guard let best else { return false }
+        var plans = [PanelPlan]()
+        for layer in layers {
+            guard let banks = ExpertBanks(layer.mlp), let panel = try copy(banks.routed.gateUp)
+            else { return false }
+            plans.append(PanelPlan(panel: panel, launch: best))
+        }
+        for (layer, plan) in zip(layers, plans) { layer.pairedExperts.reset(panel: plan) }
+        return true
     }
 
     private static func choosePairTailSB(
@@ -794,18 +1080,25 @@ final class Qwen4ExpPairedBlock: @unchecked Sendable {
         return (out[0], out[1])
     }
 
-    /// Forget the trace (load-time only: a trace keeps the router it was built with).
-    func reset() {
-        lock.withLock { compiled = nil }
+    private var panelPlan: Qwen4ExpPairExperts.PanelPlan?
+
+    /// Forget the trace at load time when its router or weight layout changes.
+    func reset(panel: Qwen4ExpPairExperts.PanelPlan? = nil) {
+        lock.withLock {
+            compiled = nil
+            panelPlan = panel
+        }
     }
 
     private func trace(_ block: Qwen35SparseMoeBlock) -> @Sendable ([MLXArray]) -> [MLXArray] {
         lock.withLock {
             if let compiled { return compiled }
+            let plan = panelPlan
             // The layer owns both the block and this trace.
             nonisolated(unsafe) let body = compile(inputs: [], outputs: []) {
                 [unowned block] (args: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.experts(block, args[0], args[1]).map { [$0.0, $0.1] } ?? []
+                Qwen4ExpPairExperts.experts(block, args[0], args[1], plan: plan)
+                    .map { [$0.0, $0.1] } ?? []
             }
             let run: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }
             compiled = run
