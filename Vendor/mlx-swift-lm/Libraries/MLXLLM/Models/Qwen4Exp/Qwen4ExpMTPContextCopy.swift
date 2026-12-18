@@ -146,6 +146,21 @@ final class Qwen4ExpMTPContextCopy {
     /// realignment counts as long, as without it. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
+    /// Promote immediately only on requests dominated by verified long copies:
+    /// `confirm = 0` needs more fully accepted long-copy rounds than other
+    /// finalized rounds so far in this request.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_DRAFTED_GUARD=0/off` removes the
+    /// condition. Read once.
+    static let realignLongDraftedGuard = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_DRAFTED_GUARD")
+
+    /// Fully accepted long-copy rounds minus other finalized rounds (this request).
+    private var longCopyBalance = 0
+
+    func noteFinalizedRound(fullLongCopy: Bool) {
+        guard Self.realignLongDraftedGuard else { return }
+        longCopyBalance += fullLongCopy ? 1 : -1
+    }
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -315,7 +330,9 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
+        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence,
+            !Self.realignLongDraftedGuard || longCopyBalance > 0
+        {
             confirm = 0
         }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)

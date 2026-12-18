@@ -3358,6 +3358,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copiesFullLongWindow && state.roundDraftSteps > 0
             && state.singleRequestCopyDepth == state.roundDraftSteps
             && committedDraftCount == state.roundDraftSteps
+        state.contextCopy?.noteFinalizedRound(fullLongCopy: fullLongCopy)
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
         state.copyBreakCounted = false
         if fullLongCopy {
