@@ -197,6 +197,7 @@ enum Qwen4ExpPairExperts {
             selected = nil
             routerJoint = false
         }
+        Qwen4ExpRouterGEMV.setPairCompactSelected(false)
         // Single-window QR=4 check before any compiled MoE trace is created.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let layers = spread(model.layers)
@@ -205,16 +206,20 @@ enum Qwen4ExpPairExperts {
             Device.defaultDevice().deviceType == .gpu, Qwen4ExpAffineQMV.isEnabled()
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
+        var dedup1PassSelected = false
         // With DARKBLOOM_QWEN4_PACKED_SCALES_JOINT=1 the launches over the packed
         // routed banks come first; any difference keeps the dense launches below.
         for packed in Qwen4ExpPackedScales.jointEnabled ? [true, false] : [false] {
             guard let pair = attempt({ try expertLaunches(layers.map(\.mlp), packed: packed) })
             else { continue }
             lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
-            // Deduplicated 8-row front: 1-TG route+compact + 4x shared reuse +
-            // unique-expert routed reuse. Bit-checked on all probes + contraction,
-            // raced on realistic 38/64-unique overlapping routes.
+            // Deduplicated 8-row front: 1-TG route+compact (heavy-first) + 8x shared
+            // reuse + unique-expert routed reuse. Bit-checked on all probes +
+            // contraction, raced on realistic 38/64-unique overlapping routes.
             var dedupOn = false
+            var dedup1PassOn = false
+            var baseDedupFront: Launch?
+            var baseDedupRoute: Launch?
             if !packed, Qwen4ExpExpertFront.pairDedupEnabled,
                 let dedupRoute = Qwen4ExpExpertFront.pairedDedupRouteLaunch(),
                 let dedupFront = Qwen4ExpExpertFront.pairedDedupFrontLaunch(),
@@ -224,6 +229,28 @@ enum Qwen4ExpPairExperts {
             {
                 lock.withLock { selected = (.default, dedupFront, pair.tail, false, nil, dedupRoute) }
                 dedupOn = true
+                baseDedupFront = dedupFront
+                baseDedupRoute = dedupRoute
+            }
+            // Single-pass 8-token deduplicated front (48 GPR, 0 B spill, 8 KiB TGP):
+            // pure-register cnt==1 fast path + 1x weight read for all cnt=2..8 heavy
+            // experts. Bit-checked on all probes (including cnt=1..8) and load-raced
+            // against the current incumbent front.
+            if !packed, Qwen4ExpExpertFront.pairDedupEnabled,
+                Qwen4ExpExpertFront.pairDedup1PassEnabled,
+                let dedupRoute = baseDedupRoute ?? Qwen4ExpExpertFront.pairedDedupRouteLaunch(),
+                let onePass = Qwen4ExpExpertFront.pairedDedupFront1PassLaunch(),
+                attempt({
+                    try dedupFront1PassWins(
+                        layers.map(\.mlp), pair,
+                        incumbentFront: baseDedupFront ?? pair.front,
+                        incumbentDedupRoute: baseDedupFront != nil ? dedupRoute : nil,
+                        onePassFront: onePass, dedupRoute: dedupRoute) ? true : nil
+                }) == true
+            {
+                lock.withLock { selected = (.default, onePass, pair.tail, false, nil, dedupRoute) }
+                dedupOn = true
+                dedup1PassOn = true
             }
             // Split route (off unless asked for): taken only if bit-equal and faster.
             var splitRoute: Launch?
@@ -247,6 +274,19 @@ enum Qwen4ExpPairExperts {
                 } : nil
             if wins == true { lock.withLock { routerJoint = true } }
             var same: Bool? = attempt { try replayMatches(layers) ? true : nil }
+            if same != true, dedup1PassOn {
+                if let baseDedupFront, let baseDedupRoute {
+                    lock.withLock {
+                        selected = (.default, baseDedupFront, pair.tail, false, nil, baseDedupRoute)
+                    }
+                } else {
+                    lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
+                    dedupOn = false
+                }
+                dedup1PassOn = false
+                for layer in layers { layer.pairedExperts.reset() }
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
             if same != true, dedupOn {
                 lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
                 dedupOn = false
@@ -261,6 +301,7 @@ enum Qwen4ExpPairExperts {
             if same != true, wins == true {
                 // Back to one router launch a window, as before this choice.
                 lock.withLock { routerJoint = false }
+                Qwen4ExpRouterGEMV.setPairCompactSelected(false)
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
@@ -269,6 +310,7 @@ enum Qwen4ExpPairExperts {
                 for layer in layers { layer.pairedExperts.reset() }
                 continue
             }
+            dedup1PassSelected = dedup1PassOn
             // The other layers' traces would be built in the first paired round.
             _ = attempt { try warmTraces(model.layers) ? true : nil }
             break
@@ -276,15 +318,19 @@ enum Qwen4ExpPairExperts {
         served = 0
         let ok = lock.withLock { selected != nil }
         let routerOn = ok && lock.withLock { routerJoint }
+        let routerCompactOn = routerOn && Qwen4ExpRouterGEMV.isPairCompactSelected
         let splitOn = ok && lock.withLock { selected?.route.map { _ in true } ?? false }
         let dedupActive = ok && lock.withLock { selected?.dedupRoute.map { _ in true } ?? false }
+        let dedup1PassActive = dedupActive && dedup1PassSelected
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-pair-experts] load-time self-check: "
             + "\(ok ? "bit-exact" : "kept two launches"), \(String(format: "%.0f", ms)) ms\n"
             + "[qwen4-pair-router] \(routerOn ? "on" : "off")\n"
+            + "[qwen4-pair-router-compact] \(routerCompactOn ? "on" : "off")\n"
             + "[qwen4-pair-split-route] \(splitOn ? "on" : "off")\n"
             + "[qwen4-pair-dedup-front] \(dedupActive ? "on" : "off")\n"
+            + "[qwen4-pair-dedup-front-1pass] \(dedup1PassActive ? "on" : "off")\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 
@@ -437,6 +483,109 @@ enum Qwen4ExpPairExperts {
         }
     }
 
+    /// Heavy-overlap 8-token route (29 unique experts out of 64 slots) covering
+    /// every multiplicity bucket `cnt = 8, 7, 6, 5, 4, 3, 2, 1` (`1x8 + 1x7 + 1x6
+    /// + 1x5 + 1x4 + 2x3 + 6x2 + 16x1`) across cross-window & varying-rank slots.
+    private static func heavyOverlapLogits(layerOffset: Int) -> (MLXArray, MLXArray) {
+        var scores = [Float](repeating: 0, count: 8 * 256)
+        func eid(_ idx: Int) -> Int { (idx * 37 + layerOffset * 7) & 255 }
+        func set(_ tok: Int, _ slot: Int, _ idx: Int) {
+            scores[tok * 256 + eid(idx)] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
+        }
+        // cnt=8 (idx 0)
+        for t in 0 ..< 8 { set(t, 0, 0) }
+        // cnt=7 (idx 1) + start of cnt=6 (idx 2)
+        for t in 0 ..< 7 { set(t, 1, 1) }
+        set(7, 1, 2)
+        // finish cnt=6 (idx 2) + start of cnt=5 (idx 3)
+        for t in 0 ..< 5 { set(t, 2, 2) }
+        for t in 5 ..< 8 { set(t, 2, 3) }
+        // finish cnt=5 (idx 3) + cnt=4 (idx 4) + start of cnt=3 (idx 5)
+        set(0, 3, 3); set(1, 3, 3)
+        for t in 2 ..< 6 { set(t, 3, 4) }
+        set(6, 3, 5); set(7, 3, 5)
+        // finish cnt=3 (idx 5) + cnt=3 (idx 6) + 2x cnt=2 (idx 7, 8)
+        set(0, 4, 5)
+        for t in 1 ..< 4 { set(t, 4, 6) }
+        set(4, 4, 7); set(5, 4, 7)
+        set(6, 4, 8); set(7, 4, 8)
+        // 4x cnt=2 (idx 9..12)
+        for p in 0 ..< 4 {
+            set(2 * p, 5, 9 + p); set(2 * p + 1, 5, 9 + p)
+        }
+        // 16x cnt=1 (idx 13..28)
+        var next = 13
+        for slot in 6 ... 7 {
+            for t in 0 ..< 8 { set(t, slot, next); next += 1 }
+        }
+        let both = MLXArray(scores).reshaped(1, 8, 256).asType(.bfloat16)
+        return (half(both, 0), half(both, 1))
+    }
+
+    /// Bit-check the single-pass 8-token deduplicated front on all real probes,
+    /// `realisticOverlapLogits` (`cnt = 1..4`), `heavyOverlapLogits` (`cnt = 1..8`),
+    /// `syntheticLogits()` (`ties`, `shared`), and contraction; then race against
+    /// `incumbentFront` across a realistic mix of moderate and heavy-overlap routes.
+    private static func dedupFront1PassWins(
+        _ blocks: [Qwen35SparseMoeBlock], _ fused: (front: Launch, tail: Launch),
+        incumbentFront: Launch, incumbentDedupRoute: Launch?,
+        onePassFront: Launch, dedupRoute: Launch
+    ) throws -> Bool {
+        var cases = [(banks: ExpertBanks, a: MLXArray, b: MLXArray, logits: (MLXArray, MLXArray))]()
+        for (i, block) in blocks.enumerated() {
+            guard let banks = ExpertBanks(block) else { return false }
+            let overlap = realisticOverlapLogits(layerOffset: i)
+            let heavy = heavyOverlapLogits(layerOffset: i)
+            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                let key = MLXRandom.key(UInt64(0x5041_7200 + 8 * i + j))
+                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
+                else { return false }
+                var routes = [(la, lb)]
+                if j == 0 { routes += [overlap, heavy] }
+                if i == 0, j == 0 { routes += syntheticLogits() }
+                for logits in routes {
+                    guard
+                        let want = front(fused.front, banks, a, b, logits),
+                        let got = front(onePassFront, banks, a, b, logits, dedupRoute: dedupRoute),
+                        try Qwen4ExpExpertFront.matches(want, got)
+                    else { return false }
+                }
+                if j == 0 {
+                    cases.append((banks, a, b, i == 1 ? heavy : overlap))
+                }
+            }
+        }
+        guard try Qwen4ExpExpertFront.pairedDedupContractionMatches(onePassFront, dedupRoute),
+            cases.count == 3
+        else { return false }
+        if Qwen4ExpExpertFront.pairDedup1PassMode.force { return true }
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "pair dedup 1pass vs incumbent", outputs: 2, timeGraphConstruction: false,
+            trials: 12, cutoff: 0.99
+        ) { alternative, i in
+            var outA: MLXArray?
+            var outB: MLXArray?
+            for step in 0 ..< 3 {
+                let c = cases[(i + step) % cases.count]
+                let inA = outA.map { c.a + ($0 - $0) } ?? c.a
+                let inB = outB.map { c.b + ($0 - $0) } ?? c.b
+                guard
+                    let products = front(
+                        alternative ? onePassFront : incumbentFront, c.banks, inA, inB, c.logits,
+                        dedupRoute: alternative ? dedupRoute : incumbentDedupRoute),
+                    let y = tail(fused.tail, c.banks, products)
+                else { return [] }
+                outA = y.0
+                outB = y.1
+            }
+            guard let outA, let outB else { return [] }
+            return [outA, outB]
+        }
+    }
+
     /// The split-route front against the fused one on the probe layers: all five
     /// outputs (and the contraction case), then the chain front, tail timed over
     /// the three layers. False keeps the fused front.
@@ -498,7 +647,9 @@ enum Qwen4ExpPairExperts {
         _ blocks: [Qwen35SparseMoeBlock], _ frontLaunch: Launch, packed: Bool = false
     ) throws -> Bool
     {
+        Qwen4ExpRouterGEMV.setPairCompactSelected(false)
         var cases = [(gate: Linear, a: MLXArray, b: MLXArray)]()
+        var compactExact = Qwen4ExpRouterGEMV.pairCompactMode.enabled
         for (i, block) in blocks.enumerated() {
             guard let banks = ExpertBanks(block) else { return false }
             for (j, factor) in [Float(1), 4, 0.05].enumerated() {
@@ -507,18 +658,51 @@ enum Qwen4ExpPairExperts {
                 let (a, b) = (half(x, 0), half(x, 1))
                 guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
                     let lb = Qwen4ExpRouterGEMV.apply(block.gate, b),
-                    let joint = Qwen4ExpRouterGEMV.applyPair(block.gate, a, b),
+                    let joint = Qwen4ExpRouterGEMV.applyPair(block.gate, a, b, compact: false),
                     let want = front(frontLaunch, banks, a, b, (la, lb), packed: packed),
                     let got = front(frontLaunch, banks, a, b, joint, packed: packed)
                 else { return false }
                 guard try Qwen4ExpExpertFront.matches([la, lb], [joint.0, joint.1]),
                     try Qwen4ExpExpertFront.matches(want, got)
                 else { return false }
+                if compactExact {
+                    if let compactJoint = Qwen4ExpRouterGEMV.applyPair(
+                        block.gate, a, b, compact: true),
+                        try Qwen4ExpExpertFront.matches([la, lb], [compactJoint.0, compactJoint.1])
+                    {
+                        // Bit-exact with `apply` on this probe.
+                    } else {
+                        compactExact = false
+                    }
+                }
                 cases.append((block.gate, a, b))
             }
         }
         guard !cases.isEmpty else { return false }
-        return try Qwen4ExpKernelChoice.preferAlternative(
+        if compactExact {
+            let useCompact: Bool
+            if Qwen4ExpRouterGEMV.pairCompactMode.force {
+                useCompact = true
+            } else {
+                useCompact = try Qwen4ExpKernelChoice.preferAlternative(
+                    "pair router compact vs stock", outputs: 32, timeGraphConstruction: false,
+                    trials: 12, cutoff: 0.99
+                ) { alternative, i in
+                    var out = [MLXArray]()
+                    for n in 0 ..< 16 {
+                        let c = cases[(i * 16 + n) % cases.count]
+                        guard
+                            let p = Qwen4ExpRouterGEMV.applyPair(
+                                c.gate, c.a, c.b, compact: alternative)
+                        else { return [] }
+                        out += [p.0, p.1]
+                    }
+                    return out
+                }
+            }
+            Qwen4ExpRouterGEMV.setPairCompactSelected(useCompact)
+        }
+        let won = try Qwen4ExpKernelChoice.preferAlternative(
             "pair router two inputs", outputs: 32, timeGraphConstruction: false
         ) { alternative, i in
             var out = [MLXArray]()
@@ -536,6 +720,8 @@ enum Qwen4ExpPairExperts {
             }
             return out
         }
+        if !won { Qwen4ExpRouterGEMV.setPairCompactSelected(false) }
+        return won
     }
 
     /// Scores of eight rows: tied, and four experts shared by every row at

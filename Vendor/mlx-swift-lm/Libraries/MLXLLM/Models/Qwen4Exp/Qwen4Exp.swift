@@ -3054,8 +3054,12 @@ final class Qwen4ExpDecoderLayer: Module {
             first = Qwen4ExpActivation.keep(x)
             second = Qwen4ExpActivation.keep(y)
         }
-        let (mixedA, hyperA, injectA) = attnHyperConnection(first)
-        let (mixedB, hyperB, injectB) = attnHyperConnection(second)
+        let pairMix: ((MLXArray, MLXArray, MLXArray), (MLXArray, MLXArray, MLXArray)) =
+            Qwen4ExpHCWindow.pairing(hyper: second) {
+                (attnHyperConnection(first), attnHyperConnection(second))
+            }
+        let (mixedA, hyperA, injectA) = pairMix.0
+        let (mixedB, hyperB, injectB) = pairMix.1
         guard let pair = gdn.pairedInputs(mixedA, mixedB) else { return nil }
         return (
             PreparedInput(mixer: (hyperA, mixedA, injectA), projection: pair.0, both: pair.both),
@@ -4624,19 +4628,31 @@ final class Qwen4ExpTextModelInner: Module {
                 if Qwen4ExpCopyPrefix.pairLeadShare, layer.isLinear, layer.hasPLE,
                     let ple = layer.ple, Qwen4ExpVerifyTile8.window?.pairedInput != nil
                 {
-                    let hiddenA = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(a)), inputIds: firstIds,
-                        recurrentState: [firstState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    guard
-                        secondState.seedFromDetached(
-                            Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState)
-                    else { return false }
-                    let hiddenB = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(b)), inputIds: secondIds,
-                        recurrentState: [secondState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    pleHidden = (hiddenA, hiddenB)
+                    let baseA = Qwen4ExpActivation.keep(layer.materialize(a))
+                    let baseB = Qwen4ExpActivation.keep(layer.materialize(b))
+                    switch ple.cbv2ForwardPair8(
+                        baseA, baseB, firstIds: firstIds, secondIds: secondIds,
+                        firstState: firstState, secondState: secondState, addResidual: true)
+                    {
+                    case .ok(let hiddenA, let hiddenB):
+                        pleHidden = (hiddenA, hiddenB)
+                    case .seedFailed:
+                        return false
+                    case .fallback:
+                        let hiddenA = ple.cbv2Forward(
+                            baseA, inputIds: firstIds,
+                            recurrentState: [firstState], captureRecurrentWindow: true,
+                            tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                        guard
+                            secondState.seedFromDetached(
+                                Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState)
+                        else { return false }
+                        let hiddenB = ple.cbv2Forward(
+                            baseB, inputIds: secondIds,
+                            recurrentState: [secondState], captureRecurrentWindow: true,
+                            tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                        pleHidden = (hiddenA, hiddenB)
+                    }
                 }
                 let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
                 func seed() -> Bool {
@@ -4718,6 +4734,9 @@ final class Qwen4ExpTextModelInner: Module {
                 let held =
                     Qwen4ExpPairExperts.isServed
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
+                let holds =
+                    held != nil && Qwen4ExpHCWindow.pairsMLP
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
@@ -4726,7 +4745,7 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first, pleHidden: pleHidden?.0)
+                        expertsInput: held?.first, mixerHold: holds?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
                     if let first = viewA, !shared {
                         // The second window's view opens after the first's write.
@@ -4741,11 +4760,24 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second, pleHidden: pleHidden?.1)
+                        expertsInput: held?.second, mixerHold: holds?.second, pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
                     return true
                 }
                 guard seeded else { return false }
+                if let held, let holds {
+                    let mixed = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+                        layer.pairedMLPMixers(holds.first, holds.second)
+                    }
+                    if let first = mixed.first {
+                        held.first.rows = first.rows
+                        a = first.residual
+                    }
+                    if let second = mixed.second {
+                        held.second.rows = second.rows
+                        b = second.residual
+                    }
+                }
                 if let held {
                     guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
                     let out = layer.pairedBranches(rowsA, rowsB)

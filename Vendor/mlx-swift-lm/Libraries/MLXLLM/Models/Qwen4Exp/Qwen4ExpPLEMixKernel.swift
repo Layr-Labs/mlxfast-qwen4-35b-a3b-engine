@@ -62,9 +62,12 @@ enum Qwen4ExpPLEMixKernel {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verdicts: [GeometryKey: Bool] = [:]
+    nonisolated(unsafe) private static var pair8Verdicts: [GeometryKey: Bool] = [:]
     nonisolated(unsafe) private static var constantsCache: [GeometryKey: Constants] = [:]
     nonisolated(unsafe) private static var launchCache:
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var pair8LaunchCache:
+        [GeometryKey: MLXFast.MLXFastKernel.Launch] = [:]
 
     private static func constants(for key: GeometryKey, eps: Float) -> Constants {
         lock.withLock {
@@ -124,6 +127,77 @@ enum Qwen4ExpPLEMixKernel {
             hidden: hidden, rawKeys: rawKeys, values: values,
             normKey: normKey, normQuery: normQuery, normConv: normConv,
             hcCount: hcCount, hiddenSize: hiddenSize, gKey: gKey)
+    }
+
+    static func isPair8Ready(
+        normKey: Qwen4ExpRMSNorm, normQuery: Qwen4ExpRMSNorm, normConv: Qwen4ExpRMSNorm,
+        hcCount: Int, hiddenSize: Int
+    ) -> Bool {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            hcCount == 4, hiddenSize == 2_048,
+            normKey.weight.dtype == normQuery.weight.dtype,
+            normKey.weight.dtype == normConv.weight.dtype,
+            normKey.eps == normQuery.eps, normKey.eps == normConv.eps
+        else { return false }
+        let gKey = GeometryKey(
+            hiddenSize: hiddenSize, hcCount: hcCount, weightDType: normKey.weight.dtype,
+            epsBits: normKey.eps.bitPattern)
+        return lock.withLock { pair8Verdicts[gKey] == true }
+    }
+
+    /// Fused 8-token PLE mix taking `hiddenA [1, 4, 8192]` and `hiddenB [1, 4, 8192]`
+    /// directly (zero concat) alongside paired `[1, 8, *]` `rawKeys` and `values`.
+    static func applyPair8(
+        hiddenA: MLXArray, hiddenB: MLXArray, rawKeys: MLXArray, values: MLXArray,
+        normKey: Qwen4ExpRMSNorm, normQuery: Qwen4ExpRMSNorm, normConv: Qwen4ExpRMSNorm,
+        hcCount: Int, hiddenSize: Int
+    ) -> (gated: MLXArray, normed: MLXArray)? {
+        let width = hcCount * hiddenSize
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            hcCount == 4, hiddenSize == 2_048,
+            hiddenA.shape == [1, 4, width], hiddenB.shape == [1, 4, width],
+            rawKeys.shape == [1, 8, width], values.shape == [1, 8, hiddenSize],
+            hiddenA.dtype == .bfloat16, hiddenB.dtype == .bfloat16,
+            rawKeys.dtype == .bfloat16, values.dtype == .bfloat16
+        else { return nil }
+        let gKey = GeometryKey(
+            hiddenSize: hiddenSize, hcCount: hcCount, weightDType: normKey.weight.dtype,
+            epsBits: normKey.eps.bitPattern)
+        guard lock.withLock({ pair8Verdicts[gKey] == true }) else { return nil }
+        return launchPair8Unchecked(
+            hiddenA: hiddenA, hiddenB: hiddenB, rawKeys: rawKeys, values: values,
+            normKey: normKey, normQuery: normQuery, normConv: normConv,
+            hcCount: hcCount, hiddenSize: hiddenSize, gKey: gKey)
+    }
+
+    private static func launchPair8Unchecked(
+        hiddenA: MLXArray, hiddenB: MLXArray, rawKeys: MLXArray, values: MLXArray,
+        normKey: Qwen4ExpRMSNorm, normQuery: Qwen4ExpRMSNorm, normConv: Qwen4ExpRMSNorm,
+        hcCount: Int, hiddenSize: Int, gKey: GeometryKey
+    ) -> (gated: MLXArray, normed: MLXArray) {
+        let width = hcCount * hiddenSize
+        let consts = constants(for: gKey, eps: normKey.eps)
+        let launch: MLXFast.MLXFastKernel.Launch = lock.withLock {
+            if let cached = pair8LaunchCache[gKey] { return cached }
+            let built = pair8Kernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("WT", normKey.weight.dtype),
+                    ("D", hiddenSize), ("HC", hcCount), ("TG", 512),
+                ],
+                grid: (512, 1, 8 * hcCount),
+                threadGroup: (512, 1, 1),
+                outputShapes: [[1, 8, width], [1, 8, width]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if pair8LaunchCache.count < 32 { pair8LaunchCache[gKey] = built }
+            return built
+        }
+        let outputs = launch([
+            hiddenA, hiddenB, rawKeys, values,
+            normKey.weight, normQuery.weight, normConv.weight,
+            consts.eps, consts.divisor, consts.floor,
+        ])
+        return (outputs[0], outputs[1])
     }
 
     private static func launchUnchecked(
@@ -222,10 +296,43 @@ enum Qwen4ExpPLEMixKernel {
                 ok = false
             }
         }
-        lock.withLock { verdicts[gKey] = ok }
+        var pair8Ok = ok
+        if pair8Ok {
+            let hA = (MLXRandom.normal([1, 4, width], key: MLXRandom.key(0x504C_4580)) * 1.3)
+                .asType(.bfloat16)
+            let hB = (MLXRandom.normal([1, 4, width], key: MLXRandom.key(0x504C_4581)) * 0.6)
+                .asType(.bfloat16)
+            let rk = (MLXRandom.normal([1, 8, width], key: MLXRandom.key(0x504C_4582)) * 1.1)
+                .asType(.bfloat16)
+            let val = (MLXRandom.normal([1, 8, hiddenSize], key: MLXRandom.key(0x504C_4583)) * 0.9)
+                .asType(.bfloat16)
+            let refA = launchUnchecked(
+                hidden: hA, rawKeys: rk[0..., 0 ..< 4, 0...], values: val[0..., 0 ..< 4, 0...],
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize, gKey: gKey)
+            let refB = launchUnchecked(
+                hidden: hB, rawKeys: rk[0..., 4 ..< 8, 0...], values: val[0..., 4 ..< 8, 0...],
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize, gKey: gKey)
+            let cand8 = launchPair8Unchecked(
+                hiddenA: hA, hiddenB: hB, rawKeys: rk, values: val,
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize, gKey: gKey)
+            let refG = concatenated([refA.gated, refB.gated], axis: 1)
+            let refN = concatenated([refA.normed, refB.normed], axis: 1)
+            eval(refG, refN, cand8.gated, cand8.normed)
+            pair8Ok =
+                all(refG.view(dtype: .uint16) .== cand8.gated.view(dtype: .uint16)).item(Bool.self)
+                && all(refN.view(dtype: .uint16) .== cand8.normed.view(dtype: .uint16)).item(Bool.self)
+        }
+        lock.withLock {
+            verdicts[gKey] = ok
+            pair8Verdicts[gKey] = pair8Ok
+        }
         FileHandle.standardError.write(
             Data(
-                "[qwen4-ple-mix] load-time self-check: \(ok ? "ok" : "mismatched (off)")\n".utf8))
+                "[qwen4-ple-mix] load-time self-check: \(ok ? "ok" : "mismatched (off)"), pair8: \(pair8Ok ? "ok" : "off")\n"
+                    .utf8))
         return ok
     }
 
@@ -252,11 +359,7 @@ enum Qwen4ExpPLEMixKernel {
         };
         """
 
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_ple_mix_fused",
-        inputNames: ["h", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"],
-        outputNames: ["out_gated", "out_normed"],
-        source: """
+    private static let kernelSource = """
             constexpr int N_READS = 4;
             constexpr int NS = TG / 32;
             constexpr int BLOCKS = D / (TG * N_READS);
@@ -397,7 +500,390 @@ enum Qwen4ExpPLEMixKernel {
                 }
               }
             }
-            """,
+            """
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_ple_mix_fused",
+        inputNames: ["h", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"],
+        outputNames: ["out_gated", "out_normed"],
+        source: kernelSource,
         header: header,
+        ensureRowContiguous: true)
+
+    private static let pair8Kernel = MLXFast.metalKernel(
+        name: "qwen4_ple_mix_fused_pair8",
+        inputNames: ["h_a", "h_b", "rk", "val", "wk", "wq", "wc", "eps", "div_c", "flr_c"],
+        outputNames: ["out_gated", "out_normed"],
+        source: kernelSource.replacingOccurrences(
+            of: "const device T* h_row = h + size_t(row) * D;",
+            with:
+                "const device T* h_row = bt < 4u ? (h_a + size_t(row) * D) : (h_b + size_t(row - 4u * uint(HC)) * D);"
+        ),
+        header: header,
+        ensureRowContiguous: true)
+}
+
+/// Fused 8-row 2-bank 8-bit g64 K=2048 projection for paired Layer 1 PLE
+/// (`keyProj [8192, 2048]` + `valueProj [2048, 2048]` = 21.0 MB read ONCE
+/// across Window A + Window B instead of twice). Uses `PairSums` precomputed
+/// lane sums + `8x3x2` vs `8x2x2` raced at load (0-ULP `.uint16` bit-checked).
+/// Kill switches: `DARKBLOOM_QWEN4_PLE_PAIR8=0`, `DARKBLOOM_QWEN4_PLE_PAIR8_SUMS=0`,
+/// `DARKBLOOM_QWEN4_PLE_PAIR8_ROWS=2|3`.
+enum Qwen4ExpPLEPairProj {
+    typealias Launch = MLXFast.MLXFastKernel.Launch
+    private struct Plan {
+        let sums: Launch?
+        let main: Launch
+    }
+
+    static let enabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_PAIR8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let sumsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_PAIR8_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let rowsOverride: Int? = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLE_PAIR8_ROWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v == 2 || v == 3
+        else { return nil }
+        return v
+    }()
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cachedPlan: Plan?
+    nonisolated(unsafe) private static var checked = false
+
+    static func isReady(keyProj: Linear, valueProj: Linear) -> Bool {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpAffineQMM.isEnabled(), Qwen4ExpAffineQMV.isEnabled(),
+            lock.withLock({ cachedPlan != nil }),
+            let p0 = Qwen4ExpMoEDecodeFolds.qmvPacking(keyProj, rows: 1),
+            let p1 = Qwen4ExpMoEDecodeFolds.qmvPacking(valueProj, rows: 1)
+        else { return false }
+        return validate(p0, p1)
+    }
+
+    static func apply(
+        _ x: MLXArray, keyProj: Linear, valueProj: Linear
+    ) -> (MLXArray, MLXArray)? {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            x.shape == [1, 8, 2_048], x.dtype == .bfloat16,
+            let plan = lock.withLock({ cachedPlan }),
+            let p0 = Qwen4ExpMoEDecodeFolds.qmvPacking(keyProj, rows: 1),
+            let p1 = Qwen4ExpMoEDecodeFolds.qmvPacking(valueProj, rows: 1),
+            validate(p0, p1)
+        else { return nil }
+        let banks = [p0.weight, p0.scales, p0.biases, p1.weight, p1.scales, p1.biases]
+        guard let out = run(plan, x, banks), out.count == 2 else { return nil }
+        return (out[0], out[1])
+    }
+
+    private static func validate(
+        _ p0: Qwen4ExpTileProjection, _ p1: Qwen4ExpTileProjection
+    ) -> Bool {
+        func ok(_ p: Qwen4ExpTileProjection, _ n: Int) -> Bool {
+            p.bits == 8 && p.groupSize == 64 && p.weight.dtype == .uint32
+                && p.weight.shape == [n, 512]
+                && p.scales.dtype == .bfloat16 && p.biases.dtype == .bfloat16
+                && p.scales.shape == [n, 32] && p.biases.shape == [n, 32]
+        }
+        return ok(p0, 8_192) && ok(p1, 2_048)
+    }
+
+    private static func run(_ plan: Plan, _ x: MLXArray, _ banks: [MLXArray]) -> [MLXArray]? {
+        if let sums = plan.sums {
+            let s = sums([x])
+            guard s.count == 1 else { return nil }
+            let out = plan.main([x, s[0]] + banks)
+            return out.count == 2 ? out : nil
+        }
+        let out = plan.main([x] + banks)
+        return out.count == 2 ? out : nil
+    }
+
+    @discardableResult
+    static func preCheck(keyProj: Linear, valueProj: Linear) -> Bool {
+        guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpAffineQMM.isEnabled(), Qwen4ExpAffineQMV.isEnabled(),
+            let p0 = Qwen4ExpMoEDecodeFolds.qmvPacking(keyProj, rows: 1),
+            let p1 = Qwen4ExpMoEDecodeFolds.qmvPacking(valueProj, rows: 1),
+            validate(p0, p1)
+        else { return false }
+        if lock.withLock({ checked }) { return lock.withLock({ cachedPlan != nil }) }
+        let projections = [p0, p1]
+        let banks = [p0.weight, p0.scales, p0.biases, p1.weight, p1.scales, p1.biases]
+        var probes: [MLXArray] = []
+        for (i, scale) in [Float(0.5), Float(4.0), Float(0.01)].enumerated() {
+            probes.append(
+                (MLXRandom.normal([1, 8, 2_048], key: MLXRandom.key(UInt64(0x504C_3800 + i)))
+                    * scale).asType(.bfloat16))
+        }
+        let minSub = Float(bitPattern: 0x0001_0000)
+        let pat: [Float] = [
+            0, -0, 1, -1, 0.0625, -0.25, 64, -64, minSub, -minSub, 128, -128, 0.5, -0.5, 3.75, -3.75,
+        ]
+        var edge = [Float](repeating: 0, count: 8 * 2_048)
+        for row in 0 ..< 8 {
+            for col in 0 ..< 2_048 { edge[row * 2_048 + col] = pat[(col + row * 5) % pat.count] }
+        }
+        probes.append(MLXArray(edge, [1, 8, 2_048]).asType(.bfloat16))
+
+        var refs: [[MLXArray]] = []
+        for probe in probes {
+            var perRow: [[MLXArray]] = []
+            for row in 0 ..< 8 {
+                guard let one = Qwen4ExpAffineQMV.tryMulti(
+                    x: probe[0..., row ..< row + 1, 0...], projections: projections, tile: false),
+                    one.count == 2
+                else {
+                    lock.withLock { checked = true }
+                    return false
+                }
+                perRow.append(one)
+            }
+            let r0 = concatenated(perRow.map { $0[0].reshaped(1, 1, 8_192) }, axis: 1)
+            let r1 = concatenated(perRow.map { $0[1].reshaped(1, 1, 2_048) }, axis: 1)
+            refs.append([r0, r1])
+        }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(refs.flatMap { $0 })
+
+        let sharedSums: Launch? = sumsEnabled
+            ? laneSumsKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (2_048, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[2_048]], outputDTypes: [.float32])
+            : nil
+
+        func bitExact(_ plan: Plan) -> Bool {
+            for (probe, ref) in zip(probes, refs) {
+                guard let got = run(plan, probe, banks), got.count == 2 else { return false }
+                eval(got)
+                for j in 0 ..< 2 {
+                    guard got[j].shape == ref[j].shape, got[j].dtype == .bfloat16,
+                        all(got[j].view(dtype: .uint16) .== ref[j].view(dtype: .uint16))
+                            .item(Bool.self)
+                    else { return false }
+                }
+            }
+            return true
+        }
+
+        func qualify(rows: Int) -> (plan: Plan, summed: Bool)? {
+            let span = 2 * rows
+            let t0 = (8_192 + span - 1) / span
+            let t1 = (2_048 + span - 1) / span
+            let template: [(String, any KernelTemplateArg)] = [
+                ("T", DType.bfloat16), ("ROWS", rows), ("T0", t0),
+            ]
+            if let sharedSums {
+                let main = projectSummedKernel.prepare(
+                    template: template,
+                    grid: (32, 2, t0 + t1), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, 8, 8_192], [1, 8, 2_048]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                let plan = Plan(sums: sharedSums, main: main)
+                if bitExact(plan) { return (plan, true) }
+            }
+            let main = projectInlineKernel.prepare(
+                template: template,
+                grid: (32, 2, t0 + t1), threadGroup: (32, 2, 1),
+                outputShapes: [[1, 8, 8_192], [1, 8, 2_048]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            let plan = Plan(sums: nil, main: main)
+            if bitExact(plan) { return (plan, false) }
+            return nil
+        }
+
+        var chosen: (rows: Int, plan: Plan, summed: Bool)?
+        if let fixed = rowsOverride {
+            if let q = qualify(rows: fixed) { chosen = (fixed, q.plan, q.summed) }
+        } else {
+            let base = qualify(rows: 2)
+            let wide = qualify(rows: 3)
+            if let base, let wide {
+                let preferWide = (try? withError { fault -> Bool in
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "PLE pair proj 8x3x2 vs 8x2x2", outputs: 2, trials: 16, cutoff: 0.99
+                    ) { alternative, i in
+                        let p = probes[i % probes.count]
+                        return run(alternative ? wide.plan : base.plan, p, banks) ?? []
+                    }
+                    try fault.check()
+                    return won
+                }) ?? false
+                chosen = preferWide ? (3, wide.plan, wide.summed) : (2, base.plan, base.summed)
+            } else if let wide {
+                chosen = (3, wide.plan, wide.summed)
+            } else if let base {
+                chosen = (2, base.plan, base.summed)
+            }
+        }
+        lock.withLock {
+            checked = true
+            cachedPlan = chosen?.plan
+        }
+        if let chosen {
+            FileHandle.standardError.write(Data(
+                "[qwen4-ple-pair8] key+val 8x\(chosen.rows)x2\(chosen.summed ? " + pair sums" : "") bit-exact, used\n"
+                    .utf8))
+            return true
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-ple-pair8] key+val self-check failed, keeping unpaired\n".utf8))
+        return false
+    }
+
+    private static let laneSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_ple_pair_lane_sums",
+        inputNames: ["x"],
+        outputNames: ["sums"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= 2048u) return;
+            const uint t = i >> 8u;
+            const uint step = (i >> 5u) & 7u;
+            const uint lane = i & 31u;
+            const device packed_ushort4* a =
+                (const device packed_ushort4*)(x + ulong(t) * 2048ul + step * 256u + lane * 8u);
+            const float4 v0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            float sum = 0.0f;
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) sum += v0[j];
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) sum += v1[j];
+            sums[i] = sum;
+            """,
+        header: "using namespace metal;\n",
+        ensureRowContiguous: true)
+
+    private static let projHeader = Qwen4ExpLaneSums.header + """
+        using namespace metal;
+        template <typename T, int ROWS, bool HAS_SUMS>
+        inline void ple_pair_project_bank(
+            const device T* x, const device float* sums,
+            const device uint* w, const device T* scales, const device T* biases,
+            device T* y, uint n_size, uint n_tile, uint sg, uint lane) {
+            constexpr int TC = 8;
+            constexpr int NV = TC * ROWS;
+            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                          "packed loads need only scalar alignment");
+            const uint start = (n_tile * 2u + sg) * uint(ROWS);
+            const uint base = min(start, n_size - uint(ROWS));
+            uint factors[ROWS];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < ROWS; ++r) {
+                const uint gi = (base + uint(r)) * 32u + lane;
+                factors[r] = as_type<uint>(ushort2(
+                    as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+            }
+            float result[TC][ROWS] = {};
+            for (uint step = 0u; step < 8u; ++step) {
+                const uint col = step * 256u + lane * 8u;
+                const ushort owner = ushort(step * 4u + (lane >> 3));
+                uint2 pw[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    pw[r] = uint2(*(const device packed_uint2*)(w + (base + uint(r)) * 512u + (col >> 2)));
+                }
+                half4 bytes[ROWS][2];
+                float s[ROWS], b[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
+                    bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
+                    const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                    s[r] = float(as_type<T>(sb.x));
+                    b[r] = float(as_type<T>(sb.y));
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a =
+                        (const device packed_ushort4*)(x + ulong(t) * 2048ul + col);
+                    float sum = HAS_SUMS ? sums[(uint(t) << 8u) + (step << 5u) + lane] : 0.0f;
+                    float dots[ROWS] = {};
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; ++h) {
+                        const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; ++j) {
+                            if (!HAS_SUMS) sum += v[j];
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < ROWS; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < ROWS; ++r) result[t][r] += s[r] * dots[r] + sum * b[r];
+                }
+            }
+            constexpr int NA0 = NV < 16 ? NV : 16;
+            float flat[16];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 16; ++i) flat[i] = i < NA0 ? result[i / ROWS][i % ROWS] : 0.0f;
+            const float value = qwen4_lane_sum<16>(flat, lane);
+            if (lane < uint(NA0)) {
+                const uint r = lane % uint(ROWS);
+                if (base + r >= start) {
+                    y[ulong(lane / uint(ROWS)) * ulong(n_size) + ulong(base + r)] = T(value);
+                }
+            }
+            if (NV > 16) {
+                constexpr int NR = NV > 16 ? NV - 16 : 1;
+                constexpr int NQ = NR <= 8 ? 8 : 16;
+                float rest[NQ];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < NQ; ++i) {
+                    rest[i] = i < (NV - 16) ? result[(16 + i) / ROWS][(16 + i) % ROWS] : 0.0f;
+                }
+                const float tail = qwen4_lane_sum<NQ>(rest, lane);
+                if (lane < uint(NV - 16)) {
+                    const uint r = (16u + lane) % uint(ROWS);
+                    if (base + r >= start) {
+                        y[ulong((16u + lane) / uint(ROWS)) * ulong(n_size) + ulong(base + r)] = T(tail);
+                    }
+                }
+            }
+        }
+        """
+
+    private static func projectSource(hasSums: Bool) -> String {
+        let flag = hasSums ? "true" : "false"
+        let sumArg = hasSums ? "sums" : "nullptr"
+        return """
+            const uint z = threadgroup_position_in_grid.z;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            if (z < uint(T0)) {
+                ple_pair_project_bank<T, ROWS, \(flag)>(
+                    x, \(sumArg), w0, scales0, biases0, y0, 8192u, z, sg, lane);
+            } else {
+                ple_pair_project_bank<T, ROWS, \(flag)>(
+                    x, \(sumArg), w1, scales1, biases1, y1, 2048u, z - uint(T0), sg, lane);
+            }
+            """
+    }
+
+    private static let projectSummedKernel = MLXFast.metalKernel(
+        name: "qwen4_ple_pair_proj_summed",
+        inputNames: ["x", "sums", "w0", "scales0", "biases0", "w1", "scales1", "biases1"],
+        outputNames: ["y0", "y1"],
+        source: projectSource(hasSums: true),
+        header: projHeader,
+        ensureRowContiguous: true)
+
+    private static let projectInlineKernel = MLXFast.metalKernel(
+        name: "qwen4_ple_pair_proj_inline",
+        inputNames: ["x", "w0", "scales0", "biases0", "w1", "scales1", "biases1"],
+        outputNames: ["y0", "y1"],
+        source: projectSource(hasSums: false),
+        header: projHeader,
         ensureRowContiguous: true)
 }

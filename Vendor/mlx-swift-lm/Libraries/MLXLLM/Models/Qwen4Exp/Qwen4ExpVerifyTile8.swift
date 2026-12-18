@@ -262,6 +262,24 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 let msg = "[qwen4-pair-q8-sums] eight-row q8 launches read lane sums from one launch: input=\(four.inputSums != nil) output=\(four.outputSums != nil) split=\(four.inputSums?.mainSplit != nil),\(four.outputSums?.mainSplit != nil)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
             }
+            if Self.pairR3InlineMode.enabled {
+                if let joined = four.pairedInput,
+                    let inline = Self.preferThreeRowInline(
+                        inputs, joined: joined, split: four.pairedInputSplit,
+                        sums: four.inputSums, k: 2048, n: 12_352)
+                {
+                    (four.pairedInput, four.pairedInputSplit) = (inline.joined, inline.split)
+                    four.inputSums = nil
+                }
+                if let joined = four.pairedOutput,
+                    let inline = Self.preferThreeRowInline(
+                        probes.matching(k: 4096, n: 2048), joined: joined,
+                        split: four.pairedOutputSplit, sums: four.outputSums, k: 4096, n: 2048)
+                {
+                    (four.pairedOutput, four.pairedOutputSplit) = (inline.joined, inline.split)
+                    four.outputSums = nil
+                }
+            }
             if four.pairedInput != nil { windows[4] = four }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
                 let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) split=\(four.pairedInputSplit != nil),\(four.pairedOutputSplit != nil) banks=\(inputs.count)\n"
@@ -1193,6 +1211,193 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 Data("[qwen4-pair-q8-sums-rows3] K=\(k) N=\(n): \(verdict)\n".utf8))
         }
         return qualified
+    }
+
+    /// `DARKBLOOM_QWEN4_PAIR_Q8_R3_INLINE=0` disables inline 3-row paired Q8
+    /// (keeping `PairSums` + `laneSumsKernel`); `=force` skips the timing race
+    /// once 0-ULP bit-exactness passes.
+    private static let pairR3InlineMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_Q8_R3_INLINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+
+    /// Three output rows per SIMD group (`rows = 3`, two SGs = 6 rows/TG) with
+    /// the eight-element lane sum computed inline from the already-loaded `u`/`v`
+    /// activation vectors (eliminating `laneSumsKernel`, global `sums` traffic
+    /// and the inter-kernel GPU barrier; 61/60 GPR & 0 B spill on `applegpu_g17s`).
+    private static func threeRowInline(
+        name: String, inputs: [String], token: String
+    ) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: name, inputNames: inputs + ["w", "scales", "biases"],
+            outputNames: ["y"],
+            source: """
+                static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                              "packed loads need only scalar alignment");
+                static_assert(K_SIZE % 256 == 0 && N_SIZE >= 3 && TC == 8, "whole strips, eight tokens");
+                const uint lane = thread_index_in_simdgroup;
+                const uint start =
+                    (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * 3;
+                if (start >= uint(N_SIZE)) return;
+                const uint base = min(start, uint(N_SIZE - 3));
+                float result[TC][3] = {};
+                #pragma clang loop unroll(disable)
+                for (uint k = 0; k < K_SIZE; k += 256) {
+                  const uint col = k + lane * 8;
+                  uint2 pw[3];
+                  T sc_raw[3], bs_raw[3];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 3; ++r) {
+                    const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
+                    const uint gi = (base + r) * (K_SIZE / 64) + col / 64;
+                    pw[r] = uint2(*(const device packed_uint2*)(w + wi));
+                    sc_raw[r] = scales[gi];
+                    bs_raw[r] = biases[gi];
+                  }
+                  #pragma clang loop unroll(disable)
+                  for (int t = 0; t < TC; ++t) {
+                    const device packed_ushort4* a =
+                        (const device packed_ushort4*)(\(token) + col);
+                    const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                    const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                    float sum = 0.0f;
+                    for (int j = 0; j < 4; ++j) sum += u[j];
+                    for (int j = 0; j < 4; ++j) sum += v[j];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 3; ++r) {
+                      const half4 lo = half4(as_type<uchar4>(pw[r].x));
+                      const half4 hi = half4(as_type<uchar4>(pw[r].y));
+                      float dot8 = 0.0f;
+                      for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[j]);
+                      for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[j]);
+                      const float term = float(sc_raw[r]) * dot8 + sum * float(bs_raw[r]);
+                      result[t][r] += term;
+                    }
+                  }
+                }
+                {
+                  float flat[16];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < 16; ++i) flat[i] = result[i / 3][i % 3];
+                  const float value = qwen4_lane_sum<16>(flat, lane);
+                  if (lane < 16u) {
+                    const uint t = lane / 3u, r = lane % 3u;
+                    if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                  }
+                }
+                {
+                  float rest[8];
+                  _Pragma("clang loop unroll(full)")
+                  for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / 3][(16 + i) % 3];
+                  const float value = qwen4_lane_sum<8>(rest, lane);
+                  if (lane < 8u) {
+                    const uint t = (16u + lane) / 3u, r = (16u + lane) % 3u;
+                    if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                  }
+                }
+                """,
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+    }
+
+    private static let inlineKernel3 = threeRowInline(
+        name: "qwen4_verify_q8_packed_load_inline_r3", inputs: ["x"], token: "x + t * K_SIZE")
+    private static let inlineSplitKernel3 = threeRowInline(
+        name: "qwen4_verify_q8_packed_load_split_inline_r3", inputs: ["x", "x2"],
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE")
+
+    /// 0-ULP bit-check and load-race `threeRowInline` against the active
+    /// paired incumbent (`PairSums` if qualified, else `split ?? joined`).
+    private static func preferThreeRowInline(
+        _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch,
+        split: MLXFast.MLXFastKernel.Launch?, sums: PairSums?, k: Int, n: Int
+    ) -> (joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? {
+        guard !banks.isEmpty else { return nil }
+        var bitExact = false
+        let chosen: (joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? =
+            (try? withError { fault -> (
+                joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?
+            )? in
+            func prepare(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                kernel.prepare(
+                    template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
+                    grid: (32, 2, (n + 5) / 6), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+            }
+            let inline = prepare(inlineKernel3)
+            let inlineSplit = split == nil ? nil : prepare(inlineSplitKernel3)
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var inputs: [(a: MLXArray, b: MLXArray, both: MLXArray)] = []
+            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
+                func probe(_ window: Int) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5144_0D00 + i * 2 + window))
+                    let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
+                    return (noise * factor).asType(.bfloat16)
+                }
+                let a = probe(0)
+                let b = probe(1)
+                let both = concatenated([a, b], axis: 1)
+                try checkedEval([a, b, both])
+                inputs.append((a, b, both))
+                for q in banks {
+                    guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
+                    let want = joined([both, w, scales, biases])
+                    var got = inline([both, w, scales, biases])
+                    if let inlineSplit { got += inlineSplit([a, b, w, scales, biases]) }
+                    try fault.check()
+                    guard want.count == 1, got.count == (inlineSplit == nil ? 1 : 2) else {
+                        return nil
+                    }
+                    let words: MLXArray = want[0].view(dtype: .uint16)
+                    let same = got.map { all($0.view(dtype: .uint16) .== words) }
+                    try checkedEval(same)
+                    try fault.check()
+                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+            bitExact = true
+            if pairR3InlineMode.force { return (inline, inlineSplit) }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "8-bit pair K=\(k) N=\(n) r3 inline vs incumbent", outputs: 1,
+                timeGraphConstruction: false, trials: 12, cutoff: 0.99
+            ) { alternative, i in
+                guard let (w, scales, biases) = packed(banks[i % banks.count], k: k, n: n)
+                else { return [] }
+                let x = inputs[i % inputs.count]
+                let y: [MLXArray]
+                if let split, let inlineSplit {
+                    if alternative {
+                        y = inlineSplit([x.a, x.b, w, scales, biases])
+                    } else if let sums, let s = sums.split(x.a, x.b, w, scales, biases) {
+                        y = s
+                    } else {
+                        y = split([x.a, x.b, w, scales, biases])
+                    }
+                } else if alternative {
+                    y = inline([x.both, w, scales, biases])
+                } else if let sums {
+                    y = sums(x.both, w, scales, biases)
+                } else {
+                    y = joined([x.both, w, scales, biases])
+                }
+                try fault.check()
+                return y
+            }
+            return faster ? (inline, inlineSplit) : nil
+        }) ?? nil
+        let verdict: String
+        if chosen != nil {
+            verdict = pairR3InlineMode.force ? "bit-exact, forced" : "bit-exact, selected"
+        } else if bitExact {
+            verdict = "bit-exact, kept incumbent"
+        } else {
+            verdict = "DIFFERENT or failed: kept incumbent"
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-pair-q8-r3-inline] K=\(k) N=\(n): \(verdict)\n".utf8))
+        return chosen
     }
 
     /// `kernel` reading rows `0 ..< TC / 2` from `x` and the others from `x2`.
