@@ -3750,6 +3750,16 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    /// The real row's cursor already moved past window A: a plain nil would let
+    /// the per-window fallback write at the wrong slots, so record a write fault.
+    /// (A lead window's view instead marks its ahead window failed.)
+    private func refusePair8AfterReservation(_ dtype: DType) {
+        guard aheadWindow == nil else { return }
+        _ = pool.writeValidation.refuse(
+            "paired QSA attention declined after its row reservation", expected: dtype,
+            layerIndex: layerIndex)
+    }
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
@@ -3810,13 +3820,24 @@ extension PagedLayerCache {
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
             ownerRow.canReserveAhead(at: frontier + 4, count: 4),
+            // Each 4-row half must be a window the per-window causal verify serves
+            // (one 8-row call, 8 x 8 = 64 query simdgroups, is past its bound of 32).
             PagedCausalVectorVerify.applies(
-                enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
+                keysStart: 0, keys: frontier + 4,
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 1 + $0) }),
+            PagedCausalVectorVerify.applies(
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
                 keysStart: 0, keys: frontier + 8,
-                columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 5 + $0) })
         else { return nil }
         let probePlan = rowA.cachedSelectedGatherPlan()
+        // Positions frontier ..< frontier + 8 need at most one page the owner has
+        // not allocated yet; it must come from the group's one segment, so the
+        // reservations below cannot grow a segment once the row cursor moved.
+        let newPages = (frontier + 7) / PagedDirectVectorSDPA.pageSize + 1 - ownerRow.table.count
         guard probePlan.segmentIDs.count == 1,
+            newPages <= 0 || (newPages == 1 && group.hasFreePage),
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
@@ -3857,6 +3878,7 @@ extension PagedLayerCache {
             !pool.writeValidation.isFaulted, aheadB.absoluteOffset == frontier + 8
         else {
             aheadWindow?.failed = true
+            refusePair8AfterReservation(queries.dtype)
             return nil
         }
         let plan = aheadB.cachedSelectedGatherPlan()
@@ -3871,6 +3893,7 @@ extension PagedLayerCache {
                 frontier: frontier, scale: scale)
         else {
             aheadWindow?.failed = true
+            refusePair8AfterReservation(queries.dtype)
             return nil
         }
         PagedCausalVectorVerify.record()
