@@ -1026,6 +1026,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
         var pairMisses = 0
+        /// Head rounds' second-draft hit rate given a first-draft hit
+        /// (`draftWidthAdapt`); starts where the fixed 0.6 threshold sits.
+        var headSecondRate = Qwen4ExpInlineMTPAssistant.widthAdaptPrior
         /// This request's full-depth long-copy windows that held, and those
         /// that broke (`pairPays`). `copyBreakCounted`: the newest finalized
         /// round is already counted as broken.
@@ -1227,6 +1230,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             pairMisses = 0
             copyWindowsHeld = 0
             copyWindowsBroken = 0
+            headSecondRate = Qwen4ExpInlineMTPAssistant.widthAdaptPrior
             copyBreakCounted = false
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
@@ -3165,6 +3169,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 rescoreHead: head,
                 rescoreK: Qwen4ExpDraftDepthList.resolvedRescoreK(
                     modelType: target.configuration.modelType))
+            if let listQMV = low.listQMV {
+                Qwen4ExpDraftEight.verify(
+                    listQMV, head: head, k: Qwen4ExpDraftDepthList.resolvedRescoreK(
+                        modelType: target.configuration.modelType), lowRows: low.rows)
+            }
         }
     }
 
@@ -3297,6 +3306,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return result
         }
+        // DraftEight (k == 8 or 16): the fused partial's per-SIMD-group
+        // candidates, then one launch that selects the k best and rescores
+        // them against the 6-bit head. Same pick as `applyRescored` (checked
+        // against it at load); about 2x faster at k 8 and 2.5x at k 16.
+        if k == 8 || k == 16, leading == 49_152, padded == 0 || padded == 64,
+            Qwen4ExpDraftEight.verified,
+            let fused = low.listQMV?.applyWithCandidates(
+                hidden, entries: list.rows?.entries, confidence: captureConfidence),
+            let token = Qwen4ExpDraftEight.pick(
+                hidden: hidden, row: fused.candidatePeak,
+                columns: draftEightColumns(list, leading: leading),
+                head: head, codes: fused.candidateBest, k: k)
+        {
+            Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: true)
+            return (token, fused.confidence)
+        }
         // Single-TG fused finish + Top-K + exact 6-bit pinned-head rescore
         // (2 launches total instead of 18+ launches). Falls through to the
         // multi-launch path below when disabled or declined at load.
@@ -3315,6 +3340,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let fused = low.listQMV?.applyWithCandidates(
                 hidden, entries: list.rows?.entries, confidence: captureConfidence)
         {
+            if k == 8 || k == 16, Qwen4ExpDraftEight.verified,
+                let token = Qwen4ExpDraftEight.pick(
+                    hidden: hidden, row: fused.candidatePeak,
+                    columns: draftEightColumns(list, leading: leading),
+                    head: head, codes: fused.candidateBest, k: k)
+            {
+                Qwen4ExpDraftDepthList.record(
+                    depth: depth, leading: leading, rescoredStep: true)
+                return (token, fused.confidence)
+            }
             if let ids = fusedTopCandidateIDs(
                 peak: fused.candidatePeak, best: fused.candidateBest,
                 entries: list.rows?.entries, k: k),
@@ -3378,6 +3413,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return (token, Self.draftConfidence(n < row.dim(-1) ? row[0..., 0 ..< n] : row))
     }
 
+    /// Row position to id for a DraftEight pick: the leading rows, then the
+    /// listed ids (cached on the list).
+    private func draftEightColumns(_ list: Qwen4ExpDraftListCache, leading: Int) -> MLXArray {
+        guard let listed = list.rows else { return Self.draftListBase(leading) }
+        if let columns = list.columns { return columns }
+        let made = concatenated([Self.draftListBase(leading), listed.entries[1...]], axis: 0)
+        list.columns = made
+        return made
+    }
+
     /// The ids of the `k` highest per-SIMD-group candidates from the fused
     /// DraftListQMV partial kernel. `best` encodes a finite winner as
     /// `0x80000000 | column`, a NaN as its column, and none as `0xffffffff`.
@@ -3432,6 +3477,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             !target.configuration.tieWordEmbeddings, k != 0
         else { return nil }
+        if k == 8 || k == 16, leading == 49_152, Qwen4ExpDraftEight.verified,
+            let result = Qwen4ExpDraftEight.pick(
+                hidden: hidden, row: row, columns: columns ?? Self.draftListBase(leading),
+                head: head, k: k)
+        {
+            return result
+        }
         let flat = row.reshaped([-1])
         let positions: MLXArray
         if k == Qwen4ExpDraftDepthList.blockMode {
@@ -3595,6 +3647,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             {
                 state.copyPrefixMissCooldown -= 1
             }
+        }
+        // A gated head round with two drafts whose first held: learn whether the second did.
+        if Self.draftWidthAdapt, state.roundCopy.isEmpty, state.roundFirstConfidence != nil,
+            state.roundDraftSteps >= 2, committedDraftCount >= 1
+        {
+            let hit: Float = committedDraftCount >= 2 ? 1 : 0
+            state.headSecondRate += Self.widthAdaptAlpha * (hit - state.headSecondRate)
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
@@ -3948,6 +4007,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// verifies every one, so committed tokens are unchanged. Read once.
     static let blindRoundCap = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP")
 
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_ADAPT=0/off`: the fixed `gate.lo`. On (default),
+    /// a second head draft is kept when p1 * r2 >= k * (1 + p1), with r2 this
+    /// request's second-draft hit rate after a first-draft hit (head rounds
+    /// only) and k set so that r2 = 0.5 gives the fixed 0.6. Threshold clamped
+    /// to 0.45...0.9. Drafts only. Read once.
+    static let draftWidthAdapt = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDTH_ADAPT")
+    static let widthAdaptPrior: Float = 0.5
+    static let widthAdaptAlpha: Float = 0.2
+    static let widthAdaptBounds: ClosedRange<Float> = 0.45 ... 0.9
+
+    private static func widthLow(_ state: RequestState, fixed lo: Float) -> Float {
+        guard draftWidthAdapt else { return lo }
+        let k = lo * widthAdaptPrior / (1 + lo)
+        let r = state.headSecondRate
+        guard r > k else { return widthAdaptBounds.upperBound }
+        return min(max(k / (r - k), widthAdaptBounds.lowerBound), widthAdaptBounds.upperBound)
+    }
+
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
@@ -3965,13 +4042,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
             var ready = false
             guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
-            return confidence.item(Float.self) < gate.lo ? 1 : nil
+            return confidence.item(Float.self) < Self.widthLow(state, fixed: gate.lo) ? 1 : nil
         }
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
         if p >= gate.hi, planned > 2 { return nil }
-        if p >= gate.lo { return 2 }
+        if p >= Self.widthLow(state, fixed: gate.lo) { return 2 }
         // One draft: the second step added one head row past the round's
         // valid history.
         let offset = state.roundValidHistoryOffset
@@ -4175,5 +4252,334 @@ public enum Qwen4ExpPrefoldInvocation {
 
     public static func snapshot() -> (consumed: Int, reverted: Int) {
         lock.withLock { (consumed, reverted) }
+    }
+}
+
+// Small-vocabulary draft only (k == 8 or 16). Rank the BF16 scores with a
+// sortable key, breaking ties by the original column. Each SIMD group keeps
+// its best k columns. A single threadgroup merges those lists and evaluates
+// the k rows of the 6-bit head directly (the same per-lane dot as the fused
+// v2 rescore, so the same scores). The target still verifies each proposal.
+// `DARKBLOOM_QWEN4_DRAFT_EIGHT=0` disables; a load-time mismatch against the
+// fused rescore (or its reference) disables it for the process.
+private enum Qwen4ExpDraftEight {
+    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DRAFT_EIGHT")
+    nonisolated(unsafe) private(set) static var verified = false
+    nonisolated(unsafe) private static var rowVerified = false
+
+    private static let partialKernel = MLXFast.metalKernel(
+        name: "qwen4_draft_eight_partial", inputNames: ["row"], outputNames: ["winners"],
+        source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
+        uint local[8];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j) {
+            const uint i = 256 * group + 32 * j + lane;
+            uint key = 0;
+            if (i < uint(N)) {
+                uint bits = uint(as_type<ushort>(row[i]));
+                if ((bits & 0x7fffu) == 0) bits = 0;
+                if ((bits & 0x7fffu) > 0x7f80u) bits = 0x7fffu;
+                bits ^= (bits & 0x8000u) ? 0xffffu : 0x8000u;
+                key = (bits << 16) | (0xffffu - i);
+            }
+            local[j] = key;
+        }
+        #pragma clang loop unroll(full)
+        for (uint rank = 0; rank < uint(K); ++rank) {
+            uint key = 0;
+            for (uint j = 0; j < 8; ++j) key = metal::max(key, local[j]);
+            const uint win = simd_max(key);
+            if (lane == 0) winners[group * K + rank] = win;
+            for (uint j = 0; j < 8; ++j) if (local[j] == win) local[j] = 0;
+        }
+        """, ensureRowContiguous: true)
+
+    // A fused list projection already gives one BF16 peak per SIMD
+    // group, widened to float, and its column. The lowest column among
+    // tied maxima is the fused pick, so slot zero carries that pick too.
+    // Exclude unused tail groups before using a column as an index.
+    private static let fusedInput = """
+        uint key = 0;
+        if (i < uint(COUNT)) {
+            const uint code = codes[i];
+            const uint col = code & 0x7fffffffu;
+            if (code != 0xffffffffu && col < uint(N)) {
+                uint bits = uint(as_type<ushort>(bfloat(winners[i])));
+                if ((bits & 0x7fffu) == 0) bits = 0;
+                bits ^= (bits & 0x8000u) ? 0xffffu : 0x8000u;
+                if (code < 0x80000000u) bits = 0xffffu;
+                key = (bits << 16) | (0xffffu - col);
+            }
+        }
+        local[j] = key;
+        """
+
+    private static func finish(fused: Bool, count: Int, n: Int, k: Int)
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        let input = fused ? fusedInput : "local[j] = i < uint(COUNT) ? winners[i] : 0;"
+        return MLXFast.metalKernel(
+            name: fused ? "qwen4_draft_eight_fused" : "qwen4_draft_eight_finish",
+            inputNames: (fused ? ["winners", "codes"] : ["winners"])
+                + ["columns", "x", "w", "s", "b"],
+            outputNames: ["token"],
+            source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            constexpr uint SLOTS = (uint(COUNT) + 255u) / 256u;
+            constexpr uint PER = uint(K) / 4u;
+            threadgroup uint shortlist[8 * K], selected[K];
+            threadgroup float scores[K];
+            uint local[SLOTS];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < SLOTS; ++j) {
+                const uint i = sg * 32 + lane + j * 256;
+                \(input)
+            }
+            #pragma clang loop unroll(full)
+            for (uint rank = 0; rank < uint(K); ++rank) {
+                uint key = 0;
+                for (uint j = 0; j < SLOTS; ++j) key = metal::max(key, local[j]);
+                const uint win = simd_max(key);
+                if (lane == 0) shortlist[sg * K + rank] = win;
+                for (uint j = 0; j < SLOTS; ++j) if (local[j] == win) local[j] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                uint a[PER];
+                #pragma clang loop unroll(full)
+                for (uint p = 0; p < PER; ++p) a[p] = shortlist[lane + 32 * p];
+                #pragma clang loop unroll(full)
+                for (uint rank = 0; rank < uint(K); ++rank) {
+                    uint m = 0;
+                    for (uint p = 0; p < PER; ++p) m = metal::max(m, a[p]);
+                    const uint win = simd_max(m);
+                    if (lane == 0) {
+                        selected[rank] = win == 0
+                            ? selected[0] : uint(columns[0xffffu - (win & 0xffffu)]);
+                    }
+                    for (uint p = 0; p < PER; ++p) if (a[p] == win) a[p] = 0;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = sg; r < uint(K); r += 8) {
+                const uint id = selected[r];
+                // Same two six-bit packs per lane as MLX qmv_fast_impl and
+                // the fused v2 rescore. No temporary gathered banks.
+                float result = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (uint k = 0; k < 8; ++k) {
+                    const device ushort* p = (const device ushort*)w + id * 768 + 96 * k + lane * 3;
+                    const int lo = p[0], mid = p[1], hi = p[2];
+                    const device bfloat* v = x + 256 * k + 8 * lane;
+                    float sum = 0.0f;
+                    float d[8];
+                    for (uint j = 0; j < 8; j += 4) {
+                        sum += float(v[j]) + float(v[j+1]) + float(v[j+2]) + float(v[j+3]);
+                        d[j] = float(v[j]);
+                        d[j+1] = float(v[j+1]) / 64.0f;
+                        d[j+2] = float(v[j+2]) / 16.0f;
+                        d[j+3] = float(v[j+3]) / 4.0f;
+                    }
+                    float acc = 0.0f;
+                    acc += (lo & 0x3f) * d[0];
+                    acc += (lo & 0xc0) * d[1];
+                    acc += ((lo >> 8) & 0x0f) * (d[1] * 256.0f);
+                    acc += ((lo >> 8) & 0xf0) * d[2];
+                    acc += (mid & 0x03) * (d[2] * 256.0f);
+                    acc += (mid & 0xfc) * d[3];
+                    acc += ((mid >> 8) & 0x3f) * d[4];
+                    acc += ((mid >> 8) & 0xc0) * d[5];
+                    acc += (hi & 0x0f) * (d[5] * 256.0f);
+                    acc += (hi & 0xf0) * d[6];
+                    acc += ((hi >> 8) & 0x03) * (d[6] * 256.0f);
+                    acc += ((hi >> 8) & 0xfc) * d[7];
+                    const uint idx = id * 32 + k * 4 + lane / 8;
+                    result += float(s[idx]) * acc + sum * float(b[idx]);
+                }
+                const float score = float(bfloat(simd_sum(result)));
+                if (lane == 0) scores[r] = score;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                uint best = 0;
+                for (uint j = 1; j < uint(K); ++j) {
+                    if (scores[j] > scores[best]) best = j;
+                }
+                token[0] = int(selected[best]);
+            }
+            """, ensureRowContiguous: true
+        ).prepare(
+            template: [("COUNT", count), ("N", n), ("K", k)], grid: (256, 1, 1),
+            threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
+    }
+
+    private static func first(_ n: Int, k: Int) -> MLXFast.MLXFastKernel.Launch {
+        let groups = (n + 2047) / 2048
+        return partialKernel.prepare(
+            template: [("N", n), ("K", k)], grid: (groups * 256, 1, 1),
+            threadGroup: (256, 1, 1), outputShapes: [[groups * 8 * k]],
+            outputDTypes: [.uint32])
+    }
+
+    private struct Key: Hashable {
+        let stage: Int, count: Int, n: Int, k: Int
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var launches = [Key: MLXFast.MLXFastKernel.Launch]()
+
+    private static func launch(_ key: Key) -> MLXFast.MLXFastKernel.Launch {
+        lock.withLock {
+            if let made = launches[key] { return made }
+            let made =
+                key.stage == 0
+                ? first(key.n, k: key.k)
+                : finish(fused: key.stage == 2, count: key.count, n: key.n, k: key.k)
+            launches[key] = made
+            return made
+        }
+    }
+
+    static func pick(
+        hidden: MLXArray, row: MLXArray, columns: MLXArray, head: QuantizedLinear,
+        codes: MLXArray? = nil, k: Int
+    ) -> MLXArray? {
+        let n = columns.size
+        guard enabled, k == 8 || k == 16, n == 49_152 || n == 49_216,
+            columns.dtype == .int32,
+            hidden.size == 2048, hidden.dtype == .bfloat16, head.weight.ndim == 2,
+            head.weight.dim(0) >= n, head.weight.dim(1) == 384,
+            head.weight.dtype == .uint32, head.mode == .affine, head.bits == 6,
+            head.groupSize == 64, let biases = head.biases,
+            head.scales.shape == [head.weight.dim(0), 32], biases.shape == head.scales.shape,
+            biases.dtype == .bfloat16, head.scales.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let weights = [columns, hidden, head.weight, head.scales, biases]
+        if let codes {
+            // One candidate per SIMD group of the fused partial (8 per part
+            // with 8 tiles, one per part otherwise), plus the tail groups.
+            guard row.dtype == .float32, codes.dtype == .uint32, row.size == codes.size,
+                codes.size >= 1536, codes.size <= 1600
+            else { return nil }
+            return launch(Key(stage: 2, count: codes.size, n: n, k: k))(
+                [row, codes] + weights
+            ).first
+        }
+        guard rowVerified, row.size == n, row.dtype == .bfloat16 else { return nil }
+        let keys = launch(Key(stage: 0, count: 0, n: n, k: k))([row]).first
+        guard let keys else { return nil }
+        return launch(Key(stage: 1, count: keys.size, n: n, k: k))([keys] + weights).first
+    }
+
+    /// The pinned head's exact argmax over the `k` best of `peaks` (the
+    /// record's fused-rescore reference: the fused pick first, then the
+    /// argPartition top k, first maximum wins).
+    private static func reference(
+        hidden: MLXArray, token: MLXArray, peaks: MLXArray, codes: MLXArray,
+        columns: MLXArray, head: QuantizedLinear, k: Int
+    ) -> MLXArray {
+        let valid = codes .!= MLXArray(UInt32.max)
+        let masked = MLX.where(valid, peaks, MLXArray(-Float.infinity))
+        let top = argPartition(-masked, kth: k - 1)[0 ..< k]
+        let cols = (take(codes, top) & MLXArray(UInt32(0x7fff_ffff))).asType(.int32)
+        let ids = concatenated(
+            [token.reshaped([1]).asType(.int32), take(columns, cols)], axis: 0)
+        let exact = quantizedMM(
+            hidden.reshaped([1, -1]), take(head.weight, ids, axis: 0),
+            scales: take(head.scales, ids, axis: 0),
+            biases: head.biases.map { take($0, ids, axis: 0) },
+            transpose: true, groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+        return take(ids, argMax(exact.reshaped([-1]), axis: 0)).reshaped([1])
+    }
+
+    /// Load-time check: DraftEight's pick must equal the fused v2 rescore
+    /// (when active) and its reference on every probe, for every mode.
+    static func verify(_ listQMV: Qwen4ExpDraftListQMV, head: QuantizedLinear, k: Int, lowRows: Int) {
+        verified = false
+        rowVerified = false
+        guard enabled, k == 8 || k == 16, lowRows > 49_152 + 37 + 63 * 1_499 else { return }
+        let base = MLXArray(Array(Int32(0) ..< Int32(49_152)))
+        var checks = 0
+        var mismatches = 0
+        let ok: Bool = (try? withError { error -> Bool in
+            for count in [0, 1, 11, 64] {
+                let entries: MLXArray? =
+                    count == 0
+                    ? nil
+                    : {
+                        var ids = (0 ..< count).map { Int32(49_152 + 37 + $0 * 1_499) }
+                        while ids.count < 64 { ids.append(ids.last!) }
+                        return MLXArray([Int32(count)] + ids)
+                    }()
+                let columns = entries.map { concatenated([base, $0[1...]], axis: 0) } ?? base
+                for confidence in [false, true] {
+                    for (i, scale) in [Float(0.5), 4, 0.01, 1, 2].enumerated() {
+                        let x =
+                            (MLXRandom.normal(
+                                [1, 1, 2048], key: MLXRandom.key(UInt64(0x4438_0000 + i + 16 * count)))
+                            * scale).asType(.bfloat16)
+                        guard
+                            let fused = listQMV.applyWithCandidates(
+                                x, entries: entries, confidence: confidence)
+                        else { continue }
+                        guard
+                            let mine = pick(
+                                hidden: x, row: fused.candidatePeak, columns: columns,
+                                head: head, codes: fused.candidateBest, k: k)
+                        else { return false }
+                        let ref = reference(
+                            hidden: x, token: fused.token, peaks: fused.candidatePeak,
+                            codes: fused.candidateBest, columns: columns, head: head, k: k)
+                        let v2 = listQMV.applyRescored(
+                            x, entries: entries, confidence: confidence, k: k)?.token
+                        try checkedEval([mine, ref] + [v2].compactMap { $0 })
+                        try error.check()
+                        let t = mine.item(Int32.self)
+                        checks += 1
+                        if t != ref.item(Int32.self) || (v2.map { $0.item(Int32.self) != t } ?? false) {
+                            mismatches += 1
+                        }
+                    }
+                }
+            }
+            return checks > 0 && mismatches == 0
+        }) ?? false
+        verified = ok
+        // The unfused path (a BF16 row) against the argPartition rescore.
+        if ok {
+            var rowOk = true
+            for (i, scale) in [Float(1), 3].enumerated() where rowOk {
+                let x = (MLXRandom.normal([1, 1, 2048], key: MLXRandom.key(UInt64(0x4439_0000 + i))) * scale)
+                    .asType(.bfloat16)
+                let row = (MLXRandom.normal([1, 49_152], key: MLXRandom.key(UInt64(0x443a_0000 + i))) * 3)
+                    .asType(.bfloat16)
+                rowVerified = true
+                guard let mine = pick(hidden: x, row: row, columns: base, head: head, k: k) else {
+                    rowOk = false
+                    break
+                }
+                let positions = argPartition(-row.reshaped([-1]).asType(.float32), kth: k - 1)[0 ..< k]
+                let ids = positions.asType(.int32)
+                let exact = quantizedMM(
+                    x.reshaped([1, -1]), take(head.weight, ids, axis: 0),
+                    scales: take(head.scales, ids, axis: 0),
+                    biases: head.biases.map { take($0, ids, axis: 0) },
+                    transpose: true, groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+                let ref = take(ids, argMax(exact.reshaped([-1]), axis: 0))
+                if (try? checkedEval([mine, ref])) == nil
+                    || mine.item(Int32.self) != ref.reshaped([1]).item(Int32.self)
+                {
+                    rowOk = false
+                }
+            }
+            rowVerified = rowOk
+        }
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-draft-eight] k=\(k) fused \(ok ? "active" : "off") (\(checks) checks, \(mismatches) mismatches) row \(rowVerified ? "active" : "off")\n"
+                    .utf8))
     }
 }
