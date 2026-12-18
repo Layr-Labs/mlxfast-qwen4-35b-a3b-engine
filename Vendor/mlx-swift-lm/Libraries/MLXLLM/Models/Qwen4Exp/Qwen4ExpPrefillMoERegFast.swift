@@ -63,7 +63,12 @@ enum Qwen4ExpPrefillMoERegFast {
             && Qwen4ExpPrefillMoENax.registersServe(rows: tokens * 8)
     }
 
-    /// Launches walk eight tiles per column block, ahead of the tile-major
+    /// Dense BF16 register path. Fetch the gate/up activations as early as
+    /// down's, shuffle the two factors together, and walk more expert tiles
+    /// per output block. Keep the original grid for packed weights and tile-major launches.
+    private static let wideEarly = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_WIDE_EARLY")
+
+    /// The original launches walk eight tiles per column block, ahead of the tile-major
     /// order; off, the tile-major order serves (or 32 tiles without it).
     /// `DARKBLOOM_QWEN4_PFMOE_GRID8` (default on), read at first use.
     private static let gridX = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_GRID8") ? 8 : 32
@@ -79,15 +84,15 @@ enum Qwen4ExpPrefillMoERegFast {
     private static let packedDownKernel =
         Qwen4ExpPackedScales.promptEnabled && splitRows && earlyX
         ? makeKernel(earlyX: true, packed: true) : nil
-    /// The down projection's kernel: both halves of a step's activations are
+    /// Both halves of a step's activations are
     /// loaded before its weights are unpacked. nil: use `kernel`.
-    private static let downKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
+    private static let earlyKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
     private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
-        let edits = [
+        var edits = [
             (
                 "    loader.fetch(kb);\n    float4 scale, bias;",
                 """
@@ -114,6 +119,35 @@ enum Qwen4ExpPrefillMoERegFast {
                 "  loader.fetch(0);\n  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);"
             ),
         ]
+        if earlyX && !packed && wideEarly {
+            // The dense path is BF16. One 32-bit lane exchange carries both
+            // factors. Keep the prefetched word in a local before fetching
+            // the next step. The MMA inputs and their ordering stay the same.
+            edits += [
+                ("float s;\n  float b;", "float s;\n  float b;\n  uint factor_bits;"),
+                (
+                    "s = float(scales[g]);\n    b = float(biases[g]);",
+                    """
+                        const vec<T, 2> factors(scales[g], biases[g]);
+                        factor_bits = as_type<uint>(factors);
+                        s = float(factors.x);
+                        b = float(factors.y);
+                    """
+                ),
+                (
+                    "const float cur_s = loader.s, cur_b = loader.b;",
+                    "const uint cur_factors = loader.factor_bits;"
+                ),
+                (
+                    "scale[r] = simd_shuffle(cur_s, src);\n      bias[r] = simd_shuffle(cur_b, src);",
+                    """
+                          const auto factors = as_type<vec<T, 2>>(simd_shuffle(cur_factors, src));
+                          scale[r] = float(factors.x);
+                          bias[r] = float(factors.y);
+                    """
+                ),
+            ]
+        }
         for (old, new) in edits {
             guard header.components(separatedBy: old).count == 2 else {
                 log("kernel text changed, pattern not found once: off")
@@ -281,7 +315,8 @@ enum Qwen4ExpPrefillMoERegFast {
                 ensureRowContiguous: true)
         }
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : ""),
+            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf"
+                + (earlyX ? (wideEarly ? "_ex_pair" : "_ex") : ""),
             source: Qwen4ExpPrefillMoENax.source, header: header)
     }
 
@@ -331,12 +366,14 @@ enum Qwen4ExpPrefillMoERegFast {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
         let byTile = major ?? (tileMajor && tileMajorVerified && gridX == 32)
-        let gx = byTile ? 0 : gridX
+        let usePacked = packed ?? (packedVerified && Qwen4ExpPackedScales.promptEnabled)
+        let wide = wideEarly && !usePacked && earlyKernel != nil && x.dtype == .bfloat16
+        let gx = byTile ? 0 : (wide && gridX == 8 ? 64 : gridX)
         let grid =
             byTile
             ? (n / 64 * 32, sorted.maxTiles * 2, 1)
             : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
-        if packed ?? (packedVerified && Qwen4ExpPackedScales.promptEnabled),
+        if usePacked,
             let copy = Qwen4ExpPackedScales.bank(for: weight),
             let found = swiGLU ? packedKernel : packedDownKernel ?? packedKernel
         {
@@ -371,7 +408,8 @@ enum Qwen4ExpPrefillMoERegFast {
         {
             return y
         }
-        let project = swiGLU ? kernel! : downKernel ?? kernel!
+        let useEarly = wide || (!swiGLU && !wideEarly)
+        let project = useEarly ? earlyKernel ?? kernel! : kernel!
         return project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
