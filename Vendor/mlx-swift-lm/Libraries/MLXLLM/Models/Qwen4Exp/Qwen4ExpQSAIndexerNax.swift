@@ -28,6 +28,12 @@ enum Qwen4ExpQSAIndexerNax {
     static let envFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_NAX"
     static let minimumQueries = 32
 
+    private static let use16K: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_INDEXER_NAX_16K"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
@@ -46,7 +52,7 @@ enum Qwen4ExpQSAIndexerNax {
         else { return nil }
         let m = queries.dim(2)
         let n = pooled.dim(2)
-        let output = kernel(
+        let output = (use16K ? kernel16K : kernel)(
             [queries, pooled, maskQOffset],
             template: [("T", queries.dtype)],
             grid: (((m + 63) / 64) * 128, (n + 63) / 64, 1),
@@ -65,6 +71,62 @@ enum Qwen4ExpQSAIndexerNax {
         // Ends in a newline (MLX appends the template line after it).
         header: Qwen4ExpHCPrefillNax.header,
         ensureRowContiguous: true)
+
+    /// 16,384 B TGP (`2 TGs/core`), 0 B spill, `r4_xor` BCF 8-panel key staging.
+    /// Kill: `DARKBLOOM_QWEN4_QSA_INDEXER_NAX_16K=0`.
+    private static let kernel16K: MLXFast.MLXFastKernel = {
+        let anchor = "const int mask_off = int(mask_q_offset[0]);"
+        let r = source.range(of: anchor)!
+        return MLXFast.metalKernel(
+            name: "darkbloom_qwen4_qsa_indexer_score_nax_16k",
+            inputNames: ["queries", "pooled", "mask_q_offset"],
+            outputNames: ["scores"],
+            source: source16KPrefix + "\n" + String(source[r.lowerBound...]),
+            header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader,
+            ensureRowContiguous: true)
+    }()
+
+    private static let source16KPrefix = #"""
+constexpr int D = 128;
+const float kInvSqrtD = 0.08838834764831845f;
+const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+threadgroup T Ks[64 * D];
+const int M = int(queries_shape[2]), N = int(pooled_shape[2]);
+const uint t = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+const ushort lane = ushort(thread_index_in_simdgroup);
+const int c_row = int(threadgroup_position_in_grid.x) * 64, c_col = int(threadgroup_position_in_grid.y) * 64;
+for (int i = int(t); i < 64 * (D / 8); i += 128) {
+  const int r = i / (D / 8), cb = i % (D / 8);
+  vec<T, 8> v = c_col + r < N ? *(const device vec<T, 8>*)(pooled + (size_t)(c_col + r) * D + cb * 8) : vec<T, 8>(0);
+  *(threadgroup vec<T, 8>*)(Ks + (cb >> 1) * 1024 + (r >> 2) * 64 + ((cb & 1) ^ ((r >> 2) & 1)) * 32 + (r & 3) * 8) = v;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const short tm = 32 * short(sg / 2), tn = 32 * short(sg % 2);
+const short2 fc = hcn_frag_coord(lane);
+const int rows = M - (c_row + tm);
+hcn_acc acc[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
+const threadgroup T* kbase = Ks + int(tn) * 16 + hcn_bcf_lane_off(fc);
+for (int h = 0; h < 4; ++h) {
+  const device T* qa = queries + ((size_t)h * M + (size_t)(c_row + tm)) * D;
+  hcn_acc C[2][2] = {{hcn_acc(0), hcn_acc(0)}, {hcn_acc(0), hcn_acc(0)}};
+  _Pragma("clang loop unroll(disable)")
+  for (int p = 0; p < 8; ++p) {
+    const int k = p * 16;
+    vec<T, 8> A0, A1;
+    if (c_row + tm + 32 <= M) {
+      A0 = hcn_load_a<T, true>(qa + k, D, fc, rows); A1 = hcn_load_a<T, true>(qa + 16 * D + k, D, fc, rows - 16);
+    } else {
+      A0 = hcn_load_a<T, false>(qa + k, D, fc, rows); A1 = hcn_load_a<T, false>(qa + 16 * D + k, D, fc, rows - 16);
+    }
+    const threadgroup T* kp = kbase + p * 1024;
+    const vec<T, 8> B0 = hcn_load_b_bcf<T>(kp), B1 = hcn_load_b_bcf<T>(kp + 256);
+    hcn_mma<T>(C[0][0], C[0][1], A0, B0, B1); hcn_mma<T>(C[1][0], C[1][1], A1, B0, B1);
+  }
+  for (short mm = 0; mm < 2; ++mm)
+    for (short nn = 0; nn < 2; ++nn)
+      for (short e = 0; e < 8; ++e) acc[mm][nn][e] += metal::max(C[mm][nn][e], 0.0f);
+}
+"""#
 
     // Threadgroup (query tile x, key tile y): 64 queries x 64 blocks, 2x2
     // simdgroups of 32x32. The key tile is staged once for the four heads.

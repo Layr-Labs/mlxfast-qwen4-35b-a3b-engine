@@ -108,10 +108,21 @@ enum Qwen4ExpPrefillMoE {
         routerByEnvironment && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER_SG")
     nonisolated(unsafe) private static var routerSGSelected = false
 
+    private enum Sort16Mode { case off, race, force }
+    private static let sort16Mode: Sort16Mode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_SORT_16K"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return .force }
+        if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+    nonisolated(unsafe) private static var sort16Selected: [Int: Bool] = [:]
+
     /// Load-time bit-exact verification and timing race of the 0-TG-mem,
     /// 0-barrier 1-simdgroup-per-row `routerSGKernel` against `routerKernel`
     /// and `stock`. Kill: `DARKBLOOM_QWEN4_PFMOE_ROUTER_SG=0`.
     static func preCheckRouter() {
+        defer { preCheckSort() }
         guard routerSGByEnvironment, Device.defaultDevice().deviceType == .gpu else { return }
         if lock.withLock({ verdicts["router-sg"] != nil }) { return }
         let okAndFast: Bool = (try? withError { fault -> Bool in
@@ -161,6 +172,94 @@ enum Qwen4ExpPrefillMoE {
         }
         FileHandle.standardError.write(
             Data("[qwen4-pfmoe] router-sg (0-barrier) \(okAndFast ? "selected" : "kept 64t")\n".utf8))
+    }
+
+    /// Load-time bit-exact verification and timing race of the 8,256 B TGP
+    /// (`CHUNKS=16`, 512t) route counting sort against the 16,640 B (`CHUNKS=32`,
+    /// 1024t) incumbent. Kill: `DARKBLOOM_QWEN4_PFMOE_SORT_16K=0`.
+    static func preCheckSort() {
+        guard sortEnabled, sort16Mode != .off, Device.defaultDevice().deviceType == .gpu else { return }
+        if lock.withLock({ verdicts["sort-16c"] != nil }) { return }
+        func makeFlat(tokens: Int, kind: Int) -> MLXArray {
+            var arr = [UInt32]()
+            arr.reserveCapacity(tokens * 8)
+            var s: UInt64 = 0x534F_5254_0000_0000 | UInt64(kind * 131 + tokens)
+            for t in 0 ..< tokens {
+                var picked = [UInt32]()
+                picked.reserveCapacity(8)
+                if kind == 1 {
+                    // Skewed: 4 hot experts + 4 hashed experts, all distinct.
+                    let base: UInt32 = UInt32((t * 3) % 16)
+                    for k in 0 ..< 4 { picked.append(base + UInt32(k)) }
+                }
+                while picked.count < 8 {
+                    s = s &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                    let e = UInt32((s >> 33) % 256)
+                    if !picked.contains(e) { picked.append(e) }
+                }
+                arr.append(contentsOf: picked)
+            }
+            return MLXArray(arr)
+        }
+        var summary = [String]()
+        var chosenMap = [Int: Bool]()
+        do {
+            var raceProbes = [MLXArray]()
+            for kind in 0 ..< 3 {
+                let p = makeFlat(tokens: 512, kind: kind)
+                try checkedEval(p)
+                raceProbes.append(p)
+            }
+            let shortProbe = makeFlat(tokens: 17, kind: 0)
+            try checkedEval(shortProbe)
+            let checkProbes = raceProbes + [shortProbe]
+            for bm in [32, 64] {
+                let okAndFast: Bool = (try? withError { fault -> Bool in
+                    func runSort(_ flat: MLXArray, use16: Bool) -> [MLXArray] {
+                        let n = flat.size
+                        let bound = maxTiles(rows: n, tileRows: bm, experts: 256)
+                        let tg = use16 ? 512 : 1024
+                        let k = sortKernel
+                        return k(
+                            [flat, MLXArray([Int32(n), Int32(bound)])],
+                            template: [("BM", bm), ("CHUNKS", use16 ? 16 : 32)],
+                            grid: (tg, 1, 1), threadGroup: (tg, 1, 1),
+                            outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                            outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+                    }
+                    for flat in checkProbes {
+                        let ref = runSort(flat, use16: false)
+                        let got = runSort(flat, use16: true)
+                        try fault.check()
+                        guard ref.count == 5, got.count == 5 else { return false }
+                        try checkedEval(ref + got)
+                        guard sameBits(ref[0], got[0]), sameBits(ref[1], got[1]),
+                            sameBits(ref[2], got[2]), sameBits(ref[4], got[4])
+                        else { return false }
+                        let count = ref[4].item(Int.self)
+                        guard count > 0,
+                            sameBits(ref[3][0 ..< (count * 4)], got[3][0 ..< (count * 4)])
+                        else { return false }
+                    }
+                    if sort16Mode == .force { return true }
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        "pfmoe sort 16c vs 32c bm\(bm) rows=4096", outputs: 5, trials: 16, cutoff: 0.99
+                    ) { alt, idx in
+                        runSort(raceProbes[idx], use16: alt)
+                    }
+                }) ?? false
+                chosenMap[bm] = okAndFast
+                summary.append("bm\(bm)=\(okAndFast ? "16c" : "32c")")
+            }
+        } catch {
+            summary.append("error")
+        }
+        lock.withLock {
+            verdicts["sort-16c"] = true
+            for (bm, v) in chosenMap { sort16Selected[bm] = v }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-pfmoe] sort-16c (8256B TGP): \(summary.joined(separator: ", "))\n".utf8))
     }
 
     static func fusedRoute(_ logits: MLXArray) -> Route {
@@ -445,10 +544,12 @@ enum Qwen4ExpPrefillMoE {
         let kind = "sort bm\(tileRows)"
         if verdict(kind) == false { return nil }
         let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
+        let use16 = sort16Mode != .off && lock.withLock({ sort16Selected[tileRows] == true })
+        let tg = use16 ? 512 : 1024
         let out = sortKernel(
             [flat, MLXArray([Int32(n), Int32(bound)])],
-            template: [("BM", tileRows)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+            template: [("BM", tileRows), ("CHUNKS", use16 ? 16 : 32)],
+            grid: (tg, 1, 1), threadGroup: (tg, 1, 1),
             outputShapes: [[n], [n], [n], [bound * 4], [1]],
             outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
         let got = Sorted(
@@ -491,7 +592,6 @@ enum Qwen4ExpPrefillMoE {
         source: """
             constexpr int E = 256;
             constexpr int TOPK = 8;
-            constexpr int CHUNKS = 32;
             threadgroup ushort base[CHUNKS * E];
             threadgroup uint sg_rows[CHUNKS];
             threadgroup uint sg_tiles[CHUNKS];
@@ -505,7 +605,7 @@ enum Qwen4ExpPrefillMoE {
             const int t0 = min(tokens, int(sg) * per);
             const int t1 = min(tokens, t0 + per);
 
-            for (int i = int(lid); i < CHUNKS * E; i += 1024) {
+            for (int i = int(lid); i < CHUNKS * E; i += CHUNKS * 32) {
               base[i] = 0;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -530,7 +630,7 @@ enum Qwen4ExpPrefillMoE {
             const uint ntiles = (total + uint(BM) - 1) / uint(BM);
             const uint row_prefix = simd_prefix_exclusive_sum(total);
             const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
-            if (lane == 31) {
+            if (lid < uint(E) && lane == 31) {
               sg_rows[sg] = row_prefix + total;
               sg_tiles[sg] = tile_prefix + ntiles;
             }

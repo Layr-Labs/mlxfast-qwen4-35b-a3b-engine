@@ -48,14 +48,31 @@ enum Qwen4ExpPrefillMoENax {
     private static let registerWeights =
         Qwen4ExpPrefillMoE.master && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGISTERS")
     private static let stripes = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_STRIPES")
-    private enum Layout: String { case staged, registers, stripes }
+    private enum Opt16KMode { case off, race, force }
+    private static let opt16KMode: Opt16KMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_NAX_16K"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return .force }
+        if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+    private enum Layout: String {
+        case staged, registers, stripes, staged16K = "staged16k",
+            registersV2 = "registersV2", stripes16K = "stripes16k"
+    }
+    private struct Choice {
+        let base: Layout
+        let striped: Bool
+        let baseServe: Layout
+        let stripeServe: Layout
+    }
     @TaskLocal static var preparing = false
     private struct Projection: Hashable {
         let gated: Bool
         let sparse: Bool
     }
     private static let choiceLock = NSLock()
-    nonisolated(unsafe) private static var chosen: [Projection: (base: Layout, striped: Bool)] = [:]
+    nonisolated(unsafe) private static var chosen: [Projection: Choice] = [:]
 
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var gemmOverride: Bool?
@@ -121,13 +138,18 @@ enum Qwen4ExpPrefillMoENax {
         let colBlocks = n / 64
         let gx = schedule.gridX
         func run(_ layout: Layout, _ boundary: (MLXArray, MLXArray)? = nil) -> [MLXArray] {
-            let wm = layout == .registers ? 1 : schedule.tileRows / 32
-            let blocks = layout == .stripes ? colBlocks / 2 : colBlocks
+            let isReg = layout == .registers || layout == .registersV2
+            let isStripe = layout == .stripes || layout == .stripes16K
+            let wm = isReg ? 1 : schedule.tileRows / 32
+            let blocks = isStripe ? colBlocks / 2 : colBlocks
             let project: MLXFast.MLXFastKernel
             switch layout {
             case .staged: project = kernel(schedule)
+            case .staged16K: project = kernelBM64BK128V2
             case .registers: project = registerKernel
+            case .registersV2: project = registerKernelV2
             case .stripes: project = stripeKernel
+            case .stripes16K: project = stripeKernel16K
             }
             return project(
                 [
@@ -157,16 +179,19 @@ enum Qwen4ExpPrefillMoENax {
         let tryStripes = stripes && rows <= 16 * weight.dim(0)
         if let selected = choiceLock.withLock({ chosen[key] }) {
             if tryStripes && selected.striped {
-                let output = run(.stripes)
+                let output = run(selected.stripeServe)
                 if output.count == 1 { return output[0] }
             }
-            return run(selected.base)[0]
+            return run(selected.baseServe)[0]
         }
         let original = run(.staged)[0]
         guard preparing else { return original }
 
         // Synthetic preparation only. A failed trial preserves the current choice.
-        func beats(_ candidate: Layout, _ incumbent: Layout) -> Bool {
+        func beats(
+            _ candidate: Layout, _ incumbent: Layout, trials: Int? = nil, cutoff: Double = 0.98,
+            force: Bool = false
+        ) -> Bool {
             (try? withError { error -> Bool in
                 let probe = run(candidate)
                 try error.check()
@@ -174,7 +199,7 @@ enum Qwen4ExpPrefillMoENax {
                 CBv2DeferredHostFill.resolveBeforeEvaluation()
                 try checkedEval(original, probe[0])
                 guard Qwen4ExpPrefillMoE.sameBits(original, probe[0]) else { return false }
-                if candidate == .stripes {
+                if candidate == .stripes || candidate == .stripes16K {
                     // A real router may leave one or more stripe widths untested.
                     let boundary = boundaryTiles(rows: rows)
                     let a = run(.staged, boundary)
@@ -184,9 +209,10 @@ enum Qwen4ExpPrefillMoENax {
                     try checkedEval(a[0], b[0])
                     guard Qwen4ExpPrefillMoE.sameBits(a[0], b[0]) else { return false }
                 }
+                if force { return true }
                 let faster = try Qwen4ExpKernelChoice.preferAlternative(
                     "\(candidate.rawValue) expert n\(n) k\(k) rows=\(rows) vs \(incumbent.rawValue)",
-                    outputs: 1
+                    outputs: 1, trials: trials, cutoff: cutoff
                 ) { alternate, _ in
                     let result = run(alternate ? candidate : incumbent)
                     try error.check()
@@ -198,7 +224,29 @@ enum Qwen4ExpPrefillMoENax {
         }
         let base: Layout = beats(.registers, .staged) ? .registers : .staged
         let striped = tryStripes && beats(.stripes, base)
-        choiceLock.withLock { chosen[key] = (base, striped) }
+        var baseServe = base
+        var stripeServe: Layout = .stripes
+        if opt16KMode != .off {
+            let force = opt16KMode == .force
+            if base == .registers {
+                if beats(.registersV2, .registers, trials: 16, cutoff: 0.99, force: force) {
+                    baseServe = .registersV2
+                }
+            } else {
+                if beats(.staged16K, .staged, trials: 16, cutoff: 0.99, force: force) {
+                    baseServe = .staged16K
+                }
+            }
+            if tryStripes && striped {
+                if beats(.stripes16K, .stripes, trials: 16, cutoff: 0.99, force: force) {
+                    stripeServe = .stripes16K
+                }
+            }
+        }
+        choiceLock.withLock {
+            chosen[key] = Choice(
+                base: base, striped: striped, baseServe: baseServe, stripeServe: stripeServe)
+        }
         return original
     }
 
@@ -230,6 +278,14 @@ enum Qwen4ExpPrefillMoENax {
     private static let kernelBM64BK128 = makeKernel(tileRows: 64, depthK: 128)
     private static let kernelBM32BK64 = makeKernel(tileRows: 32, depthK: 64)
     private static let registerKernel = makeKernel(tileRows: 64, depthK: 64, registers: true)
+    private static let kernelBM64BK128V2 = build(
+        name: "qwen4_pfmoe_nax_affine4_bm64_bk128_bcf16k",
+        source: sourceV2,
+        header: tileHeaderV2("qwen4_gqmm", bm: 64, bn: 64, bk: 128, wm: 2, registers: false))
+    private static let registerKernelV2 = build(
+        name: "qwen4_pfmoe_nax_affine4_bm64_bk64_reg_v2",
+        source: sourceV2,
+        header: tileHeaderV2("qwen4_gqmm", bm: 64, bn: 64, bk: 64, wm: 1, registers: true))
 
     private static func makeKernel(tileRows: Int, depthK: Int, registers: Bool = false)
         -> MLXFast.MLXFastKernel
@@ -255,6 +311,17 @@ enum Qwen4ExpPrefillMoENax {
             + tileHeader("qwen4_two", bm: 32, bn: 64, bk: 128, wm: 2, registers: false)
             + "#undef QWEN4_PFMOE_REGISTERS\n"
             + tileHeader("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
+
+    /// 16,384 B TGP (`2 TGs/core`), 0 B spill, `r4_xor` BCF + `2x packed_uint4`
+    /// + 16-slice streaming variant of `stripeKernel`.
+    private static let stripeKernel16K = build(
+        name: "qwen4_pfmoe_nax_affine4_stripes_bcf16k",
+        source: stripeSource16K,
+        header: tileHeaderV2("qwen4_one", bm: 16, bn: 128, bk: 64, wm: 1, registers: true)
+            + "#undef QWEN4_PFMOE_REGISTERS\n"
+            + tileHeaderV2("qwen4_two", bm: 32, bn: 64, bk: 128, wm: 2, registers: false)
+            + "#undef QWEN4_PFMOE_REGISTERS\n"
+            + tileHeaderV2("qwen4_four", bm: 64, bn: 32, bk: 256, wm: 4, registers: false))
 
     static func build(name: String, source: String, header: String) -> MLXFast.MLXFastKernel
     {
@@ -638,6 +705,205 @@ enum Qwen4ExpPrefillMoENax {
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """#
 
+    private static func tileHeaderV2(
+        _ scope: String, bm: Int, bn: Int, bk: Int, wm: Int, registers: Bool
+    ) -> String {
+        """
+        #define QWEN4_PFMOE_REGISTERS \(registers ? 1 : 0)
+        using namespace metal;
+        using namespace mlx::steel;
+        namespace \(scope) {
+        STEEL_CONST int kBM = \(bm);
+        STEEL_CONST int kBN = \(bn);
+        STEEL_CONST int kBK = \(bk);
+        STEEL_CONST int kWM = \(wm);
+        STEEL_CONST int kWN = \(bn / 32);
+
+        """ + headerV2 + "\n"
+    }
+
+    // Derived from `header` (keeping `tileHeader` byte-identical for REG_FAST /
+    // PromptExpertForms): coalesced 2x packed_uint4 fetch, r4_xor BCF 16 KiB
+    // staging, and 16-slice streaming (0 B spill, <= 16,384 B TGP on g17s).
+    private static let headerV2: String = {
+        var h = header
+        let edits: [(String, String)] = [
+            (
+                """
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < kWords; i++) {
+                      raw[i] = p[i];
+                    }
+                """,
+                """
+                    if constexpr (kWords == 8) {
+                      const packed_uint4 v0 = *(const device packed_uint4*)p;
+                      const packed_uint4 v1 = *(const device packed_uint4*)(p + 4);
+                      raw[0] = v0.x; raw[1] = v0.y; raw[2] = v0.z; raw[3] = v0.w;
+                      raw[4] = v1.x; raw[5] = v1.y; raw[6] = v1.z; raw[7] = v1.w;
+                    } else {
+                      STEEL_PRAGMA_UNROLL
+                      for (short i = 0; i < kWords; i++) raw[i] = p[i];
+                    }
+                """
+            ),
+            (
+                """
+                  METAL_FUNC void store(threadgroup T* Ws) const thread {
+                    constexpr int BKP = kBK + 16 / sizeof(T);
+                    threadgroup T* dst = Ws + row * BKP + col;
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < kWords; i++) {
+                      vec<T, 8> v;
+                      STEEL_PRAGMA_UNROLL
+                      for (short j = 0; j < 8; j++) {
+                        v[j] = static_cast<T>(s * float((raw[i] >> (4 * j)) & 0xfu) + b);
+                      }
+                      *(threadgroup vec<T, 8>*)(dst + i * 8) = v;
+                    }
+                  }
+                """,
+                """
+                  METAL_FUNC void store(threadgroup T* Ws) const thread {
+                    constexpr int kPS = kBN * 16;
+                    const int rb = (int(row) >> 2) * 64 + (int(row) & 3) * 8;
+                    const int o0 = ((int(row) >> 2) & 1) * 32, o1 = o0 ^ 32, p0 = int(col) >> 4;
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < kWords; i++) {
+                      vec<T, 8> v;
+                      STEEL_PRAGMA_UNROLL
+                      for (short j = 0; j < 8; j++) v[j] = static_cast<T>(s * float((raw[i] >> (4 * j)) & 0xfu) + b);
+                      *(threadgroup vec<T, 8>*)(Ws + (p0 + (int(i) >> 1)) * kPS + rb + ((i & 1) ? o1 : o0)) = v;
+                    }
+                  }
+                """
+            ),
+            (
+                """
+                  constexpr int BKP = kBK + 16 / sizeof(T);
+                  constexpr int kTile = kBN * BKP;
+                """,
+                """
+                  constexpr int kPS = kBN * 16;
+                  constexpr int kTile = kBN * kBK;
+                """
+            ),
+            (
+                """
+                    for (short kk1 = 0; kk1 < kBK; kk1 += kSK) {
+                      NAXTile<T, kTN, 2> Btile;
+                      #if QWEN4_PFMOE_REGISTERS
+                      STEEL_PRAGMA_UNROLL
+                      for (short kk = 0; kk < 2; kk++) {
+                        const short p = kk1 / 8 + kk * 2;
+                        const ushort4 packs = transpose_packs(uint2(loader.raw[p], loader.raw[p + 1]), lane);
+                        STEEL_PRAGMA_UNROLL
+                        for (short r = 0; r < 4; r++) {
+                          STEEL_PRAGMA_UNROLL
+                          for (short j = 0; j < 4; j++) {
+                            const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
+                            Btile.frag_at(r / 2, kk)[(r & 1) * 4 + j] =
+                                static_cast<T>(scale[r] * float(q) + bias[r]);
+                          }
+                        }
+                      }
+                      #else
+                      Btile.template load<T, BKP, 1>(wb + kk1);
+                      #endif
+                      const int k = kb * kBK + kk1;
+                      STEEL_PRAGMA_UNROLL
+                      for (short i = 0; i < kTM; i++) {
+                        if (i < m_frags) {
+                          NAXTile<T, 1, 2> Atile;
+                          STEEL_PRAGMA_UNROLL
+                          for (short h = 0; h < 2; h++) {
+                            const device T* xp = x + x_off[i][h] + k;
+                            const vec<T, 4> a0 = *(const device vec<T, 4>*)(xp);
+                            const vec<T, 4> a1 = *(const device vec<T, 4>*)(xp + 16);
+                            STEEL_PRAGMA_UNROLL
+                            for (short c = 0; c < 4; c++) {
+                              Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+                              Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
+                            }
+                          }
+                          STEEL_PRAGMA_UNROLL
+                          for (short kk = 0; kk < 2; kk++) {
+                            BaseNAXFrag::mma(
+                                D.frag_at(i, 0),
+                                D.frag_at(i, 1),
+                                Atile.frag_at(0, kk),
+                                metal::bool_constant<false>{},
+                                Btile.frag_at(0, kk),
+                                Btile.frag_at(1, kk),
+                                metal::bool_constant<true>{});
+                          }
+                        }
+                      }
+                    }
+                """,
+                """
+                    for (short p = 0; p < kBK / 16; p++) {
+                      NAXTile<T, kTN, 1> Btile;
+                      #if QWEN4_PFMOE_REGISTERS
+                      const ushort4 packs = transpose_packs(uint2(loader.raw[2 * p], loader.raw[2 * p + 1]), lane);
+                      STEEL_PRAGMA_UNROLL
+                      for (short r = 0; r < 4; r++) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < 4; j++) {
+                          Btile.frag_at(r / 2, 0)[(r & 1) * 4 + j] =
+                              static_cast<T>(scale[r] * float((uint(packs[r]) >> (4 * j)) & 0xfu) + bias[r]);
+                        }
+                      }
+                      #else
+                      const threadgroup T* pb = wb + int(p) * kPS;
+                      STEEL_PRAGMA_UNROLL
+                      for (short ni = 0; ni < 2; ni++) {
+                        const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pb + ni * 256);
+                        const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pb + ni * 256 + 128);
+                        STEEL_PRAGMA_UNROLL
+                        for (short c = 0; c < 4; c++) { Btile.frag_at(ni, 0)[c] = u0[c]; Btile.frag_at(ni, 0)[4 + c] = u1[c]; }
+                      }
+                      #endif
+                      const int k = kb * kBK + int(p) * 16;
+                      STEEL_PRAGMA_UNROLL
+                      for (short i = 0; i < kTM; i++) {
+                        if (i < m_frags) {
+                          NAXTile<T, 1, 1> Atile;
+                          STEEL_PRAGMA_UNROLL
+                          for (short h = 0; h < 2; h++) {
+                            const vec<T, 4> a0 = *(const device vec<T, 4>*)(x + x_off[i][h] + k);
+                            STEEL_PRAGMA_UNROLL
+                            for (short c = 0; c < 4; c++) Atile.frag_at(0, 0)[h * 4 + c] = a0[c];
+                          }
+                          BaseNAXFrag::mma(
+                              D.frag_at(i, 0), D.frag_at(i, 1), Atile.frag_at(0, 0),
+                              metal::bool_constant<false>{}, Btile.frag_at(0, 0), Btile.frag_at(1, 0),
+                              metal::bool_constant<true>{});
+                        }
+                      }
+                    }
+                """
+            ),
+            (
+                "  const threadgroup T* wsg = Ws + (sgid % kWN) * kSN * BKP;",
+                "  const int lo = (int(sc.y) >> 2) * 64 + (((int(sc.x) >> 3) ^ (int(sc.y) >> 2)) & 1) * 32 + (int(sc.y) & 3) * 8 + (int(sc.x) & 7);\n"
+                    + "  const threadgroup T* wsg = Ws + int(sgid % kWN) * int(kSN) * 16 + lo;"
+            ),
+        ]
+        for (target, replacement) in edits {
+            precondition(h.contains(target), "headerV2 splice mismatch")
+            h = h.replacingOccurrences(of: target, with: replacement)
+        }
+        return h
+    }()
+
+    private static let sourceV2: String = {
+        let old = "    constexpr int BKP = qwen4_gqmm::kBK + 16 / sizeof(T);\n    threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP];"
+        let rep = "    threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * qwen4_gqmm::kBK];"
+        precondition(source.contains(old), "sourceV2 splice mismatch")
+        return source.replacingOccurrences(of: old, with: rep)
+    }()
+
     private static let stripeSource = #"""
             // Four SIMD groups. All lanes select the same path and participate
             // in every staged fetch, even when the last 16 rows are empty.
@@ -673,6 +939,13 @@ enum Qwen4ExpPrefillMoENax {
                 }
             }
         """#
+
+    private static let stripeSource16K: String = {
+        let old = "threadgroup T Ws[64 * (128 + 8)];"
+        let rep = "threadgroup T Ws[64 * 128];"
+        precondition(stripeSource.contains(old), "stripeSource16K splice mismatch")
+        return stripeSource.replacingOccurrences(of: old, with: rep)
+    }()
 }
 
 // For Qwen4ExpPrefillMoERegFast: the record's load-time layout choice, and its

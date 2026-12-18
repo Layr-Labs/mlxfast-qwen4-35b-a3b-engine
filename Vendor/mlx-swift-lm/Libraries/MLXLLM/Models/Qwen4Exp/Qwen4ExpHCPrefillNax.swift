@@ -119,6 +119,16 @@ enum Qwen4ExpHCPrefillNax {
     nonisolated(unsafe) private static var launchCache:
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
+    private enum RaceMode { case off, race, force }
+
+    private static let stagedRaceMode: RaceMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return .force }
+        if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+
     private static let stagedEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_STAGED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -195,49 +205,68 @@ enum Qwen4ExpHCPrefillNax {
                     + "; switch \(lateEnabled ? "on" : "off")\n").utf8))
     }
 
-    /// One kernel specialization for full 64-row decoder tiles. Compare both
-    /// outputs of eight tiles against the original NAX mixer on a real up bank.
+    /// One kernel specialization for full 64-row decoder tiles (bank-conflict-free
+    /// 16 KiB `r4_xor` staging, 0 B spill). Bit-checks against the incumbent on
+    /// multi-tile and single-tile probes, then races against `late` (or plain).
     static func preCheckStaged(_ mixer: Qwen4ExpGatedResidual?) {
-        let tokens = 512
-        guard stagedEnabled, Qwen4ExpHCFused.isPrefillEnabled(), let mixer, mixer.useCombine,
-            mixer.hcLowrank == 256, mixer.hiddenSize == 2048,
+        guard stagedEnabled, stagedRaceMode != .off, Qwen4ExpHCFused.isPrefillEnabled(),
+            let mixer, mixer.useCombine, mixer.hcLowrank == 256, mixer.hiddenSize == 2048,
             let up = bank(
-                mixer.inputMixWeightUp, tokens: tokens, rows: mixer.hcLowrank,
+                mixer.inputMixWeightUp, tokens: 512, rows: mixer.hcLowrank,
                 hidden: mixer.hiddenSize, hcCount: mixer.hcCount),
             up.bits == 8, up.biases?.shape == up.scales.shape
         else { return }
+        let useLate = lateEnabled && lateKernel != nil
+        var note = "mismatch"
         let ok = (try? withError { error -> Bool in
-            func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
-                MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+            func makeProbe(_ tokens: Int, _ scale: Float, _ seed: UInt64) -> (MLXArray, MLXArray, MLXArray) {
+                let a = (MLXRandom.normal([1, tokens, mixer.hcLowrank], key: MLXRandom.key(seed)) * scale)
+                    .asType(.bfloat16)
+                let n = (MLXRandom.normal([1, tokens, mixer.hcCount * mixer.hiddenSize], key: MLXRandom.key(seed + 1)) * scale)
+                    .asType(.bfloat16)
+                let r = (MLXRandom.normal([1, tokens, mixer.hcCount], key: MLXRandom.key(seed + 2)) * scale)
+                    .asType(.bfloat16)
+                return (a, n, r)
             }
-            let act = sample(mixer.hcLowrank, 8400)
-            let normed = sample(mixer.hcCount * mixer.hiddenSize, 8401)
-            let raw = sample(mixer.hcCount, 8402)
-            func run(_ staged: Bool) -> [MLXArray] {
+            func run(_ p: (MLXArray, MLXArray, MLXArray), staged: Bool) -> [MLXArray] {
                 upTailOutputs(
-                    act, up: up, normed: normed, injectRaw: raw, hidden: mixer.hiddenSize,
-                    staged: staged)
+                    p.0, up: up, normed: p.1, injectRaw: p.2, hidden: mixer.hiddenSize,
+                    staged: staged, late: !staged && useLate)
             }
-            let ref = run(false)
-            let got = run(true)
-            try error.check()
-            guard ref.count == 2, got.count == 2 else { return false }
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            try checkedEval(ref, got)
-            for (a, b) in zip(ref, got) {
-                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
-                    arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
-                else { return false }
+            let checkSpecs: [(Int, Float, UInt64)] = [(512, 1.0, 8400), (512, 4.0, 8410), (64, 1.5, 8420)]
+            for spec in checkSpecs {
+                let p = makeProbe(spec.0, spec.1, spec.2)
+                let ref = run(p, staged: false)
+                let got = run(p, staged: true)
+                try error.check()
+                guard ref.count == 2, got.count == 2 else { return false }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(ref, got)
+                for (a, b) in zip(ref, got) {
+                    guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                        arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                    else { return false }
+                }
+            }
+            if stagedRaceMode == .force {
+                note = "forced (bit-exact)"
+                return true
+            }
+            var raceProbes: [(MLXArray, MLXArray, MLXArray)] = []
+            for idx in 0 ..< 3 {
+                let p = makeProbe(512, idx == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
+                try checkedEval(p.0, p.1, p.2)
+                raceProbes.append(p)
             }
             let useStaged = try Qwen4ExpKernelChoice.preferAlternative(
-                "staged up projection", outputs: 2
-            ) { staged, _ in run(staged) }
+                "staged up projection bcf16k vs late", outputs: 2, trials: 16, cutoff: 0.99
+            ) { staged, idx in run(raceProbes[idx], staged: staged) }
             try error.check()
+            note = useStaged ? "selected (bcf16k)" : "kept \(useLate ? "late" : "plain")"
             return useStaged
         }) ?? false
         launchLock.withLock { stagedVerified = ok }
-        let result = ok ? "selected" : "keeping the original mixer"
-        FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time self-check: \(result)\n".utf8))
+        FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time self-check: \(note)\n".utf8))
     }
 
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
@@ -333,40 +362,54 @@ enum Qwen4ExpHCPrefillNax {
         outputNames: ["mixed", "inj"],
         source: stagedSource, header: header + stagedHeader, ensureRowContiguous: true)
 
-    // MLX quantized_nax.h, QuantizedBlockLoaderStaged / qmm_t_nax_staged_impl
-    // (Apple, MIT). Store four contiguous 64x16 slices per slot. This keeps
-    // both BF16 slots in 16 KiB while preserving aligned fragment reads.
-    private static let stagedHeader = #"""
-        struct HcnStage8 {
+    // Bank-conflict-free 4-panel `r4_xor` 16 KiB staging helpers (shared by
+    // HCPrefillNax, HCPrefillDown, and QSAIndexerNax): 4x 64x16 panels per slot,
+    // ideal 2-way load / 4-way store banks, zero dynamic XORs in the inner K loop.
+    static let stagedHeader = #"""
+        struct HcnStage8BCF {
           uint32_t words[8];
           float s, b;
 
           void fetch(const device uint32_t* src, float scale, float bias) thread {
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 8; i++) words[i] = src[i];
+            const packed_uint4 v0 = *(const device packed_uint4*)src;
+            const packed_uint4 v1 = *(const device packed_uint4*)(src + 4);
+            words[0] = v0.x; words[1] = v0.y; words[2] = v0.z; words[3] = v0.w;
+            words[4] = v1.x; words[5] = v1.y; words[6] = v1.z; words[7] = v1.w;
             s = scale;
             b = bias;
           }
 
           template <typename T>
-          void store(threadgroup T* dst) const thread {
+          void store(threadgroup T* dst, int off0, int off1) const thread {
             _Pragma("clang loop unroll(full)")
             for (short i = 0; i < 4; i++) {
               vec<T, 8> v;
               _Pragma("clang loop unroll(full)")
               for (short j = 0; j < 8; j++) {
-                uint32_t q = (words[2 * i + j / 4] >> (8 * (j % 4))) & 0xffu;
+                uint32_t q = (words[2 * i + (j >> 2)] >> (8 * (j & 3))) & 0xffu;
                 v[j] = static_cast<T>(s * float(q) + b);
               }
-              *(threadgroup vec<T, 8>*)(dst + (i / 2) * 64 * 16 + (i % 2) * 8) = v;
+              *(threadgroup vec<T, 8>*)(dst + (i >> 1) * 1024 + ((i & 1) ? off1 : off0)) = v;
             }
           }
         };
 
+        inline int hcn_bcf_lane_off(short2 fc) {
+          return (int(fc.y) >> 2) * 64 + (((int(fc.x) >> 3) ^ (int(fc.y) >> 2)) & 1) * 32 +
+              (int(fc.y) & 3) * 8 + (int(fc.x) & 7);
+        }
+
+        template <typename T>
+        inline vec<T, 8> hcn_load_b_bcf(const threadgroup T* p) {
+          const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p);
+          const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p + 128);
+          return vec<T, 8>(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3]);
+        }
+
         """#
 
     // Each SIMD group owns 16 rows and all four streams for 16 columns.
-    // It can reuse A across both stream pairs and finish the sum locally.
+    // 1-slice A streaming + `r4_xor` BCF staging: 96 GPR, 0 B spill, 16,384 B TGP.
     private static let stagedSource = #"""
         static_assert(BITS == 8 && R == 256 && sizeof(T) == 2 && INJECT, "W8 decoder tiles");
         constexpr int tile = 64 * 64;
@@ -374,51 +417,42 @@ enum Qwen4ExpHCPrefillNax {
         const uint t = thread_index_in_threadgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+        const int lane_off = hcn_bcf_lane_off(fc);
         const int y = int(threadgroup_position_in_grid.y) * 64;
         const int h = int(threadgroup_position_in_grid.x) * 16;
         const int m = y + int(sg) * 16;
         const device T* xa = act + size_t(m) * R;
 
-        // Two threads per weight row, 32 consecutive bytes each.
-        const int bi = int(t) / 2;
-        const int bj = int(t) % 2;
-        const int row = (bi / 16) * H + h + bi % 16;
+        const int bi = int(t) >> 1;
+        const int bj = int(t) & 1;
+        const int row = (bi >> 4) * H + h + (bi & 15);
         const device uint32_t* src = w + row * (R / 4) + bj * 8;
         const int g = row * (R / 64);
-        threadgroup T* dst = Ws + bi * 16 + bj * 2 * 64 * 16;
-        HcnStage8 loader;
+        const int off0 = ((bi >> 2) & 1) * 32;
+        const int off1 = off0 ^ 32;
+        threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+        HcnStage8BCF loader;
         loader.fetch(src, float(scales[g]), float(biases[g]));
-        vec<T, 8> a[4];
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; i++) {
-          a[i] = hcn_load_a<T, true>(xa + i * 16, R, fc, 16);
-        }
-        loader.store(dst);
+        loader.store(dst, off0, off1);
 
         hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
         _Pragma("clang loop unroll(disable)")
         for (int step = 0; step < R / 64; step++) {
-          // Publish this slot and retire all reads of the opposite slot.
           threadgroup_barrier(mem_flags::mem_threadgroup);
           const int next = step + 1;
           const bool more = next < R / 64;
           if (more) {
             loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
           }
-          const threadgroup T* wcur = Ws + (step & 1) * tile;
-          _Pragma("clang loop unroll(full)")
-          for (short i = 0; i < 4; i++) {
-            const vec<T, 8> av = a[i];
-            if (more) a[i] = hcn_load_a<T, true>(xa + next * 64 + i * 16, R, fc, 16);
-            _Pragma("clang loop unroll(full)")
-            for (short j = 0; j < 4; j += 2) {
-              const threadgroup T* p = wcur + i * 64 * 16 + j * 16 * 16;
-              const vec<T, 8> b0 = hcn_load_b<T, 16>(p, fc);
-              const vec<T, 8> b1 = hcn_load_b<T, 16>(p + 16 * 16, fc);
-              hcn_mma<T>(C[j], C[j + 1], av, b0, b1);
-            }
+          const threadgroup T* wcur = Ws + (step & 1) * tile + lane_off;
+          _Pragma("clang loop unroll(disable)")
+          for (short s = 0; s < 4; s++) {
+            const vec<T, 8> av = hcn_load_a<T, true>(xa + step * 64 + s * 16, R, fc, 16);
+            const threadgroup T* ps = wcur + s * 1024;
+            hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+            hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
           }
-          if (more) loader.store(dst + (next & 1) * tile);
+          if (more) loader.store(dst + (next & 1) * tile, off0, off1);
         }
 
         // Match the rounded product + zero, then stream s + total in T.

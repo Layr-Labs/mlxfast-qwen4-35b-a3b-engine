@@ -90,6 +90,43 @@ enum PagedDirectVectorSDPA {
     }()
     nonisolated(unsafe) private static var pair8Verdicts: [DType: Bool] = [:]
 
+    /// Per-width `<= 16 KiB` TGP (`RB=3`) + core-filling `HPT=1` fast SDPA tuning,
+    /// bit-checked and load-raced per width against stock `RB=6`.
+    /// Kill: `DARKBLOOM_QWEN4_SDPA_FAST_OPT=0` (`=force|h1r3|h2r3` skips race post bit-check).
+    private static let fastOptMode: String = {
+        (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_FAST_OPT"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }()
+    private static let fastOptEnabled: Bool = !["0", "false", "off", "no"].contains(fastOptMode)
+
+    /// `<= 64 GPR` / 64-TG core-filling `pair8` SDPA tuning (`HPT=1` / `QTG=true`
+    /// aliasing `q_tg` in `outputs` for `110 -> 62 GPR`, `0 B` extra TGP),
+    /// bit-checked and load-raced against stock `HPT=2, QTG=false`.
+    /// Kill: `DARKBLOOM_QWEN4_SDPA_PAIR8_OPT=0` (`=hpt1|hpt1_qtg|hpt2_qtg` forces post bit-check).
+    private static let pair8OptMode: String = {
+        (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_PAIR8_OPT"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }()
+    private static let pair8OptEnabled: Bool =
+        pair8Enabled && !["0", "false", "off", "no"].contains(pair8OptMode)
+
+    private struct FastShape: Hashable {
+        let hpt: Int
+        let unr: Int
+        let rb: Int
+    }
+    private struct Pair8Variant: Hashable {
+        let hpt: Int
+        let qtg: Bool
+        var tag: String { "hpt\(hpt)\(qtg ? "_qtg" : "")" }
+    }
+    private struct FastChoiceKey: Hashable {
+        let dtype: DType
+        let width: Int
+    }
+    nonisolated(unsafe) private static var fastChosenShapes: [FastChoiceKey: FastShape] = [:]
+    nonisolated(unsafe) private static var pair8ChosenVariant: [DType: Pair8Variant] = [:]
+
     package static func pair8Active(_ dtype: DType) -> Bool {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
@@ -142,6 +179,10 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        let hpt: Int
+        let unr: Int
+        let rb: Int
+        let qtg: Bool
     }
 
     private static let launchCacheLimit = 64
@@ -409,16 +450,22 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], outputs[2], outputs[3])
     }
 
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+    private static func pair8Launch(
+        dtype: DType, variant overrideVariant: Pair8Variant? = nil
+    ) -> MLXFast.MLXFastKernel.Launch {
+        let chosen = overrideVariant ?? cacheLock.withLock { pair8ChosenVariant[dtype] }
+            ?? Pair8Variant(hpt: 2, qtg: false)
+        return cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0,
+                hpt: chosen.hpt, unr: 1, rb: 3, qtg: chosen.qtg)
         ) {
             pair8VerifyKernel.prepare(
                 template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8),
+                    ("HPT", chosen.hpt), ("QTG", chosen.qtg),
                 ],
-                grid: (1024 * 8, 4, 1),
+                grid: (1024 * (16 / chosen.hpt), 4, 1),
                 threadGroup: (1024, 1, 1),
                 outputShapes: [[1, 8, 16 * headDim], [1], [1], [1]],
                 outputDTypes: [dtype, .int32, .int32, .int32])
@@ -427,15 +474,29 @@ enum PagedDirectVectorSDPA {
 
     private static func launch(
         dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
-        rotaryDim: Int = 0
+        rotaryDim: Int = 0, fastOverride: FastShape? = nil
     ) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+        let gqa = qH / kvH
+        let stock = fastShape(width: qL)
+        let shape: FastShape
+        if fast {
+            if let fastOverride {
+                shape = fastOverride
+            } else if rotaryDim == 0, kvH == 2, qH == 16,
+                let picked = cacheLock.withLock({ fastChosenShapes[FastChoiceKey(dtype: dtype, width: qL)] })
+            {
+                shape = picked
+            } else {
+                shape = FastShape(hpt: stock.hpt, unr: stock.unr, rb: 6)
+            }
+        } else {
+            shape = FastShape(hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1, rb: 6)
+        }
+        return cachedLaunch(
             for: LaunchKey(
                 dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-                rotaryDim: rotaryDim)
+                rotaryDim: rotaryDim, hpt: shape.hpt, unr: shape.unr, rb: shape.rb, qtg: false)
         ) {
-            let gqa = qH / kvH
-            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
             let outputShape = [1, qL, qH * headDim]
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype),
@@ -445,7 +506,10 @@ enum PagedDirectVectorSDPA {
                 ("HPT", shape.hpt),
                 ("DO_CAUSAL", qL > 1),
             ]
-            if fast { template.append(("UNR", shape.unr)) }
+            if fast {
+                template.append(("UNR", shape.unr))
+                template.append(("RB", shape.rb))
+            }
             if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
             let verifying =
                 (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
@@ -892,7 +956,7 @@ enum PagedDirectVectorSDPA {
           _Pragma("clang loop unroll(full)")
           for (int j = 0; j < 8; ++j) acc[j] = acc[j] * fac + es * vv[j];
         }
-        """
+        """ + "\n"
 
     private static let fastVerifyKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_vector_gated_fast",
@@ -963,7 +1027,8 @@ enum PagedDirectVectorSDPA {
         const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
         const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
         const float q_scale = scale[0];
-        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        float qv[QTG ? 1 : NQ][QTG ? 1 : 8];
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
         {
           const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
           _Pragma("clang loop unroll(full)")
@@ -972,13 +1037,21 @@ enum PagedDirectVectorSDPA {
             const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
             _Pragma("clang loop unroll(full)")
             for (int j = 0; j < 8; ++j) {
-              qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+              if constexpr (QTG) {
+                if (simd_gid == 0u) {
+                  (&outputs[0][0])[(qi * 8 + j) * 32 + int(simd_lid)] =
+                      q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                }
+              } else {
+                qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+              }
               o[qi][j] = 0.0f;
             }
             max_score[qi] = -metal::numeric_limits<float>::max();
             sum_exp_score[qi] = 0.0f;
           }
         }
+        if constexpr (QTG) threadgroup_barrier(mem_flags::mem_threadgroup);
         const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
         const device T* vbase_p = kbase + v_offset;
         float buf[8];
@@ -994,7 +1067,13 @@ enum PagedDirectVectorSDPA {
           for (int qi = 0; qi < NQ; ++qi) {
             float s = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            for (int j = 0; j < 8; ++j) {
+              if constexpr (QTG) {
+                s += (&outputs[0][0])[(qi * 8 + j) * 32 + int(simd_lid)] * buf[j];
+              } else {
+                s += qv[qi][j] * buf[j];
+              }
+            }
             sc[qi] = simd_sum(s);
           }
           paged_direct_unpack8<T>(vp, buf);
@@ -1017,7 +1096,13 @@ enum PagedDirectVectorSDPA {
             if (qi >= HPT || i < limit_a) {
               float s = 0.0f;
               _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              for (int j = 0; j < 8; ++j) {
+                if constexpr (QTG) {
+                  s += (&outputs[0][0])[(qi * 8 + j) * 32 + int(simd_lid)] * buf[j];
+                } else {
+                  s += qv[qi][j] * buf[j];
+                }
+              }
               sc[qi] = simd_sum(s);
             } else { sc[qi] = 0.0f; }
           }
@@ -1076,7 +1161,6 @@ enum PagedDirectVectorSDPA {
             constexpr int S = 16;
 
             constexpr int BDP = BD + 1;
-            constexpr int RB = 6;
             threadgroup float outputs[RB][BN * BDP];
             threadgroup float max_scores[HPT][BN];
             threadgroup float sum_exp_scores[HPT][BN];
@@ -1750,11 +1834,73 @@ enum PagedDirectVectorSDPA {
             }
             """
 
+    private static func preferSDPAVariant(
+        _ label: String, count: Int, trials: Int = 16, cutoff: Double = 0.99,
+        run: (Bool, Int) -> [MLXArray]
+    ) -> Bool {
+        func sample(_ alt: Bool) -> Double? {
+            var res = [MLXArray]()
+            res.reserveCapacity(count * 4)
+            let start = DispatchTime.now().uptimeNanoseconds
+            for i in 0 ..< count {
+                let arr = run(alt, i)
+                guard !arr.isEmpty else { return nil }
+                res.append(contentsOf: arr)
+            }
+            eval(res)
+            let dt = DispatchTime.now().uptimeNanoseconds - start
+            return dt == 0 ? nil : Double(dt)
+        }
+        guard sample(false) != nil, sample(true) != nil else { return false }
+        var ratios = [Double]()
+        ratios.reserveCapacity(trials)
+        for t in 0 ..< trials {
+            let altFirst = t % 2 == 1
+            guard let a = sample(altFirst), let b = sample(!altFirst) else { return false }
+            ratios.append(altFirst ? a / b : b / a)
+        }
+        let ratio = ratios.sorted()[trials / 2]
+        let won = ratio < cutoff
+        FileHandle.standardError.write(Data(
+            "[qwen4-sdpa-race] \(label) upper median \(String(format: "%.4f", ratio)) \(won ? "selected" : "kept")\n"
+                .utf8))
+        return won
+    }
+
+    private static func makeRaceInputs(dtype: DType, width qL: Int, frontier: Int, seed: UInt64)
+        -> [MLXArray]
+    {
+        let (kvH, qH) = (2, 16)
+        let n = frontier + qL
+        let rowPages = (n + pageSize - 1) / pageSize
+        let segPages = rowPages + 3
+        let bound0 = 5
+        let vOff = segPages * kvH * pageSize * headDim
+        var tbl = [Int32]()
+        tbl.reserveCapacity(rowPages)
+        for p in 0 ..< rowPages { tbl.append(Int32(p + 1 + bound0)) }
+        let table = MLXArray(tbl)
+        let seg = MLXRandom.normal([2 * vOff], key: MLXRandom.key(seed + 1)).asType(dtype)
+        let q = MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(seed + 2)).asType(dtype)
+        let k = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+        let v = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+        let g = (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offs = MLXArray([Int32(frontier)])
+        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+        let vbase = cachedVBase(vOff)
+        let prev = MLXArray([Int32(3)])
+        let scale = cachedScale(Float(1.0 / 16.0))
+        eval(seg, table, q, k, v, g, offs, meta)
+        return [q, k, v, g, seg, table, offs, meta, vbase, prev, scale]
+    }
+
     /// One verify window of the self-check: `fastVerifyKernel` against
     /// `verifyKernel` on the same inputs (separate segment copies), bit for
     /// bit: output, fence, next offsets and the written segment.
     private static func checkFast(
-        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float
+        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
+        fastOverride: FastShape? = nil
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -1793,7 +1939,10 @@ enum PagedDirectVectorSDPA {
         let scale = MLXArray([Float(1.0 / 16.0)])
         eval(segmentA, segmentB, table, queries, keys, values, gate)
         func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
-            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
+            launch(
+                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast,
+                fastOverride: fast ? fastOverride : nil
+            )([
                 queries, keys, values, gate, storage, table, offsets, meta, vbase,
                 previous, scale,
             ])
@@ -1909,7 +2058,8 @@ enum PagedDirectVectorSDPA {
     /// segment copies), verifying 0-ULP bit equality across all 8 output rows,
     /// both next offsets, and the entire written KV segment buffer.
     private static func checkPair8(
-        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float,
+        variant: Pair8Variant = Pair8Variant(hpt: 2, qtg: false)
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -1958,7 +2108,7 @@ enum PagedDirectVectorSDPA {
             segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
         ])
         guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
+        let cand = pair8Launch(dtype: dtype, variant: variant)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
         guard cand.count == 4 else { return false }
@@ -1979,17 +2129,66 @@ enum PagedDirectVectorSDPA {
         var checked = 0
         var failed = 0
         for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
-            var same = true
-            for (index, frontier) in frontiers.enumerated() where same {
-                for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
-                    same = checkPair8(
-                        dtype: dtype, frontier: frontier,
-                        seed: seed + UInt64(16 * index), magnitude: magnitude)
+            func verify(_ v: Pair8Variant) -> Bool {
+                for (index, frontier) in frontiers.enumerated() {
+                    for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] {
+                        if !checkPair8(
+                            dtype: dtype, frontier: frontier,
+                            seed: seed + UInt64(16 * index), magnitude: magnitude, variant: v)
+                        {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            var best = Pair8Variant(hpt: 2, qtg: false)
+            let same = verify(best)
+            if same && pair8OptEnabled {
+                let forced: Pair8Variant?
+                switch pair8OptMode {
+                case "hpt1": forced = Pair8Variant(hpt: 1, qtg: false)
+                case "hpt1_qtg": forced = Pair8Variant(hpt: 1, qtg: true)
+                case "hpt2_qtg": forced = Pair8Variant(hpt: 2, qtg: true)
+                default: forced = nil
+                }
+                let candidates = forced.map { [$0] } ?? [
+                    Pair8Variant(hpt: 1, qtg: true),
+                    Pair8Variant(hpt: 1, qtg: false),
+                    Pair8Variant(hpt: 2, qtg: true),
+                ]
+                var raceInputs = [[MLXArray]]()
+                for s in 0 ..< 4 {
+                    raceInputs.append(makeRaceInputs(
+                        dtype: dtype, width: 8, frontier: 600, seed: UInt64(9000 + s * 32)))
+                }
+                for cand in candidates {
+                    guard verify(cand) else {
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-sdpa-pair8-opt] \(dtype) \(cand.tag): MISMATCH\n".utf8))
+                        continue
+                    }
+                    let take: Bool
+                    if forced != nil {
+                        take = true
+                    } else {
+                        let baseLaunch = pair8Launch(dtype: dtype, variant: best)
+                        let candLaunch = pair8Launch(dtype: dtype, variant: cand)
+                        take = preferSDPAVariant(
+                            "sdpa pair8 \(cand.tag) vs \(best.tag)", count: raceInputs.count
+                        ) { alt, i in
+                            (alt ? candLaunch : baseLaunch)(raceInputs[i])
+                        }
+                    }
+                    if take { best = cand }
                 }
             }
-            cacheLock.withLock { pair8Verdicts[dtype] = same }
+            cacheLock.withLock {
+                pair8Verdicts[dtype] = same
+                if same { pair8ChosenVariant[dtype] = best }
+            }
             FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-pair8] \(dtype): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
+                "[qwen4-sdpa-pair8] \(dtype) (\(best.tag)): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
                     .utf8))
             checked += 1
             if !same { failed += 1 }
@@ -2012,10 +2211,79 @@ enum PagedDirectVectorSDPA {
         for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
             var same = true
             for (index, c) in cases.enumerated() where same {
+                let s = fastShape(width: c.width)
+                let stock = FastShape(hpt: s.hpt, unr: s.unr, rb: 6)
                 for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same {
                     same = checkFast(
                         dtype: dtype, width: c.width, keys: c.keys,
-                        seed: seed + UInt64(16 * index), magnitude: magnitude)
+                        seed: seed + UInt64(16 * index), magnitude: magnitude, fastOverride: stock)
+                }
+            }
+            if same && fastOptEnabled {
+                for w in 2 ... 4 {
+                    let s = fastShape(width: w)
+                    var best = FastShape(hpt: s.hpt, unr: s.unr, rb: 6)
+                    let forced: FastShape?
+                    switch fastOptMode {
+                    case "force", "always", "h1r3":
+                        forced = FastShape(hpt: 1, unr: w == 2 ? 1 : 2, rb: 3)
+                    case "h2r3":
+                        forced = FastShape(hpt: w == 2 ? 1 : 2, unr: w == 2 ? 1 : 2, rb: 3)
+                    default:
+                        forced = nil
+                    }
+                    let candidates: [FastShape] = forced.map { [$0] } ?? (w == 2
+                        ? [FastShape(hpt: 1, unr: 1, rb: 3)]
+                        : [FastShape(hpt: 1, unr: 2, rb: 3), FastShape(hpt: 2, unr: 2, rb: 3)])
+                    var wCases = [(Int, Int)]()
+                    for (idx, c) in cases.enumerated() where c.width == w {
+                        wCases.append((idx, c.keys))
+                    }
+                    var raceInputs = [[MLXArray]]()
+                    for r in 0 ..< 4 {
+                        raceInputs.append(makeRaceInputs(
+                            dtype: dtype, width: w, frontier: 600, seed: UInt64(8000 + w * 100 + r * 32)))
+                    }
+                    for cand in candidates {
+                        var ok = true
+                        for (idx, keys) in wCases where ok {
+                            for (seed, mag) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where ok {
+                                ok = checkFast(
+                                    dtype: dtype, width: w, keys: keys,
+                                    seed: seed + UInt64(16 * idx), magnitude: mag, fastOverride: cand)
+                            }
+                        }
+                        guard ok else {
+                            FileHandle.standardError.write(Data(
+                                "[qwen4-sdpa-fast-opt] \(dtype) w=\(w) h\(cand.hpt)u\(cand.unr)r\(cand.rb): MISMATCH\n"
+                                    .utf8))
+                            continue
+                        }
+                        let take: Bool
+                        if forced != nil {
+                            take = true
+                        } else {
+                            let baseL = launch(
+                                dtype: dtype, kvH: 2, qH: 16, qL: w, verifyPlan: true, fast: true,
+                                fastOverride: best)
+                            let candL = launch(
+                                dtype: dtype, kvH: 2, qH: 16, qL: w, verifyPlan: true, fast: true,
+                                fastOverride: cand)
+                            take = preferSDPAVariant(
+                                "sdpa fast w=\(w) h\(cand.hpt)u\(cand.unr)r\(cand.rb) vs h\(best.hpt)u\(best.unr)r\(best.rb)",
+                                count: raceInputs.count
+                            ) { alt, i in
+                                (alt ? candL : baseL)(raceInputs[i])
+                            }
+                        }
+                        if take { best = cand }
+                    }
+                    cacheLock.withLock {
+                        fastChosenShapes[FastChoiceKey(dtype: dtype, width: w)] = best
+                    }
+                    FileHandle.standardError.write(Data(
+                        "[qwen4-sdpa-fast-opt] \(dtype) w=\(w): selected hpt=\(best.hpt) unr=\(best.unr) rb=\(best.rb)\n"
+                            .utf8))
                 }
             }
             cacheLock.withLock { fastVerdicts[dtype] = same }

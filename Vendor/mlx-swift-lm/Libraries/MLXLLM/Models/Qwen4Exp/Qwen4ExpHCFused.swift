@@ -3112,11 +3112,29 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         }
     }
 
+    /// 16 KiB TGP 2..4-row HC window projection (8 SGs, 2 left-to-right K passes,
+    /// `8 / 12 / 16 KiB` TGP -> 2-4x TG/core occupancy on M5 Max vs 31.7 KiB cliff,
+    /// rolled token loop on W>=3 keeping `GPR = 50`).
+    /// Kill: `DARKBLOOM_QWEN4_HC_WINDOW_16K=0` (`=force` skips load race post bit-check).
+    static let window16KMode: String = {
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_WINDOW_16K"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }()
+    static let window16KEnabled: Bool = !["0", "false", "no", "off"].contains(window16KMode)
+    static let window16KForced: Bool = ["force", "always"].contains(window16KMode)
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_hc_window_projection",
         inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
         outputNames: ["combined", "act"], source: windowProjectionSource,
-        header: qwen4HCActHeader + windowProjectionHeader,
+        header: qwen4HCActHeader + windowProjectionHeader + "\n",
+        ensureRowContiguous: true)
+
+    private static let kernel16K = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_16k",
+        inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined", "act"], source: window16KProjectionSource,
+        header: qwen4HCActHeader + hcPairLoadHeader + window16KProjectionHeader + "\n",
         ensureRowContiguous: true)
 
     /// The window projection with `downRows` down rows a threadgroup. One row
@@ -3228,6 +3246,64 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             try error.check()
             guard faster else { return nil }
             var chosen = trial
+            if window16KEnabled {
+                let picked16K: MLXFast.MLXFastKernel.Launch? = try? withError { err16K -> MLXFast.MLXFastKernel.Launch? in
+                    let proj16K = kernel16K.prepare(
+                        template: [
+                            ("T", DType.bfloat16), ("TOKENS", width),
+                            ("HOIST", Qwen4ExpHCWindowHoist.enabled), ("ROLLED", width >= 3),
+                        ],
+                        grid: (256, 132, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [shapes[2], shapes[3]], outputDTypes: [.bfloat16, .bfloat16])
+                    try err16K.check()
+                    var projInputs = [[MLXArray]]()
+                    for (_, sampleIn) in samples {
+                        let n = trial.norm(Array(sampleIn[0 ..< 6]))
+                        guard n.count == 2 else { return nil }
+                        try err16K.check()
+                        try checkedEval(n[1])
+                        let pIn = [n[1]] + Array(sampleIn[6 ..< 12])
+                        let refP = trial.project(pIn)
+                        let gotP = proj16K(pIn)
+                        try err16K.check()
+                        guard refP.count == 2, gotP.count == 2 else { return nil }
+                        try checkedEval(refP, gotP)
+                        for j in 0 ..< 2 {
+                            guard refP[j].shape == gotP[j].shape, refP[j].dtype == .bfloat16,
+                                gotP[j].dtype == .bfloat16
+                            else { return nil }
+                            let eq = arrayEqual(refP[j].view(dtype: .uint16), gotP[j].view(dtype: .uint16))
+                            try err16K.check()
+                            try checkedEval(eq)
+                            guard eq.item(Bool.self) else {
+                                FileHandle.standardError.write(Data(
+                                    "[qwen4-hc-window] rows=\(width) 16k_tgp MISMATCH, kept stock\n".utf8))
+                                return nil
+                            }
+                        }
+                        projInputs.append(pIn)
+                    }
+                    guard !projInputs.isEmpty else { return nil }
+                    let use16K = try window16KForced
+                        || Qwen4ExpKernelChoice.preferAlternative(
+                            "HC window 16k rows=\(width)", outputs: 2, trials: 16, cutoff: 0.99
+                        ) { alternative, i in
+                            let pIn = projInputs[i % projInputs.count]
+                            let out = alternative ? proj16K(pIn) : trial.project(pIn)
+                            try err16K.check()
+                            return out
+                        }
+                    try err16K.check()
+                    FileHandle.standardError.write(Data(
+                        "[qwen4-hc-window] rows=\(width) 16k_tgp bit-exact, \(use16K ? "selected" : "kept stock")\n"
+                            .utf8))
+                    return use16K ? proj16K : nil
+                }
+                if let proj16K = picked16K {
+                    chosen = Window(
+                        tokens: width, weightType: wt, norm: trial.norm, project: proj16K)
+                }
+            }
             // An opt-in shape for two or three rows (`Qwen4ExpSmallRows`), against
             // the launch checked above and without a trial.
             if let downRows = Qwen4ExpSmallRows.mixerRows(rows: width) {
@@ -3246,8 +3322,9 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             }
             if width == 4 {
                 // Its own error scope: a pair failure leaves the window on.
+                let pairBase = chosen
                 chosen.pair = (try? withError { pairError in
-                    try choosePair(trial, samples.map { $0.1 }, pairError)
+                    try choosePair(pairBase, samples.map { $0.1 }, pairError)
                 }) ?? nil
                 FileHandle.standardError.write(
                     Data("[qwen4-hc-pair] attn_hc pair8 \(chosen.pair != nil ? "on" : "off")\n".utf8))
@@ -3262,15 +3339,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
     }
 }
 
-// Both copied windows' `attn_hc` / `mlp_hc` norm and window projection in one
-// launch each (`Qwen4ExpHCWindow.Pair`). Tokens 0-3 are window A's, 4-7 window
-// B's, read from and written to each window's own arrays: no concatenation.
-// Uses 8 SIMD groups (256 threads/TG), R=2 down rows (132 TGs total), 1x weight
-// read across all 8 tokens (both down and inject), per-pass hoisted reads
-// (`Qwen4ExpHCWindowHoist`), and 4 left-to-right K passes fitting in exactly
-// 16,384 B (16 KiB) TGP for >=2 TG/core occupancy on M5 Max (down from 31.7 KiB).
-// Every output preserves `hc_window_project`'s exact left-to-right K sum order.
-private let windowPairProjectionHeader = """
+private let hcPairLoadHeader = """
 
     using namespace metal;
     template <typename T, int N, int R>
@@ -3283,7 +3352,7 @@ private let windowPairProjectionHeader = """
             if (N == 8) {
                 const uint2 pw = uint2(*(const device packed_uint2*)(w + pos / 4u));
                 q[r][0] = as_type<uchar4>(pw.x);
-                q[r][1] = as_type<uchar4>(pw.y);
+                q[r][N / 4 - 1] = as_type<uchar4>(pw.y);
             } else {
                 q[r][0] = as_type<uchar4>(w[pos / 4u]);
             }
@@ -3291,7 +3360,141 @@ private let windowPairProjectionHeader = """
             b[r] = float(biases[pos / 64u]);
         }
     }
-    template <typename T, int N, int R, bool HOIST>
+    template <typename T, int N, int R, int PBLOCKS>
+    inline void hc_proj_tok(
+        const device T* xt, uint col, const thread uchar4 (&q)[R][N / 4],
+        const thread float (&s)[R], const thread float (&bias)[R],
+        threadgroup float* partial, uint t, uint local_b, uint lane) {
+        const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+        float4 xv[N / 4];
+        float sum = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < N / 4; ++j) {
+            xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+            for (int k = 0; k < 4; ++k) sum += xv[j][k];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < R; ++r) {
+            float dot = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < N / 4; ++j) {
+                for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(q[r][j][k]);
+            }
+            const float value = s[r] * dot + sum * bias[r];
+            partial[(uint(t * uint(R) + uint(r)) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+        }
+    }
+    """
+
+// 2..4-row HC window projection in <= 16 KiB TGP (8 / 12 / 16 KiB for W=2/3/4):
+// 8 SIMD groups (256 threads/TG), 2 left-to-right K passes preserving exact
+// `hc_window_project` accumulation order, vectorized `packed_uint2` loads,
+// per-pass weight hoisting, and `ROLLED` token loop (`GPR=50` on W=3,4).
+private let window16KProjectionHeader = """
+
+    template <typename T, int W, int N, int R, bool HOIST, bool ROLLED>
+    inline void hc_window_project_16k(
+        const device T* x, const device uint* w, const device T* scales,
+        const device T* biases, device T* combined, device T* act,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int PASSES = 2;
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int PBLOCKS = blocks / PASSES;
+        constexpr int STEP = PBLOCKS / 8;
+        constexpr int OUTS = W * R;
+        static_assert(W >= 2 && W <= 4 && OUTS <= 8 && OUTS * PBLOCKS == W * 32,
+                      "HC 16K window staging");
+        float acc = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int p = 0; p < PASSES; ++p) {
+            if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uchar4 qa[HOIST ? STEP : 1][R][N / 4];
+            float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
+            if (HOIST) {
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < STEP; ++u) {
+                    const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
+                                          qa[u], sa[u], ba[u]);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < STEP; ++u) {
+                const uint local_b = sg * uint(STEP) + uint(u);
+                const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+                uchar4 q[R][N / 4];
+                float s[R], bias[R];
+                if (HOIST) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                        s[r] = sa[u][r];
+                        bias[r] = ba[u][r];
+                    }
+                } else {
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
+                }
+                if constexpr (ROLLED) {
+                    #pragma clang loop unroll(disable)
+                    for (int t = 0; t < W; ++t) {
+                        hc_proj_tok<T, N, R, PBLOCKS>(x + uint(t) * 8192u, col, q, s, bias,
+                                                      partial, uint(t), local_b, lane);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < W; ++t) {
+                        hc_proj_tok<T, N, R, PBLOCKS>(x + uint(t) * 8192u, col, q, s, bias,
+                                                      partial, uint(t), local_b, lane);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < uint(OUTS)) {
+                const uint base = sg * uint(PBLOCKS);
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < PBLOCKS; ++i) {
+                    acc += partial[(base + uint(i)) * 32u + lane];
+                }
+            }
+        }
+        if (sg < uint(OUTS)) {
+            acc = simd_sum(acc);
+            if (lane == 0u) {
+                const uint token = sg / uint(R);
+                const uint row = row0 + sg % uint(R);
+                const T value = T(acc);
+                combined[token * 260u + (N == 8 ? 0u : 256u) + row] = value;
+                if (N == 8) act[token * 256u + row] = hca_activate(value);
+            }
+        }
+    }
+    """
+
+private let window16KProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[TOKENS * 32 * 32];
+    if (tg < 4u) {
+        hc_window_project_16k<T, TOKENS, 4, 1, HOIST, ROLLED>(x, inject_w, inject_s, inject_b,
+            combined, act, partial, tg, sg, lane);
+    } else {
+        hc_window_project_16k<T, TOKENS, 8, 2, HOIST, ROLLED>(x, down_w, down_s, down_b,
+            combined, act, partial, 2u * (tg - 4u), sg, lane);
+    }
+    """
+
+// Both copied windows' `attn_hc` / `mlp_hc` norm and window projection in one
+// launch each (`Qwen4ExpHCWindow.Pair`). Tokens 0-3 are window A's, 4-7 window
+// B's, read from and written to each window's own arrays: no concatenation.
+// Uses 8 SIMD groups (256 threads/TG), R=2 down rows (132 TGs total), 1x weight
+// read across all 8 tokens (both down and inject), per-pass hoisted reads
+// (`Qwen4ExpHCWindowHoist`), and 4 left-to-right K passes fitting in exactly
+// 16,384 B (16 KiB) TGP for >=2 TG/core occupancy on M5 Max (down from 31.7 KiB).
+// `ROLLED=true` rolls the 8-token inner loop (`GPR=65 -> 34`, `-48%` code size).
+private let windowPairProjectionHeader = """
+
+    template <typename T, int N, int R, bool HOIST, bool ROLLED>
     inline void hc_window_project_pair(
         const device T* x, const device T* x2, const device uint* w,
         const device T* scales, const device T* biases, device T* combined,
@@ -3338,26 +3541,17 @@ private let windowPairProjectionHeader = """
                 } else {
                     hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
                 }
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < 8; ++t) {
-                    const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
-                    const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
-                    float4 xv[N / 4];
-                    float sum = 0.0f;
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < N / 4; ++j) {
-                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
-                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                if constexpr (ROLLED) {
+                    #pragma clang loop unroll(disable)
+                    for (int t = 0; t < 8; ++t) {
+                        const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                        hc_proj_tok<T, N, R, PBLOCKS>(xt, col, q, s, bias, partial, uint(t), local_b, lane);
                     }
+                } else {
                     _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < R; ++r) {
-                        float dot = 0.0f;
-                        _Pragma("clang loop unroll(full)")
-                        for (int j = 0; j < N / 4; ++j) {
-                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
-                        }
-                        const float value = s[r] * dot + sum * bias[r];
-                        partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+                    for (int t = 0; t < 8; ++t) {
+                        const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                        hc_proj_tok<T, N, R, PBLOCKS>(xt, col, q, s, bias, partial, uint(t), local_b, lane);
                     }
                 }
             }
@@ -3398,10 +3592,10 @@ private let windowPairProjectionSource = """
     const uint lane = thread_index_in_simdgroup;
     threadgroup float partial[16 * 8 * 32];
     if (tg < 4u) {
-        hc_window_project_pair<T, 4, 1, HOIST>(x, x2, inject_w, inject_s, inject_b,
+        hc_window_project_pair<T, 4, 1, HOIST, ROLLED>(x, x2, inject_w, inject_s, inject_b,
             combined, combined2, act, act2, partial, tg, sg, lane);
     } else {
-        hc_window_project_pair<T, 8, 2, HOIST>(x, x2, down_w, down_s, down_b,
+        hc_window_project_pair<T, 8, 2, HOIST, ROLLED>(x, x2, down_w, down_s, down_b,
             combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
     }
     """
@@ -3575,12 +3769,21 @@ extension Qwen4ExpHCWindow {
             ensureRowContiguous: true)
     }
 
+    /// Kill for the rolled `GPR=34` pair8 HC projection:
+    /// `DARKBLOOM_QWEN4_HC_PAIR_ROLLED=0` keeps unrolled `GPR=65` (`=force` skips race).
+    static let pairRolledMode: String = {
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PAIR_ROLLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }()
+    static let pairRolledEnabled: Bool = !["0", "false", "no", "off"].contains(pairRolledMode)
+    static let pairRolledForced: Bool = ["force", "always"].contains(pairRolledMode)
+
     private static let pairProjectKernel = MLXFast.metalKernel(
         name: "qwen4_hc_window_projection_pair8",
         inputNames: ["x", "x2", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
         outputNames: ["combined", "act", "combined2", "act2"],
         source: windowPairProjectionSource,
-        header: qwen4HCActHeader + windowPairProjectionHeader,
+        header: qwen4HCActHeader + hcPairLoadHeader + windowPairProjectionHeader + "\n",
         ensureRowContiguous: true)
 
     /// The pair launches beside the checked four-row `trial`, kept only where
@@ -3594,19 +3797,27 @@ extension Qwen4ExpHCWindow {
             !samples.isEmpty
         else { return nil }
         let x = [1, 4, 8192]
-        let pair = Pair(
-            norm: normKernel.prepare(
-                template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
-                    ("RESIDUAL", true)],
-                grid: (512, 4, 8), threadGroup: (512, 1, 1),
-                outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
-            project: pairProjectKernel.prepare(
-                template: [("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled)],
-                grid: (256, 132, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+        let normLaunch = normKernel.prepare(
+            template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
+                ("RESIDUAL", true)],
+            grid: (512, 4, 8), threadGroup: (512, 1, 1),
+            outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+        func makePair(rolled: Bool) -> Pair {
+            Pair(
+                norm: normLaunch,
+                project: pairProjectKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled),
+                        ("ROLLED", rolled),
+                    ],
+                    grid: (256, 132, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]))
+        }
+        var pair = makePair(rolled: false)
         try error.check()
         var inputs = [([MLXArray], [MLXArray])]()
+        var refs = [[MLXArray]]()
         for (i, a) in samples.enumerated() {
             guard a.count == 12 else { return nil }
             let seed = UInt64(9700 + i * 4)
@@ -3632,6 +3843,50 @@ extension Qwen4ExpHCWindow {
                 guard same.item(Bool.self) else { return nil }
             }
             inputs.append((a, b))
+            refs.append(ref)
+        }
+        if pairRolledEnabled {
+            let rolledWinner: Pair? = try? withError { rErr -> Pair? in
+                let rolled = makePair(rolled: true)
+                try rErr.check()
+                var projInputs = [[MLXArray]]()
+                for (idx, (a, b)) in inputs.enumerated() {
+                    let n = normLaunch([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
+                    try rErr.check()
+                    guard n.count == 4 else { return nil }
+                    try checkedEval(n[1], n[3])
+                    let pIn = [n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]]
+                    let gotP = rolled.project(pIn)
+                    try rErr.check()
+                    guard gotP.count == 4 else { return nil }
+                    try checkedEval(gotP)
+                    let ref = refs[idx]
+                    let refP = [ref[2], ref[3], ref[6], ref[7]]
+                    for j in 0 ..< 4 {
+                        let same = arrayEqual(refP[j].view(dtype: .uint16), gotP[j].view(dtype: .uint16))
+                        try rErr.check()
+                        try checkedEval(same)
+                        guard same.item(Bool.self) else { return nil }
+                    }
+                    projInputs.append(pIn)
+                }
+                guard !projInputs.isEmpty else { return nil }
+                let useRolled = try pairRolledForced
+                    || Qwen4ExpKernelChoice.preferAlternative(
+                        "HC window pair rolled rows=8", outputs: 4, trials: 16, cutoff: 0.99
+                    ) { alternative, i in
+                        let pIn = projInputs[i % projInputs.count]
+                        let out = (alternative ? rolled.project : pair.project)(pIn)
+                        try rErr.check()
+                        return out
+                    }
+                try rErr.check()
+                FileHandle.standardError.write(Data(
+                    "[qwen4-hc-pair] pair8 rolled(34GPR) bit-exact, \(useRolled ? "selected" : "kept unrolled")\n"
+                        .utf8))
+                return useRolled ? rolled : nil
+            }
+            if let rolledWinner { pair = rolledWinner }
         }
         let faster = try Qwen4ExpKernelChoice.preferAlternative(
             "HC window pair rows=8", outputs: 8
