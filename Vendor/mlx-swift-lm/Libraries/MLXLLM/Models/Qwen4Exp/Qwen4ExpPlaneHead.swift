@@ -1937,20 +1937,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     grid: (128, 1, pc), threadGroup: (128, 1, 1),
                     outputShapes: [[limTiles, 8], [pc, 8]],
                     outputDTypes: [.uint16, .uint32]),
-                seeds: ((Self.k2SeedWide ? seedV3WideKernel : nil) ?? seedV3Kernel).prepare(
+                seeds: seedV3Kernel.prepare(
                     template: [
                         ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc),
                     ],
-                    grid: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 8),
-                    threadGroup: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 1),
+                    grid: (256, 1, 8), threadGroup: (256, 1, 1),
                     outputShapes: [[8]], outputDTypes: [.uint32]),
-                rescue: ((Self.k2RescueSplit ? rescueV3SplitKernel : nil) ?? rescueV3Kernel).prepare(
+                rescue: rescueV3Kernel.prepare(
                     template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit)],
-                    grid: (
-                        32, Self.k2RescueSplit && rescueV3SplitKernel != nil ? 4 : 1,
-                        (limit + 127) / 128
-                    ),
-                    threadGroup: (32, Self.k2RescueSplit && rescueV3SplitKernel != nil ? 4 : 1, 1),
+                    grid: (32, 1, (limit + 127) / 128), threadGroup: (32, 1, 1),
                     outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0),
                 merge: mergePair8Kernel.prepare(
                     grid: (8, 1, 1), threadGroup: (8, 1, 1),

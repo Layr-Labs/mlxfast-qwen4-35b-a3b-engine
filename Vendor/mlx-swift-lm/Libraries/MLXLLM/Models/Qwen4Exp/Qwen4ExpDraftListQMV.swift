@@ -716,7 +716,7 @@ struct Qwen4ExpDraftListQMV {
             }
             if won { best = trial }
         }
-        if let cur = best, rescoreFastMode != .off, k <= 64 {
+        if let cur = best, rescoreFastMode != .off, k <= 16 {
             var fastTrial = cur
             fastTrial.rescore = makeRescoreLaunch(
                 listed: listed, confidence: confidence, vocab: head.vocab,
@@ -917,17 +917,13 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
                 saveState: customConf, savePeak0: trackP4)
         }
         return """
-constexpr uint MAX_E = (uint(N_CAND) + 255u) / 256u, SG_TK = 8u * uint(K);
-static_assert(3u * SG_TK <= 8u * 96u * 4u, "tg_tk alias fits in tg_w (K <= 64)");
-threadgroup float tg_xt[8][8][32], tg_sum[8][32], tg_rv[8], cand_scores[K + 1];
-threadgroup uint tg_ri[8], tg_nu;
+constexpr uint MAX_E = (uint(N_CAND) + 255u) / 256u, SG_TK = 8u * uint(K), M_E = (SG_TK + 31u) / 32u;
+threadgroup float tg_xt[8][8][32], tg_sum[8][32], tg_rv[8], cand_scores[K + 1], tg_tk_v[SG_TK];
+threadgroup uint tg_tk_i[SG_TK], tg_tk_b[SG_TK], tg_ri[8], tg_nu;
 threadgroup int cand_ids[K + 1], uniq_ids[K + 1];
 threadgroup uint4 tg_w[8][96];
 threadgroup T tg_s[8][32], tg_b[8][32];
-\(extraTG)threadgroup float* tg_tk_v = (threadgroup float*)tg_w;
-threadgroup uint* tg_tk_i = ((threadgroup uint*)tg_w) + SG_TK;
-threadgroup uint* tg_tk_b = ((threadgroup uint*)tg_w) + 2u * SG_TK;
-const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = sg * 32u + lane;
+\(extraTG)const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = sg * 32u + lane;
 {
   const device T* xp = x + sg * 256u + lane * 8u;
   float sum = 0.0f, xt[8];
@@ -973,88 +969,71 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 \(midFinish)
 if (sg == 0u) {
 \(sg0Finish)
-  // 8-way merge of the 8 per-SG sorted top-K lists (O(K), 4 scalar regs vs O(K*M_E) & 48 regs).
-  uint ptr = 0u;
-  float tv = -INFINITY;
-  uint cur_i = 0xffffffffu, cur_b = 0xffffffffu;
-  if (lane < 8u) {
-    const uint pos = lane * uint(K);
-    cur_i = tg_tk_i[pos];
-    if (cur_i != 0xffffffffu) { tv = tg_tk_v[pos]; cur_b = tg_tk_b[pos]; }
+  float mv[M_E]; uint mi[M_E], mb[M_E], mmask = 0u;
+  _Pragma("clang loop unroll(full)")
+  for (uint e = 0u; e < M_E; ++e) {
+    const uint pos = lane + e * 32u;
+    const uint idx = pos < SG_TK ? tg_tk_i[pos] : 0xffffffffu;
+    mv[e] = idx != 0xffffffffu ? tg_tk_v[pos] : -INFINITY;
+    mi[e] = idx; mb[e] = idx != 0xffffffffu ? tg_tk_b[pos] : 0xffffffffu;
+    if (idx != 0xffffffffu) mmask |= (1u << e);
   }
   _Pragma("clang loop unroll(disable)")
   for (uint iter = 0u; iter < uint(K); ++iter) {
-    const float gmx = simd_max(tv);
-    const uint gi = simd_min((cur_i != 0xffffffffu && tv == gmx) ? cur_i : 0xffffffffu);
-    if (lane < 8u && cur_i == gi && gi != 0xffffffffu) {
-      const uint col = cur_b & 0x7fffffffu; \(mapK) \(saveP4K)
-      ptr += 1u;
-      if (ptr < uint(K)) {
-        const uint pos = lane * uint(K) + ptr;
-        cur_i = tg_tk_i[pos];
-        tv = cur_i != 0xffffffffu ? tg_tk_v[pos] : -INFINITY;
-        cur_b = cur_i != 0xffffffffu ? tg_tk_b[pos] : 0xffffffffu;
-      } else {
-        tv = -INFINITY; cur_i = 0xffffffffu; cur_b = 0xffffffffu;
+    float tv = -INFINITY; uint ti = 0xffffffffu, tb = 0xffffffffu, ts = M_E;
+    _Pragma("clang loop unroll(full)")
+    for (uint e = 0u; e < M_E; ++e) {
+      if ((mmask & (1u << e)) != 0u) {
+        const float v = mv[e]; const uint idx = mi[e];
+        if (ti == 0xffffffffu || v > tv || (v == tv && idx < ti)) { tv = v; ti = idx; tb = mb[e]; ts = e; }
       }
+    }
+    const float gmx = simd_max(tv);
+    const uint gi = simd_min((ti != 0xffffffffu && tv == gmx) ? ti : 0xffffffffu);
+    if (ti == gi && gi != 0xffffffffu) {
+      const uint col = tb & 0x7fffffffu; \(mapK) \(saveP4K) mmask &= ~(1u << ts);
     } else if (lane == 0u && gi == 0xffffffffu) { cand_ids[1u + iter] = cand_ids[0]; \(saveP4FB) }
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
-  {
+  if (lane == 0u) {
     uint nu = 0u;
     for (uint i = 0u; i <= uint(K); ++i) {
-      const int id = cand_ids[i];
-      uint hit = 0u;
-      for (uint j = lane; j < nu; j += 32u) { if (uniq_ids[j] == id) hit = 1u; }
-      if (simd_or(hit) == 0u) {
-        if (lane == 0u) { \(copyP4) uniq_ids[nu] = id; }
-        nu += 1u;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-      }
+      const int id = cand_ids[i]; bool dup = false;
+      for (uint j = 0u; j < nu; ++j) if (uniq_ids[j] == id) { dup = true; break; }
+      if (!dup) { \(copyP4) uniq_ids[nu++] = id; }
     }
-    if (lane == 0u) tg_nu = nu;
+    tg_nu = nu;
   }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint nu = tg_nu;
-if (sg < nu) {
-  const uint row0 = metal::min(uint(uniq_ids[sg]), uint(VOCAB) - 1u);
-  const device uint4* wp0 = ((const device uint4*)head_w) + size_t(row0) * 96u;
-  uint4 w0 = wp0[lane], w1 = wp0[32u + lane], w2 = wp0[64u + lane];
-  T s_cur = head_s[size_t(row0) * 32u + lane];
-  T b_cur = head_b[size_t(row0) * 32u + lane];
-  for (uint ci = sg; ci < nu; ci += 8u) {
-    tg_w[sg][lane] = w0; tg_w[sg][32u + lane] = w1; tg_w[sg][64u + lane] = w2;
-    tg_s[sg][lane] = s_cur; tg_b[sg][lane] = b_cur;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const bool has_next = (ci + 8u < nu);
-    if (has_next) {
-      const uint nrow = metal::min(uint(uniq_ids[ci + 8u]), uint(VOCAB) - 1u);
-      const device uint4* nwp = ((const device uint4*)head_w) + size_t(nrow) * 96u;
-      w0 = nwp[lane]; w1 = nwp[32u + lane]; w2 = nwp[64u + lane];
-      s_cur = head_s[size_t(nrow) * 32u + lane];
-      b_cur = head_b[size_t(nrow) * 32u + lane];
-    }
-    const threadgroup uint8_t* ws = ((const threadgroup uint8_t*)tg_w[sg]) + lane * 6u;
-    const uint sidx = lane >> 3;
-    float acc = 0.0f;
-    _Pragma("clang loop unroll(disable)")
-    for (uint k = 0u; k < 8u; ++k) {
-      const threadgroup uint16_t* p = (const threadgroup uint16_t*)(ws + k * 192u);
-      const uint a = p[0], b = p[1], c = p[2];
-      const float x0 = tg_xt[k][0][lane], x1 = tg_xt[k][1][lane], x2 = tg_xt[k][2][lane], x3 = tg_xt[k][3][lane];
-      const float x4 = tg_xt[k][4][lane], x5 = tg_xt[k][5][lane], x6 = tg_xt[k][6][lane], x7 = tg_xt[k][7][lane];
-      float accum = 0.0f;
-      accum += qwen4_magic_u(a & 0x3fu) * x0; accum += qwen4_magic_u(a & 0xc0u) * x1; accum += qwen4_magic_u((a >> 8) & 0x0fu) * (x1 * 256.0f);
-      accum += qwen4_magic_u((a >> 8) & 0xf0u) * x2; accum += qwen4_magic_u(b & 0x03u) * (x2 * 256.0f); accum += qwen4_magic_u(b & 0xfcu) * x3;
-      accum += qwen4_magic_u((b >> 8) & 0x3fu) * x4; accum += qwen4_magic_u((b >> 8) & 0xc0u) * x5; accum += qwen4_magic_u(c & 0x0fu) * (x5 * 256.0f);
-      accum += qwen4_magic_u(c & 0xf0u) * x6; accum += qwen4_magic_u((c >> 8) & 0x03u) * (x6 * 256.0f); accum += qwen4_magic_u((c >> 8) & 0xfcu) * x7;
-      acc += float(tg_s[sg][k * 4u + sidx]) * accum + tg_sum[k][lane] * float(tg_b[sg][k * 4u + sidx]);
-    }
-    const float score = float(T(simd_sum(acc)));
-    if (lane == 0u) cand_scores[ci] = score;
-    if (has_next) simdgroup_barrier(mem_flags::mem_threadgroup);
+for (uint ci = sg; ci < nu; ci += 8u) {
+  const uint row = metal::min(uint(uniq_ids[ci]), uint(VOCAB) - 1u);
+  const device uint4* wp = ((const device uint4*)head_w) + size_t(row) * 96u;
+  const uint4 w0 = wp[lane], w1 = wp[32u + lane], w2 = wp[64u + lane];
+  if (ci >= 8u) simdgroup_barrier(mem_flags::mem_threadgroup);
+  tg_w[sg][lane] = w0; tg_w[sg][32u + lane] = w1; tg_w[sg][64u + lane] = w2;
+  tg_s[sg][lane] = head_s[size_t(row) * 32u + lane];
+  tg_b[sg][lane] = head_b[size_t(row) * 32u + lane];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const threadgroup uint8_t* ws = ((const threadgroup uint8_t*)tg_w[sg]) + lane * 6u;
+  const uint sidx = lane >> 3;
+  float acc = 0.0f;
+  _Pragma("clang loop unroll(disable)")
+  for (uint k = 0u; k < 8u; ++k) {
+    const threadgroup uint16_t* p = (const threadgroup uint16_t*)(ws + k * 192u);
+    const uint a = p[0], b = p[1], c = p[2];
+    const float x0 = tg_xt[k][0][lane], x1 = tg_xt[k][1][lane], x2 = tg_xt[k][2][lane], x3 = tg_xt[k][3][lane];
+    const float x4 = tg_xt[k][4][lane], x5 = tg_xt[k][5][lane], x6 = tg_xt[k][6][lane], x7 = tg_xt[k][7][lane];
+    float accum = 0.0f;
+    accum += qwen4_magic_u(a & 0x3fu) * x0; accum += qwen4_magic_u(a & 0xc0u) * x1; accum += qwen4_magic_u((a >> 8) & 0x0fu) * (x1 * 256.0f);
+    accum += qwen4_magic_u((a >> 8) & 0xf0u) * x2; accum += qwen4_magic_u(b & 0x03u) * (x2 * 256.0f); accum += qwen4_magic_u(b & 0xfcu) * x3;
+    accum += qwen4_magic_u((b >> 8) & 0x3fu) * x4; accum += qwen4_magic_u((b >> 8) & 0xc0u) * x5; accum += qwen4_magic_u(c & 0x0fu) * (x5 * 256.0f);
+    accum += qwen4_magic_u(c & 0xf0u) * x6; accum += qwen4_magic_u((c >> 8) & 0x03u) * (x6 * 256.0f); accum += qwen4_magic_u((c >> 8) & 0xfcu) * x7;
+    acc += float(tg_s[sg][k * 4u + sidx]) * accum + tg_sum[k][lane] * float(tg_b[sg][k * 4u + sidx]);
   }
+  const float score = float(T(simd_sum(acc)));
+  if (lane == 0u) cand_scores[ci] = score;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sg == 0u && lane == 0u) {
