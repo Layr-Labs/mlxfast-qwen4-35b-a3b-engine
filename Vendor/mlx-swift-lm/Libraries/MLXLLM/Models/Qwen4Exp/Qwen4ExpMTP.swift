@@ -2776,7 +2776,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             if let logits = leadingRowLogits(hidden: hidden, rows: rows) {
                 let row = logits[0..., -1, 0...]
-                let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+                let k = Qwen4ExpDraftDepthList.rescores(
+                    depth: depth, modelType: target.configuration.modelType)
                 let token =
                     k != 0
                     ? rescoredDraft(hidden: hidden, row: row, columns: nil, k: k, leading: rows)
@@ -2801,7 +2802,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             if let logits = leadingRowLogits(hidden: hidden, rows: highRows) {
                 let row = logits[0..., -1, 0...]
-                let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+                let k = Qwen4ExpDraftDepthList.rescores(
+                    depth: depth, modelType: target.configuration.modelType)
                 let token =
                     k != 0
                     ? rescoredDraft(hidden: hidden, row: row, columns: nil, k: k, leading: highRows)
@@ -3146,7 +3148,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard !list.exceededCap else { return nil }
         let padded = list.rows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
-        let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+        let k = Qwen4ExpDraftDepthList.rescores(
+            depth: depth, modelType: target.configuration.modelType)
         // The three lazy gathers above are needed only on the stock path.
         if k == 0, leading == 49_152, padded == 0 || padded == 64,
             let result = low.listQMV?.apply(
@@ -3154,6 +3157,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return result
+        }
+        // Exact rescoring inside the fused DraftListQMV path: keep the fused
+        // single-pass pick and its confidence, and rescore the per-SIMD-group
+        // best candidates with the pinned head's own rows. The fused QMV and
+        // pick are not bypassed; only the candidate rescore is added.
+        if k > 0, leading == 49_152, padded == 0 || padded == 64,
+            let fused = low.listQMV?.applyWithCandidates(
+                hidden, entries: list.rows?.entries, confidence: captureConfidence)
+        {
+            if let ids = fusedTopCandidateIDs(
+                peak: fused.candidatePeak, best: fused.candidateBest,
+                entries: list.rows?.entries, k: k),
+                let rescored = rescoredCandidates(
+                    hidden: hidden,
+                    ids: concatenated(
+                        [fused.token.reshaped([1]).asType(.int32), ids], axis: 0))
+            {
+                Qwen4ExpDraftDepthList.record(
+                    depth: depth, leading: leading, rescoredStep: true)
+                return (rescored, fused.confidence)
+            }
+            Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
+            return (fused.token, fused.confidence)
         }
         // Only cache immutable views. Each call projects the current hidden row.
         let bank =
@@ -3201,6 +3227,50 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard captureConfidence else { return (token, nil) }
         let n = list.distinctColumns
         return (token, Self.draftConfidence(n < row.dim(-1) ? row[0..., 0 ..< n] : row))
+    }
+
+    /// The ids of the `k` highest per-SIMD-group candidates from the fused
+    /// DraftListQMV partial kernel. `best` encodes a finite winner as
+    /// `0x80000000 | column`, a NaN as its column, and none as `0xffffffff`.
+    private func fusedTopCandidateIDs(
+        peak: MLXArray, best: MLXArray, entries: MLXArray?, k: Int
+    ) -> MLXArray? {
+        let count = peak.size
+        guard count > 0, k > 0, best.size == count else { return nil }
+        let valid = best .!= MLXArray(UInt32.max)
+        let peaks = MLX.where(valid, peak, MLXArray(-Float.infinity))
+        let takeK = min(k, count)
+        let top = argPartition(-peaks, kth: takeK - 1)[0 ..< takeK]
+        let encoded = take(best, top)
+        let cols = encoded & MLXArray(UInt32(0x7fff_ffff))
+        let ids: MLXArray
+        if let entries {
+            let isPrefix = cols .< MLXArray(UInt32(49_152))
+            let tailIndex = MLX.where(
+                isPrefix, MLXArray(UInt32(0)),
+                cols - UInt32(49_152) + UInt32(1))
+            let safeTail = MLX.where(
+                tailIndex .< MLXArray(UInt32(entries.size)), tailIndex, MLXArray(UInt32(0)))
+            let tailIDs = take(entries, safeTail.asType(DType.int32))
+            ids = MLX.where(isPrefix, cols, tailIDs).asType(DType.int32)
+        } else {
+            ids = cols.asType(DType.int32)
+        }
+        return ids
+    }
+
+    /// The pinned head's exact argmax over the given candidate ids.
+    private func rescoredCandidates(hidden: MLXArray, ids: MLXArray) -> MLXArray? {
+        guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
+            !target.configuration.tieWordEmbeddings, ids.size > 0
+        else { return nil }
+        let exact = quantizedMM(
+            hidden.reshaped([1, -1]), take(head.weight, ids, axis: 0),
+            scales: take(head.scales, ids, axis: 0),
+            biases: head.biases.map { take($0, ids, axis: 0) },
+            transpose: true, groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+        let best = argMax(exact.reshaped([-1]), axis: 0)
+        return take(ids, best).reshaped([1])
     }
 
     /// The pinned head's exact argmax over the `k` best 4-bit candidates of

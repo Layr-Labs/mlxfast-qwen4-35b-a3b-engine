@@ -31,18 +31,33 @@ struct Qwen4ExpDraftListQMV {
         func run(
             _ x: MLXArray, bank: Bank, prefixWeight: MLXArray, factors: MLXArray, entries: MLXArray?
         ) -> Pick? {
+            runWithCandidates(
+                x, bank: bank, prefixWeight: prefixWeight, factors: factors, entries: entries
+            )?.pick
+        }
+
+        /// The fused single-pass pick plus the per-SIMD-group best candidates
+        /// the partial kernel wrote alongside its per-threadgroup reduction.
+        /// The existing reduction and finish are unchanged, so the token and
+        /// confidence bits are the same as `run`.
+        func runWithCandidates(
+            _ x: MLXArray, bank: Bank, prefixWeight: MLXArray, factors: MLXArray, entries: MLXArray?
+        ) -> (pick: Pick, candidatePeak: MLXArray, candidateBest: MLXArray)? {
             let partialOut = try? withError {
                 if let entries {
                     return partial([x, bank.weight, factors, bank.scales, bank.biases, entries])
                 }
                 return partial([x, prefixWeight, factors])
             }
-            guard let partialOut, partialOut.count == (confidence ? 3 : 2) else { return nil }
-            var finishInputs = partialOut
+            guard let partialOut, partialOut.count == (confidence ? 5 : 4) else { return nil }
+            let base = confidence ? 3 : 2
+            var finishInputs = Array(partialOut.prefix(base))
             if let entries { finishInputs.append(entries) }
             let out = try? withError { finish(finishInputs) }
             guard let out, out.count == (confidence ? 2 : 1) else { return nil }
-            return (out[0], confidence ? out[1] : nil)
+            return (
+                (out[0], confidence ? out[1] : nil), partialOut[base], partialOut[base + 1]
+            )
         }
     }
 
@@ -69,6 +84,29 @@ struct Qwen4ExpDraftListQMV {
         guard let launch = launches[mode], let p = project(launch, x, entries) else { return nil }
         return Qwen4ExpDraftListPick.apply(
             p.prefix, tail: p.tail, entries: entries, confidence: confidence)
+    }
+
+    /// The fused single-pass pick plus the per-SIMD-group best candidates
+    /// (`candidatePeak`, `candidateBest` in the partial kernel's encoding:
+    /// `0x80000000 | column` for a finite winner, the column for a NaN, and
+    /// `0xffffffff` for none). Nil when the fused plan did not win at load;
+    /// callers then keep the existing unfused path.
+    func applyWithCandidates(_ x: MLXArray, entries: MLXArray?, confidence: Bool)
+        -> (token: MLXArray, confidence: MLXArray?, candidatePeak: MLXArray, candidateBest: MLXArray)?
+    {
+        let mode = Mode(tail: entries != nil, confidence: confidence)
+        guard stream == .default,
+            Device.defaultDevice().deviceType == .gpu,
+            x.dtype == .bfloat16, x.ndim == 3, x.shape3 == (1, 1, 2048),
+            entries == nil || (entries?.dtype == .int32 && entries?.shape == [65]),
+            let fused = fusedPlans[mode],
+            let result = fused.runWithCandidates(
+                x, bank: bank, prefixWeight: prefixWeight, factors: factors, entries: entries)
+        else { return nil }
+        return (
+            result.pick.token, result.pick.confidence, result.candidatePeak,
+            result.candidateBest
+        )
     }
 
     private func project(
@@ -404,7 +442,9 @@ struct Qwen4ExpDraftListQMV {
         let partial = MLXFast.metalKernel(
             name: "qwen4_draft_list_q4_fused\(sfx)",
             inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
-            outputNames: confidence ? ["out_peak", "out_best", "out_sum"] : ["out_peak", "out_best"],
+            outputNames: confidence
+                ? ["out_peak", "out_best", "out_sum", "cand_peak", "cand_best"]
+                : ["out_peak", "out_best", "cand_peak", "cand_best"],
             source: body, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
             ensureRowContiguous: true
         ).prepare(
@@ -413,8 +453,12 @@ struct Qwen4ExpDraftListQMV {
                 ("PREFIX", prefixRows), ("TILES_PER_TG", tiles),
             ],
             grid: (32, 8, parts), threadGroup: (32, 8, 1),
-            outputShapes: confidence ? [[parts], [parts], [parts]] : [[parts], [parts]],
-            outputDTypes: confidence ? [.float32, .uint32, .float32] : [.float32, .uint32])
+            outputShapes: confidence
+                ? [[parts], [parts], [parts], [parts * 8], [parts * 8]]
+                : [[parts], [parts], [parts * 8], [parts * 8]],
+            outputDTypes: confidence
+                ? [.float32, .uint32, .float32, .float32, .uint32]
+                : [.float32, .uint32, .float32, .uint32])
         let finish = MLXFast.metalKernel(
             name: "qwen4_draft_list_fused_finish\(sfx)",
             inputNames: ["out_peak", "out_best"]
@@ -550,8 +594,11 @@ struct Qwen4ExpDraftListQMV {
           }
         \(tail)
         if (lane == 0) {
+          const uint best = metal::min(nanC, col != 0xffffffffu ? (0x80000000u | col) : 0xffffffffu);
           tg_peak[simd] = pk;
-          tg_best[simd] = metal::min(nanC, col != 0xffffffffu ? (0x80000000u | col) : 0xffffffffu);
+          tg_best[simd] = best;
+          cand_peak[tgIdx * 8u + simd] = pk;
+          cand_best[tgIdx * 8u + simd] = best;
           \(confidence ? "tg_sum[simd] = sm;" : "")
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

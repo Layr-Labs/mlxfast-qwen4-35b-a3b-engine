@@ -28,12 +28,24 @@ enum Qwen4ExpDraftDepthList {
     /// argmax). The confidence the width gate reads stays the 4-bit one.
     /// `block`: instead the best 4-bit candidate of every 1,024-row block of
     /// the leading rows plus every listed id (no sort), then the exact argmax.
-    nonisolated(unsafe) static var rescoreK: Int = {
-        let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_K")?.lowercased()
+    /// Unset: `moeDefaultRescoreK` for `qwen4_moe` targets, 0 otherwise.
+    nonisolated(unsafe) static var rescoreKOverride: Int? = {
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_K")?.lowercased() else { return nil }
         if raw == "block" { return blockMode }
-        return raw.flatMap(Int.init).map { max(0, min($0, 64)) } ?? 0
+        return Int(raw).map { max(0, min($0, 64)) } ?? 0
     }()
     static let blockMode = -1
+
+    /// Exact rescoring of the best 4-bit candidates with the pinned head's
+    /// own rows for `qwen4_moe` targets when the environment switch is unset.
+    /// Drafts only: the target verifies every draft, so committed tokens and
+    /// target values are unchanged.
+    static let moeDefaultRescoreK = 8
+
+    static func resolvedRescoreK(modelType: String) -> Int {
+        if let override = rescoreKOverride { return override }
+        return modelType.hasPrefix("qwen4_moe") ? moeDefaultRescoreK : 0
+    }
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS=1,2`: the draft depths rescored
     /// (default all three).
@@ -42,8 +54,8 @@ enum Qwen4ExpDraftDepthList {
         return Set(raw.split(separator: ",").compactMap { Int($0) })
     }()
 
-    static func rescores(depth: Int) -> Int {
-        rescoreDepths.contains(depth) ? rescoreK : 0
+    static func rescores(depth: Int, modelType: String) -> Int {
+        rescoreDepths.contains(depth) ? resolvedRescoreK(modelType: modelType) : 0
     }
 
     /// `DARKBLOOM_QWEN4_MTP_LIST_IDS=<n>`: committed ids a list may carry
