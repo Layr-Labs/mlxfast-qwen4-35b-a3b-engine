@@ -493,10 +493,10 @@ final class CBv2MTPDepthController {
             }
             let wanted = depth ?? fixedDepth
             let held = widthCap.map { min(wanted, $0) } ?? wanted
-            // One-row plans: the fixed depth is a cap; the gate picks 1...cap.
-            let gated =
-                CBv2MTPFixedDepthGate.enabled && plannedDecodeRows == 1 && held > 1
-                ? (fixedGates[bucket] ?? CBv2MTPFixedDepthGate()).depth(cap: held) : held
+            // Forced-depth-3 A/B: the fixed depth is a cap and the acceptance
+            // gate is bypassed, so a one-row plan keeps the full held depth
+            // (3 in the scored build) regardless of learned acceptance.
+            let gated = held
             return finish(
                 CBv2MTPDepthDecision(
                     depth: gated, decodeRowBucket: bucket,
