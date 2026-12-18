@@ -40,6 +40,22 @@ public enum CBv2Qwen4CausalSoftmax {
     /// Set by `preCheck` when every probe matched MLX's call bit for bit.
     nonisolated(unsafe) private static var verified = false
     public static var isVerified: Bool { enabled && lock.withLock { verified } }
+    nonisolated(unsafe) private static var fusedGatedVerified = false
+    public static var isFusedGatedVerified: Bool { enabled && fusedGatedMode != "off" && lock.withLock { fusedGatedVerified } }
+    /// `DARKBLOOM_QWEN4_QSA_FUSED_GATED=0|race|force` (default `race`, `cutoff=0.985`).
+    static let fusedGatedMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_FUSED_GATED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        return ["force", "1", "true"].contains(r) ? "force" : "race"
+    }()
+    private static let naxAvailable: Bool = {
+        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+        #else
+        return false
+        #endif
+    }()
 
     public static let headDim = 256
     public static let maxKeys = 4096
@@ -73,6 +89,28 @@ public enum CBv2Qwen4CausalSoftmax {
         else { return nil }
         return composed(
             queries: queries, keys: keys, values: values, scale: scale, prescaled: prescaled)
+    }
+
+    public static func canAttendPrefillGated(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, historyCount: Int, blockSize: Int) -> Bool {
+        guard enabled, fusedGatedMode != "off", lock.withLock({ fusedGatedVerified }), blockSize == 128,
+            queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4, queries.dtype == .bfloat16,
+            keys.dtype == .bfloat16, values.dtype == .bfloat16, gate.dtype == .bfloat16, queries.dim(0) == 1,
+            keys.dim(0) == 1, values.dim(0) == 1, gate.dim(0) == 1, queries.dim(1) == 16, keys.dim(1) == 2,
+            values.dim(1) == 2, gate.dim(2) == 16, queries.dim(3) == headDim, keys.dim(3) == headDim,
+            values.dim(3) == headDim, gate.dim(3) == headDim else { return false }
+        let qL = queries.dim(2), kL = historyCount + keys.dim(2)
+        return qL > 0 && qL <= 512 && qL % blockSize == 0 && kL >= qL && kL <= 512 && kL % blockSize == 0 && values.dim(2) == keys.dim(2) && gate.dim(1) == qL
+    }
+    public static func attendPrefillGated(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float, blockSize: Int) -> MLXArray? {
+        guard canAttendPrefillGated(queries: queries, keys: keys, values: values, gate: gate, historyCount: 0, blockSize: blockSize) else { return nil }
+        return runFusedGated(queries: queries, keys: keys, values: values, gate: gate, scale: scale, blockSize: blockSize)
+    }
+    private static func runFusedGated(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float, blockSize: Int) -> MLXArray? {
+        let qL = queries.dim(2)
+        return fusedGatedKernel([contiguous(queries), contiguous(keys), contiguous(values), gate, MLXArray([scale])],
+            template: [("T", DType.bfloat16), ("H", 16), ("REPEATS", 8), ("BLOCK", blockSize)],
+            grid: (16 * 128, qL / 16, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[1, qL, 16 * headDim]], outputDTypes: [.bfloat16]).first
     }
 
     /// The fallback's ops (mlx/fast.cpp) with the mask and softmax fused.
@@ -153,6 +191,7 @@ public enum CBv2Qwen4CausalSoftmax {
         let passed = ok == true
         lock.withLock { verified = passed }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let fgNote = passed ? preCheckFusedGated(heads: heads, kvHeads: kvHeads) : ""
         FileHandle.standardError.write(
             Data(
                 ("[qwen4-qsa-masked-softmax] load-time check: "
@@ -160,9 +199,191 @@ public enum CBv2Qwen4CausalSoftmax {
                         ? "\(shapes.count * 2) probes matched"
                         : (ok == nil ? "launch error" : "\(failed) probes mismatched")
                             + ", MLX's call kept")
+                    + fgNote
                     + String(format: ", %.0f ms\n", ms)).utf8))
         return passed
     }
+
+    private static func preCheckFusedGated(heads: Int, kvHeads: Int) -> String {
+        lock.withLock { fusedGatedVerified = false }
+        guard naxAvailable, fusedGatedMode != "off", heads == 16, kvHeads == 2 else { return "" }
+        let sc = 1 / Float(headDim).squareRoot()
+        func ref(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, _ g: MLXArray) -> MLXArray {
+            let qL = q.dim(2), h = k.dim(2) - qL
+            let outs = stride(from: 0, to: qL, by: 128).map { o in
+                composed(queries: q[0..., 0..., o ..< (o + 128), 0...],
+                         keys: k[0..., 0..., 0 ..< (h + o + 128), 0...],
+                         values: v[0..., 0..., 0 ..< (h + o + 128), 0...], scale: sc)
+            }
+            let att = outs.count == 1 ? outs[0] : concatenated(outs, axis: 2)
+            return (att.transposed(0, 2, 1, 3) * sigmoid(g)).reshaped(1, qL, 16 * headDim)
+        }
+        let ok = (try? withError { e -> Bool in
+            for (i, (qL, kL)) in [(512, 512), (256, 256), (128, 128), (128, 512)].enumerated() {
+                for (tr, m) in [Float(1), 6].enumerated() {
+                    let ks = MLXRandom.split(key: MLXRandom.key(UInt64(0x52A0_0000 + i * 16 + tr)), into: 4)
+                    let q = (MLXRandom.normal([1, 16, qL, headDim], key: ks[0]) * m).asType(.bfloat16)
+                    let k = (MLXRandom.normal([1, 2, kL, headDim], key: ks[1]) * m).asType(.bfloat16)
+                    let v = MLXRandom.normal([1, 2, kL, headDim], key: ks[2]).asType(.bfloat16)
+                    let g = (MLXRandom.normal([1, qL, 16, 2 * headDim], key: ks[3]) * m).asType(.bfloat16).split(parts: 2, axis: -1)[1]
+                    guard let got = runFusedGated(queries: q, keys: k, values: v, gate: g, scale: sc, blockSize: 128) else { return false }
+                    let want = ref(q, k, v, g); try e.check()
+                    let same = got.shape == want.shape && got.dtype == want.dtype ? all(got.view(dtype: .uint16) .== want.view(dtype: .uint16)) : MLXArray(false)
+                    CBv2DeferredHostFill.resolveBeforeEvaluation(); try checkedEval(same)
+                    guard same.item(Bool.self) else { return false }
+                }
+            }
+            return true
+        }) ?? false
+        guard ok else { return "; fused-gated=DIFFERENT" }
+        if fusedGatedMode == "force" { lock.withLock { fusedGatedVerified = true }; return "; fused-gated=forced" }
+        let res = try? withError { e -> (Bool, Double) in
+            let probes = try (0 ..< 10).map { idx -> (MLXArray, MLXArray, MLXArray, MLXArray) in
+                let ks = MLXRandom.split(key: MLXRandom.key(UInt64(0x52B0_0000 + idx)), into: 4)
+                let q = MLXRandom.normal([1, 16, 512, headDim], key: ks[0]).asType(.bfloat16)
+                let k = MLXRandom.normal([1, 2, 512, headDim], key: ks[1]).asType(.bfloat16)
+                let v = MLXRandom.normal([1, 2, 512, headDim], key: ks[2]).asType(.bfloat16)
+                let qg = MLXRandom.normal([1, 512, 16, 2 * headDim], key: ks[3]).asType(.bfloat16)
+                try checkedEval(q, k, v, qg); return (q, k, v, qg.split(parts: 2, axis: -1)[1])
+            }
+            func run(_ alt: Bool) throws -> [MLXArray] {
+                let o = probes.map { alt ? runFusedGated(queries: $0.0, keys: $0.1, values: $0.2, gate: $0.3, scale: sc, blockSize: 128)! : ref($0.0, $0.1, $0.2, $0.3) }
+                try e.check(); return o
+            }
+            for _ in 0 ..< 2 { try checkedEval(try run(false)); try checkedEval(try run(true)) }
+            var rn = [UInt64](), an = [UInt64]()
+            for p in 0 ..< 10 { for alt in ((p & 1) == 0 ? [false, true] : [true, false]) {
+                let t0 = DispatchTime.now().uptimeNanoseconds; try checkedEval(try run(alt))
+                let dt = DispatchTime.now().uptimeNanoseconds &- t0; if alt { an.append(dt) } else { rn.append(dt) }
+            } }
+            rn.sort(); an.sort(); let r = rn[5] > 0 ? Double(an[5]) / Double(rn[5]) : 1.0
+            try e.check(); return (r <= 0.985, r)
+        }
+        let won = res?.0 ?? false; lock.withLock { fusedGatedVerified = won }
+        return res.map { String(format: "; fused-gated=%@(10 cold, %.4f)", won ? "on" : "off", $0.1) } ?? "; fused-gated=off"
+    }
+
+    // 68-GPR 0-spill 16,384 B TGP fused Q@K^T -> causal softmax -> P@V -> sigmoidGate (2 TGs/core).
+    private static let fusedGatedKernel = MLXFast.metalKernel(
+        name: "cbv2_qwen4_qsa_prefill_gated_nax",
+        inputNames: ["q", "k", "v", "gate", "scale_buf"], outputNames: ["out"],
+        source: """
+constexpr int D = 256, SK = 512, BM = 16;
+threadgroup T S[BM * SK];
+const int q_head = int(threadgroup_position_in_grid.x), q_row0 = int(threadgroup_position_in_grid.y) * BM;
+const int kv_head = q_head / REPEATS;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const short2 sc = BaseNAXFrag::get_coord();
+const int q_total = int(q_shape[2]), k_total = int(k_shape[2]), history = k_total - q_total;
+const int kL = history + min(q_total, ((q_row0 / BLOCK) + 1) * BLOCK);
+const int simds_ref = ((kL + 3) / 4 + 31) / 32;
+const T scale_t = T(scale_buf[0]), masked_t = as_type<T>(ushort(0xFF7F));
+using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+const device T* qb = q + (size_t(q_head) * size_t(q_total) + q_row0) * D;
+const device T* kb = k + (size_t(kv_head) * size_t(k_total)) * D;
+const int r0 = int(sc.y), r1 = r0 + 8, qp0 = history + q_row0 + r0, qp1 = history + q_row0 + r1;
+_Pragma("clang loop unroll(disable)")
+for (int kc = int(sg) * 32; kc < kL; kc += 128) {
+  typename BaseNAXFrag::template dtype_frag_t<float> d0(0.0f), d1(0.0f);
+  const device T* kp = kb + size_t(kc + r0) * D + sc.x;
+  _Pragma("clang loop unroll(disable)")
+  for (int kk = 0; kk < D; kk += 16) {
+    frag_t a, b0, b1;
+    const vec<T, 4> u0 = *(const device vec<T, 4>*)(qb + r0 * D + kk + sc.x), u1 = *(const device vec<T, 4>*)(qb + r1 * D + kk + sc.x);
+    const vec<T, 4> v0 = *(const device vec<T, 4>*)(kp + kk), v1 = *(const device vec<T, 4>*)(kp + 8 * D + kk);
+    const vec<T, 4> v2 = *(const device vec<T, 4>*)(kp + 16 * D + kk), v3 = *(const device vec<T, 4>*)(kp + 24 * D + kk);
+    _Pragma("clang loop unroll(full)")
+    for (short c = 0; c < 4; c++) { a[c] = scale_t * u0[c]; a[4 + c] = scale_t * u1[c]; b0[c] = v0[c]; b0[4 + c] = v1[c]; b1[c] = v2[c]; b1[4 + c] = v3[c]; }
+    BaseNAXFrag::mma(d0, d1, a, metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short j = 0; j < 2; j++) {
+    const int col0 = kc + j * 16 + int(sc.x);
+    const thread auto& f = (j == 0) ? d0 : d1;
+    vec<T, 4> o0, o1;
+    _Pragma("clang loop unroll(full)")
+    for (short c = 0; c < 4; c++) { o0[c] = (qp0 >= col0 + c) ? static_cast<T>(f[c]) : masked_t; o1[c] = (qp1 >= col0 + c) ? static_cast<T>(f[4 + c]) : masked_t; }
+    *(threadgroup vec<T, 4>*)(S + r0 * SK + col0) = o0;
+    *(threadgroup vec<T, 4>*)(S + r1 * SK + col0) = o1;
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(disable)")
+for (int rr = 0; rr < 4; rr++) {
+  threadgroup T* sr = S + (int(sg) * 4 + rr) * SK;
+  float maxval = Limits<float>::finite_min;
+  for (int s = 0; s < simds_ref; s++) {
+    const int j0 = (s * 32 + int(lane)) * 4;
+    if (j0 < kL) {
+      const vec<T, 4> sv = *(const threadgroup vec<T, 4>*)(sr + j0);
+      float mx = Limits<float>::finite_min;
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) { float x = float(sv[i]); mx = (mx < x) ? x : mx; }
+      mx = simd_max(mx); maxval = (maxval < mx) ? mx : maxval;
+    }
+  }
+  float norm_lanes = 0.0f;
+  for (int s = 0; s < simds_ref; s++) {
+    const int j0 = (s * 32 + int(lane)) * 4; float sm = 0.0f;
+    if (j0 < kL) {
+      const vec<T, 4> sv = *(const threadgroup vec<T, 4>*)(sr + j0);
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) sm += fast::exp(float(sv[i]) - maxval);
+    }
+    sm = simd_sum(sm); if (int(lane) == s) norm_lanes = sm;
+  }
+  const float inv_norm = 1.0f / simd_sum(norm_lanes);
+  for (int s = 0; s < simds_ref; s++) {
+    const int j0 = (s * 32 + int(lane)) * 4;
+    if (j0 < kL) {
+      const vec<T, 4> sv = *(const threadgroup vec<T, 4>*)(sr + j0); vec<T, 4> pv;
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) pv[i] = static_cast<T>(fast::exp(float(sv[i]) - maxval) * inv_norm);
+      *(threadgroup vec<T, 4>*)(sr + j0) = pv;
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int col0 = int(sg) * 64;
+NAXTile<float, 1, 4> Dt; Dt.clear();
+const device T* vb = v + (size_t(kv_head) * size_t(k_total)) * D + col0;
+_Pragma("clang loop unroll(disable)")
+for (int kk = 0; kk < kL; kk += 16) {
+  frag_t a;
+  const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(S + r0 * SK + kk + sc.x), p1 = *(const threadgroup vec<T, 4>*)(S + r1 * SK + kk + sc.x);
+  _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) { a[c] = p0[c]; a[4 + c] = p1[c]; }
+  NAXTile<T, 1, 4> Bt; Bt.load(vb + size_t(kk) * D, D);
+  BaseNAXFrag::mma(Dt.frag_at(0, 0), Dt.frag_at(0, 1), a, metal::bool_constant<false>{}, Bt.frag_at(0, 0), Bt.frag_at(0, 1), metal::bool_constant<false>{});
+  BaseNAXFrag::mma(Dt.frag_at(0, 2), Dt.frag_at(0, 3), a, metal::bool_constant<false>{}, Bt.frag_at(0, 2), Bt.frag_at(0, 3), metal::bool_constant<false>{});
+}
+const int rr0 = q_row0 + r0, rr1 = q_row0 + r1;
+const int64_t gs1 = gate_strides[1], gs2 = gate_strides[2], gs3 = gate_strides[3];
+const device T* gb = gate + int64_t(q_head) * gs2 + int64_t(col0 + sc.x) * gs3;
+const bool gvec = (gs3 == 1 && ((gs1 | gs2) & 3) == 0 && ((reinterpret_cast<ulong>(gb) & 7ul) == 0));
+device T* ob = out + size_t(q_head) * D + col0 + sc.x;
+_Pragma("clang loop unroll(full)")
+for (short j = 0; j < 4; j++) {
+  const thread auto& f = Dt.frag_at(0, j);
+  vec<T, 4> gv0, gv1, y0, y1;
+  if (gvec) {
+    gv0 = *(const device vec<T, 4>*)(gb + int64_t(rr0) * gs1 + j * 16);
+    gv1 = *(const device vec<T, 4>*)(gb + int64_t(rr1) * gs1 + j * 16);
+  } else {
+    _Pragma("clang loop unroll(full)")
+    for (short c = 0; c < 4; c++) {
+      gv0[c] = gb[int64_t(rr0) * gs1 + int64_t(j * 16 + c) * gs3];
+      gv1[c] = gb[int64_t(rr1) * gs1 + int64_t(j * 16 + c) * gs3];
+    }
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short c = 0; c < 4; c++) {
+    T g0 = gv0[c], g1 = gv1[c];
+    auto e0 = 1 / (1 + metal::precise::exp(metal::abs(g0))); y0[c] = static_cast<T>(f[c]) * ((g0 < 0) ? e0 : 1 - e0);
+    auto e1 = 1 / (1 + metal::precise::exp(metal::abs(g1))); y1[c] = static_cast<T>(f[4 + c]) * ((g1 < 0) ? e1 : 1 - e1);
+  }
+  *(device vec<T, 4>*)(ob + size_t(rr0) * (H * D) + j * 16) = y0;
+  *(device vec<T, 4>*)(ob + size_t(rr1) * (H * D) + j * 16) = y1;
+}
+""",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: false)
 
     // `softmax_single_row<T, float, 4>` with each score read through the
     // causal mask: key j of query row r (r = gid % QL) is visible when

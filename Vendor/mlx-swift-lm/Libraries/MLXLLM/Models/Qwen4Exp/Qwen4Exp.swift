@@ -1466,16 +1466,20 @@ final class Qwen4ExpAttention: Module {
             && positionIds == nil && cache is CBv2LayerCache && rope is RoPE
             && Qwen4ExpNativeSparseGQA.activationType(x.dtype) == x.dtype
             && Qwen4ExpPrimeQueryFree.covers(length: L, heads: attentionHeads + kvHeads)
+        let qkviFold: [MLXArray]? =
+            folded == nil && B == 1 && !trims.query && !queryFree && assistantRow == nil
+            && denseIndexKeyOnly && positionIds == nil && [256, 512].contains(L)
+            ? Qwen4ExpPrefillDense.applyQSAQKVI(projectionInput, q: qProj) : nil
         let q: MLXArray =
             queryFree
             ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
             : trims.query
             ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
                 qwen4Linear(qProj, $0)
-            } : (folded?[0] ?? qwen4Linear(qProj, x))
+            } : (qkviFold?[0] ?? folded?[0] ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
+        let keyProjection = (qkviFold?[1] ?? folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
@@ -1506,7 +1510,7 @@ final class Qwen4ExpAttention: Module {
             ? copyCache.project(self, x, offsets: cache.positionOffsets) : nil
         let keys =
             copied?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
-        let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
+        let values = (copied?.values ?? qkviFold?[2] ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
         var alreadyGated = false
@@ -1525,6 +1529,8 @@ final class Qwen4ExpAttention: Module {
                 indexProjectionArg = nil
                 if let copied {
                     rawIndexKeysArg = copied.index
+                } else if let qkviFold {
+                    rawIndexKeysArg = qkviFold[3]
                 } else if let f = folded {
                     if denseFoldKeyLinear != nil || localDenseFold != nil || tile3 != nil {
                         rawIndexKeysArg = f[3]
@@ -2251,6 +2257,13 @@ final class Qwen4ExpAttention: Module {
                             res.output.transposed(0, 2, 1, 3).reshaped(B, L, -1).asType(x.dtype),
                             false
                         )
+                    }
+                    if L >= 128, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
+                        queries.dtype == x.dtype, fusedGate.dtype == x.dtype,
+                        let fg = paged.qwen4AttendDensePrefillGated(
+                            queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale)
+                    {
+                        return (fg, true)
                     }
                     let attended =
                         paged.qwen4AttendDense(
@@ -7794,10 +7807,31 @@ extension Qwen4ExpTextModel {
             }
         }
         var ok = run(fast: false)
-        // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
-            Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
-            ok = run(fast: false)
+        // Cold-race REG_FAST / SB20 / Ahead across 8 spread real layers (1.07-2.14 GB >> 48 MB SLC).
+        var raceBlocks = [Qwen35SparseMoeBlock]()
+        for idx in stride(from: 0, to: model.layers.count, by: max(1, model.layers.count / 8)) where raceBlocks.count < 8 {
+            raceBlocks.append(model.layers[idx].mlp)
+        }
+        if raceBlocks.isEmpty { raceBlocks.append(block) }
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(blocks: raceBlocks) {
+            let wU = Qwen4ExpPrefillMoERegFast.sb20Active.up || Qwen4ExpPrefillMoEAhead.sb20Active.up
+            let wD = Qwen4ExpPrefillMoERegFast.sb20Active.down || Qwen4ExpPrefillMoEAhead.sb20Active.down
+            if wU, !Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers) {
+                Qwen4ExpPrefillMoERegFast.clearSB20(up: true, down: false)
+                Qwen4ExpPrefillMoEAhead.clearSB20(up: true, down: false)
+            }
+            if wD, !Qwen4ExpSB20Interleaved.ensureAllDown(model.layers) {
+                Qwen4ExpPrefillMoERegFast.clearSB20(up: false, down: true)
+                Qwen4ExpPrefillMoEAhead.clearSB20(up: false, down: true)
+            }
+            if !wU { Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(false) }
+            if !wD { Qwen4ExpSB20Interleaved.releaseDownIfUnused(false) }
+            if !run(fast: true) {
+                Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
+                Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(false)
+                Qwen4ExpSB20Interleaved.releaseDownIfUnused(false)
+                ok = run(fast: false)
+            }
         }
         if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
