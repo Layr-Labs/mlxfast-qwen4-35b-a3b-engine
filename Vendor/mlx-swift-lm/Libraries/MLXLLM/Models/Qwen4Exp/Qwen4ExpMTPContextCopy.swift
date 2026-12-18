@@ -146,6 +146,13 @@ final class Qwen4ExpMTPContextCopy {
     /// realignment counts as long, as without it. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
+    /// Safe gating for `realignLongEnabled`: requires >= 1 verified realigned
+    /// token (`tokens.count > r.start`) in `resumesCopy`, and prevents unverified
+    /// (`matched == 0`) realignments from launching `ahead >= 2` (`PairLead`) or
+    /// promoting to full long-copy before an established copy stream holds
+    /// (`longCopyFullHits >= 2 && longCopyBroken == 0`).
+    /// Kill switch: `DARKBLOOM_QWEN4_REALIGN_SAFE=0`.
+    nonisolated(unsafe) static var realignSafeEnabled: Bool = !off("DARKBLOOM_QWEN4_REALIGN_SAFE")
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -177,6 +184,9 @@ final class Qwen4ExpMTPContextCopy {
     }
     private var resume: Resume?
     private var lastResumeStart = Int.min / 2
+    private var longCopyFullHits = 0
+    private var longCopyBroken = 0
+    private var lastLongDraftCount = 0
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
     /// (needs `resumeEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR=0/off`:
@@ -191,7 +201,8 @@ final class Qwen4ExpMTPContextCopy {
     /// round that broke). Any later break makes this false for good.
     var resumesCopy: Bool {
         guard Self.resumePairsEnabled, let r = resume, r.delta > 0, r.start >= r.delta,
-            tokens.count - r.start >= r.confirm
+            tokens.count - r.start >= r.confirm,
+            !Self.realignSafeEnabled || tokens.count > r.start
         else { return false }
         for p in r.start ..< tokens.count where tokens[p] != tokens[p - r.delta] { return false }
         return true
@@ -369,6 +380,9 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        longCopyFullHits = 0
+        longCopyBroken = 0
+        lastLongDraftCount = 0
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -407,7 +421,10 @@ final class Qwen4ExpMTPContextCopy {
         consult: (() -> (token: Int, probability: Float)?)? = nil
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         let base = proposeBase(limit: limit, head: head)
-        if !base.drafts.isEmpty || quiet > 0 { return base }
+        if !base.drafts.isEmpty || quiet > 0 {
+            if !base.drafts.isEmpty, !base.short { lastLongDraftCount = base.drafts.count }
+            return base
+        }
         guard Self.realignEnabled, let consult else { return base }
         let drafts = realignedProposal(limit: limit, consult: consult)
         if drafts.isEmpty { return base }
@@ -415,7 +432,13 @@ final class Qwen4ExpMTPContextCopy {
         if Self.realignLongEnabled, Self.generalResumeEnabled, drafts.count >= limit,
             let r = resume, r.confirm == 0, r.start <= tokens.count
         {
-            return (drafts, false, false)
+            let matched = tokens.count - r.start
+            if !Self.realignSafeEnabled || matched > 0
+                || (longCopyFullHits >= 2 && longCopyBroken == 0)
+            {
+                lastLongDraftCount = drafts.count
+                return (drafts, false, false)
+            }
         }
         return (drafts, true, true)
     }
@@ -640,8 +663,13 @@ final class Qwen4ExpMTPContextCopy {
             let r = resume, r.confirm == 0, r.delta > 0, r.start >= r.delta, tail >= r.delta,
             (r.start ..< tokens.count).allSatisfy({ tokens[$0] == tokens[$0 - r.delta] })
         {
-            bestEnd = tail - r.delta
-            bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
+            let matched = tokens.count - r.start
+            let allowSynthetic = !Self.realignSafeEnabled || matched > 0
+                || (ahead < 2 && longCopyFullHits >= 2 && longCopyBroken == 0)
+            if allowSynthetic {
+                bestEnd = tail - r.delta
+                bestLength = min(Self.maximumMatch, r.carry + matched)
+            }
         }
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
@@ -674,6 +702,18 @@ final class Qwen4ExpMTPContextCopy {
                 shortQuiet = Self.shortQuietRounds
             }
             return
+        }
+        if lastLongDraftCount > 0 {
+            if accepted >= lastLongDraftCount {
+                longCopyFullHits += 1
+            } else {
+                longCopyBroken += 1
+            }
+            lastLongDraftCount = 0
+        } else if accepted >= Self.minimumCopy {
+            longCopyFullHits += 1
+        } else if accepted == 0 {
+            longCopyBroken += 1
         }
         if accepted > 0 {
             misses = 0

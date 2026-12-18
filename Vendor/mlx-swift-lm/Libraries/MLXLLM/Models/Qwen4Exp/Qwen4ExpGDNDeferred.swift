@@ -49,6 +49,8 @@ enum Qwen4ExpGDNDeferred {
         let packed: [Int: Set<Int>]
         /// Two four-row windows may take one step launch (`pairStep`).
         let pair: Bool
+        /// Load-raced rows-per-simdgroup for `fold` (`4` vs `8`).
+        let foldRPS: Int
     }
 
     nonisolated(unsafe) private static var selection: Selection?
@@ -497,16 +499,24 @@ enum Qwen4ExpGDNDeferred {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    /// Tuning: `DARKBLOOM_QWEN4_GDN_FOLD_RPS=4|8` (default `8`).
-    static let foldRPS: Int = {
+    /// Explicit override: `DARKBLOOM_QWEN4_GDN_FOLD_RPS=4|8` (unset: load-raced
+    /// between 4 and 8 in `selfCheck`).
+    static let foldRPSOverride: Int? = {
         if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_RPS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             let v = Int(raw), v == 4 || v == 8
         {
             return v
         }
-        return 8
+        return nil
     }()
+
+    /// Kill: `DARKBLOOM_QWEN4_GDN_FOLD_RPS_RACE=0` keeps `foldRPS = 8`.
+    static let foldRPSRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_FOLD_RPS_RACE")
+
+    static var foldRPS: Int {
+        foldRPSOverride ?? lock.withLock { selection?.foldRPS ?? 8 }
+    }
 
     private static let foldVecKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_replay_fold_vec",
@@ -584,12 +594,9 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
-    /// The state after the first `keep` window positions, from the base state
-    /// the window started from.
-    static func fold(
-        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+    private static func fold(
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, rps: Int
     ) -> MLXArray {
-        let rps = foldRPS
         let k = foldVecEnabled ? foldVecKernel : foldKernel
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
@@ -606,6 +613,16 @@ enum Qwen4ExpGDNDeferred {
                 outputDTypes: [.float32])
         }
         return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
+    }
+
+    /// The state after the first `keep` window positions, from the base state
+    /// the window started from.
+    static func fold(
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+    ) -> MLXArray {
+        fold(
+            base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads,
+            rps: foldRPS)
     }
 
     // MARK: two windows in one launch
@@ -869,6 +886,44 @@ enum Qwen4ExpGDNDeferred {
         }) ?? false
     }
 
+    /// 0-ULP bit-check (`keep = 1...7`) and load-time race of `foldRPS = 4`
+    /// (`54 GPR`) vs `foldRPS = 8` (`86 GPR`) on three distinct evaluated states.
+    private static func chooseFoldRPS(
+        hv: Int, tape: MLXArray, tapeGB: MLXArray, states: [MLXArray]
+    ) -> Int {
+        guard states.count == 3, tape.dim(1) >= 4 else { return 8 }
+        let maxKeep = min(7, tape.dim(1) - 1)
+        let prefer4: Bool = (try? withError { error -> Bool in
+            try checkedEval([tape, tapeGB] + states)
+            var rps4 = [MLXArray]()
+            var rps8 = [MLXArray]()
+            for keep in 1 ... maxKeep {
+                rps4.append(
+                    fold(
+                        base: states[0], tape: tape, tapeGB: tapeGB, keep: keep,
+                        valueHeads: hv, rps: 4))
+                rps8.append(
+                    fold(
+                        base: states[0], tape: tape, tapeGB: tapeGB, keep: keep,
+                        valueHeads: hv, rps: 8))
+            }
+            try error.check()
+            guard bitEqual(rps4, rps8) else { return false }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "GDN deferred fold rps=4 vs 8", outputs: 1
+            ) { alt, i in
+                let out = fold(
+                    base: states[i], tape: tape, tapeGB: tapeGB, keep: 3, valueHeads: hv,
+                    rps: alt ? 4 : 8)
+                try error.check()
+                return [out]
+            }
+            try error.check()
+            return faster
+        }) ?? false
+        return prefer4 ? 4 : 8
+    }
+
     /// Compares, on this model's own GDN parameters and random inputs, the
     /// stacked launch against the deferred launch + fold: outputs, conv stack,
     /// the last state and the fold for every keep, S = 2...8, both state-load
@@ -899,6 +954,7 @@ enum Qwen4ExpGDNDeferred {
             return true
         }()
         var packed = [Int: Set<Int>]()
+        var foldProbe: (tape: MLXArray, tapeGB: MLXArray, states: [MLXArray])?
         var checked = 0
         var failed = 0
         for vec in [false, true] {
@@ -943,6 +999,9 @@ enum Qwen4ExpGDNDeferred {
                 }
                 let actual = [deferred.normed, deferred.convStack] + folds + [deferred.stateFinal]
                 if !bitEqual(expected, actual) { failed += 1 }
+                if vec, s == 8, failed == 0, !folds.isEmpty {
+                    foldProbe = (deferred.tape, deferred.tapeGB, [base, deferred.stateFinal, folds[0]])
+                }
                 if probePacked, vec, s <= 4, failed == 0,
                     preferPacked(
                         gdn, qkv: qkv, z: z, a: a, b: b, conv: conv,
@@ -1031,9 +1090,20 @@ enum Qwen4ExpGDNDeferred {
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
         let pairOK = ordinaryOK && probePacked && pairEnabled
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
+        let chosenFoldRPS: Int
+        if let override = foldRPSOverride {
+            chosenFoldRPS = override
+        } else if ordinaryOK, foldVecEnabled, foldRPSRaceEnabled, let probe = foldProbe {
+            chosenFoldRPS = chooseFoldRPS(
+                hv: hv, tape: probe.tape, tapeGB: probe.tapeGB, states: probe.states)
+        } else {
+            chosenFoldRPS = 8
+        }
         lock.withLock {
             selection = ordinaryOK
-                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
+                ? Selection(
+                    key: key, replay: replayOK, packed: packed, pair: pairOK,
+                    foldRPS: chosenFoldRPS) : nil
         }
         return (checked, failed)
     }
@@ -1056,6 +1126,7 @@ extension Qwen4ExpTextModel {
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
             + "pair=\(Qwen4ExpGDNDeferred.pairVerified), "
+            + "foldRPS=\(Qwen4ExpGDNDeferred.foldRPS), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))

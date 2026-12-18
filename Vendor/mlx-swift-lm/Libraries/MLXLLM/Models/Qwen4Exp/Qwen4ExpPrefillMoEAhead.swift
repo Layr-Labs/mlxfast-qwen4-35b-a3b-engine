@@ -10,7 +10,7 @@
 // Preserves `REG_FAST`'s exact `matmul2d_descriptor(16, 32, 16, false, true, true,
 // multiply_accumulate)` MMA chain and K order -> 0-ULP bit-exact, 0 B spill, 0 B TGP.
 // Load-time 0-ULP checked against `REG_FAST` across all 3 routes and raced
-// (`trials: 24, cutoff: 0.99`) against the active incumbent before serving.
+// (`trials: 24`, both `skewed` and `random`) against the active incumbent before serving.
 // Kill: `DARKBLOOM_QWEN4_PFMOE_AHEAD=0` (or `.._AHEAD_UP=0`, `.._AHEAD_DOWN=0`).
 
 import Foundation
@@ -54,7 +54,10 @@ enum Qwen4ExpPrefillMoEAhead {
     }
 
     static func disable() {
-        lock.withLock { served = (false, false) }
+        lock.withLock {
+            served = (false, false)
+            trial = (false, false)
+        }
     }
 
     static func begin() {
@@ -86,6 +89,7 @@ enum Qwen4ExpPrefillMoEAhead {
     }
 
     struct RaceProbe {
+        let routeName: String
         let gateUp: Bool
         let x: MLXArray
         let sorted: Qwen4ExpPrefillMoE.Sorted
@@ -94,50 +98,60 @@ enum Qwen4ExpPrefillMoEAhead {
     }
 
     /// Race each bit-verified ahead kernel (`trials: 24, cutoff: 0.99`) against the active
-    /// dense incumbent (`Qwen4ExpPromptExpertForms` if verified, else `REG_FAST`).
+    /// dense incumbent on EVERY provided route (`random` AND `skewed`); requires winning all.
     static func finish(_ ok: Bool, probes: [RaceProbe]) {
-        guard ok else {
+        guard ok, master else {
             lock.withLock { served = (false, false) }
             return
         }
         var winUp = false
         var winDown = false
-        for probe in probes {
-            let gateUp = probe.gateUp
+        for gateUp in [true, false] {
             guard let spec = gateUp ? up : down,
                 lock.withLock({ gateUp ? trial.up : trial.down })
             else { continue }
-            let label = "pfmoe-ahead \(gateUp ? "up" : "down") \(spec.name)"
-            let won: Bool = (try? withError { fault -> Bool in
-                let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                    label, outputs: 1, trials: 24, cutoff: 0.99
-                ) { alternate, _ in
-                    let y: MLXArray
-                    if alternate {
-                        y = run(
-                            spec, x: probe.x, sorted: probe.sorted, rowMap: probe.rowMap,
-                            weight: probe.bank.weight, scales: probe.bank.scales,
-                            biases: probe.bank.biases, gateUp: gateUp)
-                    } else if let formY = Qwen4ExpPromptExpertForms.launch(
-                        x: probe.x, sorted: probe.sorted, rowMap: probe.rowMap,
-                        weight: probe.bank.weight, scales: probe.bank.scales,
-                        biases: probe.bank.biases, gateUp: gateUp)
-                    {
-                        y = formY
-                    } else {
-                        y = Qwen4ExpPrefillMoERegFast.launch(
+            var stageProbes = [RaceProbe]()
+            for p in probes where p.gateUp == gateUp { stageProbes.append(p) }
+            guard !stageProbes.isEmpty else { continue }
+            var allWon = true
+            for probe in stageProbes {
+                let cutoff = probe.routeName == "skewed" ? 0.99 : 0.995
+                let label = "pfmoe-ahead \(gateUp ? "up" : "down") \(spec.name) \(probe.routeName)"
+                let won: Bool = (try? withError { fault -> Bool in
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        label, outputs: 1, trials: 24, cutoff: cutoff
+                    ) { alternate, _ in
+                        let y: MLXArray
+                        if alternate {
+                            y = run(
+                                spec, x: probe.x, sorted: probe.sorted, rowMap: probe.rowMap,
+                                weight: probe.bank.weight, scales: probe.bank.scales,
+                                biases: probe.bank.biases, gateUp: gateUp)
+                        } else if let formY = Qwen4ExpPromptExpertForms.launch(
                             x: probe.x, sorted: probe.sorted, rowMap: probe.rowMap,
                             weight: probe.bank.weight, scales: probe.bank.scales,
-                            biases: probe.bank.biases, swiGLU: gateUp, tileMajor: false)
+                            biases: probe.bank.biases, gateUp: gateUp)
+                        {
+                            y = formY
+                        } else {
+                            y = Qwen4ExpPrefillMoERegFast.launch(
+                                x: probe.x, sorted: probe.sorted, rowMap: probe.rowMap,
+                                weight: probe.bank.weight, scales: probe.bank.scales,
+                                biases: probe.bank.biases, swiGLU: gateUp, tileMajor: false)
+                        }
+                        try fault.check()
+                        return [y]
                     }
                     try fault.check()
-                    return [y]
+                    return faster
+                }) ?? false
+                if !won {
+                    allWon = false
+                    break
                 }
-                try fault.check()
-                return faster
-            }) ?? false
-            if gateUp { winUp = won } else { winDown = won }
-            log("\(gateUp ? "up" : "down") \(spec.name): bit-exact, \(won ? "won race (used)" : "kept incumbent")")
+            }
+            if gateUp { winUp = allWon } else { winDown = allWon }
+            log("\(gateUp ? "up" : "down") \(spec.name): bit-exact, \(allWon ? "won all routes (used)" : "kept incumbent")")
         }
         for (name, spec, passed) in [
             ("up", up, lock.withLock { trial.up }),
@@ -249,6 +263,44 @@ struct AheadLoader {
   }
 };
 
+template <typename T, bool EARLY, short kF, typename Op, typename CTA, typename CTB, typename CTC>
+METAL_FUNC void ahead_sub(
+    thread Op& op, thread CTA& ct_a, thread CTB& ct_b, thread CTC& c0, thread CTC& c1,
+    const device T* x, const thread uint (*x_off)[2], const uint4 w4,
+    const float4 scale, const float4 bias, const int k_base, const short sub, const uint lane) {
+  const int k = k_base + int(sub) * 16;
+  vec<T, 4> a00, a01, a10, a11;
+  if constexpr (EARLY) {
+    a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
+    a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+    if constexpr (kF > 1) {
+      a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
+      a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
+    }
+  }
+  const ushort4 packs = transpose_packs(sub == 0 ? uint2(w4.x, w4.y) : uint2(w4.z, w4.w), lane);
+  STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+    STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
+      const uint qv = (uint(packs[r]) >> (4 * j)) & 0xfu;
+      ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(scale[r] * float(qv) + bias[r]);
+    }
+  }
+  if constexpr (!EARLY) {
+    a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
+    a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+  }
+  STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+  op.run(ct_a, ct_b, c0);
+  if constexpr (kF > 1) {
+    if constexpr (!EARLY) {
+      a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
+      a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
+    }
+    STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
+    op.run(ct_a, ct_b, c1);
+  }
+}
+
 template <typename T, bool EPI, int N_C, int K_C, int AHEAD, bool EARLY, short kF>
 METAL_FUNC void ahead_loop(
     const device T* x, const thread uint (*x_off)[2],
@@ -256,7 +308,7 @@ METAL_FUNC void ahead_loop(
     device T* y, const int row_start, const int rows, const int col_block,
     const uint sgid, const uint lane) {
   constexpr int K_it = K_C / kBK;
-  constexpr bool kSplitFetch = (AHEAD > 1);
+  constexpr bool kUnrollSub = (AHEAD == 1 || kF == 1);
   constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
       16, 32, 16, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -279,60 +331,40 @@ METAL_FUNC void ahead_loop(
 
   STEEL_PRAGMA_NO_UNROLL
   for (int kb = 0; kb < K_it; kb++) {
-    const uint4 cur0 = q[0].r0, cur1 = q[0].r1;
     const float cur_s = float(q[0].s), cur_b = float(q[0].b);
-    STEEL_PRAGMA_UNROLL for (short s = 0; s < AHEAD - 1; s++) q[s] = q[s + 1];
-    if constexpr (!kSplitFetch) {
-      if (kb + AHEAD < K_it) loader.fetch(q[AHEAD - 1], kb + AHEAD);
-    }
     float4 scale, bias;
     STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
       const ushort src = ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8));
       scale[r] = simd_shuffle(cur_s, src);
       bias[r] = simd_shuffle(cur_b, src);
     }
-    auto run_half = [&](uint4 w4, int k_base) {
-      STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) {
-        const int k = k_base + int(sub) * 16;
-        vec<T, 4> a00, a01, a10, a11;
-        if constexpr (EARLY) {
-          a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
-          a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
-          if constexpr (kF > 1) {
-            a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
-            a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
-          }
-        }
-        const ushort4 packs = transpose_packs(sub == 0 ? uint2(w4.x, w4.y) : uint2(w4.z, w4.w), lane);
-        STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-            const uint qv = (uint(packs[r]) >> (4 * j)) & 0xfu;
-            ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(scale[r] * float(qv) + bias[r]);
-          }
-        }
-        if constexpr (!EARLY) {
-          a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
-          a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
-        }
-        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
-        op.run(ct_a, ct_b, c0);
-        if constexpr (kF > 1) {
-          if constexpr (!EARLY) {
-            a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
-            a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
-          }
-          STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
-          op.run(ct_a, ct_b, c1);
+    if constexpr (kUnrollSub) {
+      STEEL_PRAGMA_NO_UNROLL
+      for (short hp = 0; hp < 2; hp++) {
+        const uint4 w4 = (hp == 0) ? q[0].r0 : q[0].r1;
+        ahead_sub<T, EARLY, kF>(op, ct_a, ct_b, c0, c1, x, x_off, w4, scale, bias, kb * kBK + int(hp) * 32, 0, lane);
+        ahead_sub<T, EARLY, kF>(op, ct_a, ct_b, c0, c1, x, x_off, w4, scale, bias, kb * kBK + int(hp) * 32, 1, lane);
+        if (kb + AHEAD < K_it) {
+          if (hp == 0) loader.fetch_lo(q[0], kb + AHEAD);
+          else loader.fetch_hi(q[0], kb + AHEAD);
         }
       }
-    };
-    run_half(cur0, kb * kBK);
-    if constexpr (kSplitFetch) {
-      if (kb + AHEAD < K_it) loader.fetch_lo(q[AHEAD - 1], kb + AHEAD);
+    } else {
+      const uint4 w0 = q[0].r0;
+      STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) {
+        ahead_sub<T, EARLY, kF>(op, ct_a, ct_b, c0, c1, x, x_off, w0, scale, bias, kb * kBK, sub, lane);
+      }
+      if (kb + AHEAD < K_it) loader.fetch_lo(q[0], kb + AHEAD);
+      const uint4 w1 = q[0].r1;
+      STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) {
+        ahead_sub<T, EARLY, kF>(op, ct_a, ct_b, c0, c1, x, x_off, w1, scale, bias, kb * kBK + 32, sub, lane);
+      }
+      if (kb + AHEAD < K_it) loader.fetch_hi(q[0], kb + AHEAD);
     }
-    run_half(cur1, kb * kBK + 32);
-    if constexpr (kSplitFetch) {
-      if (kb + AHEAD < K_it) loader.fetch_hi(q[AHEAD - 1], kb + AHEAD);
+    if constexpr (AHEAD > 1) {
+      WeightSlot<T> tmp = q[0];
+      STEEL_PRAGMA_UNROLL for (short s = 0; s < AHEAD - 1; s++) q[s] = q[s + 1];
+      q[AHEAD - 1] = tmp;
     }
   }
 

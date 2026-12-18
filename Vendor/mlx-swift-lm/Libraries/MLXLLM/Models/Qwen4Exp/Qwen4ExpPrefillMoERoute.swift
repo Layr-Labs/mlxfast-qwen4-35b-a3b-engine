@@ -39,10 +39,12 @@ enum Qwen4ExpPrefillMoE {
     static let master = flag("DARKBLOOM_QWEN4_PFMOE")
     static let routerByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_ROUTER")
     static let sortByEnvironment = master && flag("DARKBLOOM_QWEN4_PFMOE_SORT")
+    static let sort16KByEnvironment = flag("DARKBLOOM_QWEN4_PFMOE_SORT_16K")
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var routerEnabled: Bool { enabledOverride ?? routerByEnvironment }
     static var sortEnabled: Bool { enabledOverride ?? sortByEnvironment }
+    static var sort16KEnabled: Bool { sortEnabled && sort16KByEnvironment }
 
     // MARK: First-use self-check
 
@@ -445,7 +447,8 @@ enum Qwen4ExpPrefillMoE {
         let kind = "sort bm\(tileRows)"
         if verdict(kind) == false { return nil }
         let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-        let out = sortKernel(
+        let activeSortKernel = sort16KEnabled ? sortKernel16K : sortKernel
+        let out = activeSortKernel(
             [flat, MLXArray([Int32(n), Int32(bound)])],
             template: [("BM", tileRows)],
             grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
@@ -484,17 +487,105 @@ enum Qwen4ExpPrefillMoE {
     /// first tile, its chunk counts become running bases and it writes its
     /// tiles; (C) each chunk places its tokens in token order, so every
     /// expert's rows are its tokens in order: the stable sort.
-    private static let sortKernel = MLXFast.metalKernel(
-        name: "qwen4_pfmoe_counting_sort",
-        inputNames: ["flat", "params"],
-        outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
-        source: """
+    private static func sortSource(compact16K: Bool) -> String {
+        let scratchDecl = compact16K
+            ? ""
+            : """
+              threadgroup uint sg_rows[CHUNKS];
+              threadgroup uint sg_tiles[CHUNKS];
+              """
+        let phaseB = compact16K
+            ? """
+              uint total = 0;
+              ushort c0 = 0;
+              if (lid < uint(E)) {
+                c0 = base[lid];
+                total = uint(c0);
+                for (int c = 1; c < CHUNKS; c++) {
+                  total += uint(base[c * E + int(lid)]);
+                }
+              }
+              const uint ntiles = (total + uint(BM) - 1) / uint(BM);
+              const uint row_prefix = simd_prefix_exclusive_sum(total);
+              const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (lid < uint(E) && lane == 31) {
+                base[sg] = ushort(row_prefix + total);
+                base[8u + sg] = ushort(tile_prefix + ntiles);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              uint start = row_prefix;
+              uint first_tile = tile_prefix;
+              if (lid < uint(E)) {
+                for (uint s = 0; s < sg; s++) {
+                  start += uint(base[s]);
+                  first_tile += uint(base[8u + s]);
+                }
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (lid < uint(E)) {
+                uint running = start;
+                base[int(lid)] = ushort(running);
+                running += uint(c0);
+                for (int c = 1; c < CHUNKS; c++) {
+                  const uint v = uint(base[c * E + int(lid)]);
+                  base[c * E + int(lid)] = ushort(running);
+                  running += v;
+                }
+                for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
+                  const uint r = start + j * uint(BM);
+                  ((device uint4*)tiles)[first_tile + j] =
+                      uint4(r, lid, min(uint(BM), start + total - r), 0u);
+                }
+                if (lid == uint(E - 1)) {
+                  tile_count[0] = min(first_tile + ntiles, max_tiles);
+                }
+              }
+              """
+            : """
+              uint total = 0;
+              if (lid < uint(E)) {
+                for (int c = 0; c < CHUNKS; c++) {
+                  total += uint(base[c * E + int(lid)]);
+                }
+              }
+              const uint ntiles = (total + uint(BM) - 1) / uint(BM);
+              const uint row_prefix = simd_prefix_exclusive_sum(total);
+              const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
+              if (lane == 31) {
+                sg_rows[sg] = row_prefix + total;
+                sg_tiles[sg] = tile_prefix + ntiles;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (lid < uint(E)) {
+                uint start = row_prefix;
+                uint first_tile = tile_prefix;
+                for (uint s = 0; s < sg; s++) {
+                  start += sg_rows[s];
+                  first_tile += sg_tiles[s];
+                }
+                uint running = start;
+                for (int c = 0; c < CHUNKS; c++) {
+                  const uint v = uint(base[c * E + int(lid)]);
+                  base[c * E + int(lid)] = ushort(running);
+                  running += v;
+                }
+                for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
+                  const uint r = start + j * uint(BM);
+                  ((device uint4*)tiles)[first_tile + j] =
+                      uint4(r, lid, min(uint(BM), start + total - r), 0u);
+                }
+                if (lid == uint(E - 1)) {
+                  tile_count[0] = min(first_tile + ntiles, max_tiles);
+                }
+              }
+              """
+        return """
             constexpr int E = 256;
             constexpr int TOPK = 8;
             constexpr int CHUNKS = 32;
             threadgroup ushort base[CHUNKS * E];
-            threadgroup uint sg_rows[CHUNKS];
-            threadgroup uint sg_tiles[CHUNKS];
+            \(scratchDecl)
             const uint lid = thread_index_in_threadgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
@@ -521,42 +612,7 @@ enum Qwen4ExpPrefillMoE {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint total = 0;
-            if (lid < uint(E)) {
-              for (int c = 0; c < CHUNKS; c++) {
-                total += uint(base[c * E + int(lid)]);
-              }
-            }
-            const uint ntiles = (total + uint(BM) - 1) / uint(BM);
-            const uint row_prefix = simd_prefix_exclusive_sum(total);
-            const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
-            if (lane == 31) {
-              sg_rows[sg] = row_prefix + total;
-              sg_tiles[sg] = tile_prefix + ntiles;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (lid < uint(E)) {
-              uint start = row_prefix;
-              uint first_tile = tile_prefix;
-              for (uint s = 0; s < sg; s++) {
-                start += sg_rows[s];
-                first_tile += sg_tiles[s];
-              }
-              uint running = start;
-              for (int c = 0; c < CHUNKS; c++) {
-                const uint v = uint(base[c * E + int(lid)]);
-                base[c * E + int(lid)] = ushort(running);
-                running += v;
-              }
-              for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
-                const uint r = start + j * uint(BM);
-                ((device uint4*)tiles)[first_tile + j] =
-                    uint4(r, lid, min(uint(BM), start + total - r), 0u);
-              }
-              if (lid == uint(E - 1)) {
-                tile_count[0] = min(first_tile + ntiles, max_tiles);
-              }
-            }
+            \(phaseB)
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (int t = t0; t < t1; t++) {
@@ -573,7 +629,24 @@ enum Qwen4ExpPrefillMoE {
               }
               simdgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
+            """
+    }
+
+    private static let sortKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_counting_sort",
+        inputNames: ["flat", "params"],
+        outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
+        source: sortSource(compact16K: false),
+        ensureRowContiguous: true)
+
+    /// Exact 16,384 B TGP counting sort (2 TGs/core on g17s): caches chunk-0
+    /// count in register `c0` and reuses `base[0..15]` for the 8-SG row/tile
+    /// prefix sums. Kill: `DARKBLOOM_QWEN4_PFMOE_SORT_16K=0`.
+    private static let sortKernel16K = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_counting_sort_16k",
+        inputNames: ["flat", "params"],
+        outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
+        source: sortSource(compact16K: true),
         ensureRowContiguous: true)
 
     /// The stock tile scan (the pinned one-threadgroup scan the NAX GEMMs run),

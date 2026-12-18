@@ -27,7 +27,7 @@ enum Qwen4ExpMTPNextState {
     static func strength(_ raw: String?) -> Float? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             !raw.isEmpty
-        else { return defaultStrength }
+        else { return nil }
         if ["0", "false", "no", "off"].contains(raw) { return nil }
         guard let value = Float(raw), value.isFinite, value > 0 else { return defaultStrength }
         return value
