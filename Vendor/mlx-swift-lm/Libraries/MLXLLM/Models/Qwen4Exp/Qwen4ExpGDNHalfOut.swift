@@ -15,6 +15,14 @@ import MLXNN
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
     nonisolated(unsafe) static var verified = false
+    /// Swizzled 16 KiB + `streamA` (2-TG/core); kill: `DARKBLOOM_QWEN4_GDN_HALF_OUT_V2=0|race|force`.
+    nonisolated(unsafe) static var useV2 = false
+    static func triMode(_ key: String) -> String {
+        let r = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        return ["force", "1", "true"].contains(r) ? "force" : "race"
+    }
+    private static let v2Mode = triMode("DARKBLOOM_QWEN4_GDN_HALF_OUT_V2")
 
     static func supports(_ linear: Linear) -> QuantizedLinear? {
         guard let q = linear as? QuantizedLinear,
@@ -31,19 +39,25 @@ enum Qwen4ExpGDNHalfOut {
     static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
         // Launch order (`Qwen4ExpPrefillDense`).
         if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+        return runKernel(x, q, v2: useV2)
+    }
+
+    private static func runKernel(_ x: MLXArray, _ q: QuantizedLinear, v2: Bool) -> MLXArray {
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
-        return kernel(
+        let kObj = v2 ? kernelV2 : kernel
+        return kObj(
             [x, q.weight, q.scales, q.biases!],
             template: [("T", x.dtype), ("K", k), ("N", n)],
             grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
     }
 
-    /// Both halves of a 512-row window against MLX's whole-window result.
-    static func preCheck(_ linear: Linear?) {
+    /// Both halves of a 512-row window against MLX's whole-window result, plus cold-race of `v2` (`16 KiB` + `streamA`).
+    static func preCheck(_ linear: Linear?, allLayers: [Linear] = []) {
         verified = false
+        useV2 = false
         guard let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
@@ -54,7 +68,7 @@ enum Qwen4ExpGDNHalfOut {
                 let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
                 let flat = x.reshaped([512, k])
                 let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+                    [runKernel(flat[..<256], q, v2: false), runKernel(flat[256...], q, v2: false)], axis: 0)
                 try error.check()
                 try checkedEval(want, got)
                 guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
@@ -62,9 +76,54 @@ enum Qwen4ExpGDNHalfOut {
             return true
         }) ?? false
         verified = ok
+        var v2Note = ""
+        if ok, v2Mode != "off" {
+            let v2Exact = (try? withError { error -> Bool in
+                for seed in 0 ..< 2 {
+                    let flat = (MLXRandom.normal([512, k], key: MLXRandom.key(UInt64(6320 + seed)))
+                        * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
+                    let want = concatenated([runKernel(flat[..<256], q, v2: false), runKernel(flat[256...], q, v2: false)], axis: 0)
+                    let got = concatenated([runKernel(flat[..<256], q, v2: true), runKernel(flat[256...], q, v2: true)], axis: 0)
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+                }
+                return true
+            }) ?? false
+            if v2Exact && v2Mode == "force" {
+                useV2 = true; v2Note = ", v2=forced"
+            } else if v2Exact {
+                let src = allLayers.isEmpty ? [linear] : allLayers
+                let maxCold = 24
+                let step = max(1, src.count / maxCold)
+                var cold = [QuantizedLinear]()
+                var i = 0
+                while i < src.count && cold.count < maxCold {
+                    if let cq = supports(src[i]), cq.weight.dim(1) * 4 == k { cold.append(cq) }
+                    i += step
+                }
+                if !cold.isEmpty {
+                    let px = MLXRandom.normal([256, k], key: MLXRandom.key(6340)).asType(.bfloat16)
+                    let _ = try? checkedEval(px)
+                    let res = try? withError { err -> (won: Bool, ratio: Double) in
+                        let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                            var outs = [MLXArray](); outs.reserveCapacity(cold.count)
+                            for cq in cold { outs.append(runKernel(px, cq, v2: alt)) }
+                            try err.check(); return outs
+                        }
+                        try err.check(); return r
+                    }
+                    if let res {
+                        useV2 = res.won
+                        v2Note = String(format: ", v2=%@(%d cold, %.4f)", res.won ? "on" : "off", cold.count, res.ratio)
+                    }
+                }
+            } else {
+                v2Note = ", v2=DIFFERENT"
+            }
+        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
-            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
+            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@%@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", v2Note, ms).utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -74,6 +133,20 @@ enum Qwen4ExpGDNHalfOut {
         source: """
             threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
             qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
+                thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + staged + "\n",
+        ensureRowContiguous: true)
+    private static let kernelV2 = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_staged_v2",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * 64];
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16, true>(
                 w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
                 threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
                 thread_index_in_simdgroup);
@@ -224,7 +297,8 @@ enum Qwen4ExpGDNHalfOut {
             short dst_ld,
             short tgp_size,
             short group_size,
-            short bits>
+            short bits,
+            bool SWIZ = false>
         struct QuantizedBlockLoaderStaged {
           MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
           MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
@@ -272,6 +346,9 @@ enum Qwen4ExpGDNHalfOut {
             for (short i = 0; i < n_words; i++) {
               raw[i] = p[i];
             }
+            if constexpr (SWIZ && BCOLS == 64 && group_size == 128 && (bits == 4 || bits == 6 || bits == 8)) {
+              if ((k & 64) != 0) { return; }
+            }
             const int g = (k + bj * pack_factor) / group_size;
             scale = scales[g];
             bias = biases[g];
@@ -293,10 +370,19 @@ enum Qwen4ExpGDNHalfOut {
               dequantize<T, pack_factor, bits>(
                   b + i * bytes_per_pack, scale, bias, v + i * pack_factor);
             }
-            dst += bi * dst_ld + bj * pack_factor;
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < n_vals; i += 8) {
-              *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+            if constexpr (SWIZ) {
+              const int rb = (bi / 4) * 64 + (bi % 4) * 8;
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < n_vals; i += 8) {
+                const int col = bj * pack_factor + i, pn = col / 16, pc = ((col / 8) & 1) ^ (pn >> 1);
+                *(threadgroup vec<T, 8>*)(dst + pn * 1024 + rb + pc * 32) = *(thread vec<T, 8>*)(v + i);
+              }
+            } else {
+              dst += bi * dst_ld + bj * pack_factor;
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < n_vals; i += 8) {
+                *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+              }
             }
           }
         };
@@ -311,7 +397,8 @@ enum Qwen4ExpGDNHalfOut {
             int BM = 64,
             int BK = 64,
             int BN = 64,
-            int SM = 16>
+            int SM = 16,
+            bool SWIZ = false>
         METAL_FUNC void qmm_t_nax_staged_impl(
             const device uint32_t* w,
             const device T* scales,
@@ -334,7 +421,7 @@ enum Qwen4ExpGDNHalfOut {
           constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
           constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
           constexpr int BK_padded = (BK + 16 / sizeof(T));
-          constexpr int tile_size = BN * BK_padded;
+          constexpr int tile_size = SWIZ ? BN * BK : BN * BK_padded;
 
           using loader_w_t = QuantizedBlockLoaderStaged<
               T,
@@ -343,7 +430,8 @@ enum Qwen4ExpGDNHalfOut {
               BK_padded,
               (BM / SM) * SIMD_SIZE,
               group_size,
-              bits>;
+              bits,
+              SWIZ>;
           using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
 
           const int K_w = K * bytes_per_pack / pack_factor;
@@ -377,6 +465,46 @@ enum Qwen4ExpGDNHalfOut {
 
           NAXTile<float, TM, BN / 16> Dtile;
           Dtile.clear();
+          if constexpr (SWIZ) {
+            loader_w.fetch(0);
+            loader_w.store(Ws);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0, it = 0; k < k_end; k += BK, it++) {
+              const bool more = k + BK < k_end;
+              if (more) loader_w.fetch(k + BK);
+              if (rows > 0) {
+                const threadgroup T* ws = Ws + (it & 1) * tile_size;
+                _Pragma("clang loop unroll_count(2)")
+                for (short s = 0; s < BK / 16; s++) {
+                  frag_t a_s[TM];
+                  STEEL_PRAGMA_UNROLL for (short m = 0; m < TM; m++) {
+                    const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0[m] + k + s * 16);
+                    const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1[m] + k + s * 16);
+                    STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { a_s[m][c] = a0[c]; a_s[m][4 + c] = a1[c]; }
+                  }
+                  const int lo = (int(simd_lid) * 4) ^ ((s >> 1) * 32);
+                  STEEL_PRAGMA_UNROLL for (short j = 0; j < BN / 16; j += 2) {
+                    const threadgroup T* p0 = ws + s * 1024 + j * 256 + lo, *p1 = p0 + 256;
+                    frag_t b0, b1;
+                    STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+                      const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 128);
+                      const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 128);
+                      STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
+                    }
+                    STEEL_PRAGMA_UNROLL for (short m = 0; m < TM; m++) {
+                      BaseNAXFrag::mma(Dtile.frag_at(m, j), Dtile.frag_at(m, j + 1), a_s[m],
+                          metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+                    }
+                  }
+                }
+              }
+              if (more) { loader_w.store(Ws + ((it + 1) & 1) * tile_size); threadgroup_barrier(mem_flags::mem_threadgroup); }
+            }
+            if (rows <= 0) return;
+            y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
+            if (rows == SM) Dtile.store(y, N); else Dtile.store_safe(y, N, short2(BN, rows));
+            return;
+          }
           vec<T, 4> a_cur[BK / 16][TM][2];
           vec<T, 4> a_next[BK / 16][TM][2];
 

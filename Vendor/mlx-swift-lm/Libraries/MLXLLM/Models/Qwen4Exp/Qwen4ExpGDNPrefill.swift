@@ -305,9 +305,14 @@ enum Qwen4ExpGDNPrefill {
     /// states, split against whole, bit for bit, cold and warm states.
     static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
         guard let gdn else { return }
+        preCheckSplit([gdn])
+    }
+
+    static func preCheckSplit(_ layers: [Qwen35GatedDeltaNet]) {
+        guard let gdn = layers.first else { return }
         PromptDelta.reset()
         let start = DispatchTime.now().uptimeNanoseconds
-        Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
+        Qwen4ExpGDNHalfOut.preCheck(gdn.outProj, allLayers: layers.map(\.outProj))
         var lines = [String]()
         let ok = (try? withError { error -> Bool in
             for (i, warm) in [false, true].enumerated() {
@@ -343,13 +348,14 @@ enum Qwen4ExpGDNPrefill {
         }) ?? false
         splitVerified = ok
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        FileHandle.standardError.write(
-            Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
-                + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
-                + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
-                + String(format: "; %.0f ms", ms)
-                + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
-        if ok { PromptDelta.prepare(gdn) }
+        var msg = "[qwen4-gdn-split-rows] load-time check against the whole window: "
+        msg += ok ? "ok; " : "failed, off; "
+        msg += lines.joined(separator: "; ")
+        msg += "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
+        msg += String(format: "; %.0f ms", ms)
+        msg += "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+        if ok { PromptDelta.prepare(layers) }
     }
 
     /// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.
@@ -403,7 +409,7 @@ enum Qwen4ExpGDNPrefillPrework {
         let keyHeads: Int
         let valueHeads: Int
         let channels: Int
-        let sliding: Bool
+        let sliding: Int
     }
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchCache:
@@ -455,7 +461,10 @@ enum Qwen4ExpGDNPrefillPrework {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// Low-GPR (`61 GPR, 0 B spill, 0 B TGP`) `slide4_vec`; kill: `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_V2=0|race|force`.
+    private static let slideV2Mode = Qwen4ExpGDNHalfOut.triMode("DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_V2")
     nonisolated(unsafe) private static var useSliding = false
+    nonisolated(unsafe) private static var useSlidingV2 = false
 
     /// Check all four outputs, including raw conv history, on strided fused
     /// projection views. The timing samples use distinct, evaluated inputs.
@@ -480,8 +489,8 @@ enum Qwen4ExpGDNPrefillPrework {
                 let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
                 try error.check()
                 try checkedEval(args)
-                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false)
-                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true)
+                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 0)
+                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 1)
                 try error.check()
                 guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
                     return false
@@ -492,32 +501,71 @@ enum Qwen4ExpGDNPrefillPrework {
             let faster = try Qwen4ExpKernelChoice.preferAlternative(
                 "GDN sliding prework", outputs: 4
             ) { sliding, i in
-                let result = csOutputs(inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding)
+                let result = csOutputs(inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding ? 1 : 0)
                 try error.check()
                 return result
             }
             try error.check()
             return faster
         }) ?? false
-        launchLock.withLock { useSliding = passed }
+        var wonV2 = false, v2Note = ""
+        if slideV2Mode != "off" {
+            let v2Exact = (try? withError { error -> Bool in
+                let sc = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+                for (i, t) in [512, 512, 68].enumerated() {
+                    let k = MLXRandom.split(key: MLXRandom.key(UInt64(9350 + i)), into: 2)
+                    let f = MLXRandom.normal([1, t, 12_352], key: k[0]).asType(.bfloat16)
+                    let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16) : MLXRandom.normal([1, 3, 8192], key: k[1]).asType(.bfloat16)
+                    let a = [st, f[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, sc]
+                    let r = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 0), g = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 2)
+                    try error.check(); guard r.count == 4, try Qwen4ExpGDNPrefill.sameBits(g, r) else { return false }
+                }
+                return true
+            }) ?? false
+            if v2Exact && slideV2Mode == "force" { wonV2 = true; v2Note = "forced" }
+            else if v2Exact {
+                // 8 distinct evaluated layers (~168 MB >> 48 MB SLC, cutoff=0.985), released on exit.
+                let sc = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+                var cold = [[MLXArray]](); cold.reserveCapacity(8)
+                for li in 0 ..< 8 {
+                    let k = MLXRandom.split(key: MLXRandom.key(UInt64(9400 + li)), into: 2)
+                    let f = MLXRandom.normal([1, 512, 12_352], key: k[0]).asType(.bfloat16)
+                    let st = MLXRandom.normal([1, 3, 8192], key: k[1]).asType(.bfloat16)
+                    let a = [st, f[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, sc]
+                    let _ = try? checkedEval(a); cold.append(a)
+                }
+                let bm = passed ? 1 : 0
+                if let res = try? withError({ err -> (won: Bool, ratio: Double) in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(cold.count * 4)
+                        for a in cold { outs.append(contentsOf: csOutputs(a, keyHeads: 16, valueHeads: 32, probe: alt ? 2 : bm)) }
+                        try err.check(); return outs
+                    }
+                    try err.check(); return r
+                }) { wonV2 = res.won; v2Note = String(format: "%@(8 cold, %.4f)", res.won ? "on" : "off", res.ratio) }
+            } else { v2Note = "DIFFERENT" }
+        }
+        launchLock.withLock { useSliding = passed || wonV2; useSlidingV2 = wonV2 }
+        if !v2Note.isEmpty { FileHandle.standardError.write(Data("[qwen4-gdn-slide4-v2] \(v2Note)\n".utf8)) }
     }
 
     private static func csOutputs(
-        _ args: [MLXArray], keyHeads: Int, valueHeads: Int, probe: Bool? = nil
+        _ args: [MLXArray], keyHeads: Int, valueHeads: Int, probe: Int? = nil
     ) -> [MLXArray] {
         let steps = args[1].dim(1)
         let channels = args[1].dim(2)
         let eligible = keyHeads == 16 && valueHeads == 32 && steps >= 64 && steps.isMultiple(of: 4)
-        guard probe != true || eligible else { return [] }
-        let (launch, sliding) = launchLock.withLock { () -> (MLXFast.MLXFastKernel.Launch, Bool) in
-            let sliding = eligible && (probe ?? useSliding)
+        guard (probe ?? 0) == 0 || eligible else { return [] }
+        let (launch, mode) = launchLock.withLock { () -> (MLXFast.MLXFastKernel.Launch, Int) in
+            let mode = eligible ? (probe ?? (useSlidingV2 ? 2 : (useSliding ? 1 : 0))) : 0
             let key = LaunchKey(
                 steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
-                sliding: sliding)
-            if let cached = launchCache[key] { return (cached, sliding) }
-            let built = (sliding ? slidingKernel : csKernel).prepare(
+                sliding: mode)
+            if let cached = launchCache[key] { return (cached, mode) }
+            let kObj = mode == 2 ? slidingVecLowGPRKernel : (mode == 1 ? slidingKernel : csKernel)
+            let built = kObj.prepare(
                 template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
-                grid: (32, sliding ? steps / 4 : steps, 2 * keyHeads + valueHeads),
+                grid: (32, mode > 0 ? steps / 4 : steps, 2 * keyHeads + valueHeads),
                 threadGroup: (32, 1, 1),
                 outputShapes: [
                     [1, steps, keyHeads, 128], [1, steps, keyHeads, 128],
@@ -525,15 +573,15 @@ enum Qwen4ExpGDNPrefillPrework {
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
             if launchCache.count < 64 { launchCache[key] = built }
-            return (built, sliding)
+            return (built, mode)
         }
         let outputs = launch(args)
         guard outputs.count == 4, outputs.allSatisfy({ $0.dtype == .bfloat16 }),
             outputs[0].shape == [1, steps, keyHeads, 128], outputs[1].shape == outputs[0].shape,
             outputs[2].shape == [1, steps, valueHeads, 128], outputs[3].shape == [1, 3, channels]
         else {
-            guard probe == nil, sliding else { return [] }
-            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false)
+            guard probe == nil, mode > 0 else { return [] }
+            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: 0)
         }
         return outputs
     }
@@ -723,6 +771,59 @@ enum Qwen4ExpGDNPrefillPrework {
             header: csHeader, ensureRowContiguous: false)
     }()
 
+    /// Low-GPR (`61 GPR, 0 B spill, 0 B TGP`, 3x smaller code) row-streamed `slide4_vec`; 0-ULP exact.
+    private static let slidingVecLowGPRKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_slide4_vec_lg",
+        inputNames: ["st", "xin", "w", "qs"],
+        outputNames: ["qn", "kn", "vn", "cs"],
+        source: """
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup, t0 = 4 * threadgroup_position_in_grid.y, head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]), C = uint(2 * HK + HV) * D, c0 = head * D + lane * 4;
+            const bool fast = (t0 != 0 && xin_strides[2] == 1 && w_strides[1] == 1 && (xin_strides[1] & 3) == 0 && (w_strides[0] & 3) == 0);
+            const int64_t xs1 = xin_strides[1], ws0 = w_strides[0];
+            if (t0 + 4 == S) {
+              #pragma clang loop unroll(disable)
+              for (int j = 0; j < 3; ++j) {
+                if (fast) { *(device vec<T, 4>*)(cs + size_t(j) * C + c0) = *(const device vec<T, 4>*)(xin + (t0 + uint(j) + 1) * xs1 + c0); }
+                else for (int i = 0; i < 4; ++i) {
+                  const uint c = c0 + uint(i), r = t0 + uint(j) + 4;
+                  cs[size_t(j) * C + c] = r < 3 ? st[r * st_strides[1] + c * st_strides[2]] : xin[(r - 3) * xs1 + c * xin_strides[2]];
+                }
+              }
+            }
+            const T scale = qs[0];
+            #pragma clang loop unroll(disable)
+            for (int u = 0; u < 4; ++u) {
+              T x[4];
+              #pragma clang loop unroll(disable)
+              for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i); float acc = 0.0f;
+                if (fast) {
+                  const vec<T, 4> tv = *(const device vec<T, 4>*)(w + c * ws0);
+                  const device T* xp = xin + (t0 + uint(u) - 3) * xs1 + c;
+                  acc += static_cast<float>(xp[0]) * tv[0]; acc += static_cast<float>(xp[xs1]) * tv[1];
+                  acc += static_cast<float>(xp[2 * xs1]) * tv[2]; acc += static_cast<float>(xp[3 * xs1]) * tv[3];
+                } else for (int j = 0; j < 4; ++j) {
+                  const uint r = t0 + uint(u + j);
+                  const T rv = r < 3 ? st[r * st_strides[1] + c * st_strides[2]] : xin[(r - 3) * xs1 + c * xin_strides[2]];
+                  acc += static_cast<float>(rv) * w[c * ws0 + j * w_strides[1]];
+                }
+                const T conv = static_cast<T>(acc); x[i] = conv * Qwen4PreworkSigmoid()(conv);
+              }
+              const size_t row = size_t(t0 + uint(u));
+              if (head >= uint(2 * HK)) { *(device vec<T, 4>*)(vn + (row * HV + (head - 2 * HK)) * D + lane * 4) = vec<T, 4>(x[0], x[1], x[2], x[3]); continue; }
+              T total = static_cast<T>(0);
+              for (int i = 0; i < 4; i++) { const T sq = x[i] * x[i]; total = sq + total; }
+              total = static_cast<T>(simd_sum(static_cast<float>(total))); total = static_cast<T>(0) + total;
+              const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(total + static_cast<T>(1e-6f))));
+              const bool is_q = head < uint(HK); vec<T, 4> out;
+              for (int i = 0; i < 4; i++) { T y = x[i] * inv; if (is_q) y = y * scale; out[i] = y; }
+              *(device vec<T, 4>*)((is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4) = out;
+            }
+            """,
+        header: csHeader, ensureRowContiguous: false)
+
     private static let csHeader = """
         struct Qwen4PreworkSigmoid {
           template <typename U>
@@ -859,9 +960,14 @@ private struct PromptDelta {
     let q, k, v, a, b, state: MLXArray
 
     private typealias Launch = MLXFast.MLXFastKernel.Launch
+    private enum Winner {
+        case xor(Launch)
+        case xorFGates(Launch)
+        case pair2FGates
+    }
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
+    nonisolated(unsafe) private static var prepared: (Device, [Int: Winner])?
 
     static func reset() {
         lock.withLock { prepared = nil }
@@ -891,13 +997,31 @@ private struct PromptDelta {
         return launch([q, k, v, gates.g, gates.beta, state])
     }
 
+    private func runWinner(_ layer: Qwen35GatedDeltaNet, _ winner: Winner) -> [MLXArray] {
+        switch winner {
+        case .xor(let launch):
+            return run(layer, launch)
+        case .xorFGates(let launch):
+            guard layer.aLog.dtype == .bfloat16, layer.dtBias.dtype == .bfloat16,
+                layer.aLog.shape == [32], layer.dtBias.shape == [32]
+            else { return [] }
+            return launch([
+                contiguous(q), contiguous(k), contiguous(v), a, b,
+                contiguous(layer.aLog), contiguous(layer.dtBias), contiguous(state),
+            ])
+        case .pair2FGates:
+            return Qwen4ExpGDNPrefillSeq.pair2FGates(
+                q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias, state: state)
+        }
+    }
+
     func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
         let t = q.dim(1)
         if Self.enabled, t == 256 || t == 512,
             let (device, winners) = Self.lock.withLock({ Self.prepared }),
-            let launch = winners[t], device == Device.defaultDevice(), matches(t)
+            let winner = winners[t], device == Device.defaultDevice(), matches(t)
         {
-            let out = run(layer, launch)
+            let out = runWinner(layer, winner)
             if out.count == 2 { return (out[0], out[1]) }
         }
         return incumbent(layer)
@@ -905,7 +1029,8 @@ private struct PromptDelta {
 
     // Run after the ordinary split/whole parity check, never while building
     // a request. Each token length must qualify on its own device.
-    static func prepare(_ layer: Qwen35GatedDeltaNet) {
+    static func prepare(_ layers: [Qwen35GatedDeltaNet]) {
+        guard let layer = layers.first else { return }
         let device = Device.defaultDevice()
         guard enabled, device.deviceType == .gpu, Qwen4ExpGDNPrefill.isEnabled,
             Qwen4ExpGDNPrefillSeq.enabledInProcess, Qwen4ExpFusions.isEnabled,
@@ -916,11 +1041,13 @@ private struct PromptDelta {
             layer.hiddenSize == 2048
         else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
-        var winners = [Int: Launch]()
+        var winners = [Int: Winner]()
+        let fgMode = Qwen4ExpGDNPrefillSeq.fgatesMode
         for t in [256, 512] {
             guard let probes = try? withError({ error in
                 try samples(layer, t, error)
             }), probes.count == 3 else { continue }
+            var xorLaunch: Launch?
             var prior = "incumbent"
             for lanes in [8, 16] {
                 do {
@@ -949,7 +1076,7 @@ private struct PromptDelta {
                         ) { alternative, i in
                             let w = probes[i].input
                             let result: [MLXArray]
-                            if let selected = alternative ? launch : winners[t] {
+                            if let selected = alternative ? launch : xorLaunch {
                                 result = w.run(layer, selected)
                             } else {
                                 let ref = w.incumbent(layer)
@@ -962,7 +1089,8 @@ private struct PromptDelta {
                         return faster ? launch : nil
                     }
                     if let winner {
-                        winners[t] = winner
+                        xorLaunch = winner
+                        winners[t] = .xor(winner)
                         prior = "\(lanes)"
                     }
                 } catch {
@@ -970,8 +1098,140 @@ private struct PromptDelta {
                     FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
                 }
             }
+            // Race <=56-GPR fused-gates variants (xor8, xor16, pair2) against incumbent (+ gdnGates)
+            // across cold multi-layer probes (80 MB @ T=256, 96 MB @ T=512 >> 48 MB M5 Max SLC).
+            guard fgMode != "off", layer.aLog.dtype == .bfloat16, layer.dtBias.dtype == .bfloat16 else { continue }
+            var cands = [(name: String, winner: Winner)]()
+            if fgMode == "race" || fgMode == "xor8" {
+                let l8 = fgatesKernel.prepare(
+                    template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", 8)],
+                    grid: (32, 32, 32), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+                cands.append(("xor8_fg", .xorFGates(l8)))
+            }
+            if fgMode == "race" || fgMode == "xor16" {
+                let l16 = fgatesKernel.prepare(
+                    template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", 16)],
+                    grid: (32, 64, 32), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+                cands.append(("xor16_fg", .xorFGates(l16)))
+            }
+            if fgMode == "race" || fgMode == "pair2" {
+                _ = Qwen4ExpGDNPrefillSeq.pair2FGatesLaunch(tokens: t)
+                cands.append(("pair2_fg", .pair2FGates))
+            }
+            var checkProbes = [(layer: Qwen35GatedDeltaNet, probe: Probe)]()
+            for probe in probes { checkProbes.append((layer, probe)) }
+            if layers.count > 1, let lastLayer = layers.last,
+                let extra = try? withError({ err in try singleSample(lastLayer, t, seedBase: 29500 + t, err) })
+            {
+                checkProbes.append((lastLayer, extra))
+            }
+            let forced = fgMode == "xor8" || fgMode == "xor16" || fgMode == "pair2"
+            var coldProbes = [(layer: Qwen35GatedDeltaNet, input: PromptDelta)]()
+            if !forced {
+                let targetCold = t == 256 ? 8 : 6
+                for cp in checkProbes { coldProbes.append((cp.layer, cp.probe.input)) }
+                let extraNeed = max(0, targetCold - coldProbes.count)
+                for e in 0 ..< extraNeed {
+                    let lIdx = layers.isEmpty ? 0 : ((e + 1) * max(1, layers.count / max(1, targetCold))) % layers.count
+                    let lyr = layers[lIdx]
+                    guard lyr.aLog.dtype == .bfloat16, lyr.dtBias.dtype == .bfloat16 else { continue }
+                    if let cw = try? withError({ err in try coldWindow(t, seed: UInt64(29700 + t * 10 + e * 7), err) })
+                    {
+                        coldProbes.append((lyr, cw))
+                    }
+                }
+            }
+            var notes = [String]()
+            var winName = winners[t] != nil ? "xor(\(prior))" : "incumbent"
+            for cand in cands {
+                let exact = (try? withError { err -> Bool in
+                    for cp in checkProbes {
+                        let got = cp.probe.input.runWinner(cp.layer, cand.winner)
+                        try err.check()
+                        guard got.count == 2 else { return false }
+                        try checkedEval(got)
+                        guard try Qwen4ExpGDNPrefill.sameBits(got, cp.probe.reference) else { return false }
+                    }
+                    return true
+                }) ?? false
+                guard exact else { notes.append("\(cand.name)=bad"); continue }
+                if forced {
+                    winners[t] = cand.winner; winName = cand.name; notes.append("\(cand.name)=forced"); break
+                }
+                guard !coldProbes.isEmpty else { continue }
+                let curBest = winners[t]
+                let res = try? withError { err -> (won: Bool, ratio: Double) in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(coldProbes.count * 2)
+                        for cp in coldProbes {
+                            if alt {
+                                outs.append(contentsOf: cp.input.runWinner(cp.layer, cand.winner))
+                            } else if let curBest {
+                                outs.append(contentsOf: cp.input.runWinner(cp.layer, curBest))
+                            } else {
+                                let ref = cp.input.incumbent(cp.layer)
+                                outs.append(ref.0); outs.append(ref.1)
+                            }
+                        }
+                        try err.check()
+                        return outs
+                    }
+                    try err.check()
+                    return r
+                }
+                if let res {
+                    notes.append(String(format: "%@=%.4f", cand.name, res.ratio))
+                    if res.won { winners[t] = cand.winner; winName = cand.name }
+                }
+            }
+            if !notes.isEmpty {
+                var line = "[qwen4-gdn-fgates] T=\(t): winner=\(winName)"
+                line += " [cold=\(coldProbes.count) \(notes.joined(separator: ", "))]\n"
+                FileHandle.standardError.write(Data(line.utf8))
+            }
         }
         lock.withLock { prepared = (device, winners) }
+    }
+
+    private static func singleSample(
+        _ layer: Qwen35GatedDeltaNet, _ t: Int, seedBase: Int, _ error: ErrorBox
+    ) throws -> Probe? {
+        guard layer.aLog.dtype == .bfloat16, layer.dtBias.dtype == .bfloat16 else { return nil }
+        let seed = UInt64(seedBase)
+        let x = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed)) * 0.5).asType(.bfloat16)
+        let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(seed + 1)) * 0.5).asType(.bfloat16)
+        let state = MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1
+        let p = layer.projectInputs(x, B: 1, S: t)
+        guard let z = Qwen4ExpGDNPrefillPrework.applyWithConvState(
+            convState: conv, qkv: p.qkv, weight: layer.conv1d.weight,
+            bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32, keyDim: 128, valueDim: 128)
+        else { return nil }
+        let w = PromptDelta(q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state)
+        try error.check()
+        guard w.matches(t) else { return nil }
+        try checkedEval(w.q, w.k, w.v, w.a, w.b, w.state)
+        let ref = w.incumbent(layer)
+        try error.check()
+        try checkedEval(ref.0, ref.1)
+        return (w, [ref.0, ref.1])
+    }
+
+    private static func coldWindow(_ t: Int, seed: UInt64, _ error: ErrorBox) throws -> PromptDelta? {
+        let key = MLXRandom.split(key: MLXRandom.key(seed), into: 5)
+        let rawQ = MLXRandom.normal([1, t, 16, 128], key: key[0])
+        let rawK = MLXRandom.normal([1, t, 16, 128], key: key[1])
+        let q = (rawQ * rsqrt((rawQ * rawQ).sum(axis: -1, keepDims: true)) * pow(Float(128), -0.5)).asType(.bfloat16)
+        let k = (rawK * rsqrt((rawK * rawK).sum(axis: -1, keepDims: true))).asType(.bfloat16)
+        let v = MLXRandom.normal([1, t, 32, 128], key: key[2]).asType(.bfloat16)
+        let ab = (MLXRandom.normal([1, t, 64], key: key[3]) * 0.7).asType(.bfloat16)
+        let state = MLXRandom.normal([1, 32, 128, 128], key: key[4]) * 0.1
+        let w = PromptDelta(q: q, k: k, v: v, a: ab[0..., 0..., 0 ..< 32], b: ab[0..., 0..., 32 ..< 64], state: state)
+        try error.check()
+        guard w.matches(t) else { return nil }
+        try checkedEval(w.q, w.k, w.v, ab, w.state)
+        return w
     }
 
     private typealias Probe = (input: PromptDelta, reference: [MLXArray])
@@ -1021,6 +1281,99 @@ private struct PromptDelta {
         outputNames: ["y", "state_out"], source: source,
         header: "#include <metal_stdlib>\nusing namespace metal;\n",
         ensureRowContiguous: true, mathMode: .safe)
+
+    /// 56-GPR (L=8) / 39-GPR (L=16) 0-spill fused-gates XOR recurrence (strided `a`/`b`, 2x SIMD occupancy).
+    private static let fgatesKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_fgates",
+        inputNames: ["q", "k", "v", "a", "b", "a_log", "dt_bias", "state_in"],
+        outputNames: ["y", "state_out"], source: fgatesSource,
+        header: Qwen4ExpGDNPrefillSeq.fgatesHeader, ensureRowContiguous: false, mathMode: .safe)
+
+    private static let fgatesSource = """
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
+        static_assert(LANES == 8 || LANES == 16, "row geometry");
+        constexpr int chains = 32 / LANES;
+        const uint lane = thread_index_in_simdgroup;
+        const uint hv = thread_position_in_grid.z;
+        const uint dv = thread_position_in_grid.y * uint(chains) + lane / uint(LANES);
+        const uint d = (lane % uint(LANES)) * uint(4 * chains);
+        const uint row = hv * 128u + dv;
+        const uint base = row * 128u + d;
+        const uint qk = (hv / 2u) * 128u + d;
+        const int64_t a_s1 = a_strides[1], b_s1 = b_strides[1];
+        const device T* ap = a + int64_t(hv) * a_strides[2];
+        const device T* bp = b + int64_t(hv) * b_strides[2];
+        const float decay = -metal::precise::exp(float(a_log[hv]));
+        const T dtb_h = dt_bias[hv];
+        float4 s[chains];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < chains; ++c) {
+            for (int j = 0; j < 4; ++j) s[c][j] = state_in[base + uint(c) * 4u + uint(j)];
+        }
+        float pending = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (uint t = 0; t < uint(STEPS); ++t) {
+            const uint off = t * 2048u + qk;
+            const T sp = q4_gdn_logaddexp(ap[int64_t(t) * a_s1] + dtb_h, T(0));
+            const float gt = metal::precise::exp(decay * float(sp));
+            const float bt = float(q4_gdn_sigmoid(bp[int64_t(t) * b_s1]));
+            const float vt = float(v[t * 4096u + row]);
+            const device packed_ushort4* kp = (const device packed_ushort4*)(k + off);
+            vec<T, 4> key[chains];
+            float sums[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < chains; ++c) {
+                key[c] = as_type<vec<T, 4>>(ushort4(kp[c]));
+                {
+                    #pragma clang fp reassociate(off)
+                    #pragma clang fp contract(off)
+                    float sum = 0.0f, correction = 0.0f;
+                    for (int j = 0; j < 4; ++j) {
+                        s[c][j] = s[c][j] * gt;
+                        const float product = s[c][j] * float(key[c][j]);
+                        const float corrected = product - correction;
+                        const float next = sum + corrected;
+                        correction = (next - sum) - corrected;
+                        sum = next;
+                    }
+                    sums[c] = sum;
+                }
+            }
+            float mem = sums[0] + sums[1];
+            if constexpr (LANES == 8) mem += sums[2] + sums[3];
+            #pragma clang loop unroll(full)
+            for (ushort mask = 1; mask < ushort(LANES); mask *= 2) {
+                mem += simd_shuffle_xor(mem, mask);
+                pending += simd_shuffle_xor(pending, mask);
+            }
+            const float delta = (vt - mem) * bt;
+            if (t != 0 && lane % uint(LANES) == 0) y[(t - 1) * 4096u + row] = T(pending);
+            const device packed_ushort4* qp = (const device packed_ushort4*)(q + off);
+            float out[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < chains; ++c) {
+                const vec<T, 4> qc = as_type<vec<T, 4>>(ushort4(qp[c]));
+                float sum = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    s[c][j] = s[c][j] + float(key[c][j]) * delta;
+                    sum += s[c][j] * float(qc[j]);
+                }
+                out[c] = sum;
+            }
+            pending = out[0] + out[1];
+            if constexpr (LANES == 8) pending += out[2] + out[3];
+        }
+        pending += simd_shuffle_xor(pending, 1);
+        pending += simd_shuffle_xor(pending, 2);
+        pending += simd_shuffle_xor(pending, 4);
+        if constexpr (LANES == 16) pending += simd_shuffle_xor(pending, 8);
+        if (lane % uint(LANES) == 0) y[(STEPS - 1) * 4096u + row] = T(pending);
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < chains; ++c) {
+            for (int j = 0; j < 4; ++j) state_out[base + uint(c) * 4u + uint(j)] = s[c][j];
+        }
+        """
 
     // Two or four contiguous four-element Kahan chains per lane.
     // Carry only the prior local output dot. Its shuffle levels can issue

@@ -946,6 +946,34 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return finishAttentionCall(output)
     }
 
+    /// Commit a B1 full-attention prompt chunk (`history + L <= 512`) and run fused NAX attention + gate (`[1, L, 4096]`).
+    public func qwen4AttendDensePrefillGated(queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float) -> MLXArray? {
+        guard pagedRows.count == 1, kind.qwen4IndexerCompressRatio != nil, kind.attention == .full, !kind.isBidirectional,
+            kind.headDim == 256, kind.valueHeadDim == 256, kind.sharesKVWithLayer == nil, attentionSoftcap == nil,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            pool.groupKey(forLayer: layerIndex).quantization == nil, queries.dim(2) >= 128,
+            queries.dim(2) == keys.dim(2), !pagedRows[0].isReleased, pagedRows[0].windowSize == nil,
+            pagedRows[0].frozenHighWater <= pagedRows[0].absoluteOffset,
+            CBv2Qwen4CausalSoftmax.canAttendPrefillGated(queries: queries, keys: keys, values: values, gate: gate,
+                historyCount: pagedRows[0].absoluteOffset - pagedRows[0].baseOffset, blockSize: CBv2AttentionV1.queryBlockSize),
+            pool.writeValidation.validate(keys: keys, values: values, expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+        else { return nil }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard pool.writeValidation.validateShape(keys: keys, values: values, group: pool.groupKey(forLayer: layerIndex),
+                rank: 4, batch: 1, tokens: queries.dim(2), layerIndex: layerIndex),
+            validateGatheredCall(queries: queries, rows: pagedRows, writing: true, sinks: nil),
+            beginAttentionWork(queries: queries, rows: pagedRows)
+        else { return nil }
+        let kv = prefillKVWritingChunk(row: pagedRows[0], chunkKeys: keys, chunkValues: values, dtype: queries.dtype)
+        let fused = CBv2Qwen4CausalSoftmax.attendPrefillGated(queries: queries, keys: cast(kv.keys, to: queries.dtype),
+            values: cast(kv.values, to: queries.dtype), gate: gate, scale: scale, blockSize: CBv2AttentionV1.queryBlockSize)
+            ?? (prefillAttend(queries: queries, kv: kv, scale: scale, sinks: nil).transposed(0, 2, 1, 3) * sigmoid(gate)).reshaped(1, queries.dim(2), -1)
+        retainedPrefillKV = []
+        advancePositionOffsets(by: queries.dim(2))
+        return finishAttentionCall(fused)
+    }
+
     /// Write K/V without leftover dense SDPA so gathered QSA can attend the
     /// selected blocks only. B1 full-attention rows only.
     public func updateKVAndAdvanceOffsets(

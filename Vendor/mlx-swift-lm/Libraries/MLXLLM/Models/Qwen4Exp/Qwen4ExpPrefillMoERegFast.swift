@@ -47,25 +47,21 @@ enum Qwen4ExpPrefillMoERegFast {
     }
 
     private enum SplitEarlyMode { case off, race, force }
-
-    /// 96-GPR 0-spill split-fetch (`2x packed_uint4` + 1-shuffle `sb` + `GX=64`) candidate
-    /// cold-raced head-to-head against `07fdeb5`'s `wideEarly` (`126 GPR`, `48 B` spill).
-    /// Kill: `DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY=0|race|force`.
-    private static let splitEarlyMode: SplitEarlyMode = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "force" { return .force }
-        if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
-        return .race
-    }()
+    private static func parseMode(_ key: String) -> SplitEarlyMode {
+        let r = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if r == "force" { return .force }
+        return ["0", "false", "off", "no"].contains(r ?? "") ? .off : .race
+    }
+    private static let splitEarlyMode = parseMode("DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY")
+    private static let sb20Mode = parseMode("DARKBLOOM_QWEN4_PFMOE_SB20")
     nonisolated(unsafe) private static var splitEarlyServed: (up: Bool, down: Bool) = (false, false)
+    nonisolated(unsafe) private static var sb20Served: (up: Bool, down: Bool) = (false, false)
+    static var sb20Active: (up: Bool, down: Bool) { sb20Served }
+    static func clearSB20(up: Bool, down: Bool) { if up { sb20Served.up = false }; if down { sb20Served.down = false } }
 
     static func disable(_ reason: String) {
-        verified = false
-        packedVerified = false
-        splitEarlyServed = (false, false)
-        Qwen4ExpPrefillMoEAhead.disable()
-        log("off: \(reason)")
+        verified = false; packedVerified = false; splitEarlyServed = (false, false); coalescedServed = (false, false); sb20Served = (false, false)
+        Qwen4ExpPrefillMoEAhead.disable(); log("off: \(reason)")
     }
 
     /// Whether a window of `tokens` tokens takes the fast kernel.
@@ -92,6 +88,12 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Coalesced 128-bit `uint4` weight loads in `AffineTileLoader::fetch`.
     /// Kill: `DARKBLOOM_QWEN4_PFMOE_REGFAST_VEC=0`.
     private static let vecLoad = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PFMOE_REGFAST_VEC")
+    /// Coalesced weight batches through an 8 KiB threadgroup stage (see `makeKernel`), for the
+    /// `wideEarly` register kernel: bit-checked at load on every probe route, then cold-raced
+    /// head-to-head against the served kernel before the look-ahead race.
+    /// `DARKBLOOM_QWEN4_PFMOE_COALESCED=0|race|force` (default race; force skips the race only).
+    private static let coalescedMode = parseMode("DARKBLOOM_QWEN4_PFMOE_COALESCED")
+    nonisolated(unsafe) private static var coalescedServed: (up: Bool, down: Bool) = (false, false)
 
     private static let kernel = makeKernel(earlyX: false)
     private static let packedKernel =
@@ -102,102 +104,72 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Both halves of a step's activations are
     /// loaded before its weights are unpacked. nil: use `kernel`.
     private static let earlyKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
-    /// Zero-spill `splitEarly` kernel (`96 GPR`, `0 B` spill, `0 B` TGP vs `126 GPR` / `48 B` spill
-    /// in `earlyKernel`): single-shuffle packed `(scale, bias)` uint, split-fetch `2x packed_uint4`,
-    /// per-`s4` early activation loads for BOTH `gate+up` and `down`, launched at `GX = 64`.
-    private static let splitEarlyKernel = splitRows && earlyX ? makeSplitEarlyKernel() : nil
+    /// Zero-spill `splitEarly` kernel (`96 GPR`, `0 B` spill, `0 B` TGP) and its 20B interleaved
+    /// `sb20` twin (`94 GPR`, `0 B` spill, `-37.5%` factor DRAM), both launched at `GX = 64`.
+    private static let splitEarlyKernel = splitRows && earlyX ? makeSplitEarlyKernel(sb20: false) : nil
+    private static let splitEarlySB20Kernel =
+        splitRows && earlyX && sb20Mode != .off ? makeSplitEarlyKernel(sb20: true) : nil
+    private static let coalescedKernel =
+        splitRows && earlyX && wideEarly && coalescedMode != .off
+        ? makeKernel(earlyX: true, coalesced: true) : nil
 
-    private static func makeSplitEarlyKernel() -> MLXFast.MLXFastKernel? {
-        var header = Qwen4ExpPrefillMoENax.tileHeader(
-            "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
-        let loaderEdits = [
-            ("  uint32_t raw[kWords];\n  float s;\n  float b;", "  uint4 r0, r1;\n  uint sb;"),
-            (
-                """
-                    const device uint32_t* p = src + kb * (kBK / 8);
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) {
-                      raw[i] = p[i];
-                    }
-                    const int g = (kb * kBK + col) / kGS;
-                    s = float(scales[g]);
-                    b = float(biases[g]);
-                """,
-                """
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]); r1 = uint4(p4[1]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                """
-            ),
-        ]
-        for (old, new) in loaderEdits {
-            guard header.components(separatedBy: old).count == 2 else {
-                log("splitEarly: loader pattern not found once: off")
-                return nil
-            }
-            header = header.replacingOccurrences(of: old, with: new)
+    private static func makeSplitEarlyKernel(sb20: Bool) -> MLXFast.MLXFastKernel? {
+        var h = Qwen4ExpPrefillMoENax.tileHeader("qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
+        if sb20 {
+            let ns = "namespace qwen4_gqmm {"
+            guard h.components(separatedBy: ns).count == 2 else { return nil }
+            h = h.replacingOccurrences(of: ns, with: Qwen4ExpSB20Interleaved.decodeHeader + ns)
         }
-        let storeAnchor = "  METAL_FUNC void store(threadgroup T* Ws) const thread {"
-        let storeEnd = "};\n"
-        guard let s0 = header.range(of: storeAnchor),
-            let s1 = header.range(of: storeEnd, range: s0.upperBound ..< header.endIndex)
-        else {
-            log("splitEarly: store range not found: off")
-            return nil
-        }
-        header.replaceSubrange(
-            s0.lowerBound ..< s1.lowerBound,
-            with: """
-                  METAL_FUNC void fetch_lo(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                  }
-                  METAL_FUNC void fetch_hi(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r1 = uint4(p4[1]);
-                  }
-
-                """)
-        let kStepAnchor = "  auto k_step = [&](const threadgroup T* wb, const int kb) {"
-        let loopAnchor = "  #if QWEN4_PFMOE_REGISTERS\n  for (int kb = 0; kb < K_it; kb++) {"
-        guard let k0 = header.range(of: kStepAnchor), let k1 = header.range(of: loopAnchor),
-            k0.lowerBound < k1.lowerBound
-        else {
-            log("splitEarly: k_step range not found: off")
-            return nil
-        }
-        header.replaceSubrange(k0.lowerBound ..< k1.lowerBound, with: splitEarlyKStep)
-        let oldLoop = "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);\n  }"
-        let newLoop = """
-          loader.fetch(0);
-          if (m_frags <= 1) {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, 1>{});
-          } else {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, kTM>{});
-          }
-        """
-        guard header.components(separatedBy: oldLoop).count == 2 else {
-            log("splitEarly: loop pattern not found once: off")
-            return nil
-        }
-        header = header.replacingOccurrences(of: oldLoop, with: newLoop)
+        let oldF = "    const device uint32_t* p = src + kb * (kBK / 8);\n    STEEL_PRAGMA_UNROLL\n    for (short i = 0; i < kWords; i++) {\n      raw[i] = p[i];\n    }\n    const int g = (kb * kBK + col) / kGS;\n    s = float(scales[g]);\n    b = float(biases[g]);"
+        let vecF = "    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));\n    r0 = uint4(p4[0]); r1 = uint4(p4[1]);"
+        let sbA = "\n    const int g = (kb * kBK + col) / kGS;\n    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));"
+        let eds: [(String, String)] = sb20 ? [
+            ("  const device T* scales;\n  const device T* biases;\n  const short row;\n  const short col;\n  uint32_t raw[kWords];\n  float s;\n  float b;", "  const device uint32_t* pkts;\n  const short row;\n  const short col;\n  uint4 r0, r1;"),
+            ("      const device T* scales_,\n      const device T* biases_,", "      const device uint32_t* pkts_,\n      const device uint32_t* meta_,"),
+            ("    scales = scales_ + wr * size_t(K / kGS);\n    biases = biases_ + wr * size_t(K / kGS);", "    (void)meta_; pkts = pkts_ + wr * size_t((K / kGS) / 8) * 5u;"),
+            (oldF, vecF),
+            ("    const device T* scales,\n    const device T* biases,", "    const device uint32_t* scales,\n    const device uint32_t* biases,"),
+        ] : [("  uint32_t raw[kWords];\n  float s;\n  float b;", "  uint4 r0, r1;\n  uint sb;"), (oldF, vecF + sbA)]
+        for (o, n) in eds { guard h.components(separatedBy: o).count == 2 else { return nil }; h = h.replacingOccurrences(of: o, with: n) }
+        guard let s0 = h.range(of: "  METAL_FUNC void store(threadgroup T* Ws) const thread {"),
+            let s1 = h.range(of: "};\n", range: s0.upperBound ..< h.endIndex) else { return nil }
+        var fm = "  METAL_FUNC void fetch_lo(const int kb) thread {\n    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));\n    r0 = uint4(p4[0]);"
+        if !sb20 { fm += sbA }
+        fm += "\n  }\n  METAL_FUNC void fetch_hi(const int kb) thread {\n    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));\n    r1 = uint4(p4[1]);\n  }\n"
+        h.replaceSubrange(s0.lowerBound ..< s1.lowerBound, with: fm)
+        guard let k0 = h.range(of: "  auto k_step = [&](const threadgroup T* wb, const int kb) {"),
+            let k1 = h.range(of: "  #if QWEN4_PFMOE_REGISTERS\n  for (int kb = 0; kb < K_it; kb++) {"), k0.lowerBound < k1.lowerBound else { return nil }
+        h.replaceSubrange(k0.lowerBound ..< k1.lowerBound, with: (sb20 ? sb20KStepHead : bf16KStepHead) + splitEarlyKStepTail)
+        let oldL = "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);\n  }"
+        guard h.components(separatedBy: oldL).count == 2 else { return nil }
+        h = h.replacingOccurrences(of: oldL, with: "  loader.fetch(0);\n  if (m_frags <= 1) {\n    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++) k_step(Ws, kb, metal::integral_constant<short, 1>{});\n  } else {\n    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++) k_step(Ws, kb, metal::integral_constant<short, kTM>{});\n  }")
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_split_early",
-            source: Qwen4ExpPrefillMoENax.source, header: header)
+            name: sb20 ? "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_split_early_sb20" : "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_split_early",
+            source: Qwen4ExpPrefillMoENax.source, header: h)
     }
 
-    private static let splitEarlyKStep = #"""
+    private static let bf16KStepHead = """
   auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
     constexpr short kF = decltype(frags)::value;
     uint4 sh_sb;
-    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-      sh_sb[r] = simd_shuffle(loader.sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
-    }
+    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) sh_sb[r] = simd_shuffle(loader.sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
+
+"""
+
+    private static let sb20KStepHead = """
+  const uint sb20_lut = biases[lane];
+  auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
+    constexpr short kF = decltype(frags)::value;
+    const device uint32_t* pp = loader.pkts + size_t(kb >> 3) * 5u;
+    const uint g8 = uint(kb & 7), pw = pp[g8 >> 1], nw = pp[4];
+    const uint2 sbv = sb20i_bits((g8 & 1u) ? (pw >> 16u) : (pw & 0xFFFFu), (nw >> (4u * g8)) & 15u, sb20_lut, biases);
+    const uint cur_sb = sbv.x | (sbv.y << 16u);
+    uint4 sh_sb;
+    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) sh_sb[r] = simd_shuffle(cur_sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
+
+"""
+
+    private static let splitEarlyKStepTail = #"""
     STEEL_PRAGMA_NO_UNROLL
     for (short s4 = 0; s4 < 4; s4++) {
       const int k = kb * kBK + int(s4) * 16;
@@ -235,7 +207,9 @@ enum Qwen4ExpPrefillMoERegFast {
 """#
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
-    private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
+    private static func makeKernel(
+        earlyX: Bool, packed: Bool = false, coalesced: Bool = false
+    ) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
         var edits = [
@@ -328,6 +302,104 @@ enum Qwen4ExpPrefillMoERegFast {
                 header = header.replacingOccurrences(of: scalarFetch, with: vecFetch)
             } else {
                 log("vecLoad: fetch pattern not found once: kept scalar")
+            }
+        }
+        // Optional coalesced weight batches (`coalescedKernel`):
+        // every four K steps a SIMD group reads its 32 weight rows as 128 contiguous bytes
+        // per row (four lanes a row) into an 8 KiB threadgroup stage, and each lane's
+        // fetch then takes its own row's 32 bytes for the step from the stage. The words
+        // reaching the unpack, the transposition and the MMA chain are the same words, so
+        // the output is the same; the load-time and first-use checks compare it as before.
+        // Needs the vector fetch above; a text mismatch builds no coalesced kernel (nil).
+        var stagedSource: String? = nil
+        if coalesced && !packed {
+            let coalescedEdits = [
+                (
+                    """
+                        if constexpr (kWords == 8) {
+                          const device uint4* p4 = (const device uint4*)(src + kb * (kBK / 8));
+                          const uint4 r0 = p4[0];
+                          const uint4 r1 = p4[1];
+                    """,
+                    """
+                        if constexpr (kWords == 8) {
+                          if ((kb & 3) == 0) {
+                            // Coalesced batch: this SIMD group's 32 rows x 4 steps; lanes 4r..4r+3 read row r's 4 steps.
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                            const short base = short(row & ~31);
+                            STEEL_PRAGMA_UNROLL
+                            for (short j = 0; j < 4; j++) {
+                              const short rl = short(j * 8 + (ln >> 2));
+                              const short piece = short(ln & 3);
+                              const device uint4* q4 = (const device uint4*)(rowsrc(short(base + rl)) + (kb + piece) * (kBK / 8));
+                              stg[(rl * 4 + piece) * 2] = q4[0];
+                              stg[(rl * 4 + piece) * 2 + 1] = q4[1];
+                            }
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+                          }
+                          const short me = short(row & 31);
+                          const uint4 r0 = stg[(me * 4 + (kb & 3)) * 2];
+                          const uint4 r1 = stg[(me * 4 + (kb & 3)) * 2 + 1];
+                    """
+                ),
+                (
+                    """
+                      uint32_t raw[kWords];
+                    """,
+                    """
+                      uint32_t raw[kWords];
+                      threadgroup uint4* stg;
+                      ushort ln;
+                      const device uint32_t* wb0;
+                      int nN;
+                      int kK;
+                      int cbk;
+                      uint ex;
+                      METAL_FUNC const device uint32_t* rowsrc(const short rr) const thread {
+                        int r2;
+                        if constexpr (EPI) {
+                          const int blk = rr / 16;
+                          r2 = (blk & 1) * (nN / 2) + cbk * (kBN / 2) + (blk >> 1) * 16 + (rr & 15);
+                        } else {
+                          r2 = cbk * kBN + rr;
+                        }
+                        return wb0 + (size_t(ex) * size_t(nN) + size_t(r2)) * size_t(kK / 8);
+                      }
+                    """
+                ),
+                (
+                    """
+                        const size_t wr = size_t(expert) * size_t(N) + size_t(r);
+                    """,
+                    """
+                        wb0 = w; nN = N; kK = K; cbk = col_block; ex = expert;
+                        const size_t wr = size_t(expert) * size_t(N) + size_t(r);
+                    """
+                ),
+                (
+                    """
+                      AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);
+                    """,
+                    """
+                      AffineTileLoader<T, EPI> loader(w, scales, biases, expert, N, K, col_block, lid);
+                      loader.stg = ((threadgroup uint4*)Ws) + sgid * 256;
+                      loader.ln = ushort(lane);
+                    """
+                ),
+            ]
+            let sourceOld = "threadgroup T* Ws = nullptr;"
+            let sourceNew = "threadgroup uint4 qstage[512];\nthreadgroup T* Ws = (threadgroup T*)qstage;"
+            if coalescedEdits.allSatisfy({ header.components(separatedBy: $0.0).count == 2 }),
+                Qwen4ExpPrefillMoENax.source.components(separatedBy: sourceOld).count == 2
+            {
+                for (old, new) in coalescedEdits {
+                    header = header.replacingOccurrences(of: old, with: new)
+                }
+                stagedSource = Qwen4ExpPrefillMoENax.source.replacingOccurrences(
+                    of: sourceOld, with: sourceNew)
+            } else {
+                log("coalesced: kernel text changed, pattern not found once: off")
+                return nil
             }
         }
         // Optional third change: a tile's 16-row fragment count picks one of
@@ -462,8 +534,8 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         return Qwen4ExpPrefillMoENax.build(
             name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf"
-                + (earlyX ? (wideEarly ? "_ex_pair" : "_ex") : ""),
-            source: Qwen4ExpPrefillMoENax.source, header: header)
+                + (earlyX ? (wideEarly ? "_ex_pair" : "_ex") : "") + (stagedSource != nil ? "_co" : ""),
+            source: stagedSource ?? Qwen4ExpPrefillMoENax.source, header: header)
     }
 
     private static let earlyLoads = """
@@ -507,7 +579,8 @@ enum Qwen4ExpPrefillMoERegFast {
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil, packed: Bool? = nil, splitEarly: Bool? = nil
+        tileMajor major: Bool? = nil, packed: Bool? = nil, splitEarly: Bool? = nil,
+        coalesced: Bool? = nil, sb20: Bool? = nil
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
@@ -538,7 +611,7 @@ enum Qwen4ExpPrefillMoERegFast {
                 outputDTypes: [x.dtype])[0]
         }
         // Persistent-accumulator look-ahead (`Qwen4ExpPrefillMoEAhead`, cold-raced head-to-head).
-        if major == nil, packed == nil, splitEarly == nil,
+        if major == nil, packed == nil, splitEarly == nil, coalesced == nil, sb20 == nil,
             let y = Qwen4ExpPrefillMoEAhead.launch(
                 x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
                 biases: biases, gateUp: swiGLU)
@@ -547,34 +620,39 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         // An opt-in form (`Qwen4ExpPromptExpertForms`) of the dense path only: where the packed
         // scales above apply, they win. The load-time runs name an order (`major`) and skip it.
-        if major == nil, packed == nil, splitEarly == nil,
+        if major == nil, packed == nil, splitEarly == nil, coalesced == nil, sb20 == nil,
             let y = Qwen4ExpPromptExpertForms.launch(
                 x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
                 biases: biases, gateUp: swiGLU)
         {
             return y
         }
+        let wantSB20 =
+            (sb20 ?? (!byTile && coalesced != true && splitEarly != true
+                && (swiGLU ? sb20Served.up : sb20Served.down)))
+            && x.dtype == .bfloat16
+        let sbHit = wantSB20 && splitEarlySB20Kernel != nil
+            ? Qwen4ExpSB20Interleaved.bank(forWeight: weight, scales: scales, biases: biases) : nil
         let useSplit =
-            (splitEarly ?? (!byTile && (swiGLU ? splitEarlyServed.up : splitEarlyServed.down)))
+            sbHit == nil && (splitEarly ?? (!byTile && (swiGLU ? splitEarlyServed.up : splitEarlyServed.down)))
             && splitEarlyKernel != nil && x.dtype == .bfloat16
         let useEarly = wide || (!swiGLU && !wideEarly)
-        let gx = byTile ? 0 : ((useSplit || wide) && gridX == 8 ? 64 : gridX)
-        let grid =
-            gx == 0
+        let useCoalesced =
+            sbHit == nil && (coalesced ?? (!byTile && (swiGLU ? coalescedServed.up : coalescedServed.down)))
+            && coalescedKernel != nil && wide && !byTile && k % (4 * 64) == 0
+        let gx = byTile ? 0 : ((sbHit != nil || useSplit || wide) && gridX == 8 ? 64 : gridX)
+        let grid = gx == 0
             ? (n / 64 * 32, sorted.maxTiles * 2, 1)
             : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
-        let project = useSplit ? splitEarlyKernel! : (useEarly ? earlyKernel ?? kernel! : kernel!)
+        let project = sbHit != nil ? splitEarlySB20Kernel!
+            : (useCoalesced ? coalescedKernel! : (useSplit ? splitEarlyKernel! : (useEarly ? earlyKernel ?? kernel! : kernel!)))
         return project(
             [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
+                x.reshaped([-1, k]), weight, sbHit?.pkts ?? scales, sbHit?.meta ?? biases,
+                sorted.tiles, sorted.tileCount, MLXArray([Int32(n), Int32(k)]), rowMap ?? sorted.ids,
             ],
-            template: [
-                ("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU),
-                ("GX", gx),
-            ],
-            grid: grid,
-            threadGroup: (32, 2, 1),
+            template: [("T", x.dtype), ("DB", false), ("ROW_MAP", rowMap != nil), ("EPI", swiGLU), ("GX", gx)],
+            grid: grid, threadGroup: (32, 2, 1),
             outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]], outputDTypes: [x.dtype])[0]
     }
 
@@ -601,11 +679,18 @@ enum Qwen4ExpPrefillMoERegFast {
     }
 
     /// The load-time bit check against the record's register kernel; true when
-    /// the fast kernel may serve.
+    /// the fast kernel may serve. Pass spread real layers (`blocks`, e.g. 8 layers
+    /// = `1.07-2.14 GB >> 48 MB` SLC) so every DRAM-bound race is truly cold.
     static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
+        prepare(blocks: [block])
+    }
+
+    static func prepare(blocks: [Qwen35SparseMoeBlock]) -> Bool {
         verified = false
         splitEarlyServed = (false, false)
-        guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
+        coalescedServed = (false, false)
+        sb20Served = (false, false)
+        guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled, let block = blocks.first,
             let banks = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP)
         else {
             log("off: kernel, owned GEMMs or 4-bit banks unavailable")
@@ -668,9 +753,22 @@ enum Qwen4ExpPrefillMoERegFast {
             splitEarlyMode != .off && splitEarlyKernel != nil,
             splitEarlyMode != .off && splitEarlyKernel != nil
         )
+        var coalescedOK: (up: Bool, down: Bool) = (coalescedKernel != nil, coalescedKernel != nil)
+        var sb20OK: (up: Bool, down: Bool) = (splitEarlySB20Kernel != nil, splitEarlySB20Kernel != nil)
+        if sb20OK.up || sb20OK.down {
+            if sb20OK.up {
+                sb20OK.up = Qwen4ExpSB20Interleaved.packBank(
+                    weight: banks.gateUp.weight, scales: banks.gateUp.scales, biases: banks.gateUp.biases)
+            }
+            if sb20OK.down {
+                sb20OK.down = Qwen4ExpSB20Interleaved.packBank(
+                    weight: banks.down.weight, scales: banks.down.scales, biases: banks.down.biases)
+            }
+        }
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
         Qwen4ExpPromptExpertForms.begin()
         Qwen4ExpPrefillMoEAhead.begin()
+        var fullRoutes = [(sorted: Qwen4ExpPrefillMoE.Sorted, xUp: MLXArray, xDown: MLXArray)]()
         var aheadProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
         let ok: Bool =
             (try? withError { error -> Bool in
@@ -691,6 +789,9 @@ enum Qwen4ExpPrefillMoERegFast {
                     }
                     let xGateUp = bf16([tokens, 2048])
                     let xDown = bf16([tokens * 8, 512])
+                    if name == "random" || name == "skewed" {
+                        fullRoutes.append((s32, xGateUp, xDown))
+                    }
                     for gateUp in [true, false] {
                         let bank = gateUp ? banks.gateUp : banks.down
                         let x = gateUp ? xGateUp : xDown
@@ -710,16 +811,30 @@ enum Qwen4ExpPrefillMoERegFast {
                         let got = launch(
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: false, splitEarly: false)
+                            swiGLU: gateUp, tileMajor: false, splitEarly: false, coalesced: false, sb20: false)
                         let byTile = launch(
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: true, splitEarly: false)
+                            swiGLU: gateUp, tileMajor: true, splitEarly: false, coalesced: false, sb20: false)
                         let seGot: MLXArray? = (gateUp ? splitEarlyOK.up : splitEarlyOK.down)
                             ? launch(
                                 x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                                 weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                                swiGLU: gateUp, tileMajor: false, splitEarly: true)
+                                swiGLU: gateUp, tileMajor: false, splitEarly: true, coalesced: false, sb20: false)
+                            : nil
+                        let coGot: MLXArray? = (gateUp ? coalescedOK.up : coalescedOK.down)
+                            ? launch(
+                                x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
+                                weight: bank.weight, scales: bank.scales, biases: bank.biases,
+                                swiGLU: gateUp, tileMajor: false, packed: false, splitEarly: false,
+                                coalesced: true, sb20: false)
+                            : nil
+                        let sbGot: MLXArray? = (gateUp ? sb20OK.up : sb20OK.down)
+                            ? launch(
+                                x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
+                                weight: bank.weight, scales: bank.scales, biases: bank.biases,
+                                swiGLU: gateUp, tileMajor: false, packed: false, splitEarly: false,
+                                coalesced: false, sb20: true)
                             : nil
                         // The packed form, when its switch is on: same bits as `want`.
                         var packedGot: MLXArray?
@@ -751,6 +866,20 @@ enum Qwen4ExpPrefillMoERegFast {
                                 lines.append("\(name) \(gateUp ? "gateup" : "down") splitEarly: DIFFERENT")
                             }
                         }
+                        if let coGot {
+                            try checkedEval(coGot)
+                            if !Qwen4ExpPrefillMoE.sameBits(want, coGot) {
+                                if gateUp { coalescedOK.up = false } else { coalescedOK.down = false }
+                                lines.append("\(name) \(gateUp ? "gateup" : "down") coalesced: DIFFERENT")
+                            }
+                        }
+                        if let sbGot {
+                            try checkedEval(sbGot)
+                            if !Qwen4ExpPrefillMoE.sameBits(want, sbGot) {
+                                if gateUp { sb20OK.up = false } else { sb20OK.down = false }
+                                lines.append("\(name) \(gateUp ? "gateup" : "down") sb20: DIFFERENT")
+                            }
+                        }
                         let same =
                             Qwen4ExpPrefillMoE.sameBits(s64.ids, s32.ids)
                             && Qwen4ExpPrefillMoE.sameBits(want, got)
@@ -768,72 +897,88 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPrefillMoEAhead.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
-                        if name == "random" || name == "skewed" {
-                            aheadProbes.append(
-                                .init(
-                                    gateUp: gateUp, x: x, sorted: s32,
-                                    rowMap: gateUp ? s32.rowMap : nil, bank: bank))
-                        }
                     }
                 }
                 return true
             }) ?? false
+        if ok, !fullRoutes.isEmpty {
+            let nU = sb20OK.up || Qwen4ExpPrefillMoEAhead.passingSB20.up
+            let nD = sb20OK.down || Qwen4ExpPrefillMoEAhead.passingSB20.down
+            if blocks.count >= 2 {
+                for (bi, blk) in blocks.enumerated() {
+                    guard let bk = Qwen4ExpSparseMoePrefill.expertBanks(blk.switchMLP) else { continue }
+                    if bi > 0 {
+                        if nU { _ = Qwen4ExpSB20Interleaved.packBank(weight: bk.gateUp.weight, scales: bk.gateUp.scales, biases: bk.gateUp.biases) }
+                        if nD { _ = Qwen4ExpSB20Interleaved.packBank(weight: bk.down.weight, scales: bk.down.scales, biases: bk.down.biases) }
+                    }
+                    let rt = fullRoutes[bi % fullRoutes.count]
+                    aheadProbes.append(.init(gateUp: true, x: rt.xUp, sorted: rt.sorted, rowMap: rt.sorted.rowMap, bank: bk.gateUp))
+                    aheadProbes.append(.init(gateUp: false, x: rt.xDown, sorted: rt.sorted, rowMap: nil, bank: bk.down))
+                }
+            } else {
+                for rt in fullRoutes {
+                    aheadProbes.append(.init(gateUp: true, x: rt.xUp, sorted: rt.sorted, rowMap: rt.sorted.rowMap, bank: banks.gateUp))
+                    aheadProbes.append(.init(gateUp: false, x: rt.xDown, sorted: rt.sorted, rowMap: nil, bank: banks.down))
+                }
+            }
+        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
         Qwen4ExpPromptExpertForms.finish(ok)
-        var seNotes = [String]()
-        if ok, splitEarlyMode != .off {
+        func runStage(
+            _ mode: SplitEarlyMode, _ passed: (up: Bool, down: Bool),
+            _ setWin: (Bool) -> Void, _ evalOne: (Qwen4ExpPrefillMoEAhead.RaceProbe, Bool, Bool) -> MLXArray
+        ) -> [String] {
+            var notes = [String]()
+            guard ok, mode != .off else { return notes }
             for gateUp in [true, false] {
                 let tag = gateUp ? "up" : "down"
-                let passed = gateUp ? splitEarlyOK.up : splitEarlyOK.down
-                guard passed else { seNotes.append("\(tag)=bad"); continue }
-                if splitEarlyMode == .force {
-                    if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
-                    seNotes.append("\(tag)=forced")
-                    continue
-                }
+                guard gateUp ? passed.up : passed.down else { notes.append("\(tag)=bad"); continue }
+                if mode == .force { setWin(gateUp); notes.append("\(tag)=forced"); continue }
                 var ps = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
                 for p in aheadProbes where p.gateUp == gateUp { ps.append(p) }
                 guard !ps.isEmpty else { continue }
                 let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
-                        var outs = [MLXArray]()
-                        outs.reserveCapacity(ps.count)
-                        for p in ps {
-                            outs.append(
-                                launch(
-                                    x: p.x, sorted: p.sorted, rowMap: p.rowMap,
-                                    weight: p.bank.weight, scales: p.bank.scales,
-                                    biases: p.bank.biases, swiGLU: gateUp, tileMajor: false,
-                                    splitEarly: alt))
-                        }
-                        try fault.check()
-                        return outs
+                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: ps.count >= 6 ? 8 : 12, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(ps.count)
+                        for p in ps { outs.append(evalOne(p, gateUp, alt)) }
+                        try fault.check(); return outs
                     }
-                    try fault.check()
-                    return r
+                    try fault.check(); return r
                 }
                 if let res {
-                    if res.won {
-                        if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
-                    }
-                    seNotes.append(String(format: "%@=%.4f(%@)", tag, res.ratio, res.won ? "win" : "kept"))
+                    if res.won { setWin(gateUp) }
+                    notes.append(String(format: "%@=%.4f(%@)", tag, res.ratio, res.won ? "win" : "kept"))
                 }
             }
+            return notes
         }
-        if splitEarlyMode != .force {
+        let seNotes = runStage(splitEarlyMode, splitEarlyOK, { if $0 { splitEarlyServed.up = true } else { splitEarlyServed.down = true } }) { p, g, alt in
+            launch(x: p.x, sorted: p.sorted, rowMap: p.rowMap, weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases, swiGLU: g, tileMajor: false, packed: false, splitEarly: alt, coalesced: false, sb20: false)
+        }
+        var coNotes = [String]()
+        if coalescedKernel != nil {
+            coNotes = runStage(coalescedMode, coalescedOK, { if $0 { coalescedServed.up = true } else { coalescedServed.down = true } }) { p, g, alt in
+                launch(x: p.x, sorted: p.sorted, rowMap: p.rowMap, weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases, swiGLU: g, tileMajor: false, packed: alt ? false : nil, coalesced: alt, sb20: false)
+            }
+        }
+        let sbNotes = runStage(sb20Mode, sb20OK, { if $0 { sb20Served.up = true } else { sb20Served.down = true } }) { p, g, alt in
+            launch(x: p.x, sorted: p.sorted, rowMap: p.rowMap, weight: p.bank.weight, scales: p.bank.scales, biases: p.bank.biases, swiGLU: g, tileMajor: false, packed: alt ? false : nil, sb20: alt)
+        }
+        if splitEarlyMode != .force && coalescedMode != .force && sb20Mode != .force {
             Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
         }
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
-        log(
-            "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
-                + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
-                + (seNotes.isEmpty ? "" : "splitEarly[\(seNotes.joined(separator: ", "))]; ")
-                + (Qwen4ExpPackedScales.promptEnabled
-                    ? "packed scales \(packedVerified ? "same" : "off"); " : "")
-                + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)
-                + "; switch \(enabled ? "on" : "off")")
+        var summary = "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
+        summary += "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
+        if !seNotes.isEmpty { summary += "splitEarly[\(seNotes.joined(separator: ", "))]; " }
+        if !coNotes.isEmpty { summary += "coalesced[\(coNotes.joined(separator: ", "))]; " }
+        if !sbNotes.isEmpty { summary += "sb20[\(sbNotes.joined(separator: ", "))]; " }
+        if Qwen4ExpPackedScales.promptEnabled { summary += "packed scales \(packedVerified ? "same" : "off"); " }
+        summary += lines.joined(separator: "; ")
+        summary += String(format: "; %.0f ms; switch \(enabled ? "on" : "off")", ms)
+        log(summary)
         return ok
     }
 }
