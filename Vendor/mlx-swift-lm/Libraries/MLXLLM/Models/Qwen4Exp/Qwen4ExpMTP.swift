@@ -78,6 +78,226 @@ private func lightningMTPLayerConfiguration(
     return copy
 }
 
+// MARK: - Fused Final HC + Pending MLP Residual
+
+/// Fuses the MTP layer's trailing `mlp_residual` (`keep(hyper + branch ⊗ inject)`)
+/// directly into `mtp.hyperConnectionMixer` via `Qwen4ExpHCFused` (2 launches total
+/// instead of `qwen4_hyper_injection` + 2-launch `final_hc`), and also keeps 4-bit
+/// `final_hc` (`DARKBLOOM_QWEN4_MTP_HC_Q4=1`) on the 2-launch `Qwen4ExpHCFused` path.
+/// Verified bit-for-bit at assistant load on both `residual` and `mixed`.
+/// Kill switch: `DARKBLOOM_QWEN4_MTP_FUSE_FINAL_HC_RESIDUAL=0`.
+enum Qwen4ExpMTPFinalHCFused {
+    static let envFlag = "DARKBLOOM_QWEN4_MTP_FUSE_FINAL_HC_RESIDUAL"
+
+    static let enabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private struct Entry {
+        let downPtr: UnsafeMutableRawPointer?
+        let upPtr: UnsafeMutableRawPointer?
+        let zeroInject: QuantizedLinear
+        let pendingOk: Bool
+        let plainOk: Bool
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var verified: [ObjectIdentifier: Entry] = [:]
+
+    private static func entry(for mixer: Qwen4ExpGatedResidual) -> Entry? {
+        guard !mixer.useCombine, mixer.blockInjectWeight == nil,
+            let down = mixer.inputMixWeightDown as? QuantizedLinear,
+            let up = mixer.inputMixWeightUp as? QuantizedLinear
+        else { return nil }
+        let id = ObjectIdentifier(mixer)
+        let dPtr = down.weight.ctx.ctx
+        let uPtr = up.weight.ctx.ctx
+        return lock.withLock {
+            guard let hit = verified[id], hit.downPtr == dPtr, hit.upPtr == uPtr else {
+                return nil
+            }
+            return hit
+        }
+    }
+
+    static func applyPending(
+        _ mixer: Qwen4ExpGatedResidual,
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray
+    ) -> (mixed: MLXArray, residual: MLXArray)? {
+        guard enabledByEnvironment,
+            Qwen4ExpHyperConnectionCompile.eligible(hyper),
+            let hit = entry(for: mixer), hit.pendingOk,
+            branch.dtype == .bfloat16, hyper.dtype == .bfloat16, injection.dtype == .bfloat16,
+            branch.ndim == 3, hyper.ndim == 3, injection.ndim == 3,
+            hyper.dim(0) == 1, branch.dim(0) == 1, injection.dim(0) == 1,
+            branch.dim(1) == hyper.dim(1), injection.dim(1) == hyper.dim(1),
+            branch.dim(2) == mixer.hiddenSize,
+            hyper.dim(2) == mixer.hcCount * mixer.hiddenSize,
+            injection.dim(2) == mixer.hcCount,
+            let plan = Qwen4ExpHCFused.plan(
+                hyper: hyper, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                injection: hit.zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+                hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
+                actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: hyper, pending: (branch, injection), norm: mixer.hcNorm,
+                down: mixer.inputMixWeightDown, injection: hit.zeroInject)
+        else { return nil }
+        return (mixed: out.1, residual: out.0)
+    }
+
+    static func applyPlain(_ mixer: Qwen4ExpGatedResidual, _ hyper: MLXArray) -> MLXArray? {
+        guard Qwen4ExpHyperConnectionCompile.eligible(hyper),
+            let hit = entry(for: mixer), hit.plainOk,
+            let plan = Qwen4ExpHCFused.plan(
+                hyper: hyper, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                injection: hit.zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+                hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
+                actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: hyper, pending: nil, norm: mixer.hcNorm,
+                down: mixer.inputMixWeightDown, injection: hit.zeroInject)
+        else { return nil }
+        return out.1
+    }
+
+    @discardableResult
+    static func preCheck(_ mixer: Qwen4ExpGatedResidual) -> Bool {
+        guard Device.defaultDevice().deviceType == .gpu,
+            !mixer.useCombine, mixer.blockInjectWeight == nil,
+            let down = mixer.inputMixWeightDown as? QuantizedLinear,
+            let up = mixer.inputMixWeightUp as? QuantizedLinear,
+            ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedLinear.self),
+            ObjectIdentifier(type(of: up)) == ObjectIdentifier(QuantizedLinear.self),
+            down.mode == .affine, down.bias == nil,
+            (down.bits == 8 || down.bits == 4), down.groupSize == 64,
+            down.scales.dtype == .bfloat16
+        else { return false }
+        let width = mixer.hcCount * mixer.hiddenSize
+        guard down.weight.ndim == 2, down.weight.dim(1) * 32 == width * down.bits else {
+            return false
+        }
+        let id = ObjectIdentifier(mixer)
+        let dPtr = down.weight.ctx.ctx
+        let uPtr = up.weight.ctx.ctx
+        if lock.withLock({
+            if let hit = verified[id], hit.downPtr == dPtr, hit.upPtr == uPtr { return true }
+            return false
+        }) {
+            return true
+        }
+
+        let zeroW = MLXArray.zeros([mixer.hcCount, down.weight.dim(1)], dtype: .uint32)
+        let zeroS = MLXArray.zeros([mixer.hcCount, width / down.groupSize], dtype: .bfloat16)
+        let zeroB = MLXArray.zeros([mixer.hcCount, width / down.groupSize], dtype: .bfloat16)
+        eval(zeroW, zeroS, zeroB)
+        let zeroInject = QuantizedLinear(
+            weight: zeroW, bias: nil, scales: zeroS, biases: zeroB,
+            groupSize: down.groupSize, bits: down.bits, mode: .affine)
+
+        if down.bits == 4, mixer.hcActOnce {
+            _ = Qwen4ExpHCFused.preCheckActOnce(
+                plans: { tokens, folded in
+                    Qwen4ExpHCFused.plan(
+                        hyper: MLXArray.zeros([1, tokens, width], dtype: .bfloat16),
+                        norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                        injection: zeroInject, up: mixer.inputMixWeightUp,
+                        hcCount: mixer.hcCount, hiddenSize: mixer.hiddenSize,
+                        foldedRows: folded, wideSplit: mixer.wideSplit,
+                        actOnce: mixer.hcActOnce, fold: mixer.hcFold,
+                        foldRPT8: mixer.hcFoldRPT8)
+                }, norm: mixer.hcNorm, down: mixer.inputMixWeightDown, injection: zeroInject)
+        }
+
+        var pendingOk = enabledByEnvironment
+        if pendingOk {
+            for (probe, (tokens, scale)) in [(1, Float(0.7)), (2, Float(2.5)), (4, Float(0.05))]
+                .enumerated()
+            where pendingOk {
+                let h = (MLXRandom.normal(
+                    [1, tokens, width], key: MLXRandom.key(UInt64(0x4D46_4830 + probe * 3)))
+                    * scale).asType(.bfloat16)
+                let b = (MLXRandom.normal(
+                    [1, tokens, mixer.hiddenSize],
+                    key: MLXRandom.key(UInt64(0x4D46_4831 + probe * 3))) * scale).asType(.bfloat16)
+                let inj = (MLXRandom.normal(
+                    [1, tokens, mixer.hcCount],
+                    key: MLXRandom.key(UInt64(0x4D46_4832 + probe * 3))) * scale).asType(.bfloat16)
+                guard
+                    let plan = Qwen4ExpHCFused.plan(
+                        hyper: h, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                        injection: zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+                        hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
+                        actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+                    let cand = Qwen4ExpHCFused.apply(
+                        plan, hyper: h, pending: (b, inj), norm: mixer.hcNorm,
+                        down: mixer.inputMixWeightDown, injection: zeroInject)
+                else {
+                    pendingOk = false
+                    break
+                }
+                let refResidual = Qwen4ExpGatedResidual.hyperInjectionGraph(
+                    branch: b, hyper: h, injection: inj)
+                let refMixed = mixer.projectCanonical(refResidual).mixed
+                eval(refResidual, refMixed, cand.0, cand.1)
+                if !all(refResidual.view(dtype: .uint16) .== cand.0.view(dtype: .uint16))
+                    .item(Bool.self)
+                    || !all(refMixed.view(dtype: .uint16) .== cand.1.view(dtype: .uint16))
+                        .item(Bool.self)
+                {
+                    pendingOk = false
+                }
+            }
+        }
+
+        var plainOk = (down.bits == 4)
+        if plainOk {
+            for (probe, (tokens, scale)) in [(1, Float(0.7)), (2, Float(2.5)), (4, Float(0.05))]
+                .enumerated()
+            where plainOk {
+                let h = (MLXRandom.normal(
+                    [1, tokens, width], key: MLXRandom.key(UInt64(0x4D46_4930 + probe))) * scale)
+                    .asType(.bfloat16)
+                guard
+                    let plan = Qwen4ExpHCFused.plan(
+                        hyper: h, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                        injection: zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+                        hiddenSize: mixer.hiddenSize, foldedRows: false, wideSplit: mixer.wideSplit,
+                        actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+                    let cand = Qwen4ExpHCFused.apply(
+                        plan, hyper: h, pending: nil, norm: mixer.hcNorm,
+                        down: mixer.inputMixWeightDown, injection: zeroInject)
+                else {
+                    plainOk = false
+                    break
+                }
+                let refMixed = mixer.projectCanonical(h).mixed
+                eval(refMixed, cand.1)
+                if !all(refMixed.view(dtype: .uint16) .== cand.1.view(dtype: .uint16))
+                    .item(Bool.self)
+                {
+                    plainOk = false
+                }
+            }
+        }
+
+        if pendingOk || plainOk {
+            lock.withLock {
+                verified[id] = Entry(
+                    downPtr: dPtr, upPtr: uPtr, zeroInject: zeroInject,
+                    pendingOk: pendingOk, plainOk: plainOk)
+            }
+        }
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-mtp-final-hc] load-time self-check (bits=\(down.bits)): pending=\(pendingOk), plain=\(plainOk)\n"
+                    .utf8))
+        return pendingOk || plainOk
+    }
+}
+
 // MARK: - MTPModule
 
 /// Fusion `Qwen4ExpMTPModule`: project embed and each residual stream,
@@ -87,6 +307,10 @@ final class Qwen4ExpMTPModule: Module {
     let hcCount: Int
     /// The draft's token embedding in one launch (`Qwen4ExpEmbedRows`).
     let embedRows = Qwen4ExpEmbedRows()
+    /// True when the MTP attention projections were re-quantized to 4-bit g64.
+    private(set) var usesAttnQ4 = false
+    /// True when the MTP Hyper-Connection down/up projections were re-quantized to 4-bit g64.
+    private(set) var usesHCQ4 = false
 
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFcNormEmbedding: Qwen4ExpRMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFcNormHidden: Qwen4ExpRMSNorm
@@ -94,6 +318,150 @@ final class Qwen4ExpMTPModule: Module {
     @ModuleInfo(key: "fc_hidden") var fcHidden: Linear
     @ModuleInfo(key: "layers") var layers: [Qwen4ExpDecoderLayer]
     @ModuleInfo(key: "hyper_connection_mixer") var hyperConnectionMixer: Qwen4ExpGatedResidual
+
+    private static let bodyQ4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_BODY_Q4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+    private static let fcQ4Enabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_FC_Q4")
+    private static let attnQ4Enabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_ATTN_Q4")
+    private static let sharedQ4Enabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_SHARED_Q4")
+    private static let hcQ4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_Q4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
+    /// Per-tensor in-memory re-quantization from >4-bit affine `QuantizedLinear`
+    /// to 4-bit group-64 affine `QuantizedLinear` (draft-only; mirrors
+    /// `Qwen4ExpInlineMTPAssistant.makeDraftHeadRows`).
+    private static func requantizeLinearTo4Bit(_ linear: Linear) -> QuantizedLinear? {
+        guard let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.mode == .affine, q.bits > 4, q.bias == nil, q.globalScale == nil,
+            let biases = q.biases, q.weight.ndim == 2
+        else { return nil }
+        let width = q.weight.dim(1) * 32 / q.bits
+        let gs = 64
+        guard width > 0, width % gs == 0 else { return nil }
+        let dense = dequantized(
+            q.weight, scales: q.scales, biases: biases,
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        let rq = quantized(dense, groupSize: gs, bits: 4, mode: .affine)
+        guard let rb = rq.biases,
+            rq.scales.dtype == q.scales.dtype, rb.dtype == biases.dtype
+        else { return nil }
+        eval(rq.wq, rq.scales, rb)
+        return QuantizedLinear(
+            weight: rq.wq, bias: nil, scales: rq.scales, biases: rb,
+            groupSize: gs, bits: 4, mode: .affine)
+    }
+
+    /// Re-quantizes the embedded draft-only MTP body's 8-bit projections to 4-bit g64
+    /// on load (`DARKBLOOM_QWEN4_MTP_BODY_Q4=0` disables; `DARKBLOOM_QWEN4_MTP_HC_Q4=1`
+    /// additionally re-quantizes HC down/up). Uses `update(modules:)` so `@ModuleInfo`
+    /// caches stay consistent. Target model weights are never touched.
+    func requantizeBodyTo4Bit() {
+        guard Self.bodyQ4Enabled, Device.defaultDevice().deviceType == .gpu else { return }
+        var updates: [(String, Module)] = []
+        var fcCount = 0
+        var attnCount = 0
+        var sharedCount = 0
+        var hcCountConverted = 0
+        var nextAttnQ4 = false
+        var nextHCQ4 = false
+
+        if Self.fcQ4Enabled,
+            let qE = Self.requantizeLinearTo4Bit(fcEmbedding),
+            let qH = Self.requantizeLinearTo4Bit(fcHidden)
+        {
+            updates.append(("fc_embedding", qE))
+            updates.append(("fc_hidden", qH))
+            fcCount += 2
+        }
+
+        for (layerIdx, layer) in layers.enumerated() {
+            let prefix = "layers.\(layerIdx)"
+            if Self.attnQ4Enabled, let attn = layer.selfAttn {
+                // Convert all four QSA input projections atomically so
+                // `Qwen4ExpQSAProjectionFold.tryMulti` stays a single launch.
+                if let qQ = Self.requantizeLinearTo4Bit(attn.qProj),
+                    let qK = Self.requantizeLinearTo4Bit(attn.kProj),
+                    let qV = Self.requantizeLinearTo4Bit(attn.vProj),
+                    let qIdx = Self.requantizeLinearTo4Bit(attn.indexer.indexQKProj)
+                {
+                    updates.append(("\(prefix).self_attn.q_proj", qQ))
+                    updates.append(("\(prefix).self_attn.k_proj", qK))
+                    updates.append(("\(prefix).self_attn.v_proj", qV))
+                    updates.append(("\(prefix).self_attn.indexer.index_qk_proj", qIdx))
+                    attnCount += 4
+                    nextAttnQ4 = true
+                }
+                if let qO = Self.requantizeLinearTo4Bit(attn.oProj) {
+                    updates.append(("\(prefix).self_attn.o_proj", qO))
+                    attnCount += 1
+                }
+            }
+
+            if Self.sharedQ4Enabled {
+                let se = layer.mlp.sharedExpert
+                if let qG = Self.requantizeLinearTo4Bit(se.gateProj),
+                    let qU = Self.requantizeLinearTo4Bit(se.upProj),
+                    let qD = Self.requantizeLinearTo4Bit(se.downProj)
+                {
+                    updates.append(("\(prefix).mlp.shared_expert.gate_proj", qG))
+                    updates.append(("\(prefix).mlp.shared_expert.up_proj", qU))
+                    updates.append(("\(prefix).mlp.shared_expert.down_proj", qD))
+                    sharedCount += 3
+                }
+            }
+
+            if Self.hcQ4Enabled {
+                let hcTargets: [(String, Qwen4ExpGatedResidual)] = [
+                    ("\(prefix).attn_hyper_connection", layer.attnHyperConnection),
+                    ("\(prefix).mlp_hyper_connection", layer.mlpHyperConnection),
+                ]
+                for (hcPath, mixer) in hcTargets {
+                    if let qD = Self.requantizeLinearTo4Bit(mixer.inputMixWeightDown),
+                        let qU = Self.requantizeLinearTo4Bit(mixer.inputMixWeightUp)
+                    {
+                        updates.append(("\(hcPath).input_mix_weight_down", qD))
+                        updates.append(("\(hcPath).input_mix_weight_up", qU))
+                        hcCountConverted += 2
+                        nextHCQ4 = true
+                    }
+                }
+            }
+        }
+
+        if Self.hcQ4Enabled,
+            let qD = Self.requantizeLinearTo4Bit(hyperConnectionMixer.inputMixWeightDown),
+            let qU = Self.requantizeLinearTo4Bit(hyperConnectionMixer.inputMixWeightUp)
+        {
+            updates.append(("hyper_connection_mixer.input_mix_weight_down", qD))
+            updates.append(("hyper_connection_mixer.input_mix_weight_up", qU))
+            hcCountConverted += 2
+            nextHCQ4 = true
+        }
+
+        guard !updates.isEmpty else { return }
+        do {
+            try update(modules: ModuleChildren.unflattened(updates), verify: [.noUnusedKeys])
+            usesAttnQ4 = nextAttnQ4
+            usesHCQ4 = nextHCQ4
+            FileHandle.standardError.write(
+                Data(
+                    "[qwen4-mtp-body-q4] converted \(updates.count) projections to 4-bit g64 (fc=\(fcCount), attn=\(attnCount), shared=\(sharedCount), hc=\(hcCountConverted))\n"
+                        .utf8))
+        } catch {
+            FileHandle.standardError.write(
+                Data("[qwen4-mtp-body-q4] update(modules:) skipped: \(error)\n".utf8))
+        }
+    }
 
     init(_ args: Qwen4ExpTextConfiguration) throws {
         self.hiddenSize = args.hiddenSize
@@ -140,6 +508,33 @@ final class Qwen4ExpMTPModule: Module {
             .reshaped(hidden.shape)
     }
 
+    func fuseInputs(
+        tokenIds: MLXArray, embedTokens: Embedding, hiddenStates: MLXArray
+    ) -> MLXArray {
+        let expectedWidth = hcCount * hiddenSize
+        var hidden = hiddenStates
+        if hidden.ndim == 4 {
+            let prefix = Array(hidden.shape.dropLast(2))
+            hidden = hidden.reshaped(prefix + [expectedWidth])
+        }
+        precondition(
+            hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
+            "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
+        if let fast = Qwen4ExpMTPFuseInputs.apply(
+            self, tokenIds: tokenIds, embedTokens: embedTokens, hidden: hidden)
+        {
+            return fast
+        }
+        return fuseInputs(
+            tokenEmbeddings: embedRows.apply(embedTokens, tokenIds) ?? embedTokens(tokenIds),
+            hiddenStates: hidden)
+    }
+
+    func mixFinalHC(_ residual: MLXArray) -> MLXArray {
+        Qwen4ExpMTPFinalHCFused.applyPlain(hyperConnectionMixer, residual)
+            ?? hyperConnectionMixer.mix(residual)
+    }
+
     static let selectRowBeforeMoEEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_SELECT_ROW_BEFORE_MOE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -156,10 +551,7 @@ final class Qwen4ExpMTPModule: Module {
     ) -> MLXArray {
         // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            fuseInputs(
-                tokenEmbeddings: embedRows.apply(embedTokens, nextTokenIds)
-                    ?? embedTokens(nextTokenIds),
-                hiddenStates: hidden)
+            fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         let canSelectEarly =
@@ -188,16 +580,66 @@ final class Qwen4ExpMTPModule: Module {
         return residual
     }
 
+    func forwardMixedAndResidual(
+        hidden: MLXArray,
+        nextTokenIds: MLXArray,
+        embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache],
+        selectOutputRow: MLXArray? = nil,
+        deferCopyQuery: Bool = false
+    ) -> (mixed: MLXArray, residual: MLXArray) {
+        let fused = Qwen4ExpDecodeProfile.stage("embed+mask") {
+            fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
+        }
+        precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        let profilingOff =
+            Qwen4ExpStageRepeat.spec == nil
+            && Qwen4ExpDecodeProfile.dumpDirectory == nil
+            && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        let canSelectEarly =
+            Self.selectRowBeforeMoEEnabled
+            && selectOutputRow != nil
+            && layers.count == 1
+            && fused.dim(0) == 1
+            && fused.dim(1) > 1
+            && profilingOff
+        var deferred: Qwen4ExpDecoderLayer.Residual = .hidden(fused)
+        for (layer, layerCache) in zip(layers, cache) {
+            deferred = layer.cbv2ForwardDeferred(
+                deferred,
+                inputIds: nextTokenIds,
+                modelLayerIndex: 0,
+                attentionCache: layerCache,
+                recurrentState: [],
+                positionIds: nil,
+                selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                deferCopyQuery: canSelectEarly && deferCopyQuery)
+        }
+        let needsRowTake = selectOutputRow != nil && !canSelectEarly
+        if !needsRowTake, profilingOff, !Qwen4ExpDecodeProfile.evaluatingHooksArmed,
+            case .pending(let branch, let hyper, let injection) = deferred,
+            let fusedOut = Qwen4ExpMTPFinalHCFused.applyPending(
+                hyperConnectionMixer, branch: branch, hyper: hyper, injection: injection)
+        {
+            return fusedOut
+        }
+        var residual = layers.last!.materialize(deferred)
+        Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: 0, residual)
+        if let row = selectOutputRow, !canSelectEarly {
+            residual = take(residual, row, axis: 1)
+        }
+        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { mixFinalHC(residual) }
+        return (mixed, residual)
+    }
+
     func callAsFunction(
         hidden: MLXArray,
         nextTokenIds: MLXArray,
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache]
     ) -> (mixed: MLXArray, residual: MLXArray) {
-        let residual = forwardResidual(
+        forwardMixedAndResidual(
             hidden: hidden, nextTokenIds: nextTokenIds, embedTokens: embedTokens, cache: cache)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
-        return (mixed, residual)
     }
 }
 
@@ -358,18 +800,17 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let selectLast: MLXArray? =
             hidden.dim(0) == 1 && hidden.dim(1) > 1
             ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil
-        let residual = mtp.forwardResidual(
+        let out = mtp.forwardMixedAndResidual(
             hidden: hidden,
             nextTokenIds: tokens,
             embedTokens: target.model.embedTokens,
             cache: attendingCaches(cache),
             selectOutputRow: selectLast)
-        let lastResidual =
-            residual.dim(1) == 1
-            ? residual : residual[0..., (residual.dim(1) - 1)..., 0...]
-        let lastMixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            mtp.hyperConnectionMixer.mix(lastResidual)
+        if out.residual.dim(1) == 1 {
+            return out
         }
+        let lastResidual = out.residual[0..., (out.residual.dim(1) - 1)..., 0...]
+        let lastMixed = out.mixed[0..., (out.mixed.dim(1) - 1)..., 0...]
         return (lastMixed, lastResidual)
     }
 
@@ -467,6 +908,15 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
+        if Self.isMoETarget(modelType: target.configuration.modelType) {
+            assistant.mtp.requantizeBodyTo4Bit()
+        }
+        if assistant.mtp.usesHCQ4 {
+            for layer in assistant.mtp.layers {
+                _ = layer.attnHyperConnection.preCheckActOnce()
+                _ = layer.mlpHyperConnection.preCheckActOnce()
+            }
+        }
         Qwen4ExpWideRMSNorm.preCheck(
             assistant.mtp.preFcNormHidden,
             dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
@@ -475,11 +925,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             _ = layer.selfAttn?.prepareTile3()
         }
         Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
-        Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
+        Qwen4ExpMTPFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
+        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
+        Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp, embedTokens: assistant.target.model.embedTokens)
         Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
         assistant.prepareDraftHeadRows()
-        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         if Self.isMoETarget(modelType: target.configuration.modelType),
             assistant.mtp.layers.count == 1, let attention = assistant.mtp.layers.first?.selfAttn
         {
@@ -809,11 +1260,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// (`prefoldSkipsHeadOnCopy`); `mixed` then holds the head input so
         /// `consumePrefold` can score it if no copy comes.
         var draft: MLXArray?
-        let mixed: MLXArray?
-        let residual: MLXArray
+        var mixed: MLXArray?
+        var residual: MLXArray
         /// Only cache writes were submitted. The unchanged output graph is
         /// available until the next round chooses its actual proposal source.
         let cacheOnly: Bool
+        /// When `cacheOnly` ran query-free (skipping 4-bit `q_proj` at width 3...4),
+        /// retain `(hidden, tokens)` so `consultedHead` can rebuild real `(mixed, residual)`
+        /// on a rare copy break without paying `q_proj` on hits.
+        var queryFreeInputs: (hidden: MLXArray, tokens: MLXArray)?
         /// Set by `finalizeRound`: rows kept (the committed drafts' and the
         /// carry's), and the committed pairs the ordinary state would queue.
         var keptRows: Int?
@@ -825,15 +1280,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
         init(
             baseOffset: Int, width: Int, draft: MLXArray?, mixed: MLXArray? = nil,
-            residual: MLXArray, cacheOnly: Bool = false
+            residual: MLXArray, cacheOnly: Bool = false,
+            queryFreeInputs: (hidden: MLXArray, tokens: MLXArray)? = nil
         ) {
-            precondition(draft != nil || mixed != nil, "Lightning MTP prefold holds no head input")
+            precondition(
+                draft != nil || mixed != nil || queryFreeInputs != nil,
+                "Lightning MTP prefold holds no head input")
             self.baseOffset = baseOffset
             self.width = width
             self.draft = draft
             self.mixed = mixed
             self.residual = residual
             self.cacheOnly = cacheOnly
+            self.queryFreeInputs = queryFreeInputs
         }
 
         var arrays: [MLXArray] {
@@ -2307,15 +2766,35 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// scored twice and the width gate sees its confidence. The host waits for
     /// the result (the cost of this source).
     private func consultedHead(_ state: RequestState) -> (token: Int, probability: Float)? {
-        guard let prefold = state.prefold, prefold.keptRows != nil else { return nil }
+        guard let prefold = state.prefold, let kept = prefold.keptRows else { return nil }
         if prefold.draft == nil {
+            var rebuiltCache = false
+            if prefold.mixed == nil, let qf = prefold.queryFreeInputs {
+                trim(state: state, to: prefold.baseOffset)
+                let h = kept == prefold.width ? qf.hidden : qf.hidden[0..., 0 ..< kept, 0...]
+                let t = kept == prefold.width ? qf.tokens : qf.tokens[0..., 0 ..< kept]
+                let out = mtp.forwardMixedAndResidual(
+                    hidden: h, nextTokenIds: t, embedTokens: target.model.embedTokens,
+                    cache: attendingCaches(state.caches),
+                    selectOutputRow: kept > 1 ? MLXArray([Int32(kept - 1)]) : nil)
+                prefold.mixed = out.mixed
+                prefold.residual = out.residual
+                prefold.queryFreeInputs = nil
+                rebuiltCache = true
+            }
             guard let mixed = prefold.mixed else { return nil }
             let (draft, confidence) = draftToken(
                 hidden: mixed, shortlist: nil, chained: true,
                 maximumHostToken: state.maximumHostToken,
                 recentHighTokens: state.recentHighTokens, requestState: state,
                 captureConfidence: Self.draftWidthGate != nil)
-            eval([draft] + [confidence].compactMap { $0 })
+            if rebuiltCache {
+                eval(
+                    [draft, prefold.residual] + [confidence].compactMap { $0 }
+                        + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars)
+            } else {
+                eval([draft] + [confidence].compactMap { $0 })
+            }
             prefold.draft = draft
             prefold.confidence = confidence
         }
@@ -3546,6 +4025,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_HEAD_SKIP"])
         ?? true
 
+    /// Keep 4-bit long-copy `cacheOnly` prefolds at width >= 3 query-free
+    /// (`Qwen4ExpPrimeQueryFree` skips 4-bit `q_proj`, reading only 4-bit `k/v/key`).
+    /// Kill switch: `DARKBLOOM_QWEN4_MTP_Q4_QUERY_FREE_COPY=0`.
+    static let q4QueryFreeCopyEnabled = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_Q4_QUERY_FREE_COPY")
+
     /// Keep a full long-copy prefold's last-layer output lazy. KV, RoPE
     /// offsets and the QSA banks are independent of this layer's SDPA and MoE.
     static let cacheOnlyOnCopy =
@@ -3662,12 +4146,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
         }
-        let residual = mtp.forwardResidual(
-            hidden: targetHidden, nextTokenIds: tokens,
-            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
-            selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            mtp.hyperConnectionMixer.mix(residual)
+        let useQueryFreeCacheOnly =
+            cacheOnly && width >= 3 && mtp.usesAttnQ4
+            && Self.q4QueryFreeCopyEnabled && Qwen4ExpPrimeQueryFree.enabled
+        let mixed: MLXArray?
+        let residual: MLXArray
+        if useQueryFreeCacheOnly {
+            residual = Qwen4ExpQSAProjectionFold.$enabledOverride.withValue(false) {
+                Qwen4ExpPrimeQueryFree.$active.withValue(true) {
+                    mtp.forwardResidual(
+                        hidden: targetHidden, nextTokenIds: tokens,
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches),
+                        selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: false)
+                }
+            }
+            mixed = nil
+        } else {
+            let out = mtp.forwardMixedAndResidual(
+                hidden: targetHidden, nextTokenIds: tokens,
+                embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
+                selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
+            mixed = out.mixed
+            residual = out.residual
         }
         // A round that verifies a full 12-token context copy is very likely
         // followed by another copy round, whose first draft is the copy. Skip
@@ -3676,21 +4177,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if skipHead {
             state.prefold = Prefold(
                 baseOffset: base, width: width, draft: nil, mixed: mixed, residual: residual,
-                cacheOnly: cacheOnly)
+                cacheOnly: cacheOnly,
+                queryFreeInputs: useQueryFreeCacheOnly ? (targetHidden, tokens) : nil)
             Qwen4ExpPrefoldHeadSkip.record(skipped: true)
-            return (cacheOnly ? [] : [mixed, residual]) + state.caches.flatMap { $0.innerState() }
+            return (cacheOnly ? [] : [mixed!, residual]) + state.caches.flatMap { $0.innerState() }
                 + state.qwen4Sidecars
         }
         let captureGate = Self.draftWidthGate != nil
         let (draft, confidence) = draftToken(
-            hidden: mixed, shortlist: nil, chained: true,
+            hidden: mixed!, shortlist: nil, chained: true,
             maximumHostToken: state.maximumHostToken,
             recentHighTokens: state.recentHighTokens, requestState: state,
             captureConfidence: captureGate)
         // The second draft reads an estimate of the target's next residual.
         let chained =
             Qwen4ExpMTPNextState.estimate(
-                window: targetHidden, row: accepted, headMixed: mixed,
+                window: targetHidden, row: accepted, headMixed: mixed!,
                 targetMixer: target.model.hyperConnectionMixer) ?? residual
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: chained)
         if let confidence {
@@ -3716,6 +4218,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.cacheOffset == prefold.baseOffset + kept,
             (prefold.committedTokens?.dim(1) ?? 0) == kept - 1
         else { return nil }
+        let copyOnly = prefold.cacheOnly && state.copiesFullLongWindow
+        // Query-free cache-only prefold never computed real `mixed`/`residual`;
+        // on a rare copy miss, revert so the normal forward computes them cleanly.
+        if !copyOnly, prefold.queryFreeInputs != nil { return nil }
         state.prefold = nil
         state.roundBaseOffset = prefold.baseOffset
         state.roundValidHistoryOffset = state.cacheOffset
@@ -3741,7 +4247,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // The engine evaluates both roundRoots and the returned hidden. A
         // full copy consumes neither output, so pass the trusted carry through
         // the copy steps. A partial copy can still chain into a model step.
-        let copyOnly = prefold.cacheOnly && state.copiesFullLongWindow
         if copyOnly, CBv2MTPGapReorder.enabled { state.heldPrefold = prefold }
         if copyOnly {
             state.roundRoots.append(draft)

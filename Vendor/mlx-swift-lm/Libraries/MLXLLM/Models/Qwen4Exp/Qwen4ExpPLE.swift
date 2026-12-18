@@ -2015,6 +2015,151 @@ final class Qwen4ExpPLELayer: Module {
         return addResidual ? hidden + output : output
     }
 
+    enum Pair8Outcome {
+        case ok(MLXArray, MLXArray)
+        case fallback
+        case seedFailed
+    }
+
+    /// Paired 8-token PLE pass for `runPairLead` Layer 1: runs one n-gram + gather,
+    /// one 8-row `keyProj + valueProj` (`-21.0 MB` DRAM), one fused 8-token PLE mix,
+    /// and one fused 8-token conv producing `(outA, outB, newConvA, newConvB)`,
+    /// staging exact 4-position prefix replays for both `firstState` and `secondState`.
+    /// Kill switch: `DARKBLOOM_QWEN4_PLE_PAIR8=0`.
+    func cbv2ForwardPair8(
+        _ hiddenA: MLXArray, _ hiddenB: MLXArray,
+        firstIds: MLXArray, secondIds: MLXArray,
+        firstState: CBv2RecurrentStateEvaluation,
+        secondState: CBv2RecurrentStateEvaluation,
+        addResidual: Bool = true
+    ) -> Pair8Outcome {
+        let width = hcCount * hiddenSize
+        let context = tables.contextLen
+        guard Qwen4ExpPLEPairProj.enabledByEnvironment,
+            firstState !== secondState,
+            hiddenA.shape == [1, 4, width], hiddenB.shape == [1, 4, width],
+            hiddenA.dtype == .bfloat16, hiddenB.dtype == .bfloat16,
+            firstIds.shape == [1, 4], secondIds.shape == [1, 4],
+            context > 0, shortConvStateLen == Qwen4ExpPLEConvKernel.stateLen, convDilation == 3,
+            Qwen4ExpGDNDeferred.active(positions: 4),
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpPLEPairProj.isReady(keyProj: keyProj, valueProj: valueProj),
+            Qwen4ExpPLEMixKernel.isPair8Ready(
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize),
+            Qwen4ExpPLEConvKernel.isPair8Ready(channels: width)
+        else { return .fallback }
+        let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
+        let fused = chainsChecked && Qwen4ExpPLEFusedChains.applies(hiddenA, width: 8)
+        let stateA = firstState.inputState(modelLayerIndex: pleIndex)
+        let previousA = contextFromSSM(stateA?.ssm, fused: fused)
+        let convStateA =
+            stateA?.conv ?? MLXArray.zeros([1, shortConvStateLen, width], dtype: hiddenA.dtype)
+        guard convStateA.shape == [1, shortConvStateLen, width], convStateA.dtype == .bfloat16
+        else { return .fallback }
+        let historyAB = concatenated(
+            [previousA, firstIds.asType(.int64), secondIds.asType(.int64)], axis: 1)
+        let embeddingsAB: MLXArray
+        if Qwen4ExpPLEDeferred.isEnabled(),
+            let scope = CBv2DeferredHostFill.current,
+            let deferred = pleEmbedding.deferredGather(tokenRows: 8)
+        {
+            embeddingsAB = deferred.values.reshaped(1, 8, tables.embedDim).asType(hiddenA.dtype)
+            let tables = self.tables
+            let ssmInput = stateA?.ssm
+            scope.register {
+                let wA = firstIds.reshaped(-1).asArray(Int32.self)
+                let wB = secondIds.reshaped(-1).asArray(Int32.self)
+                let ctx = Self.hostContext(ssmInput, tables: tables)
+                let window = (0 ..< 4).map { Int(wA[$0]) } + (0 ..< 4).map { Int(wB[$0]) }
+                var flat: [Int] = []
+                flat.reserveCapacity(8 * tables.ngramHeads)
+                for ids in Qwen4ExpNGramIDs.ids(
+                    history: ctx + window, inputWidth: 8, tables: tables)
+                {
+                    flat.append(contentsOf: ids)
+                }
+                deferred.fill(flat)
+            }
+            Qwen4ExpPLEDeferredInvocation.recordDeferred()
+        } else {
+            let ids =
+                (ngramIDKernel
+                    ? Qwen4ExpNGramIDKernel.apply(
+                        history: historyAB, inputWidth: 8, tables: tables) : nil)
+                ?? Qwen4ExpNGramIDs.gpuIds(history: historyAB, inputWidth: 8, tables: tables)
+            embeddingsAB = pleEmbedding.gather(ids, decode: true)
+                .reshaped(1, 8, tables.embedDim).asType(hiddenA.dtype)
+            Qwen4ExpPLEDeferredInvocation.recordEager()
+        }
+        guard let (rawKeysAB, valuesAB) = Qwen4ExpPLEPairProj.apply(
+            embeddingsAB, keyProj: keyProj, valueProj: valueProj),
+            let mixed = Qwen4ExpPLEMixKernel.applyPair8(
+                hiddenA: hiddenA, hiddenB: hiddenB, rawKeys: rawKeysAB, values: valuesAB,
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize),
+            let fast = Qwen4ExpPLEConvKernel.applyForwardPair8(
+                hiddenA: hiddenA, hiddenB: hiddenB, gated: mixed.gated, normed: mixed.normed,
+                convState: convStateA, conv1d: conv1d, shortConvStateLen: shortConvStateLen,
+                convDilation: convDilation, addResidual: addResidual)
+        else { return .fallback }
+        let stateLength = shortConvStateLen
+        func stageWindow(
+            _ evaluation: CBv2RecurrentStateEvaluation,
+            convIn: MLXArray, normedWin: MLXArray, historyWin: MLXArray,
+            finalConv: MLXArray, finalSSM: MLXArray
+        ) {
+            let replayInputs = [convIn, normedWin, historyWin]
+            let inputBytes = replayInputs.reduce(0) { $0 + $1.nbytes }
+            let final = [finalConv, finalSSM]
+            let finalBytes = finalConv.nbytes + finalSSM.nbytes
+            do {
+                try evaluation.stagePrefixReplay(
+                    modelLayerIndex: pleIndex, positions: 4,
+                    finalConv: finalConv, finalSSM: finalSSM,
+                    materializedByteCount: finalBytes + inputBytes,
+                    evaluationRoots: final + replayInputs,
+                    strictReplayRetainedByteCount: inputBytes,
+                    strictReplayRetainedRoots: replayInputs,
+                    fullAcceptanceRetainedByteCount: finalBytes,
+                    fullAcceptanceRetainedRoots: final,
+                    replay: { keep in
+                        let nextConv: MLXArray
+                        if keep >= stateLength {
+                            nextConv = normedWin[0..., (keep - stateLength) ..< keep, 0...]
+                        } else {
+                            nextConv = concatenated(
+                                [convIn[0..., keep ..< stateLength, 0...],
+                                 normedWin[0..., 0 ..< keep, 0...]], axis: 1)
+                        }
+                        let nextHistory = historyWin[0..., keep ..< (keep + context)]
+                            .asType(.float32).reshaped([1, 1, 1, context])
+                        return CBv2RecurrentLayerState(conv: nextConv, ssm: nextHistory)
+                    })
+            } catch {
+                preconditionFailure("Qwen4 PLE pair8 compact replay stage failed: \(error)")
+            }
+        }
+        let normedA = mixed.normed[0..., 0 ..< 4, 0...]
+        let normedB = mixed.normed[0..., 4 ..< 8, 0...]
+        let historyA = historyAB[0..., 0 ..< (context + 4)]
+        let historyB = historyAB[0..., 4 ..< (context + 8)]
+        let finalHistoryA = historyAB[0..., 4 ..< (4 + context)]
+            .asType(.float32).reshaped([1, 1, 1, context])
+        let finalHistoryB = historyAB[0..., 8 ..< (8 + context)]
+            .asType(.float32).reshaped([1, 1, 1, context])
+        stageWindow(
+            firstState, convIn: convStateA, normedWin: normedA, historyWin: historyA,
+            finalConv: fast.newConvA, finalSSM: finalHistoryA)
+        guard secondState.seedFromDetached(pleIndex, from: firstState) else {
+            return .seedFailed
+        }
+        stageWindow(
+            secondState, convIn: fast.newConvA, normedWin: normedB, historyWin: historyB,
+            finalConv: fast.newConvB, finalSSM: finalHistoryB)
+        return .ok(fast.outA, fast.outB)
+    }
+
     private func embedGPU(
         hidden: MLXArray, history: MLXArray, inputWidth: Int, decode: Bool = false
     ) -> MLXArray {
@@ -2136,6 +2281,7 @@ final class Qwen4ExpPLELayer: Module {
             conv1d: conv1d, shortConvStateLen: shortConvStateLen,
             convDilation: convDilation, channels: hcCount * hiddenSize)
         Qwen4ExpVerifyFold8.preCheck([keyProj, valueProj], widths: [1, 2, 3, 4])
+        Qwen4ExpPLEPairProj.preCheck(keyProj: keyProj, valueProj: valueProj)
     }
 
     /// Called after the engine drains, before the model container is dropped.

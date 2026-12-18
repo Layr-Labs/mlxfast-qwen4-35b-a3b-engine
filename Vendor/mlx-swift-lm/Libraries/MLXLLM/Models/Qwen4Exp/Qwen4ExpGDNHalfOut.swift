@@ -15,6 +15,14 @@ import MLXNN
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
     nonisolated(unsafe) static var verified = false
+    /// 16 KiB bank-conflict-free + `2x packed_uint4` staged kernel (strictly load-raced
+    /// against 18 KiB incumbent at `trials: 16, cutoff: 0.99`).
+    /// `DARKBLOOM_QWEN4_GDN_HALF_OUT_16K=0` keeps 18 KiB; `=force` skips race.
+    private static let fast16KMode: String =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_16K"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static let fast16KEnabled = !["0", "false", "off", "no"].contains(fast16KMode)
+    nonisolated(unsafe) private static var use16K = false
 
     static func supports(_ linear: Linear) -> QuantizedLinear? {
         guard let q = linear as? QuantizedLinear,
@@ -31,41 +39,214 @@ enum Qwen4ExpGDNHalfOut {
     static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
         // Launch order (`Qwen4ExpPrefillDense`).
         if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+        return launchDirect(x, q, fast16K: use16K)
+    }
+
+    static func launchDirect(_ x: MLXArray, _ q: QuantizedLinear, fast16K: Bool) -> MLXArray {
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
-        return kernel(
+        let active = fast16K ? kernel16K : kernel
+        return active(
             [x, q.weight, q.scales, q.biases!],
             template: [("T", x.dtype), ("K", k), ("N", n)],
             grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
     }
 
-    /// Both halves of a 512-row window against MLX's whole-window result.
+    /// Both halves of a 512-row window against MLX's whole-window result, plus
+    /// strict load-time race of 16 KiB `packed_uint4` vs 18 KiB incumbent on `T=256`.
     static func preCheck(_ linear: Linear?) {
         verified = false
+        use16K = false
         guard let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
+        var picked16K = false
         let ok = (try? withError { error -> Bool in
+            var exact16K = fast16KEnabled
             for seed in 0 ..< 2 {
                 let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
                 let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
                 let flat = x.reshaped([512, k])
                 let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+                    [launchDirect(flat[..<256], q, fast16K: false),
+                     launchDirect(flat[256...], q, fast16K: false)], axis: 0)
                 try error.check()
                 try checkedEval(want, got)
                 guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
+                if exact16K {
+                    let got16 = concatenated(
+                        [launchDirect(flat[..<256], q, fast16K: true),
+                         launchDirect(flat[256...], q, fast16K: true)], axis: 0)
+                    try error.check()
+                    try checkedEval(got16)
+                    if !Qwen4ExpPrefillMoE.sameBits(want, got16) { exact16K = false }
+                }
+            }
+            if exact16K {
+                if fast16KMode == "force" {
+                    picked16K = true
+                } else {
+                    var probes = [MLXArray]()
+                    for i in 0 ..< 3 {
+                        let p = (MLXRandom.normal([256, k], key: MLXRandom.key(UInt64(6320 + i)))
+                            * Float(i == 1 ? 8 : 1)).asType(.bfloat16)
+                        probes.append(p)
+                    }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(probes)
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "gdn-half-out T=256 16k vs 18k", outputs: 1, trials: 16, cutoff: 0.99
+                    ) { fast, i in
+                        let y = launchDirect(probes[i], q, fast16K: fast)
+                        try error.check()
+                        return [y]
+                    }
+                    try error.check()
+                    picked16K = faster
+                }
             }
             return true
         }) ?? false
         verified = ok
+        use16K = ok && picked16K
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        let mode = ok ? (use16K ? "same (16k)" : "same (18k)") : "DIFFERENT, off"
         FileHandle.standardError.write(
-            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
+            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", mode, ms).utf8))
     }
+
+    private static let kernel16K = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_staged_16k",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * 64];
+            qwen4_staged16k::qmm_t_nax_staged16k_impl<T, K, N, 0>(
+                w, scales, biases, x, y, Ws, int(x_shape[0]),
+                threadgroup_position_in_grid, threadgroups_per_grid.x, threadgroups_per_grid.y,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + staged16K + "\n",
+        ensureRowContiguous: true)
+
+    /// Bank-conflict-free 16,384 B (`2 TGs/core`) double-buffered 8-bit g64 NAX
+    /// staged GEMM with coalesced `2x packed_uint4` weight loads, zero dynamic
+    /// XOR inside the K loop, and `BAND` column-band grid remap (`BAND=0` linear).
+    /// Offline `applegpu_g17s`: `GPR=108, Spill=0B, TGP=16384B`.
+    static let staged16K = #"""
+namespace qwen4_staged16k {
+template <typename T> struct Loader8Vec {
+  const device uint32_t* src;
+  const device T* scales;
+  const device T* biases;
+  const int p0, off0, off1;
+  uint4 w0, w1;
+  T scale, bias;
+  METAL_FUNC Loader8Vec(
+      const device uint32_t* w_, const device T* sc_, const device T* bi_,
+      const int K, const uint sg, const uint lane) thread
+      : src(w_ + size_t((sg * 32 + lane) / 2) * size_t(K / 4) + size_t((sg * 32 + lane) & 1) * 8),
+        scales(sc_ + size_t((sg * 32 + lane) / 2) * size_t(K / 64)),
+        biases(bi_ + size_t((sg * 32 + lane) / 2) * size_t(K / 64)),
+        p0(int((sg * 32 + lane) & 1) * 2048 + (int((sg * 32 + lane) / 2) / 4) * 64 + (int((sg * 32 + lane) / 2) & 3) * 8),
+        off0(int((sg * 32 + lane) & 1) * 32), off1(int(((sg * 32 + lane) & 1) ^ 1) * 32) {}
+  METAL_FUNC void fetch(const int k) thread {
+    const device packed_uint4* p = (const device packed_uint4*)(src + (k >> 2));
+    w0 = uint4(p[0]); w1 = uint4(p[1]);
+    const int g = k >> 6; scale = scales[g]; bias = biases[g];
+  }
+  METAL_FUNC void store(threadgroup T* dst) const thread {
+    const float sf = float(scale), bf = float(bias);
+    const uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    threadgroup T* base = dst + p0;
+    const int offs[4] = {off0, off1, 1024 + off0, 1024 + off1};
+    STEEL_PRAGMA_UNROLL for (short i = 0; i < 4; i++) {
+      vec<T, 8> v;
+      STEEL_PRAGMA_UNROLL for (short j = 0; j < 8; j++) {
+        v[j] = static_cast<T>(sf * float((words[2 * i + (j >> 2)] >> (8 * (j & 3))) & 0xffu) + bf);
+      }
+      *(threadgroup vec<T, 8>*)(base + offs[i]) = v;
+    }
+  }
+};
+template <typename T, int K, int N, int BAND>
+METAL_FUNC void qmm_t_nax_staged16k_impl(
+    const device uint32_t* w, const device T* scales, const device T* biases,
+    const device T* x, device T* y, threadgroup T* Ws, const int M,
+    uint3 tid, const uint gx, const uint gy, const uint sg, const uint lane) {
+  if constexpr (BAND > 0) {
+    const uint idx = tid.y * gx + tid.x;
+    const uint first = idx / (uint(BAND) * gy) * uint(BAND);
+    const uint width = min(uint(BAND), gx - first), j = idx - first * gy;
+    tid.x = first + j % width; tid.y = j / width;
+  }
+  constexpr int tile_size = 64 * 64;
+  using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+  const int y_row = int(tid.y) * 64, y_col = int(tid.x) * 64;
+  Loader8Vec<T> loader(
+      w + size_t(y_col) * size_t(K / 4), scales + size_t(y_col) * size_t(K / 64),
+      biases + size_t(y_col) * size_t(K / 64), K, sg, lane);
+  const int tile_rows = min(64, M - y_row), sm = 16 * int(sg), rows = min(16, tile_rows - sm);
+  const short2 sc = BaseNAXFrag::get_coord();
+  const int r0 = min(sm + int(sc.y), tile_rows - 1), r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
+  const device T* x0 = x + size_t(y_row + r0) * size_t(K) + sc.x;
+  const device T* x1 = x + size_t(y_row + r1) * size_t(K) + sc.x;
+  NAXTile<float, 1, 4> Dtile; Dtile.clear();
+  vec<T, 4> a_cur[4][2], a_next[4][2];
+  const int lane_off0 = int(lane) * 4, lane_off1 = lane_off0 ^ 32;
+  loader.fetch(0); loader.store(Ws);
+  if (rows > 0) {
+    STEEL_PRAGMA_UNROLL for (short s = 0; s < 4; s++) {
+      a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
+      a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int k = 0, it = 0; k < K; k += 64, it++) {
+    const bool more = k + 64 < K;
+    if (more) loader.fetch(k + 64);
+    if (rows > 0) {
+      if (more) {
+        const int kn = k + 64;
+        STEEL_PRAGMA_UNROLL for (short s = 0; s < 4; s++) {
+          a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
+          a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
+        }
+      }
+      const threadgroup T* ws = Ws + (it & 1) * tile_size;
+      STEEL_PRAGMA_UNROLL for (short s = 0; s < 4; s++) {
+        frag_t a;
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { a[c] = a_cur[s][0][c]; a[4 + c] = a_cur[s][1][c]; }
+        const threadgroup T* panel = ws + s * 1024 + (s < 2 ? lane_off0 : lane_off1);
+        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j += 2) {
+          const threadgroup T* p0 = panel + j * 256, *p1 = p0 + 256;
+          frag_t b0, b1;
+          STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+            const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 128);
+            const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 128);
+            STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
+          }
+          BaseNAXFrag::mma(
+              Dtile.frag_at(0, j), Dtile.frag_at(0, j + 1), a,
+              metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+        }
+      }
+      if (more) {
+        STEEL_PRAGMA_UNROLL for (short s = 0; s < 4; s++) { a_cur[s][0] = a_next[s][0]; a_cur[s][1] = a_next[s][1]; }
+      }
+    }
+    if (more) { loader.store(Ws + ((it + 1) & 1) * tile_size); threadgroup_barrier(mem_flags::mem_threadgroup); }
+  }
+  if (rows <= 0) return;
+  y += size_t(y_row + sm) * size_t(N) + size_t(y_col);
+  if (rows == 16) Dtile.store(y, N); else Dtile.store_safe(y, N, short2(64, rows));
+}
+} // namespace qwen4_staged16k
+"""#
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_gdn_half_out_staged",

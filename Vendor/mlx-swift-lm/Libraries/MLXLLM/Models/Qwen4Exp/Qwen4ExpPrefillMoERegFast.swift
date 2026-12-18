@@ -49,6 +49,7 @@ enum Qwen4ExpPrefillMoERegFast {
     static func disable(_ reason: String) {
         verified = false
         packedVerified = false
+        Qwen4ExpPromptExpertForms.disable()
         Qwen4ExpPrefillMoEAhead.disable()
         log("off: \(reason)")
     }
@@ -474,7 +475,7 @@ enum Qwen4ExpPrefillMoERegFast {
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
         Qwen4ExpPromptExpertForms.begin()
         Qwen4ExpPrefillMoEAhead.begin()
-        var aheadProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
+        var raceProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -558,10 +559,10 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPrefillMoEAhead.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
-                        if name == "random" {
-                            aheadProbes.append(
+                        if name == "random" || name == "skewed" {
+                            raceProbes.append(
                                 .init(
-                                    gateUp: gateUp, x: x, sorted: s32,
+                                    routeName: name, gateUp: gateUp, x: x, sorted: s32,
                                     rowMap: gateUp ? s32.rowMap : nil, bank: bank))
                         }
                     }
@@ -570,8 +571,8 @@ enum Qwen4ExpPrefillMoERegFast {
             }) ?? false
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
-        Qwen4ExpPromptExpertForms.finish(ok)
-        Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
+        Qwen4ExpPromptExpertForms.finish(ok, probes: raceProbes)
+        Qwen4ExpPrefillMoEAhead.finish(ok, probes: raceProbes)
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
         log(
