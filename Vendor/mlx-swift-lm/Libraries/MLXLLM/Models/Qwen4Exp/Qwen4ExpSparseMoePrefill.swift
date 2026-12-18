@@ -115,7 +115,8 @@ enum Qwen4ExpSparseMoePrefill {
     /// shared block). When `tailRows > 0 && tailRows < x.dim(1)`, router and
     /// shared expert still run on the full window (keeping identical split-K
     /// reduction order on M5 Max), while routed MoE sort/GEMMs/combine run on
-    /// only the last `tailRows` rows and leading unread rows are zero-padded.
+    /// only the last `tailRows` rows. Unless the caller accepts a compact
+    /// tail, leading unread rows are zero-padded.
     /// `replicateLastRow` (narrow tail only): the routed rows are the last row
     /// `tailRows` times (its input, expert ids and scores), so the window keeps
     /// its row count, schedule and kernels, but streams only that row's eight
@@ -123,7 +124,7 @@ enum Qwen4ExpSparseMoePrefill {
     /// (`Qwen4ExpLastLayerTail.preCheckOneRowMoE`).
     static func apply(
         _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
-        replicateLastRow: Bool = false
+        replicateLastRow: Bool = false, compactTail: Bool = false
     ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
@@ -441,6 +442,10 @@ enum Qwen4ExpSparseMoePrefill {
         func finish(_ activeY: MLXArray) -> MLXArray {
             lock.withLock { calls += 1 }
             guard narrowTail else { return activeY }
+            if compactTail {
+                Qwen4ExpWork.count("tail_pad_concat", would: 1, did: Qwen4ExpWork.trimTail ? 0 : 1)
+                if Qwen4ExpWork.trimTail { return activeY }
+            }
             let zeros = MLXArray.zeros(
                 [x.dim(0), tailStart, activeY.dim(2)], dtype: activeY.dtype)
             return concatenated([zeros, activeY], axis: 1)

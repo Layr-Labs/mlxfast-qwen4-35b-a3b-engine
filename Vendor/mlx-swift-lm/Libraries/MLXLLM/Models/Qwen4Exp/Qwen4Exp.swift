@@ -3383,10 +3383,19 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
+        // Only the last-layer caller requests a tail. Move its two residual
+        // views here when the sparse branch returns the kept rows directly.
+        let compactTail: Bool = moeTailRows == 128 && mlpMixed.dim(1) == 320
+            && mlpHyper.dim(1) == 320 && mlpInject.dim(1) == 320
+            && Qwen4ExpLastLayerTail.mixVerified && Qwen4ExpLastLayerTail.mlpTailEnabled
+            && Qwen4ExpPromptTailHead.enabledInProcess && P.dumpDirectory == nil
+            && !P.evaluatingHooksArmed
         let mlpBranch = P.stage("moe") {
             if moeTailRows > 0 {
                 let oneRow: Bool = Qwen4ExpLastLayerTail.oneRowMoEVerified
-                return routedMLP(mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow)
+                return routedMLP(
+                    mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow,
+                    compactTail: compactTail)
             }
             let mlpInput = Qwen4ExpWeightWarm.beforeMLP(
                 mlpMixed,
@@ -3405,6 +3414,12 @@ final class Qwen4ExpDecoderLayer: Module {
             return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) })
         }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
+        if compactTail, mlpBranch.dim(1) == moeTailRows {
+            let start: Int = mlpHyper.dim(1) - moeTailRows
+            return .pending(
+                branch: mlpBranch, hyper: mlpHyper[0..., start..., 0...],
+                injection: mlpInject[0..., start..., 0...])
+        }
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
@@ -3418,12 +3433,15 @@ final class Qwen4ExpDecoderLayer: Module {
     /// `replicateLastRow` (with `tailRows > 0`, `Qwen4ExpLastLayerTail.oneRowMoEVerified`):
     /// the routed experts of the tail see only the last row, repeated, so only
     /// that row's output is meaningful (checked at load against the tail).
-    func routedMLP(_ x: MLXArray, tailRows: Int = 0, replicateLastRow: Bool = false) -> MLXArray {
+    func routedMLP(
+        _ x: MLXArray, tailRows: Int = 0, replicateLastRow: Bool = false, compactTail: Bool = false
+    ) -> MLXArray {
         guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
             if let fast = Qwen4ExpSparseMoePrefill.apply(
-                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow,
+                compactTail: compactTail)
             {
                 return fast
             }
@@ -7795,7 +7813,9 @@ extension Qwen4ExpTextModel {
         }
         var ok = run(fast: false)
         // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(
+            block: block, raceBlocks: model.layers.prefix(4).map { $0.mlp }
+        ), !run(fast: true) {
             Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
             ok = run(fast: false)
         }

@@ -267,7 +267,10 @@ enum Qwen4ExpGDNPrefill {
             depends(
                 input: inputs[0..., h..., 0...], dependencies: zCopy ? [recA.0, zA] : [recA.0]),
             B: 1, S: h)
-        guard let preB = prework(contiguous(a0.qkv[0..., (h - nKeep)..., 0...]), b0.qkv)
+        // Both prework variants store the last three raw xin rows before convolution.
+        let history: MLXArray? = Qwen4ExpWork.reuseHistory && nKeep == 3 ? preA.convState : nil
+        let stateB: MLXArray = history ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
+        guard let preB = prework(stateB, b0.qkv)
         else { return nil }
         let output: MLXArray
         let recB: (MLXArray, MLXArray)
@@ -295,6 +298,7 @@ enum Qwen4ExpGDNPrefill {
         gdn.qwen4ClearRowBatch()
         let newConvState = preB.convState ?? contiguous(b0.qkv[0..., (h - nKeep)..., 0...])
         let newSsmState = recB.1
+        Qwen4ExpWork.count("conv_copy", would: 1, did: history == nil ? 1 : 0)
         return (
             tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
             [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
