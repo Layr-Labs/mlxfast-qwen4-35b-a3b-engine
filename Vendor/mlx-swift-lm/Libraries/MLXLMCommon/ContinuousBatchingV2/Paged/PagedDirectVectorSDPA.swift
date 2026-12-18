@@ -1126,33 +1126,34 @@ enum PagedDirectVectorSDPA {
         const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
         const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
         const float q_scale = scale[0];
-        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        static_assert(NQ * D == BN * BD, "q_tg aliases outputs[0]");
+        threadgroup float* q_tg = &outputs[0][0];
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
         {
           const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
           const bool q_vec = (q_s3 == 1);
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {
-            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-            if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+            if (simd_gid == 0u) {
+              const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+              const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
               float tmp[8];
-              paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * tmp[j];
-                o[qi][j] = 0.0f;
+              if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+                paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
+              } else {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) tmp[j] = static_cast<float>(q[qb + int64_t(j) * q_s3]);
               }
-            } else {
               _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-                o[qi][j] = 0.0f;
-              }
+              for (int j = 0; j < 8; ++j) q_tg[qi * D + j * 32 + int(simd_lid)] = q_scale * tmp[j];
             }
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
             max_score[qi] = -metal::numeric_limits<float>::max();
             sum_exp_score[qi] = 0.0f;
           }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
         const device T* vbase_p = kbase + v_offset;
         float buf[8];
@@ -1181,7 +1182,7 @@ enum PagedDirectVectorSDPA {
           for (int qi = 0; qi < NQ; ++qi) {
             float s = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
             sc[qi] = simd_sum(s);
           }
           paged_direct_unpack8<T>(vp_cur, buf);
@@ -1206,7 +1207,7 @@ enum PagedDirectVectorSDPA {
             if (qi >= HPT || i < limit_a) {
               float s = 0.0f;
               _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
               sc[qi] = simd_sum(s);
             } else { sc[qi] = 0.0f; }
           }
@@ -1227,6 +1228,7 @@ enum PagedDirectVectorSDPA {
             g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
           }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_lid == 0u) {
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {

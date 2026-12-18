@@ -17,6 +17,15 @@ import MLXNN
 final class Qwen4ExpEmbedRows: @unchecked Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_MTP_EMBED_ROWS"
 
+    /// Extend the single-launch embed path to `B=1, T<=512` prefill.
+    /// Kill: `DARKBLOOM_QWEN4_LONG_EMBED_ROWS=0`.
+    static let longEnabled: Bool = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LONG_EMBED_ROWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
     static let enabledByEnvironment: Bool = {
         guard let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -42,7 +51,8 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
     /// `embed(ids)` for `[B, T]` int ids, or nil where the probe has not
     /// passed for this embedding or its layout is not 8-bit affine bf16.
     func apply(_ embed: Embedding, _ ids: MLXArray) -> MLXArray? {
-        guard ids.ndim == 2, ids.dim(1) <= 16,
+        guard ids.ndim == 2,
+            ids.dim(1) <= 16 || (Self.longEnabled && ids.dim(0) == 1 && ids.dim(1) <= 512),
             Self.enabledByEnvironment, let quantized = embed as? QuantizedEmbedding,
             let bound = lock.withLock({ () -> Bound? in
                 guard let checked, checked.0 == ObjectIdentifier(quantized),
