@@ -42,23 +42,40 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// The same for three upper bits: 768 codes, 128 factors, 4 limits, padding.
     static let upperStride3 = 912
     static let lowerStride3 = 768
-    /// Survivor tiles (of 62,020) above which a round counts as wasted. The
-    /// 3-bit scan reads less, so it can afford more of them.
-    static let busyTiles = bits == 3 ? 12_000 : 9_000
-    /// Upper bits: 4 (default) or 3.
-    static let bits: Int =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_BITS"]?
-        .trimmingCharacters(in: .whitespacesAndNewlines) == "3" ? 3 : 4
-    /// V3 4-bit path: drops the 127 MB lower plane (exact rescue reads the
-    /// checkpoint directly), pre-scales half2 factors, uses 8-block Cauchy-Schwarz
-    /// bounds, qwen4_lane_sum reductions, and fuses part_best (seeded by val_hat)
+    /// Explicit upper-bit override (`DARKBLOOM_QWEN4_PLANE_HEAD_BITS=3|4`).
+    private static let explicitBits: Int? = {
+        switch Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_BITS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        {
+        case "3": return 3
+        case "4": return 4
+        default: return nil
+        }
+    }()
+    /// V3 upper-only path: drops the lower plane (exact rescue reads the 6-bit
+    /// checkpoint directly), pre-scales half2 factors, uses 8-block
+    /// Cauchy-Schwarz bounds, qwen4_lane_sum reductions, and fuses part_best
     /// into scan. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_V3=0`.
     static let v3Enabled: Bool = {
-        guard bits == 4 else { return false }
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_V3"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// 3-bit V3 upper plane (opt-in via `DARKBLOOM_QWEN4_PLANE_HEAD_V3_3BIT=1`
+    /// or `DARKBLOOM_QWEN4_PLANE_HEAD_BITS=3`; default OFF so 4-bit V3 with
+    /// draft token seeding and 0 B spill `seedV3` avoids survivor blowups).
+    static let v3ThreeBitEnabled: Bool = {
+        if let explicitBits { return explicitBits == 3 }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_V3_3BIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+    static let v3ThreeBit: Bool = v3Enabled && v3ThreeBitEnabled
+    /// Upper bits: 3 (default via 3-bit V3) or 4.
+    static let bits: Int = (v3ThreeBit || (!v3Enabled && explicitBits == 3)) ? 3 : 4
+    /// Survivor tiles (of 62,020) above which a round counts as wasted. The
+    /// 3-bit scan reads less, so it can afford more of them.
+    static let busyTiles = bits == 3 ? 12_000 : 9_000
     /// Tiles one SIMD group of the 3-bit rescue looks at, far apart in the
     /// vocabulary because survivors come in clusters.
     static let rescueSpan3 = 16
@@ -78,8 +95,28 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let rescue: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
 
+        private static let noSeedsLock = NSLock()
+        nonisolated(unsafe) private static var noSeedsCache: [Int: MLXArray] = [:]
+
+        private static func normalizedSeeds(_ seedTokens: MLXArray?, rows: Int) -> MLXArray {
+            if let seedTokens, seedTokens.dtype == .int32 {
+                if seedTokens.ndim == 1, seedTokens.dim(0) == rows { return seedTokens }
+                if seedTokens.ndim == 2, seedTokens.dim(0) == 1, seedTokens.dim(1) == rows {
+                    return seedTokens.reshaped([rows])
+                }
+            }
+            return noSeedsLock.withLock {
+                if let cached = noSeedsCache[rows] { return cached }
+                let arr = MLXArray(Array(repeating: Int32(-1), count: rows))
+                noSeedsCache[rows] = arr
+                return arr
+            }
+        }
+
         /// `[tokens, flags, state]`, or empty when a launch is unavailable.
-        func run(_ x: MLXArray, _ planes: MLXArray, _ sources: [MLXArray]) -> [MLXArray] {
+        func run(
+            _ x: MLXArray, _ planes: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray? = nil
+        ) -> [MLXArray] {
             let prepared = terms([x])
             if let top {
                 guard prepared.count == 2,
@@ -92,10 +129,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 let out = merge([state])
                 return out.count == 2 ? [out[0], out[1], state] : []
             }
+            let seedHint = Self.normalizedSeeds(seedTokens, rows: x.dim(1))
             guard prepared.count == 4, sources.count == 3,
                 case let scanned = scan([prepared[1], prepared[2], prepared[3], planes]),
                 scanned.count == 2,
-                let bar = seeds([prepared[0], scanned[1], sources[0], sources[1], sources[2]]).first,
+                let bar = seeds([
+                    prepared[0], scanned[1], seedHint, sources[0], sources[1], sources[2],
+                ]).first,
                 let state = rescue([prepared[0], scanned[0], bar, sources[0], sources[1], sources[2]]).first
             else { return [] }
             let out = merge([state])
@@ -137,6 +177,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     func pick(_ linear: Linear?, x: MLXArray, limit: Int)
         -> (tokens: MLXArray, nonFinite: MLXArray)?
     {
+        pick(linear, x: x, limit: limit, seedTokens: nil)
+    }
+
+    /// Draft-seeded overload: `seedTokens` (`[W]` or `[1, W]` int32; `<0` or `>=limit`
+    /// ignored) are scored exactly from the 6-bit checkpoint alongside the scan's top
+    /// candidate tile to raise `bar[t]` before rescue while staying 100% bit-exact.
+    func pick(_ linear: Linear?, x: MLXArray, limit: Int, seedTokens: MLXArray?)
+        -> (tokens: MLXArray, nonFinite: MLXArray)?
+    {
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
@@ -144,7 +193,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             Self.identities([head.weight, head.scales, biases]) == bank.identities,
             admitted()
         else { return nil }
-        let out = route.run(x, bank.planes, bank.sources)
+        let out = route.run(x, bank.planes, bank.sources, seedTokens: seedTokens)
         guard out.count == 3 else { return nil }
         lock.withLock { last = (out[2], x.dim(1)) }
         return (out[0], out[1])
@@ -198,12 +247,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         guard let ids = Self.identities(sources) else { return }
         let bank: Bank? = try? withError { error -> Bank? in
-            let split = Self.bits == 3
-            let v3 = !split && Self.v3Enabled
-            let packKernel = split ? Self.pack3 : (v3 ? Self.packV3 : Self.pack)
-            let stride = split
-                ? Self.upperStride3 + Self.lowerStride3
-                : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
+            let v3 = Self.v3Enabled
+            let v3Split = Self.v3ThreeBit
+            let legacySplit = !v3 && Self.bits == 3
+            let packKernel = v3
+                ? (v3Split ? Self.pack3V3 : Self.packV3)
+                : (legacySplit ? Self.pack3 : Self.pack)
+            let stride = v3
+                ? (v3Split ? Self.upperStride3 : Self.upperStride)
+                : (legacySplit ? Self.upperStride3 + Self.lowerStride3 : Self.upperStride + Self.lowerStride)
             guard let planes = packKernel(
                 sources, grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
                 outputShapes: [[Self.tiles * stride]],
@@ -215,9 +267,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
             var routes: [Int: Route] = [:]
             for rows in 2 ... 4 {
-                var route = split
-                    ? Self.route3(rows: rows, limit: limit)
-                    : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
+                var route = v3
+                    ? Self.routeV3(rows: rows, limit: limit, threeBit: v3Split)
+                    : (legacySplit ? Self.route3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 // K2: the new seed / rescue launches against today's V3 route,
@@ -225,7 +277,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 // on every probe; any difference keeps today's route. Two and three
                 // rows only: at four rows (copied text) the base's form was faster.
                 if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
-                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
+                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true, threeBit: v3Split)
                     try error.check()
                     var same = true
                     for x in probes {
@@ -244,13 +296,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         }
                     }
                     FileHandle.standardError.write(Data(
-                        ("[qwen4-k2] plane head v3 rows=\(rows) seed_wide=\(Self.k2SeedWide && Self.seedV3WideKernel != nil) "
+                        ("[qwen4-k2] plane head v3\(v3Split ? " 3-bit" : "") rows=\(rows) "
+                            + "seed_wide=\(Self.k2SeedWide && Self.seedV3WideKernel != nil) "
                             + "rescue_split=\(Self.k2RescueSplit && Self.rescueV3SplitKernel != nil) "
                             + "\(same ? "bit-exact, served" : "MISMATCH, kept today's route")\n").utf8))
                     if same { route = k2 }
                 }
                 var same = true
-                for x in probes {
+                for (probeIndex, x) in probes.enumerated() {
                     let out = route.run(x, planes, sources)
                     guard out.count == 3,
                         let reference = CBv2ParallelArgMax.pick(
@@ -260,20 +313,46 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         break
                     }
                     // A flagged position commits nothing, so its token is not read.
-                    let flags = all(out[1] .== reference.nonFinite)
-                    let tokens = all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0))
+                    var checks = [
+                        all(out[1] .== reference.nonFinite),
+                        all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0)),
+                    ]
+                    // Also check draft-seeded execution (exact winner, wrong id, -1, out-of-range)
+                    // on representative clear-winner, near-tie, noise, zero, and non-finite probes.
+                    if v3, probeIndex < 6 || (probeIndex >= 48 && probeIndex < 54) || probeIndex >= 96 {
+                        let seedHint: MLXArray
+                        if probeIndex % 3 == 0 {
+                            seedHint = reference.tokens
+                        } else if probeIndex % 3 == 1 {
+                            seedHint = MLXArray((0 ..< rows).map {
+                                Int32($0 == rows - 1 ? -1 : ($0 == 0 ? limit : (probeIndex * 131 + $0 * 997) % limit))
+                            })
+                        } else {
+                            seedHint = MLXArray((0 ..< rows).map {
+                                Int32($0 % 2 == 0 ? (Self.n - 1) : ((probeIndex * 503 + $0 * 17) % limit))
+                            })
+                        }
+                        let seededOut = route.run(x, planes, sources, seedTokens: seedHint)
+                        guard seededOut.count == 3 else {
+                            same = false
+                            break
+                        }
+                        checks.append(all(seededOut[1] .== reference.nonFinite))
+                        checks.append(
+                            all((seededOut[0] .== reference.tokens) .|| (reference.nonFinite .!= 0)))
+                    }
                     try error.check()
-                    try checkedEval(flags, tokens)
-                    guard flags.item(Bool.self), tokens.item(Bool.self) else {
+                    try checkedEval(checks)
+                    guard checks.allSatisfy({ $0.item(Bool.self) }) else {
                         same = false
                         break
                     }
                 }
                 guard same else { continue }
                 // The first three probes have a clear winner, as accepted text does.
-                let label = split
-                    ? "plane head 3 bits rows=\(rows)"
-                    : (v3 ? "plane head v3 rows=\(rows)" : "plane head rows=\(rows)")
+                let label = v3
+                    ? (v3Split ? "plane head v3 3-bit rows=\(rows)" : "plane head v3 rows=\(rows)")
+                    : (legacySplit ? "plane head 3 bits rows=\(rows)" : "plane head rows=\(rows)")
                 let faster = try Self.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
                     label, outputs: 2
                 ) { alternative, i in
@@ -298,7 +377,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             busy = 0
             pause = 0
         }
-        let tag = Self.bits == 3 ? "3 upper bits, " : (Self.v3Enabled ? "v3 4-bit, " : "")
+        let tag = Self.v3ThreeBit
+            ? "v3 3-bit, "
+            : (Self.v3Enabled ? "v3 4-bit, " : (Self.bits == 3 ? "3 upper bits, " : ""))
         FileHandle.standardError.write(
             Data("[qwen4-plane-head] \(tag)selected widths \(bank?.routes.keys.sorted() ?? [])\n".utf8))
     }
@@ -331,7 +412,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     }
 
     /// `k2`: the K2 forms where their switch is on and their text was found.
-    private static func routeV3(rows: Int, limit: Int, k2: Bool = false) -> Route {
+    private static func routeV3(
+        rows: Int, limit: Int, k2: Bool = false, threeBit: Bool = false
+    ) -> Route {
         let partCount = (limit + 15) / 16
         let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
         let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
@@ -344,7 +427,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows, 8, 256], [rows, 8, 32], [rows, 16]],
                 outputDTypes: [.float32, .float16, .float32, .float32]),
-            scan: scanV3Kernel.prepare(
+            scan: (threeBit ? scan3V3Kernel : scanV3Kernel).prepare(
                 template: shape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
@@ -1082,13 +1165,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    // MARK: V3 4-bit upper-only plane (no lower plane, 8-block CS, lane sums, fused seed candidate).
+    // MARK: V3 3-bit / 4-bit upper-only plane (no lower plane, 8-block CS, lane sums, draft-seeded).
 
     private static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers
     private static let packV3 = MLXFast.metalKernel(
         name: "qwen4_plane_head_pack_v3",
         inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
-        source: packV3Source, header: headerV3, ensureRowContiguous: true)
+        source: makePackV3Source(threeBit: false), header: headerV3, ensureRowContiguous: true)
+    private static let pack3V3 = MLXFast.metalKernel(
+        name: "qwen4_plane_head_pack_3v3",
+        inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
+        source: makePackV3Source(threeBit: true), header: headerV3, ensureRowContiguous: true)
     private static let termsV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_terms_v3",
         inputNames: ["x"], outputNames: ["terms", "scan_x", "sums_hat", "meta"],
@@ -1096,10 +1183,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     private static let scanV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_scan_v3",
         inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
-        source: scanV3Source, header: headerV3, ensureRowContiguous: true)
+        source: makeScanV3Source(threeBit: false), header: headerV3, ensureRowContiguous: true)
+    private static let scan3V3Kernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_scan_3v3",
+        inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+        source: makeScanV3Source(threeBit: true), header: headerV3, ensureRowContiguous: true)
     private static let seedV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed_v3",
-        inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
+        inputNames: ["terms", "part_best", "seed_tokens", "w", "scales", "biases"],
+        outputNames: ["seeds"],
         source: seedV3Source, header: headerV3, ensureRowContiguous: true)
     private static let rescueV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_rescue_v3",
@@ -1160,11 +1252,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     private static let seedV3WideKernel: MLXFast.MLXFastKernel? = seedV3WideSource.map {
         MLXFast.metalKernel(
             name: "qwen4_plane_head_seed_v3_wide",
-            inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
+            inputNames: ["terms", "part_best", "seed_tokens", "w", "scales", "biases"],
+            outputNames: ["seeds"],
             source: $0, header: headerV3, ensureRowContiguous: true)
     }
 
     private static let v3Helpers = """
+        inline uint4 plane_unpack3_v3(const device uint* p) {
+            const uint3 w = uint3(p[0], p[1], p[2]);
+            return uint4(w, (w.x >> 24) | ((w.y >> 24) << 8) | ((w.z >> 24) << 16));
+        }
+
         inline half plane_half_up(float v) {
             if (!(v > 0.0f)) return half(0.0h);
             if (v >= 65504.0f || !isfinite(v)) return half(INFINITY);
@@ -1185,6 +1283,55 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 w6[4] = q[2] >> 4;
                 w6[5] = q[3] << 2;
             }
+        }
+
+        // Single-token 4-row exact 6-bit tile evaluation (0 B register spill in seed).
+        template <typename T>
+        inline void plane_exact_tile_1t_raw(
+            const device uint* w, const device T* scales, const device T* biases,
+            const device float* terms, uint tile, uint t, uint lane,
+            thread float (&result)[4]
+        ) {
+            const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+            for (uint k = 0; k < 8; ++k) {
+                const device float* p = terms + (t * 8u + k) * 288u;
+                float xt[8];
+                for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+                plane_scale(xt);
+                const float sum = p[256u + lane];
+                const device ushort* src = base_w + k * 96u;
+                for (uint r = 0; r < 4; ++r) {
+                    const device ushort* v = src + r * 768u;
+                    const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+                    float wf[12];
+                    plane_fragments_raw(bits, wf);
+                    const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+                    result[r] += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), sum);
+                }
+            }
+        }
+
+        // Single-row exact 6-bit logit for draft token seeding directly from checkpoint.
+        template <typename T>
+        inline float plane_exact_row_raw(
+            const device uint* w, const device T* scales, const device T* biases,
+            const device float* terms, uint row_id, uint t, uint lane
+        ) {
+            const device ushort* base_w = (const device ushort*)w + row_id * 768u + lane * 3u;
+            float acc = 0.0f;
+            for (uint k = 0; k < 8; ++k) {
+                const device ushort* v = base_w + k * 96u;
+                const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+                float wf[12];
+                plane_fragments_raw(bits, wf);
+                const uint idx = row_id * 32u + k * 4u + lane / 8u;
+                const device float* p = terms + (t * 8u + k) * 288u;
+                float xt[8];
+                for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+                plane_scale(xt);
+                acc += plane_dot(wf, xt, float(scales[idx]), float(biases[idx]), p[256u + lane]);
+            }
+            return simd_sum(acc);
         }
 
         // Exact 6-bit packed-head partials directly from checkpoint weights (zero lower plane).
@@ -1221,61 +1368,74 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    private static let packV3Source = """
-        const uint lane = thread_position_in_threadgroup.x;
-        const uint block = thread_position_in_threadgroup.y;
-        const uint tile = threadgroup_position_in_grid.z;
-        device uint* upper = bank + tile * 1168u;
-        const device ushort* src = (const device ushort*)w
-            + tile * 4u * 768u + block * 96u + lane * 3u;
-        uint4 high = uint4(0);
-        float4 rest = float4(0.0f);
-        float4 hi_sq = float4(0.0f);
-        float4 size = float4(0.0f);
-        for (uint r = 0; r < 4; ++r) {
-          const device ushort* v = src + r * 768u;
-          const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
-          const uint idx = (tile * 4u + r) * 32u + block * 4u + lane / 8u;
-          const float s_raw = float(scales[idx]);
-          const float b_raw = float(biases[idx]);
-          const half h_s4 = half(4.0f * s_raw);
-          const half h_mid = half(b_raw + 1.5f * s_raw);
-          const float s4_h = float(h_s4);
-          const float mid_h = float(h_mid);
-          if (!isfinite(h_s4) || !isfinite(h_mid)) { rest[r] = INFINITY; }
-          for (uint i = 0; i < 8; ++i) {
-            const uint q = uint(bits >> (6 * i)) & 63u;
-            const uint hi = q >> 2;
-            high[r] |= hi << (8 * (i % 4) + 4 * (i / 4));
-            const float w_ex = float(q) * s_raw + b_raw;
-            const float w_ap = float(hi) * s4_h + mid_h;
-            const float d = metal::abs(w_ex - w_ap) + metal::abs(mid_h - b_raw) * 0.015625f;
-            rest[r] += d * d;
-            const float wh = metal::abs(float(hi) * s4_h);
-            hi_sq[r] += wh * wh;
-            const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
-            size[r] += a * a;
-          }
-        }
-        ((device uint4*)(upper + block * 128u))[lane] = high;
-        if (lane < 16u) {
-          const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
-          const float s = float(scales[idx]);
-          const float b = float(biases[idx]);
-          upper[1024u + block * 16u + lane] =
-              as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));
-        }
-        rest = simd_sum(rest);
-        hi_sq = simd_sum(hi_sq);
-        size = simd_sum(size);
-        if (lane == 0u) {
-          const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1p-11f
-              + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);
-          half4 hb;
-          for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
-          ((device half4*)(upper + 1152u))[block] = hb;
-        }
-        """
+    /// V3 upper-only packer: 3-bit (`912u` stride, -63.6 MB/scan vs 4-bit) or 4-bit (`1168u`).
+    private static func makePackV3Source(threeBit: Bool) -> String {
+        let stride = threeBit ? "912u" : "1168u"
+        let facOff = threeBit ? "768u" : "1024u"
+        let bndOff = threeBit ? "896u" : "1152u"
+        let mult = threeBit ? "8.0f" : "4.0f"
+        let halfStep = threeBit ? "3.5f" : "1.5f"
+        let shift = threeBit ? "3" : "2"
+        let packBit = threeBit
+            ? "high[r] |= hi << (3 * i);"
+            : "high[r] |= hi << (8 * (i % 4) + 4 * (i / 4));"
+        let storeCodes = threeBit
+            ? """
+              for (uint i = 0; i < 3; ++i) {
+                upper[block * 96u + lane * 3u + i] = high[i] | (((high.w >> (8 * i)) & 255u) << 24);
+              }
+              """
+            : "((device uint4*)(upper + block * 128u))[lane] = high;"
+        return """
+            const uint lane = thread_position_in_threadgroup.x;
+            const uint block = thread_position_in_threadgroup.y;
+            const uint tile = threadgroup_position_in_grid.z;
+            device uint* upper = bank + tile * \(stride);
+            const device ushort* src = (const device ushort*)w
+                + tile * 4u * 768u + block * 96u + lane * 3u;
+            uint4 high = uint4(0);
+            float4 rest = float4(0.0f), hi_sq = float4(0.0f), size = float4(0.0f);
+            for (uint r = 0; r < 4; ++r) {
+              const device ushort* v = src + r * 768u;
+              const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+              const uint idx = (tile * 4u + r) * 32u + block * 4u + lane / 8u;
+              const float s_raw = float(scales[idx]);
+              const float b_raw = float(biases[idx]);
+              const half h_s = half(\(mult) * s_raw);
+              const half h_mid = half(b_raw + \(halfStep) * s_raw);
+              const float s_h = float(h_s), mid_h = float(h_mid);
+              if (!isfinite(h_s) || !isfinite(h_mid)) { rest[r] = INFINITY; }
+              for (uint i = 0; i < 8; ++i) {
+                const uint q = uint(bits >> (6 * i)) & 63u;
+                const uint hi = q >> \(shift);
+                \(packBit)
+                const float w_ex = float(q) * s_raw + b_raw;
+                const float w_ap = float(hi) * s_h + mid_h;
+                const float d = metal::abs(w_ex - w_ap) + metal::abs(mid_h - b_raw) * 0.015625f;
+                rest[r] += d * d;
+                const float wh = metal::abs(float(hi) * s_h);
+                hi_sq[r] += wh * wh;
+                const float a = 63.0f * metal::abs(s_raw) + metal::abs(b_raw);
+                size[r] += a * a;
+              }
+            }
+            \(storeCodes)
+            if (lane < 16u) {
+              const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
+              const float s = float(scales[idx]), b = float(biases[idx]);
+              upper[\(facOff) + block * 16u + lane] =
+                  as_type<uint>(half2(half(\(mult) * s), half(b + \(halfStep) * s)));
+            }
+            rest = simd_sum(rest); hi_sq = simd_sum(hi_sq); size = simd_sum(size);
+            if (lane == 0u) {
+              const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1p-11f
+                  + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);
+              half4 hb;
+              for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
+              ((device half4*)(upper + \(bndOff)))[block] = hb;
+            }
+            """
+    }
 
     private static let termsV3Source = """
         const uint t = threadgroup_position_in_grid.y;
@@ -1303,7 +1463,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float inv = (ok && tot > 0.0f) ? (1.0f / sn) : 0.0f;
           tg_inv[0] = inv;
           for (uint k = 0; k < 8; ++k) {
-            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
+            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-4f) : 1.0f;
           }
           meta[t * 16u + 8u] = sn;
         }
@@ -1315,96 +1475,111 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         sums_hat[(t * 8u + block) * 32u + lane] = lsum * inv;
         """
 
-    private static let scanV3Source = """
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint tg = threadgroup_position_in_grid.z;
-        const uint tile = tg * 4u + sg;
-        threadgroup uint tg_words[TC][4];
-        if (tile * 4u < uint(LIMIT)) {
-          const device uint* upper = bank + tile * 1168u;
-          const device uint4* factors = (const device uint4*)(upper + 1024u);
-          float partial[TC][4];
-          _Pragma("clang loop unroll(full)")
-          for (int t = 0; t < TC; ++t) {
-            partial[t][0] = 0.0f; partial[t][1] = 0.0f;
-            partial[t][2] = 0.0f; partial[t][3] = 0.0f;
-          }
-          for (uint k = 0; k < 8; ++k) {
-            const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];
-            const uint4 f = factors[k * 4u + lane / 8u];
-            half4 a[TC], b[TC];
-            float sums[TC];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
-              a[t] = hx[2u * lane];
-              b[t] = hx[2u * lane + 1u];
-              sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 4; ++r) {
+    private static func makeScanV3Source(threeBit: Bool) -> String {
+        let stride = threeBit ? "912u" : "1168u"
+        let facOff = threeBit ? "768u" : "1024u"
+        let bndOff = threeBit ? "896u" : "1152u"
+        let loadCodes = threeBit
+            ? "const uint4 codes = plane_unpack3_v3(upper + k * 96u + lane * 3u);"
+            : "const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];"
+        let unpack = threeBit
+            ? """
+              const uint c = codes[r], ch = c >> 12u;
+              const float4 lo = float4(c & 7u, (c >> 3u) & 7u, (c >> 6u) & 7u, (c >> 9u) & 7u);
+              const float4 hi = float4(ch & 7u, (ch >> 3u) & 7u, (ch >> 6u) & 7u, (ch >> 9u) & 7u);
+              """
+            : """
               const uchar4 c = as_type<uchar4>(codes[r]);
               const float4 lo = float4(c & uchar4(15));
               const float4 hi = float4(c >> uchar4(4));
-              const half2 sm = as_type<half2>(f[r]);
-              const float s4 = float(sm.x);
-              const float mid = float(sm.y);
+              """
+        return """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.z;
+            const uint tile = tg * 4u + sg;
+            threadgroup uint tg_words[TC][4];
+            if (tile * 4u < uint(LIMIT)) {
+              const device uint* upper = bank + tile * \(stride);
+              const device uint4* factors = (const device uint4*)(upper + \(facOff));
+              float partial[TC][4];
               _Pragma("clang loop unroll(full)")
               for (int t = 0; t < TC; ++t) {
-                partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
-                    + mid * sums[t];
+                partial[t][0] = 0.0f; partial[t][1] = 0.0f;
+                partial[t][2] = 0.0f; partial[t][3] = 0.0f;
               }
-            }
-          }
-          const device half* reach_h = (const device half*)(upper + 1152u);
-          const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
-          constexpr int LS = (TC <= 2) ? 8 : 16;
-          float flat[LS];
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < LS; ++i) flat[i] = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (int t = 0; t < TC; ++t) {
-            for (int r = 0; r < 4; ++r) flat[t * 4 + r] = partial[t][r];
-          }
-          const float val_hat = qwen4_lane_sum<LS>(flat, lane);
-          const uint t_me = lane >> 2u;
-          const uint r_me = lane & 3u;
-          uint key_r = 0u, seed_r = 0u;
-          if (lane < uint(TC * 4) && r_me < ids) {
-            const device float* mt = meta + t_me * 16u;
-            const float norm_t = mt[8u];
-            float top_r;
-            if (isfinite(norm_t)) {
-              float err = 0.0f;
+              for (uint k = 0; k < 8; ++k) {
+                \(loadCodes)
+                const uint4 f = factors[k * 4u + lane / 8u];
+                half4 a[TC], b[TC];
+                float sums[TC];
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                  const device half4* hx = (const device half4*)(scan_x + (uint(t) * 8u + k) * 256u);
+                  a[t] = hx[2u * lane];
+                  b[t] = hx[2u * lane + 1u];
+                  sums[t] = sums_hat[(uint(t) * 8u + k) * 32u + lane];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 4; ++r) {
+                  \(unpack)
+                  const half2 sm = as_type<half2>(f[r]);
+                  const float s_hi = float(sm.x), mid = float(sm.y);
+                  _Pragma("clang loop unroll(full)")
+                  for (int t = 0; t < TC; ++t) {
+                    partial[t][r] += s_hi * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
+                        + mid * sums[t];
+                  }
+                }
+              }
+              const device half* reach_h = (const device half*)(upper + \(bndOff));
+              const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
+              constexpr int LS = (TC <= 2) ? 8 : 16;
+              float flat[LS];
               _Pragma("clang loop unroll(full)")
-              for (uint b = 0; b < 8; ++b) err += float(reach_h[b * 4u + r_me]) * mt[b];
-              top_r = (val_hat + err) * norm_t;
-              seed_r = plane_key(bfloat(val_hat * norm_t));
-            } else {
-              top_r = INFINITY;
+              for (int i = 0; i < LS; ++i) flat[i] = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                for (int r = 0; r < 4; ++r) flat[t * 4 + r] = partial[t][r];
+              }
+              const float val_hat = qwen4_lane_sum<LS>(flat, lane);
+              const uint t_me = lane >> 2u, r_me = lane & 3u;
+              uint key_r = 0u, seed_r = 0u;
+              if (lane < uint(TC * 4) && r_me < ids) {
+                const device float* mt = meta + t_me * 16u;
+                const float norm_t = mt[8u];
+                float top_r;
+                if (isfinite(norm_t)) {
+                  float err = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (uint b = 0; b < 8; ++b) err += float(reach_h[b * 4u + r_me]) * mt[b];
+                  top_r = (val_hat + err) * norm_t;
+                  seed_r = plane_key(bfloat(val_hat * norm_t));
+                } else {
+                  top_r = INFINITY;
+                }
+                key_r = plane_key(bfloat(top_r));
+              }
+              key_r = metal::max(key_r, simd_shuffle_down(key_r, 2));
+              key_r = metal::max(key_r, simd_shuffle_down(key_r, 1));
+              seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 2));
+              seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 1));
+              if ((lane & 3u) == 0u && t_me < uint(TC)) {
+                limits[tile * uint(TC) + t_me] = ushort(key_r);
+                tg_words[t_me][sg] = (seed_r << 16) | (65535u - tile);
+              }
+            } else if (lane < uint(TC)) {
+              limits[tile * uint(TC) + lane] = 0;
+              tg_words[lane][sg] = 0u;
             }
-            key_r = plane_key(bfloat(top_r));
-          }
-          key_r = metal::max(key_r, simd_shuffle_down(key_r, 2));
-          key_r = metal::max(key_r, simd_shuffle_down(key_r, 1));
-          seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 2));
-          seed_r = metal::max(seed_r, simd_shuffle_down(seed_r, 1));
-          if ((lane & 3u) == 0u && t_me < uint(TC)) {
-            limits[tile * uint(TC) + t_me] = ushort(key_r);
-            tg_words[t_me][sg] = (seed_r << 16) | (65535u - tile);
-          }
-        } else if (lane < uint(TC)) {
-          limits[tile * uint(TC) + lane] = 0;
-          tg_words[lane][sg] = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane < uint(TC)) {
-          part_best[tg * uint(TC) + lane] = metal::max(
-              metal::max(tg_words[lane][0], tg_words[lane][1]),
-              metal::max(tg_words[lane][2], tg_words[lane][3]));
-        }
-        """
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane < uint(TC)) {
+              part_best[tg * uint(TC) + lane] = metal::max(
+                  metal::max(tg_words[lane][0], tg_words[lane][1]),
+                  metal::max(tg_words[lane][2], tg_words[lane][3]));
+            }
+            """
+    }
 
     private static let seedV3Source = """
         const uint t = threadgroup_position_in_grid.z;
@@ -1424,9 +1599,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const uint tile = 65535u - (tw & 65535u);
         uint key = 0u;
         if (tile * 4u < uint(LIMIT)) {
-          float result[TC][4] = {};
-          plane_exact_raw<T, TC>(w, scales, biases, terms, tile, 1u << t, lane, result);
-          const float val = qwen4_lane_sum<4>(result[t], lane);
+          float result[4] = {};
+          plane_exact_tile_1t_raw<T>(w, scales, biases, terms, tile, t, lane, result);
+          const float val = qwen4_lane_sum<4>(result, lane);
           const int ids = metal::min(4, LIMIT - int(tile) * 4);
           uint k_me = 0u;
           if (int(lane) < ids) {
@@ -1436,6 +1611,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           k_me = metal::max(k_me, simd_shuffle_down(k_me, 2));
           k_me = metal::max(k_me, simd_shuffle_down(k_me, 1));
           key = k_me;
+        }
+        const int draft_id = seed_tokens[t];
+        if (draft_id >= 0 && draft_id < LIMIT && (uint(draft_id) >> 2u) != tile) {
+          const float dval = plane_exact_row_raw<T>(w, scales, biases, terms, uint(draft_id), t, lane);
+          const T dv = T(dval);
+          if (plane_finite(dv)) key = metal::max(key, plane_key(dv));
         }
         if (lane == 0u) seeds[t] = key;
         """

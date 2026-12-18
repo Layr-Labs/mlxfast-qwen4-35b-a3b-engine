@@ -72,7 +72,7 @@ enum Qwen4ExpGDNHalfOut {
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: """
-            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            threadgroup T Ws[2 * 64 * 64];
             qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
                 w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
                 threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
@@ -221,11 +221,13 @@ enum Qwen4ExpGDNHalfOut {
             typename T,
             short BROWS,
             short BCOLS,
-            short dst_ld,
             short tgp_size,
             short group_size,
             short bits>
         struct QuantizedBlockLoaderStaged {
+          static_assert(
+              BROWS == 64 && BCOLS == 64 && tgp_size == 128,
+              "Two writers per 64-column row");
           MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
           MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
           MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
@@ -272,12 +274,20 @@ enum Qwen4ExpGDNHalfOut {
             for (short i = 0; i < n_words; i++) {
               raw[i] = p[i];
             }
+            if constexpr (
+                BCOLS == 64 && group_size == 128 &&
+                (bits == 4 || bits == 6 || bits == 8)) {
+              if ((k & 64) != 0) {
+                return;
+              }
+            }
             const int g = (k + bj * pack_factor) / group_size;
             scale = scales[g];
             bias = biases[g];
           }
 
-          // Dequantize into registers, then write 8 values per store
+          // Dequantize into registers, then write 8 values per store into the
+          // bank-conflict-free 16 KiB XOR-swizzled layout.
           void store(threadgroup T* dst) const thread {
             constexpr short n_vals = n_reads * pack_factor;
             static_assert(n_vals % 8 == 0, "8-value stores");
@@ -293,16 +303,21 @@ enum Qwen4ExpGDNHalfOut {
               dequantize<T, pack_factor, bits>(
                   b + i * bytes_per_pack, scale, bias, v + i * pack_factor);
             }
-            dst += bi * dst_ld + bj * pack_factor;
+            const int row_base = (bi / 4) * 64 + (bi % 4) * 8;
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < n_vals; i += 8) {
-              *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+              const int col = bj * pack_factor + i;
+              const int panel = col / 16;
+              const int piece = ((col / 8) & 1) ^ (panel >> 1);
+              const int offset = panel * 1024 + row_base + piece * 32;
+              *(threadgroup vec<T, 8>*)(dst + offset) = *(thread vec<T, 8>*)(v + i);
             }
           }
         };
 
         // Each simdgroup computes SM rows and prefetches the next activation tile.
-        // Weights use two threadgroup buffers with one barrier between K steps.
+        // Weights use two swizzled 8 KiB threadgroup buffers (16 KiB total) with
+        // one barrier between K steps.
         template <
             typename T,
             int group_size,
@@ -333,14 +348,12 @@ enum Qwen4ExpGDNHalfOut {
 
           constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
           constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-          constexpr int BK_padded = (BK + 16 / sizeof(T));
-          constexpr int tile_size = BN * BK_padded;
+          constexpr int tile_size = BN * BK;
 
           using loader_w_t = QuantizedBlockLoaderStaged<
               T,
               BN,
               BK,
-              BK_padded,
               (BM / SM) * SIMD_SIZE,
               group_size,
               bits>;
@@ -400,31 +413,33 @@ enum Qwen4ExpGDNHalfOut {
               loader_w.fetch(k + BK);
             }
             if (rows > 0) {
-              const int kn = more ? k + BK : k;
-              STEEL_PRAGMA_UNROLL
-              for (short s = 0; s < BK / 16; s++) {
+              if (more) {
+                const int kn = k + BK;
                 STEEL_PRAGMA_UNROLL
-                for (short m = 0; m < TM; m++) {
-                  a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
-                  a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+                for (short s = 0; s < BK / 16; s++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; m++) {
+                    a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
+                    a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+                  }
                 }
               }
-              const threadgroup T* ws =
-                  Ws + (it & 1) * tile_size + sc.y * BK_padded + sc.x;
+              const threadgroup T* ws = Ws + (it & 1) * tile_size;
               STEEL_PRAGMA_UNROLL
               for (short s = 0; s < BK / 16; s++) {
+                const int lane_off = (int(simd_lid) * 4) ^ ((s >> 1) * 32);
                 STEEL_PRAGMA_UNROLL
                 for (short j = 0; j < BN / 16; j += 2) {
-                  const threadgroup T* p0 = ws + (j * 16) * BK_padded + s * 16;
-                  const threadgroup T* p1 = p0 + 16 * BK_padded;
+                  const threadgroup T* p0 = ws + s * 1024 + j * 256 + lane_off;
+                  const threadgroup T* p1 = p0 + 256;
                   frag_t b0;
                   frag_t b1;
                   STEEL_PRAGMA_UNROLL
                   for (short h = 0; h < 2; h++) {
                     const vec<T, 4> u0 =
-                        *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_padded);
+                        *(const threadgroup vec<T, 4>*)(p0 + h * 128);
                     const vec<T, 4> u1 =
-                        *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_padded);
+                        *(const threadgroup vec<T, 4>*)(p1 + h * 128);
                     STEEL_PRAGMA_UNROLL
                     for (short c = 0; c < 4; c++) {
                       b0[h * 4 + c] = u0[c];
@@ -450,19 +465,21 @@ enum Qwen4ExpGDNHalfOut {
                   }
                 }
               }
-              STEEL_PRAGMA_UNROLL
-              for (short s = 0; s < BK / 16; s++) {
+              if (more) {
                 STEEL_PRAGMA_UNROLL
-                for (short m = 0; m < TM; m++) {
-                  a_cur[s][m][0] = a_next[s][m][0];
-                  a_cur[s][m][1] = a_next[s][m][1];
+                for (short s = 0; s < BK / 16; s++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; m++) {
+                    a_cur[s][m][0] = a_next[s][m][0];
+                    a_cur[s][m][1] = a_next[s][m][1];
+                  }
                 }
               }
             }
             if (more) {
               loader_w.store(Ws + ((it + 1) & 1) * tile_size);
+              threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
           }
 
           if (rows <= 0) {

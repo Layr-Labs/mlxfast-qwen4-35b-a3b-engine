@@ -126,11 +126,20 @@ enum Qwen4ExpHCPrefillNax {
     }()
     nonisolated(unsafe) private static var stagedVerified = false
 
-    /// LATE: the plain up-tail kernel with its normed-stream loads moved from
-    /// before the up projection to after it. The same loads, products and sums;
-    /// fewer registers live through the projection. M5 Max bench, 512 tokens:
-    /// 58.5 -> 48.3 us. Checked at load against the plain kernel whatever the
-    /// switch says. `DARKBLOOM_QWEN4_HC_UP_TAIL_LATE` -> `lateEnabled`, read per call.
+    /// Swizzled 16 KiB double-buffered 4x1 kernel (1 barrier per K step, weight
+    /// + activation prefetch, 0 B spill on applegpu_g17s, no half01 handoff).
+    /// Kill: `DARKBLOOM_QWEN4_HC_UP_TAIL_SWIZZLE=0` (keeps single-buffered late).
+    static let swizzleLateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TAIL_SWIZZLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// LATE: bank-conflict-free 16 KiB XOR-swizzled double-buffered up-tail
+    /// kernel (or the legacy single-buffered late kernel when
+    /// `DARKBLOOM_QWEN4_HC_UP_TAIL_SWIZZLE=0`). Checked at load against the
+    /// plain kernel whatever the switch says.
+    /// `DARKBLOOM_QWEN4_HC_UP_TAIL_LATE` -> `lateEnabled`, read per call.
     nonisolated(unsafe) static var lateEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TAIL_LATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -304,9 +313,13 @@ enum Qwen4ExpHCPrefillNax {
         header: header,
         ensureRowContiguous: true)
 
-    // The plain kernel's text with the normed-stream loads after the up
-    // projection; nil if the text no longer has the expected blocks.
+    // Bank-conflict-free 16 KiB XOR-swizzled double-buffered up-tail kernel
+    // when `swizzleLateEnabled` is on; otherwise the legacy single-buffered
+    // plain kernel with normed-stream loads moved after the up projection.
     private static let lateKernel: MLXFast.MLXFastKernel? = {
+        if swizzleLateEnabled {
+            return swizzleDBKernel
+        }
         let loads = "        vec<T, 4> xq[2][2][2];"
         let gemm = "        hcn_acc C[2][2]"
         let tail = "        // qwen4_hc_tail per element"
@@ -327,131 +340,172 @@ enum Qwen4ExpHCPrefillNax {
             source: late, header: header, ensureRowContiguous: true)
     }()
 
-    private static let stagedKernel = MLXFast.metalKernel(
-        name: "qwen4_hc_up_tail_nax_staged",
+    private static let swizzleDBKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_up_tail_nax_swizzle_db",
         inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
         outputNames: ["mixed", "inj"],
-        source: stagedSource, header: header + stagedHeader, ensureRowContiguous: true)
+        source: swizzleDBSource, header: header + swizzleDBHeader, ensureRowContiguous: true)
 
-    // MLX quantized_nax.h, QuantizedBlockLoaderStaged / qmm_t_nax_staged_impl
-    // (Apple, MIT). Store four contiguous 64x16 slices per slot. This keeps
-    // both BF16 slots in 16 KiB while preserving aligned fragment reads.
-    private static let stagedHeader = #"""
-        struct HcnStage8 {
-          uint32_t words[8];
-          float s, b;
+    private static let stagedKernel = swizzleDBKernel
 
-          void fetch(const device uint32_t* src, float scale, float bias) thread {
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 8; i++) words[i] = src[i];
-            s = scale;
-            b = bias;
-          }
+    private static let swizzleDBHeader = #"""
+template <typename T, int bits>
+struct HcnSwizzleLoader {
+  using L = HcnLoader<bits>;
+  static constant constexpr short NW = L::NR * L::BPP / 4;
+  uint32_t raw[NW];
+  T scale, bias;
+  void fetch(const device uint8_t* src, const device T* sc, const device T* bs, int k) thread {
+    auto p = (const device uint32_t*)(src + k * L::BPP / L::PF);
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < NW; i++) raw[i] = p[i];
+    const int g = k / 64;
+    scale = sc[g]; bias = bs[g];
+  }
+  void store(threadgroup T* dst_tile, int bi, int bj_vals) const thread {
+    const float s = float(scale), b = float(bias);
+    T v[32];
+    if constexpr (bits == 8) {
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) {
+        const uint32_t wv = raw[i];
+        v[4 * i + 0] = static_cast<T>(s * float(wv & 0xffu) + b);
+        v[4 * i + 1] = static_cast<T>(s * float((wv >> 8) & 0xffu) + b);
+        v[4 * i + 2] = static_cast<T>(s * float((wv >> 16) & 0xffu) + b);
+        v[4 * i + 3] = static_cast<T>(s * float((wv >> 24) & 0xffu) + b);
+      }
+    } else if constexpr (bits == 4) {
+      _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; i++) {
+        const uint32_t wv = raw[i];
+        _Pragma("clang loop unroll(full)") for (short j = 0; j < 8; j++)
+          v[8 * i + j] = static_cast<T>(s * float((wv >> (4 * j)) & 0xfu) + b);
+      }
+    } else if constexpr (bits == 5) {
+      _Pragma("clang loop unroll(full)") for (int p = 0; p < 4; p++) {
+        const uint w0 = hcn_byte(raw, 5 * p), w1 = hcn_byte(raw, 5 * p + 1), w2 = hcn_byte(raw, 5 * p + 2),
+                   w3 = hcn_byte(raw, 5 * p + 3), w4 = hcn_byte(raw, 5 * p + 4);
+        v[8 * p + 0] = static_cast<T>(float(w0 & 0x1f) * s + b);
+        v[8 * p + 1] = static_cast<T>(float(((w0 & 0xe0) >> 5) + ((w1 & 0x3) << 3)) * s + b);
+        v[8 * p + 2] = static_cast<T>(float((w1 & 0x7c) >> 2) * s + b);
+        v[8 * p + 3] = static_cast<T>(float(((w1 & 0x80) >> 7) + ((w2 & 0xf) << 1)) * s + b);
+        v[8 * p + 4] = static_cast<T>(float(((w2 & 0xf0) >> 4) + ((w3 & 0x1) << 4)) * s + b);
+        v[8 * p + 5] = static_cast<T>(float((w3 & 0x3e) >> 1) * s + b);
+        v[8 * p + 6] = static_cast<T>(float(((w3 & 0xc0) >> 6) + ((w4 & 0x7) << 2)) * s + b);
+        v[8 * p + 7] = static_cast<T>(float((w4 & 0xf8) >> 3) * s + b);
+      }
+    } else if constexpr (bits == 6) {
+      _Pragma("clang loop unroll(full)") for (int p = 0; p < 8; p++) {
+        const uint w0 = hcn_byte(raw, 3 * p), w1 = hcn_byte(raw, 3 * p + 1), w2 = hcn_byte(raw, 3 * p + 2);
+        v[4 * p + 0] = static_cast<T>(float(w0 & 0x3f) * s + b);
+        v[4 * p + 1] = static_cast<T>(float(((w0 >> 6) & 0x03) + ((w1 & 0x0f) << 2)) * s + b);
+        v[4 * p + 2] = static_cast<T>(float(((w1 >> 4) & 0x0f) + ((w2 & 0x03) << 4)) * s + b);
+        v[4 * p + 3] = static_cast<T>(float((w2 >> 2) & 0x3f) * s + b);
+      }
+    }
+    const int row_base = (bi / 4) * 64 + (bi % 4) * 8;
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < 32; i += 8) {
+      const int col = bj_vals + i, panel = col / 16, piece = ((col / 8) & 1) ^ (panel >> 1);
+      *(threadgroup vec<T, 8>*)(dst_tile + panel * 1024 + row_base + piece * 32) = *(thread vec<T, 8>*)(v + i);
+    }
+  }
+};
+"""#
 
-          template <typename T>
-          void store(threadgroup T* dst) const thread {
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 4; i++) {
-              vec<T, 8> v;
-              _Pragma("clang loop unroll(full)")
-              for (short j = 0; j < 8; j++) {
-                uint32_t q = (words[2 * i + j / 4] >> (8 * (j % 4))) & 0xffu;
-                v[j] = static_cast<T>(s * float(q) + b);
-              }
-              *(threadgroup vec<T, 8>*)(dst + (i / 2) * 64 * 16 + (i % 2) * 8) = v;
-            }
-          }
-        };
-
-        """#
-
-    // Each SIMD group owns 16 rows and all four streams for 16 columns.
-    // It can reuse A across both stream pairs and finish the sum locally.
-    private static let stagedSource = #"""
-        static_assert(BITS == 8 && R == 256 && sizeof(T) == 2 && INJECT, "W8 decoder tiles");
-        constexpr int tile = 64 * 64;
-        threadgroup T Ws[2 * tile];
-        const uint t = thread_index_in_threadgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
-        const int y = int(threadgroup_position_in_grid.y) * 64;
-        const int h = int(threadgroup_position_in_grid.x) * 16;
-        const int m = y + int(sg) * 16;
-        const device T* xa = act + size_t(m) * R;
-
-        // Two threads per weight row, 32 consecutive bytes each.
-        const int bi = int(t) / 2;
-        const int bj = int(t) % 2;
-        const int row = (bi / 16) * H + h + bi % 16;
-        const device uint32_t* src = w + row * (R / 4) + bj * 8;
-        const int g = row * (R / 64);
-        threadgroup T* dst = Ws + bi * 16 + bj * 2 * 64 * 16;
-        HcnStage8 loader;
-        loader.fetch(src, float(scales[g]), float(biases[g]));
-        vec<T, 8> a[4];
-        _Pragma("clang loop unroll(full)")
-        for (short i = 0; i < 4; i++) {
-          a[i] = hcn_load_a<T, true>(xa + i * 16, R, fc, 16);
+    private static let swizzleDBSource = #"""
+constexpr int TS = 64 * 64;
+using L = HcnLoader<BITS>;
+constexpr int KW = R * L::BPP / L::PF, KG = R / 64;
+threadgroup T Ws[2 * TS];
+const int M = int(act_shape[0]);
+const uint t = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+const ushort lane = ushort(thread_index_in_simdgroup);
+const int y_row = int(threadgroup_position_in_grid.y) * 64, h0 = int(threadgroup_position_in_grid.x) * 16;
+const int bi = int(t) / 2, bj_vals = (int(t) & 1) * 32, wrow = (bi / 16) * H + h0 + (bi % 16);
+const device uint8_t* wsrc = (const device uint8_t*)w + size_t(wrow) * size_t(KW) + size_t(bj_vals) * L::BPP / L::PF;
+const device T* ssrc = scales + size_t(wrow) * size_t(KG);
+const device T* bsrc = biases + size_t(wrow) * size_t(KG);
+const int tile_rows = min(64, M - y_row), sm = 16 * int(sg), rows = min(16, tile_rows - sm);
+const short2 fc = hcn_frag_coord(lane);
+const int r0 = min(sm + int(fc.y), max(tile_rows - 1, 0)), r1 = min(sm + int(fc.y) + 8, max(tile_rows - 1, 0));
+const device T* x0 = act + size_t(y_row + r0) * size_t(R) + fc.x;
+const device T* x1 = act + size_t(y_row + r1) * size_t(R) + fc.x;
+HcnSwizzleLoader<T, BITS> loader;
+hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+vec<T, 4> a_cur[4][2], a_next[4][2];
+loader.fetch(wsrc, ssrc, bsrc, 0);
+loader.store(Ws, bi, bj_vals);
+if (rows > 0) {
+  _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+    a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
+    a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(disable)") for (int k = 0, it = 0; k < R; k += 64, it++) {
+  const bool more = k + 64 < R;
+  if (more) loader.fetch(wsrc, ssrc, bsrc, k + 64);
+  if (rows > 0) {
+    if (more) {
+      const int kn = k + 64;
+      _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+        a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
+        a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
+      }
+    }
+    const threadgroup T* ws = Ws + (it & 1) * TS;
+    _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+      const int lane_off = (int(lane) * 4) ^ ((s >> 1) * 32);
+      vec<T, 8> a;
+      _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) { a[c] = a_cur[s][0][c]; a[4 + c] = a_cur[s][1][c]; }
+      _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; j += 2) {
+        const threadgroup T* p0 = ws + s * 1024 + j * 256 + lane_off;
+        const threadgroup T* p1 = p0 + 256;
+        vec<T, 8> b0, b1;
+        _Pragma("clang loop unroll(full)") for (short h = 0; h < 2; h++) {
+          const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 128);
+          const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 128);
+          _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
         }
-        loader.store(dst);
-
-        hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
-        _Pragma("clang loop unroll(disable)")
-        for (int step = 0; step < R / 64; step++) {
-          // Publish this slot and retire all reads of the opposite slot.
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          const int next = step + 1;
-          const bool more = next < R / 64;
-          if (more) {
-            loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
-          }
-          const threadgroup T* wcur = Ws + (step & 1) * tile;
-          _Pragma("clang loop unroll(full)")
-          for (short i = 0; i < 4; i++) {
-            const vec<T, 8> av = a[i];
-            if (more) a[i] = hcn_load_a<T, true>(xa + next * 64 + i * 16, R, fc, 16);
-            _Pragma("clang loop unroll(full)")
-            for (short j = 0; j < 4; j += 2) {
-              const threadgroup T* p = wcur + i * 64 * 16 + j * 16 * 16;
-              const vec<T, 8> b0 = hcn_load_b<T, 16>(p, fc);
-              const vec<T, 8> b1 = hcn_load_b<T, 16>(p + 16 * 16, fc);
-              hcn_mma<T>(C[j], C[j + 1], av, b0, b1);
-            }
-          }
-          if (more) loader.store(dst + (next & 1) * tile);
-        }
-
-        // Match the rounded product + zero, then stream s + total in T.
-        _Pragma("clang loop unroll(full)")
-        for (short r = 0; r < 2; r++) {
-          const int outRow = m + fc.y + r * 8;
-          const device T* xr = xn + size_t(outRow) * (4 * H) + h + fc.x;
-          vec<T, 4> total;
-          _Pragma("clang loop unroll(full)")
-          for (short s = 0; s < 4; s++) {
-            const vec<T, 4> xq = *(const device vec<T, 4>*)(xr + s * H);
-            _Pragma("clang loop unroll(full)")
-            for (short c = 0; c < 4; c++) {
-              T up = static_cast<T>(C[s][r * 4 + c]);
-              T gate = hcn_sigmoid(up);
-              T product = gate * xq[c];
-              T lifted = product + T(0);
-              total[c] = s == 0 ? lifted : lifted + total[c];
-            }
-          }
-          device T* op = mixed + size_t(outRow) * H + h + fc.x;
-          _Pragma("clang loop unroll(full)")
-          for (short c = 0; c < 4; c++) op[c] = total[c] * T(0.25f);
-        }
-        if (threadgroup_position_in_grid.x == 0) {
-          for (int i = int(t); i < 64 * 4; i += 128) {
-            const size_t idx = size_t(y) * 4 + i;
-            T scaled = raw[idx] / T(4.0f);
-            T gate = hcn_sigmoid(scaled);
-            inj[idx] = T(2.0f) * gate;
-          }
-        }
-        """#
+        hcn_mma<T>(C[j], C[j + 1], a, b0, b1);
+      }
+    }
+    if (more) {
+      _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) { a_cur[s][0] = a_next[s][0]; a_cur[s][1] = a_next[s][1]; }
+    }
+  }
+  if (more) {
+    loader.store(Ws + ((it + 1) & 1) * TS, bi, bj_vals);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+if (rows > 0) {
+  const int m = y_row + sm;
+  _Pragma("clang loop unroll(full)") for (short r = 0; r < 2; r++) {
+    const int lr = int(fc.y) + int(r) * 8;
+    if (lr >= rows) continue;
+    const int outRow = m + lr;
+    const device T* xr = xn + size_t(outRow) * size_t(4 * H) + h0 + fc.x;
+    vec<T, 4> total;
+    _Pragma("clang loop unroll(full)") for (short s = 0; s < 4; s++) {
+      const vec<T, 4> xq = *(const device vec<T, 4>*)(xr + s * H);
+      _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
+        T product = hcn_sigmoid(static_cast<T>(C[s][r * 4 + c])) * xq[c];
+        T lifted = product + T(0);
+        total[c] = s == 0 ? lifted : lifted + total[c];
+      }
+    }
+    vec<T, 4> out_v;
+    _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) out_v[c] = total[c] * T(0.25f);
+    *(device vec<T, 4>*)(mixed + size_t(outRow) * size_t(H) + h0 + fc.x) = out_v;
+  }
+}
+if (INJECT && threadgroup_position_in_grid.x == 0) {
+  for (int i = int(t); i < 64 * 4; i += 128) {
+    const int row = y_row + i / 4;
+    if (row >= M) continue;
+    const int r = i % 4;
+    inj[size_t(row) * 4 + r] = T(2.0f) * hcn_sigmoid(raw[size_t(row) * 4 + r] / T(4.0f));
+  }
+}
+"""#
 
     static let header = #"""
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>

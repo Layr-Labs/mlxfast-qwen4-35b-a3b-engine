@@ -2307,6 +2307,61 @@ final class Qwen4ExpAttention: Module {
         return (left, right, folded)
     }
 
+    /// Single 8-row Q/K norm + RoPE + paired direct paged gated SDPA across two
+    /// consecutive 4-row dense verify windows (reads historical KV once across all
+    /// 8 queries and writes both windows in one Metal launch). Returns `nil` before
+    /// any cache mutation when ineligible.
+    func pairedAttend8(
+        joined: [MLXArray], left: MLXArray, right: MLXArray,
+        leftRawIndex: MLXArray, rightRawIndex: MLXArray,
+        cache: PagedLayerCache, expectedSecondOffset: Int
+    ) -> (first: MLXArray, second: MLXArray, viewB: PagedLayerCache)? {
+        guard Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
+            !cache.qwen4HasWriteFault,
+            cache.offset + 4 == expectedSecondOffset,
+            Qwen4ExpDenseIndexKeyOnly.isEnabled,
+            !Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                offset: cache.offset, compressRatio: indexer.compressRatio,
+                tokenBudget: indexer.tokenBudget),
+            cache.offset + 8 <= indexer.tokenBudget,
+            rope is RoPE, joined.count >= 4,
+            attentionHeads == 16, kvHeads == 2, headDim == 256
+        else { return nil }
+        let qsaType = Qwen4ExpNativeSparseGQA.activationType(joined[0].dtype)
+        guard qsaType == joined[0].dtype, PagedLayerCache.qwen4Pair8SDPAActive(qsaType) else {
+            return nil
+        }
+        let frontier = cache.offset
+        let qg = joined[0].reshaped(1, 8, attentionHeads, -1).split(parts: 2, axis: -1)
+        let qRaw = qg[0]
+        let gate = qg[1]
+        let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
+        let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
+        guard
+            let qk = Qwen4ExpQSAQKKernel.apply(
+                q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
+            cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
+            let res = cache.qwen4AttendDenseGatedPair8(
+                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
+        else { return nil }
+        _ = updateIndexer(
+            hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
+            length: 4, rawIndexKeys: leftRawIndex, needsQueries: false)
+        if !cache.qwen4HasWriteFault, cache.rows.count == 1 {
+            CBv2Qwen4IndexerBind.harvest(cache, into: cache.rows[0])
+        }
+        _ = updateIndexer(
+            hidden: right, cache: res.viewB, offset: frontier + 4, positionIds: nil,
+            textPositions: nil, length: 4, rawIndexKeys: rightRawIndex, needsQueries: false)
+        if !res.viewB.qwen4HasWriteFault, res.viewB.rows.count == 1 {
+            CBv2Qwen4IndexerBind.harvest(res.viewB, into: res.viewB.rows[0])
+        }
+        Qwen4ExpQSAInvocation.recordDense()
+        Qwen4ExpQSAInvocation.recordDense()
+        return (res.first.asType(left.dtype), res.second.asType(right.dtype), res.viewB)
+    }
+
     /// Single 8-row Q/K norm + RoPE launch for both four-row windows before
     /// either attention runs (`row 4 + l` uses `offset + 4`).
     func pairedQK(
@@ -4039,6 +4094,21 @@ final class Qwen4ExpTextModelInner: Module {
                 let input = layer.pairedAttentionInput(current, residual)
             else { return nil }
             let prepared = (input.left, input.right)
+            if input.projected.0.count >= 4, input.projected.1.count >= 4,
+                let pair8 = attention.pairedAttend8(
+                    joined: input.joined, left: input.left.mixer.1, right: input.right.mixer.1,
+                    leftRawIndex: input.projected.0[3], rightRawIndex: input.projected.1[3],
+                    cache: owner, expectedSecondOffset: position)
+            {
+                scope.views.append(pair8.viewB)
+                if let w = pair8.viewB.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
+                    !pair8.viewB.qwen4HasWriteFault
+                {
+                    let pair = attention.pairedOutput(pair8.first, pair8.second)
+                    return (prepared, (pair.0, pair.1))
+                }
+                return (prepared, (attention.verifyOutput(pair8.first), nil))
+            }
             let pairedQK = Qwen4ExpQSAQKKernel.pairActive
                 ? attention.pairedQK(
                     joined: input.joined, cache: owner, expectedSecondOffset: position)
@@ -4600,31 +4670,48 @@ final class Qwen4ExpTextModelInner: Module {
                     views.first.append(first)
                     viewA = first
                     if let input = layer.pairedAttentionInput(a, b) {
-                        // As `AdjacentLane.attend`: one launch for both input
-                        // projections, one 8-row Q/K norm+RoPE launch when
-                        // active, each window's write and read, one launch for
-                        // both output projections.
-                        let pairedQK =
-                            (Qwen4ExpQSAQKKernel.pairActive && Qwen4ExpQSAQKKernel.pairLeadEnabled)
-                            ? attention.pairedQK(
-                                joined: input.joined, cache: first,
-                                expectedSecondOffset: first.offset + 4)
-                            : nil
-                        let outA: MLXArray = attention.cbv2Forward(
-                            input.left.mixer.1, cache: first, projected: input.projected.0,
-                            preparedQK: pairedQK?.first, beforeOutput: true)
-                        guard Self.leadWindowBuilt(first),
-                            let next = first.speculativeWindowViewAfter(width: 4)
-                        else { return false }
-                        views.second.append(next)
-                        viewB = next
-                        let outB: MLXArray = attention.cbv2Forward(
-                            input.right.mixer.1, cache: next, projected: input.projected.1,
-                            preparedQK: pairedQK?.second, beforeOutput: true)
-                        guard Self.leadWindowBuilt(next) else { return false }
-                        let pair = attention.pairedOutput(outA, outB)
-                        prepared = (input.left, input.right)
-                        branches = (pair.0, pair.1)
+                        if input.projected.0.count >= 4, input.projected.1.count >= 4,
+                            let pair8 = attention.pairedAttend8(
+                                joined: input.joined, left: input.left.mixer.1,
+                                right: input.right.mixer.1,
+                                leftRawIndex: input.projected.0[3],
+                                rightRawIndex: input.projected.1[3],
+                                cache: first, expectedSecondOffset: first.offset + 4)
+                        {
+                            views.second.append(pair8.viewB)
+                            viewB = pair8.viewB
+                            guard Self.leadWindowBuilt(first), Self.leadWindowBuilt(pair8.viewB)
+                            else { return false }
+                            let pair = attention.pairedOutput(pair8.first, pair8.second)
+                            prepared = (input.left, input.right)
+                            branches = (pair.0, pair.1)
+                        } else {
+                            // As `AdjacentLane.attend`: one launch for both input
+                            // projections, one 8-row Q/K norm+RoPE launch when
+                            // active, each window's write and read, one launch for
+                            // both output projections.
+                            let pairedQK =
+                                (Qwen4ExpQSAQKKernel.pairActive && Qwen4ExpQSAQKKernel.pairLeadEnabled)
+                                ? attention.pairedQK(
+                                    joined: input.joined, cache: first,
+                                    expectedSecondOffset: first.offset + 4)
+                                : nil
+                            let outA: MLXArray = attention.cbv2Forward(
+                                input.left.mixer.1, cache: first, projected: input.projected.0,
+                                preparedQK: pairedQK?.first, beforeOutput: true)
+                            guard Self.leadWindowBuilt(first),
+                                let next = first.speculativeWindowViewAfter(width: 4)
+                            else { return false }
+                            views.second.append(next)
+                            viewB = next
+                            let outB: MLXArray = attention.cbv2Forward(
+                                input.right.mixer.1, cache: next, projected: input.projected.1,
+                                preparedQK: pairedQK?.second, beforeOutput: true)
+                            guard Self.leadWindowBuilt(next) else { return false }
+                            let pair = attention.pairedOutput(outA, outB)
+                            prepared = (input.left, input.right)
+                            branches = (pair.0, pair.1)
+                        }
                     }
                 }
                 let shared = branches != nil
@@ -6296,12 +6383,21 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         // of the logits but their first maximum and the non-finite flag.
         if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
             P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
         {
-            deferredMask.picked = picked
-            return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            let draftSeeds: MLXArray? =
+                tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == mixed.dim(1)
+                && mixed.dim(1) > 1
+                ? concatenated(
+                    [tokens[0, 1...].asType(.int32), MLXArray([Int32(-1)])], axis: 0)
+                : nil
+            if let picked = planeHead.pick(
+                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                seedTokens: draftSeeds)
+            {
+                deferredMask.picked = picked
+                return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
         }
         let headInput: MLXArray
         if mixed.ndim == 3, mixed.dim(0) == 1, (2 ... 4).contains(mixed.dim(1)),

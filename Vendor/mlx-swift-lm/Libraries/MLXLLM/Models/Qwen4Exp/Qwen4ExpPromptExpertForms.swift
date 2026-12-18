@@ -5,15 +5,18 @@ import MLX
 import MLXLMCommon
 
 /// Other forms of the prompt's routed expert launches (`Qwen4ExpPrefillMoERegFast`,
-/// 32-row tiles). On by default as `1w`, `2w` and `SHARED_LAST=1`; `0` turns each off:
+/// 32-row tiles). On by default as `1s`, `2s` and `SHARED_LAST=1`; `0` turns each off:
 ///
-/// - `DARKBLOOM_QWEN4_PFMOE_FORM_UP`, `.._FORM_DOWN`: `1`, `2` or `4`, with or
-///   without a `w`. The number is how many neighbouring blocks of 64 weight rows a
-///   threadgroup takes one after the other (chain): the tile is set up once, and
-///   the next block's first weights load during the last step of this one. `w`
-///   (wide): in a tile of up to 16 rows one SIMD group takes all 64 weight rows of
-///   a block and reads the tile's activations once, where two groups took 32 each
-///   and both read them. `1` is today's shape in this file's text (a control).
+/// - `DARKBLOOM_QWEN4_PFMOE_SPLIT_N=0`: reverts the default forms from `1s`/`2s`
+///   (zero-dead-SG split-N, coalesced uint4 weight loads, 0 B spill on applegpu_g17s)
+///   to `1w`/`2w`.
+/// - `DARKBLOOM_QWEN4_PFMOE_FORM_UP`, `.._FORM_DOWN`: `1`, `2` or `4`, with optional
+///   `s` (split-N zero-dead-SG, coalesced uint4, 0 B spill) or `w` (legacy wide).
+///   The number is how many neighbouring blocks of 64 weight rows a threadgroup takes
+///   one after the other (chain): the tile is set up once, and the next block's first
+///   weights load during the last step of this one. `s` keeps both SIMD groups active
+///   on tiles with `rows <= 16` (`sg0` handles cols 0..31, `sg1` handles cols 32..63 ->
+///   `H=1`, halving live registers and eliminating stack spills).
 /// - `DARKBLOOM_QWEN4_SHARED_LAST=1`: the shared expert's launches are encoded
 ///   behind the routed ones of the same stage, not before them. Order only.
 ///
@@ -26,8 +29,11 @@ enum Qwen4ExpPromptExpertForms {
     struct Form: Sendable {
         let chain: Int
         let wide: Bool
-        var name: String { "\(chain)\(wide ? "w" : "")" }
+        let split: Bool
+        var name: String { "\(chain)\(split ? "s" : (wide ? "w" : ""))" }
     }
+
+    private static let splitNEnabled = value("PFMOE_SPLIT_N", "1") != nil
 
     private static func value(_ key: String, _ standard: String) -> String? {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_" + key]?
@@ -37,16 +43,17 @@ enum Qwen4ExpPromptExpertForms {
     }
     private static func form(_ key: String, _ standard: String) -> Form? {
         guard var raw = value(key, standard) else { return nil }
-        let wide = raw.hasSuffix("w")
-        if wide { raw.removeLast() }
+        let split = raw.hasSuffix("s")
+        let wide = !split && raw.hasSuffix("w")
+        if split || wide { raw.removeLast() }
         guard let chain = Int(raw), [1, 2, 4].contains(chain) else {
             log("\(key): not a form")
             return nil
         }
-        return Form(chain: chain, wide: wide)
+        return Form(chain: chain, wide: wide, split: split)
     }
-    private static let up = form("PFMOE_FORM_UP", "1w")
-    private static let down = form("PFMOE_FORM_DOWN", "2w")
+    private static let up = form("PFMOE_FORM_UP", splitNEnabled ? "1s" : "1w")
+    private static let down = form("PFMOE_FORM_DOWN", splitNEnabled ? "2s" : "2w")
     static let sharedLast = value("SHARED_LAST", "1") == "1"
 
     private static let lock = NSLock()
@@ -115,11 +122,22 @@ enum Qwen4ExpPromptExpertForms {
         let k = weight.dim(2) * 8
         let gx = 8
         let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64 / form.chain)
+        let inputs = [
+            x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
+            rowMap ?? sorted.ids,
+        ]
+        if form.split {
+            return splitKernel(
+                inputs,
+                template: [
+                    ("T", x.dtype), ("N", n), ("K", k), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("CHAIN", form.chain), ("GX", gx),
+                ],
+                grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                outputShapes: [[sorted.ids.size, 1, gateUp ? n / 2 : n]], outputDTypes: [x.dtype])[0]
+        }
         return kernel(
-            [
-                x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
-                rowMap ?? sorted.ids,
-            ],
+            inputs,
             template: [
                 ("T", x.dtype), ("N", n), ("K", k), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
                 ("EARLY", !gateUp), ("CHAIN", form.chain), ("WIDE", form.wide), ("GX", gx),
@@ -127,6 +145,154 @@ enum Qwen4ExpPromptExpertForms {
             grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
             outputShapes: [[sorted.ids.size, 1, gateUp ? n / 2 : n]], outputDTypes: [x.dtype])[0]
     }
+
+    private static let splitKernel = MLXFast.metalKernel(
+        name: "qwen4_prompt_expert_forms_split",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"], source: splitSource,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n"
+            + Qwen4ExpPrefillMoENax.tileHeader(
+                "qwen4_forms", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
+            + splitHeader,
+        ensureRowContiguous: true)
+
+    private static let splitSource = """
+constexpr int BLOCKS = N / 64 / CHAIN;
+const uint3 tg = threadgroup_position_in_grid;
+const int tile = int(tg.y / uint(BLOCKS)) * GX + int(tg.x);
+if (tile >= int(tile_count[0])) return;
+qwen4_forms::expert_tile_split<T, N, K, ROW_MAP, EPI, CHAIN>(
+  x, w, scales, biases, tiles, row_map, y, tile, int(tg.y % uint(BLOCKS)) * CHAIN,
+  simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
+
+    private static let splitHeader = #"""
+namespace qwen4_forms {
+template <typename T, int N, int K, bool EPI>
+struct ChainLoaderSplit {
+  const device uint32_t* src;
+  const device T* scales;
+  const device T* biases;
+  uint4 raw0, raw1;
+  float s, b;
+  METAL_FUNC ChainLoaderSplit(
+      const device uint32_t* w, const device T* sc, const device T* bi,
+      const uint expert, const int block, const uint row) thread {
+    const int r = EPI
+        ? int((row / 16) & 1) * (N / 2) + block * 32 + int(row / 32) * 16 + int(row & 15)
+        : block * 64 + int(row);
+    const size_t wr = size_t(expert) * size_t(N) + size_t(r);
+    src = w + wr * size_t(K / 8);
+    scales = sc + wr * size_t(K / 64);
+    biases = bi + wr * size_t(K / 64);
+  }
+  METAL_FUNC void fetch(const int step) thread {
+    constexpr int rows = EPI ? 32 : 64;
+    const int c = step / (K / 64), kb = step % (K / 64);
+    const device uint4* p = (const device uint4*)(src + c * rows * (K / 8) + kb * 8);
+    raw0 = p[0]; raw1 = p[1];
+    s = float(scales[c * rows * (K / 64) + kb]);
+    b = float(biases[c * rows * (K / 64) + kb]);
+  }
+};
+template <typename T>
+METAL_FUNC void unpack_slice(
+    thread typename BaseNAXFrag::template dtype_frag_t<T>& b0,
+    thread typename BaseNAXFrag::template dtype_frag_t<T>& b1,
+    const uint2 pair, const float4 sc, const float4 bi, const uint lane) {
+  const ushort4 packs = transpose_packs(pair, lane);
+  STEEL_PRAGMA_UNROLL for (short r = 0; r < 2; r++) {
+    STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
+      b0[r * 4 + j] = static_cast<T>(sc[r] * float((uint(packs[r]) >> (4 * j)) & 0xfu) + bi[r]);
+      b1[r * 4 + j] = static_cast<T>(sc[2 + r] * float((uint(packs[2 + r]) >> (4 * j)) & 0xfu) + bi[2 + r]);
+    }
+  }
+}
+template <typename T, int N, int K, bool EPI, int CHAIN, int F>
+METAL_FUNC void expert_blocks_split(
+    const device T* x, const device uint32_t* w, const device T* scales,
+    const device T* biases, device T* y, const thread uint (*x_off)[2],
+    const uint expert, const int row_start, const int rows, const int block,
+    const uint half0, const short2 sc, const uint lane) {
+  using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+  constexpr int STEPS = K / 64;
+  ChainLoaderSplit<T, N, K, EPI> load0(w, scales, biases, expert, block, half0 * 32 + uint(sc.y + 2 * sc.x));
+  load0.fetch(0);
+  STEEL_PRAGMA_NO_UNROLL for (int c = 0; c < CHAIN; c++) {
+    NAXTile<float, F, 2> D;
+    D.clear();
+    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < STEPS; kb++) {
+      const int step = c * STEPS + kb;
+      const uint4 cur0 = load0.raw0, cur1 = load0.raw1;
+      const float cur_s = load0.s, cur_b = load0.b;
+      if (step + 1 < CHAIN * STEPS) load0.fetch(step + 1);
+      float4 scale, bias;
+      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+        const ushort src = ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8));
+        scale[r] = simd_shuffle(cur_s, src);
+        bias[r] = simd_shuffle(cur_b, src);
+      }
+      const uint2 pairs[4] = {uint2(cur0.x, cur0.y), uint2(cur0.z, cur0.w),
+                              uint2(cur1.x, cur1.y), uint2(cur1.z, cur1.w)};
+      STEEL_PRAGMA_NO_UNROLL for (short kk = 0; kk < 4; kk++) {
+        frag_t b0, b1;
+        unpack_slice<T>(b0, b1, pairs[kk], scale, bias, lane);
+        const int k = kb * 64 + int(kk) * 16;
+        STEEL_PRAGMA_UNROLL for (short i = 0; i < F; i++) {
+          const vec<T, 4> a0 = *(const device vec<T, 4>*)(x + x_off[i][0] + k);
+          const vec<T, 4> a1 = *(const device vec<T, 4>*)(x + x_off[i][1] + k);
+          frag_t a;
+          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) { a[j] = a0[j]; a[4 + j] = a1[j]; }
+          BaseNAXFrag::mma(D.frag_at(i, 0), D.frag_at(i, 1), a, metal::bool_constant<false>{},
+                           b0, b1, metal::bool_constant<true>{});
+        }
+      }
+    }
+    if constexpr (EPI) {
+      NAXTile<T, F, 1> act;
+      STEEL_PRAGMA_UNROLL for (short i = 0; i < F; i++) {
+        STEEL_PRAGMA_UNROLL for (short e = 0; e < BaseNAXFrag::kElemsPerFrag; e++) {
+          const T g = static_cast<T>(D.frag_at(i, 0)[e]), u = static_cast<T>(D.frag_at(i, 1)[e]);
+          act.frag_at(i, 0)[e] = Qwen4NAXMultiply()(Qwen4NAXMultiply()(g, Qwen4NAXSigmoid()(g)), u);
+        }
+      }
+      device T* yb = y + size_t(row_start) * size_t(N / 2) + (block + c) * 32 + 16 * int(half0);
+      if (rows >= F * 16) act.store(yb, N / 2); else act.store_safe(yb, N / 2, short2(16, short(rows)));
+    } else {
+      device T* yb = y + size_t(row_start) * size_t(N) + (block + c) * 64 + 32 * int(half0);
+      if (rows >= F * 16) D.store(yb, N); else D.store_safe(yb, N, short2(32, short(rows)));
+    }
+  }
+}
+template <typename T, int N, int K, bool ROW_MAP, bool EPI, int CHAIN>
+METAL_FUNC void expert_tile_split(
+    const device T* x, const device uint32_t* w, const device T* scales,
+    const device T* biases, const device uint32_t* tiles, const device uint32_t* row_map,
+    device T* y, const int tile, const int block, const uint sgid, const uint lane) {
+  static_assert(N / 64 % CHAIN == 0, "whole chains");
+  const uint4 desc = *((const device uint4*)tiles + tile);
+  const int row_start = int(desc.x), rows = int(desc.z);
+  if (rows <= 0) return;
+  const bool one = rows <= 16;
+  const short2 sc = BaseNAXFrag::get_coord();
+  uint x_off[2][2];
+  STEEL_PRAGMA_UNROLL for (short i = 0; i < 2; i++) {
+    STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+      x_off[i][h] = 0;
+      if (i == 0 || !one) {
+        const int sr = row_start + min(int(i * 16 + sc.y + h * 8), rows - 1);
+        x_off[i][h] = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K) + uint(sc.x);
+      }
+    }
+  }
+  if (!one) {
+    expert_blocks_split<T, N, K, EPI, CHAIN, 2>(x, w, scales, biases, y, x_off, desc.y, row_start, rows, block, sgid, sc, lane);
+  } else {
+    expert_blocks_split<T, N, K, EPI, CHAIN, 1>(x, w, scales, biases, y, x_off, desc.y, row_start, rows, block, sgid, sc, lane);
+  }
+}
+}
+"""#
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_prompt_expert_forms",

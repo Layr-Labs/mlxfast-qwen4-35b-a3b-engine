@@ -14,8 +14,8 @@ import MLXNN
 ///   27 MB) is gone through once per row tile. 0: today's path. 1024 is MLX's
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
-///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o` (default: the two
-///   wide ones, `gdn_in,qsa_q`).
+///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o` (default: all four,
+///   `gdn_in,gdn_out,qsa_q,qsa_o`).
 ///
 /// The kernel is MLX's own text (`Qwen4ExpGDNHalfOut.staged`) with MLX's tile
 /// sizes. Only the order of the threadgroups changes; each computes and writes
@@ -39,7 +39,8 @@ enum Qwen4ExpPrefillDense {
         var n: Int { [12352, 2048, 8192, 2048][rawValue] }
     }
     private static let kinds: Set<String> = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] ?? "gdn_in,qsa_q"
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"]
+            ?? "gdn_in,gdn_out,qsa_q,qsa_o"
         let names = raw.lowercased().split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -175,7 +176,7 @@ enum Qwen4ExpPrefillDense {
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
         source: """
-            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            threadgroup T Ws[2 * 64 * 64];
             uint3 tid = threadgroup_position_in_grid;
             // Cell i of the grid, counted along x: bands of `width` columns,
             // row-major inside a band. The last band may be narrower.

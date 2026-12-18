@@ -97,7 +97,7 @@ enum Qwen4ExpHCPrefillDown {
         guard first.count == 2 else { return nil }
         let second = sumSilu(
             [first[0]], template: [("T", DType.bfloat16)],
-            grid: (rows * 256, 1, 1), threadGroup: (256, 1, 1),
+            grid: (rows * 64, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
         guard let act = second.first else { return nil }
         return (act.reshaped([1, rows, 256]), first[1].reshaped([1, rows, 4]))
@@ -130,7 +130,8 @@ enum Qwen4ExpHCPrefillDown {
     }
 
     // MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
-    // and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
+    // and 128 threads (Apple, MIT): 32 bytes of one weight row per thread,
+    // stored in the bank-conflict-free 16 KiB XOR-swizzled layout.
     private static let loaderHeader = """
         #include <metal_simdgroup_matrix>
 
@@ -147,18 +148,26 @@ enum Qwen4ExpHCPrefillDown {
             scale = sc[g];
             bias = bs[g];
           }
-          void store(threadgroup T* dst) const thread {
+          void store(threadgroup T* dst_tile, int bi, int bj) const thread {
             T v[32];
-            uint8_t b[32];
-            _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 32; i++) b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
             const float s = float(scale);
             const float bb = float(bias);
             _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 32; i++) v[i] = static_cast<T>(s * b[i] + bb);
+            for (short i = 0; i < 8; i++) {
+              const uint32_t wv = raw[i];
+              v[4 * i + 0] = static_cast<T>(s * float(wv & 0xffu) + bb);
+              v[4 * i + 1] = static_cast<T>(s * float((wv >> 8) & 0xffu) + bb);
+              v[4 * i + 2] = static_cast<T>(s * float((wv >> 16) & 0xffu) + bb);
+              v[4 * i + 3] = static_cast<T>(s * float((wv >> 24) & 0xffu) + bb);
+            }
+            const int row_base = (bi / 4) * 64 + (bi % 4) * 8;
             _Pragma("clang loop unroll(full)")
             for (short i = 0; i < 32; i += 8) {
-              *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+              const int col = bj + i;
+              const int panel = col / 16;
+              const int piece = ((col / 8) & 1) ^ (panel >> 1);
+              const int offset = panel * 1024 + row_base + piece * 32;
+              *(threadgroup vec<T, 8>*)(dst_tile + offset) = *(thread vec<T, 8>*)(v + i);
             }
           }
         };
@@ -178,17 +187,24 @@ enum Qwen4ExpHCPrefillDown {
         inputNames: ["part"],
         outputNames: ["act"],
         source: """
-            const uint i = thread_position_in_grid.x;
-            const int MN = int(part_shape[1]) * int(part_shape[2]);
-            if (int(i) < MN) {
-                float o = 0;
-                for (int p = 0; p < int(part_shape[0]); p++) {
-                    o += part[size_t(p) * MN + i];
+            const uint i4 = thread_position_in_grid.x;
+            const int MN4 = (int(part_shape[1]) * int(part_shape[2])) >> 2;
+            if (int(i4) < MN4) {
+                const device float4* p4 = (const device float4*)part;
+                float4 o = float4(0.0f);
+                const int nP = int(part_shape[0]);
+                for (int p = 0; p < nP; p++) {
+                    o += p4[size_t(p) * size_t(MN4) + size_t(i4)];
                 }
-                T d = static_cast<T>(o);
-                T s = d / T(4.0f);
-                T g = hcn_sigmoid(s);
-                act[i] = s * g;
+                vec<T, 4> out_v;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; c++) {
+                    T d = static_cast<T>(o[c]);
+                    T s = d / T(4.0f);
+                    T g = hcn_sigmoid(s);
+                    out_v[c] = s * g;
+                }
+                ((device vec<T, 4>*)act)[i4] = out_v;
             }
             """,
         header: Qwen4ExpHCPrefillNax.header,
@@ -198,8 +214,7 @@ enum Qwen4ExpHCPrefillDown {
     // tile, then 64-row tile, then partition). Threadgroups [tiles, ...): the
     // inject row groups, 8 rows each, four SIMD groups of 8 partitions.
     private static let jointSource = """
-        constexpr int BKP = 64 + 8;
-        constexpr int TS = 64 * BKP;
+        constexpr int TS = 64 * 64;
         threadgroup T Ws[2 * TS];
         const int M = int(x_shape[0]);
         const int K = int(x_shape[1]);
@@ -222,7 +237,6 @@ enum Qwen4ExpHCPrefillDown {
             const device T* lsc = scales + size_t(y_col + bi) * (K / 64) + k0 / 64;
             const device T* lbs = biases + size_t(y_col + bi) * (K / 64) + k0 / 64;
             HcdLoad8<T> ld;
-            threadgroup T* ldst = Ws + bi * BKP + bj;
             const int tile_rows = min(64, M - y_row);
             const int sm = 16 * int(sg);
             const int rows = min(16, tile_rows - sm);
@@ -235,7 +249,7 @@ enum Qwen4ExpHCPrefillDown {
             vec<T, 4> a_cur[4][2];
             vec<T, 4> a_next[4][2];
             ld.fetch(lsrc, lsc, lbs, 0);
-            ld.store(ldst);
+            ld.store(Ws, bi, bj);
             if (rows > 0) {
                 for (short s = 0; s < 4; s++) {
                     a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
@@ -247,43 +261,51 @@ enum Qwen4ExpHCPrefillDown {
                 const bool more = k + 64 < KP;
                 if (more) ld.fetch(lsrc, lsc, lbs, k + 64);
                 if (rows > 0) {
-                    const int kn = more ? k + 64 : k;
-                    _Pragma("clang loop unroll(full)")
-                    for (short s = 0; s < 4; s++) {
-                        a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
-                        a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
+                    if (more) {
+                        const int kn = k + 64;
+                        _Pragma("clang loop unroll(full)")
+                        for (short s = 0; s < 4; s++) {
+                            a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
+                            a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
+                        }
                     }
-                    const threadgroup T* ws = Ws + (it & 1) * TS + sc.y * BKP + sc.x;
+                    const threadgroup T* ws = Ws + (it & 1) * TS;
                     _Pragma("clang loop unroll(full)")
                     for (short s = 0; s < 4; s++) {
+                        const int lane_off = (int(lane) * 4) ^ ((s >> 1) * 32);
+                        vec<T, 8> a;
+                        for (short c = 0; c < 4; c++) {
+                            a[c] = a_cur[s][0][c];
+                            a[4 + c] = a_cur[s][1][c];
+                        }
                         _Pragma("clang loop unroll(full)")
                         for (short j = 0; j < 4; j += 2) {
-                            const threadgroup T* p0 = ws + (j * 16) * BKP + s * 16;
-                            const threadgroup T* p1 = p0 + 16 * BKP;
-                            vec<T, 8> b0, b1, a;
+                            const threadgroup T* p0 = ws + s * 1024 + j * 256 + lane_off;
+                            const threadgroup T* p1 = p0 + 256;
+                            vec<T, 8> b0, b1;
                             _Pragma("clang loop unroll(full)")
                             for (short h = 0; h < 2; h++) {
-                                const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BKP);
-                                const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BKP);
+                                const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 128);
+                                const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 128);
                                 for (short c = 0; c < 4; c++) {
                                     b0[h * 4 + c] = u0[c];
                                     b1[h * 4 + c] = u1[c];
                                 }
                             }
-                            for (short c = 0; c < 4; c++) {
-                                a[c] = a_cur[s][0][c];
-                                a[4 + c] = a_cur[s][1][c];
-                            }
                             hcn_mma<T>(D[j], D[j + 1], a, b0, b1);
                         }
                     }
-                    for (short s = 0; s < 4; s++) {
-                        a_cur[s][0] = a_next[s][0];
-                        a_cur[s][1] = a_next[s][1];
+                    if (more) {
+                        for (short s = 0; s < 4; s++) {
+                            a_cur[s][0] = a_next[s][0];
+                            a_cur[s][1] = a_next[s][1];
+                        }
                     }
                 }
-                if (more) ld.store(ldst + ((it + 1) & 1) * TS);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (more) {
+                    ld.store(Ws + ((it + 1) & 1) * TS, bi, bj);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
             if (rows > 0) {
                 device float* yp = part + size_t(pz) * M * N + size_t(y_row + sm) * N + y_col;
