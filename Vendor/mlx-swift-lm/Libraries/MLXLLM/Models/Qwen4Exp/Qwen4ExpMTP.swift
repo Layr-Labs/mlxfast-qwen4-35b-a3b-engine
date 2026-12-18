@@ -1026,6 +1026,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
         var pairMisses = 0
+        /// Head rounds' second-draft hit rate given a first-draft hit
+        /// (`draftWidthAdapt`); starts where the fixed 0.6 threshold sits.
+        var headSecondRate = Qwen4ExpInlineMTPAssistant.widthAdaptPrior
         /// This request's full-depth long-copy windows that held, and those
         /// that broke (`pairPays`). `copyBreakCounted`: the newest finalized
         /// round is already counted as broken.
@@ -1227,6 +1230,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             pairMisses = 0
             copyWindowsHeld = 0
             copyWindowsBroken = 0
+            headSecondRate = Qwen4ExpInlineMTPAssistant.widthAdaptPrior
             copyBreakCounted = false
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
@@ -3596,6 +3600,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.copyPrefixMissCooldown -= 1
             }
         }
+        // A gated head round with two drafts whose first held: learn whether the second did.
+        if Self.draftWidthAdapt, state.roundCopy.isEmpty, state.roundFirstConfidence != nil,
+            state.roundDraftSteps >= 2, committedDraftCount >= 1
+        {
+            let hit: Float = committedDraftCount >= 2 ? 1 : 0
+            state.headSecondRate += Self.widthAdaptAlpha * (hit - state.headSecondRate)
+        }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
         state.primedPrompt = nil
@@ -3948,6 +3959,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// verifies every one, so committed tokens are unchanged. Read once.
     static let blindRoundCap = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP")
 
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_ADAPT=0/off`: the fixed `gate.lo`. On (default),
+    /// a second head draft is kept when p1 * r2 >= k * (1 + p1), with r2 this
+    /// request's second-draft hit rate after a first-draft hit (head rounds
+    /// only) and k set so that r2 = 0.5 gives the fixed 0.6. Threshold clamped
+    /// to 0.45...0.9. Drafts only. Read once.
+    static let draftWidthAdapt = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDTH_ADAPT")
+    static let widthAdaptPrior: Float = 0.5
+    static let widthAdaptAlpha: Float = 0.2
+    static let widthAdaptBounds: ClosedRange<Float> = 0.45 ... 0.9
+
+    private static func widthLow(_ state: RequestState, fixed lo: Float) -> Float {
+        guard draftWidthAdapt else { return lo }
+        let k = lo * widthAdaptPrior / (1 + lo)
+        let r = state.headSecondRate
+        guard r > k else { return widthAdaptBounds.upperBound }
+        return min(max(k / (r - k), widthAdaptBounds.lowerBound), widthAdaptBounds.upperBound)
+    }
+
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
@@ -3965,13 +3994,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
             var ready = false
             guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
-            return confidence.item(Float.self) < gate.lo ? 1 : nil
+            return confidence.item(Float.self) < Self.widthLow(state, fixed: gate.lo) ? 1 : nil
         }
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
         if p >= gate.hi, planned > 2 { return nil }
-        if p >= gate.lo { return 2 }
+        if p >= Self.widthLow(state, fixed: gate.lo) { return 2 }
         // One draft: the second step added one head row past the round's
         // valid history.
         let offset = state.roundValidHistoryOffset
