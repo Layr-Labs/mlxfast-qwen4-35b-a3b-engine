@@ -400,3 +400,13 @@ enum Qwen4ExpPackedScales {
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
+
+/// Switch parsing shared by the verify Q8 launches: `0|false|off|no` off, unset/`1|race` race, anything else forced.
+enum Qwen4ExpSB20Interleaved {
+    static func envMode(_ key: String) -> (enabled: Bool, force: String?) {
+        let r = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(r) { return (false, nil) }
+        if ["", "1", "true", "on", "yes", "race"].contains(r) { return (true, nil) }
+        return (true, r)
+    }
+}
