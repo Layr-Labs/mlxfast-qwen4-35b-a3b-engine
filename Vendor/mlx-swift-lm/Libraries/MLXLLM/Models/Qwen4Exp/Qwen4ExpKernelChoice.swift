@@ -16,6 +16,16 @@ enum Qwen4ExpKernelChoice {
         return max(6, min(raw.flatMap { Int($0) } ?? 6, 400))
     }()
 
+    /// Additional M5 Max 120-pair pins from `cb8b2322` (PR #290), enabled by
+    /// default. `DARKBLOOM_QWEN4_PINNED_CHOICES=0/off/false/no` restores the
+    /// base `bea4b1a5` calibrated table so those 13 choices race at load.
+    private static let extraPinsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PINNED_CHOICES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return true }
+        return !["0", "false", "no", "off"].contains(raw)
+    }()
+
     /// Choices fixed by a long calibration instead of six pairs at load. A pin
     /// is read only after the caller's bit comparison passed, so it selects
     /// between two checked kernels. `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS`:
@@ -23,7 +33,9 @@ enum Qwen4ExpKernelChoice {
     private static let pins: [String: Bool] = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else { return calibrated }
+        guard let raw, !raw.isEmpty else {
+            return extraPinsEnabled ? calibrated.merging(extraCalibrated) { _, new in new } : calibrated
+        }
         var table = [String: Bool]()
         for entry in raw.split(separator: ";") {
             guard let at = entry.lastIndex(of: "=") else { continue }
@@ -161,6 +173,26 @@ enum Qwen4ExpKernelChoice {
         // about 2 % slower.
         "8-bit pair K=2048 N=12352 four rows": false,
         "8-bit pair K=4096 N=2048 four rows": false,
+    ]
+
+    /// Load-time choices of the plane head, prompt GDN XOR tiles, prompt MoE
+    /// router, index query, prompt top-k, one-window expert front (rows 2) and
+    /// staged draft Q4 tail: the choice each made at 120 balanced pairs in one
+    /// M5 Max load (ratio <= 0.985 or >= 1.015; `cb8b2322` / PR #290).
+    private static let extraCalibrated: [String: Bool] = [
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "pfmoe router sg vs 64t rows=512": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        "expert front folded-lanes-sums vs folded-lanes rows=2": true,
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
     ]
 
     static func preferAlternative(
