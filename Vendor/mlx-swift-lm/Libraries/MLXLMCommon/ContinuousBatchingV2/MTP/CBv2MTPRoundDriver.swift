@@ -1108,6 +1108,30 @@ final class CBv2MTPRoundDriver {
         return min(copied, limit)
     }
 
+    func wideCopyDepth(for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int) -> Int? {
+        guard config.acceptance == .exact, config.verificationMode != .serialTarget,
+            assistantStates.count == 1, let state = assistantStates[id], let carry = carries[id],
+            let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let server = model as? any CBv2MTPWideVerifyServing
+        else { return nil }
+        let widths = CBv2CopiedWide.widths.filter {
+            $0 <= remaining
+                && stateful.canTryWideCopy(requestState: state, width: $0)
+                && server.cbv2ServesWideVerify(width: $0, position: carry.kvOffset)
+        }
+        guard !widths.isEmpty else { return nil }
+        stateful.observeCommittedHostTokens(
+            [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        for width in widths {
+            if let span = stateful.wideCopySpan(requestState: state, depth: width - 1),
+                span.count == width - 1, !span.contains(where: stopTokens.contains)
+            {
+                return width - 1
+            }
+        }
+        return nil
+    }
+
     /// A refreshing estimator's due re-measurement
     /// (`CBv2MTPRawCostEstimator.staleProbeDepth`, else `coldProbeDepth`)
     /// when it is deeper than the policy's choice; otherwise the choice.

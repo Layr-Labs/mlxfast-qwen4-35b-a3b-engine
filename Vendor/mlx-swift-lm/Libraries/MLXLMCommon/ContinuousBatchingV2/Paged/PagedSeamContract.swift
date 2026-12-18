@@ -60,7 +60,7 @@ public enum CBv2PagedSpeculation {
 
     /// The frozen literal. Consumers read `maxSpeculativeSpan`, never this —
     /// that is the property carrying the validation.
-    static let declaredSpan = 8
+    static let declaredSpan = max(8, CBv2CopiedWide.depth + 1)
 
     /// Worst-case positions written beyond the confirmed frontier in one
     /// round.

@@ -47,8 +47,10 @@ enum Qwen4ExpLayerSubmission {
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Plan? {
         let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
+        let wide = batchSize == 1 && sequenceWidth >= 16 && Qwen4ExpWideWindow.layerAsync
+            && sequenceWidth == Qwen4ExpWideWindow.rows
         guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
-            (1 ... 6).contains(sequenceWidth), !hasEmbeddings, !hasPositions, !caches.isEmpty
+            (1 ... 6).contains(sequenceWidth) || wide, !hasEmbeddings, !hasPositions, !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
         guard native.count == caches.count,
