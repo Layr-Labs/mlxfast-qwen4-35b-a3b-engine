@@ -2388,4 +2388,3 @@ extension Qwen4ExpExpertFront {
         }
         """
 }
-// Archive revision marker for paired-runner re-measurement; no compiled logic change.

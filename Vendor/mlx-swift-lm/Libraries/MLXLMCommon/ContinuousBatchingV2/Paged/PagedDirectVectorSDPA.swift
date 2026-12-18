@@ -94,6 +94,25 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
+    /// The paired-8 launch with one query head per threadgroup (`HPT = 1`, 64
+    /// threadgroups) instead of two (32). The kernel text is unchanged; each
+    /// query's scores, softmax state, merge and stores are computed exactly as
+    /// before, only by twice as many threadgroups, each with half the per-key
+    /// arithmetic. On an M4 at an M5-scaled grid (ctx 600) 64 -> 42 us, 0-ULP
+    /// equal on random banks. Checked at load against the same two 4-row
+    /// launches as the two-head form (`preCheckPair8`); a mismatch keeps it.
+    /// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA_SPLIT=0`.
+    static let pair8SplitEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_PAIR8_SDPA_SPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8SplitVerdicts: [DType: Bool] = [:]
+
+    static func pair8SplitActive(_ dtype: DType) -> Bool {
+        pair8SplitEnabled && cacheLock.withLock { pair8SplitVerdicts[dtype] == true }
+    }
+
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -142,6 +161,8 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        /// 1: the paired-8 launch with one query head per threadgroup.
+        var variant = 0
     }
 
     private static let launchCacheLimit = 64
@@ -396,7 +417,7 @@ enum PagedDirectVectorSDPA {
         let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
         let scaleArray = cachedScale(scale)
-        let pairLaunch = pair8Launch(dtype: queries.dtype)
+        let pairLaunch = pair8Launch(dtype: queries.dtype, split: pair8SplitActive(queries.dtype))
         guard let outputs = try? withError({
             pairLaunch([
                 queries, keys, values, gate, segment.storage,
@@ -409,16 +430,18 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], outputs[2], outputs[3], outputs[4])
     }
 
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+    private static func pair8Launch(dtype: DType, split: Bool = false) -> MLXFast.MLXFastKernel.Launch {
+        let hpt = split ? 1 : 2
+        return cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0,
+                variant: split ? 1 : 0)
         ) {
             pair8VerifyKernel.prepare(
                 template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", hpt),
                 ],
-                grid: (1024 * 8, 4, 1),
+                grid: (1024 * (16 / hpt), 4, 1),
                 threadGroup: (1024, 1, 1),
                 outputShapes: [
                     [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
@@ -919,14 +942,14 @@ enum PagedDirectVectorSDPA {
         header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
 
     private static let pair8VerifyKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_pair8_pipe",
+        name: "cbv2_paged_verify_sdpa_pair8",
         inputNames: [
             "q", "k", "v", "gate", "segment",
             "table", "offsets", "meta", "vbase",
             "previous", "scale",
         ],
         outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
-        source: pair8PipeKernelSource,
+        source: pair8KernelSource,
         header: fastHeader)
 
     private static let pair8KernelSource = """
@@ -1068,208 +1091,6 @@ enum PagedDirectVectorSDPA {
             const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3;
             PagedDirectSigmoid sig;
             const T y_val = static_cast<T>(val) * sig(gate[gb]);
-            out[o_base + size_t(jl)] = y_val;
-            my_y = static_cast<float>(y_val);
-          }
-          const float y1 = simd_shuffle(my_y, ushort(1));
-          const float y2 = simd_shuffle(my_y, ushort(2));
-          const float y3 = simd_shuffle(my_y, ushort(3));
-          const float y4 = simd_shuffle(my_y, ushort(4));
-          const float y5 = simd_shuffle(my_y, ushort(5));
-          const float y6 = simd_shuffle(my_y, ushort(6));
-          const float y7 = simd_shuffle(my_y, ushort(7));
-          if (simd_lid == 0u) {
-            float lane_sum = 0.0f;
-            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
-            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
-            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
-          }
-        }
-        """
-
-    /// Software-pipelined depth-1 KV prefetch (+8 regs, 0 spill) + 128-bit unit-stride
-    /// `q` loads + hoisted `g_pre[4]` gate loads + XOR-swizzled 4-bank `16.00 KiB` TGP
-    /// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
-    /// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
-    /// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
-    private static let pair8PipeKernelSource = """
-        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
-        threadgroup float outputs[4][BN * BD];
-        const int hg_idx = int(threadgroup_position_in_grid.x);
-        const int q_pair_idx = int(threadgroup_position_in_grid.y);
-        const uint lin = thread_index_in_threadgroup;
-        const uint simd_gid = simdgroup_index_in_threadgroup;
-        const uint simd_lid = thread_index_in_simdgroup;
-        const int pk = int(simd_gid) + 32 * int(simd_lid);
-        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
-        const int frontier = meta[1], bound0 = meta[3];
-        const size_t v_offset = size_t(vbase[0]);
-        if (hg_idx == 0 && q_pair_idx == 0) {
-          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-          for (int vidx = int(lin); vidx < KVH * 8 * 32; vidx += 1024) {
-            const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;
-            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
-            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
-            paged_direct_copy8_to_seg<T>(segment + dst, k,
-                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
-            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
-                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
-          }
-          if (lin == 0u) {
-            fence[0] = previous[0] + 1;
-            const int off0 = offsets[0];
-            next_offsets_a[0] = off0 + 4;
-            next_offsets_b[0] = off0 + 8;
-          }
-        }
-        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
-        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
-        const float q_scale = scale[0];
-        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
-        {
-          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
-          const bool q_vec = (q_s3 == 1);
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi) {
-            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-            if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
-              float tmp[8];
-              paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * tmp[j];
-                o[qi][j] = 0.0f;
-              }
-            } else {
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-                o[qi][j] = 0.0f;
-              }
-            }
-            max_score[qi] = -metal::numeric_limits<float>::max();
-            sum_exp_score[qi] = 0.0f;
-          }
-        }
-        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
-        const device T* vbase_p = kbase + v_offset;
-        float buf[8];
-        int i = int(simd_gid), it = 0;
-        uint4 kp_cur = uint4(0), vp_cur = uint4(0);
-        if (i < frontier) {
-          const int lp0 = simd_shuffle(my_page, ushort(0));
-          const size_t src0 = size_t(uint(lp0) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-          kp_cur = *((const device uint4*)(kbase + src0));
-          vp_cur = *((const device uint4*)(vbase_p + src0));
-        }
-        for (; i < frontier; i += BN, ++it) {
-          const int i_next = i + BN;
-          const bool has_next = i_next < frontier;
-          uint4 kp_next = uint4(0), vp_next = uint4(0);
-          if (has_next) {
-            const int lp_next = simd_shuffle(my_page, ushort(it + 1));
-            const size_t src_next =
-                size_t(uint(lp_next) * uint(KVH * S * D)) + size_t(uint(i_next & 15) * uint(D));
-            kp_next = *((const device uint4*)(kbase + src_next));
-            vp_next = *((const device uint4*)(vbase_p + src_next));
-          }
-          paged_direct_unpack8<T>(kp_cur, buf);
-          float sc[NQ];
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi) {
-            float s = 0.0f;
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-            sc[qi] = simd_sum(s);
-          }
-          paged_direct_unpack8<T>(vp_cur, buf);
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi)
-            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-          kp_cur = kp_next;
-          vp_cur = vp_next;
-        }
-        const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
-        if (i < limit_b) {
-          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
-          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
-          const int lt = i - frontier;
-          const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
-          const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
-          _Pragma("clang loop unroll(full)")
-          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-          float sc[NQ];
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi) {
-            if (qi >= HPT || i < limit_a) {
-              float s = 0.0f;
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
-              sc[qi] = simd_sum(s);
-            } else { sc[qi] = 0.0f; }
-          }
-          _Pragma("clang loop unroll(full)")
-          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi)
-            if (qi >= HPT || i < limit_a)
-              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
-        }
-        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
-        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
-        T g_pre[NQ];
-        if (simd_lid < 8u) {
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi) {
-            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
-          }
-        }
-        if (simd_lid == 0u) {
-          _Pragma("clang loop unroll(full)")
-          for (int qi = 0; qi < NQ; ++qi) {
-            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
-            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float fac_all[NQ], sum_all[NQ];
-        _Pragma("clang loop unroll(full)")
-        for (int qi = 0; qi < NQ; ++qi) {
-          const float ms = outputs[0][qi * BN + int(simd_lid)];
-          const float fac = metal::fast::exp(ms - simd_max(ms));
-          fac_all[qi] = fac;
-          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
-        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
-        #pragma clang loop unroll(disable)
-        for (int qi = 0; qi < NQ; ++qi) {
-          const float fac = fac_all[qi];
-          const float total_sum = sum_all[qi];
-          float acc = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (int c0 = 0; c0 < 8; c0 += 4) {
-            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("clang loop unroll(full)")
-            for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("clang loop unroll(full)")
-            for (int b = 0; b < 4; ++b) {
-              const float total = simd_sum(outputs[b][xr] * fac);
-              acc = jl == (c0 + b) ? total : acc;
-            }
-          }
-          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
-          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-          float my_y = 0.0f;
-          if (simd_lid < 8u) {
-            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
-            PagedDirectSigmoid sig;
-            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
             out[o_base + size_t(jl)] = y_val;
             my_y = static_cast<float>(y_val);
           }
@@ -2129,7 +1950,7 @@ enum PagedDirectVectorSDPA {
     /// segment copies), verifying 0-ULP bit equality across all 8 output rows,
     /// both next offsets, and the entire written KV segment buffer.
     private static func checkPair8(
-        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float, split: Bool = false
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -2178,7 +1999,7 @@ enum PagedDirectVectorSDPA {
             segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
         ])
         guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
+        let cand = pair8Launch(dtype: dtype, split: split)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
         guard cand.count == 5 else { return false }
@@ -2219,8 +2040,22 @@ enum PagedDirectVectorSDPA {
             }
             cacheLock.withLock { pair8Verdicts[dtype] = same }
             FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-pair8] \(dtype) (pipe=true): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
+                "[qwen4-sdpa-pair8] \(dtype): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
                     .utf8))
+            if same && pair8SplitEnabled {
+                var split = true
+                for (index, frontier) in frontiers.enumerated() where split {
+                    for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where split {
+                        split = checkPair8(
+                            dtype: dtype, frontier: frontier,
+                            seed: seed + UInt64(16 * index), magnitude: magnitude, split: true)
+                    }
+                }
+                cacheLock.withLock { pair8SplitVerdicts[dtype] = split }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-sdpa-pair8-split] \(dtype): \(split ? "bit-exact, one head a threadgroup" : "MISMATCH, two heads kept")\n"
+                        .utf8))
+            }
             checked += 1
             if !same { failed += 1 }
         }
