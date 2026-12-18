@@ -90,8 +90,25 @@ enum PagedDirectVectorSDPA {
     }()
     nonisolated(unsafe) private static var pair8Verdicts: [DType: Bool] = [:]
 
+    /// Load-raced `HPT=1` (64 threadgroups, saturating 40-core GPUs) vs `HPT=2` (32 TGs)
+    /// for `pair8VerifyKernel`. `DARKBLOOM_QWEN4_QSA_PAIR8_HPT1=0` disables (keeps `HPT=2`);
+    /// `=force` skips the timing race (never the 0-ULP bit check).
+    static let pair8HPT1EnvironmentKey = "DARKBLOOM_QWEN4_QSA_PAIR8_HPT1"
+    static let pair8HPT1Mode: (enabled: Bool, force: Bool) = {
+        let raw = ProcessInfo.processInfo.environment[pair8HPT1EnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+    nonisolated(unsafe) private static var pair8HPT1Verdicts: [DType: Bool] = [:]
+
     package static func pair8Active(_ dtype: DType) -> Bool {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
+    }
+
+    static func pair8HPT(_ dtype: DType) -> Int {
+        guard pair8HPT1Mode.enabled else { return 2 }
+        return cacheLock.withLock { pair8HPT1Verdicts[dtype] == true } ? 1 : 2
     }
 
     static let preworkEnabled: Bool = {
@@ -142,6 +159,7 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        let hpt: Int
     }
 
     private static let launchCacheLimit = 64
@@ -396,7 +414,7 @@ enum PagedDirectVectorSDPA {
         let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
         let scaleArray = cachedScale(scale)
-        let pairLaunch = pair8Launch(dtype: queries.dtype)
+        let pairLaunch = pair8Launch(dtype: queries.dtype, hpt: pair8HPT(queries.dtype))
         guard let outputs = try? withError({
             pairLaunch([
                 queries, keys, values, gate, segment.storage,
@@ -409,16 +427,18 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], outputs[2], outputs[3])
     }
 
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+    private static func pair8Launch(dtype: DType, hpt: Int) -> MLXFast.MLXFastKernel.Launch {
+        let resolvedHPT: Int = hpt == 1 ? 1 : 2
+        return cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0,
+                hpt: resolvedHPT)
         ) {
             pair8VerifyKernel.prepare(
                 template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", resolvedHPT),
                 ],
-                grid: (1024 * 8, 4, 1),
+                grid: (1024 * (16 / resolvedHPT), 4, 1),
                 threadGroup: (1024, 1, 1),
                 outputShapes: [[1, 8, 16 * headDim], [1], [1], [1]],
                 outputDTypes: [dtype, .int32, .int32, .int32])
@@ -432,7 +452,7 @@ enum PagedDirectVectorSDPA {
         cachedLaunch(
             for: LaunchKey(
                 dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-                rotaryDim: rotaryDim)
+                rotaryDim: rotaryDim, hpt: 0)
         ) {
             let gqa = qH / kvH
             let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
@@ -1958,7 +1978,7 @@ enum PagedDirectVectorSDPA {
             segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
         ])
         guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
+        let cand = pair8Launch(dtype: dtype, hpt: 2)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
         guard cand.count == 4 else { return false }
@@ -1995,6 +2015,238 @@ enum PagedDirectVectorSDPA {
             if !same { failed += 1 }
         }
         return (checked, failed)
+    }
+
+    private struct Pair8RaceLayer {
+        let queries: MLXArray
+        let keys: MLXArray
+        let values: MLXArray
+        let gate: MLXArray
+        let segment: MLXArray
+        let table: MLXArray
+        let offsets: MLXArray
+        let meta: MLXArray
+        let vbase: MLXArray
+        let scale: MLXArray
+    }
+
+    /// One 0-ULP bit self-check case of `pair8VerifyKernel` with `HPT=1` (64 TGs)
+    /// directly against the `HPT=2` (32 TGs) launch it replaces, checking all four
+    /// outputs (`out`, `fence`, `next_offsets_a`, `next_offsets_b`) and the entire
+    /// written KV segment buffer.
+    private static func checkPair8HPT1(
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+    ) -> Bool {
+        let kvH: Int = 2
+        let qH: Int = 16
+        let totalKeys: Int = frontier + 8
+        let rowPages: Int = (totalKeys + pageSize - 1) / pageSize
+        let segmentPages: Int = rowPages + 3
+        let bound0: Int = 5
+        let valueOffset: Int = segmentPages * kvH * pageSize * headDim
+        let order: [Int32] = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages: [Int] = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table: MLXArray = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func makeSegment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentRef: MLXArray = makeSegment()
+        let segmentCand: MLXArray = makeSegment()
+        let queries: MLXArray =
+            (MLXRandom.normal([1, qH, 8, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)
+        let keys: MLXArray =
+            MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+        let values: MLXArray =
+            MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+        let gate: MLXArray =
+            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets: MLXArray = MLXArray([Int32(frontier)])
+        let meta8: MLXArray = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
+        let vbase: MLXArray = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let prev: MLXArray = MLXArray([Int32(3)])
+        let scale: MLXArray = MLXArray([Float(1.0 / 16.0)])
+        let ok: Bool? = try? withError { error -> Bool in
+            try checkedEval(
+                segmentRef, segmentCand, table, queries, keys, values, gate, offsets, meta8,
+                vbase, prev, scale)
+            let ref: [MLXArray] = pair8Launch(dtype: dtype, hpt: 2)([
+                queries, keys, values, gate, segmentRef, table, offsets, meta8, vbase, prev, scale,
+            ])
+            let cand: [MLXArray] = pair8Launch(dtype: dtype, hpt: 1)([
+                queries, keys, values, gate, segmentCand, table, offsets, meta8, vbase, prev, scale,
+            ])
+            guard ref.count == 4, cand.count == 4 else { return false }
+            try error.check()
+            try checkedEval(ref + cand)
+            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+            return bits(ref[0]) == bits(cand[0])
+                && ref[1].asArray(Int32.self) == cand[1].asArray(Int32.self)
+                && ref[2].asArray(Int32.self) == cand[2].asArray(Int32.self)
+                && ref[3].asArray(Int32.self) == cand[3].asArray(Int32.self)
+                && bits(segmentRef) == bits(segmentCand)
+        }
+        return ok == true
+    }
+
+    /// Load-time 0-ULP bit self-check and fair chained-layer load race of `pair8VerifyKernel`
+    /// `HPT=1` (64 TGs) against `HPT=2` (32 TGs). Chains 12 distinct full-attention layers
+    /// (`frontier` 512..820) serially via `previous -> fence` per timed sample so dispatches
+    /// cannot overlap across layers and GPU execution dominates submit overhead.
+    /// Switch: `DARKBLOOM_QWEN4_QSA_PAIR8_HPT1=0` (off) / `force` (skip race after bit check).
+    static func preCheckPair8HPT1(
+        dtypes: [DType],
+        preferAlternative: (
+            _ label: String, _ outputs: Int, _ trials: Int, _ cutoff: Double,
+            _ run: (Bool, Int) throws -> [MLXArray]
+        ) throws -> Bool
+    ) {
+        guard isEnabled, pair8Enabled, Device.defaultDevice().deviceType == .gpu else { return }
+        let frontiers: [Int] = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
+        let raceFrontiers: [Int] = [
+            512, 540, 568, 596, 624, 652, 680, 708, 736, 764, 792, 820,
+        ]
+        for dtype in Set(dtypes) where (dtype == .bfloat16 || dtype == .float16) && pair8Active(dtype) {
+            let label: String =
+                dtype == .bfloat16
+                ? "qsa pair8 sdpa hpt=1 vs hpt=2"
+                : "qsa pair8 sdpa hpt=1 vs hpt=2 (\(dtype))"
+            guard pair8HPT1Mode.enabled else {
+                cacheLock.withLock { pair8HPT1Verdicts[dtype] = false }
+                FileHandle.standardError.write(
+                    Data("[qwen4-kernel-choice] \(label) disabled kept original\n".utf8))
+                continue
+            }
+            var same: Bool = true
+            for (index, frontier) in frontiers.enumerated() where same {
+                for (seed, magnitude) in [(UInt64(191), Float(1)), (UInt64(193), Float(6))]
+                where same {
+                    same = checkPair8HPT1(
+                        dtype: dtype, frontier: frontier,
+                        seed: seed + UInt64(16 * index), magnitude: magnitude)
+                }
+            }
+            guard same else {
+                cacheLock.withLock { pair8HPT1Verdicts[dtype] = false }
+                FileHandle.standardError.write(
+                    Data("[qwen4-kernel-choice] \(label) bit-check failed kept original\n".utf8))
+                continue
+            }
+            if pair8HPT1Mode.force {
+                cacheLock.withLock { pair8HPT1Verdicts[dtype] = true }
+                FileHandle.standardError.write(
+                    Data("[qwen4-kernel-choice] \(label) forced selected\n".utf8))
+                continue
+            }
+
+            let raceResult: Bool? = try? withError { error -> Bool in
+                let kvH: Int = 2
+                let qH: Int = 16
+                let bound0: Int = 5
+                let prev: MLXArray = MLXArray([Int32(3)])
+                let scale: MLXArray = cachedScale(1.0 / 16.0)
+                var layers: [Pair8RaceLayer] = []
+                layers.reserveCapacity(raceFrontiers.count)
+                var toEval: [MLXArray] = [prev, scale]
+                toEval.reserveCapacity(2 + raceFrontiers.count * 9)
+                for (index, frontier) in raceFrontiers.enumerated() {
+                    let seed: UInt64 = 501 + UInt64(17 * index)
+                    let totalKeys: Int = frontier + 8
+                    let rowPages: Int = (totalKeys + pageSize - 1) / pageSize
+                    let segmentPages: Int = rowPages + 3
+                    let valueOffset: Int = segmentPages * kvH * pageSize * headDim
+                    let order: [Int32] = MLXRandom.randInt(
+                        Int32(0) ..< Int32(1 << 30), [segmentPages - 1],
+                        key: MLXRandom.key(seed + 7)
+                    ).asArray(Int32.self)
+                    let localPages: [Int] = (1 ..< segmentPages).sorted {
+                        order[$0 - 1] < order[$1 - 1]
+                    }
+                    let table: MLXArray = MLXArray(
+                        localPages.prefix(rowPages).map { Int32($0 + bound0) })
+                    let segment: MLXArray =
+                        MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1))
+                        .asType(dtype)
+                    let queries: MLXArray =
+                        MLXRandom.normal([1, qH, 8, headDim], key: MLXRandom.key(seed + 2))
+                        .asType(dtype)
+                    let keys: MLXArray =
+                        MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 3))
+                        .asType(dtype)
+                    let values: MLXArray =
+                        MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 4))
+                        .asType(dtype)
+                    let gate: MLXArray =
+                        (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+                        .asType(dtype)[0..., 0..., 0..., ..<headDim]
+                    let offsets: MLXArray = MLXArray([Int32(frontier)])
+                    let meta: MLXArray = MLXArray([
+                        Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0),
+                    ])
+                    let vbase: MLXArray = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+                    let layer = Pair8RaceLayer(
+                        queries: queries, keys: keys, values: values, gate: gate, segment: segment,
+                        table: table, offsets: offsets, meta: meta, vbase: vbase, scale: scale)
+                    layers.append(layer)
+                    toEval.append(contentsOf: [
+                        queries, keys, values, gate, segment, table, offsets, meta, vbase,
+                    ])
+                }
+                try checkedEval(toEval)
+                let launchHPT2: MLXFast.MLXFastKernel.Launch = pair8Launch(dtype: dtype, hpt: 2)
+                let launchHPT1: MLXFast.MLXFastKernel.Launch = pair8Launch(dtype: dtype, hpt: 1)
+                let layersPerStep: Int = 4
+                var chainFence: MLXArray = prev
+                func runStep(alternative: Bool, stepIndex: Int) -> [MLXArray] {
+                    if stepIndex == 0 { chainFence = prev }
+                    let activeLaunch: MLXFast.MLXFastKernel.Launch =
+                        alternative ? launchHPT1 : launchHPT2
+                    let startLayer: Int = (stepIndex % 3) * layersPerStep
+                    var outputs: [MLXArray] = []
+                    outputs.reserveCapacity(layersPerStep + 1)
+                    for layerIdx in startLayer ..< (startLayer + layersPerStep) {
+                        let layer: Pair8RaceLayer = layers[layerIdx]
+                        let res: [MLXArray] = activeLaunch([
+                            layer.queries, layer.keys, layer.values, layer.gate, layer.segment,
+                            layer.table, layer.offsets, layer.meta, layer.vbase, chainFence,
+                            layer.scale,
+                        ])
+                        guard res.count == 4 else { return [] }
+                        chainFence = res[1]
+                        outputs.append(res[0])
+                    }
+                    outputs.append(chainFence)
+                    return outputs
+                }
+                // Warm both variants identically on the 12-layer chained bench before timing.
+                for alternative in [false, true] {
+                    var warm: [MLXArray] = []
+                    warm.reserveCapacity(3 * (layersPerStep + 1))
+                    for step in 0 ..< 3 {
+                        warm.append(contentsOf: runStep(alternative: alternative, stepIndex: step))
+                    }
+                    try checkedEval(warm)
+                }
+                let won: Bool = try preferAlternative(label, layersPerStep + 1, 16, 0.99) {
+                    (alternative: Bool, stepIndex: Int) throws -> [MLXArray] in
+                    runStep(alternative: alternative, stepIndex: stepIndex)
+                }
+                try error.check()
+                return won
+            }
+            let selected: Bool
+            if let raceResult {
+                selected = raceResult
+            } else {
+                selected = false
+                FileHandle.standardError.write(
+                    Data("[qwen4-kernel-choice] \(label) trial failed kept original\n".utf8))
+            }
+            cacheLock.withLock { pair8HPT1Verdicts[dtype] = selected }
+        }
     }
 
     /// Load-time self-check of the fast verify launch at every width it
@@ -2062,6 +2314,17 @@ public enum Qwen4PagedVerifySDPA {
 
     public static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
         PagedDirectVectorSDPA.preCheckPair8(dtypes: dtypes)
+    }
+
+    public static func preCheckPair8HPT1(
+        dtypes: [DType],
+        preferAlternative: (
+            _ label: String, _ outputs: Int, _ trials: Int, _ cutoff: Double,
+            _ run: (Bool, Int) throws -> [MLXArray]
+        ) throws -> Bool
+    ) {
+        PagedDirectVectorSDPA.preCheckPair8HPT1(
+            dtypes: dtypes, preferAlternative: preferAlternative)
     }
 
     /// The fused q/k launch's self-check; nil when it does not apply.

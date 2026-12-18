@@ -176,6 +176,23 @@ enum Qwen4ExpKernelChoice {
             return pinned
         }
         let pairCount = customTrials.map { max(trials, min($0, 400)) } ?? trials
+        guard let ratio = try balancedRatio(
+            outputs: outputs, timeGraphConstruction: timeGraphConstruction,
+            pairCount: pairCount, run: run)
+        else { return false }
+        let chosen = ratio < cutoff
+        let message = "[qwen4-kernel-choice] \(label) upper median relative time "
+            + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
+        FileHandle.standardError.write(Data(message.utf8))
+        return chosen
+    }
+
+    /// Fixed-count trials for callers that handle selection and logging themselves.
+    static func balancedRatio(
+        outputs: Int, timeGraphConstruction: Bool, pairCount: Int,
+        run: (Bool, Int) throws -> [MLXArray]
+    ) throws -> Double? {
+        guard pairCount > 0 else { return nil }
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
@@ -199,14 +216,9 @@ enum Qwen4ExpKernelChoice {
             let alternativeFirst = trial % 2 == 1
             guard let first = try sample(alternativeFirst),
                 let second = try sample(!alternativeFirst)
-            else { return false }
+            else { return nil }
             ratios.append(alternativeFirst ? first / second : second / first)
         }
-        let ratio = ratios.sorted()[pairCount / 2]
-        let chosen = ratio < cutoff
-        let message = "[qwen4-kernel-choice] \(label) upper median relative time "
-            + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
-        FileHandle.standardError.write(Data(message.utf8))
-        return chosen
+        return ratios.sorted()[pairCount / 2]
     }
 }

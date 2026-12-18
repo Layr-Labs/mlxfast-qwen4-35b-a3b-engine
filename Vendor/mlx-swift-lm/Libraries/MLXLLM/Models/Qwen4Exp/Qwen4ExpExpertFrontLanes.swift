@@ -118,6 +118,28 @@ extension Qwen4ExpExpertFront {
     }()
     static var pairDedupEnabled: Bool { pairDedupMode.enabled }
 
+    /// Deduplicated single-window 4-row front (drafted rounds): one 128-thread
+    /// route+compact launch (4 SGs, ascending expert order, zero redundant
+    /// `scalarLaneRoute` in routed tiles), 4x shared-expert gate+up reuse,
+    /// 4x shared gate-logit reuse, and unique-expert routed reuse across all
+    /// active tokens. Bit-checked and raced on chained layers with realistic
+    /// 22/32 overlapping routes at load.
+    /// `DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=0` disables; `=force` skips race.
+    private static let singleDedupMode: (enabled: Bool, force: Bool) = {
+        let raw: String? = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+    private static var singleDedupEnabled: Bool { singleDedupMode.enabled }
+    private static let singleDedupLock = NSLock()
+    nonisolated(unsafe) private static var singleDedupSelected:
+        (
+            stream: StreamOrDevice,
+            route: MLXFast.MLXFastKernel.Launch,
+            front: MLXFast.MLXFastKernel.Launch
+        )?
+
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
@@ -126,6 +148,20 @@ extension Qwen4ExpExpertFront {
     ) -> [MLXArray] {
         let rows = x.dim(1)
         let joined: Bool = routes && oneGroup
+        if rows == 4, joined, !packedScales, activationPrep == .none, forceR4 == nil,
+            !smallShapes.contains(4), x.shape == [1, 4, 2048], x.dtype == .bfloat16,
+            select.shape == [4, 256], select.dtype == .bfloat16,
+            gate.bits == 8, gate.groupSize == 128, up.bits == 8, up.groupSize == 128,
+            gateLogit.bits == 8, gateLogit.groupSize == 64,
+            routed.bits == 4, routed.groupSize == 64,
+            let dedup = singleDedupLock.withLock({ singleDedupSelected }),
+            dedup.stream == .default
+        {
+            let out: [MLXArray] = runSingleDedup(
+                x, gate, up, gateLogit, routed, logits: select,
+                routeLaunch: dedup.route, frontLaunch: dedup.front)
+            if out.count == 5 { return out }
+        }
         var inputs: [MLXArray] = [
             x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
             gateLogit.weight, gateLogit.scales, gateLogit.biases,
@@ -468,10 +504,394 @@ extension Qwen4ExpExpertFront {
         return try matches(joined, got)
     }
 
+    /// One-threadgroup (4 SIMD groups = 128 threads) exact softmax + top-8 +
+    /// ascending-expert compaction for one 4-row window. Outputs:
+    /// `ids_out [4, 8]`, `scores_out [4, 8]`, `u_info [32]` (low 8b expert id,
+    /// bits 8..11 active token mask), `u_ranks [32]` (nibble t = rank of token t),
+    /// `u_count [1]` (unique expert count in 8..32).
+    private static func singleDedupRouteLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        guard singleDedupEnabled, lanesEnabled, bandFolded, oneGroup else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_single_dedup_route",
+            inputNames: ["logits"],
+            outputNames: ["ids_out", "scores_out", "u_info", "u_ranks", "u_count"],
+            source: singleDedupRouteSource,
+            header: "using namespace metal;\n",
+            ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 4, 1), threadGroup: (32, 4, 1),
+            outputShapes: [[4, 8], [4, 8], [32], [32], [1]],
+            outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32])
+    }
+
+    /// Deduplicated 4-row single-window front consuming `(u_info, u_ranks, u_count)`:
+    /// Four SIMD groups per tile, one channel each. 128 shared tiles,
+    /// one gate-logit tile and 128 tiles per active expert (at most 32).
+    private static func singleDedupFrontLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        guard singleDedupEnabled, lanesEnabled, bandFolded, oneGroup,
+            Qwen4ExpLaneSums.on("front"), packs == 2, logitPacks == 1
+        else { return nil }
+        let names: [String] = lanesInputs + ["u_info", "u_ranks", "u_count"]
+        let header: String = lanesHeader + "\n" + dedupFrontHelpers + "\n" + Qwen4ExpLaneSums.header
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_single_dedup",
+            inputNames: names,
+            outputNames: ["y", "yl", "yr"],
+            source: singleDedupFrontSource,
+            header: header,
+            ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 4, 129 + 32 * 128), threadGroup: (32, 4, 1),
+            outputShapes: [[1, 4, 512], [1, 4, 1], [32, 512]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+    }
+
+    private static func runSingleDedup(
+        _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
+        logits: MLXArray,
+        routeLaunch: MLXFast.MLXFastKernel.Launch,
+        frontLaunch: MLXFast.MLXFastKernel.Launch
+    ) -> [MLXArray] {
+        let picked: [MLXArray] = routeLaunch([logits])
+        guard picked.count == 5 else { return [] }
+        let frontInputs: [MLXArray] = [
+            x, gate.weight, gate.scales, gate.biases,
+            up.weight, up.scales, up.biases,
+            gateLogit.weight, gateLogit.scales, gateLogit.biases,
+            routed.weight, routed.scales, routed.biases,
+            picked[2], picked[3], picked[4],
+        ]
+        let out: [MLXArray] = frontLaunch(frontInputs)
+        guard out.count == 3 else { return [] }
+        return [out[0], out[1], out[2], picked[0], picked[1]]
+    }
+
+    private static func singleDedupBlockOutput(
+        _ front: [MLXArray], down: Packed, routedDown: Packed
+    ) -> MLXArray? {
+        guard front.count == 5 else { return nil }
+        let output: Output = (front[0], front[1], front[2], front[3], front[4])
+        let alone = Qwen4ExpExpertTail(shared: down, routed: routedDown, rows: 4)
+        let y: MLXArray? =
+            alone.apply(output.swiglu, front: output)
+            ?? Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: output.swiglu, shared: down, routedX: output.routed,
+                indices: output.ids, routed: routedDown, scores: output.scores,
+                gate: output.gateLogit, rows: 4, topK: 8, rowsAdjacent: true)
+        return y?.reshaped(1, 4, 2048)
+    }
+
+    /// Realistic 4-token route (22 unique experts out of 32 slots, ~31% overlap,
+    /// exercising multiplicities 1..4 across all 256 experts) for fair load-time
+    /// timing of the single-window deduplicated front.
+    private static func realisticSingleOverlapLogits(layerOffset: Int) -> MLXArray {
+        var scores: [Float] = [Float](repeating: 0, count: 4 * 256)
+        func eid(_ idx: Int) -> Int { (idx * 37 + layerOffset * 7) & 255 }
+        func set(_ tok: Int, _ slot: Int, _ idx: Int) {
+            scores[tok * 256 + eid(idx)] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
+        }
+        // 1 expert x 4 tokens (4 slots)
+        for t in 0 ..< 4 { set(t, 0, 0) }
+        // 2 experts x 3 tokens (6 slots)
+        set(0, 1, 1); set(1, 1, 1); set(2, 1, 1)
+        set(0, 2, 2); set(1, 2, 2); set(3, 1, 2)
+        // 3 experts x 2 tokens (6 slots)
+        set(0, 3, 3); set(2, 2, 3)
+        set(1, 3, 4); set(3, 2, 4)
+        set(2, 3, 5); set(3, 3, 5)
+        // 16 experts x 1 token (16 slots) -> 22 unique experts, 32 slots
+        var next = 6
+        for t in 0 ..< 4 {
+            for slot in 4 ... 7 {
+                set(t, slot, next)
+                next += 1
+            }
+        }
+        return MLXArray(scores).reshaped(4, 256).asType(.bfloat16)
+    }
+
+    /// Edge-case 4-row routes for bit checks: rank ties, all-zero tie,
+    /// boundary experts `[0, 255, 1, 254]` shared by all 4 rows at changing
+    /// ranks, and 32 completely disjoint experts (`u_count == 32`).
+    private static func singleDedupSyntheticLogits() -> [MLXArray] {
+        var ties: [Float] = [Float](repeating: 0, count: 4 * 256)
+        ties[0] = 0.001
+        let allZero = MLXArray.zeros([4, 256], dtype: .bfloat16)
+        var shared: [Float] = [Float](repeating: 0, count: 4 * 256)
+        let boundary: [Int] = [0, 255, 1, 254]
+        for t in 0 ..< 4 {
+            for slot in 0 ..< 8 {
+                let expert: Int = slot < 4 ? boundary[slot] : 8 * t + slot
+                shared[t * 256 + expert] = 4 + Float((slot + 3 * t) % 8) * 0.5
+            }
+        }
+        var disjoint: [Float] = [Float](repeating: 0, count: 4 * 256)
+        for t in 0 ..< 4 {
+            for slot in 0 ..< 8 {
+                let expert: Int = ((t * 8 + slot) * 7) & 255
+                disjoint[t * 256 + expert] = 4 + Float(slot) * 0.5
+            }
+        }
+        return [
+            MLXArray(ties).reshaped(4, 256).asType(.bfloat16),
+            allZero,
+            MLXArray(shared).reshaped(4, 256).asType(.bfloat16),
+            MLXArray(disjoint).reshaped(4, 256).asType(.bfloat16),
+        ]
+    }
+
+    /// Contraction check for the deduplicated 4-row front against the stock
+    /// one-group front.
+    private static func singleDedupContractionMatches(
+        _ routeLaunch: MLXFast.MLXFastKernel.Launch,
+        _ frontLaunch: MLXFast.MLXFastKernel.Launch
+    ) throws -> Bool {
+        var values: [Float] = [Float](repeating: 0, count: 4 * 2048)
+        var scores: [Float] = [Float](repeating: 0, count: 4 * 256)
+        for t in 0 ..< 4 {
+            let idx = t * 2048 + (t % 2) * 2
+            values[idx] = 1
+            values[idx + 1] = 0x1p-23
+            for k in 0 ..< 8 { scores[t * 256 + k] = 4 + Float(k) * 0.5 }
+        }
+        let x: MLXArray = MLXArray(values).reshaped(1, 4, 2048).asType(.bfloat16)
+        let logits: MLXArray = MLXArray(scores).reshaped(4, 256).asType(.bfloat16)
+        func bank(_ shape: [Int], _ pattern: MLXArray, _ bits: Int, _ gs: Int) -> Packed {
+            let groups: [Int] = Array(shape.dropLast()) + [2048 / gs]
+            return (
+                MLXArray.full(shape, values: pattern, dtype: .uint32),
+                MLXArray.full(groups, values: MLXArray(Float(1.5)), dtype: .bfloat16),
+                MLXArray.full(groups, values: MLXArray(Float(-1.5)), dtype: .bfloat16),
+                bits, gs
+            )
+        }
+        let g: Packed = bank([512, 512], MLXArray(UInt32(0x0202_0101)), 8, 128)
+        let u: Packed = bank([512, 512], MLXArray(UInt32(0x0101_0202)), 8, 128)
+        let l: Packed = bank([1, 512], MLXArray(UInt32(0x0101_0101)), 8, 64)
+        let pattern: [UInt32] = (0 ..< 1024).map { idx -> UInt32 in
+            idx < 512 ? 0x2211_2211 : 0x1122_1122
+        }
+        let r: Packed = bank([8, 1024, 256], MLXArray(pattern).reshaped(1, 1024, 1), 4, 64)
+        let ref: [MLXArray] = lanes(x, g, u, l, r, select: logits, routes: true)
+        let got: [MLXArray] = runSingleDedup(
+            x, g, u, l, r, logits: logits, routeLaunch: routeLaunch, frontLaunch: frontLaunch)
+        return try matches(ref, got)
+    }
+
+    private struct SingleDedupCase {
+        let x: MLXArray
+        let gate: Packed
+        let up: Packed
+        let gateLogit: Packed
+        let down: Packed
+        let routedGateUp: Packed
+        let routedDown: Packed
+        let overlap: MLXArray
+    }
+
+    /// Bit-check and race the deduplicated single-window 4-row front against
+    /// the active 4-row incumbent (`QR=4` or `QR=2`), chained across 3 layers
+    /// with realistic 22/32 expert overlap, before any compiled MoE trace is built.
+    private static func prepareSingleDedupFront(_ layers: [Qwen4ExpDecoderLayer]) {
+        singleDedupLock.withLock { singleDedupSelected = nil }
+        let label: String = "single dedup front vs incumbent rows=4"
+        func log(_ detail: String) {
+            FileHandle.standardError.write(
+                Data("[qwen4-kernel-choice] \(label) \(detail)\n".utf8))
+        }
+        guard singleDedupEnabled else {
+            log("disabled")
+            return
+        }
+        guard lanesEnabled, bandFolded, oneGroup, layers.count >= 3,
+            Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpAffineQMV.isEnabled(), Qwen4ExpFusions.isEnabled,
+            Qwen4ExpRowOwnedRouter.enabled(),
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            let routeLaunch = singleDedupRouteLaunch(),
+            let frontLaunch = singleDedupFrontLaunch()
+        else {
+            log("unavailable kept original")
+            return
+        }
+        typealias Folds = Qwen4ExpMoEDecodeFolds
+        typealias BlockRun = ([MLXArray]) -> [MLXArray]
+        let sampleLayers: [Qwen4ExpDecoderLayer] =
+            layers.count == 3
+            ? layers : [layers[0], layers[layers.count / 2], layers[layers.count - 1]]
+        let blocks: [Qwen35SparseMoeBlock] = sampleLayers.map(\.mlp)
+        var stage: String = "packing"
+        var measured: Double? = nil
+        let won: Bool = (try? withError { error -> Bool in
+            var cases: [SingleDedupCase] = []
+            cases.reserveCapacity(3)
+            let scales: [Float] = [1, 4, 0.05]
+            for (i, block) in blocks.enumerated() {
+                stage = "packing layer=\(i)"
+                guard block.numExperts == 256, block.topK == 8, block.normTopkProb,
+                    let g = Folds.qmvPacking(block.sharedExpert.gateProj, rows: 4),
+                    let u = Folds.qmvPacking(block.sharedExpert.upProj, rows: 4),
+                    let l = Folds.qmvPacking(block.sharedExpertGate, rows: 4),
+                    let d = Folds.qmvPacking(block.sharedExpert.downProj, rows: 4),
+                    let banks = block.switchMLP.qwen4DecodeBanks(
+                        MLXArray.zeros([4, 8], dtype: .uint32)),
+                    g.bits == 8, g.groupSize == 128, g.weight.shape == [512, 512],
+                    u.bits == 8, u.groupSize == 128, u.weight.shape == [512, 512],
+                    l.bits == 8, l.groupSize == 64, l.weight.shape == [1, 512],
+                    d.bits == 8, d.groupSize == 128, d.weight.shape == [2048, 128],
+                    banks.gateUp.bits == 4, banks.gateUp.groupSize == 64,
+                    banks.gateUp.weight.shape == [256, 1024, 256],
+                    banks.down.bits == 4, banks.down.groupSize == 64,
+                    banks.down.weight.shape == [256, 2048, 64]
+                else { return false }
+                let overlap: MLXArray = realisticSingleOverlapLogits(layerOffset: i)
+                for (j, factor) in scales.enumerated() {
+                    let seed: UInt64 = UInt64(0x5344_0000 + 8 * i + j)
+                    let x: MLXArray = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(seed)) * factor)
+                        .asType(.bfloat16)
+                    stage = "router layer=\(i) scale=\(j)"
+                    guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, x) else {
+                        return false
+                    }
+                    let realLogits: MLXArray = projected.reshaped(4, 256)
+                    if i == 0, j == 0 {
+                        let probe: Self = Self(
+                            gate: g, up: u, gateLogit: l, routed: banks.gateUp,
+                            logits: projected.reshaped(1, 4, 256), adjacent: true)
+                        let incumbent: Method = probe.method(for: x)
+                        guard incumbent == .foldedLanes, !smallShapes.contains(4) else {
+                            stage = "ineligible incumbent=\(incumbent.rawValue)"
+                            return false
+                        }
+                    }
+                    // Eight probes per layer: three real scales, overlap and four edge cases.
+                    var routes: [MLXArray] = [realLogits]
+                    if j == 0 {
+                        routes.append(overlap)
+                        routes.append(contentsOf: singleDedupSyntheticLogits())
+                    }
+                    for (index, routeLogits) in routes.enumerated() {
+                        let probeID: String = "layer=\(i) scale=\(j) route=\(index)"
+                        var reference: [MLXArray] = []
+                        for repeatIndex in 0 ..< 3 {
+                            let tag: String = "\(probeID) repeat=\(repeatIndex)"
+                            stage = "incumbent \(tag)"
+                            let ref: [MLXArray] = lanes(
+                                x, g, u, l, banks.gateUp, select: routeLogits, routes: true)
+                            try error.check()
+                            guard ref.count == 5 else { return false }
+                            if repeatIndex == 0 {
+                                try checkedEval(ref)
+                                reference = ref
+                            } else {
+                                guard try matches(reference, ref) else { return false }
+                            }
+                            stage = "candidate \(tag)"
+                            let got: [MLXArray] = runSingleDedup(
+                                x, g, u, l, banks.gateUp, logits: routeLogits,
+                                routeLaunch: routeLaunch, frontLaunch: frontLaunch)
+                            try error.check()
+                            guard try matches(reference, got) else { return false }
+                        }
+                    }
+                    if j == 0 {
+                        cases.append(
+                            SingleDedupCase(
+                                x: x, gate: g, up: u, gateLogit: l, down: d,
+                                routedGateUp: banks.gateUp, routedDown: banks.down,
+                                overlap: overlap))
+                    }
+                }
+            }
+            stage = "contraction"
+            guard cases.count == 3,
+                try singleDedupContractionMatches(routeLaunch, frontLaunch)
+            else { return false }
+
+            // Compiled front + tail replay bit-check on both sides (2nd call replays).
+            func makeRunner(_ c: SingleDedupCase, dedup: Bool) -> BlockRun {
+                let run: BlockRun = { args in
+                    let frontOut: [MLXArray] =
+                        dedup
+                        ? runSingleDedup(
+                            args[0], c.gate, c.up, c.gateLogit, c.routedGateUp, logits: args[1],
+                            routeLaunch: routeLaunch, frontLaunch: frontLaunch)
+                        : lanes(
+                            args[0], c.gate, c.up, c.gateLogit, c.routedGateUp, select: args[1],
+                            routes: true)
+                    guard let y = singleDedupBlockOutput(
+                        frontOut, down: c.down, routedDown: c.routedDown)
+                    else { return [] }
+                    return [y]
+                }
+                return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
+            }
+            let baseRunners: [BlockRun] = cases.map { makeRunner($0, dedup: false) }
+            let candRunners: [BlockRun] = cases.map { makeRunner($0, dedup: true) }
+            for i in 0 ..< cases.count {
+                let c = cases[i]
+                for replay in 0 ..< 3 {
+                    stage = "block layer=\(i) replay=\(replay)"
+                    let want: [MLXArray] = baseRunners[i]([c.x, c.overlap])
+                    let got: [MLXArray] = candRunners[i]([c.x, c.overlap])
+                    try error.check()
+                    guard want.count == 1, got.count == 1, try matches(want, got) else {
+                        return false
+                    }
+                }
+            }
+            func chain(_ alternative: Bool, _ i: Int) -> [MLXArray] {
+                var out: MLXArray?
+                for step in 0 ..< 3 {
+                    let idx: Int = (i + step) % cases.count
+                    let c: SingleDedupCase = cases[idx]
+                    let inp: MLXArray = out ?? c.x
+                    let res: [MLXArray] = (alternative ? candRunners[idx] : baseRunners[idx])([
+                        inp, c.overlap,
+                    ])
+                    guard res.count == 1 else { return [] }
+                    out = res[0]
+                }
+                guard let out else { return [] }
+                return [out]
+            }
+            for i in 0 ..< 3 {
+                stage = "chain start=\(i)"
+                guard try matches(chain(false, i), chain(true, i)) else { return false }
+                try error.check()
+            }
+            if singleDedupMode.force { return true }
+            stage = "timing"
+            measured = try Qwen4ExpKernelChoice.balancedRatio(
+                outputs: 1, timeGraphConstruction: false, pairCount: 12, run: chain)
+            try error.check()
+            guard let ratio = measured else { return false }
+            return ratio < 0.99
+        }) ?? false
+        if won {
+            singleDedupLock.withLock {
+                singleDedupSelected = (.default, routeLaunch, frontLaunch)
+            }
+        }
+        if let ratio = measured {
+            log("upper median relative time " + String(format: "%.4f", ratio)
+                + (won ? " selected" : " kept original"))
+        } else if won {
+            log("forced selected")
+        } else {
+            log("\(stage) failed kept original")
+        }
+    }
+
     /// Bit-check and race single-window `QR = 4` against `QR = 2` on widths
     /// 2..4 (Prompt 1), called at load before any compiled MoE trace is built.
     static func prepareOneGroupR4(_ layers: [Qwen4ExpDecoderLayer]) {
         oneGroupR4Lock.withLock { oneGroupR4Widths.removeAll() }
+        defer { prepareSingleDedupFront(layers) }
         guard oneGroupR4Enabled, lanesEnabled, bandFolded, oneGroup, oneGroupR4Kernel != nil,
             layers.count >= 3, Device.defaultDevice().deviceType == .gpu,
             Qwen4ExpAffineQMV.isEnabled()
@@ -1525,6 +1945,218 @@ extension Qwen4ExpExpertFront {
             const T gv = T(s8), uv = T(u8v);
             yr[size_t(slot) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
           }
+        }
+        """
+
+    private static let singleDedupRouteSource = """
+        const uint b_idx = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tid = b_idx * 32u + lane;
+        uint eid = 0u;
+        threadgroup atomic_uint tg_mask[256];
+        threadgroup atomic_uint tg_ranks[256];
+        threadgroup uint sg_totals[4];
+
+        atomic_store_explicit(&tg_mask[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_mask[tid + 128u], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_ranks[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_ranks[tid + 128u], 0u, memory_order_relaxed);
+
+        {
+          float v0[4];
+          float v1[4];
+          const device T* in = logits + size_t(b_idx) * 256u;
+          for (int i = 0; i < 4; ++i) {
+            v0[i] = float(in[int(lane) * 4 + i]);
+            v1[i] = float(in[(32 + int(lane)) * 4 + i]);
+          }
+          float m0 = -metal::numeric_limits<float>::max();
+          float m1 = -metal::numeric_limits<float>::max();
+          for (int i = 0; i < 4; ++i) {
+            m0 = (m0 < v0[i]) ? v0[i] : m0;
+            m1 = (m1 < v1[i]) ? v1[i] : m1;
+          }
+          m0 = simd_max(m0);
+          m1 = simd_max(m1);
+          const float maxval = simd_max(
+              lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+          float n0 = 0.0f;
+          float n1 = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            float e0 = metal::fast::exp(v0[i] - maxval);
+            v0[i] = e0;
+            n0 += e0;
+            float e1 = metal::fast::exp(v1[i] - maxval);
+            v1[i] = e1;
+            n1 += e1;
+          }
+          n0 = simd_sum(n0);
+          n1 = simd_sum(n1);
+          const float normalizer = 1.0f / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+          uint keys[8];
+          for (int i = 0; i < 4; ++i) {
+            const float p0 = float(bfloat(v0[i] * normalizer));
+            const float p1 = float(bfloat(v1[i] * normalizer));
+            keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
+            keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
+          }
+          uint own = 0u;
+          for (int rank = 0; rank < 8; ++rank) {
+            uint best = 0u;
+            for (int j = 0; j < 8; ++j) { best = max(best, keys[j]); }
+            const uint winner = simd_max(best);
+            for (int j = 0; j < 8; ++j) { if (keys[j] == winner) keys[j] = 0u; }
+            if (int(lane) == 7 - rank) own = winner - 1u;
+          }
+          const float prob = as_type<float>(own & 0xFFFF0000u);
+          bfloat denominator = bfloat(0.0f);
+          for (int output = 0; output < 8; ++output) {
+            denominator = bfloat(float(denominator) + simd_shuffle(prob, ushort(output)));
+          }
+          if (lane < 8u) {
+            eid = own & 0xFFFFu;
+            ids_out[b_idx * 8u + lane] = eid;
+            scores_out[b_idx * 8u + lane] = bfloat(prob / float(denominator));
+          }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Keep the winning ID in its owning lane. After the clear, each
+        // token owns one bit and one rank nibble per selected expert.
+        if (lane < 8u) {
+          atomic_fetch_or_explicit(&tg_mask[eid], 1u << b_idx, memory_order_relaxed);
+          atomic_fetch_or_explicit(&tg_ranks[eid], lane << (4u * b_idx), memory_order_relaxed);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Only after all ORs finish, scan adjacent pairs in expert order.
+        // Barriers separate the group totals, their bases and the scatter.
+        const uint e0 = tid * 2u;
+        const uint e1 = e0 + 1u;
+        const uint m0 = atomic_load_explicit(&tg_mask[e0], memory_order_relaxed);
+        const uint m1 = atomic_load_explicit(&tg_mask[e1], memory_order_relaxed);
+        const uint h0 = m0 != 0u ? 1u : 0u;
+        const uint h1 = m1 != 0u ? 1u : 0u;
+        const uint h = h0 + h1;
+        const uint local_off = simd_prefix_exclusive_sum(h);
+        if (lane == 31u) {
+          sg_totals[b_idx] = local_off + h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b_idx == 0u) {
+          const uint sg_c = lane < 4u ? sg_totals[lane] : 0u;
+          const uint sg_base = simd_prefix_exclusive_sum(sg_c);
+          if (lane < 4u) { sg_totals[lane] = sg_base; }
+          if (lane == 3u) { u_count[0] = sg_base + sg_c; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint base_idx = sg_totals[b_idx] + local_off;
+        if (h0 != 0u) {
+          u_info[base_idx] = e0 | (m0 << 8u);
+          u_ranks[base_idx] = atomic_load_explicit(&tg_ranks[e0], memory_order_relaxed);
+        }
+        if (h1 != 0u) {
+          const uint out1 = base_idx + h0;
+          u_info[out1] = e1 | (m1 << 8u);
+          u_ranks[out1] = atomic_load_explicit(&tg_ranks[e1], memory_order_relaxed);
+        }
+        """
+
+    private static let singleDedupFrontSource = """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tile < 128u) {
+          const uint out_row = tile * 4u + sg;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const int gi = int(out_row) * 16 + int(lane >> 4);
+          float gate[4] = {}; float up[4] = {};
+          #pragma clang loop unroll(disable)
+          for (int k = 0; k < 2048; k += 256) {
+            const int q = gi + (k >> 7);
+            const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
+            const uint2 uw = uint2(*(const device packed_uint2*)(u8 + k));
+            const half4 glo = half4(as_type<uchar4>(gw.x)), ghi = half4(as_type<uchar4>(gw.y));
+            const half4 ulo = half4(as_type<uchar4>(uw.x)), uhi = half4(as_type<uchar4>(uw.y));
+            const float gs = float(s_g[q]), gb = float(b_g[q]), us = float(s_u[q]), ub = float(b_u[q]);
+            #pragma clang loop unroll(disable)
+            for (int t = 0; t < 4; ++t) {
+              step_shared8_1row<T>(
+                  x + size_t(t) * 2048u + size_t(k) + size_t(lane) * 8u,
+                  glo, ghi, ulo, uhi, gs, gb, us, ub, gate[t], up[t]);
+            }
+          }
+          float flat[8] = {};
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < 4; ++t) { flat[t] = gate[t]; flat[4 + t] = up[t]; }
+          const float s = qwen4_lane_sum<8>(flat, lane);
+          const float uv_f = simd_shuffle_down(s, ushort(4));
+          if (lane < 4u) {
+            const T gv = T(s), uv = T(uv_f);
+            y[size_t(lane) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
+          }
+          return;
+        }
+        if (tile == 128u) {
+          if (sg != 0u) { return; }
+          float acc[4] = {};
+          #pragma clang loop unroll(disable)
+          for (int k = 0; k < 2048; k += 128) {
+            const uint word = w_l[(k >> 2) + int(lane)];
+            const int q = (k >> 6) + int(lane >> 4);
+            const float sc = float(s_l[q]), bs = float(b_l[q]);
+            const half4 w4 = half4(as_type<uchar4>(word));
+            #pragma clang loop unroll(disable)
+            for (int t = 0; t < 4; ++t) {
+              const device T* xp = x + size_t(t) * 2048u + size_t(k) + size_t(lane) * 4u;
+              const float4 vx = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xp)));
+              float sum = 0.0f; sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
+              float accum = 0.0f;
+              accum += vx[0] * float(w4[0]); accum += vx[1] * float(w4[1]);
+              accum += vx[2] * float(w4[2]); accum += vx[3] * float(w4[3]);
+              acc[t] += sc * accum + sum * bs;
+            }
+          }
+          const float val = qwen4_lane_sum<4>(acc, lane);
+          if (lane < 4u) { yl[lane] = T(val); }
+          return;
+        }
+        const uint t_idx = tile - 129u, u = t_idx >> 7;
+        // Only the compact prefix was written by the route dispatch.
+        if (u >= u_count[0]) { return; }
+        const uint out_row = (t_idx & 127u) * 4u + sg;
+        const uint info = u_info[u], row_idx = (info & 0xFFu) * 1024u + out_row;
+        const uint mask = (info >> 8u) & 15u;
+        const uint ranks = u_ranks[u];
+        // One SIMD group owns (expert, channel). Each token appears at
+        // most once per expert. All lanes take the same token branches.
+        float gate[4] = {}, up[4] = {};
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < 2048; k += 512) {
+          const device uint8_t* g8 = (const device uint8_t*)w_r
+              + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);
+          const size_t q = size_t(row_idx) * 32u + size_t(lane >> 2) + size_t(k >> 6);
+          const uint2 gw = uint2(*(const device packed_uint2*)(g8));
+          const uint2 uw = uint2(*(const device packed_uint2*)(g8 + 512u * 1024u));
+          const T gs = s_r[q], gb = b_r[q], us = s_r[q + 512u * 32u], ub = b_r[q + 512u * 32u];
+          const size_t xl = size_t(k) + size_t(lane) * 16u;
+          _Pragma("clang loop unroll(full)")
+          for (uint t = 0; t < 4u; ++t) {
+            if (mask & (1u << t)) {
+              step_routed4_1row<T>(x + size_t(t) * 2048u + xl, gw, uw, gs, gb, us, ub, gate[t], up[t]);
+            }
+          }
+        }
+        float flat[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};
+        const float s = qwen4_lane_sum<8>(flat, lane);
+        const float uv_f = simd_shuffle_down(s, ushort(4));
+        if (lane < 4u && (mask & (1u << lane))) {
+          const uint slot = lane * 8u + ((ranks >> (4u * lane)) & 7u);
+          const T gv = T(s), uv = T(uv_f);
+          yr[size_t(slot) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
         }
         """
 

@@ -2927,7 +2927,10 @@ final class Qwen4ExpDecoderLayer: Module {
     /// where checked at load their norm and window projection run in one launch
     /// each (`Qwen4ExpHCWindow.Pair`). Each result: the window's expert input
     /// and its residual, as its forward would have returned them.
-    func pairedMLPMixers(_ first: Qwen4ExpHCWindow.MixerHold, _ second: Qwen4ExpHCWindow.MixerHold)
+    func pairedMLPMixers(
+        _ first: Qwen4ExpHCWindow.MixerHold, _ second: Qwen4ExpHCWindow.MixerHold,
+        requirePair: Bool = false
+    )
         -> (first: (rows: MLXArray, residual: Residual)?, second: (rows: MLXArray, residual: Residual)?)
     {
         var upA: MLXArray?
@@ -2943,12 +2946,23 @@ final class Qwen4ExpDecoderLayer: Module {
         var outA: (MLXArray, MLXArray, MLXArray)?
         var outB: (MLXArray, MLXArray, MLXArray)?
         if let a = first.inputs, let b = second.inputs, first.finish != nil, second.finish != nil {
-            let pair: ((MLXArray, MLXArray, MLXArray), (MLXArray, MLXArray, MLXArray)) =
-                Qwen4ExpHCWindow.pairing(hyper: b.hyper, branch: b.branch, inject: b.inject) {
-                    (one(a, &upA), one(b, &upB))
+            let complete: Bool = Qwen4ExpHCWindow.pairing(
+                hyper: b.hyper, branch: b.branch, inject: b.inject
+            ) {
+                outA = one(a, &upA)
+                // At load, reject a comparison against a silent per-window fallback.
+                if requirePair {
+                    guard let slot = Qwen4ExpHCWindow.pairSlot, slot.second != nil, slot.up != nil
+                    else { return false }
                 }
-            outA = pair.0
-            outB = pair.1
+                outB = one(b, &upB)
+                if requirePair {
+                    guard let slot = Qwen4ExpHCWindow.pairSlot, slot.second == nil, slot.up == nil
+                    else { return false }
+                }
+                return true
+            }
+            guard complete else { return (nil, nil) }
         } else {
             if let a = first.inputs { outA = one(a, &upA) }
             if let b = second.inputs { outB = one(b, &upB) }
@@ -4725,13 +4739,16 @@ final class Qwen4ExpTextModelInner: Module {
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
+                let holds: (first: Qwen4ExpHCWindow.MixerHold, second: Qwen4ExpHCWindow.MixerHold)? =
+                    held != nil && Qwen4ExpHCWindow.current?.pairLeadMLP == true
+                    && Qwen4ExpHCWindow.pairsMLP ? (.init(), .init()) : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
                     a = layer.cbv2ForwardDeferred(
                         a, inputIds: firstIds, modelLayerIndex: i,
                         attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first, pleHidden: pleHidden?.0)
+                        expertsInput: held?.first, mixerHold: holds?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
                     if let first = viewA, !shared {
                         // The second window's view opens after the first's write.
@@ -4746,8 +4763,21 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second, pleHidden: pleHidden?.1)
+                        expertsInput: held?.second, mixerHold: holds?.second, pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
+                    // As in AdjacentLane, finish under the same PairTouch. A window
+                    // that declined its hold already supplied its rows and residual.
+                    if let held, let holds {
+                        let mixed = layer.pairedMLPMixers(holds.first, holds.second)
+                        if let first = mixed.first {
+                            held.first.rows = first.rows
+                            a = first.residual
+                        }
+                        if let second = mixed.second {
+                            held.second.rows = second.rows
+                            b = second.residual
+                        }
+                    }
                     return true
                 }
                 guard seeded else { return false }
@@ -5670,8 +5700,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         prepareVerifySDPASelfCheck()
         if configuration.modelType.hasPrefix("qwen4_moe") {
-            // Last: it compares with the four-row launches selected above.
+            // Compare experts with the four-row launches before testing lead mixers.
             Qwen4ExpPairExperts.prepare(model)
+            hcWindow.prepareLeadMLP(model.layers)
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
         }
@@ -5699,6 +5730,15 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
             + "(those keep the verify launch), \(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
+        Qwen4PagedVerifySDPA.preCheckPair8HPT1(dtypes: [dtype]) {
+            (
+                label: String, outputs: Int, trials: Int, cutoff: Double,
+                run: (Bool, Int) throws -> [MLXArray]
+            ) throws -> Bool in
+            try Qwen4ExpKernelChoice.preferAlternative(
+                label, outputs: outputs, timeGraphConstruction: false,
+                trials: trials, cutoff: cutoff, run: run)
+        }
         let preworkStart = DispatchTime.now().uptimeNanoseconds
         let prework = Qwen4PagedVerifySDPA.preCheckPrework(
             dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,

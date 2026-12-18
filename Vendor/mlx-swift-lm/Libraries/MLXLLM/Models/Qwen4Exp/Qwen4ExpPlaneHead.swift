@@ -79,6 +79,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    private static let singleNAXMode: String =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SINGLE_NAX"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
     /// Tiles one SIMD group of the 3-bit rescue looks at, far apart in the
     /// vocabulary because survivors come in clusters.
     static let rescueSpan3 = 16
@@ -90,6 +94,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     private static let logRounds: Bool =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_LOG"] == "1"
 
+    private struct NAXWeights {
+        let wNAX: MLXArray
+        let rowScale: MLXArray
+        let bounds: MLXArray
+    }
+
     private struct Route {
         let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
@@ -97,6 +107,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let seeds: MLXFast.MLXFastKernel.Launch
         let rescue: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
+        var nax: NAXWeights? = nil
 
         private static let noSeedsLock = NSLock()
         nonisolated(unsafe) private static var noSeedsCache: [Int: MLXArray] = [:]
@@ -133,9 +144,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 return out.count == 2 ? [out[0], out[1], state] : []
             }
             let seedHint = Self.normalizedSeeds(seedTokens, rows: x.dim(1))
-            guard prepared.count == 4, sources.count == 3,
-                case let scanned = scan([prepared[1], prepared[2], prepared[3], planes]),
-                scanned.count == 2,
+            let scanned: [MLXArray]
+            if let nax {
+                guard prepared.count == 3 else { return [] }
+                scanned = scan([prepared[1], prepared[2], nax.wNAX, nax.rowScale, nax.bounds])
+            } else {
+                guard prepared.count == 4 else { return [] }
+                scanned = scan([prepared[1], prepared[2], prepared[3], planes])
+            }
+            guard sources.count == 3, scanned.count == 2,
                 let bar = seeds([
                     prepared[0], scanned[1], seedHint, sources[0], sources[1], sources[2],
                 ]).first,
@@ -147,9 +164,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     }
 
     private struct Pair8 {
-        let wNAX: MLXArray
-        let rowScale: MLXArray
-        let bounds: MLXArray
+        let nax: NAXWeights
         let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
         let seeds: MLXFast.MLXFastKernel.Launch
@@ -163,7 +178,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let prepared = terms([a, b])
             let seedHint = Route.normalizedSeeds(seedTokens, rows: 8)
             guard prepared.count == 3, sources.count == 3,
-                case let scanned = scan([prepared[1], prepared[2], wNAX, rowScale, bounds]),
+                case let scanned = scan([prepared[1], prepared[2], nax.wNAX, nax.rowScale, nax.bounds]),
                 scanned.count == 2,
                 let bar = seeds([
                     prepared[0], scanned[1], seedHint, sources[0], sources[1], sources[2],
@@ -353,6 +368,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(planes)
 
+            let available: Bool = v3 && Qwen4ExpHCPrefillNax.available
+            let single: Bool = available && !["0", "false", "off", "no"].contains(Self.singleNAXMode)
+            let paired: Bool = available && Self.pair8Enabled && Qwen4ExpCopyPrefix.enabledByEnvironment
+                && Qwen4ExpCopyPrefix.adjacentLayers > 0 && Qwen4ExpCopyPrefix.pairLast
+            let packed: NAXWeights? = single || paired ? Self.packNAX(sources) : nil
             var routes: [Int: Route] = [:]
             for rows in 2 ... 4 {
                 var route = split
@@ -394,7 +414,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         useK2 = true
                     }
                 }
-                func verifyAgainstFull(_ candidate: Route) throws -> Bool {
+                var trialHints: [MLXArray] = []
+                func verifyAgainstFull(_ candidate: Route, _ box: ErrorBox) throws -> Bool {
                     for (probeIndex, x) in probes.enumerated() {
                         let out = candidate.run(x, planes, sources)
                         guard out.count == 3,
@@ -408,9 +429,24 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         ]
                         // Also check draft-seeded execution (exact winner, wrong id, -1,
                         // out-of-range) on clear-winner, near-tie, noise, zero, and non-finite probes.
-                        if v3, probeIndex < 6 || (probeIndex >= 48 && probeIndex < 54) || probeIndex >= 96 {
+                        if v3, candidate.nax != nil || probeIndex < 6
+                            || (probeIndex >= 48 && probeIndex < 54) || probeIndex >= 96 {
                             let seedHint: MLXArray
-                            if probeIndex % 3 == 0 {
+                            if single, packed != nil, probeIndex < 3 {
+                                // Build once from actual winners, outside the race. Both
+                                // routes check the timed hints, including the unseeded bonus.
+                                if trialHints.count == probeIndex {
+                                    try box.check()
+                                    try checkedEval(reference.tokens)
+                                    var ids: [Int32] = reference.tokens.asArray(Int32.self)
+                                    for t in 0 ..< (rows - 1) where (probeIndex + t) % 3 == 1 {
+                                        ids[t] = (ids[t] + 1) % Int32(limit)
+                                    }
+                                    ids[rows - 1] = -1
+                                    trialHints.append(MLXArray(ids))
+                                }
+                                seedHint = trialHints[probeIndex]
+                            } else if probeIndex % 3 == 0 {
                                 seedHint = reference.tokens
                             } else if probeIndex % 3 == 1 {
                                 seedHint = MLXArray((0 ..< rows).map {
@@ -427,17 +463,23 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                             checks.append(
                                 all((seededOut[0] .== reference.tokens) .|| (reference.nonFinite .!= 0)))
                         }
-                        try error.check()
+                        try box.check()
                         try checkedEval(checks)
                         guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
                     }
                     return true
                 }
-                guard try verifyAgainstFull(route) else { continue }
+                guard try verifyAgainstFull(route, error) else {
+                    if v3 {
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-kernel-choice] plane head nax fp4 rows=\(rows) original mismatch, using full head\n".utf8))
+                    }
+                    continue
+                }
                 if useFP16Bank, rows >= 3 {
                     let fp16Route = Self.routeV3(rows: rows, limit: limit, k2: useK2, fp16: true)
                     try error.check()
-                    if try verifyAgainstFull(fp16Route) {
+                    if try verifyAgainstFull(fp16Route, error) {
                         let useFP16 = try Qwen4ExpKernelChoice.preferAlternative(
                             "plane head v3 fp16 rows=\(rows)", outputs: 2,
                             trials: 16, cutoff: 0.99
@@ -454,11 +496,18 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                             "[qwen4-plane-head] v3 fp16 rows=\(rows) MISMATCH, kept fp32\n".utf8))
                     }
                 }
+                if v3, let winner = Self.chooseSingleNAX(
+                    rows: rows, limit: limit, original: route, packed: single ? packed : nil,
+                    probes: probes, hints: trialHints, planes: planes, sources: sources, verify: verifyAgainstFull)
+                {
+                    route = winner
+                }
                 // The first three probes have a clear winner, as accepted text does.
                 let label = split
                     ? "plane head 3 bits rows=\(rows)"
                     : (v3 ? "plane head v3 rows=\(rows)" : "plane head rows=\(rows)")
-                let faster = try Self.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
+                let forced: Bool = Self.mode == "force" || (route.nax != nil && Self.singleNAXMode == "force")
+                let faster = try forced || Qwen4ExpKernelChoice.preferAlternative(
                     label, outputs: 2
                 ) { alternative, i in
                     let x = probes[i]
@@ -473,12 +522,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             }
             guard !routes.isEmpty else { return nil }
             var pair8: Pair8? = nil
-            if v3, Self.pair8Enabled, Qwen4ExpHCPrefillNax.available,
-                Qwen4ExpCopyPrefix.enabledByEnvironment, Qwen4ExpCopyPrefix.adjacentLayers > 0,
-                Qwen4ExpCopyPrefix.pairLast, let route4 = routes[4]
-            {
+            if paired, let packed, let route4 = routes[4] {
                 pair8 = Self.preparePair8(
-                    sources: sources, planes: planes, route4: route4, limit: limit, full: full)
+                    packed: packed, sources: sources, planes: planes, route4: route4, limit: limit, full: full)
             }
             return Bank(
                 sources: sources, identities: ids, stream: .default,
@@ -1754,14 +1800,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    // MARK: Paired 8-row Metal 4.1 NAX fp4_e2m1 screening + exact 6-bit rescue
+    // MARK: Metal 4.1 NAX fp4_e2m1 screening + exact 6-bit rescue
 
-    private static func preparePair8(
-        sources: [MLXArray], planes: MLXArray, route4: Route, limit: Int,
-        full: @escaping (MLXArray) -> MLXArray
-    ) -> Pair8? {
-        let built: Pair8? = try? withError { error -> Pair8? in
-            let packed = packNAXFP4Kernel(
+    private static func packNAX(_ sources: [MLXArray]) -> NAXWeights? {
+        try? withError { error -> NAXWeights? in
+            let packed: [MLXArray] = packNAXFP4Kernel(
                 sources,
                 grid: (32, 8, Self.n), threadGroup: (32, 8, 1),
                 outputShapes: [[Self.n, 1024], [Self.n], [Self.n, 8]],
@@ -1770,19 +1813,94 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             try error.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(packed)
+            return NAXWeights(wNAX: packed[0], rowScale: packed[1], bounds: packed[2])
+        }
+    }
 
+    private static func chooseSingleNAX(
+        rows: Int, limit: Int, original: Route, packed: NAXWeights?,
+        probes: [MLXArray], hints: [MLXArray], planes: MLXArray, sources: [MLXArray],
+        verify: (Route, ErrorBox) throws -> Bool
+    ) -> Route? {
+        let label: String = "plane head nax fp4 rows=\(rows)"
+        func report(_ message: String) {
+            FileHandle.standardError.write(Data("[qwen4-kernel-choice] \(label) \(message)\n".utf8))
+        }
+        guard let packed else {
+            report("off or unavailable, kept original")
+            return nil
+        }
+        do {
+            return try withError { box -> Route? in
+                let pc: Int = (limit + 63) / 64
+                let shape: [(String, any KernelTemplateArg)] = [
+                    ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit),
+                ]
+                let candidate: Route = Route(
+                    terms: termsSingleNAXKernel.prepare(
+                        template: [("T", DType.bfloat16), ("TC", rows)],
+                        grid: (256, 8, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[rows, 8, 288], [8, 2048], [rows, 16]],
+                        outputDTypes: [.float32, .float16, .float32]),
+                    scan: scanNAXFP4Kernel.prepare(
+                        template: shape + [("N_ROWS", n)],
+                        grid: (128, 1, pc), threadGroup: (128, 1, 1),
+                        outputShapes: [[pc * 16, rows], [pc, rows]],
+                        outputDTypes: [.uint16, .uint32]),
+                    top: nil,
+                    seeds: seedV3Kernel.prepare(
+                        template: shape + [("PART_COUNT", pc)],
+                        grid: (256, 1, rows), threadGroup: (256, 1, 1),
+                        outputShapes: [[rows]], outputDTypes: [.uint32]),
+                    rescue: rescueV3Kernel.prepare(
+                        template: shape, grid: (32, 1, (limit + 127) / 128), threadGroup: (32, 1, 1),
+                        outputShapes: [[5 * rows + 1]], outputDTypes: [.uint32], initValue: 0),
+                    merge: original.merge, nax: packed)
+                try box.check()
+                let exact: Bool = try verify(candidate, box)
+                try box.check()
+                guard exact else {
+                    report("probe mismatch, kept original")
+                    return nil
+                }
+                if singleNAXMode == "force" {
+                    report("bit-exact, forced")
+                    return candidate
+                }
+                let faster: Bool = try Qwen4ExpKernelChoice.preferAlternative(
+                    label, outputs: 2, trials: 16, cutoff: 0.99
+                ) { alternative, i -> [MLXArray] in
+                    let route: Route = alternative ? candidate : original
+                    let out: [MLXArray] = route.run(probes[i], planes, sources, seedTokens: hints[i])
+                    try box.check()
+                    guard out.count == 3 else { throw MLXError.caught("missing plane head output") }
+                    return [out[0], out[1]]
+                }
+                return faster ? candidate : nil
+            }
+        } catch {
+            report("launch failed, kept original")
+            return nil
+        }
+    }
+
+    private static func preparePair8(
+        packed: NAXWeights, sources: [MLXArray], planes: MLXArray, route4: Route, limit: Int,
+        full: @escaping (MLXArray) -> MLXArray
+    ) -> Pair8? {
+        let built: Pair8? = try? withError { error -> Pair8? in
             let pc = (limit + 63) / 64
             let limTiles = max(Self.tiles, pc * 16)
             let cand = Pair8(
-                wNAX: packed[0], rowScale: packed[1], bounds: packed[2],
+                nax: packed,
                 terms: termsPair8NAXKernel.prepare(
                     template: [("T", DType.bfloat16)],
                     grid: (256, 8, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[8, 8, 288], [8, 2048], [8, 16]],
                     outputDTypes: [.float32, .float16, .float32]),
-                scan: scanPair8NAXFP4Kernel.prepare(
+                scan: scanNAXFP4Kernel.prepare(
                     template: [
-                        ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
+                        ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("N_ROWS", Self.n),
                     ],
                     grid: (128, 1, pc), threadGroup: (128, 1, 1),
                     outputShapes: [[limTiles, 8], [pc, 8]],
@@ -1919,11 +2037,19 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         header: headerV3,
         ensureRowContiguous: true)
 
-    private static let scanPair8NAXFP4Kernel = MLXFast.metalKernel(
-        name: "qwen4_plane_head_scan_pair8_nax_fp4",
+    private static let termsSingleNAXKernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_terms_single_nax",
+        inputNames: ["x"],
+        outputNames: ["terms", "scan_x", "meta"],
+        source: termsSingleNAXSource,
+        header: headerV3,
+        ensureRowContiguous: true)
+
+    private static let scanNAXFP4Kernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_scan_nax_fp4",
         inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
         outputNames: ["limits", "part_best"],
-        source: scanPair8NAXFP4Source,
+        source: scanNAXFP4Source,
         header: headerPair8NAX,
         ensureRowContiguous: true)
 
@@ -2012,15 +2138,32 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    private static let termsPair8NAXSource = """
+    private static let termsNAXPrefix: String = """
         const uint t = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
         const uint block = simdgroup_index_in_threadgroup;
         threadgroup float parts[8];
         threadgroup float tg_inv[1];
+        """
+
+    private static let termsSingleNAXSource: String = termsNAXPrefix + "\n" + """
+        // Uniform across this threadgroup. Only the matrix input has eight rows.
+        if (t >= uint(TC)) {
+          device half4* pad = (device half4*)(scan_x + (t * 8u + block) * 256u);
+          pad[2u * lane] = half4(0.0h);
+          pad[2u * lane + 1u] = half4(0.0h);
+          return;
+        }
+        const device T* v = x + (t * 8u + block) * 256u + lane * 8u;
+        """ + "\n" + termsNAXBody
+
+    private static let termsPair8NAXSource: String = termsNAXPrefix + "\n" + """
         const device T* xsrc = (t < 4u) ? a : b;
         const uint tl = t & 3u;
         const device T* v = xsrc + (tl * 8u + block) * 256u + lane * 8u;
+        """ + "\n" + termsNAXBody
+
+    private static let termsNAXBody: String = """
         device float* p = terms + (t * 8u + block) * 288u;
         const float4 va = float4(v[0], v[1], v[2], v[3]);
         const float4 vb = float4(v[4], v[5], v[6], v[7]);
@@ -2051,7 +2194,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         hx[2u * lane + 1u] = half4(vb * inv);
         """
 
-    private static let scanPair8NAXFP4Source = """
+    private static let scanNAXFP4Source: String = """
         const uint tg = threadgroup_position_in_grid.z;
         const uint row0 = tg * 64u;
         constexpr auto desc = matmul2d_descriptor(
@@ -2080,7 +2223,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             auto idx = acc.get_multidimensional_index(i);
             const uint n = uint(idx[0]);
             const uint m = uint(idx[1]);
-            if (m < 8u && (row0 + n) < uint(LIMIT)) {
+            if (m < uint(TC) && (row0 + n) < uint(LIMIT)) {
               const float rs = row_scale[row0 + n];
               const float val_hat = acc[i] * rs;
               const device float* mt = meta + m * 16u;
@@ -2102,7 +2245,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (tid < 16u * uint(TC)) {
           const uint t = tid >> 4u;
           const uint lt = tid & 15u;
           const uint tile = (row0 >> 2u) + lt;
@@ -2110,12 +2253,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             const uint base_n = lt * 4u;
             ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
             ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
-            limits[tile * 8u + t] = metal::max(k0, k1);
+            limits[tile * uint(TC) + t] = metal::max(k0, k1);
           } else {
-            limits[tile * 8u + t] = 0;
+            limits[tile * uint(TC) + t] = 0;
           }
         }
-        if (tid < 8u) {
+        if (tid < uint(TC)) {
           const uint t = tid;
           uint best_w = 0u;
           for (uint lt = 0; lt < 16u; ++lt) {
@@ -2128,7 +2271,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
               best_w = metal::max(best_w, (sm << 16) | (65535u - tile));
             }
           }
-          part_best[tg * 8u + t] = best_w;
+          part_best[tg * uint(TC) + t] = best_w;
         }
         """
 
