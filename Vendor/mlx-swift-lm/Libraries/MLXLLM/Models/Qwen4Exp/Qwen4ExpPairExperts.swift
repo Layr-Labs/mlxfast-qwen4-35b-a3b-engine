@@ -219,6 +219,7 @@ enum Qwen4ExpPairExperts {
         }
         let start = DispatchTime.now().uptimeNanoseconds
         var tailSBSelected: String?
+        var tailDecode2Selected = false
         var coldBlocks = [Qwen35SparseMoeBlock]()
         for layer in spread(model.layers, count: 12) { coldBlocks.append(layer.mlp) }
         // With DARKBLOOM_QWEN4_PACKED_SCALES_JOINT=1 the launches over the packed
@@ -269,6 +270,26 @@ enum Qwen4ExpPairExperts {
                 }
                 tailSBLabel = chosen.label
             }
+            // The selected tail (dense or interleaved) with the 2-op 4-bit decode:
+            // both outputs bit-checked against it on the selected front's products,
+            // then raced on cold layers. `beforeDecode2` restores it on a replay miss.
+            var beforeDecode2: Launch?
+            if !packed, Qwen4ExpExpertTail.pairDecode2Mode.enabled,
+                let cur = lock.withLock({ selected }),
+                let tail2 = Qwen4ExpExpertTail.pairedWindowsLaunch(
+                    interleavedSB: cur.tailSB, compactSB: tailSBLabel == "sb_c", decode2: true),
+                attempt({
+                    try decode2TailWins(
+                        layers.map(\.mlp), coldBlocks: coldBlocks, cur.front, cur.tail, tail2,
+                        route: cur.route, dedupRoute: cur.dedupRoute, interleavedSB: cur.tailSB)
+                        ? true : nil
+                }) == true
+            {
+                lock.withLock {
+                    selected = (.default, cur.front, tail2, cur.packed, cur.route, cur.dedupRoute, cur.tailSB)
+                }
+                beforeDecode2 = cur.tail
+            }
             // Decided before the traces below are built: a trace keeps the
             // router it was built with.
             let wins: Bool? =
@@ -278,6 +299,16 @@ enum Qwen4ExpPairExperts {
                 } : nil
             if wins == true { lock.withLock { routerJoint = true } }
             var same: Bool? = attempt { try replayMatches(layers) ? true : nil }
+            if same != true, let previous = beforeDecode2 {
+                lock.withLock {
+                    if let cur = selected {
+                        selected = (.default, cur.front, previous, cur.packed, cur.route, cur.dedupRoute, cur.tailSB)
+                    }
+                }
+                beforeDecode2 = nil
+                for layer in layers { layer.pairedExperts.reset() }
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
             if same != true, tailSBLabel != nil {
                 lock.withLock {
                     if let cur = selected {
@@ -285,6 +316,7 @@ enum Qwen4ExpPairExperts {
                     }
                 }
                 tailSBLabel = nil
+                beforeDecode2 = nil
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
@@ -292,12 +324,14 @@ enum Qwen4ExpPairExperts {
                 lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil, false) }
                 dedupOn = false
                 tailSBLabel = nil
+                beforeDecode2 = nil
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
             if same != true, splitRoute != nil {
                 lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil, false) }
                 tailSBLabel = nil
+                beforeDecode2 = nil
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
@@ -313,6 +347,7 @@ enum Qwen4ExpPairExperts {
                 continue
             }
             tailSBSelected = tailSBLabel
+            tailDecode2Selected = beforeDecode2 != nil
             // The other layers' traces would be built in the first paired round.
             _ = attempt { try warmTraces(model.layers) ? true : nil }
             break
@@ -331,6 +366,7 @@ enum Qwen4ExpPairExperts {
             + "[qwen4-pair-split-route] \(splitOn ? "on" : "off")\n"
             + "[qwen4-pair-dedup-front] \(dedupActive ? "on" : "off")\n"
             + "[qwen4-pair-tail-sb] \(ok ? (tailSBSelected ?? "off") : "off")\n"
+            + "[qwen4-pair-tail-decode2] \(ok && tailDecode2Selected ? "on" : "off")\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 
@@ -606,6 +642,72 @@ enum Qwen4ExpPairExperts {
         }
         let both = MLXArray(scores).reshaped(1, 8, 256).asType(.bfloat16)
         return (half(both, 0), half(both, 1))
+    }
+
+    /// The 2-op-decode form of the selected tail against it: both outputs on the
+    /// selected front's products (three layers, three input scales, the real
+    /// router scores, an overlapping cold route, heavy-overlap and synthetic
+    /// routes), then raced on the cold layers like `choosePairTailSB`.
+    private static func decode2TailWins(
+        _ blocks: [Qwen35SparseMoeBlock], coldBlocks: [Qwen35SparseMoeBlock],
+        _ frontLaunch: Launch, _ currentTail: Launch, _ decode2Tail: Launch,
+        route: Launch?, dedupRoute: Launch?, interleavedSB: Bool
+    ) throws -> Bool {
+        for (i, blk) in blocks.enumerated() {
+            guard let banks = ExpertBanks(blk),
+                !interleavedSB || Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil
+            else { return false }
+            let r42 = overlapLogits(cnts: coldCnts[1], layerOffset: i)
+            let hv = overlapLogits(cnts: heavyCnts, layerOffset: i)
+            for (j, f) in [Float(1), 4, 0.05].enumerated() {
+                let x = (MLXRandom.normal([1, 8, 2048], key: MLXRandom.key(UInt64(0x5041_9800 + 8 * i + j))) * f)
+                    .asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(blk.gate, a),
+                    let lb = Qwen4ExpRouterGEMV.apply(blk.gate, b)
+                else { return false }
+                var routes = [(la, lb)]
+                if j == 0 { routes.append(r42) }
+                if i == 0, j == 0 { routes += [hv] + syntheticLogits() }
+                for l in routes {
+                    guard
+                        let outs = front(frontLaunch, banks, a, b, l, route: route, dedupRoute: dedupRoute),
+                        let want = tail(currentTail, banks, outs, interleavedSB: interleavedSB),
+                        let got = tail(decode2Tail, banks, outs, interleavedSB: interleavedSB),
+                        try Qwen4ExpExpertFront.matches([want.0, want.1], [got.0, got.1])
+                    else { return false }
+                }
+            }
+        }
+        if Qwen4ExpExpertTail.pairDecode2Mode.force { return true }
+        var race = [(banks: ExpertBanks, outs: [MLXArray])]()
+        for (i, blk) in coldBlocks.enumerated() {
+            guard let banks = ExpertBanks(blk),
+                !interleavedSB || Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil
+            else { continue }
+            let x = MLXRandom.normal([1, 8, 2048], key: MLXRandom.key(UInt64(0x5041_9C00 + i))).asType(.bfloat16)
+            let l = overlapLogits(cnts: coldCnts[i % 3], layerOffset: i)
+            guard let outs = front(frontLaunch, banks, half(x, 0), half(x, 1), l, route: route, dedupRoute: dedupRoute)
+            else { continue }
+            try checkedEval(outs)
+            race.append((banks, outs))
+        }
+        guard !race.isEmpty else { return false }
+        let nCold = race.count, perStep = min(4, nCold)
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "pair tail cold decode2 vs tail", outputs: perStep * 2,
+            timeGraphConstruction: false, trials: 12, cutoff: 0.99
+        ) { alt, i in
+            var out = [MLXArray]()
+            out.reserveCapacity(perStep * 2)
+            for step in 0 ..< perStep {
+                let c = race[(i * perStep + step) % nCold]
+                guard let y = tail(alt ? decode2Tail : currentTail, c.banks, c.outs, interleavedSB: interleavedSB)
+                else { return [] }
+                out += [y.0, y.1]
+            }
+            return out
+        }
     }
 
     private static func choosePairTailSB(

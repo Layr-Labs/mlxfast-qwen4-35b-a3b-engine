@@ -5808,7 +5808,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         let start = DispatchTime.now().uptimeNanoseconds
         var checked = 0
         var failed = 0
-        verifyTile8.prepare(configuration) {
+        verifyTile8.prepare(
+            configuration,
+            outputBanks: model.layers.compactMap { $0.linearAttn?.outProj ?? $0.selfAttn?.oProj }
+        ) {
             if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
                 let result = gdn.qwen4PreCheckTiles()
                 checked += result.checked
