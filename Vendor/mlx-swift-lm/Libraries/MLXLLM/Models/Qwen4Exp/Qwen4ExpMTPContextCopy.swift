@@ -137,6 +137,16 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// Realign-long only where copying is paying (`realignLongEnabled`): after a
+    /// realign-long round that missed, the next tight realignment within
+    /// `resumeSpacing` tokens waits for its verified tokens as before, unless a
+    /// fresh `resumeMinimum`-token copy verified since the miss.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_GUARD=0/off` restores the unguarded
+    /// rule. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongGuardEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_GUARD")
+    /// Target start of the newest realign-long resume whose round missed.
+    private var lastRealignLongMiss = Int.min / 2
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -305,8 +315,18 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight { confirm = 0 }
+        if Self.realignLongEnabled, tight, realignLongPays(start: runStart) {
+            confirm = 0
+        }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
+    }
+    /// `realignLongGuardEnabled`: whether a tight realignment at `start` may count
+    /// as a long copy at once.
+    private func realignLongPays(start: Int) -> Bool {
+        guard Self.realignLongGuardEnabled else { return true }
+        guard start - lastRealignLongMiss < Self.resumeSpacing else { return true }
+        guard let a = lastLongAnchor else { return false }
+        return a.targetEnd >= lastRealignLongMiss + Self.resumeMinimum
     }
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
@@ -650,6 +670,11 @@ final class Qwen4ExpMTPContextCopy {
 
     /// Outcome of a round that drafted a copy: `accepted` of its drafts.
     func observe(accepted: Int, short: Bool = false) {
+        if Self.realignLongGuardEnabled, !short, accepted < Self.minimumCopy + 1,
+            let r = resume, r.confirm == 0, r.start > lastRealignLongMiss
+        {
+            lastRealignLongMiss = r.start
+        }
         if short {
             if accepted > 0 {
                 shortMisses = 0
