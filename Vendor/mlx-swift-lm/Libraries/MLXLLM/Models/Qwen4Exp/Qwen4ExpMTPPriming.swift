@@ -30,7 +30,8 @@ enum Qwen4ExpMTPPriming {
     /// still initialize identically. `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY=1`
     /// restores the carry-only head for every target.
     static func defaultReplayPolicy(modelType: String) -> ReplayPolicy {
-        Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: modelType) ? .full : .unprimed
+        _ = modelType
+        return .unprimed
     }
 
     /// Prefix checkpoints contain unprimed target history. The default must
