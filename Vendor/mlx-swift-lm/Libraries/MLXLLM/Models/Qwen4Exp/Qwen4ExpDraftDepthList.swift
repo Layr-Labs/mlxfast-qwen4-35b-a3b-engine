@@ -13,15 +13,49 @@ enum Qwen4ExpDraftDepthList {
         ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c`: leading 4-bit rows a draft list
-    /// scores at drafts 1, 2 and 3 (multiples of 1,024). Default
-    /// 49152 at every depth; a longer first list gained on our texts and lost on
-    /// the judge.
-    nonisolated(unsafe) static var rows: [Int] = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 49_152] }
+    static let default4BitRows = 49_152
+    static let default2BitRows = 65_536
+
+    /// Explicit `DARKBLOOM_QWEN4_MTP_DRAFT_ROWS=<n>` override (multiple of 1,024
+    /// in `1024...151680`), or `nil` when unset.
+    static let draftRowsOverride: Int? = {
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_DRAFT_ROWS"),
+            let v = Int(raw), v >= 1024, v <= 151_680, v % 1024 == 0
+        else { return nil }
+        return v
+    }()
+
+    /// Explicit `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c` override, or `nil` when unset.
+    static let listRowsOverride: [Int]? = {
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return nil }
         let values = raw.split(separator: ",").compactMap { Int($0) }
         return values.count == 3 && values.allSatisfy({ $0 >= 1024 && $0 % 1024 == 0 }) ? values : []
     }()
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_ROWS=<n>`: default leading draft-list rows
+    /// (`49152` for 4-bit; `65536` when 2-bit Stage-1 wins and unset).
+    static let draftRowsDefault: Int = draftRowsOverride ?? default4BitRows
+
+    /// Active default leading rows once load-time Stage-1 selection settles
+    /// (`65536` when 2-bit wins with no explicit row override; `nil` otherwise).
+    nonisolated(unsafe) static var activeDefaultLeading: Int? = nil
+
+    /// `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c`: leading draft-list rows scored
+    /// at drafts 1, 2 and 3 (multiples of 1,024). Default `draftRowsDefault`,
+    /// upgraded to `65536` during load if 2-bit Stage-1 wins and unset.
+    nonisolated(unsafe) static var rows: [Int] =
+        listRowsOverride ?? [draftRowsDefault, draftRowsDefault, draftRowsDefault]
+
+    static func activateDefaultLeading(_ leading: Int) {
+        guard draftRowsOverride == nil, listRowsOverride == nil else { return }
+        if leading == draftRowsDefault {
+            activeDefaultLeading = nil
+            rows = [draftRowsDefault, draftRowsDefault, draftRowsDefault]
+        } else {
+            activeDefaultLeading = leading
+            rows = [leading, leading, leading]
+        }
+    }
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_K=<k>`: the draft is the pinned head's
     /// exact argmax over the k best 4-bit candidates (default 0: off, the 4-bit
@@ -32,7 +66,7 @@ enum Qwen4ExpDraftDepthList {
     nonisolated(unsafe) static var rescoreKOverride: Int? = {
         guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_K")?.lowercased() else { return nil }
         if raw == "block" { return blockMode }
-        return Int(raw).map { max(0, min($0, 64)) } ?? 0
+        return Int(raw).map { max(0, min($0, 1536)) } ?? 0
     }()
     static let blockMode = -1
 
@@ -40,11 +74,18 @@ enum Qwen4ExpDraftDepthList {
     /// own rows for `qwen4_moe` targets when the environment switch is unset.
     /// Drafts only: the target verifies every draft, so committed tokens and
     /// target values are unchanged.
-    static let moeDefaultRescoreK = 8
+    static let moeDefaultRescoreK = 16
+    /// Exact 6-bit rescore width paired with 2-bit gs=64 Top-2/tile Stage-1.
+    static let moeDefault2BitRescoreK = 512
 
     static func resolvedRescoreK(modelType: String) -> Int {
         if let override = rescoreKOverride { return override }
         return modelType.hasPrefix("qwen4_moe") ? moeDefaultRescoreK : 0
+    }
+
+    static func resolved2BitRescoreK(modelType: String) -> Int {
+        if let override = rescoreKOverride { return override }
+        return modelType.hasPrefix("qwen4_moe") ? moeDefault2BitRescoreK : 0
     }
 
     /// `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS=1,2`: the draft depths rescored

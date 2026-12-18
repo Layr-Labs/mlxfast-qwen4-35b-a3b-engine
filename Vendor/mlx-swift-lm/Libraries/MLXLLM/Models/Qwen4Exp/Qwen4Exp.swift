@@ -7794,10 +7794,31 @@ extension Qwen4ExpTextModel {
             }
         }
         var ok = run(fast: false)
-        // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
-            Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
-            ok = run(fast: false)
+        // Cold-race REG_FAST / SB20 / Ahead across 8 spread real layers (1.07-2.14 GB >> 48 MB SLC).
+        var raceBlocks = [Qwen35SparseMoeBlock]()
+        for idx in stride(from: 0, to: model.layers.count, by: max(1, model.layers.count / 8)) where raceBlocks.count < 8 {
+            raceBlocks.append(model.layers[idx].mlp)
+        }
+        if raceBlocks.isEmpty { raceBlocks.append(block) }
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(blocks: raceBlocks) {
+            let wU = Qwen4ExpPrefillMoERegFast.sb20Active.up || Qwen4ExpPrefillMoEAhead.sb20Active.up
+            let wD = Qwen4ExpPrefillMoERegFast.sb20Active.down || Qwen4ExpPrefillMoEAhead.sb20Active.down
+            if wU, !Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers) {
+                Qwen4ExpPrefillMoERegFast.clearSB20(up: true, down: false)
+                Qwen4ExpPrefillMoEAhead.clearSB20(up: true, down: false)
+            }
+            if wD, !Qwen4ExpSB20Interleaved.ensureAllDown(model.layers) {
+                Qwen4ExpPrefillMoERegFast.clearSB20(up: false, down: true)
+                Qwen4ExpPrefillMoEAhead.clearSB20(up: false, down: true)
+            }
+            if !wU { Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(false) }
+            if !wD { Qwen4ExpSB20Interleaved.releaseDownIfUnused(false) }
+            if !run(fast: true) {
+                Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
+                Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(false)
+                Qwen4ExpSB20Interleaved.releaseDownIfUnused(false)
+                ok = run(fast: false)
+            }
         }
         if !ok { Qwen4ExpPrefillMoENax.loadFailed = true }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
