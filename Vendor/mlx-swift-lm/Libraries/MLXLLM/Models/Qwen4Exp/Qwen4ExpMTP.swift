@@ -248,6 +248,7 @@ final class Qwen4ExpMTPModule: Module {
             fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        for lc in cache { Qwen4ExpMTPFullSeqSDPA.syncOffset(lc) }
         let canSelectEarly = Self.selectRowBeforeMoEEnabled && selectOutputRow != nil
             && layers.count == 1 && residual.dim(0) == 1 && residual.dim(1) > 1
             && Qwen4ExpStageRepeat.spec == nil && Qwen4ExpDecodeProfile.dumpDirectory == nil
@@ -266,9 +267,9 @@ final class Qwen4ExpMTPModule: Module {
     func forwardMixedAndResidual(
         hidden: MLXArray, nextTokenIds: MLXArray, embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache], selectOutputRow: MLXArray? = nil,
-        deferCopyQuery: Bool = false
+        deferCopyQuery: Bool = false, isSpeculativeDraft: Bool = false
     ) -> (mixed: MLXArray, residual: MLXArray) {
-        if finalHCResidualFused, layers.count == 1, let layer = layers.first,
+        if layers.count == 1, let layer = layers.first, layer.ple == nil,
             Qwen4ExpStageRepeat.spec == nil, Qwen4ExpDecodeProfile.dumpDirectory == nil,
             Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         {
@@ -279,18 +280,27 @@ final class Qwen4ExpMTPModule: Module {
             let canSelectEarly = Self.selectRowBeforeMoEEnabled && selectOutputRow != nil
                 && input.dim(0) == 1 && input.dim(1) > 1
             if selectOutputRow == nil || canSelectEarly {
-                let deferred = layer.cbv2ForwardDeferred(
-                    .hidden(input), inputIds: nextTokenIds, modelLayerIndex: 0,
-                    attentionCache: cache[0], recurrentState: [], positionIds: nil,
-                    selectOutputRow: canSelectEarly ? selectOutputRow : nil,
-                    deferCopyQuery: canSelectEarly && deferCopyQuery)
-                if case .pending(let branch, let hyper, let injection) = deferred,
-                    let fused = fusePendingFinalHC(branch: branch, hyper: hyper, injection: injection)
-                {
-                    return fused
+                let direct = (!deferCopyQuery && !Qwen4ExpPrimeQueryFree.active)
+                    ? Qwen4ExpMTPFullSeqSDPA.runLayer(
+                        layer, input: input, cache: cache[0],
+                        selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                        skipIndexer: isSpeculativeDraft)
+                    : nil
+                if direct == nil { Qwen4ExpMTPFullSeqSDPA.syncOffset(cache[0]) }
+                if finalHCResidualFused || direct != nil {
+                    let deferred = layer.cbv2ForwardDeferred(
+                        .hidden(input), inputIds: nextTokenIds, modelLayerIndex: 0,
+                        attentionCache: cache[0], recurrentState: [], positionIds: nil,
+                        selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                        deferCopyQuery: canSelectEarly && deferCopyQuery,
+                        preparedInput: direct?.prepared, attentionBranch: direct?.branch)
+                    if finalHCResidualFused,
+                        case .pending(let b, let h, let j) = deferred,
+                        let fused = fusePendingFinalHC(branch: b, hyper: h, injection: j)
+                    { return fused }
+                    let residual = layer.materialize(deferred)
+                    return (Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }, residual)
                 }
-                let residual = layer.materialize(deferred)
-                return (Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }, residual)
             }
         }
         let residual = forwardResidual(
@@ -462,7 +472,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     func moduleForwardLast(
         hidden: MLXArray,
         tokens: MLXArray,
-        cache: [any KVCache]
+        cache: [any KVCache],
+        isSpeculativeDraft: Bool = false
     ) -> (mixed: MLXArray, residual: MLXArray) {
         let selectLast: MLXArray? =
             hidden.dim(0) == 1 && hidden.dim(1) > 1
@@ -473,7 +484,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 nextTokenIds: tokens,
                 embedTokens: target.model.embedTokens,
                 cache: attendingCaches(cache),
-                selectOutputRow: selectLast)
+                selectOutputRow: selectLast,
+                isSpeculativeDraft: isSpeculativeDraft)
         }
         let residual = mtp.forwardResidual(
             hidden: hidden,
@@ -595,6 +607,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         assistant.mtp.preCheckFinalHCFusion()
         assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp, embedTokens: assistant.target.model.embedTokens)
+        Qwen4ExpMTPFullSeqSDPA.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
         assistant.prepareDraftHeadRows()
@@ -2104,6 +2117,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 throw Qwen4ExpMTPStateError.incompatible(
                     "Qwen4 Lightning cache layer \(index) is not snapshot-capable")
             }
+            Qwen4ExpMTPFullSeqSDPA.syncOffset(layer)
             CBv2Qwen4IndexerBind.harvest(layer, into: row)
             let kv = row.snapshot()
             let qsa = kv.offset > 0 ? try row.snapshotQwen4Indexer() : nil
@@ -2656,7 +2670,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     precondition(
                         state.roundDraftSteps < Self.maximumChainedDraftTokens,
                         "Lightning MTP exceeded its five-step draft chain")
-                    output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
+                    output = moduleForwardLast(
+                        hidden: hidden, tokens: tokens, cache: state.caches,
+                        isSpeculativeDraft: true)
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
@@ -2729,7 +2745,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             else { return nil }
         }
         // Each request cache's index side-state lives on its row between calls.
-        for layer in layers { CBv2Qwen4IndexerBind.harvest(layer, into: layer.rows[0]) }
+        for layer in layers {
+            Qwen4ExpMTPFullSeqSDPA.syncOffset(layer)
+            CBv2Qwen4IndexerBind.harvest(layer, into: layer.rows[0])
+        }
         let bank = CBv2LayerCache(
             layerIndex: layers[0].layerIndex, kind: layers[0].kind,
             rows: layers.map { $0.rows[0] })
@@ -3993,6 +4012,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let positions = layer.qwen4IndexPositionIds
             for row in layer.rows {
                 row.rollback(rollback)
+                (row as? CBv2FullSequenceKV)?.directOffsetNeedsSync = false
             }
             layer.setRows(layer.rows)
             if offset > 0 {
@@ -4176,4 +4196,262 @@ public enum Qwen4ExpPrefoldInvocation {
     public static func snapshot() -> (consumed: Int, reverted: Int) {
         lock.withLock { (consumed, reverted) }
     }
+}
+
+// Fused flat-contiguous MTP QSA (`Q/K RMSNorm+RoPE+KV write+sdpa_vector+Sigmoid`) for L=1..4 below budget 2048.
+// Switch: `DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA=0|race|force`.
+private enum Qwen4ExpMTPFullSeqSDPA {
+  private enum Mode { case off, race, force }
+  private static let mode: Mode = {
+    let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return ["0", "false", "off", "no"].contains(r) ? .off : (r == "force" ? .force : .race)
+  }()
+  private struct Key: Hashable { let wt: DType; let outL: Int; let sel: Bool }
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var active = false
+  nonisolated(unsafe) private static var checked = false
+  nonisolated(unsafe) private static var launches: [Key: MLXFast.MLXFastKernel.Launch] = [:]
+  nonisolated(unsafe) private static let zeroI32: MLXArray = { let z = MLXArray([Int32(0)]); eval(z); return z }()
+
+  static func syncOffset(_ c: any CBv2AttendingLayerCache) {
+    if let lc = c as? CBv2LayerCache, lc.rows.count == 1, let f = lc.rows[0] as? CBv2FullSequenceKV, f.directOffsetNeedsSync {
+      lc.setRows(lc.rows); f.directOffsetNeedsSync = false
+    }
+  }
+  private static func okAttn(_ a: Qwen4ExpAttention) -> Bool {
+    Device.defaultDevice().deviceType == .gpu && a.attentionHeads == 16 && a.kvHeads == 2 && a.headDim == 256
+      && a.ropeDims == 64 && a.rope is RoPE && a.qNorm.groupSize == nil && a.kNorm.groupSize == nil
+      && a.qNorm.eps == a.kNorm.eps && a.qNorm.weight.shape == [256] && a.kNorm.weight.shape == [256]
+      && a.qNorm.weight.dtype == a.kNorm.weight.dtype && [.bfloat16, .float32].contains(a.qNorm.weight.dtype)
+  }
+  private static func launch(
+    _ xq: MLXArray, _ xk: MLXArray, _ xv: MLXArray, _ g: MLXArray, _ kb: MLXArray, _ vb: MLXArray,
+    fr: Int, qL: Int, cap: Int, sel: MLXArray?, prev: MLXArray?, a: Qwen4ExpAttention
+  ) -> (out: MLXArray, fence: MLXArray) {
+    let hs = sel != nil, outL = hs ? 1 : qL, wt = a.qNorm.weight.dtype, k = Key(wt: wt, outL: outL, sel: hs)
+    let fn: MLXFast.MLXFastKernel.Launch = lock.withLock {
+      if let hit = launches[k] { return hit }
+      let b = sdpaKernel.prepare(
+        template: [("T", DType.bfloat16), ("WT", wt), ("UNR", 2), ("RB", 3), ("HAS_SELECT", hs)],
+        grid: (16_384, outL, 1), threadGroup: (1024, 1, 1),
+        outputShapes: [[1, outL, 4_096], [1]], outputDTypes: [.bfloat16, .int32])
+      if launches.count < 16 { launches[k] = b }; return b
+    }
+    let cs = Qwen4ExpRMSNormKernel.cachedScalar
+    let r = fn([xq, xk, xv, g, kb, vb, MLXArray([Int32(fr), Int32(qL), Int32(cap)]), sel ?? zeroI32, prev ?? zeroI32,
+                cs(a.scale), a.qNorm.weight, a.kNorm.weight, cs(a.qNorm.eps), cs(log2(a.ropeBase))])
+    return (r[0], r[1])
+  }
+  static func runLayer(
+    _ layer: Qwen4ExpDecoderLayer, input: MLXArray, cache: any CBv2AttendingLayerCache,
+    selectOutputRow: MLXArray?, skipIndexer: Bool
+  ) -> (prepared: Qwen4ExpDecoderLayer.PreparedInput, branch: MLXArray)? {
+    let L = input.dim(1)
+    guard mode != .off, input.dtype == .bfloat16, lock.withLock({ active }),
+      input.ndim == 3, input.dim(0) == 1, (1 ... 4).contains(L),
+      let a = layer.selfAttn, okAttn(a), let lc = cache as? CBv2LayerCache, lc.rows.count == 1,
+      let row = lc.rows[0] as? CBv2FullSequenceKV, row.absoluteOffset + L <= a.indexer.tokenBudget
+    else { return nil }
+    if let s = selectOutputRow, !(s.dtype == .int32 && s.ndim == 1 && s.dim(0) == 1) { return nil }
+    let keyOnly: Linear? = skipIndexer ? nil : (
+      Qwen4ExpDenseIndexKeyOnly.isEnabled && a.indexer.kvHeads == 1 && Qwen4ExpIndexCapacity.isEnabled()
+        ? a.indexer.denseKeyOnlyLinear() : nil)
+    if !skipIndexer && keyOnly == nil { return nil }
+    guard let d = row.prepareDirectWrite(count: L, dtype: .bfloat16) else { return nil }
+    let (xm, xh, xi) = Qwen4ExpDecodeProfile.stage3("attn_hc") { layer.attnHyperConnection(input) }
+    let bs: [Linear] = keyOnly.map { [a.qProj, a.kProj, a.vProj, $0] } ?? [a.qProj, a.kProj, a.vProj]
+    let proj: [MLXArray]
+    if let p = (keyOnly != nil && L >= 3 && a.tileProjectionFold ? Qwen4ExpLocalTileFold.project(xm, bs, tile: true) : nil)
+      ?? Qwen4ExpQSAProjectionFold.project(xm, bs, tile: a.tileProjectionFold)
+    { proj = p } else {
+      var tmp = [MLXArray](); tmp.reserveCapacity(bs.count)
+      for lin in bs { tmp.append(lin(xm)) }
+      proj = tmp
+    }
+    if keyOnly != nil {
+      let fr = d.frontier
+      if lc.qwen4IndexKeys == nil { _ = CBv2Qwen4IndexerBind.restore(lc, from: row) }
+      if CBv2Qwen4IndexerFrontier.covers(fr, count: lc.qwen4IndexTokenCount, keys: lc.qwen4IndexKeys, positions: lc.qwen4IndexPositionIds),
+        fr == 0 || ((lc.qwen4IndexKeys?.dim(1) ?? 0) >= fr && (lc.qwen4IndexPositionIds?.dim(-1) ?? 0) >= fr)
+      {
+        let pos = Qwen4ExpTextPositions.indexerPositions(positionIds: nil, textPositions: nil, offset: fr, length: L)
+        let al = lc.qwen4IndexPositionIds.map { Qwen4ExpIndexCapacity.alignPositionRanks(stored: $0, rows: pos) }
+        lc.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(buffer: fr == 0 ? nil : lc.qwen4IndexKeys, offset: fr, rows: proj[3])
+        lc.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(buffer: fr == 0 ? nil : al?.stored, offset: fr, rows: al?.rows ?? pos)
+        lc.qwen4IndexTokenCount = fr + L; CBv2Qwen4IndexerBind.harvest(lc, into: row)
+      } else { lc.clearQwen4IndexerState() }
+    }
+    let qs = proj[0].reshaped(1, L, 16, 512).split(parts: 2, axis: -1)
+    let r = launch(qs[0], proj[1].reshaped(1, L, 2, 256), proj[2].reshaped(1, L, 2, 256), qs[1],
+                   d.keys, d.values, fr: d.frontier, qL: L, cap: d.capacity, sel: selectOutputRow, prev: d.prev, a: a)
+    row.commitDirectWrite(count: L, fence: r.fence)
+    return (.init(mixer: (xh, xm, xi), projection: nil), Qwen4ExpAffineQMM.apply(a.oProj, r.out, tile: a.tileOutProjection ? true : nil))
+  }
+
+  @discardableResult
+  static func preCheck(_ a: Qwen4ExpAttention?) -> Bool {
+    guard mode != .off, let a, okAttn(a) else { return false }
+    if lock.withLock({ checked }) { return lock.withLock { active } }
+    func eq(_ x: MLXArray, _ y: MLXArray) -> Bool { eval(x, y); return all(x.view(dtype: .uint16) .== y.view(dtype: .uint16)).item(Bool.self) }
+    func rnd(_ sh: [Int], _ s: UInt64, _ sc: Float = 0.6) -> MLXArray { (MLXRandom.normal(sh, key: MLXRandom.key(s)) * sc).asType(.bfloat16) }
+    var ok = true, failTag = ""
+    for (p, (fr, qL, si)) in [(0, 1, nil), (17, 1, nil), (65, 4, nil), (65, 4, 2 as Int?)].enumerated() where ok {
+      let cap = max(128, fr + qL + 16), s = UInt64(0x4D53_4400 + p * 8)
+      let qP = rnd([1, qL, 8_192], s), kR = rnd([1, qL, 2, 256], s + 1), vR = rnd([1, qL, 2, 256], s + 2)
+      let kH = rnd([1, 2, max(1, fr), 256], s + 3, 0.4), vH = rnd([1, 2, max(1, fr), 256], s + 4, 0.4)
+      let selA = si.map { MLXArray([Int32($0)]) }, qs = qP.reshaped(1, qL, 16, 512).split(parts: 2, axis: -1)
+      guard let qk = Qwen4ExpQSAQKKernel.apply(q: qs[0], k: kR, qWeight: a.qNorm.weight, kWeight: a.kNorm.weight,
+        eps: a.qNorm.eps, offsets: MLXArray([Int32(fr)]), rotaryDim: 64, base: a.ropeBase) else { ok = false; failTag = "p\(p) qk=nil"; break }
+      let vT = vR.transposed(0, 2, 1, 3)
+      let sd = MLXFast.scaledDotProductAttention(
+        queries: qk.queries, keys: fr > 0 ? concatenated([kH, qk.keys], axis: 2) : qk.keys,
+        values: fr > 0 ? concatenated([vH, vT], axis: 2) : vT, scale: a.scale, mask: qL == 1 ? .none : .causal)
+      let refG = Qwen35DecodeFusions.sigmoidGate(sd.transposed(0, 2, 1, 3), qs[1]).reshaped(1, qL, 4_096)
+      let kb = MLXArray(Data(count: 2 * cap * 256 * 2), [1, 2, cap, 256], dtype: .bfloat16)
+      let vb = MLXArray(Data(count: 2 * cap * 256 * 2), [1, 2, cap, 256], dtype: .bfloat16)
+      if fr > 0 { kb[.ellipsis, 0 ..< fr, 0...] = kH; vb[.ellipsis, 0 ..< fr, 0...] = vH }
+      eval(kb, vb)
+      let c = launch(qs[0], kR, vR, qs[1], kb, vb, fr: fr, qL: qL, cap: cap, sel: selA, prev: nil, a: a)
+      eval(c.out, c.fence)
+      let oOk = eq(selA.map { take(refG, $0, axis: 1) } ?? refG, c.out)
+      let kOk = eq(qk.keys, kb[.ellipsis, fr ..< (fr + qL), 0...])
+      let vOk = eq(vT, vb[.ellipsis, fr ..< (fr + qL), 0...])
+      ok = oOk && kOk && vOk
+      if !ok { failTag = "p\(p)(fr=\(fr),qL=\(qL),o=\(oOk),k=\(kOk),v=\(vOk))" }
+    }
+    var won = false
+    if ok {
+      if mode == .force { won = true } else {
+        let fr = 512, cap = 528, kb = rnd([1, 2, cap, 256], 0x4D53_4500, 0.4), vb = rnd([1, 2, cap, 256], 0x4D53_4501, 0.4)
+        let kS = kb + MLXArray(0, dtype: .bfloat16), vS = vb + MLXArray(0, dtype: .bfloat16), offA = MLXArray([Int32(fr)])
+        var qs = [MLXArray](), ks = [MLXArray](), vs = [MLXArray]()
+        for i in 0 ..< 3 {
+          qs.append(rnd([1, 1, 8_192], UInt64(0x4D53_4510 + i), 1)); ks.append(rnd([1, 1, 2, 256], UInt64(0x4D53_4520 + i), 1)); vs.append(rnd([1, 1, 2, 256], UInt64(0x4D53_4530 + i), 1))
+        }
+        eval([kb, vb, kS, vS, offA] + qs + ks + vs)
+        won = (try? Qwen4ExpKernelChoice.preferAlternative("mtp fullseq direct sdpa W=1", outputs: 1) { alt, i in
+          let sp = qs[i].reshaped(1, 1, 16, 512).split(parts: 2, axis: -1)
+          if alt { return [launch(sp[0], ks[i], vs[i], sp[1], kb, vb, fr: fr, qL: 1, cap: cap, sel: nil, prev: nil, a: a).out] }
+          let qk = Qwen4ExpQSAQKKernel.apply(q: sp[0], k: ks[i], qWeight: a.qNorm.weight, kWeight: a.kNorm.weight, eps: a.qNorm.eps, offsets: offA, rotaryDim: 64, base: a.ropeBase)!
+          kS[.ellipsis, fr ..< (fr + 1), 0...] = qk.keys; vS[.ellipsis, fr ..< (fr + 1), 0...] = vs[i].transposed(0, 2, 1, 3)
+          let sd = MLXFast.scaledDotProductAttention(queries: qk.queries, keys: kS[.ellipsis, 0 ..< (fr + 1), 0...], values: vS[.ellipsis, 0 ..< (fr + 1), 0...], scale: a.scale, mask: .none)
+          return [Qwen35DecodeFusions.sigmoidGate(sd.transposed(0, 2, 1, 3), sp[1]).reshaped(1, 1, 4_096)]
+        }) ?? false
+      }
+    }
+    lock.withLock { checked = true; active = ok && won }
+    FileHandle.standardError.write(Data("[qwen4-mtp-fullseq-sdpa] load-time self-check: \(ok ? "ok (active=\(won))" : "mismatched \(failTag) (off)")\n".utf8))
+    return ok
+  }
+
+  private static let sdpaHeader = """
+struct MTPFSSig {
+  template <typename U> U operator()(U x) thread { auto y = 1/(1+metal::precise::exp(metal::abs(x))); return x<0?y:1-y; }
+};
+template <typename T> inline void fs_u8(uint4 p, thread float* o) {
+  ushort2 a=as_type<ushort2>(p.x),b=as_type<ushort2>(p.y),c=as_type<ushort2>(p.z),d=as_type<ushort2>(p.w);
+  o[0]=float(as_type<T>(a.x)); o[1]=float(as_type<T>(a.y)); o[2]=float(as_type<T>(b.x)); o[3]=float(as_type<T>(b.y));
+  o[4]=float(as_type<T>(c.x)); o[5]=float(as_type<T>(c.y)); o[6]=float(as_type<T>(d.x)); o[7]=float(as_type<T>(d.y));
+}
+template <typename T> inline void fs_c8(device T* d, const device T* s, int64_t b, int64_t st) {
+  uint4 p;
+  p.x=as_type<uint>(ushort2(as_type<ushort>(s[b]),as_type<ushort>(s[b+st])));
+  p.y=as_type<uint>(ushort2(as_type<ushort>(s[b+2*st]),as_type<ushort>(s[b+3*st])));
+  p.z=as_type<uint>(ushort2(as_type<ushort>(s[b+4*st]),as_type<ushort>(s[b+5*st])));
+  p.w=as_type<uint>(ushort2(as_type<ushort>(s[b+6*st]),as_type<ushort>(s[b+7*st])));
+  *((device uint4*)d)=p;
+}
+inline float fs_d8(const thread float* a, const thread float* b) {
+  float s=0; _Pragma("clang loop unroll(full)") for(int j=0;j<8;++j) s+=a[j]*b[j]; return simd_sum(s);
+}
+inline void fs_upd(float sc, const thread float* v, thread float& ms, thread float& se, thread float* o) {
+  float nm=max(ms,sc), f=metal::fast::exp(ms-nm), e=metal::fast::exp(sc-nm);
+  ms=nm; se=se*f+e; _Pragma("clang loop unroll(full)") for(int j=0;j<8;++j) o[j]=o[j]*f+e*v[j];
+}
+""" + "\n"
+
+  private static let sdpaKernel = MLXFast.metalKernel(
+    name: "qwen4_mtp_fullseq_direct_sdpa",
+    inputNames: ["xq","xk","xv","gate","k_buf","v_buf","meta","sel_row","previous","scale","wq","wk","eps","log_base"],
+    outputNames: ["out","fence"],
+    source: """
+constexpr int BN=32, BDP=33, D=256, HQ=16, GQA=8, ROT=64, HALF=32;
+threadgroup float outputs[RB][BN*BDP], max_s[BN], sum_s[BN];
+alignas(16) threadgroup T qrow[D], krow[4][D];
+const int qh=int(threadgroup_position_in_grid.x), gy=int(threadgroup_position_in_grid.y);
+const int qs=HAS_SELECT?int(sel_row[0]):gy, os=HAS_SELECT?0:gy;
+const uint lin=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lid=thread_index_in_simdgroup;
+const int fr=meta[0], qL=meta[1], cap=meta[2], kvh=qh/GQA, d0=int(lid)*8, jl=int(lid&7u);
+if (int(sg)<=qL) {
+  const bool isq=(sg==0); const int l=isq?qs:(int(sg)-1);
+  const int64_t base=isq?int64_t(l)*xq_strides[1]+int64_t(qh)*xq_strides[2]:int64_t(l)*xk_strides[1]+int64_t(kvh)*xk_strides[2];
+  const int64_t step=isq?xq_strides[3]:xk_strides[3];
+  const float pos=float(l+fr); float ct[4], st[4], vals[8], wvs[8], tot=0;
+  for (int i2=0;i2<4;++i2) { float th=pos*metal::precise::exp2(-(float(int(lid)*4+i2)/32.0f)*log_base[0]); ct[i2]=metal::fast::cos(th); st[i2]=metal::fast::sin(th); }
+  for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; wvs[blk*4+i2]=float(isq?wq[idx]:wk[idx]); }
+  {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+    for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) { int idx=blk*128+int(lid)*4+i2; float v0=float(isq?xq[base+idx*step]:xk[base+idx*step]); vals[blk*4+i2]=v0; tot=(v0*v0)+tot; }
+    tot=0.0f+tot;
+  }
+  tot=simd_sum(tot); T nrm[8], pt[4];
+  {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+    float inv=metal::precise::rsqrt(tot*(1.0f/256.0f)+eps[0]);
+    for (int e=0;e<8;++e) nrm[e]=static_cast<T>((vals[e]*inv)*(1.0f+wvs[e]));
+  }
+  threadgroup T* row=isq?qrow:krow[sg-1];
+  for (int i2=0;i2<4;++i2) pt[i2]=as_type<T>(simd_shuffle_down(as_type<ushort>(nrm[i2]),ushort(8)));
+  for (int blk=0;blk<2;++blk) for (int i2=0;i2<4;++i2) {
+    int d=blk*128+int(lid)*4+i2;
+    if (d>=ROT) row[d]=nrm[blk*4+i2];
+    else if (d<HALF) { float x1=float(nrm[i2]), x2=float(pt[i2]); row[d]=static_cast<T>(x1*ct[i2]-x2*st[i2]); row[d+HALF]=static_cast<T>(x1*st[i2]+x2*ct[i2]); }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gy==0 && (qh%GQA)==0) {
+  int64_t vs1=xv_strides[1], vs2=xv_strides[2], vs3=xv_strides[3];
+  for (int vi=int(lin);vi<qL*32;vi+=1024) {
+    int vd=vi&31, wt=vi>>5; size_t dst=(size_t(kvh)*size_t(cap)+size_t(fr+wt))*D+size_t(vd)*8;
+    *((device uint4*)(k_buf+dst))=*((const threadgroup uint4*)(&krow[wt][vd*8]));
+    fs_c8<T>(v_buf+dst,xv,int64_t(wt)*vs1+int64_t(kvh)*vs2+int64_t(vd*8)*vs3,vs3);
+  }
+  if (qh==0 && lin==0) fence[0]=previous[0]+1;
+}
+float qv[8], o[8], kv[8], vv[8], qsc=scale[0], ms=-metal::numeric_limits<float>::max(), se=0;
+_Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { qv[j]=qsc*float(qrow[d0+j]); o[j]=0; }
+const device T* kb=k_buf+size_t(kvh)*size_t(cap)*D+size_t(d0);
+const device T* vb=v_buf+size_t(kvh)*size_t(cap)*D+size_t(d0);
+int i=int(sg);
+for (;i+BN*(UNR-1)<fr;i+=BN*UNR) {
+  uint4 kp[UNR], vp[UNR]; float sc[UNR];
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { size_t src=size_t(i+BN*u)*D; kp[u]=*((const device uint4*)(kb+src)); vp[u]=*((const device uint4*)(vb+src)); }
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { fs_u8<T>(kp[u],kv); sc[u]=fs_d8(qv,kv); }
+  _Pragma("clang loop unroll(full)") for (int u=0;u<UNR;++u) { fs_u8<T>(vp[u],vv); fs_upd(sc[u],vv,ms,se,o); }
+}
+for (;i<fr;i+=BN) { size_t src=size_t(i)*D; fs_u8<T>(*((const device uint4*)(kb+src)),kv); fs_u8<T>(*((const device uint4*)(vb+src)),vv); fs_upd(fs_d8(qv,kv),vv,ms,se,o); }
+if (i<fr+qs+1) {
+  int wt=i-fr; int64_t v0=int64_t(wt)*xv_strides[1]+int64_t(kvh)*xv_strides[2]+int64_t(d0)*xv_strides[3], vs=xv_strides[3];
+  _Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { kv[j]=float(krow[wt][d0+j]); vv[j]=float(xv[v0+int64_t(j)*vs]); }
+  fs_upd(fs_d8(qv,kv),vv,ms,se,o);
+}
+const int od0=int(sg)*8; constexpr int ROUNDS=(8+RB-1)/RB; float x[8], fac=0, tsum=0;
+_Pragma("clang loop unroll(full)") for (int r=0;r<ROUNDS;++r) {
+  if (r>0) threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (r==0 && lid==0) { max_s[sg]=ms; sum_s[sg]=se; }
+  _Pragma("clang loop unroll(full)") for (int b=0;b<RB;++b) { int f=r*RB+b; if (f<8) outputs[b][lid*BDP+sg]=o[f]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (r==0) { float m=max_s[lid], nm=simd_max(m); fac=metal::fast::exp(m-nm); tsum=simd_sum(sum_s[lid]*fac); }
+  _Pragma("clang loop unroll(full)") for (int b=0;b<RB;++b) { int f=r*RB+b; if (f<8) x[f]=outputs[b][sg*BDP+lid]*fac; }
+}
+float acc=0; _Pragma("clang loop unroll(full)") for (int j=0;j<8;++j) { float t=simd_sum(x[j]); acc=(jl==j)?t:acc; }
+const float val=tsum==0.0f?acc:metal::precise::divide(acc,tsum);
+if (lid<8) {
+  T gv=gate[int64_t(qs)*gate_strides[1]+int64_t(qh)*gate_strides[2]+int64_t(od0+int(lid))*gate_strides[3]];
+  MTPFSSig sig; out[(size_t(os)*size_t(HQ)+size_t(qh))*D+size_t(od0)+size_t(lid)]=static_cast<T>(val)*sig(gv);
+}
+""",
+    header: sdpaHeader, ensureRowContiguous: false, mutableInputs: ["k_buf", "v_buf"])
 }
