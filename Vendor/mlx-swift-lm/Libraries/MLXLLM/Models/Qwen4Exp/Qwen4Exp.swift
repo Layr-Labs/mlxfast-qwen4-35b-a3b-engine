@@ -2315,7 +2315,7 @@ final class Qwen4ExpAttention: Module {
         joined: [MLXArray], left: MLXArray, right: MLXArray,
         leftRawIndex: MLXArray, rightRawIndex: MLXArray,
         cache: PagedLayerCache, expectedSecondOffset: Int
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray?, sums: MLXArray?, viewB: PagedLayerCache)? {
+    ) -> (first: MLXArray, second: MLXArray, viewB: PagedLayerCache)? {
         guard Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
             !cache.qwen4HasWriteFault,
             cache.offset + 4 == expectedSecondOffset,
@@ -2359,11 +2359,7 @@ final class Qwen4ExpAttention: Module {
         }
         Qwen4ExpQSAInvocation.recordDense()
         Qwen4ExpQSAInvocation.recordDense()
-        let sameType = res.joined.dtype == left.dtype
-        return (
-            res.first.asType(left.dtype), res.second.asType(right.dtype),
-            sameType ? res.joined : nil, sameType ? res.sums : nil, res.viewB
-        )
+        return (res.first.asType(left.dtype), res.second.asType(right.dtype), res.viewB)
     }
 
     /// Single 8-row Q/K norm + RoPE launch for both four-row windows before
@@ -2393,11 +2389,9 @@ final class Qwen4ExpAttention: Module {
 
     /// The output projection of two windows, together where the eight-row
     /// launch was checked.
-    func pairedOutput(
-        _ first: MLXArray, _ second: MLXArray, joined: MLXArray? = nil, sums: MLXArray? = nil
-    ) -> (MLXArray, MLXArray) {
+    func pairedOutput(_ first: MLXArray, _ second: MLXArray) -> (MLXArray, MLXArray) {
         if tileOutProjection,
-            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second, joined: joined, sums: sums)
+            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second)
         {
             return pair
         }
@@ -3101,7 +3095,7 @@ final class Qwen4ExpDecoderLayer: Module {
             return (gdn.qwen4VerifyOutput(a), nil)
         }
         if let pair = Qwen4ExpVerifyTile8.pairOutput(
-            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1), sums: joint?.normedSums)
+            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1))
         {
             return pair
         }
@@ -4115,8 +4109,7 @@ final class Qwen4ExpTextModelInner: Module {
                 if let w = pair8.viewB.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
                     !pair8.viewB.qwen4HasWriteFault
                 {
-                    let pair = attention.pairedOutput(
-                        pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
+                    let pair = attention.pairedOutput(pair8.first, pair8.second)
                     return (prepared, (pair.0, pair.1))
                 }
                 return (prepared, (attention.verifyOutput(pair8.first), nil))
@@ -4694,8 +4687,7 @@ final class Qwen4ExpTextModelInner: Module {
                             viewB = pair8.viewB
                             guard Self.leadWindowBuilt(first), Self.leadWindowBuilt(pair8.viewB)
                             else { return false }
-                            let pair = attention.pairedOutput(
-                        pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
+                            let pair = attention.pairedOutput(pair8.first, pair8.second)
                             prepared = (input.left, input.right)
                             branches = (pair.0, pair.1)
                         } else {
@@ -6723,15 +6715,15 @@ enum Qwen4ExpCopyPrefix {
 
     /// A paired pass also runs the first layers of the next two copied windows,
     /// behind its own result (or beside it, `pairLeadBeside`), for the pass after
-    /// next (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 19, 1 to `maximumPairLead`
+    /// next (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 21, 1 to `maximumPairLead`
     /// layers; 0: off, and `pairFillLayers` fills the gap of the short round
     /// instead). From 4 on the lead holds attention layers (layer 3, 7, ...),
     /// whose K/V go two and three windows past the frontier. Mechanism and
-    /// default by ArthurOstapenko (948da374, 2e3b1fe9).
+    /// original 19-layer default by ArthurOstapenko (948da374, 2e3b1fe9).
     static let pairLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 19 }
+        else { return 21 }
         guard let count = Int(raw), (1 ... maximumPairLead).contains(count) else { return 0 }
         return count
     }()
@@ -6741,9 +6733,9 @@ enum Qwen4ExpCopyPrefix {
 
     /// The last n layers of the pair lead start behind the result of the short
     /// round, in which the GPU otherwise waits for the host, and not beside that
-    /// round (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE=1` or `2`; default 0: all start
-    /// behind the paired round). At least one layer stays early; any other value
-    /// is 0.
+    /// round (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE=1` or `2`; defaults to one
+    /// when some layers wait for the paired round, otherwise zero). At least one
+    /// layer stays early. Any other value is 0.
     static let pairLeadLate: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw)
@@ -6753,11 +6745,12 @@ enum Qwen4ExpCopyPrefix {
 
     /// The pair lead's early layers start beside the paired round in flight,
     /// in their own command buffers on the same queue, instead of behind its
-    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; default all but two). Their
+    /// result (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE=E`; 18 of 21 by default). Their
     /// inputs are the paired window's states of the lead layers, which the
     /// previous lead (or this round's own early layers) staged, so nothing but
     /// the order of submission puts them after the round. Late layers
-    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`) default to 0 here and, where set,
+    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`) default to one if the lead has more
+    /// than one layer and some wait for the result. Any late layers
     /// still wait for the short round's result.
     ///
     /// `=E` (a number): only layers 0..<E start beside the round; the next ones
@@ -6770,7 +6763,11 @@ enum Qwen4ExpCopyPrefix {
         guard
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        else { return max(0, pairLeadLayers - 2) }
+        else {
+            // Reserve the last 3 layers of a 21-layer lead for the gaps
+            // after verification. Keep the earlier split at other depths.
+            return pairLeadLayers == 21 ? 18 : max(0, pairLeadLayers - 2)
+        }
         if ["true", "yes", "on", "all"].contains(raw) { return Int.max }
         return max(0, Int(raw) ?? 0)
     }()
@@ -6780,8 +6777,8 @@ enum Qwen4ExpCopyPrefix {
     /// after which the lead's layer 0 is built
     /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_START`, a model layer index;
     /// default: the round's first layer), and how many of the round's layers
-    /// go between two of the lead's (`..._WEAVE_EVERY`, default 2). Only the
-    /// lead's beside layers (`pairLeadBesideLayers`) are woven.
+    /// go between two of the lead's (`..._WEAVE_EVERY`, default 3 at depth 21, otherwise 2).
+    /// Only the lead's beside layers (`pairLeadBesideLayers`) are woven.
     static let pairLeadWeaveStart: Int? = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_START"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 0
@@ -6791,7 +6788,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLeadWeaveEvery: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
-        else { return 2 }
+        else { return pairLeadLayers == 21 ? 3 : 2 }
         return value
     }()
 

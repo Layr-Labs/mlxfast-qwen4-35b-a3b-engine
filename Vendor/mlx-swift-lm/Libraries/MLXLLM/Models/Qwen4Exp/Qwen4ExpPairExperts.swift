@@ -152,8 +152,7 @@ enum Qwen4ExpPairExperts {
     }
 
     private static func tail(
-        _ launch: Launch, _ banks: ExpertBanks, _ front: [MLXArray], packed: Bool = false,
-        adjacent: MLXArray? = nil
+        _ launch: Launch, _ banks: ExpertBanks, _ front: [MLXArray], packed: Bool = false
     ) -> (MLXArray, MLXArray)? {
         var inputs = [
             front[0], banks.down.weight, banks.down.scales, banks.down.biases, front[2], front[3],
@@ -165,68 +164,18 @@ enum Qwen4ExpPairExperts {
             }
             inputs += [copy.p, copy.nibbles, copy.table, copy.params]
         } else {
-            inputs += [adjacent ?? banks.routed.down.scales, banks.routed.down.biases]
+            inputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         inputs += [front[4], front[1]]
         let out = launch(inputs)
         return out.count == 2 ? (out[0], out[1]) : nil
     }
 
-    /// Dense checkpoint banks remain available to every other path. Each
-    /// paired trace can hold one contiguous [expert, output, group, 2] copy,
-    /// prepared before tracing. The 16 MiB per layer buys one aligned load of
-    /// the scale and bias together for every routed group of 64 coefficients.
-    struct Adjacent {
-        let launch: Launch
-        let factors: MLXArray
-        let bank: ObjectIdentifier
-    }
-
-    private static let adjacentEnabled =
-        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ADJACENT_FACTORS")
-
-    private static func prepareAdjacent(_ layers: [Qwen4ExpDecoderLayer]) {
-        guard adjacentEnabled, let pair = current(), !pair.packed,
-            let launch = Qwen4ExpExpertTail.pairedWindowsLaunch(adjacentFactors: true)
-        else { return }
-        var count = 0
-        for (i, layer) in layers.enumerated() {
-            let plan: Adjacent? = attempt {
-                guard let banks = ExpertBanks(layer.mlp) else { return nil }
-                let down = banks.routed.down
-                guard down.scales.shape == [256, 2048, 8], down.biases.shape == down.scales.shape,
-                    down.scales.dtype == .bfloat16, down.biases.dtype == .bfloat16
-                else { return nil }
-                let factors = contiguous(stacked([down.scales, down.biases], axis: -1))
-                let key = MLXRandom.key(UInt64(0x5041_6900 + i))
-                let x = MLXRandom.normal([1, 8, 2048], key: key).asType(.bfloat16)
-                let scores = realisticOverlapLogits(layerOffset: i)
-                guard let products = front(
-                    pair.front, banks, half(x, 0), half(x, 1), scores,
-                    route: pair.route, dedupRoute: pair.dedupRoute),
-                    let expected = tail(pair.tail, banks, products),
-                    let actual = tail(launch, banks, products, adjacent: factors),
-                    try Qwen4ExpExpertFront.matches(
-                        [expected.0, expected.1], [actual.0, actual.1])
-                else { return nil }
-                return Adjacent(
-                    launch: launch, factors: factors, bank: ObjectIdentifier(down.weight))
-            }
-            if let plan {
-                layer.pairedExperts.reset(adjacent: plan)
-                count += 1
-            }
-        }
-        let msg = "[qwen4-pair-factors] checked and interleaved \(count)/\(layers.count) layers\n"
-        FileHandle.standardError.write(Data(msg.utf8))
-    }
-
     /// The router (one launch for both windows where checked, else one a
     /// window), then one front and one tail over eight rows. Nil: the block
     /// runs once a window.
     static func experts(
-        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray,
-        adjacent: Adjacent?
+        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
     ) -> (MLXArray, MLXArray)? {
         guard let found = current(), let banks = ExpertBanks(block),
             let logits = scores(block.gate, first, second),
@@ -234,11 +183,6 @@ enum Qwen4ExpPairExperts {
                 found.front, banks, first, second, logits, packed: found.packed,
                 route: found.route, dedupRoute: found.dedupRoute)
         else { return nil }
-        if let adjacent, !found.packed,
-            adjacent.bank == ObjectIdentifier(banks.routed.down.weight)
-        {
-            return tail(adjacent.launch, banks, products, adjacent: adjacent.factors)
-        }
         return tail(found.tail, banks, products, packed: found.packed)
     }
 
@@ -255,7 +199,6 @@ enum Qwen4ExpPairExperts {
         }
         // Single-window QR=4 check before any compiled MoE trace is created.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
-        for layer in model.layers { layer.pairedExperts.reset() }
         let layers = spread(model.layers)
         Qwen4ExpExpertFront.prepareOneGroupR4(layers)
         guard Qwen4ExpCopyPrefix.adjacentLayers > 0, enabled,
@@ -326,7 +269,6 @@ enum Qwen4ExpPairExperts {
                 for layer in layers { layer.pairedExperts.reset() }
                 continue
             }
-            prepareAdjacent(model.layers)
             // The other layers' traces would be built in the first paired round.
             _ = attempt { try warmTraces(model.layers) ? true : nil }
             break
@@ -687,7 +629,6 @@ enum Qwen4ExpPairExperts {
 /// that trace's conditions. The trace holds the checkpoint banks as constants.
 final class Qwen4ExpPairedBlock: @unchecked Sendable {
     private let lock = NSLock()
-    private var adjacent: Qwen4ExpPairExperts.Adjacent?
     private var compiled: (@Sendable ([MLXArray]) -> [MLXArray])?
 
     /// Nil where the joint launches are not selected or decline.
@@ -706,11 +647,8 @@ final class Qwen4ExpPairedBlock: @unchecked Sendable {
     }
 
     /// Forget the trace (load-time only: a trace keeps the router it was built with).
-    func reset(adjacent: Qwen4ExpPairExperts.Adjacent? = nil) {
-        lock.withLock {
-            compiled = nil
-            self.adjacent = adjacent
-        }
+    func reset() {
+        lock.withLock { compiled = nil }
     }
 
     private func trace(_ block: Qwen35SparseMoeBlock) -> @Sendable ([MLXArray]) -> [MLXArray] {
@@ -718,9 +656,8 @@ final class Qwen4ExpPairedBlock: @unchecked Sendable {
             if let compiled { return compiled }
             // The layer owns both the block and this trace.
             nonisolated(unsafe) let body = compile(inputs: [], outputs: []) {
-                [unowned block, adjacent] (args: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.experts(block, args[0], args[1], adjacent: adjacent)
-                    .map { [$0.0, $0.1] } ?? []
+                [unowned block] (args: [MLXArray]) -> [MLXArray] in
+                Qwen4ExpPairExperts.experts(block, args[0], args[1]).map { [$0.0, $0.1] } ?? []
             }
             let run: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }
             compiled = run

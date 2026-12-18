@@ -128,28 +128,8 @@ enum Qwen4ExpGDNPackedWindow {
     static func pairSource() -> String? {
         let text = source(carry: false)
         let old = "S >= 2 && S <= 4"
-        let store = "*(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;"
-        guard text.components(separatedBy: old).count == 2,
-            text.components(separatedBy: store).count == 2
-        else { return nil }
-        let withSums = text
-            .replacingOccurrences(of: old, with: "S == 8")
-            .replacingOccurrences(
-                of: store,
-                with: """
-                    *(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;
-                    float s0 = 0.0f;
-                    for (int i = 0; i < 4; ++i) s0 += static_cast<float>(result[i]);
-                    const float v0 = simd_shuffle_down(static_cast<float>(result[0]), 1);
-                    const float v1 = simd_shuffle_down(static_cast<float>(result[1]), 1);
-                    const float v2 = simd_shuffle_down(static_cast<float>(result[2]), 1);
-                    const float v3 = simd_shuffle_down(static_cast<float>(result[3]), 1);
-                    if ((lane & 1u) == 0u) {
-                      s0 = (((s0 + v0) + v1) + v2) + v3;
-                      y_sums[(norm_s * HV + hv) * (D / 8) + (lane >> 1u)] = s0;
-                    }
-                    """)
-        return laneSummed(withSums)
+        guard text.components(separatedBy: old).count == 2 else { return nil }
+        return laneSummed(text.replacingOccurrences(of: old, with: "S == 8"))
     }
 
     static func source(carry: Bool) -> String {

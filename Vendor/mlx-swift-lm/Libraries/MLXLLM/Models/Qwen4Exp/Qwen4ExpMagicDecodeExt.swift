@@ -38,7 +38,7 @@ enum Qwen4ExpMagicDecodeExt {
         "DARKBLOOM_QWEN4_MAGIC_DRAFT_LIST", label: "draft list", defaultOn: true)
 
     static let promptExpert: Bool = switchValue(
-        "DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT", label: "prompt expert", defaultOn: true)
+        "DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT", label: "prompt expert", defaultOn: false)
 
     /// Output rows a SIMD group in the shared-sum eight-row projections: 2 (the
     /// record's) or 3.

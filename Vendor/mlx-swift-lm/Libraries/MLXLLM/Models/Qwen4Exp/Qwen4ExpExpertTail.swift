@@ -431,10 +431,7 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     /// `packed`: the routed down bank from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
-    /// For an interleaved bank the routed scale input holds both BF16 factors.
-    static func pairedWindowsLaunch(
-        packed: Bool = false, adjacentFactors: Bool = false
-    ) -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedWindowsLaunch(packed: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
         else { return nil }
@@ -454,14 +451,10 @@ struct Qwen4ExpExpertTail {
             inputs = packedNames
             hdr = packedHeader(laneSum: laneSum)
         }
-        if adjacentFactors {
-            guard !packed, laneSum else { return nil }
-            hdr = "#define QWEN4_ADJACENT_FACTORS 1\n" + hdr
-        }
         guard src.components(separatedBy: store).count == 2 else { return nil }
         let kernel = MLXFast.metalKernel(
             name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows")
-                + (packed ? "_sb20" : "") + (adjacentFactors ? "_adjacent" : ""),
+                + (packed ? "_sb20" : ""),
             inputNames: inputs, outputNames: ["y", "y2"],
             source: src.replacingOccurrences(
                 of: store,
@@ -659,17 +652,8 @@ struct Qwen4ExpExpertTail {
                       const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
                       const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
                       words[r] = uint2(*(const device packed_uint2*)(w + p));
-                      #ifdef QWEN4_ADJACENT_FACTORS
-                      if constexpr (BITS == 4) {
-                        const ushort2 v = ((const device ushort2*)scales)[g];
-                        s[r] = float(as_type<T>(v.x));
-                        b[r] = float(as_type<T>(v.y));
-                      } else
-                      #endif
-                      {
-                        s[r] = float(scales[g]);
-                        b[r] = float(biases[g]);
-                      }
+                      s[r] = float(scales[g]);
+                      b[r] = float(biases[g]);
                     }
                     float xv[VPT];
                     const float sum = dedup_qmv_load_vector<T, VPT, BITS>(
@@ -775,17 +759,8 @@ struct Qwen4ExpExpertTail {
                     const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
                     const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
                     words[r] = uint2(*(const device packed_uint2*)(w + p));
-                    #ifdef QWEN4_ADJACENT_FACTORS
-                    if constexpr (BITS == 4) {
-                      const ushort2 v = ((const device ushort2*)scales)[g];
-                      s[r] = float(as_type<T>(v.x));
-                      b[r] = float(as_type<T>(v.y));
-                    } else
-                    #endif
-                    {
-                      s[r] = float(scales[g]);
-                      b[r] = float(biases[g]);
-                    }
+                    s[r] = float(scales[g]);
+                    b[r] = float(biases[g]);
                   }
                   float xv[VPT];
                   const float sum = tail_load_vector<T, VPT, BITS>(

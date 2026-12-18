@@ -280,16 +280,11 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// (a copy and a barrier) before each shared projection.
     static let pairSplitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SPLIT")
 
-    /// `DARKBLOOM_QWEN4_FUSED_OUTPUT_SUMS=0` keeps the separate lane-sums launch for `outProj`.
-    static let fusedOutputSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FUSED_OUTPUT_SUMS")
-
     /// One output projection (`K 4096, N 2048`) for two four-row windows, or
     /// nil where the eight-row launch was not qualified at load. `joined`:
-    /// both windows where they already share one buffer. `precomputedSums`:
-    /// exact `[4096]` float32 lane sums fused inside the producer kernel.
+    /// both windows where they already share one buffer.
     static func pairOutput(
-        _ linear: Linear, _ first: MLXArray, _ second: MLXArray,
-        joined: MLXArray? = nil, sums precomputedSums: MLXArray? = nil
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, joined: MLXArray? = nil
     ) -> (MLXArray, MLXArray)? {
         guard let launch = window?.pairedOutput, let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
@@ -301,14 +296,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         let outputs: [MLXArray]
         let sums = window?.outputSums.flatMap { $0.joined === launch ? $0 : nil }
         if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
-            if let sums, fusedOutputSumsEnabled, let precomputedSums,
-                precomputedSums.shape == [4096], precomputedSums.dtype == .float32
-            {
-                outputs = sums(joined, precomputedSums: precomputedSums, w, scales, biases)
-            } else {
-                outputs = sums.map { $0(joined, w, scales, biases) }
-                    ?? launch([joined, w, scales, biases])
-            }
+            outputs = sums.map { $0(joined, w, scales, biases) } ?? launch([joined, w, scales, biases])
         } else if let split = window?.pairedOutputSplit {
             outputs = sums?.split(first, second, w, scales, biases)
                 ?? split([first, second, w, scales, biases])
@@ -979,13 +967,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             return main([x, s[0], w, scales, biases])
         }
 
-        func callAsFunction(
-            _ x: MLXArray, precomputedSums: MLXArray,
-            _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
-        ) -> [MLXArray] {
-            main([x, precomputedSums, w, scales, biases])
-        }
-
         /// Rows `0 ..< 4` from `a`, the others from `b`; nil without split launches.
         func split(
             _ a: MLXArray, _ b: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
@@ -1015,16 +996,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     private static let laneSumsKernel = MLXFast.metalKernel(
         name: "qwen4_verify_q8_pair_lane_sums", inputNames: ["x"], outputNames: ["sums"],
         source: laneSumsSource(token: "x + t * K_SIZE"), ensureRowContiguous: true)
-
-    /// Reference 8-row K=4096 lane sums for load-time producer self-checks.
-    static func referenceLaneSums(_ x: MLXArray) -> MLXArray? {
-        guard x.shape == [1, 8, 4096], x.dtype == .bfloat16 else { return nil }
-        let launch = laneSumsKernel.prepare(
-            template: [("T", DType.bfloat16), ("K_SIZE", 4096), ("TC", 8)],
-            grid: (4096, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[4096]], outputDTypes: [.float32])
-        return launch([x]).first
-    }
     private static let laneSumsSplitKernel = MLXFast.metalKernel(
         name: "qwen4_verify_q8_pair_lane_sums_split", inputNames: ["x", "x2"],
         outputNames: ["sums"],
