@@ -589,8 +589,8 @@ final class CBv2MTPRoundDriver {
             workloadInvalidated = false
             depthController.beginWorkload(rowIDs: rowIDs)
         }
-        if !roundMarks.isEmpty { roundMarks = [:] }
-        if !seedMarks.isEmpty { seedMarks = [] }
+        if !roundMarks.isEmpty { roundMarks.removeAll(keepingCapacity: true) }
+        if !seedMarks.isEmpty { seedMarks.removeAll(keepingCapacity: true) }
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
         controllerDecision = depthController.select(
@@ -653,13 +653,27 @@ final class CBv2MTPRoundDriver {
     /// The decision `beginPlan` would store for the same inputs, without
     /// advancing the controller (stateful drafters only: the committed-decode
     /// workload reset `beginPlan` may apply first is stateless-only).
+    ///
+    /// Only the zero-depth predicate is read from this preview
+    /// (`mtpPreviewRunsAsOrdinaryDecode`), and `keepingCopyDepth` only ever
+    /// raises a positive depth to another positive depth. The copy probe
+    /// (which may consult the prefolded head) is therefore skipped here and
+    /// runs once per plan in `beginPlan`.
     func previewPlanDecision(
         plannedDecodeRows: Int, canSpeculate: Bool
     ) -> CBv2MTPDepthDecision {
-        offeredPlanDecision(
-            depthController.preview(
-                plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate),
+        let controller = depthController.preview(
             plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
+        let offered =
+            usesMarginalPolicy && canSpeculate && !controller.isExploration
+            ? CBv2MTPDepthDecision(
+                depth: config.maxDraftTokens,
+                decodeRowBucket: controller.decodeRowBucket,
+                reason: "marginal_offer",
+                isExploration: false)
+            : controller
+        return adaptiveSerialLimitedDecision(
+            verificationLimitedDecision(offered, plannedDecodeRows: plannedDecodeRows))
     }
 
     /// This plan runs as ordinary decode feeding persistent history: its

@@ -823,9 +823,16 @@ extension EngineLoopV2 {
     ) throws -> CBv2MTPRoundInFlight.Verify? {
         guard !verifyRows.isEmpty else { return nil }
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
-        precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
-        var k = depths.first!
+        var k: Int
+        if verifyRows.count == 1 {
+            let mark = mtp.roundMark(for: verifyRows[0].rec.id)
+            precondition(mark != nil, "CBv2 MTP: one plan must use one uniform depth")
+            k = mark!
+        } else {
+            let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
+            precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
+            k = depths.first!
+        }
         let plannedDepth = k
         let batch = verifyRows.count
         var captures: [CBv2MTPRowCapture] = []
@@ -948,28 +955,30 @@ extension EngineLoopV2 {
             }
             var currentHidden = carryHiddens
             var allDirect = singleton && batch == 1
+            let requestStates = verifyRows.enumerated().map {
+                index, row -> any CBv2MTPRequestState in
+                guard let requestState = rowMetadata[index].assistantState else {
+                    preconditionFailure(
+                        "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)")
+                }
+                return requestState
+            }
+            let firstShortlists = verifyRows.map { $0.carry!.shortlist }
+            let noShortlists = [MLXArray?](repeating: nil, count: batch)
             for draftIndex in 0 ..< k {
                 var nextRows: [MLXArray] = []
                 var nextHiddens: [MLXArray] = []
                 var stepEvalTargets: [MLXArray] = []
                 nextRows.reserveCapacity(batch)
                 nextHiddens.reserveCapacity(batch)
-                let requestStates = verifyRows.enumerated().map {
-                    index, row -> any CBv2MTPRequestState in
-                    guard let requestState = rowMetadata[index].assistantState else {
-                        preconditionFailure(
-                            "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)")
-                    }
-                    return requestState
-                }
-                let shortlists = verifyRows.map { draftIndex == 0 ? $0.carry!.shortlist : nil }
                 // A cohort drafts its rows together when the drafter batches
                 // them (shared launches); otherwise, and for one row, per row.
                 let rowsStep =
                     batch > 1
                     ? stateful.draftRowsStep(
                         tokens: currentTokens, hiddens: currentHidden,
-                        shortlists: shortlists, requestStates: requestStates)
+                        shortlists: draftIndex == 0 ? firstShortlists : noShortlists,
+                        requestStates: requestStates)
                     : nil
                 for index in 0 ..< batch {
                     let result: (tokens: MLXArray, hidden: MLXArray)
@@ -995,7 +1004,7 @@ extension EngineLoopV2 {
                         result = stateful.draftStep(
                             tokens: currentTokens[index],
                             hidden: currentHidden[index],
-                            shortlist: shortlists[index],
+                            shortlist: draftIndex == 0 ? firstShortlists[index] : nil,
                             requestState: requestStates[index])
                     }
                     let next = result.tokens.reshaped([1])
