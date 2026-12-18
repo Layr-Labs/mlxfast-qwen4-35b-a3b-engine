@@ -8,13 +8,17 @@ import MLXNN
 /// The attention's four input projections for the two windows of a copied pair,
 /// with each window read where it is. `Qwen4ExpVerifyFold8` takes one array of
 /// eight rows, so both windows were first copied into one buffer, with a barrier
-/// behind the copy, in every attention layer of every pair. The shape is today's
-/// (eight tokens by two output rows a SIMD group, two groups a threadgroup), and
-/// every output keeps its products, its order of additions and its roundings.
+/// behind the copy, in every attention layer of every pair.
 ///
-/// Compared bit for bit at load with the launch it replaces, on real banks. A
-/// difference or an error keeps the old launch. Nothing is timed.
-/// `DARKBLOOM_QWEN4_PAIR_QSA_SHAPE=0` turns it off; `TxRxS` sets another shape.
+/// By default, `8x3x2` (matching `Qwen4ExpVerifyFold8`'s 3-row paired QSA fold,
+/// 2-round `qwen4_lane_sum<16>+<8>` closing reduction) and a shared `[8, 256]`
+/// `laneSums` pre-pass (`qwen4_pair_attn_sums`) are bit-checked against `today`
+/// and raced at load (`cutoff: 0.99`) against `8x2x2`. Every output keeps its
+/// products, its order of additions and its roundings; any mismatch or failure
+/// falls back to the previous verified launch.
+/// `DARKBLOOM_QWEN4_PAIR_QSA_SHAPE=0` turns it off; `=8x2x2` restores the exact
+/// `8x2x2` no-`laneSums` launch; `TxRxS` selects another explicit shape;
+/// `DARKBLOOM_QWEN4_PAIR_QSA_SUMS=0` disables the shared `laneSums` pre-pass.
 enum Qwen4ExpPairAttention {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
@@ -41,7 +45,7 @@ enum Qwen4ExpPairAttention {
 
         init?(_ n: [Int]?) {
             guard let n, n.count == 3 else { return nil }
-            let whole = n[0] == 8 && n[1] == 2 && [1, 2, 4].contains(n[2])
+            let whole = n[0] == 8 && [2, 3].contains(n[1]) && [1, 2, 4].contains(n[2])
             let halves = n[0] == 4 && [2, 3, 4].contains(n[1]) && [2, 4].contains(n[2])
             guard whole || halves else { return nil }
             (tokens, rows, groups) = (n[0], n[1], n[2])
@@ -51,10 +55,29 @@ enum Qwen4ExpPairAttention {
         var name: String { "\(tokens)x\(rows)x\(groups)" }
     }
 
+    private static let shapeExplicit =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QSA_SHAPE"] != nil
+
     static let attentionShape: Shape? = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QSA_SHAPE"]
         return raw == nil ? Shape([8, 2, 2]) : Shape(numbers("QSA_SHAPE", count: 3))
     }()
+
+    private static let sumsExplicit: Bool? = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QSA_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return nil }
+        if ["0", "false", "no", "off"].contains(raw) { return false }
+        if ["1", "true", "yes", "on"].contains(raw) { return true }
+        return nil
+    }()
+
+    /// Shared `[8, 256]` `laneSums` pre-pass: on by default unless an explicit
+    /// `DARKBLOOM_QWEN4_PAIR_QSA_SHAPE` (such as `8x2x2`) was given without
+    /// explicitly enabling `DARKBLOOM_QWEN4_PAIR_QSA_SUMS=1`.
+    static let sumsEnabled: Bool = sumsExplicit ?? !shapeExplicit
+
     static func report(_ what: String, _ result: String) {
         FileHandle.standardError.write(Data("[qwen4-pair-attention] \(what): \(result)\n".utf8))
     }
@@ -98,26 +121,30 @@ enum Qwen4ExpPairAttention {
     /// One SIMD group: TC tokens (0 to 3 from `xa`, 4 to 7 from `xb`) by R output
     /// rows from `start`. The last strip slides back into the bank and masks the
     /// rows it repeats. `SHUF`: a lane loads one factor pair a row and the owner
-    /// hands it round; else every lane loads its own.
+    /// hands it round; else every lane loads its own. `USE_SUMS`: each lane's
+    /// 8-activation sum is read from `sums` instead of recomputed per SIMD group.
     private static let header = Qwen4ExpLaneSums.header + """
         using namespace metal;
-        template <typename T, int K, int TC, int R, bool SHUF>
+        template <typename T, int K, int TC, int R, bool SHUF, bool USE_SUMS>
         inline void er_project(
-            const device T* xa, const device T* xb, const device uint* w,
-            const device T* scales, const device T* biases, device T* y,
+            const device T* xa, const device T* xb, const device float* sums,
+            const device uint* w, const device T* scales, const device T* biases, device T* y,
             uint n_size, uint start, uint token0, uint lane) {
           static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                         "packed loads need only scalar alignment");
           static_assert(K % 2048 == 0, "whole factor strips");
           constexpr int NV = TC * R;
-          constexpr int NP = NV <= 8 ? 8 : 16;
-          static_assert(NV <= 16, "lane sums: at most 16 values");
+          static_assert(NV <= 32, "lane sums: at most 32 values");
+          constexpr int NA0 = NV < 16 ? NV : 16;
+          constexpr int NP = NA0 <= 2 ? 2 : (NA0 <= 4 ? 4 : (NA0 <= 8 ? 8 : 16));
+          constexpr int NR = NV > 16 ? NV - 16 : 0;
+          constexpr int NQ = NR <= 2 ? 2 : (NR <= 4 ? 4 : (NR <= 8 ? 8 : 16));
           if (start >= n_size) return;
           const uint base = min(start, n_size - uint(R));
           float result[TC][R] = {};
           for (uint strip = 0; strip < uint(K); strip += 2048) {
-            uint factors[R] = {};
-            if (SHUF) {
+            uint factors[R];
+            if constexpr (SHUF) {
               _Pragma("clang loop unroll(full)")
               for (int r = 0; r < R; ++r) {
                 const uint gi = (base + r) * (K / 64) + strip / 64 + lane;
@@ -129,11 +156,11 @@ enum Qwen4ExpPairAttention {
               const uint col = strip + step * 256 + lane * 8;
               const ushort owner = ushort(step * 4 + lane / 8);
               uint2 pw[R];
-              T s_raw[R], b_raw[R];
+              T s_raw[SHUF ? 1 : R], b_raw[SHUF ? 1 : R];
               _Pragma("clang loop unroll(full)")
               for (int r = 0; r < R; ++r) {
                 pw[r] = uint2(*(const device packed_uint2*)(w + (base + r) * (K / 4) + col / 4));
-                if (!SHUF) {
+                if constexpr (!SHUF) {
                   const uint gi = (base + r) * (K / 64) + col / 64;
                   s_raw[r] = scales[gi];
                   b_raw[r] = biases[gi];
@@ -145,7 +172,7 @@ enum Qwen4ExpPairAttention {
               for (int r = 0; r < R; ++r) {
                 lo[r] = half4(as_type<uchar4>(pw[r].x));
                 hi[r] = half4(as_type<uchar4>(pw[r].y));
-                if (SHUF) {
+                if constexpr (SHUF) {
                   const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
                   s[r] = float(as_type<T>(sb.x));
                   b[r] = float(as_type<T>(sb.y));
@@ -160,9 +187,14 @@ enum Qwen4ExpPairAttention {
                     (t < 4 ? xa : xb) + (t % 4) * K + col);
                 const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
                 const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-                float sum = 0.0f;
-                for (int j = 0; j < 4; ++j) sum += u[j];
-                for (int j = 0; j < 4; ++j) sum += v[j];
+                float sum;
+                if constexpr (USE_SUMS) {
+                  sum = sums[(token0 + uint(t)) * uint(K / 8) + (col >> 3)];
+                } else {
+                  sum = 0.0f;
+                  for (int j = 0; j < 4; ++j) sum += u[j];
+                  for (int j = 0; j < 4; ++j) sum += v[j];
+                }
                 _Pragma("clang loop unroll(full)")
                 for (int r = 0; r < R; ++r) {
                   float dot8 = 0.0f;
@@ -176,12 +208,27 @@ enum Qwen4ExpPairAttention {
           }
           float flat[NP];
           _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / R][i % R] : 0.0f;
+          for (int i = 0; i < NP; ++i) flat[i] = i < NA0 ? result[i / R][i % R] : 0.0f;
           const float value = qwen4_lane_sum<NP>(flat, lane);
-          if (lane < uint(NV)) {
+          if (lane < uint(NA0)) {
             const uint r = lane % uint(R);
             if (base + r >= start) {
-              y[(token0 + lane / uint(R)) * n_size + base + r] = T(value);
+              y[ulong(token0 + lane / uint(R)) * ulong(n_size) + ulong(base + r)] = T(value);
+            }
+          }
+          if constexpr (NR > 0) {
+            float rest[NQ];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < NQ; ++i) {
+              rest[i] = i < NR ? result[(16 + i) / R][(16 + i) % R] : 0.0f;
+            }
+            const float tail = qwen4_lane_sum<NQ>(rest, lane);
+            if (lane < uint(NR)) {
+              const uint r = (16u + lane) % uint(R);
+              if (base + r >= start) {
+                y[ulong(token0 + (16u + lane) / uint(R)) * ulong(n_size) + ulong(base + r)] =
+                    T(tail);
+              }
             }
           }
         }
@@ -190,9 +237,26 @@ enum Qwen4ExpPairAttention {
 
     // MARK: The attention's input projections
 
+    private struct Plan: Sendable {
+        let shape: Shape
+        let main: Launch
+        let sums: Launch?
+
+        var label: String { sums == nil ? shape.name : "\(shape.name) + laneSums" }
+
+        func run(_ a: MLXArray, _ b: MLXArray, _ bankInputs: [MLXArray]) -> [MLXArray] {
+            if let sums {
+                let s = sums([a, b])
+                guard s.count == 1 else { return [] }
+                return main([a, b, s[0]] + bankInputs)
+            }
+            return main([a, b] + bankInputs)
+        }
+    }
+
     private static let attentionSizes = [8192, 512, 512, 128]
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var attentionLaunch: Launch?
+    nonisolated(unsafe) private static var attentionPlan: Plan?
 
     private static func inputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
         banks.flatMap { [$0.weight, $0.scales, $0.biases] }
@@ -204,9 +268,9 @@ enum Qwen4ExpPairAttention {
     {
         guard attentionShape != nil, pair.0.shape == [1, 4, 2048], pair.1.shape == pair.0.shape,
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
-            let launch = lock.withLock({ attentionLaunch }), valid(banks)
+            let plan = lock.withLock({ attentionPlan }), valid(banks)
         else { return nil }
-        let out = launch([pair.0, pair.1] + inputs(banks))
+        let out = plan.run(pair.0, pair.1, inputs(banks))
         return out.count == 4 ? out : nil
     }
 
@@ -221,14 +285,10 @@ enum Qwen4ExpPairAttention {
             }
     }
 
-    /// `today`: today's eight-row launch for a joined `[1, 8, 2048]` input.
-    static func prepareAttention(
-        _ banks: [Qwen4ExpTileProjection], today: (MLXArray) -> [MLXArray]?
-    ) {
-        guard let shape = attentionShape, valid(banks), lock.withLock({ attentionLaunch == nil })
-        else { return }
+    private static func buildPlan(_ shape: Shape, summed: Bool) -> Plan {
         let tiles = attentionSizes.map { ($0 + shape.span - 1) / shape.span }
-        let launch = attentionKernel.prepare(
+        let mainKernel = summed ? attentionSummedKernel : attentionKernel
+        let main = mainKernel.prepare(
             template: [
                 ("T", DType.bfloat16), ("TC", shape.tokens), ("ROWS", shape.rows),
                 ("SGS", shape.groups), ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
@@ -237,47 +297,160 @@ enum Qwen4ExpPairAttention {
             grid: (32, shape.groups, tiles.reduce(0, +)), threadGroup: (32, shape.groups, 1),
             outputShapes: attentionSizes.map { [1, 8, $0] },
             outputDTypes: Array(repeating: DType.bfloat16, count: 4))
-        let ok = passes {
+        let sums: Launch? =
+            summed
+            ? attentionSumsKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (2048, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[2048]], outputDTypes: [.float32])
+            : nil
+        return Plan(shape: shape, main: main, sums: sums)
+    }
+
+    /// `today`: today's eight-row launch for a joined `[1, 8, 2048]` input.
+    static func prepareAttention(
+        _ banks: [Qwen4ExpTileProjection], today: (MLXArray) -> [MLXArray]?
+    ) {
+        guard let shape = attentionShape, valid(banks), lock.withLock({ attentionPlan == nil })
+        else { return }
+        let bankInputs = inputs(banks)
+        let probeList = probes(2048, seed: 3)
+        var wanted = [[MLXArray]]()
+        let basePlan = buildPlan(shape, summed: false)
+        let baseOK = passes {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
-            for p in probes(2048, seed: 3) {
+            try checkedEval(probeList.flatMap { [$0.a, $0.b, $0.both] })
+            for p in probeList {
                 guard let want = today(p.both),
-                    try same(launch([p.a, p.b] + inputs(banks)), want)
+                    try same(basePlan.run(p.a, p.b, bankInputs), want)
                 else { return false }
+                wanted.append(want)
             }
             return true
         }
-        lock.withLock { attentionLaunch = ok ? launch : nil }
-        report(
-            "attention inputs \(shape.name), two inputs",
-            ok ? "bit-exact, used" : "DIFFERENT or failed, today's shape")
+        guard baseOK else {
+            lock.withLock { attentionPlan = nil }
+            report(
+                "attention inputs \(basePlan.label), two inputs",
+                "DIFFERENT or failed, today's shape")
+            return
+        }
+
+        func bitExact(_ candidate: Plan) -> Bool {
+            passes {
+                for (p, want) in zip(probeList, wanted) {
+                    guard try same(candidate.run(p.a, p.b, bankInputs), want) else { return false }
+                }
+                return true
+            }
+        }
+        func beats(_ candidate: Plan, over incumbent: Plan, label: String) -> Bool {
+            passes {
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    label, outputs: 4, trials: 12, cutoff: 0.99) {
+                    alternative, i in
+                    let p = probeList[i % probeList.count]
+                    return (alternative ? candidate : incumbent).run(p.a, p.b, bankInputs)
+                }
+            }
+        }
+
+        var chosen = basePlan
+        let shape3 = Shape([8, 3, 2])
+        if !shapeExplicit, let shape3 {
+            let plan3 = buildPlan(shape3, summed: false)
+            if bitExact(plan3) {
+                if beats(plan3, over: chosen, label: "pair attention inputs 8x3x2 vs 8x2x2") {
+                    chosen = plan3
+                }
+            } else {
+                report("attention inputs 8x3x2, two inputs", "DIFFERENT or failed, kept \(chosen.label)")
+            }
+        }
+        if sumsEnabled {
+            var sumCandidates = [chosen.shape]
+            if !shapeExplicit, let shape3, chosen.shape != shape3 {
+                sumCandidates.insert(shape3, at: 0)
+            }
+            for candShape in sumCandidates {
+                let summed = buildPlan(candShape, summed: true)
+                if bitExact(summed) {
+                    if beats(
+                        summed, over: chosen,
+                        label: "pair attention inputs \(summed.label) vs \(chosen.label)")
+                    {
+                        chosen = summed
+                        break
+                    }
+                } else {
+                    report(
+                        "attention inputs \(summed.label), two inputs",
+                        "DIFFERENT or failed, kept \(chosen.label)")
+                }
+            }
+        }
+
+        lock.withLock { attentionPlan = chosen }
+        report("attention inputs \(chosen.label), two inputs", "bit-exact, used")
     }
 
-    private static let attentionKernel = MLXFast.metalKernel(
-        name: "qwen4_pair_attention_inputs",
-        inputNames: ["x", "x2"] + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
-        outputNames: ["y0", "y1", "y2", "y3"],
+    private static let attentionSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_pair_attn_sums",
+        inputNames: ["x", "x2"],
+        outputNames: ["sums"],
         source: """
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint z = threadgroup_position_in_grid.z;
-            const uint per = TC == 8 ? SGS : SGS / 2;
-            const uint own = TC == 8 ? sg : sg / 2;
-            const bool second = TC == 4 && sg % 2 == 1;
-            const device T* xa = second ? x2 : x;
-            const uint token0 = second ? 4u : 0u;
-            if (z < uint(T1)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w0, scales0, biases0, y0, 8192u,
-                  (z * per + own) * uint(ROWS), token0, lane);
-            } else if (z < uint(T2)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w1, scales1, biases1, y1, 512u,
-                  ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
-            } else if (z < uint(T3)) {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w2, scales2, biases2, y2, 512u,
-                  ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
-            } else {
-              er_project<T, 2048, TC, ROWS, true>(xa, x2, w3, scales3, biases3, y3, 128u,
-                  ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
-            }
+            const uint i = thread_position_in_grid.x;
+            if (i >= 2048u) return;
+            const uint t = i >> 8;
+            const uint c = i & 255u;
+            const device packed_ushort4* a = (const device packed_ushort4*)(
+                (t < 4u ? x : x2) + (t & 3u) * 2048u + c * 8u);
+            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            float sum = 0.0f;
+            for (int j = 0; j < 4; ++j) sum += u[j];
+            for (int j = 0; j < 4; ++j) sum += v[j];
+            sums[i] = sum;
             """,
-        header: header, ensureRowContiguous: true)
+        ensureRowContiguous: true)
+
+    private static func makeAttentionKernel(summed: Bool) -> MLXFast.MLXFastKernel {
+        let sumArg = summed ? "sums" : "nullptr"
+        let useSums = summed ? "true" : "false"
+        return MLXFast.metalKernel(
+            name: summed ? "qwen4_pair_attention_inputs_summed" : "qwen4_pair_attention_inputs",
+            inputNames: (summed ? ["x", "x2", "sums"] : ["x", "x2"])
+                + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
+            outputNames: ["y0", "y1", "y2", "y3"],
+            source: """
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                const uint z = threadgroup_position_in_grid.z;
+                const uint per = TC == 8 ? SGS : SGS / 2;
+                const uint own = TC == 8 ? sg : sg / 2;
+                const bool second = TC == 4 && sg % 2 == 1;
+                const device T* xa = second ? x2 : x;
+                const uint token0 = second ? 4u : 0u;
+                if (z < uint(T1)) {
+                  er_project<T, 2048, TC, ROWS, true, \(useSums)>(xa, x2, \(sumArg),
+                      w0, scales0, biases0, y0, 8192u, (z * per + own) * uint(ROWS), token0, lane);
+                } else if (z < uint(T2)) {
+                  er_project<T, 2048, TC, ROWS, true, \(useSums)>(xa, x2, \(sumArg),
+                      w1, scales1, biases1, y1, 512u,
+                      ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
+                } else if (z < uint(T3)) {
+                  er_project<T, 2048, TC, ROWS, true, \(useSums)>(xa, x2, \(sumArg),
+                      w2, scales2, biases2, y2, 512u,
+                      ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
+                } else {
+                  er_project<T, 2048, TC, ROWS, true, \(useSums)>(xa, x2, \(sumArg),
+                      w3, scales3, biases3, y3, 128u,
+                      ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
+                }
+                """,
+            header: header, ensureRowContiguous: true)
+    }
+
+    private static let attentionKernel = makeAttentionKernel(summed: false)
+    private static let attentionSummedKernel = makeAttentionKernel(summed: true)
 }

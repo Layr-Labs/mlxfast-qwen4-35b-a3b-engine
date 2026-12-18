@@ -59,6 +59,23 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// FP16 inner 8-element dot products (`half d8 = dot(lo, a[t]) + dot(hi, b[t])`)
+    /// in V3 scan for `rows >= 3`, with FP32 block accumulation and a mathematically
+    /// proven conservative rounding margin (`10.0 * 2^-11 * sqrt(hi_sq)` + `2^-15`
+    /// subnormal floor, guarded on `|s4_h| <= 0.03125`). Covers any evaluation order
+    /// of the 8-element FP16 dot product up to worst-case sequential depth 8
+    /// (`(1 + u_h)(1 + gamma_8) - 1 = 9.035 * 2^-11 < 10.0 * 2^-11 = 0x1.4p-8f`).
+    /// Every surviving tile is scored by exact full-precision `plane_exact_raw` rescue;
+    /// load-time check verifies 100% winner and non-finite parity against the full head
+    /// on all 104 probes and races FP16 against FP32 V3 per width. `rows == 2` stays on
+    /// FP32 scan (byte-bound) using the same conservative bank.
+    /// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_FP16=0`.
+    static let v3FP16Enabled: Bool = {
+        guard v3Enabled else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_FP16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     /// Tiles one SIMD group of the 3-bit rescue looks at, far apart in the
     /// vocabulary because survivors come in clusters.
     static let rescueSpan3 = 16
@@ -200,7 +217,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let bank: Bank? = try? withError { error -> Bank? in
             let split = Self.bits == 3
             let v3 = !split && Self.v3Enabled
-            let packKernel = split ? Self.pack3 : (v3 ? Self.packV3 : Self.pack)
+            let v3FP16 =
+                v3 && Self.v3FP16Enabled
+                && Self.packV3FP16Source != nil && Self.scanV3FP16Kernel != nil
+            let packKernel = split
+                ? Self.pack3
+                : (v3 ? (v3FP16 ? Self.packV3FP16 : Self.packV3) : Self.pack)
             let stride = split
                 ? Self.upperStride3 + Self.lowerStride3
                 : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
@@ -214,18 +236,23 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             try checkedEval(planes)
 
             var routes: [Int: Route] = [:]
+            var fp16Widths: [Int] = []
             for rows in 2 ... 4 {
+                let wantFP16 = v3FP16 && rows >= 3
                 var route = split
                     ? Self.route3(rows: rows, limit: limit)
-                    : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
+                    : (v3
+                        ? Self.routeV3(rows: rows, limit: limit, fp16: wantFP16)
+                        : Self.route(rows: rows, limit: limit))
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 // K2: the new seed / rescue launches against today's V3 route,
                 // every output (tokens, flags, the whole scan state) bit for bit
                 // on every probe; any difference keeps today's route. Two and three
                 // rows only: at four rows (copied text) the base's form was faster.
+                var usedK2 = false
                 if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
-                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
+                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true, fp16: wantFP16)
                     try error.check()
                     var same = true
                     for x in probes {
@@ -247,26 +274,64 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         ("[qwen4-k2] plane head v3 rows=\(rows) seed_wide=\(Self.k2SeedWide && Self.seedV3WideKernel != nil) "
                             + "rescue_split=\(Self.k2RescueSplit && Self.rescueV3SplitKernel != nil) "
                             + "\(same ? "bit-exact, served" : "MISMATCH, kept today's route")\n").utf8))
-                    if same { route = k2 }
-                }
-                var same = true
-                for x in probes {
-                    let out = route.run(x, planes, sources)
-                    guard out.count == 3,
-                        let reference = CBv2ParallelArgMax.pick(
-                            full(x).reshaped([rows, Self.n]), validVocab: limit)
-                    else {
-                        same = false
-                        break
+                    if same {
+                        route = k2
+                        usedK2 = true
                     }
-                    // A flagged position commits nothing, so its token is not read.
-                    let flags = all(out[1] .== reference.nonFinite)
-                    let tokens = all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0))
+                }
+                func verifyAgainstFull(_ candidate: Route) throws -> Bool {
+                    for x in probes {
+                        let out = candidate.run(x, planes, sources)
+                        guard out.count == 3,
+                            let reference = CBv2ParallelArgMax.pick(
+                                full(x).reshaped([rows, Self.n]), validVocab: limit)
+                        else {
+                            return false
+                        }
+                        // A flagged position commits nothing, so its token is not read.
+                        let flags = all(out[1] .== reference.nonFinite)
+                        let tokens = all((out[0] .== reference.tokens) .|| (reference.nonFinite .!= 0))
+                        try error.check()
+                        try checkedEval(flags, tokens)
+                        guard flags.item(Bool.self), tokens.item(Bool.self) else {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                var usedFP16 = wantFP16
+                var same = try verifyAgainstFull(route)
+                if same, wantFP16 {
+                    // Race FP16 scan directly against exact FP32 V3 scan on this box so
+                    // FP16 is served only at widths where it beats FP32 end-to-end.
+                    let fp32 = Self.routeV3(rows: rows, limit: limit, k2: usedK2, fp16: false)
                     try error.check()
-                    try checkedEval(flags, tokens)
-                    guard flags.item(Bool.self), tokens.item(Bool.self) else {
-                        same = false
-                        break
+                    let fp16Wins = try Self.mode == "force"
+                        || Qwen4ExpKernelChoice.preferAlternative(
+                            "plane head v3 fp16 vs fp32 rows=\(rows)", outputs: 2,
+                            trials: 16, cutoff: 0.99
+                        ) { alternative, i in
+                            let x = probes[i]
+                            let chosen = alternative ? route : fp32
+                            return Array(chosen.run(x, planes, sources).prefix(2))
+                        }
+                    try error.check()
+                    if !fp16Wins {
+                        usedFP16 = false
+                        if try verifyAgainstFull(fp32) {
+                            route = fp32
+                        } else {
+                            same = false
+                        }
+                    }
+                } else if !same, wantFP16 {
+                    // Any mismatch on FP16 scan falls back cleanly to exact FP32 V3 scan.
+                    usedFP16 = false
+                    let fp32 = Self.routeV3(rows: rows, limit: limit, k2: usedK2, fp16: false)
+                    try error.check()
+                    if try verifyAgainstFull(fp32) {
+                        route = fp32
+                        same = true
                     }
                 }
                 guard same else { continue }
@@ -285,7 +350,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     return [picked.tokens, picked.nonFinite]
                 }
                 try error.check()
-                if faster { routes[rows] = route }
+                if faster {
+                    routes[rows] = route
+                    if usedFP16 { fp16Widths.append(rows) }
+                }
+            }
+            if v3FP16 {
+                FileHandle.standardError.write(
+                    Data("[qwen4-plane-head] fp16 dot scan: selected widths \(fp16Widths)\n".utf8))
             }
             guard !routes.isEmpty else { return nil }
             return Bank(
@@ -331,10 +403,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     }
 
     /// `k2`: the K2 forms where their switch is on and their text was found.
-    private static func routeV3(rows: Int, limit: Int, k2: Bool = false) -> Route {
+    private static func routeV3(rows: Int, limit: Int, k2: Bool = false, fp16: Bool = false) -> Route {
         let partCount = (limit + 15) / 16
         let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
         let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
+        let scanKernel = fp16 ? (scanV3FP16Kernel ?? scanV3Kernel) : scanV3Kernel
         let shape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
         ]
@@ -344,7 +417,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows, 8, 256], [rows, 8, 32], [rows, 16]],
                 outputDTypes: [.float32, .float16, .float32, .float32]),
-            scan: scanV3Kernel.prepare(
+            scan: scanKernel.prepare(
                 template: shape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
@@ -1089,6 +1162,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         name: "qwen4_plane_head_pack_v3",
         inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
         source: packV3Source, header: headerV3, ensureRowContiguous: true)
+    private static let packV3FP16 = MLXFast.metalKernel(
+        name: "qwen4_plane_head_pack_v3_fp16",
+        inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
+        source: packV3FP16Source ?? packV3Source, header: headerV3, ensureRowContiguous: true)
     private static let termsV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_terms_v3",
         inputNames: ["x"], outputNames: ["terms", "scan_x", "sums_hat", "meta"],
@@ -1097,6 +1174,86 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         name: "qwen4_plane_head_scan_v3",
         inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
         source: scanV3Source, header: headerV3, ensureRowContiguous: true)
+    private static let scanV3FP16Kernel: MLXFast.MLXFastKernel? = scanV3FP16Source.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_scan_v3_fp16",
+            inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+            source: $0, header: headerV3, ensureRowContiguous: true)
+    }
+
+    /// FP16 inner-dot bound for `packV3Source`:
+    /// - `scan_x` half quantization contributes <= `u_h` (`2^-11`),
+    /// - `half d8 = dot(lo, a) + dot(hi, b)` (even under arbitrary sequential depth-8
+    ///   reassociation) contributes <= `gamma_8 = 8 u_h / (1 - 8 u_h) = 8.0314 * 2^-11`,
+    /// - combined relative error `(1 + u_h)(1 + gamma_8) - 1 = 9.035 * 2^-11 < 10.0 * 2^-11` (`0x1.4p-8f`)
+    ///   on `sqrt(hi_sq)` per block;
+    /// - subnormal floor across 8 blocks x 32 lanes <= `(1 + gamma_8) * 8 * 32 * 8 * 15 * 2^-25 * max|s4_h|`:
+    ///   guarded to `|s4_h| <= 0.03125f` (`<= 2.88e-5f < 3.05e-5f = 0x1p-15f`, added unconditionally
+    ///   to `err` in `scanV3FP16Source`, and any tile with `|s4_h| > 0.03125f` marks `rest[r] = INFINITY`).
+    /// This bound strictly dominates the FP32 bound too, so the same bank safely serves FP32 scan.
+    private static let packV3FP16Source: String? = {
+        var text = packV3Source
+        let edits = [
+            (
+                "if (!isfinite(h_s4) || !isfinite(h_mid)) { rest[r] = INFINITY; }",
+                "if (!isfinite(h_s4) || !isfinite(h_mid) || metal::abs(s4_h) > 0.03125f) { rest[r] = INFINITY; }"
+            ),
+            (
+                "const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1p-11f\n      + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);",
+                "const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1.4p-8f\n      + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);"
+            ),
+        ]
+        for (old, new) in edits {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }()
+
+    /// `scanV3Source` with FP16 inner 8-element dot products (`half4` codes x `half4` unit-norm
+    /// activations -> `half d8 = dot(lo, a[t]) + dot(hi, b[t])`, impossible to overflow since
+    /// `|d8| <= 120 << 65504`), FP32 block accumulation, and `0x1p-15f` subnormal error margin.
+    private static let scanV3FP16Source: String? = {
+        guard packV3FP16Source != nil else { return nil }
+        var text = scanV3Source
+        let edits = [
+            (
+                """
+                      const float4 lo = float4(c & uchar4(15));
+                      const float4 hi = float4(c >> uchar4(4));
+                      const half2 sm = as_type<half2>(f[r]);
+                      const float s4 = float(sm.x);
+                      const float mid = float(sm.y);
+                      _Pragma("clang loop unroll(full)")
+                      for (int t = 0; t < TC; ++t) {
+                        partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))
+                            + mid * sums[t];
+                      }
+                """,
+                """
+                      const half4 lo = half4(c & uchar4(15));
+                      const half4 hi = half4(c >> uchar4(4));
+                      const half2 sm = as_type<half2>(f[r]);
+                      const float s4 = float(sm.x);
+                      const float mid = float(sm.y);
+                      _Pragma("clang loop unroll(full)")
+                      for (int t = 0; t < TC; ++t) {
+                        const half d8 = dot(lo, a[t]) + dot(hi, b[t]);
+                        partial[t][r] = fma(s4, float(d8), fma(mid, sums[t], partial[t][r]));
+                      }
+                """
+            ),
+            (
+                "float err = 0.0f;",
+                "float err = 0x1p-15f;"
+            ),
+        ]
+        for (old, new) in edits {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }()
     private static let seedV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed_v3",
         inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
