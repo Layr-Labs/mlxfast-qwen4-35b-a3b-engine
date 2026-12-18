@@ -381,6 +381,37 @@ final class Qwen4ExpMTPContextCopy {
         }
     }
 
+    /// The distance to an earlier source that the newest `length` committed
+    /// tokens repeat exactly (no edit, no jump), with `next` (the token at
+    /// `position`, recorded or not) continuing it; nil if there is none. Pure.
+    /// `matched`: how far back the repeat goes, counted up to one past the distance.
+    func verbatimDistance(length: Int, next: Int, at position: Int)
+        -> (distance: Int, matched: Int)?
+    {
+        let tail = tokens.count - 1
+        guard length >= 3, tail >= length, let next = Int32(exactly: next) else { return nil }
+        let pending = position == tokens.count
+        guard pending || (position == tail && tokens[tail] == next),
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            guard end + 1 >= length, !pending || tokens[end + 1] == next else { continue }
+            var raw = 3
+            while raw < length && tokens[end - raw] == tokens[tail - raw] { raw += 1 }
+            if raw >= length {
+                let cap = min(end + 1, tail - end + 1)
+                while raw < cap && tokens[end - raw] == tokens[tail - raw] { raw += 1 }
+                return (tail - end, raw)
+            }
+        }
+        return nil
+    }
+
     private func truncate(to length: Int) {
         tokens.removeSubrange(length...)
         resume = nil

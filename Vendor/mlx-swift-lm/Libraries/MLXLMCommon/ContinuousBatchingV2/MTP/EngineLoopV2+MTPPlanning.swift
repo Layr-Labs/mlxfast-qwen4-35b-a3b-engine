@@ -218,6 +218,10 @@ extension EngineLoopV2 {
         // when a full round can follow after its one generated token.
         switch mtp.validatedCarry(for: rec) {
         case .valid:
+            if let wide = mtpWideCopyDepth(rec, remaining: remainingToLength) {
+                if recordSkips { mtp.recordControllerFallback("wide_copy") }
+                return .round(k: wide)
+            }
             guard remainingToLength >= depth else {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
@@ -230,6 +234,23 @@ extension EngineLoopV2 {
             guard remainingToLength >= depth + 1 else { return .none }
             return .seed
         }
+    }
+
+    /// A wide copied round (`CBv2CopiedWide`) for the engine's only request:
+    /// greedy, exact, unconstrained text with room for the whole window.
+    private func mtpWideCopyDepth(_ rec: CBv2ScheduledRequest, remaining: Int) -> Int? {
+        guard let mtp, let narrowest = CBv2CopiedWide.widths.last, remaining >= narrowest,
+            scheduler.runningCount == 1, scheduler.waitingCount == 0,
+            !rec.cancelRequested, !rec.isPaused,
+            logitDiagnostic == nil, !CBv2StepProfiler.enabled
+        else { return nil }
+        let request = rec.request
+        guard request.tokenConstraint == nil, request.multimodal == nil,
+            request.positionState == nil, request.sampling.temperature == 0,
+            request.sampling.topLogprobs == 0, request.sampling.logitBias.isEmpty,
+            !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
+        else { return nil }
+        return mtp.wideCopyDepth(for: rec.id, stopTokens: request.stopTokens, remaining: remaining)
     }
 
     /// Scheduler speculation hook for one decode-ready running row.

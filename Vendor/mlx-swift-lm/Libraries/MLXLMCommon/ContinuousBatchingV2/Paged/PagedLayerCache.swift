@@ -3933,7 +3933,13 @@ extension PagedLayerCache {
         else { return nil }
         let row = pagedRows[0]
         let l = queries.dim(2)
-        guard (1 ... 8).contains(l), !row.isReleased,
+        // One launch for a wider window whose width passed its load check
+        // (`PagedDirectVectorSDPA.wideActive`); not for windows computed ahead,
+        // which keep their earlier route.
+        let wide = prework == nil && aheadWindow == nil && l > 4
+            && PagedDirectVectorSDPA.wideWidths.contains(l)
+            && PagedDirectVectorSDPA.wideActive(queries.dtype, width: l)
+        guard (1 ... 8).contains(l) || wide, !row.isReleased,
             row.supportsRangeCovering, row.groupKey == groupKey, row.pool === pool,
             row.windowSize == nil, row.ringPages == nil,
             row.baseOffset == 0, row.frozenHighWater == 0,
@@ -3941,7 +3947,20 @@ extension PagedLayerCache {
             row.absoluteOffset + l <= row.maxLength,
             row.absoluteOffset + l <= PagedDirectVectorSDPA.maximumKeys
         else { return nil }
-        if l > 1 {
+        if wide {
+            // Each 4-row chunk must be a window the per-window causal verify
+            // serves: the launch is checked against those windows, and the
+            // fallback below runs them.
+            let first = row.absoluteOffset
+            guard mtpSerializesRectangularAttention,
+                (0 ..< l / 4).allSatisfy({ c in
+                    PagedCausalVectorVerify.applies(
+                        enabled: true, width: 4, queryHeads: queries.dim(1),
+                        kvHeads: keys.dim(1), keysStart: 0, keys: first + 4 * c + 4,
+                        columnLengths: (0 ..< 4).map { (start: 0, length: first + 4 * c + 1 + $0) })
+                })
+            else { return nil }
+        } else if l > 1 {
             let keysAfter = row.absoluteOffset + l
             guard mtpSerializesRectangularAttention,
                 PagedCausalVectorVerify.applies(
@@ -3990,11 +4009,17 @@ extension PagedLayerCache {
         if plan.segmentIDs.count == 1,
             let segment = group.segments[plan.segmentIDs[0]],
             pool.authorizeAttentionRead(row: row, start: 0, count: frontier + l),
-            let direct = PagedDirectVectorSDPA.writeAndAttendGated(
-                queries: queries, keys: keys, values: values, gate: gate,
-                group: group, segment: segment, plan: plan,
-                pages: row.table, offsets: cachedPositionOffsets,
-                writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
+            let direct = wide
+                ? PagedDirectVectorSDPA.writeAndAttendGatedWide(
+                    queries: queries, keys: keys, values: values, gate: gate,
+                    group: group, segment: segment, plan: plan,
+                    pages: row.table, offsets: cachedPositionOffsets,
+                    writeSlots: writeSlots, frontier: frontier, scale: scale)
+                : PagedDirectVectorSDPA.writeAndAttendGated(
+                    queries: queries, keys: keys, values: values, gate: gate,
+                    group: group, segment: segment, plan: plan,
+                    pages: row.table, offsets: cachedPositionOffsets,
+                    writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             lastDirectWrite = (
@@ -4027,12 +4052,29 @@ extension PagedLayerCache {
                 let gathered = row.gatherRangeCovering(
                     start: finalRange.start, count: finalRange.length)
             else { preconditionFailure("Qwen4 dense read: the prevalidated row refused its range") }
-            output = MLXFast.scaledDotProductAttention(
-                queries: queries,
-                keys: cast(gathered.keys, to: queries.dtype),
-                values: cast(gathered.values, to: queries.dtype),
-                scale: scale, mask: .causal,
-                sinks: CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype))
+            let gatheredKeys = cast(gathered.keys, to: queries.dtype)
+            let gatheredValues = cast(gathered.values, to: queries.dtype)
+            let sinks = CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype)
+            if wide {
+                // A wide window that did not launch (e.g. its pages span two
+                // segments): one causal call over all W rows would leave the
+                // causal vector path (W x GQA > 32) and lose the rows' one-row
+                // bits, so each 4-row chunk takes the call a 4-row window at
+                // its own frontier takes, over the keys through its last row.
+                output = concatenated(
+                    (0 ..< l / 4).map { c in
+                        let through = finalRange.length - l + 4 * c + 4
+                        return MLXFast.scaledDotProductAttention(
+                            queries: queries[0..., 0..., (4 * c) ..< (4 * c + 4), 0...],
+                            keys: gatheredKeys[0..., 0..., ..<through, 0...],
+                            values: gatheredValues[0..., 0..., ..<through, 0...],
+                            scale: scale, mask: .causal, sinks: sinks)
+                    }, axis: 2)
+            } else {
+                output = MLXFast.scaledDotProductAttention(
+                    queries: queries, keys: gatheredKeys, values: gatheredValues,
+                    scale: scale, mask: .causal, sinks: sinks)
+            }
             PagedCausalVectorVerify.record()
         }
         advancePositionOffsets(by: l)

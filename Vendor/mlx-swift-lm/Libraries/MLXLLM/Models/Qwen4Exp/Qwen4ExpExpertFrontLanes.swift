@@ -426,6 +426,44 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    /// The paired front's text over `rows` adjacent rows of one joined input
+    /// (`rows` = 4N for N copy windows): `x` [1, rows, 2048], `logits` [rows, 256].
+    /// Every row keeps the paired front's arithmetic; only the pointers differ.
+    static func wideWindowsLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        let baseSrc = oneGroupKernelSpec.source
+        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (8 ... 32).contains(rows),
+            baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
+        else { return nil }
+        let text = baseSrc
+            .replacingOccurrences(of: "/*EXPERT*/", with: routeSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
+        guard !text.contains("/*") else { return nil }
+        let tall = pairFrontRows == 4
+        let text4 = text
+            .replacingOccurrences(of: "constexpr int QR = 2;", with: "constexpr int QR = 4;")
+            .replacingOccurrences(
+                of: "float v4[4] = {gate[0], gate[1], up[0], up[1]};",
+                with: "float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};")
+            .replacingOccurrences(of: "qwen4_lane_sum<4>(v4, lane)", with: "qwen4_lane_sum<8>(v4, lane)")
+            .replacingOccurrences(
+                of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
+        let tiles = tall ? 128 : 256
+        let kernel = MLXFast.metalKernel(
+            name: tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows",
+            inputNames: lanesInputs + ["logits"],
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+            source: tall ? text4 : text,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+    }
+
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
     /// here an eight-group launch writes `ids` and `scores` first (dadon,

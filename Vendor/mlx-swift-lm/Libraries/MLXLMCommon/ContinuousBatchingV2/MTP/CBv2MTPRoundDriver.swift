@@ -1108,6 +1108,35 @@ final class CBv2MTPRoundDriver {
         return min(copied, limit)
     }
 
+    /// The draft depth of a wide copied round for this row (`CBv2CopiedWide`):
+    /// the only request, its carry recorded, a full long copy of that depth
+    /// with no stop token, and a target that serves the window. nil otherwise.
+    func wideCopyDepth(for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int) -> Int? {
+        guard config.acceptance == .exact, config.verificationMode != .serialTarget,
+            assistantStates.count == 1, let state = assistantStates[id], let carry = carries[id],
+            let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let server = model as? any CBv2MTPWideVerifyServing
+        else { return nil }
+        // The arming gate first: an unarmed request does no wide planning work.
+        let widths = CBv2CopiedWide.widths.filter {
+            $0 <= remaining
+                && stateful.wideArmed(
+                    requestState: state, width: $0, carry: carry.token, position: carry.kvOffset)
+                && server.cbv2ServesWideVerify(width: $0, position: carry.kvOffset)
+        }
+        guard !widths.isEmpty else { return nil }
+        stateful.observeCommittedHostTokens(
+            [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        for width in widths {
+            if let span = stateful.wideCopySpan(requestState: state, depth: width - 1),
+                span.count == width - 1, !span.contains(where: stopTokens.contains)
+            {
+                return width - 1
+            }
+        }
+        return nil
+    }
+
     /// A refreshing estimator's due re-measurement
     /// (`CBv2MTPRawCostEstimator.staleProbeDepth`, else `coldProbeDepth`)
     /// when it is deeper than the policy's choice; otherwise the choice.
