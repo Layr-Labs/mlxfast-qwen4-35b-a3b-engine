@@ -795,6 +795,65 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 }
 
+/// Non-mutating KV overlay for deferred step 2/3 builds so a trimmed step
+/// never attaches lazy `SliceUpdate` nodes to `CBv2FullSequenceKV`.
+private final class SpeculativeDraftOverlayKV: CBv2Qwen4IndexerRow {
+    private let base: CBv2SequenceKV
+    private var keys: MLXArray?
+    private var values: MLXArray?
+    private(set) var absoluteOffset: Int
+    var retainedCount: Int { absoluteOffset }
+    var qwen4IndexKeys: MLXArray?
+    var qwen4IndexTokenCount: Int?
+    var qwen4IndexPositionIds: MLXArray?
+    var qwen4PooledIndexKeys: MLXArray?
+    var qwen4PooledIndexBlocks: Int = 0
+
+    init(base: CBv2SequenceKV, from layer: CBv2LayerCache) {
+        self.base = base
+        self.absoluteOffset = base.absoluteOffset
+        self.qwen4IndexKeys = layer.qwen4IndexKeys
+        self.qwen4IndexTokenCount = layer.qwen4IndexTokenCount
+        self.qwen4IndexPositionIds = layer.qwen4IndexPositionIds
+        self.qwen4PooledIndexKeys = layer.qwen4PooledIndexKeys
+        self.qwen4PooledIndexBlocks = layer.qwen4PooledIndexBlocks
+    }
+
+    func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        let (bk, bv) = keys.flatMap { k in values.map { (k, $0) } } ?? {
+            let s = base.snapshot()
+            return (s.keys, s.values)
+        }()
+        let uk = bk.dim(2) == 0 ? newKeys : concatenated([bk, newKeys], axis: 2)
+        let uv = bv.dim(2) == 0 ? newValues : concatenated([bv, newValues], axis: 2)
+        keys = uk
+        values = uv
+        absoluteOffset += newKeys.dim(2)
+        return (uk, uv)
+    }
+
+    func snapshot() -> (keys: MLXArray, values: MLXArray, offset: Int) {
+        if let keys, let values { return (keys, values, absoluteOffset) }
+        return base.snapshot()
+    }
+
+    func rollback(_ n: Int) {
+        precondition(n >= 0 && n <= absoluteOffset, "SpeculativeDraftOverlayKV: invalid rollback")
+        absoluteOffset -= n
+        if let k = keys, let v = values, absoluteOffset < k.dim(2) {
+            keys = k[.ellipsis, ..<absoluteOffset, 0...]
+            values = v[.ellipsis, ..<absoluteOffset, 0...]
+        }
+    }
+
+    var supportsSpeculativeWrites: Bool { true }
+    func beginSpeculativeWrite() {}
+    func commitSpeculativeWrite() {}
+    func fastForward(to offset: Int) { preconditionFailure("SpeculativeDraftOverlayKV: unsupported") }
+    var byteCount: Int { (keys?.nbytes ?? 0) + (values?.nbytes ?? 0) }
+    var overlayState: [MLXArray] { [keys, values].compactMap { $0 } }
+}
+
 extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSelectedPrefolding {
     /// A verify window's target rows folded into the head behind the
     /// verification (`prefoldVerifyWindow`).
@@ -946,6 +1005,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// This round's first proposal's probability when it came from the
         /// fold ahead (`draftWidthGate`).
         var roundFirstConfidence: MLXArray?
+        /// Cached host value of `roundFirstConfidence` once read this round.
+        var roundFirstConfidenceValue: Float?
+        /// Second proposal's probability for joint `(p1, p2)` depth-3 gating.
+        var roundSecondConfidence: MLXArray?
+        /// Transient overlay caches for deferred step 2 / step 3 builds so a
+        /// trimmed step never attaches lazy writes to `caches`.
+        var stagedDraftCaches: [any KVCache]?
+        /// `roundRoots.count` prior to the newest deferred draft step.
+        var roundRootsBeforeLastDraftStep: Int?
+        /// True when step 3 gated off before building at ultra-long context.
+        var skippedStep3BeforeBuild = false
+        /// Most recent committed position per token id >= min tapered leading size.
+        var recentDraftTokenPos: [Int: Int] = [:]
+        var recentDraftListVersion = 0
         /// Scored columns of the listed rows without the repeats of the last
         /// id that fill their last 64-row block (`draftWidthGate`).
         var draftListDistinctColumns = 0
@@ -1017,7 +1090,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
         var stagedInputCount: Int {
             guard roundInFlight else { return 0 }
-            return max(0, cacheOffset - roundValidHistoryOffset)
+            let stagedOffset =
+                (stagedDraftCaches?.first?.offset).map { max(cacheOffset, $0) } ?? cacheOffset
+            return max(0, stagedOffset - roundValidHistoryOffset)
         }
 
         /// `CBv2LayerCache.innerState()` includes Qwen4 index sidecars only
@@ -1041,10 +1116,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 || draftListRows != nil || draftListColumns != nil || !draftListCaches.isEmpty
         }
 
+        var stagedDraftArrays: [MLXArray] {
+            guard let staged = stagedDraftCaches else { return [] }
+            return staged.compactMap { $0 as? CBv2LayerCache }.flatMap { layer in
+                layer.innerState()
+                    + ((layer.rows.first as? SpeculativeDraftOverlayKV)?.overlayState ?? [])
+                    + [
+                        layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
+                        layer.qwen4PooledIndexKeys,
+                    ].compactMap { $0 }
+            }
+        }
+
         var materializedBytes: Int {
             let arrays =
                 caches.flatMap { $0.innerState() }
                 + qwen4Sidecars
+                + stagedDraftArrays
                 + backlogHidden + backlogTokens
                 + [targetHiddenFrontier].compactMap { $0 }
                 + roundTrustedHidden + roundTrustedTokens + roundRoots
@@ -1081,12 +1169,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
+            roundFirstConfidenceValue = nil
+            roundSecondConfidence = nil
+            stagedDraftCaches = nil
+            roundRootsBeforeLastDraftStep = nil
+            skippedStep3BeforeBuild = false
         }
 
         func clearAll() {
             prefold = nil
             heldPrefold = nil
             primedPrompt = nil
+            stagedDraftCaches = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -1114,7 +1208,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             draftListColumns = nil
             draftListDistinctColumns = 0
             draftListCaches.removeAll(keepingCapacity: false)
+            recentDraftTokenPos.removeAll(keepingCapacity: false)
+            recentDraftListVersion = 0
             roundFirstConfidence = nil
+            roundFirstConfidenceValue = nil
+            roundSecondConfidence = nil
+            roundRootsBeforeLastDraftStep = nil
+            skippedStep3BeforeBuild = false
             roundBaseOffset = 0
             roundValidHistoryOffset = 0
             roundDraftSteps = 0
@@ -2225,11 +2325,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
         if let leading = Self.draftListLeadingRows {
             let listLimit = Self.draftListHighEnabled ? Self.qwen4ControlTokenStart : lastTier
-            for token in tokens where token >= leading && token < listLimit {
-                if state.draftListIDs.insert(token).inserted {
+            let minLeading = Self.draftListMinimumLeadingRows ?? leading
+            for (offset, token) in tokens.enumerated()
+            where token >= minLeading && token < listLimit {
+                if token >= leading, state.draftListIDs.insert(token).inserted {
                     state.draftListStale = true
                     state.draftListVersion &+= 1
                 }
+                if minLeading < leading {
+                    let pos = start + offset
+                    if state.recentDraftTokenPos[token] ?? -1 < pos {
+                        state.recentDraftTokenPos[token] = pos
+                        state.recentDraftListVersion &+= 1
+                    }
+                }
+            }
+            if state.recentDraftTokenPos.count > 512 {
+                let keep = state.recentDraftTokenPos.sorted { $0.value > $1.value }.prefix(256)
+                state.recentDraftTokenPos = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
             }
         }
         state.contextCopy?.record(tokens, startingAt: start)
@@ -2460,6 +2573,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
+        if !isFirstStep, state.roundDraftSteps == 2, Self.deferStep2Eval,
+            let gate = Self.draftWidthGate, gate.hi <= 1.0,
+            state.roundCopy.isEmpty, state.stagedDraftCaches == nil,
+            state.cacheOffset > Self.speculativeOverlayMaxTokens,
+            let p1 = state.roundFirstConfidenceValue,
+            let conf2 = state.roundSecondConfidence
+        {
+            // At ultra-long context (> overlay cap), check p1 * p2 before
+            // building step 3 so we neither copy KV nor mutate `state.caches`.
+            CBv2ReadbackSpin.spinUntilAvailable([conf2])
+            if !(p1 * conf2.item(Float.self) >= Self.draftWidthGateP12) {
+                state.roundRootsBeforeLastDraftStep = state.roundRoots.count
+                state.skippedStep3BeforeBuild = true
+                state.roundDraftSteps += 1
+                return (MLXArray([Int32(0)]), hidden)
+            }
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -2521,19 +2651,50 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     precondition(
                         state.roundDraftSteps < Self.maximumChainedDraftTokens,
                         "Lightning MTP exceeded its five-step draft chain")
-                    output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: state.caches)
+                    let stepCaches: [any KVCache]
+                    if let existing = state.stagedDraftCaches {
+                        stepCaches = existing
+                    } else if Self.deferStep2Eval, Self.draftWidthGate != nil,
+                        state.roundCopy.isEmpty,
+                        state.cacheOffset <= Self.speculativeOverlayMaxTokens,
+                        (state.roundDraftSteps == 1 && state.roundFirstConfidence != nil
+                            && state.roundFirstConfidenceValue == nil)
+                            || (state.roundDraftSteps == 2 && state.roundSecondConfidence != nil),
+                        let overlay = makeOverlayCaches(from: state.caches)
+                    {
+                        state.stagedDraftCaches = overlay
+                        stepCaches = overlay
+                    } else {
+                        stepCaches = state.caches
+                    }
+                    output = moduleForwardLast(hidden: hidden, tokens: tokens, cache: stepCaches)
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-                let draft =
+                let captureStep2Confidence: Bool = {
+                    guard !isFirstStep, state.roundDraftSteps == 1, shortlist == nil,
+                        state.roundCopy.isEmpty, let gate = Self.draftWidthGate, gate.hi <= 1.0,
+                        state.roundFirstConfidence != nil
+                    else { return false }
+                    if let p1 = state.roundFirstConfidenceValue { return p1 >= gate.hi }
+                    return true
+                }()
+                let proposal: DraftProposal =
                     isFirstStep && !state.roundCopy.isEmpty
-                    ? MLXArray([Int32(state.roundCopy[0])])
+                    ? (MLXArray([Int32(state.roundCopy[0])]), nil)
                     : draftToken(
                         hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
                         maximumHostToken: state.maximumHostToken,
                         recentHighTokens: state.recentHighTokens, requestState: state,
-                        depth: isFirstStep ? 1 : state.roundDraftSteps + 1).token
+                        captureConfidence: captureStep2Confidence,
+                        depth: isFirstStep ? 1 : state.roundDraftSteps + 1)
+                let draft = proposal.token
+                state.roundRootsBeforeLastDraftStep = isFirstStep ? nil : state.roundRoots.count
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+                if captureStep2Confidence {
+                    state.roundSecondConfidence = proposal.confidence
+                    if let conf2 = proposal.confidence { state.roundRoots.append(conf2) }
+                }
                 if Self.roundLog {
                     if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
                     state.roundLogTokens.append(draft)
@@ -2542,7 +2703,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 return (draft, lastResidual)
             },
             targets: { result in
-                [result.0, result.1] + state.caches.flatMap { $0.innerState() }
+                let activeCaches = state.stagedDraftCaches ?? state.caches
+                return [result.0, result.1] + activeCaches.flatMap { $0.innerState() }
                     + state.qwen4Sidecars
             })
 
@@ -2960,6 +3122,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             var toEval: [MLXArray] = []
             for prefix in Set(
                 [Qwen4ExpInlineMTPAssistant.draftListDefaultRows]
+                    + Qwen4ExpDraftDepthList.rows
                     + Qwen4ExpInlineMTPAssistant.qwen4MoEDraftVocabularyTiers)
             where prefix > 0 && prefix < rows {
                 let sw = weight[0 ..< prefix]
@@ -3073,6 +3236,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return draftListDefaultRows
     }()
 
+    private static let draftListMinimumLeadingRows: Int? = {
+        guard let defaultLeading = draftListLeadingRows else { return nil }
+        return Qwen4ExpDraftDepthList.rows.reduce(defaultLeading, min)
+    }()
+
     /// Committed ids past the leading rows a request may list (one 64-row
     /// block); beyond that its drafts score the head-row prefix.
     static let draftListMaximumIDs = Qwen4ExpDraftDepthList.maximumIDs
@@ -3112,17 +3280,38 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.draftListCaches[leading] = made
             return made
         }()
-        if list.version != state.draftListVersion {
-            var ids = state.draftListIDs.filter { $0 >= leading && $0 < low.rows }.sorted()
-            if Self.draftListCapPerDepthEnabled, ids.count > Self.draftListMaximumIDs {
-                list.exceededCap = true
-                list.rows = nil
-                list.columns = nil
-                list.distinctColumns = 0
-                list.version = state.draftListVersion
-                return nil
+        let tapered = leading < leadingDefault
+        if tapered && state.draftListIDs.count > Self.draftListMaximumIDs {
+            return nil
+        }
+        let targetVersion = tapered ? state.recentDraftListVersion : state.draftListVersion
+        if list.version != targetVersion {
+            var ids: [Int]
+            if tapered {
+                let candidates = state.recentDraftTokenPos.filter {
+                    $0.key >= leading && $0.key < low.rows
+                }
+                if candidates.count > Self.draftListMaximumIDs {
+                    ids = candidates.sorted { $0.value > $1.value }
+                        .prefix(Self.draftListMaximumIDs)
+                        .map(\.key)
+                        .sorted()
+                } else {
+                    ids = candidates.keys.sorted()
+                }
+                list.exceededCap = false
+            } else {
+                ids = state.draftListIDs.filter { $0 >= leading && $0 < low.rows }.sorted()
+                if Self.draftListCapPerDepthEnabled, ids.count > Self.draftListMaximumIDs {
+                    list.exceededCap = true
+                    list.rows = nil
+                    list.columns = nil
+                    list.distinctColumns = 0
+                    list.version = targetVersion
+                    return nil
+                }
+                list.exceededCap = false
             }
-            list.exceededCap = false
             list.distinctColumns = leading + ids.count
             // Whole 64-row blocks: the last id repeats (a later column with
             // the same logit never wins the first-index argmax).
@@ -3141,16 +3330,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     take(lowBiases, index, axis: 0), entries
                 )
             }
-            list.version = state.draftListVersion
+            list.version = targetVersion
         }
         guard !list.exceededCap else { return nil }
         let padded = list.rows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
         let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
         // The three lazy gathers above are needed only on the stock path.
-        if k == 0, leading == 49_152, padded == 0 || padded == 64,
+        if k == 0, padded == 0 || padded == 64,
             let result = low.listQMV?.apply(
-                hidden, entries: list.rows?.entries, confidence: captureConfidence)
+                hidden, prefixRows: leading, entries: list.rows?.entries,
+                confidence: captureConfidence)
         {
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return result
@@ -3298,7 +3488,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
+        let stagedTargets: [MLXArray]
+        if let staged = state.stagedDraftCaches {
+            let budget = mtp.layers.first?.selfAttn?.indexer.tokenBudget ?? Int.max
+            let includeSidecars = state.cacheOffset + 2 > budget
+            stagedTargets = staged.compactMap { $0 as? CBv2LayerCache }.flatMap { layer -> [MLXArray] in
+                var arrays = layer.innerState()
+                if let overlay = layer.rows.first as? SpeculativeDraftOverlayKV {
+                    arrays.append(contentsOf: overlay.overlayState)
+                }
+                if includeSidecars {
+                    arrays.append(
+                        contentsOf: [
+                            layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
+                            layer.qwen4PooledIndexKeys,
+                        ].compactMap { $0 })
+                }
+                return arrays
+            }
+        } else {
+            stagedTargets = []
+        }
         return state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+            + stagedTargets
             + state.backlogHidden + state.backlogTokens
             + [state.targetHiddenFrontier].compactMap { $0 }
             + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
@@ -3539,8 +3751,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState, selection: CBv2MTPPrefoldSelection?
     ) -> [MLXArray]? {
-        // The round is submitted: drop the prefold it consumed.
-        (requestState as? RequestState)?.heldPrefold = nil
+        // The round is submitted: drop the prefold it consumed and any transient draft overlay.
+        if let state = requestState as? RequestState {
+            state.heldPrefold = nil
+            state.stagedDraftCaches = nil
+        }
         guard
             prefoldStorage.forTesting
                 ?? Self.resolvedPrefold(
@@ -3703,19 +3918,34 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         Qwen4ExpPrefoldInvocation.record(consumed: false)
     }
 
-    /// In a round that starts from the fold ahead, after the second draft
-    /// step was submitted, the first proposal's probability under its scored
-    /// rows (computed behind the previous verification) picks the window:
-    /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), else two: a head round never builds a third draft (`hi` is
-    /// infinite). Copied rounds (no gate) keep their planned depth.
-    /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
-    /// planned depth. Read once.
+    /// `DARKBLOOM_QWEN4_MTP_DEFER_STEP2_EVAL=0` restores eager submission before `narrowedDraftDepth`.
+    static let deferStep2Eval = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DEFER_STEP2_EVAL")
+    static let speculativeOverlayMaxTokens = 4096
+
+    /// Joint-confidence draft depth gate (`DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0` disables;
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_GATE_{LO,HI,P12}` override `0.60`/`0.80`/`0.68`).
     static let draftWidthGate: (lo: Float, hi: Float)? = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
+        let env = ProcessInfo.processInfo.environment
+        let raw = env["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, .infinity)
+        let lo = env["DARKBLOOM_QWEN4_MTP_DRAFT_GATE_LO"]
+            .flatMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { $0.isFinite && (0 ... 1).contains($0) ? $0 : nil } ?? 0.6
+        let hi: Float = {
+            guard let s = env["DARKBLOOM_QWEN4_MTP_DRAFT_GATE_HI"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            else { return 0.80 }
+            if s == "inf" || s == "infinity" { return .infinity }
+            return Float(s).flatMap { $0 >= lo ? $0 : nil } ?? 0.80
+        }()
+        return (lo, hi)
+    }()
+
+    static let draftWidthGateP12: Float = {
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_GATE_P12"]
+            .flatMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { $0.isFinite && (0 ... 1).contains($0) ? $0 : nil } ?? 0.68
     }()
 
     /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head
@@ -3730,7 +3960,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
-        guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,
+        guard planned > 1, (1 ... 3).contains(drafted), let gate = Self.draftWidthGate,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
             state.roundCopy.isEmpty, state.roundDraftSteps == drafted
         else { return nil }
@@ -3740,24 +3970,93 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         if drafted == 1 {
             guard Self.earlyWidthGateEnabled else { return nil }
-            // Nonblocking probe: if the prefolded confidence is already ready
-            // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
-            var ready = false
-            guard _mlx_array_is_available(&ready, confidence.ctx) == 0, ready else { return nil }
-            return confidence.item(Float.self) < gate.lo ? 1 : nil
+            let ready = Self.isAvailableNow(confidence)
+            if !ready {
+                // At ultra-long contexts (> overlay cap), wait here rather than
+                // copying KV into a speculative overlay for step 2.
+                guard Self.deferStep2Eval, state.cacheOffset > Self.speculativeOverlayMaxTokens
+                else { return nil }
+                CBv2ReadbackSpin.spinUntilAvailable([confidence])
+            }
+            let p1 = confidence.item(Float.self)
+            state.roundFirstConfidenceValue = p1
+            return p1 < gate.lo ? 1 : nil
         }
-        // Already submitted: poll, so the GPU does not wait on a thread wake-up.
-        CBv2ReadbackSpin.spinUntilAvailable([confidence])
-        let p = confidence.item(Float.self)
-        if p >= gate.hi, planned > 2 { return nil }
-        if p >= gate.lo { return 2 }
-        // One draft: the second step added one head row past the round's
-        // valid history.
-        let offset = state.roundValidHistoryOffset
-        guard state.cacheOffset >= offset else { return 2 }
-        trim(state: state, to: offset)
-        state.roundDraftSteps = 1
-        return 1
+        if drafted == 2 {
+            let p1: Float
+            if let cached = state.roundFirstConfidenceValue {
+                p1 = cached
+            } else {
+                // Poll, so the GPU does not wait on a thread wake-up.
+                CBv2ReadbackSpin.spinUntilAvailable([confidence])
+                p1 = confidence.item(Float.self)
+                state.roundFirstConfidenceValue = p1
+            }
+            if p1 >= gate.hi, planned > 2 { return nil }
+            if p1 >= gate.lo { return 2 }
+            // One draft: undo step 2 cleanly (never submitted when deferStep2Eval is on).
+            rollbackLastDraftStep(state, targetSteps: 1)
+            return 1
+        }
+        // drafted == 3: gate depth 3 on joint confidence p1 * p2 >= draftWidthGateP12.
+        if state.skippedStep3BeforeBuild {
+            state.skippedStep3BeforeBuild = false
+            rollbackLastDraftStep(state, targetSteps: 2)
+            return 2
+        }
+        guard let p1 = state.roundFirstConfidenceValue,
+            let conf2 = state.roundSecondConfidence
+        else {
+            rollbackLastDraftStep(state, targetSteps: 2)
+            return 2
+        }
+        CBv2ReadbackSpin.spinUntilAvailable([conf2])
+        let p2 = conf2.item(Float.self)
+        if p1 * p2 >= Self.draftWidthGateP12 { return nil }
+        rollbackLastDraftStep(state, targetSteps: 2)
+        return 2
+    }
+
+    private func rollbackLastDraftStep(_ state: RequestState, targetSteps: Int) {
+        if let prevRoots = state.roundRootsBeforeLastDraftStep,
+            prevRoots <= state.roundRoots.count
+        {
+            state.roundRoots.removeSubrange(prevRoots...)
+        }
+        state.roundRootsBeforeLastDraftStep = nil
+        if Self.roundLog, !state.roundLogTokens.isEmpty {
+            state.roundLogTokens.removeLast()
+        }
+        if targetSteps == 1 {
+            state.roundSecondConfidence = nil
+            state.stagedDraftCaches = nil
+        } else if targetSteps == 2 {
+            state.stagedDraftCaches = nil
+        }
+        let targetOffset = state.roundValidHistoryOffset + max(0, targetSteps - 1)
+        if state.cacheOffset > targetOffset {
+            trim(state: state, to: targetOffset)
+        }
+        state.roundDraftSteps = targetSteps
+    }
+
+    private func makeOverlayCaches(from caches: [any KVCache]) -> [any KVCache]? {
+        var result: [any KVCache] = []
+        result.reserveCapacity(caches.count)
+        for cache in caches {
+            guard let layer = cache as? CBv2LayerCache, layer.rows.count == 1 else { return nil }
+            let overlayRow = SpeculativeDraftOverlayKV(base: layer.rows[0], from: layer)
+            let overlayLayer = CBv2LayerCache(
+                layerIndex: layer.layerIndex, kind: layer.kind, rows: [overlayRow],
+                attentionSoftcap: layer.attentionSoftcap)
+            overlayLayer.qwen4IndexKeys = layer.qwen4IndexKeys
+            overlayLayer.qwen4IndexTokenCount = layer.qwen4IndexTokenCount
+            overlayLayer.qwen4IndexPositionIds = layer.qwen4IndexPositionIds
+            overlayLayer.qwen4PooledIndexKeys = layer.qwen4PooledIndexKeys
+            overlayLayer.qwen4PooledIndexBlocks = layer.qwen4PooledIndexBlocks
+            result.append(overlayLayer)
+        }
+        return result
     }
 
     private func trim(state: RequestState, to offset: Int) {

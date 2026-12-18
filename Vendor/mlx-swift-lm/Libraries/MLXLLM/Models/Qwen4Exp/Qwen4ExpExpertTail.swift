@@ -29,17 +29,39 @@ struct Qwen4ExpExpertTail {
         var packed = false
     }
 
+    private struct SingleDedupTailPlan {
+        let routed: Launch
+        let combine: Launch
+        let stream: StreamOrDevice
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Plan]()
+    nonisolated(unsafe) private static var singleDedupTailPlans = [Int: SingleDedupTailPlan]()
     private static let enabled =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_PACKED_TAIL")
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
         && Qwen4ExpAffineQMV.tailParallelEnabled
 
-    /// Vectorized `packed_ushort4` activation loads, `half4` 8-bit shared decode
-    /// and hoisted 2-block shared-expert loads in `tail_down_lane`. Bit-checked
-    /// against `tryMoETail` at load. Kill: `DARKBLOOM_QWEN4_TAIL_VEC=0`.
+    /// Streaming 4-at-a-time vectorized `packed_ushort4` activation loads and
+    /// `half4` 8-bit shared decode in `tail_down_lane` (no dual K-half hoist,
+    /// lowering `parallelR2` to 34 GPRs and `balanced4` to 39 GPRs on
+    /// `applegpu_g17s`). Bit-checked against `tryMoETail` at load.
+    /// Kill: `DARKBLOOM_QWEN4_TAIL_VEC=0`.
     private static let tailVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_VEC")
+
+    /// Deduplicated 8-row paired MoE tail (2-launch, zero-compact, consuming
+    /// `(u_info, u_ranks, u_count)` from `pairedDedupRoute`): reads each unique
+    /// routed `down_proj` ONCE and shared `down_proj` ONCE across all 8 tokens.
+    /// Bit-checked against `balanced4` and raced at load.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_TAIL=0` disables; `=force` skips race.
+    static let pairDedupTailMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+    static var pairDedupTailEnabled: Bool { pairDedupTailMode.enabled }
 
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
@@ -65,15 +87,40 @@ struct Qwen4ExpExpertTail {
     }
 
     func apply(_ xs: MLXArray, front: Qwen4ExpExpertFront.Output) -> MLXArray? {
-        guard (2 ... 4).contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
-            Self.allowed, plan.stream == .default,
-            validBanks, xs.dtype == .bfloat16, xs.shape == [1, rows, 512],
+        guard (2 ... 4).contains(rows), Self.allowed, validBanks,
+            xs.dtype == .bfloat16, xs.shape == [1, rows, 512],
             front.routed.dtype == .bfloat16, front.routed.shape == [rows * 8, 512],
             front.ids.dtype == .uint32, front.ids.shape == [rows, 8],
             front.scores.dtype == .bfloat16, front.scores.shape == [rows, 8],
             front.gateLogit.dtype == .bfloat16, front.gateLogit.shape == [1, rows, 1]
         else { return nil }
+        if let dedupPlan = Self.lock.withLock({ Self.singleDedupTailPlans[rows] }),
+            dedupPlan.stream == .default,
+            let meta = Qwen4ExpExpertFront.lookupSingleDedupMeta(for: front.ids),
+            let y = runDedup(
+                dedupPlan, xs, front.routed, front.scores, front.gateLogit,
+                meta.uInfo, meta.uRanks, meta.uCount)
+        {
+            return y
+        }
+        guard let plan = Self.lock.withLock({ Self.selected[rows] }), plan.stream == .default
+        else { return nil }
         return run(plan, xs, front.routed, front.ids, front.scores, front.gateLogit)
+    }
+
+    private func runDedup(
+        _ plan: SingleDedupTailPlan, _ xs: MLXArray, _ xr: MLXArray,
+        _ scores: MLXArray, _ gate: MLXArray,
+        _ uInfo: MLXArray, _ uRanks: MLXArray, _ uCount: MLXArray
+    ) -> MLXArray? {
+        guard
+            let yr = plan.routed([
+                xr, routed.weight, routed.scales, routed.biases, scores, uInfo, uRanks, uCount,
+            ]).first
+        else { return nil }
+        return plan.combine([
+            xs, shared.weight, shared.scales, shared.biases, yr, gate,
+        ]).first
     }
 
     private func run(
@@ -119,7 +166,11 @@ struct Qwen4ExpExpertTail {
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
         typealias Folds = Qwen4ExpMoEDecodeFolds
-        lock.withLock { selected.removeAll() }
+        lock.withLock {
+            selected.removeAll()
+            singleDedupTailPlans.removeAll()
+        }
+        Qwen4ExpExpertFront.clearSingleDedupPlans()
         guard allowed, layers.count >= 3, Device.defaultDevice().deviceType == .gpu,
             Folds.isEnabled, Folds.frontEnabled, Folds.tailEnabled, Folds.combineEnabled,
             Folds.routerFoldOverride ?? Folds.routerFoldEnabled,
@@ -132,6 +183,243 @@ struct Qwen4ExpExpertTail {
             lock.withLock { selected[rows] = plan }
             let name = plan?.method.rawValue ?? "stock"
             let message = "[qwen4-expert-tail] rows=\(rows) selected \(name)\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
+        prepareSingleDedupMoE(blocks)
+    }
+
+    /// Realistic single-window overlap logits matching real text's cross-token
+    /// duplication rate (~19 % for W=2, ~28 % for W=3, ~31 % for W=4).
+    private static func realisticSingleLogits(rows: Int, layerOffset: Int) -> MLXArray {
+        var scores = [Float](repeating: 0, count: rows * 256)
+        func eid(_ idx: Int) -> Int { (idx * 37 + layerOffset * 7) & 255 }
+        func set(_ tok: Int, _ slot: Int, _ idx: Int) {
+            scores[tok * 256 + eid(idx)] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
+        }
+        var next = 0
+        switch rows {
+        case 2:
+            // 3 experts x 2 tokens + 10 experts x 1 token = 13 unique / 16 slots (19% dupes)
+            for s in 0 ..< 3 {
+                set(0, s, next); set(1, s, next); next += 1
+            }
+            for s in 3 ..< 8 {
+                for t in 0 ..< 2 { set(t, s, next); next += 1 }
+            }
+        case 3:
+            // 2 experts x 3 + 3 experts x 2 + 12 experts x 1 = 17 unique / 24 slots (29% dupes)
+            for s in 0 ..< 2 {
+                for t in 0 ..< 3 { set(t, s, next) }; next += 1
+            }
+            set(0, 2, next); set(1, 2, next); next += 1
+            set(1, 3, next); set(2, 2, next); next += 1
+            set(0, 3, next); set(2, 3, next); next += 1
+            for s in 4 ..< 8 {
+                for t in 0 ..< 3 { set(t, s, next); next += 1 }
+            }
+        default:
+            // W=4: 1x4 + 2x3 + 4x2 + 14x1 = 21 unique / 32 slots (34% dupes)
+            for t in 0 ..< 4 { set(t, 0, next) }; next += 1
+            for t in 0 ..< 3 { set(t, 1, next) }; next += 1
+            set(3, 1, next); set(0, 2, next); set(1, 2, next); next += 1
+            set(2, 2, next); set(3, 2, next); next += 1
+            set(0, 3, next); set(1, 3, next); next += 1
+            set(2, 3, next); set(3, 3, next); next += 1
+            set(0, 4, next); set(2, 4, next); next += 1
+            set(1, 4, next); next += 1
+            set(3, 4, next); next += 1
+            for s in 5 ..< 8 {
+                for t in 0 ..< 4 { set(t, s, next); next += 1 }
+            }
+        }
+        return MLXArray(scores).reshaped(rows, 256).asType(.bfloat16)
+    }
+
+    /// Bit-check and race single-window deduplicated MoE (route + front + 2-launch
+    /// tail sharing `(u_info, u_ranks, u_count)`) against incumbent `oneGroup` +
+    /// `parallelR2` for `W = 2, 3, 4`.
+    private static func prepareSingleDedupMoE(_ blocks: [Qwen35SparseMoeBlock]) {
+        defer { Qwen4ExpExpertFront.clearSingleDedupMeta() }
+        typealias Folds = Qwen4ExpMoEDecodeFolds
+        guard Qwen4ExpExpertFront.singleDedupEnabled, Qwen4ExpExpertFront.lanesEnabled,
+            Qwen4ExpExpertFront.bandFolded, Qwen4ExpExpertFront.oneGroup,
+            Qwen4ExpLaneSums.on("front"), Qwen4ExpLaneSums.on("tail"), blocks.count == 3
+        else { return }
+        for rows in 2 ... 4 {
+            guard pick(rows: rows) == nil,
+                Qwen4ExpSmallRows.frontShape(rows: rows) == nil,
+                Qwen4ExpSmallRows.tailShape(rows: rows) == nil,
+                let incumbentTail = lock.withLock({ selected[rows] }), !incumbentTail.packed,
+                let routeLaunch = Qwen4ExpExpertFront.singleDedupRouteLaunch(rows: rows),
+                let frontLaunch = Qwen4ExpExpertFront.singleDedupFrontLaunch(rows: rows),
+                let tailLaunches = singleDedupTailLaunches(rows: rows)
+            else { continue }
+            let tailPlan = SingleDedupTailPlan(
+                routed: tailLaunches.routed, combine: tailLaunches.combine, stream: .default)
+            let won: Bool = (try? withError { error -> Bool in
+                struct LayerCase {
+                    let g: Packed; let u: Packed; let l: Packed
+                    let rGateUp: Packed; let tail: Qwen4ExpExpertTail
+                    let x: MLXArray; let overlapLogits: MLXArray
+                }
+                var cases = [LayerCase]()
+                func runDedupBlock(_ c: LayerCase, _ x: MLXArray, _ logits: MLXArray)
+                    -> (front: [MLXArray], y: MLXArray)?
+                {
+                    let picked = routeLaunch([logits.reshaped(rows, 256)])
+                    guard picked.count == 5 else { return nil }
+                    let f = frontLaunch([
+                        x, c.g.weight, c.g.scales, c.g.biases, c.u.weight, c.u.scales, c.u.biases,
+                        c.l.weight, c.l.scales, c.l.biases,
+                        c.rGateUp.weight, c.rGateUp.scales, c.rGateUp.biases,
+                        picked[2], picked[3], picked[4],
+                    ])
+                    guard f.count == 3,
+                        let y = c.tail.runDedup(
+                            tailPlan, f[0], f[2], picked[1], f[1],
+                            picked[2], picked[3], picked[4])
+                    else { return nil }
+                    return ([f[0], f[1], f[2], picked[0], picked[1]], y)
+                }
+                func runIncumbentBlock(_ c: LayerCase, _ x: MLXArray, _ logits: MLXArray)
+                    -> (front: [MLXArray], y: MLXArray)?
+                {
+                    let f = Qwen4ExpExpertFront.runSingleFrontIncumbent(
+                        x, c.g, c.u, c.l, c.rGateUp, logits: logits)
+                    guard f.count == 5,
+                        let y = c.tail.run(incumbentTail, f[0], f[2], f[3], f[4], f[1])
+                    else { return nil }
+                    return (f, y)
+                }
+
+                for (i, block) in blocks.enumerated() {
+                    guard block.numExperts == 256, block.topK == 8, block.normTopkProb,
+                        let g = Folds.qmvPacking(block.sharedExpert.gateProj, rows: rows),
+                        let u = Folds.qmvPacking(block.sharedExpert.upProj, rows: rows),
+                        let l = Folds.qmvPacking(block.sharedExpertGate, rows: rows),
+                        let down = Folds.qmvPacking(block.sharedExpert.downProj, rows: rows),
+                        let banks = block.switchMLP.qwen4DecodeBanks(
+                            MLXArray.zeros([rows, 8], dtype: .uint32)),
+                        g.bits == 8, g.groupSize == 128, g.weight.shape == [512, 512],
+                        u.bits == 8, u.groupSize == 128, u.weight.shape == [512, 512],
+                        l.bits == 8, l.groupSize == 64, l.weight.shape == [1, 512],
+                        banks.gateUp.bits == 4, banks.gateUp.groupSize == 64,
+                        banks.gateUp.weight.shape == [256, 1024, 256]
+                    else { return false }
+                    let tailProb = Self(shared: down, routed: banks.down, rows: rows)
+                    guard tailProb.validBanks else { return false }
+                    let overlapLogits = realisticSingleLogits(rows: rows, layerOffset: i)
+                    for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                        let key = MLXRandom.key(UInt64(0x5344_0000 + rows * 64 + i * 8 + j))
+                        let x = (MLXRandom.normal([1, rows, 2048], key: key) * factor)
+                            .asType(.bfloat16)
+                        guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, x) else {
+                            return false
+                        }
+                        let c = LayerCase(
+                            g: g, u: u, l: l, rGateUp: banks.gateUp, tail: tailProb,
+                            x: x, overlapLogits: overlapLogits)
+                        var routeCases = [projected.reshaped(rows, 256)]
+                        if j == 0 {
+                            routeCases.append(overlapLogits)
+                            cases.append(c)
+                        }
+                        if i == 0, j == 0 {
+                            // Ties (all tokens pick identical experts) + mixed shared/disjoint.
+                            var ties = [Float](repeating: 0, count: rows * 256)
+                            ties[0] = 0.001
+                            routeCases.append(MLXArray(ties).reshaped(rows, 256).asType(.bfloat16))
+                            var shared = [Float](repeating: 0, count: rows * 256)
+                            for t in 0 ..< rows {
+                                for s in 0 ..< 8 {
+                                    let id = s < 4 ? [0, 255, 1, 254][s] : 8 * t + s
+                                    shared[t * 256 + id] = 4 + Float((s + 3 * t) % 8) * 0.5
+                                }
+                            }
+                            routeCases.append(MLXArray(shared).reshaped(rows, 256).asType(.bfloat16))
+                        }
+                        for logits in routeCases {
+                            guard let want = runIncumbentBlock(c, x, logits),
+                                let got = runDedupBlock(c, x, logits)
+                            else { return false }
+                            try error.check()
+                            guard try Qwen4ExpExpertFront.matches(
+                                want.front + [want.y], got.front + [got.y])
+                            else { return false }
+                        }
+                    }
+                }
+                guard cases.count == 3 else { return false }
+                // Isolate each routed slot k=0..7 and shared-only on layer 0 tail.
+                let c0 = cases[0]
+                let picked0 = routeLaunch([c0.overlapLogits])
+                guard picked0.count == 5 else { return false }
+                let syn = inputs(rows: rows, common: 8)
+                for k in 0 ... 8 {
+                    var weights = [Float](repeating: 0, count: rows * 8)
+                    var xs = syn[0]
+                    var gate = syn[4]
+                    if k < 8 {
+                        for t in 0 ..< rows { weights[t * 8 + k] = 1 }
+                        xs = MLXArray.zeros([1, rows, 512], dtype: .bfloat16)
+                    } else {
+                        gate = MLXArray([Float](repeating: 32, count: rows))
+                            .reshaped(1, rows, 1).asType(.bfloat16)
+                    }
+                    let sc = MLXArray(weights).reshaped(rows, 8).asType(.bfloat16)
+                    guard let wantY = c0.tail.run(incumbentTail, xs, syn[1], picked0[0], sc, gate),
+                        let gotY = c0.tail.runDedup(
+                            tailPlan, xs, syn[1], sc, gate, picked0[2], picked0[3], picked0[4])
+                    else { return false }
+                    try error.check()
+                    guard try Qwen4ExpExpertFront.matches([wantY], [gotY]) else { return false }
+                }
+                guard try Qwen4ExpExpertFront.singleDedupContractionMatches(
+                    rows: rows, frontLaunch, routeLaunch)
+                else { return false }
+
+                // Compiled trace replay bit-check (2 calls -> second replays cached graph).
+                func makeCompiled(_ dedup: Bool, _ c: LayerCase) -> Run {
+                    let body: Run = { a in
+                        let res = dedup
+                            ? runDedupBlock(c, a[0], a[1])
+                            : runIncumbentBlock(c, a[0], a[1])
+                        return res.map { [$0.y] } ?? []
+                    }
+                    return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], body) : body
+                }
+                let incRuns = cases.map { makeCompiled(false, $0) }
+                let dedRuns = cases.map { makeCompiled(true, $0) }
+                for (idx, c) in cases.enumerated() {
+                    for _ in 0 ..< 2 {
+                        let a = incRuns[idx]([c.x, c.overlapLogits])
+                        let b = dedRuns[idx]([c.x, c.overlapLogits])
+                        try error.check()
+                        guard try Qwen4ExpExpertFront.matches(a, b) else { return false }
+                    }
+                }
+                if Qwen4ExpExpertFront.singleDedupMode.force { return true }
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "single dedup moe vs incumbent rows=\(rows)", outputs: 1,
+                    timeGraphConstruction: false, trials: 12, cutoff: 0.99
+                ) { alternative, i in
+                    var out: MLXArray?
+                    for step in 0 ..< 3 {
+                        let idx = (i + step) % cases.count
+                        let c = cases[idx]
+                        let inX = out.map { c.x + ($0.reshaped(1, rows, 2048) - $0.reshaped(1, rows, 2048)) } ?? c.x
+                        let y = (alternative ? dedRuns[idx] : incRuns[idx])([inX, c.overlapLogits])
+                        guard let first = y.first else { return [] }
+                        out = first
+                    }
+                    return out.map { [$0] } ?? []
+                }
+            }) ?? false
+            if won {
+                Qwen4ExpExpertFront.setSingleDedupPlan(rows: rows, route: routeLaunch, front: frontLaunch)
+                lock.withLock { singleDedupTailPlans[rows] = tailPlan }
+            }
+            let message = "[qwen4-single-dedup-moe] rows=\(rows) \(won ? "selected" : "kept incumbent")\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
     }
@@ -474,6 +762,183 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
+    /// 2-launch, zero-compact deduplicated 8-row paired tail consuming
+    /// `(u_info, u_ranks, u_count)` from `pairedDedupRoute`:
+    /// - Launch 1 (`qwen4_tail_dedup_routed`, R=4, 4 SGs/TG): loads each unique
+    ///   routed `down_proj` ONCE across all active tokens, writes L2-resident
+    ///   score-weighted `yr [64, 2048]` BF16 (256 KB).
+    /// - Launch 2 (`qwen4_tail_paired_shared_combine`, R=2, 4 SGs/TG): loads
+    ///   shared `down_proj` ONCE across all 8 tokens, sums L2-resident `yr` in
+    ///   exact `k=0..7` BF16 order + `sigmoid(gate) * shared` -> `(y, y2)`.
+    static func pairedDedupTailLaunches()
+        -> (routed: MLXFast.MLXFastKernel.Launch, combine: MLXFast.MLXFastKernel.Launch)?
+    {
+        guard allowed, pairDedupTailEnabled, Qwen4ExpLaneSums.on("tail") else { return nil }
+        let routed = dedupTailRoutedKernel.prepare(
+            template: [("T", DType.bfloat16), ("R", 4)],
+            grid: (32, 4 * 128, 64), threadGroup: (32, 4, 1),
+            outputShapes: [[64, 2048]], outputDTypes: [.bfloat16])
+        let combine = pairedDedupSharedCombineKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 4, 256), threadGroup: (32, 4, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        return (routed, combine)
+    }
+
+    /// 2-launch, zero-compact deduplicated single-window tail (`W = 2, 3, 4`).
+    private static func singleDedupTailLaunches(rows: Int) -> (routed: Launch, combine: Launch)? {
+        guard (2 ... 4).contains(rows), allowed, Qwen4ExpLaneSums.on("tail") else { return nil }
+        let maxUnique = rows * 8
+        let routed = dedupTailRoutedKernel.prepare(
+            template: [("T", DType.bfloat16), ("R", 4)],
+            grid: (32, 4 * 128, maxUnique), threadGroup: (32, 4, 1),
+            outputShapes: [[maxUnique, 2048]], outputDTypes: [.bfloat16])
+        let combine = singleDedupSharedCombineKernel.prepare(
+            template: [("T", DType.bfloat16), ("W", rows)],
+            grid: (32, 4, 256), threadGroup: (32, 4, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        return (routed, combine)
+    }
+
+    private static let tailVecHelpers = """
+        template <typename T>
+        inline float tail_load8(const device T* x, thread float* xt) {
+          float sum = 0.0f;
+          const device packed_ushort4* xa = (const device packed_ushort4*)x;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 2; ++j) {
+            const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+            sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
+            xt[4 * j] = vx[0]; xt[4 * j + 1] = vx[1]; xt[4 * j + 2] = vx[2]; xt[4 * j + 3] = vx[3];
+          }
+          return sum;
+        }
+
+        inline float tail_qdot8(
+            const thread uint2& packed, const thread float* xt, float scale, float bias, float sum) {
+          const half4 lo = half4(as_type<uchar4>(packed.x));
+          const half4 hi = half4(as_type<uchar4>(packed.y));
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[i] * float(lo[i]);
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(hi[i]);
+          return scale * accum + sum * bias;
+        }
+        """
+
+    private static let dedupTailHeader: String =
+        Qwen4ExpMagicDecode.define + "\n"
+        + Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n"
+        + Qwen4ExpLaneSums.header + "\n"
+        + "static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, \"align\");\n"
+        + tailVecHelpers
+
+    private static let dedupTailRoutedKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_dedup_routed",
+        inputNames: ["xr", "w_r", "s_r", "b_r", "scores", "u_info", "u_ranks", "u_count"],
+        outputNames: ["yr"], source: dedupTailRoutedSource, header: dedupTailHeader,
+        ensureRowContiguous: true)
+
+    private static let pairedDedupSharedCombineKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_shared_combine",
+        inputNames: ["xs", "w_s", "s_s", "b_s", "yr", "gate"],
+        outputNames: ["y", "y2"], source: dedupSharedCombineSource(paired: true),
+        header: dedupTailHeader, ensureRowContiguous: true)
+
+    private static let singleDedupSharedCombineKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_single_dedup_shared_combine",
+        inputNames: ["xs", "w_s", "s_s", "b_s", "yr", "gate"],
+        outputNames: ["y"], source: dedupSharedCombineSource(paired: false),
+        header: dedupTailHeader, ensureRowContiguous: true)
+
+    private static let dedupTailRoutedSource = """
+        const uint u = threadgroup_position_in_grid.z;
+        if (u >= u_count[0]) { return; }
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint n = (threadgroup_position_in_grid.y * 4u + sg) * uint(R);
+        const uint info = u_info[u], first = (info & 0xFFu) * 2048u + n, ranks = u_ranks[u];
+        uint mask = (info >> 8u) & 0xFFu;
+        uint2 words[R]; T sc[R], bs[R];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0; r < uint(R); ++r) {
+          const uint p = (first + r) * 64u + lane * 2u, g = (first + r) * 8u + (lane >> 2);
+          words[r] = uint2(*(const device packed_uint2*)(w_r + p));
+          sc[r] = s_r[g]; bs[r] = b_r[g];
+        }
+        while (mask != 0u) {
+          const uint t = ctz(mask); mask &= mask - 1u;
+          const uint slot = t * 8u + ((ranks >> (4u * t)) & 0xFu);
+          const device packed_ushort4* xa = (const device packed_ushort4*)(xr + slot * 512u + lane * 16u);
+          float sum = 0.0f, accum[R] = {};
+          #pragma clang loop unroll(disable)
+          for (int j = 0; j < 4; ++j) {
+            const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+            const T s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
+            sum += float(s4);
+            const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+            const uint sh = uint(j & 1) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              const uint wj = ((j < 2) ? words[r].x : words[r].y) >> sh;
+        #if QWEN4_MAGIC_DECODE
+              accum[r] += (x0 * qwen4_magic_u(wj & 0x000fu) + x1 * qwen4_magic_u(wj & 0x00f0u)
+                         + x2 * qwen4_magic_u(wj & 0x0f00u) + x3 * qwen4_magic_u(wj & 0xf000u));
+        #else
+              accum[r] += (x0 * (wj & 0x000fu) + x1 * (wj & 0x00f0u) + x2 * (wj & 0x0f00u) + x3 * (wj & 0xf000u));
+        #endif
+            }
+          }
+          float acc[R];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < uint(R); ++r) { acc[r] = float(sc[r]) * accum[r] + sum * float(bs[r]); }
+          const T val = T(qwen4_lane_sum<R>(acc, lane));
+          if (lane < uint(R)) { yr[slot * 2048u + n + lane] = T(float(val) * float(scores[slot])); }
+        }
+        """
+
+    private static func dedupSharedCombineSource(paired: Bool) -> String {
+        let rowsExpr = paired ? "8" : "W"
+        let lsExpr = paired ? "16" : "(W <= 2) ? 4 : 8"
+        let unrollT = paired ? "#pragma clang loop unroll(disable)" : "_Pragma(\"clang loop unroll(full)\")"
+        let store = paired ? "(t < 4u ? y : y2)[(t & 3u) * 2048u + col_n]" : "y[t * 2048u + col_n]"
+        return """
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint n = (threadgroup_position_in_grid.z * 4u + sg) * 2u;
+        float acc[\(rowsExpr)][2] = {};
+        #pragma clang loop unroll(disable)
+        for (uint col = 0; col < 512u; col += 256u) {
+          uint2 pw[2]; T sc[2], bs[2];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < 2u; ++r) {
+            const uint p = (n + r) * 128u + (col >> 2) + lane * 2u;
+            const uint g = (n + r) * 4u + ((col + lane * 8u) >> 7);
+            pw[r] = uint2(*(const device packed_uint2*)(w_s + p));
+            sc[r] = s_s[g]; bs[r] = b_s[g];
+          }
+          \(unrollT)
+          for (uint t = 0; t < uint(\(rowsExpr)); ++t) {
+            float xv[8];
+            const float sum = tail_load8<T>(xs + t * 512u + col + lane * 8u, xv);
+            acc[t][0] += tail_qdot8(pw[0], xv, float(sc[0]), float(bs[0]), sum);
+            acc[t][1] += tail_qdot8(pw[1], xv, float(sc[1]), float(bs[1]), sum);
+          }
+        }
+        constexpr int LS = \(lsExpr);
+        float flat[LS] = {};
+        _Pragma("clang loop unroll(full)")
+        for (uint t = 0; t < uint(\(rowsExpr)); ++t) { flat[t * 2u] = acc[t][0]; flat[t * 2u + 1u] = acc[t][1]; }
+        const T sv = T(qwen4_lane_sum<LS>(flat, lane));
+        if (lane < uint(\(rowsExpr) * 2)) {
+          const uint t = lane >> 1, col_n = n + (lane & 1u);
+          T racc = T(0.0f);
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 8u; ++k) { racc = T(float(racc) + float(yr[(t * 8u + k) * 2048u + col_n])); }
+          \(store) = racc + DedupSharedSigmoid()(gate[t]) * sv;
+        }
+        """
+    }
+
     private static func makePackedPlan(_ method: Method, rows: Int) -> Plan? {
         let launch: Launch
         switch method {
@@ -677,103 +1142,75 @@ struct Qwen4ExpExpertTail {
                 }
                 """
         }
-        return base + """
-            template <typename T, int VPT, int BITS>
-            inline float tail_load_vector(const device T* x, thread float* xt) {
-              float sum = 0.0f;
-              const device packed_ushort4* xa = (const device packed_ushort4*)x;
-              if constexpr (BITS == 4) {
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < VPT / 4; ++j) {
-                  const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
-                  const T s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
-                  sum += float(s4);
-                  xt[4 * j] = float(vx[0]);
-                  xt[4 * j + 1] = float(vx[1]) / 16.0f;
-                  xt[4 * j + 2] = float(vx[2]) / 256.0f;
-                  xt[4 * j + 3] = float(vx[3]) / 4096.0f;
-                }
-              } else {
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < VPT / 4; ++j) {
-                  const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
-                  sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
-                  xt[4 * j] = vx[0];
-                  xt[4 * j + 1] = vx[1];
-                  xt[4 * j + 2] = vx[2];
-                  xt[4 * j + 3] = vx[3];
-                }
-              }
-              return sum;
-            }
-
-            inline float tail_qdot8(
-                const thread uint2& packed, const thread float* xt, float scale, float bias,
-                float sum) {
-              const half4 lo = half4(as_type<uchar4>(packed.x));
-              const half4 hi = half4(as_type<uchar4>(packed.y));
-              float accum = 0.0f;
-              _Pragma("clang loop unroll(full)")
-              for (int i = 0; i < 4; ++i) accum += xt[i] * float(lo[i]);
-              _Pragma("clang loop unroll(full)")
-              for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(hi[i]);
-              return scale * accum + sum * bias;
-            }
-
+        return base + tailVecHelpers + "\n" + """
             template <typename T, int BITS, int R>
             inline T tail_down_lane(
                 const device T* x, const device uint* w, const device T* scales,
                 const device T* biases, uint first, uint lane) {
-              constexpr int VPT = 64 / BITS;
-              constexpr int GS = BITS == 4 ? 64 : 128;
               float acc[R] = {};
               if constexpr (BITS == 8) {
-                uint2 w0[R], w1[R];
-                T s0[R], b0[R], s1[R], b1[R];
-                _Pragma("clang loop unroll(full)")
-                for (uint r = 0; r < R; ++r) {
-                  const uint p0 = (first + r) * 128u + lane * 2u;
-                  const uint g0 = (first + r) * 4u + (lane >> 4);
-                  w0[r] = uint2(*(const device packed_uint2*)(w + p0));
-                  s0[r] = scales[g0];
-                  b0[r] = biases[g0];
-                  w1[r] = uint2(*(const device packed_uint2*)(w + p0 + 64u));
-                  s1[r] = scales[g0 + 2u];
-                  b1[r] = biases[g0 + 2u];
-                }
-                float xv0[8], xv1[8];
-                const float sum0 = tail_load_vector<T, 8, 8>(x + lane * 8u, xv0);
-                const float sum1 = tail_load_vector<T, 8, 8>(x + 256u + lane * 8u, xv1);
-                _Pragma("clang loop unroll(full)")
-                for (uint r = 0; r < R; ++r) {
-                  acc[r] += tail_qdot8(w0[r], xv0, float(s0[r]), float(b0[r]), sum0);
-                  acc[r] += tail_qdot8(w1[r], xv1, float(s1[r]), float(b1[r]), sum1);
+                #pragma clang loop unroll(disable)
+                for (uint col = 0; col < 512u; col += 256u) {
+                  uint2 words[R];
+                  T s[R], b[R];
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < uint(R); ++r) {
+                    const uint p = (first + r) * 128u + (col >> 2) + lane * 2u;
+                    const uint g = (first + r) * 4u + ((col + lane * 8u) >> 7);
+                    words[r] = uint2(*(const device packed_uint2*)(w + p));
+                    s[r] = scales[g];
+                    b[r] = biases[g];
+                  }
+                  float xv[8];
+                  const float sum = tail_load8<T>(x + col + lane * 8u, xv);
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < uint(R); ++r) {
+                    acc[r] += tail_qdot8(words[r], xv, float(s[r]), float(b[r]), sum);
+                  }
                 }
               } else {
-                #pragma unroll
-                for (uint col = 0; col < 512; col += 32 * VPT) {
-                  uint2 words[R];
-                  float s[R], b[R];
-                  #pragma unroll
-                  for (uint r = 0; r < R; ++r) {
-                    const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
-                    const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
-                    words[r] = uint2(*(const device packed_uint2*)(w + p));
-                    s[r] = float(scales[g]);
-                    b[r] = float(biases[g]);
-                  }
-                  float xv[VPT];
-                  const float sum = tail_load_vector<T, VPT, BITS>(
-                      x + col + lane * VPT, xv);
-                  #pragma unroll
-                  for (uint r = 0; r < R; ++r) {
+                uint2 words[R];
+                T s[R], b[R];
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0; r < uint(R); ++r) {
+                  const uint p = (first + r) * 64u + lane * 2u;
+                  const uint g = (first + r) * 8u + (lane >> 2);
+                  words[r] = uint2(*(const device packed_uint2*)(w + p));
+                  s[r] = scales[g];
+                  b[r] = biases[g];
+                }
+                const device packed_ushort4* xa = (const device packed_ushort4*)(x + lane * 16u);
+                float sum = 0.0f;
+                float accum[R] = {};
+                #pragma clang loop unroll(disable)
+                for (int j = 0; j < 4; ++j) {
+                  const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+                  const T s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
+                  sum += float(s4);
+                  const float x0 = float(vx[0]);
+                  const float x1 = float(vx[1]) / 16.0f;
+                  const float x2 = float(vx[2]) / 256.0f;
+                  const float x3 = float(vx[3]) / 4096.0f;
+                  const uint sh = uint(j & 1) * 16u;
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < uint(R); ++r) {
+                    const uint wj = ((j < 2) ? words[r].x : words[r].y) >> sh;
             #if QWEN4_MAGIC_DECODE
-                    acc[r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+                    accum[r] += (x0 * qwen4_magic_u(wj & 0x000fu)
+                               + x1 * qwen4_magic_u(wj & 0x00f0u)
+                               + x2 * qwen4_magic_u(wj & 0x0f00u)
+                               + x3 * qwen4_magic_u(wj & 0xf000u));
             #else
-                    acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
-                        (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+                    accum[r] += (x0 * (wj & 0x000fu)
+                               + x1 * (wj & 0x00f0u)
+                               + x2 * (wj & 0x0f00u)
+                               + x3 * (wj & 0xf000u));
             #endif
                   }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0; r < uint(R); ++r) {
+                  acc[r] = float(s[r]) * accum[r] + sum * float(b[r]);
                 }
               }
               return T(qwen4_lane_sum<R>(acc, lane));

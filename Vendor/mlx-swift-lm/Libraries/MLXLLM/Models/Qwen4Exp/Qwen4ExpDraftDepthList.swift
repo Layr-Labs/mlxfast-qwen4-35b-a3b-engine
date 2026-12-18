@@ -13,12 +13,17 @@ enum Qwen4ExpDraftDepthList {
         ProcessInfo.processInfo.environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_LIST_ROWS=a,b,c`: leading 4-bit rows a draft list
-    /// scores at drafts 1, 2 and 3 (multiples of 1,024). Default
-    /// 49152 at every depth; a longer first list gained on our texts and lost on
-    /// the judge.
+    /// `DARKBLOOM_QWEN4_DRAFT_DEPTH_LIST=a,b,c` (or `DARKBLOOM_QWEN4_MTP_LIST_ROWS`):
+    /// leading 4-bit rows a draft list scores at drafts 1, 2 and 3 (multiples of
+    /// 1,024). Default tapers `[49_152, 24_576, 16_384]` (+ up to 64 recent/prompt
+    /// tail rows); `0/off/false/no` restores uniform `[49_152, 49_152, 49_152]`.
     nonisolated(unsafe) static var rows: [Int] = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 49_152] }
+        guard
+            let raw = env("DARKBLOOM_QWEN4_DRAFT_DEPTH_LIST") ?? env("DARKBLOOM_QWEN4_MTP_LIST_ROWS")
+        else { return [49_152, 24_576, 16_384] }
+        if ["0", "off", "false", "no"].contains(raw.lowercased()) {
+            return [49_152, 49_152, 49_152]
+        }
         let values = raw.split(separator: ",").compactMap { Int($0) }
         return values.count == 3 && values.allSatisfy({ $0 >= 1024 && $0 % 1024 == 0 }) ? values : []
     }()

@@ -102,6 +102,16 @@ struct CBv2MTPGraphBuild {
 
 extension EngineLoopV2 {
 
+    /// `DARKBLOOM_QWEN4_MTP_DEFER_STEP2_EVAL=0/off/false/no`: submit chained
+    /// draft steps before checking `narrowedDraftDepth` (the prior order).
+    /// Default on: build step 2/3 lazily while prior GPU work runs, wait for
+    /// the gate decision, and skip `asyncEval` if the step is trimmed.
+    static let mtpDeferStepEval: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DEFER_STEP2_EVAL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Record only the assignments the scheduler demoted. Known capacity
     /// reasons retain their provenance; an unclassified width mismatch means
     /// the reservation changed after MTP planning and is one step-level race.
@@ -1016,6 +1026,18 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
+                let deferSubmit = Self.mtpDeferStepEval && batch == 1 && draftIndex >= 1
+                var narrowedDepth: Int?
+                if deferSubmit {
+                    narrowedDepth = stateful.narrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth)
+                    if let narrowed = narrowedDepth, narrowed < draftIndex + 1 {
+                        let trimCount = draftIndex - max(narrowed, 1)
+                        if trimCount > 0 { draftSteps.removeLast(trimCount) }
+                        break
+                    }
+                }
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -1031,7 +1053,11 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                if deferSubmit {
+                    if let narrowed = narrowedDepth, narrowed <= draftIndex + 1 {
+                        break
+                    }
+                } else if batch == 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),

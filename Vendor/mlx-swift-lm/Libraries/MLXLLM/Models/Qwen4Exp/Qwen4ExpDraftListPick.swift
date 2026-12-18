@@ -16,7 +16,7 @@ enum Qwen4ExpDraftListPick {
     static let wideEnabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
         "DARKBLOOM_QWEN4_MTP_LIST_PICK_WIDE")
 
-    private static let supportedWidePrefixes: Set<Int> = [49_152, 65_536, 98_304]
+    private static let supportedWidePrefixes: Set<Int> = [16_384, 24_576, 49_152, 65_536, 98_304]
     private nonisolated(unsafe) static let empty = MLXArray([Int32](repeating: 0, count: 129))
 
     static func apply(
@@ -57,8 +57,9 @@ enum Qwen4ExpDraftListPick {
         init(prefixRows: Int, confidence: Bool) {
             requiresConfidence = confidence
             // Gate: exactly the 32 SIMD groups of MLX's 1024-thread LSE.
-            // Pick only: spread the same elements over more groups.
-            let parts = confidence ? 32 : 128
+            // Pick only: spread the same elements over more groups, keeping
+            // `4 * 32 * parts` an exact divisor of `prefixRows`.
+            let parts = confidence ? 32 : (prefixRows % 16_384 == 0 ? 128 : 64)
             partial = partialKernel.prepare(
                 template: [("PARTS", parts), ("GATE", confidence), ("PREFIX", prefixRows)],
                 grid: (32 * parts, 1, 1), threadGroup: (32, 1, 1),
@@ -114,7 +115,10 @@ enum Qwen4ExpDraftListPick {
     private static func checkPlans() throws -> Bool {
         let configs: [(prefixRows: Int, tailCounts: [Int])] =
             wideEnabled
-            ? [(49_152, [0, 1, 11, 64]), (65_536, [0, 1, 11, 64, 65, 128])]
+            ? [
+                (16_384, [0, 1, 11, 64]), (24_576, [0, 1, 11, 64]),
+                (49_152, [0, 1, 11, 64]), (65_536, [0, 1, 11, 64, 65, 128]),
+            ]
             : [(49_152, [0, 1, 11, 64])]
         for config in configs {
             let prefixRows = config.prefixRows
