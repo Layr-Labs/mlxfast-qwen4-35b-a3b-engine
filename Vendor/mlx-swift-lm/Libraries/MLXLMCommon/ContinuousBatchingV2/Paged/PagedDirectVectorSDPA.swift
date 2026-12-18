@@ -354,7 +354,7 @@ enum PagedDirectVectorSDPA {
         writeSlotsB: [Int32],
         frontier: Int,
         scale: Float
-    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray)? {
+    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray)? {
         guard pair8Active(queries.dtype),
             Device.defaultDevice().deviceType == .gpu,
             group.key.quantization == nil,
@@ -402,11 +402,11 @@ enum PagedDirectVectorSDPA {
                 queries, keys, values, gate, segment.storage,
                 plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
             ])
-        }), outputs.count == 4 else { return nil }
+        }), outputs.count == 5 else { return nil }
 
         group.writeFence = outputs[1]
         record(width: 8)
-        return (outputs[0], outputs[2], outputs[3])
+        return (outputs[0], outputs[2], outputs[3], outputs[4])
     }
 
     private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
@@ -420,8 +420,10 @@ enum PagedDirectVectorSDPA {
                 ],
                 grid: (1024 * 8, 4, 1),
                 threadGroup: (1024, 1, 1),
-                outputShapes: [[1, 8, 16 * headDim], [1], [1], [1]],
-                outputDTypes: [dtype, .int32, .int32, .int32])
+                outputShapes: [
+                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
+                ],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
         }
     }
 
@@ -923,7 +925,7 @@ enum PagedDirectVectorSDPA {
             "table", "offsets", "meta", "vbase",
             "previous", "scale",
         ],
-        outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b"],
+        outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
         source: pair8KernelSource,
         header: fastHeader)
 
@@ -1059,12 +1061,28 @@ enum PagedDirectVectorSDPA {
               }
           }
           const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+          float my_y = 0.0f;
           if (simd_lid < 8u) {
-            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
             const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
             const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3;
             PagedDirectSigmoid sig;
-            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(gate[gb]);
+            const T y_val = static_cast<T>(val) * sig(gate[gb]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
           }
         }
         """
@@ -1961,9 +1979,19 @@ enum PagedDirectVectorSDPA {
         let cand = pair8Launch(dtype: dtype)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
-        guard cand.count == 4 else { return false }
+        guard cand.count == 5 else { return false }
         let refOut = concatenated([refA[0], refB[0]], axis: 1)
-        eval(refOut, refA[1], refA[2], refB[1], refB[2], cand[0], cand[1], cand[2], cand[3])
+        let refFloat = refOut.asType(.float32)
+        eval(refOut, refFloat, refA[1], refA[2], refB[1], refB[2], cand[0], cand[1], cand[2], cand[3], cand[4])
+        let refVals = refFloat.asArray(Float.self)
+        let gotSums = cand[4].asArray(Float.self)
+        guard refVals.count == gotSums.count * 8 else { return false }
+        for idx in 0 ..< gotSums.count {
+            var s: Float = 0.0
+            let base = idx * 8
+            for j in 0 ..< 8 { s += refVals[base + j] }
+            if s.bitPattern != gotSums[idx].bitPattern { return false }
+        }
         func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
         return bits(refOut) == bits(cand[0])
             && refA[2].asArray(Int32.self) == cand[2].asArray(Int32.self)

@@ -163,6 +163,43 @@ enum Qwen4ExpKernelChoice {
         // about 2 % slower.
         "8-bit pair K=2048 N=12352 four rows": false,
         "8-bit pair K=4096 N=2048 four rows": false,
+        // M1MAX 12-18: labels added after this table's last calibration; values from a 120-trial calibration
+        // of tip 382fae72 on an M5 Max (it agrees with all 106 entries above that it also timed).
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "draft Q4 fused tail=false confidence=false vs stock": false,
+        "draft Q4 fused tail=false confidence=true vs stock": false,
+        "draft Q4 fused tail=true confidence=false vs custom": false,
+        "draft Q4 fused tail=true confidence=true vs custom": false,
+        "draft Q4 staged tail=false confidence=false vs stock": false,
+        "draft Q4 staged tail=false confidence=true vs stock": false,
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
+        "expert front folded-lanes-prep-x vs folded-lanes rows=2": true,
+        "expert front folded-lanes-prep-x vs folded-lanes rows=3": false,
+        "expert front folded-lanes-prep-x vs folded-lanes rows=4": false,
+        "expert front folded-lanes-sums vs folded-lanes rows=2": false,
+        "expert front folded-lanes-sums vs folded-lanes rows=3": false,
+        "expert front folded-lanes-sums vs folded-lanes rows=4": false,
+        "expert front one-group r4 vs r2 rows=2": false,
+        "expert front one-group r4 vs r2 rows=3": false,
+        "expert front one-group r4 vs r2 rows=4": false,
+        "index query norm+rope 0-tg fast vs baseline": true,
+        "pair attention 8x3x2 vs 8x2x2": false,
+        "pair dedup front vs fused front": false,
+        "pfmoe router sg vs 64t rows=512": true,
+        "plane head pair8 nax vs 2x4": true,
+        "plane head v3 fp16 rows=3": true,
+        "plane head v3 fp16 rows=4": true,
+        "prompt tail 1-row head (coalesced)": true,
+        "qsa narrow selector dk=32 m=1": false,
+        "qsa narrow selector dk=32 m=4": false,
+        "qsa narrow selector dk=64 m=1": false,
+        "qsa narrow selector dk=64 m=4": false,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        "qsa pair qk 8-row": false,   // end-to-end the 8-row pair launch is slower on this tree although its isolated ratio sits at the 0.98 cutoff
     ]
 
     static func preferAlternative(
