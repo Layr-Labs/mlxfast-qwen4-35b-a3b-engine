@@ -4199,13 +4199,9 @@ public enum Qwen4ExpPrefoldInvocation {
 }
 
 // Fused flat-contiguous MTP QSA (`Q/K RMSNorm+RoPE+KV write+sdpa_vector+Sigmoid`) for L=1..4 below budget 2048.
-// Switch: `DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA=0|race|force`.
 private enum Qwen4ExpMTPFullSeqSDPA {
   private enum Mode { case off, race, force }
-  private static let mode: Mode = {
-    let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    return ["0", "false", "off", "no"].contains(r) ? .off : (r == "force" ? .force : .race)
-  }()
+  private static let mode: Mode = .race
   private struct Key: Hashable { let wt: DType; let outL: Int; let sel: Bool }
   private static let lock = NSLock()
   nonisolated(unsafe) private static var active = false
