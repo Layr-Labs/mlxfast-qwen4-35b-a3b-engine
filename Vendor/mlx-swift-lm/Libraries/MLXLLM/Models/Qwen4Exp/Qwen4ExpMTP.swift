@@ -1224,7 +1224,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             environment: Self.cohortMaximumRowsEnvironment)
     }
     static let defaultCohortMaximumRows = 5
-    static let moeDefaultCohortMaximumRows = 4
+    static let moeDefaultCohortMaximumRows = 5
     static let cohortMaximumRowsKey = "DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS"
     static let cohortMaximumRowsEnvironment: [String: String] =
         ProcessInfo.processInfo.environment[cohortMaximumRowsKey].map { [cohortMaximumRowsKey: $0] }
@@ -1261,11 +1261,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             [cohortMaximumDepthKey: $0]
         } ?? [:]
     static func cohortMaximumDepth(decodeRows: Int, environment: [String: String]) -> Int? {
-        guard decodeRows >= cohortDepthMinimumRows,
-            let raw = environment[cohortMaximumDepthKey]?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-            let value = Int(raw), value > 0
-        else { return nil }
+        guard decodeRows >= cohortDepthMinimumRows else { return nil }
+        guard let raw = environment[cohortMaximumDepthKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return 1 }
+        guard let value = Int(raw), value > 0 else { return nil }
         return value
     }
 
