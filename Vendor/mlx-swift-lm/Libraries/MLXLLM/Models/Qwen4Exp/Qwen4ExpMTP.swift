@@ -3946,16 +3946,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// In a round that starts from the fold ahead, after the second draft
     /// step was submitted, the first proposal's probability under its scored
     /// rows (computed behind the previous verification) picks the window:
-    /// below 0.6 one draft (the second proposal and its head row are
-    /// dropped), else two: a head round never builds a third draft (`hi` is
-    /// infinite). Copied rounds (no gate) keep their planned depth.
+    /// below 0.8 one draft (the second proposal and its head row are
+    /// dropped), below 0.9 two, else the planned depth (at most three).
+    /// Two-draft head rounds in [0.6, 0.8) kept both drafts too rarely to pay
+    /// for themselves. Copied rounds (no gate) keep their planned depth.
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=lo:hi` overrides the thresholds.
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, .infinity)
+        if let raw, let colon = raw.firstIndex(of: ":"),
+            let lo = Float(raw[..<colon]), let hi = Float(raw[raw.index(after: colon)...])
+        {
+            return (lo, hi)
+        }
+        return (0.8, 0.9)
     }()
 
     /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head
