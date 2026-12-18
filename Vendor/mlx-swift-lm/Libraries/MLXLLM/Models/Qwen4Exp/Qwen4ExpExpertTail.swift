@@ -36,6 +36,11 @@ struct Qwen4ExpExpertTail {
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
         && Qwen4ExpAffineQMV.tailParallelEnabled
 
+    /// Vectorized `packed_ushort4` activation loads, `half4` 8-bit shared decode
+    /// and hoisted 2-block shared-expert loads in `tail_down_lane`. Bit-checked
+    /// against `tryMoETail` at load. Kill: `DARKBLOOM_QWEN4_TAIL_VEC=0`.
+    private static let tailVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_VEC")
+
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PICK"] else { return nil }
@@ -603,69 +608,184 @@ struct Qwen4ExpExpertTail {
         }
         """
 
-    private static let downLaneHeader = Qwen4ExpMagicDecode.define + """
-        static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
+    static let tailVecHelpers = """
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need scalar alignment");
 
-        #if QWEN4_MAGIC_DECODE
-        // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
-        // the byte form built them), masks, products and sums; the decode is exact
-        // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
-        inline float tail_qdot4(
+        template <typename T, int VPT, int BITS>
+        inline float tail_load_vector(const device T* x, thread float* xt) {
+          float sum = 0.0f;
+          const device packed_ushort4* xa = (const device packed_ushort4*)x;
+          if constexpr (BITS == 4) {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < VPT / 4; ++j) {
+              const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+              const T s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
+              sum += float(s4);
+              xt[4 * j] = float(vx[0]);
+              xt[4 * j + 1] = float(vx[1]) / 16.0f;
+              xt[4 * j + 2] = float(vx[2]) / 256.0f;
+              xt[4 * j + 3] = float(vx[3]) / 4096.0f;
+            }
+          } else {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < VPT / 4; ++j) {
+              const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+              sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
+              xt[4 * j] = vx[0];
+              xt[4 * j + 1] = vx[1];
+              xt[4 * j + 2] = vx[2];
+              xt[4 * j + 3] = vx[3];
+            }
+          }
+          return sum;
+        }
+
+        inline float tail_qdot8(
             const thread uint2& packed, const thread float* xt, float scale, float bias,
             float sum) {
-          const ushort4 ws = as_type<ushort4>(packed);
+          const half4 lo = half4(as_type<uchar4>(packed.x));
+          const half4 hi = half4(as_type<uchar4>(packed.y));
           float accum = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            accum +=
-                (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
-                 + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
-                 + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
-                 + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
-          }
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[i] * float(lo[i]);
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[4 + i] * float(hi[i]);
           return scale * accum + sum * bias;
         }
-        #endif
 
-        template <typename T, int BITS, int R>
-        inline T tail_down_lane(
-            const device T* x, const device uint* w, const device T* scales,
-            const device T* biases, uint first, uint lane) {
-          constexpr int VPT = 64 / BITS;
-          constexpr int GS = BITS == 4 ? 64 : 128;
-          float acc[R] = {};
-          #pragma unroll
-          for (uint col = 0; col < 512; col += 32 * VPT) {
-            uint2 words[R];
-            float s[R], b[R];
-            #pragma unroll
-            for (uint r = 0; r < R; ++r) {
-              const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
-              const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
-              words[r] = uint2(*(const device packed_uint2*)(w + p));
-              s[r] = float(scales[g]);
-              b[r] = float(biases[g]);
-            }
-            float xv[VPT];
-            const float sum = dedup_qmv_load_vector<T, VPT, BITS>(
-                x + col + lane * VPT, xv);
-            #pragma unroll
-            for (uint r = 0; r < R; ++r) {
-        #if QWEN4_MAGIC_DECODE
-              if constexpr (BITS == 4) {
-                acc[r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
-              } else {
-                acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
-                    (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
-              }
-        #else
-              acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
-                  (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
-        #endif
-            }
-          }
-          return T(qwen4_lane_sum<R>(acc, lane));
-        }
         """
+
+    private static let downLaneHeader: String = {
+        let base = Qwen4ExpMagicDecode.define + """
+            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                          "packed loads need scalar alignment");
+
+            #if QWEN4_MAGIC_DECODE
+            // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
+            // the byte form built them), masks, products and sums; the decode is exact
+            // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
+            inline float tail_qdot4(
+                const thread uint2& packed, const thread float* xt, float scale, float bias,
+                float sum) {
+              const ushort4 ws = as_type<ushort4>(packed);
+              float accum = 0.0f;
+              for (int i = 0; i < 4; ++i) {
+                accum +=
+                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+              }
+              return scale * accum + sum * bias;
+            }
+            #endif
+
+            """
+        guard tailVecEnabled else {
+            return base + """
+                template <typename T, int BITS, int R>
+                inline T tail_down_lane(
+                    const device T* x, const device uint* w, const device T* scales,
+                    const device T* biases, uint first, uint lane) {
+                  constexpr int VPT = 64 / BITS;
+                  constexpr int GS = BITS == 4 ? 64 : 128;
+                  float acc[R] = {};
+                  #pragma unroll
+                  for (uint col = 0; col < 512; col += 32 * VPT) {
+                    uint2 words[R];
+                    float s[R], b[R];
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) {
+                      const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
+                      const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
+                      words[r] = uint2(*(const device packed_uint2*)(w + p));
+                      s[r] = float(scales[g]);
+                      b[r] = float(biases[g]);
+                    }
+                    float xv[VPT];
+                    const float sum = dedup_qmv_load_vector<T, VPT, BITS>(
+                        x + col + lane * VPT, xv);
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) {
+                #if QWEN4_MAGIC_DECODE
+                      if constexpr (BITS == 4) {
+                        acc[r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+                      } else {
+                        acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                            (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+                      }
+                #else
+                      acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                          (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+                #endif
+                    }
+                  }
+                  return T(qwen4_lane_sum<R>(acc, lane));
+                }
+                """
+        }
+        return base + tailVecHelpers + """
+            template <typename T, int BITS, int R>
+            inline T tail_down_lane(
+                const device T* x, const device uint* w, const device T* scales,
+                const device T* biases, uint first, uint lane) {
+              constexpr int VPT = 64 / BITS;
+              constexpr int GS = BITS == 4 ? 64 : 128;
+              float acc[R] = {};
+              if constexpr (BITS == 8) {
+                uint2 w0[R], w1[R];
+                T s0[R], b0[R], s1[R], b1[R];
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0; r < R; ++r) {
+                  const uint p0 = (first + r) * 128u + lane * 2u;
+                  const uint g0 = (first + r) * 4u + (lane >> 4);
+                  w0[r] = uint2(*(const device packed_uint2*)(w + p0));
+                  s0[r] = scales[g0];
+                  b0[r] = biases[g0];
+                  w1[r] = uint2(*(const device packed_uint2*)(w + p0 + 64u));
+                  s1[r] = scales[g0 + 2u];
+                  b1[r] = biases[g0 + 2u];
+                }
+                float xv0[8], xv1[8];
+                const float sum0 = tail_load_vector<T, 8, 8>(x + lane * 8u, xv0);
+                const float sum1 = tail_load_vector<T, 8, 8>(x + 256u + lane * 8u, xv1);
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0; r < R; ++r) {
+                  acc[r] += tail_qdot8(w0[r], xv0, float(s0[r]), float(b0[r]), sum0);
+                  acc[r] += tail_qdot8(w1[r], xv1, float(s1[r]), float(b1[r]), sum1);
+                }
+              } else {
+                #pragma unroll
+                for (uint col = 0; col < 512; col += 32 * VPT) {
+                  uint2 words[R];
+                  float s[R], b[R];
+                  #pragma unroll
+                  for (uint r = 0; r < R; ++r) {
+                    const uint p = (first + r) * (512 * BITS / 32) + col * BITS / 32 + lane * 2;
+                    const uint g = (first + r) * (512 / GS) + (col + lane * VPT) / GS;
+                    words[r] = uint2(*(const device packed_uint2*)(w + p));
+                    s[r] = float(scales[g]);
+                    b[r] = float(biases[g]);
+                  }
+                  float xv[VPT];
+                  const float sum = tail_load_vector<T, VPT, BITS>(
+                      x + col + lane * VPT, xv);
+                  #pragma unroll
+                  for (uint r = 0; r < R; ++r) {
+            #if QWEN4_MAGIC_DECODE
+                    acc[r] += tail_qdot4(words[r], xv, s[r], b[r], sum);
+            #else
+                    acc[r] += dedup_qmv_qdot_bytes<VPT, BITS>(
+                        (const thread uint8_t*)&words[r], xv, s[r], b[r], sum);
+            #endif
+                  }
+                }
+              }
+              return T(qwen4_lane_sum<R>(acc, lane));
+            }
+            """
+    }()
 
     private static let parallelLaneSource = """
         const uint t = threadgroup_position_in_grid.y;

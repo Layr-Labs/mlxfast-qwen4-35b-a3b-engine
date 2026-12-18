@@ -89,6 +89,12 @@ extension Qwen4ExpExpertFront {
     /// `DARKBLOOM_QWEN4_EXPERT_FRONT_ONE_GROUP=0`.
     static let oneGroup = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_EXPERT_FRONT_ONE_GROUP")
 
+    /// Reads-first vectorized `packed_uint2` weight loads, `packed_ushort4`
+    /// activation loads and `half4` 8-bit decode in `pair_rows` (both single-
+    /// and paired-window one-group fronts). Bit-checked against the stock
+    /// folded front at load. Kill: `DARKBLOOM_QWEN4_FRONT_VEC=0`.
+    static let frontVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC")
+
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
@@ -770,33 +776,172 @@ extension Qwen4ExpExpertFront {
         }
         """
 
-    // `stock_qmv_fast_rows` for RR gate rows and RR up rows over one input.
-    private static let pairHeader = """
-        template <typename T, int BITS, int GS, int PPT, int K, int RR>
-        inline void pair_rows(const device T* x_row, const device uint32_t* wg, const device T* sg_, const device T* bg_,
-            const device uint32_t* wu, const device T* su_, const device T* bu_, int out_row, uint lane,
-            thread float* gate, thread float* up) {
-          constexpr int PF = qmv_pack_factor<BITS>();
-          constexpr int BP = qmv_bytes_per_pack<BITS>();
-          constexpr int VPT = PF * PPT;
-          constexpr int BLOCK = VPT * 32;
-          constexpr int STEP = GS / VPT;
-          constexpr int WB = K * BP / PF, WG = K / GS;
-          const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
-          const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
-          const int gi = out_row * WG + int(lane) / STEP;
-          const device T* xp = x_row + int(lane) * VPT;
-          for (int k = 0; k < K; k += BLOCK) {
-            float xv[VPT];
-            const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < RR; ++r) {
-              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
-              gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
-              up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+    // With `frontVecEnabled`: vectorized `packed_ushort4` activation loads,
+    // reads-first `packed_uint2` weight loads across all RR gate+up rows, and
+    // `half4` 8-bit decode. Bit-exact with the scalar path.
+    static let pairHeader: String = {
+        let helpers = """
+            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                          "packed loads need scalar alignment");
+
+            template <typename T>
+            inline float pair_load_vector4(const device T* x, thread float* xt) {
+              float sum = 0.0f;
+              const device packed_ushort4* xa = (const device packed_ushort4*)x;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+                sum += vx[0] + vx[1] + vx[2] + vx[3];
+                xt[4 * j] = vx[0];
+                xt[4 * j + 1] = vx[1] / 16.0f;
+                xt[4 * j + 2] = vx[2] / 256.0f;
+                xt[4 * j + 3] = vx[3] / 4096.0f;
+              }
+              return sum;
             }
-          }
-        }
+
+            template <typename T>
+            inline float pair_load_vector8(const device T* x, thread float* xt) {
+              float sum = 0.0f;
+              const device packed_ushort4* xa = (const device packed_ushort4*)x;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 2; ++j) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+                sum += vx[0];
+                sum += vx[1];
+                sum += vx[2];
+                sum += vx[3];
+                xt[4 * j] = vx[0];
+                xt[4 * j + 1] = vx[1];
+                xt[4 * j + 2] = vx[2];
+                xt[4 * j + 3] = vx[3];
+              }
+              return sum;
+            }
+
+            inline float pair_qdot4(
+                uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+              const ushort4 ws = as_type<ushort4>(pw);
+              float accum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 4; ++i) {
+            #if QWEN4_MAGIC_DECODE
+                accum +=
+                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+            #else
+                accum +=
+                    (xt[4 * i] * (ws[i] & 0x000f)
+                     + xt[4 * i + 1] * (ws[i] & 0x00f0)
+                     + xt[4 * i + 2] * (ws[i] & 0x0f00)
+                     + xt[4 * i + 3] * (ws[i] & 0xf000));
+            #endif
+              }
+              return scale * accum + sum * bias;
+            }
+
+            inline float pair_qdot8(
+                uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+              const half4 lo = half4(as_type<uchar4>(pw.x));
+              const half4 hi = half4(as_type<uchar4>(pw.y));
+              float accum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) accum += xt[j] * float(lo[j]);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) accum += xt[4 + j] * float(hi[j]);
+              return scale * accum + sum * bias;
+            }
+
+            """
+        let vecPairRows = """
+            template <typename T, int BITS, int GS, int PPT, int K, int RR>
+            inline void pair_rows(const device T* x_row, const device uint32_t* wg, const device T* sg_, const device T* bg_,
+                const device uint32_t* wu, const device T* su_, const device T* bu_, int out_row, uint lane,
+                thread float* gate, thread float* up) {
+              constexpr int PF = qmv_pack_factor<BITS>();
+              constexpr int BP = qmv_bytes_per_pack<BITS>();
+              constexpr int VPT = PF * PPT;
+              constexpr int BLOCK = VPT * 32;
+              constexpr int STEP = GS / VPT;
+              constexpr int WB = K * BP / PF, WG = K / GS;
+              const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+              const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+              const int gi = out_row * WG + int(lane) / STEP;
+              const device T* xp = x_row + int(lane) * VPT;
+              if constexpr (PPT == 2 && (BITS == 4 || BITS == 8)) {
+                for (int k = 0; k < K; k += BLOCK) {
+                  uint2 gw[RR], uw[RR];
+                  T gs_r[RR], gb_r[RR], us_r[RR], ub_r[RR];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < RR; ++r) {
+                    const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+                    gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+                    uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+                    gs_r[r] = sg_[q]; gb_r[r] = bg_[q];
+                    us_r[r] = su_[q]; ub_r[r] = bu_[q];
+                  }
+                  float xv[VPT];
+                  float sum;
+                  if constexpr (BITS == 4) {
+                    sum = pair_load_vector4<T>(xp + k, xv);
+                  } else {
+                    sum = pair_load_vector8<T>(xp + k, xv);
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < RR; ++r) {
+                    if constexpr (BITS == 4) {
+                      gate[r] += pair_qdot4(gw[r], xv, float(gs_r[r]), float(gb_r[r]), sum);
+                      up[r] += pair_qdot4(uw[r], xv, float(us_r[r]), float(ub_r[r]), sum);
+                    } else {
+                      gate[r] += pair_qdot8(gw[r], xv, float(gs_r[r]), float(gb_r[r]), sum);
+                      up[r] += pair_qdot8(uw[r], xv, float(us_r[r]), float(ub_r[r]), sum);
+                    }
+                  }
+                }
+                return;
+              }
+              for (int k = 0; k < K; k += BLOCK) {
+                float xv[VPT];
+                const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RR; ++r) {
+                  const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+                  gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
+                  up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+                }
+              }
+            }
+            """
+        let stockPairRows = """
+            template <typename T, int BITS, int GS, int PPT, int K, int RR>
+            inline void pair_rows(const device T* x_row, const device uint32_t* wg, const device T* sg_, const device T* bg_,
+                const device uint32_t* wu, const device T* su_, const device T* bu_, int out_row, uint lane,
+                thread float* gate, thread float* up) {
+              constexpr int PF = qmv_pack_factor<BITS>();
+              constexpr int BP = qmv_bytes_per_pack<BITS>();
+              constexpr int VPT = PF * PPT;
+              constexpr int BLOCK = VPT * 32;
+              constexpr int STEP = GS / VPT;
+              constexpr int WB = K * BP / PF, WG = K / GS;
+              const device uint8_t* g8 = (const device uint8_t*)wg + out_row * WB + int(lane) * PPT * BP;
+              const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
+              const int gi = out_row * WG + int(lane) / STEP;
+              const device T* xp = x_row + int(lane) * VPT;
+              for (int k = 0; k < K; k += BLOCK) {
+                float xv[VPT];
+                const float sum = stock_load_vector<T, VPT, BITS>(xp + k, xv);
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RR; ++r) {
+                  const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+                  gate[r] += qmv_qdot<VPT, BITS>(g8 + o, xv, float(sg_[q]), float(bg_[q]), sum);
+                  up[r] += qmv_qdot<VPT, BITS>(u8 + o, xv, float(su_[q]), float(bu_[q]), sum);
+                }
+              }
+            }
+            """
+        return helpers + (frontVecEnabled ? vecPairRows : stockPairRows) + """
 
         template <typename T, int BITS, int GS, int PPT, int K, int RR>
         inline void pair_rows_sums(
@@ -865,6 +1010,7 @@ extension Qwen4ExpExpertFront {
         }
 
         """
+    }()
 
     private static let lanesSource = """
         constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64, BITS_R = 4, GS_R = 64;
@@ -1130,7 +1276,7 @@ extension Qwen4ExpExpertFront {
         """
 
     // The row loops of `Qwen4ExpAffineQMV`'s front for 4- and 8-bit banks.
-    private static let lanesHeader = Qwen4ExpMagicDecode.define + """
+    static let lanesHeader = Qwen4ExpMagicDecode.define + """
         using namespace metal;
 
         template <int bits>

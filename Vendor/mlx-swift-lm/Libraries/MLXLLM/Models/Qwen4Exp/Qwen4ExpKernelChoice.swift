@@ -122,6 +122,14 @@ enum Qwen4ExpKernelChoice {
         "expert tail parallelR2 vs split rows=2": true,
         "expert tail parallelR2 vs split rows=3": true,
         "expert tail parallelR2 vs split rows=4": true,
+        // The plane head (V3) against the full 6-bit head: the candidate won all 117 of
+        // 117 M5 Max loads (ratios 0.73 to 0.84, research5/load-choices.md), so no trial
+        // decides it at load. The comparison of winners and flags against the full head
+        // still comes first, and a width that fails it keeps the full head. Drop with
+        // `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS=0`.
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
         "mtp fuse inputs T=1": true,
         "mtp fuse inputs T=4": true,
         "assistant MoE separate vs folded rows=1": true,
@@ -156,6 +164,19 @@ enum Qwen4ExpKernelChoice {
         // them by chance; their median time was above the separate launches'.
         "HC window pair rows=8": false,
         "HC upmix pair rows=8": false,
+        // Load-time choices of prompt GDN XOR tiles, prompt MoE router, index
+        // query, prompt top-k, one-window expert front (rows 2) and staged draft
+        // Q4 tail (from settled cb8b2322, 120 balanced pairs on 40-core M5 Max):
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "pfmoe router sg vs 64t rows=512": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        "expert front folded-lanes-sums vs folded-lanes rows=2": true,
+        "draft Q4 staged tail=true confidence=false vs stock": true,
+        "draft Q4 staged tail=true confidence=true vs stock": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.

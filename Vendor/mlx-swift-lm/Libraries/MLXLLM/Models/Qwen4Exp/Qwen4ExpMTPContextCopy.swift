@@ -137,6 +137,15 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// `realignLongEnabled` only when the realignment rests on at least two
+    /// tokens: the token before the resume point is the one the target put at
+    /// the break (a deletion or skip), or tokens since the break already follow
+    /// the source. A realignment on the head's first draft alone (a substitution,
+    /// an insertion, or a chance match after a copy ends) keeps its `confirm`.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE=0/off`: every tight
+    /// realignment counts as long, as without it. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -260,10 +269,11 @@ final class Qwen4ExpMTPContextCopy {
     /// Note a realigned proposal (`realignedProposal`): `start` the target
     /// position of its first draft, `source` the source position of it,
     /// `drafts` its length, `before` the match that ended at the break,
-    /// `single` whether the break was a one-token edit.
+    /// `single` whether the break was a one-token edit; `evidence` whether
+    /// more than the head's first draft matched the source there.
     private func noteRealigned(
         start: Int, source: Int, drafts: Int, before: Int, single: Bool,
-        prefixEnd: Int, hitEnd: Int, back: Int
+        prefixEnd: Int, hitEnd: Int, back: Int, evidence: Bool
     ) {
         guard Self.resumeEnabled else { return }
         if !Self.generalResumeEnabled {
@@ -305,7 +315,9 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight { confirm = 0 }
+        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
+            confirm = 0
+        }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
     }
     /// Whether a round's proposal must know the head's first draft.
@@ -512,7 +524,8 @@ final class Qwen4ExpMTPContextCopy {
             start: tokens.count, source: bestStart, drafts: last - bestStart,
             before: hit.length,
             single: abs(bestStart - nominal) <= 1 && bestBack == hit.since,
-            prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack)
+            prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack,
+            evidence: bestKey.1 == 0 || bestBack >= 1)
         return tokens[bestStart ..< last].map(Int.init)
     }
 

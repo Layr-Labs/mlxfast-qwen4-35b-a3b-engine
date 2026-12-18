@@ -39,12 +39,17 @@ enum Qwen4ExpPairExperts {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
-        (stream: StreamOrDevice, front: Launch, tail: Launch, packed: Bool, route: Launch?)?
+        (
+            stream: StreamOrDevice, front: Launch, tail: Launch, packed: Bool, route: Launch?,
+            dedup: Qwen4ExpPairDedup8.Plan?
+        )?
 
-    private static func current() -> (front: Launch, tail: Launch, packed: Bool, route: Launch?)? {
+    private static func current() -> (
+        front: Launch, tail: Launch, packed: Bool, route: Launch?, dedup: Qwen4ExpPairDedup8.Plan?
+    )? {
         guard live, let found = lock.withLock({ selected }), found.stream == .default
         else { return nil }
-        return (found.front, found.tail, found.packed, found.route)
+        return (found.front, found.tail, found.packed, found.route, found.dedup)
     }
     static var isServed: Bool { current() != nil }
 
@@ -159,6 +164,63 @@ enum Qwen4ExpPairExperts {
         return out.count == 2 ? (out[0], out[1]) : nil
     }
 
+    private static func runDedup(
+        _ dedup: Qwen4ExpPairDedup8.Plan, stockFront: Launch, stockTail: Launch,
+        _ banks: ExpertBanks, _ first: MLXArray, _ second: MLXArray,
+        _ logits: (MLXArray, MLXArray)
+    ) -> (front: [MLXArray], tail: (MLXArray, MLXArray))? {
+        guard first.shape == [1, 4, 2048], second.shape == [1, 4, 2048],
+            first.dtype == .bfloat16, second.dtype == .bfloat16,
+            logits.0.size == 4 * 256, logits.1.size == 4 * 256,
+            logits.0.dtype == .bfloat16, logits.1.dtype == .bfloat16
+        else { return nil }
+        let l0 = logits.0.reshaped(4, 256)
+        let l1 = logits.1.reshaped(4, 256)
+        let products: [MLXArray]
+        let compactArrays: [MLXArray]?
+        if let dedupFront = dedup.front, let rcLaunch = dedup.routeCompact {
+            let rc = rcLaunch([l0, l1])
+            guard rc.count == 6 else { return nil }
+            var finputs = [first, second]
+            for q in [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp] {
+                finputs += [q.weight, q.scales, q.biases]
+            }
+            finputs += [rc[2], rc[3], rc[4], rc[5]]
+            let fout = dedupFront(finputs)
+            guard fout.count == 3 else { return nil }
+            products = [fout[0], fout[1], fout[2], rc[0], rc[1]]
+            compactArrays = [rc[2], rc[3], rc[4], rc[5]]
+        } else {
+            guard let p = front(stockFront, banks, first, second, logits) else { return nil }
+            products = p
+            compactArrays = nil
+        }
+        if let dedupTail = dedup.tail, let combine = dedup.combine {
+            let comp: [MLXArray]
+            if let existing = compactArrays {
+                comp = existing
+            } else {
+                guard let compLaunch = dedup.compactOnly else { return nil }
+                let c = compLaunch([products[3]])
+                guard c.count == 4 else { return nil }
+                comp = c
+            }
+            let tinputs: [MLXArray] = [
+                products[0], banks.down.weight, banks.down.scales, banks.down.biases,
+                products[2], comp[0], comp[1], comp[2], comp[3],
+                banks.routed.down.weight, banks.routed.down.scales, banks.routed.down.biases,
+                products[4], products[1],
+            ]
+            let tout = dedupTail(tinputs)
+            guard tout.count == 2 else { return nil }
+            let cout = combine([tout[0], tout[1]])
+            guard cout.count == 2 else { return nil }
+            return (products, (cout[0], cout[1]))
+        }
+        guard let t = tail(stockTail, banks, products) else { return nil }
+        return (products, t)
+    }
+
     /// The router (one launch for both windows where checked, else one a
     /// window), then one front and one tail over eight rows. Nil: the block
     /// runs once a window.
@@ -166,7 +228,14 @@ enum Qwen4ExpPairExperts {
         _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray
     ) -> (MLXArray, MLXArray)? {
         guard let found = current(), let banks = ExpertBanks(block),
-            let logits = scores(block.gate, first, second),
+            let logits = scores(block.gate, first, second)
+        else { return nil }
+        if let dedup = found.dedup {
+            return runDedup(
+                dedup, stockFront: found.front, stockTail: found.tail,
+                banks, first, second, logits)?.tail
+        }
+        guard
             let products = front(
                 found.front, banks, first, second, logits, packed: found.packed, route: found.route)
         else { return nil }
@@ -195,7 +264,7 @@ enum Qwen4ExpPairExperts {
         for packed in Qwen4ExpPackedScales.jointEnabled ? [true, false] : [false] {
             guard let pair = attempt({ try expertLaunches(layers.map(\.mlp), packed: packed) })
             else { continue }
-            lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil) }
+            lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
             // Split route (off unless asked for): taken only if bit-equal and faster.
             var splitRoute: Launch?
             if Qwen4ExpExpertFront.pairSplitRouteEnabled,
@@ -206,8 +275,17 @@ enum Qwen4ExpPairExperts {
                         layers.map(\.mlp), pair, split, route, packed: packed) ? true : nil
                 }) == true
             {
-                lock.withLock { selected = (.default, split, pair.tail, packed, route) }
+                lock.withLock { selected = (.default, split, pair.tail, packed, route, nil) }
                 splitRoute = route
+            }
+            // Exact 8-token paired MoE dedup (pinned when bit-exact; zero timing race).
+            var dedupPlan: Qwen4ExpPairDedup8.Plan?
+            if !packed, splitRoute == nil,
+                Qwen4ExpPairDedup8.frontEnabled || Qwen4ExpPairDedup8.tailEnabled,
+                let checked = attempt({ try prepareDedup(layers.map(\.mlp), stock: pair) })
+            {
+                lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, checked) }
+                dedupPlan = checked
             }
             // Decided before the traces below are built: a trace keeps the
             // router it was built with.
@@ -218,8 +296,14 @@ enum Qwen4ExpPairExperts {
                 } : nil
             if wins == true { lock.withLock { routerJoint = true } }
             var same: Bool? = attempt { try replayMatches(layers) ? true : nil }
+            if same != true, dedupPlan != nil {
+                lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
+                for layer in layers { layer.pairedExperts.reset() }
+                dedupPlan = nil
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
             if same != true, splitRoute != nil {
-                lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil) }
+                lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil) }
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
@@ -242,13 +326,108 @@ enum Qwen4ExpPairExperts {
         let ok = lock.withLock { selected != nil }
         let routerOn = ok && lock.withLock { routerJoint }
         let splitOn = ok && lock.withLock { selected?.route.map { _ in true } ?? false }
+        let dedupFrontOn = ok && lock.withLock { selected?.dedup?.front != nil }
+        let dedupTailOn = ok && lock.withLock { selected?.dedup?.tail != nil }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-pair-experts] load-time self-check: "
             + "\(ok ? "bit-exact" : "kept two launches"), \(String(format: "%.0f", ms)) ms\n"
             + "[qwen4-pair-router] \(routerOn ? "on" : "off")\n"
             + "[qwen4-pair-split-route] \(splitOn ? "on" : "off")\n"
+            + "[qwen4-pair-dedup8] front=\(dedupFrontOn ? "on" : "off") tail=\(dedupTailOn ? "on" : "off")\n"
         FileHandle.standardError.write(Data(message.utf8))
+    }
+
+    private static func prepareDedup(
+        _ blocks: [Qwen35SparseMoeBlock], stock: (front: Launch, tail: Launch)
+    ) throws -> Qwen4ExpPairDedup8.Plan? {
+        let wantFront = Qwen4ExpPairDedup8.frontEnabled
+        let wantTail = Qwen4ExpPairDedup8.tailEnabled
+        guard wantFront || wantTail else { return nil }
+        let frontLaunch = wantFront ? Qwen4ExpPairDedup8.dedupFrontLaunch() : nil
+        let tailLaunch = wantTail ? Qwen4ExpPairDedup8.dedupTailLaunch() : nil
+        let candidates: [(Launch?, Launch?)] = {
+            var list = [(Launch?, Launch?)]()
+            if frontLaunch != nil && tailLaunch != nil {
+                list.append((frontLaunch, tailLaunch))
+            }
+            if frontLaunch != nil { list.append((frontLaunch, nil)) }
+            if tailLaunch != nil { list.append((nil, tailLaunch)) }
+            return list
+        }()
+        for (candFront, candTail) in candidates {
+            let plan = Qwen4ExpPairDedup8.Plan(
+                routeCompact: candFront != nil ? Qwen4ExpPairDedup8.routeCompactLaunch() : nil,
+                compactOnly: (candFront == nil && candTail != nil)
+                    ? Qwen4ExpPairDedup8.compactOnlyLaunch() : nil,
+                front: candFront,
+                tail: candTail,
+                combine: candTail != nil ? Qwen4ExpPairDedup8.combineLaunch() : nil)
+            var ok: Bool?
+            do {
+                ok = try withError { error -> Bool? in
+                    let result: Bool? = try { () throws -> Bool? in
+                        for (i, block) in blocks.enumerated() {
+                            guard let banks = ExpertBanks(block) else { return nil }
+                            for (j, factor) in [Float(1), 4, 0.05].enumerated() {
+                                let key = MLXRandom.key(UInt64(0x5041_4D00 + 8 * i + j))
+                                let x = (MLXRandom.normal([1, 8, 2048], key: key) * factor).asType(.bfloat16)
+                                let (a, b) = (half(x, 0), half(x, 1))
+                                guard let la = Qwen4ExpRouterGEMV.apply(block.gate, a),
+                                    let lb = Qwen4ExpRouterGEMV.apply(block.gate, b)
+                                else { return nil }
+                                var routes = [(la, lb)]
+                                if i == 0, j == 0 { routes += syntheticLogits() }
+                                for (ri, logits) in routes.enumerated() {
+                                    guard
+                                        let wantFrontOut = front(stock.front, banks, a, b, logits),
+                                        let wantTailOut = tail(stock.tail, banks, wantFrontOut),
+                                        let got = runDedup(
+                                            plan, stockFront: stock.front, stockTail: stock.tail,
+                                            banks, a, b, logits)
+                                    else {
+                                        FileHandle.standardError.write(
+                                            Data("[qwen4-pair-dedup8] nil output f=\(candFront != nil) t=\(candTail != nil) i=\(i) j=\(j) ri=\(ri)\n".utf8))
+                                        return nil
+                                    }
+                                    if try !Qwen4ExpExpertFront.matches(wantFrontOut, got.front) {
+                                        FileHandle.standardError.write(
+                                            Data("[qwen4-pair-dedup8] front mismatch f=\(candFront != nil) t=\(candTail != nil) i=\(i) j=\(j) ri=\(ri)\n".utf8))
+                                        return nil
+                                    }
+                                    if try !Qwen4ExpExpertFront.matches(
+                                        [wantTailOut.0, wantTailOut.1], [got.tail.0, got.tail.1])
+                                    {
+                                        FileHandle.standardError.write(
+                                            Data("[qwen4-pair-dedup8] tail mismatch f=\(candFront != nil) t=\(candTail != nil) i=\(i) j=\(j) ri=\(ri)\n".utf8))
+                                        return nil
+                                    }
+                                }
+                            }
+                        }
+                        if let df = plan.front, let rc = plan.routeCompact {
+                            guard
+                                try Qwen4ExpPairDedup8.contractionMatches(
+                                    routeCompact: rc, dedupFront: df, stockFront: stock.front)
+                            else {
+                                FileHandle.standardError.write(
+                                    Data("[qwen4-pair-dedup8] contraction mismatch\n".utf8))
+                                return nil
+                            }
+                        }
+                        return true
+                    }()
+                    try error.check()
+                    return result
+                }
+            } catch {
+                FileHandle.standardError.write(
+                    Data("[qwen4-pair-dedup8] error f=\(candFront != nil) t=\(candTail != nil): \(error)\n".utf8))
+                ok = nil
+            }
+            if ok == true { return plan }
+        }
+        return nil
     }
 
     private static func attempt<T>(_ body: () throws -> T?) -> T? {
