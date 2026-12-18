@@ -87,6 +87,18 @@ final class Qwen4ExpMTPModule: Module {
     let hcCount: Int
     /// The draft's token embedding in one launch (`Qwen4ExpEmbedRows`).
     let embedRows = Qwen4ExpEmbedRows()
+    /// Verified at load (`preCheckFinalHCFusion`): fuses `mlp_residual` into
+    /// `hyperConnectionMixer` via `cbv2ForwardDeferred` + `Qwen4ExpHCFused`.
+    private var finalHCResidualFused = false
+
+    private enum FinalHCFuseMode { case off, auto, force }
+    private static let finalHCFuseMode: FinalHCFuseMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_FUSE_FINAL_HC_RESIDUAL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return .off }
+        if raw == "force" { return .force }
+        return .auto
+    }()
 
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFcNormEmbedding: Qwen4ExpRMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFcNormHidden: Qwen4ExpRMSNorm
@@ -140,52 +152,151 @@ final class Qwen4ExpMTPModule: Module {
             .reshaped(hidden.shape)
     }
 
+    func fuseInputs(tokenIds: MLXArray, embedTokens: Embedding, hiddenStates: MLXArray) -> MLXArray {
+        let expectedWidth = hcCount * hiddenSize
+        var hidden = hiddenStates
+        if hidden.ndim == 4 {
+            let prefix = Array(hidden.shape.dropLast(2))
+            hidden = hidden.reshaped(prefix + [expectedWidth])
+        }
+        precondition(
+            hidden.ndim == 3 && hidden.dim(-1) == expectedWidth,
+            "Qwen4 Lightning MTP expects hidden shape [batch, tokens, hc_count * hidden_size]")
+        if let fast = Qwen4ExpMTPFuseInputs.apply(
+            self, tokenIds: tokenIds, embedTokens: embedTokens, hidden: hidden)
+        {
+            return fast
+        }
+        return fuseInputs(
+            tokenEmbeddings: embedRows.apply(embedTokens, tokenIds) ?? embedTokens(tokenIds),
+            hiddenStates: hidden)
+    }
+
     static let selectRowBeforeMoEEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_SELECT_ROW_BEFORE_MOE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    private func fusePendingFinalHC(
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray
+    ) -> (mixed: MLXArray, residual: MLXArray)? {
+        let m = hyperConnectionMixer
+        guard let z = Qwen4ExpFinalHCFused.verifiedInject(for: m),
+            let plan = Qwen4ExpHCFused.plan(
+                hyper: hyper, norm: m.hcNorm, down: m.inputMixWeightDown, injection: z,
+                up: m.inputMixWeightUp, hcCount: m.hcCount, hiddenSize: m.hiddenSize,
+                foldedRows: false, wideSplit: m.wideSplit, actOnce: m.hcActOnce,
+                fold: m.hcFold, foldRPT8: m.hcFoldRPT8),
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: hyper, pending: (branch, injection), norm: m.hcNorm,
+                down: m.inputMixWeightDown, injection: z)
+        else { return nil }
+        return (out.1, out.0)
+    }
+
+    @discardableResult
+    func preCheckFinalHCFusion() -> Bool {
+        finalHCResidualFused = false
+        guard Self.finalHCFuseMode != .off, Device.defaultDevice().deviceType == .gpu,
+            layers.count == 1, let layer = layers.first,
+            Qwen4ExpFinalHCFused.verifiedInject(for: hyperConnectionMixer) != nil
+        else { return false }
+        let width = hcCount * hiddenSize
+        var ok = true
+        for (i, (tokens, scale)) in [(1, Float(0.7)), (2, 2.5), (4, 0.02)].enumerated() where ok {
+            let h = (MLXRandom.normal([1, tokens, width], key: MLXRandom.key(UInt64(0x4D46_4800 + i * 3))) * scale).asType(.bfloat16)
+            let b = (MLXRandom.normal([1, tokens, hiddenSize], key: MLXRandom.key(UInt64(0x4D46_4801 + i * 3))) * scale).asType(.bfloat16)
+            let j = (MLXRandom.normal([1, tokens, hcCount], key: MLXRandom.key(UInt64(0x4D46_4802 + i * 3))) * scale).asType(.bfloat16)
+            let rr = layer.materialize(.pending(branch: b, hyper: h, injection: j))
+            let rm = hyperConnectionMixer.mix(rr)
+            guard let c = fusePendingFinalHC(branch: b, hyper: h, injection: j) else { ok = false; break }
+            eval(rr, rm, c.residual, c.mixed)
+            ok = all(rr.view(dtype: .uint16) .== c.residual.view(dtype: .uint16)).item(Bool.self)
+                && all(rm.view(dtype: .uint16) .== c.mixed.view(dtype: .uint16)).item(Bool.self)
+        }
+        var won = false
+        if ok {
+            if Self.finalHCFuseMode == .force {
+                won = true
+            } else {
+                var hs = [MLXArray](), bs = [MLXArray](), js = [MLXArray]()
+                for i in 0 ..< 3 {
+                    hs.append(MLXRandom.normal([1, 1, width], key: MLXRandom.key(UInt64(0x4D46_4900 + i * 3))).asType(.bfloat16))
+                    bs.append(MLXRandom.normal([1, 1, hiddenSize], key: MLXRandom.key(UInt64(0x4D46_4901 + i * 3))).asType(.bfloat16))
+                    js.append(MLXRandom.normal([1, 1, hcCount], key: MLXRandom.key(UInt64(0x4D46_4902 + i * 3))).asType(.bfloat16))
+                }
+                eval(hs + bs + js)
+                won = (try? Qwen4ExpKernelChoice.preferAlternative("mtp fuse mlp_residual+final_hc T=1", outputs: 2) { alt, i in
+                    if alt, let f = self.fusePendingFinalHC(branch: bs[i], hyper: hs[i], injection: js[i]) { return [f.mixed, f.residual] }
+                    let r = layer.materialize(.pending(branch: bs[i], hyper: hs[i], injection: js[i]))
+                    return [self.hyperConnectionMixer.mix(r), r]
+                }) ?? false
+            }
+            finalHCResidualFused = won
+        }
+        FileHandle.standardError.write(Data("[qwen4-mtp-final-hc] load-time self-check: \(ok ? "ok (active=\(won))" : "mismatched (off)")\n".utf8))
+        return ok
+    }
+
     func forwardResidual(
-        hidden: MLXArray,
-        nextTokenIds: MLXArray,
-        embedTokens: Embedding,
-        cache: [any CBv2AttendingLayerCache],
-        selectOutputRow: MLXArray? = nil,
+        hidden: MLXArray, nextTokenIds: MLXArray, embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache], selectOutputRow: MLXArray? = nil,
         deferCopyQuery: Bool = false
     ) -> MLXArray {
-        // Stage hooks are no-ops unless a draft-step profile sample is active.
         var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            fuseInputs(
-                tokenEmbeddings: embedRows.apply(embedTokens, nextTokenIds)
-                    ?? embedTokens(nextTokenIds),
-                hiddenStates: hidden)
+            fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
-        let canSelectEarly =
-            Self.selectRowBeforeMoEEnabled
-            && selectOutputRow != nil
-            && layers.count == 1
-            && residual.dim(0) == 1
-            && residual.dim(1) > 1
-            && Qwen4ExpStageRepeat.spec == nil
-            && Qwen4ExpDecodeProfile.dumpDirectory == nil
+        let canSelectEarly = Self.selectRowBeforeMoEEnabled && selectOutputRow != nil
+            && layers.count == 1 && residual.dim(0) == 1 && residual.dim(1) > 1
+            && Qwen4ExpStageRepeat.spec == nil && Qwen4ExpDecodeProfile.dumpDirectory == nil
             && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
-                residual,
-                inputIds: nextTokenIds,
-                modelLayerIndex: 0,
-                attentionCache: layerCache,
-                recurrentState: [],
-                positionIds: nil,
+                residual, inputIds: nextTokenIds, modelLayerIndex: 0, attentionCache: layerCache,
+                recurrentState: [], positionIds: nil,
                 selectOutputRow: canSelectEarly ? selectOutputRow : nil,
                 deferCopyQuery: canSelectEarly && deferCopyQuery)
         }
-        if let row = selectOutputRow, !canSelectEarly {
-            residual = take(residual, row, axis: 1)
-        }
+        if let row = selectOutputRow, !canSelectEarly { residual = take(residual, row, axis: 1) }
         return residual
+    }
+
+    func forwardMixedAndResidual(
+        hidden: MLXArray, nextTokenIds: MLXArray, embedTokens: Embedding,
+        cache: [any CBv2AttendingLayerCache], selectOutputRow: MLXArray? = nil,
+        deferCopyQuery: Bool = false
+    ) -> (mixed: MLXArray, residual: MLXArray) {
+        if finalHCResidualFused, layers.count == 1, let layer = layers.first,
+            Qwen4ExpStageRepeat.spec == nil, Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        {
+            precondition(cache.count == 1, "Qwen4 Lightning MTP cache count mismatch")
+            let input = Qwen4ExpDecodeProfile.stage("embed+mask") {
+                fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
+            }
+            let canSelectEarly = Self.selectRowBeforeMoEEnabled && selectOutputRow != nil
+                && input.dim(0) == 1 && input.dim(1) > 1
+            if selectOutputRow == nil || canSelectEarly {
+                let deferred = layer.cbv2ForwardDeferred(
+                    .hidden(input), inputIds: nextTokenIds, modelLayerIndex: 0,
+                    attentionCache: cache[0], recurrentState: [], positionIds: nil,
+                    selectOutputRow: canSelectEarly ? selectOutputRow : nil,
+                    deferCopyQuery: canSelectEarly && deferCopyQuery)
+                if case .pending(let branch, let hyper, let injection) = deferred,
+                    let fused = fusePendingFinalHC(branch: branch, hyper: hyper, injection: injection)
+                {
+                    return fused
+                }
+                let residual = layer.materialize(deferred)
+                return (Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }, residual)
+            }
+        }
+        let residual = forwardResidual(
+            hidden: hidden, nextTokenIds: nextTokenIds, embedTokens: embedTokens, cache: cache,
+            selectOutputRow: selectOutputRow, deferCopyQuery: deferCopyQuery)
+        return (Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }, residual)
     }
 
     func callAsFunction(
@@ -194,10 +305,8 @@ final class Qwen4ExpMTPModule: Module {
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache]
     ) -> (mixed: MLXArray, residual: MLXArray) {
-        let residual = forwardResidual(
+        forwardMixedAndResidual(
             hidden: hidden, nextTokenIds: nextTokenIds, embedTokens: embedTokens, cache: cache)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
-        return (mixed, residual)
     }
 }
 
@@ -358,6 +467,14 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let selectLast: MLXArray? =
             hidden.dim(0) == 1 && hidden.dim(1) > 1
             ? MLXArray([Int32(hidden.dim(1) - 1)]) : nil
+        if hidden.dim(0) == 1 {
+            return mtp.forwardMixedAndResidual(
+                hidden: hidden,
+                nextTokenIds: tokens,
+                embedTokens: target.model.embedTokens,
+                cache: attendingCaches(cache),
+                selectOutputRow: selectLast)
+        }
         let residual = mtp.forwardResidual(
             hidden: hidden,
             nextTokenIds: tokens,
@@ -475,11 +592,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             _ = layer.selfAttn?.prepareTile3()
         }
         Qwen4ExpFinalHCFused.preCheck(assistant.mtp.hyperConnectionMixer)
-        Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp)
+        assistant.mtp.preCheckFinalHCFusion()
+        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
+        Qwen4ExpMTPFuseInputs.preCheck(assistant.mtp, embedTokens: assistant.target.model.embedTokens)
         Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
         Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
         assistant.prepareDraftHeadRows()
-        assistant.mtp.embedRows.prepare(assistant.target.model.embedTokens)
         if Self.isMoETarget(modelType: target.configuration.modelType),
             assistant.mtp.layers.count == 1, let attention = assistant.mtp.layers.first?.selfAttn
         {
@@ -3025,7 +3143,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             prefix > leading, prefix < head.weight.dim(0)
         {
             Qwen4ExpDraftListPick.preCheck()
-            low.listQMV = Qwen4ExpDraftListQMV.prepare(low, confidenceGate: Self.draftWidthGate != nil)
+            low.listQMV = Qwen4ExpDraftListQMV.prepare(
+                low, confidenceGate: Self.draftWidthGate != nil,
+                rescoreHead: head,
+                rescoreK: Qwen4ExpDraftDepthList.resolvedRescoreK(
+                    modelType: target.configuration.modelType))
         }
     }
 
@@ -3157,6 +3279,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return result
+        }
+        // Single-TG fused finish + Top-K + exact 6-bit pinned-head rescore
+        // (2 launches total instead of 18+ launches). Falls through to the
+        // multi-launch path below when disabled or declined at load.
+        if k > 0, leading == 49_152, padded == 0 || padded == 64,
+            let rescored = low.listQMV?.applyRescored(
+                hidden, entries: list.rows?.entries, confidence: captureConfidence, k: k)
+        {
+            Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: true)
+            return rescored
         }
         // Exact rescoring inside the fused DraftListQMV path: keep the fused
         // single-pass pick and its confidence, and rescore the per-SIMD-group
@@ -3662,13 +3794,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
         }
-        let residual = mtp.forwardResidual(
+        let (mixed, residual) = mtp.forwardMixedAndResidual(
             hidden: targetHidden, nextTokenIds: tokens,
             embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
             selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            mtp.hyperConnectionMixer.mix(residual)
-        }
         // A round that verifies a full 12-token context copy is very likely
         // followed by another copy round, whose first draft is the copy. Skip
         // the head GEMV over the draft tier then; `consumePrefold` scores

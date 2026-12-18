@@ -470,14 +470,18 @@ extension Qwen4ExpTextModel {
     /// `Qwen4ExpGDNPrefillSeq`'s load-time check and choice (one GDN layer's
     /// geometry covers every GDN layer), so serving never syncs on it.
     func prepareGDNPrefillSeqSelfCheck() {
-        guard let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn else {
+        var gdnLayers = [Qwen35GatedDeltaNet]()
+        for layer in model.layers {
+            if let g = layer.linearAttn { gdnLayers.append(g) }
+        }
+        guard let gdn = gdnLayers.first else {
             return
         }
         Qwen4ExpGDNPrefillSeq.prepare(
             keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
             valueDim: gdn.headVDim)
         Qwen4ExpGDNPrefillPrework.prepareSliding(gdn)
-        Qwen4ExpGDNPrefill.preCheckSplit(gdn)
+        Qwen4ExpGDNPrefill.preCheckSplit(gdn, coldLayers: gdnLayers)
     }
 }
 

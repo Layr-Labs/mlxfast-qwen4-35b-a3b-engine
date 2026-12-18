@@ -146,7 +146,7 @@ enum Qwen4ExpGDNL2QK {
                     : (maxval + log1p(metal::exp(minval - maxval)));
               }
             };
-            """,
+            """ + "\n",
         ensureRowContiguous: false)
 
     private static let kernel = MLXFast.metalKernel(
@@ -293,6 +293,30 @@ enum Qwen4ExpGDNGatedNorm {
         return launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
     }
 
+    private static let stridedLock = NSLock()
+    nonisolated(unsafe) private static var stridedCache: [[Int]: MLXFast.MLXFastKernel.Launch] = [:]
+
+    /// Prepared strided-gate norm launch for decode `[1, S, HV, 128]` shapes:
+    /// reads strided `gate` (`z`) directly without copying and avoids per-call
+    /// launch preparation overhead.
+    static func launchStrided(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray
+    {
+        let shape = out.shape
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        let prepared: MLXFast.MLXFastKernel.Launch = stridedLock.withLock {
+            if let hit = stridedCache[shape] { return hit }
+            let rows = out.size / 128
+            let built = stridedGateKernel.prepare(
+                template: [("T", out.dtype)],
+                grid: (32, rows, 1), threadGroup: (32, 1, 1),
+                outputShapes: [shape], outputDTypes: [out.dtype])
+            if stridedCache.count < 32 { stridedCache[shape] = built }
+            return built
+        }
+        return prepared([contiguous(out), gate, contiguous(weight), epsilon])[0]
+    }
+
     static func launchPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
         -> MLXArray
     {
@@ -393,7 +417,7 @@ enum Qwen4ExpGDNGatedNorm {
             return (x < 0) ? y : 1 - y;
           }
         };
-        """
+        """ + "\n"
 
     // `rms_single_row` (axis 128, N_READS = 4, one SIMD group; its second
     // SIMD sum adds zeros) with the norm weight, then the sigmoid gate.
@@ -422,10 +446,12 @@ enum Qwen4ExpGDNGatedNorm {
         """
 
     // Identical arithmetic to `source`, reading `gate` via its strides so a
-    // strided `z` view from the fused in-projection avoids a 4 MiB copy per layer.
+    // strided `z` view from the fused in-projection avoids a 4 MiB copy per layer,
+    // with vectorized `bf16x4` loads/stores (`GPR=23, Spill=0B, TGP=0B`).
     private static let stridedGateSource = """
         constexpr int N_READS = 4;
         constexpr int D = 128;
+        using V = metal::vec<T, 4>;
         const uint lane = thread_index_in_simdgroup;
         const uint row = threadgroup_position_in_grid.y;
         const uint hv = uint(gate_shape[2]);
@@ -438,23 +464,37 @@ enum Qwen4ExpGDNGatedNorm {
         const size_t g_base = size_t(b_idx) * size_t(gate_strides[0])
             + size_t(t_idx) * size_t(gate_strides[1])
             + size_t(h_idx) * size_t(gate_strides[2]);
-        const size_t g_s3 = size_t(gate_strides[3]);
+        const int64_t g_s3 = gate_strides[3];
+        const device T* gr = gate + g_base + size_t(lane * N_READS) * size_t(g_s3);
         device T* yr = y + size_t(row) * D + lane * N_READS;
+        const V xv = *(const device V*)xr;
+        const V wv = *(const device V*)(w + lane * N_READS);
+        V gv;
+        if (g_s3 == 1 && (reinterpret_cast<ulong>(gr) & 7ul) == 0) {
+          gv = *(const device V*)gr;
+        } else {
+          for (int i = 0; i < N_READS; i++) {
+            gv[i] = gate[g_base + size_t(lane * N_READS + uint(i)) * size_t(g_s3)];
+          }
+        }
         float thread_x[N_READS];
         float acc = 0;
+        _Pragma("clang loop unroll(full)")
         for (int i = 0; i < N_READS; i++) {
-          thread_x[i] = xr[i];
+          thread_x[i] = xv[i];
           acc += thread_x[i] * thread_x[i];
         }
         acc = simd_sum(acc);
         acc = simd_sum(lane == 0 ? acc : 0.0f);
         const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        V out_v;
+        _Pragma("clang loop unroll(full)")
         for (int i = 0; i < N_READS; i++) {
-          const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
-          const float g = Qwen4NormSigmoid()(
-              static_cast<float>(gate[g_base + size_t(lane * N_READS + i) * g_s3]));
-          yr[i] = static_cast<T>(g * static_cast<float>(normed));
+          const T normed = wv[i] * static_cast<T>(thread_x[i] * inv_mean);
+          const float g = Qwen4NormSigmoid()(static_cast<float>(gv[i]));
+          out_v[i] = static_cast<T>(g * static_cast<float>(normed));
         }
+        *(device V*)yr = out_v;
         """
 }
 
@@ -1114,6 +1154,6 @@ enum Qwen4ExpGDNFusedStep {
                 : (maxval + log1p(metal::exp(minval - maxval)));
           }
         };
-        """
+        """ + "\n"
 
 }

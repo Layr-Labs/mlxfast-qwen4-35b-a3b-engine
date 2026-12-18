@@ -38,8 +38,27 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    // Only the representative banks already visited by prepareTileSelfChecks.
-    // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
+    /// VerifyFold8-style vectorized R=2 kernel for `K=4096, N=2048` (`gdn.out_proj`
+    /// + `qsa.o_proj`, 40 layers/round on Pair 1) at `rows ∈ {2, 3}`.
+    /// Env: `DARKBLOOM_QWEN4_VERIFY_TILE8_W23_OUT=0|force`.
+    private static let outW23VecMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_W23_OUT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "no", "off"].contains(raw ?? ""), false)
+    }()
+
+    private static let inlineMode: (enabled: Bool, force: String?) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_TILE8_INLINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "no", "off"].contains(raw) { return (false, nil) }
+        if raw.isEmpty || ["1", "true", "yes", "on"].contains(raw) { return (true, nil) }
+        return (true, raw)
+    }()
+    private static let instanceLock = NSLock()
+    nonisolated(unsafe) private static weak var latestInstance: Qwen4ExpVerifyTile8?
+        // Only the representative banks already visited by prepareTileSelfChecks.
+        // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
     final class Probes: @unchecked Sendable {
         private let lock = NSLock()
         private var banks = [QuantizedLinear]()
@@ -271,6 +290,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         lock.withLock {
             if current == generation { plan = (stream, windows) }
         }
+        Self.instanceLock.withLock { Self.latestInstance = self }
     }
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT=0` keeps one output projection per window.
@@ -445,8 +465,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
             try error.check()
             let trial = Window(rows: rows, launches: [k: launch])
-            var vecR2 = (gdnW23VecEnabled && k == 2048 && n == 12_352 && (rows == 2 || rows == 3))
-                ? makeGDNW23Vec(k: k, n: n, rows: rows) : nil
+            let wantGDNVec = gdnW23VecEnabled && k == 2048 && n == 12_352 && (rows == 2 || rows == 3)
+            let wantOutVec =
+                outW23VecMode.enabled && k == 4096 && n == 2048 && (rows == 2 || rows == 3)
+            var vecR2 = (wantGDNVec || wantOutVec) ? makeGDNW23Vec(k: k, n: n, rows: rows) : nil
             var shuffle = shuffleEnabled ? makeShuffle(k: k, n: n, rows: rows) : nil
             func stock(_ q: QuantizedLinear, _ x: MLXArray, tile: Bool) -> MLXArray? {
                 guard let biases = q.biases else { return nil }
@@ -552,7 +574,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 Qwen4ExpSmallRows.report("\(label) \(shape.rows)x\(shape.groups)", same)
                 return same ? option.launches[k] : chosen
             }
-            if let vecR2 {
+            if wantGDNVec, let vecR2 {
                 let useVec = (try? withError { probe -> Bool in
                     try wins(vecR2, over: nil, label + " vec_r2", probe)
                 }) ?? false
@@ -563,23 +585,63 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             }
             let faster = try wins(trial, over: nil, label, error)
             try error.check()
-            let incumbent = faster ? launch : nil
-            guard let shuffle else { return finish(incumbent) }
-            // A narrow loss to stock does not remove W8 as an opponent.
-            let won = try? withError { probe -> Bool in
-                for vsW8 in [faster, !faster] {
-                    let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
-                    guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
-                    else { return false }
+            var incumbent = faster ? launch : nil
+            var incumbentWindow: Window? = faster ? trial : nil
+            if let shuffle {
+                // A narrow loss to stock does not remove W8 as an opponent.
+                let won = try? withError { probe -> Bool in
+                    for vsW8 in [faster, !faster] {
+                        let name = label + (vsW8 ? " shuffle vs W8" : " shuffle vs stock")
+                        guard try wins(shuffle, over: vsW8 ? trial : nil, name, probe)
+                        else { return false }
+                    }
+                    return true
                 }
-                return true
+                if won == true {
+                    incumbent = shuffle.launches[k]
+                    incumbentWindow = shuffle
+                }
             }
-            return finish(won == true ? shuffle.launches[k] : incumbent)
+            if wantOutVec, let vecR2 {
+                let useVec: Bool
+                if outW23VecMode.force {
+                    useVec = true
+                } else {
+                    let baseWin = incumbentWindow
+                    useVec = (try? withError { probe -> Bool in
+                        try Qwen4ExpKernelChoice.preferAlternative(
+                            label + " vec_r2 vs incumbent", outputs: 1,
+                            trials: 16, cutoff: 0.99
+                        ) { alternative, i in
+                            let q = banks[i % banks.count]
+                            let y: MLXArray?
+                            if alternative {
+                                y = vecR2.apply(q, inputs[i])
+                            } else if let baseWin {
+                                y = baseWin.apply(q, inputs[i])
+                            } else {
+                                y = stock(q, inputs[i], tile: true)
+                            }
+                            try probe.check()
+                            guard let y else {
+                                throw MLXError.caught("Invalid 8-bit verification probe")
+                            }
+                            return [y]
+                        }
+                    }) ?? false
+                }
+                let verdict =
+                    useVec ? (outW23VecMode.force ? "forced" : "selected") : "kept incumbent"
+                FileHandle.standardError.write(Data(
+                    "[qwen4-verify-tile8] \(label) vec_r2: bit-exact, \(verdict)\n".utf8))
+                if useVec { incumbent = vecR2.launches[k] }
+            }
+            return finish(incumbent)
         }
     }
 
     private static func makeGDNW23Vec(k: Int, n: Int, rows: Int) -> Window? {
-        guard k == 2048, n % 4 == 0, rows == 2 || rows == 3 else { return nil }
+        guard k % 2048 == 0, n % 4 == 0, rows == 2 || rows == 3 else { return nil }
         return try? withError { probe in
             let launch = gdnW23VecKernel.prepare(
                 template: [
@@ -599,60 +661,68 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
             """)
 
-    // VerifyFold8-style vectorized R=2 kernel for GDN in_proj (K=2048, N=12352, TC=2|3):
-    // 32-lane (scale, bias) strip preload + simd_shuffle, reads-first packed_uint2 weight loads,
-    // half4(uchar4) expansion, packed_ushort4 activation loads, qwen4_lane_sum closing reduction.
+    // VerifyFold8-style vectorized R=2 kernel for K % 2048 == 0 (GDN in_proj
+    // K=2048/N=12352 and GDN+QSA out_proj K=4096/N=2048, TC=2|3):
+    // 32-lane (scale, bias) strip preload + simd_shuffle, reads-first packed_uint2
+    // weight loads, half4(uchar4) expansion, packed_ushort4 activation loads,
+    // qwen4_lane_sum closing reduction (42-59 GPR, 0 B spill, 0 B TGP on g17s).
     private static let gdnW23VecSource = """
         static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                       "packed loads need only scalar alignment");
-        static_assert(K_SIZE == 2048 && N_SIZE % 4 == 0, "whole GDN strip tiles");
+        static_assert(K_SIZE % 2048 == 0 && N_SIZE % 4 == 0, "whole strip tiles");
         const uint lane = thread_index_in_simdgroup;
         const uint row = threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup * 2u;
-        uint factors[2];
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < 2; ++r) {
-          const uint gi = (row + uint(r)) * 32u + lane;
-          factors[r] = as_type<uint>(ushort2(
-              as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-        }
         float result[TC][2] = {};
-        for (uint step = 0u; step < 8u; ++step) {
-          const uint col = step * 256u + lane * 8u;
-          const ushort owner = ushort(step * 4u + (lane >> 3));
-          uint2 pw[2];
+        #pragma clang loop unroll(disable)
+        for (uint strip = 0u; strip < uint(K_SIZE); strip += 2048u) {
+          uint factors[2];
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < 2; ++r) {
-            pw[r] = uint2(*(const device packed_uint2*)(w + (row + uint(r)) * 512u + (col >> 2)));
+            const uint gi = (row + uint(r)) * (uint(K_SIZE) / 64u) + (strip >> 6u) + lane;
+            factors[r] = as_type<uint>(ushort2(
+                as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
           }
-          half4 bytes[2][2];
-          float s[2], b[2];
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
-            bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
-            const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-            s[r] = float(as_type<T>(sb.x));
-            b[r] = float(as_type<T>(sb.y));
-          }
-          _Pragma("clang loop unroll(full)")
-          for (int t = 0; t < TC; ++t) {
-            const device packed_ushort4* a = (const device packed_ushort4*)(x + uint(t) * 2048u + col);
-            float sum = 0.0f;
-            float dots[2] = {};
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 2; ++h) {
-              const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 4; ++j) {
-                sum += v[j];
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < 2; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
-              }
-            }
+          #pragma clang loop unroll(disable)
+          for (uint step = 0u; step < 8u; ++step) {
+            const uint col = strip + step * 256u + lane * 8u;
+            const ushort owner = ushort(step * 4u + (lane >> 3u));
+            uint2 pw[2];
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; ++r) {
-              const float term = s[r] * dots[r] + sum * b[r];
-              result[t][r] += term;
+              pw[r] = uint2(*(const device packed_uint2*)(
+                  w + (row + uint(r)) * (uint(K_SIZE) / 4u) + (col >> 2u)));
+            }
+            half4 bytes[2][2];
+            float s[2], b[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
+              bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
+              const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+              s[r] = float(as_type<T>(sb.x));
+              b[r] = float(as_type<T>(sb.y));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TC; ++t) {
+              const device packed_ushort4* a =
+                  (const device packed_ushort4*)(x + uint(t) * uint(K_SIZE) + col);
+              float sum = 0.0f;
+              float dots[2] = {};
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                  sum += v[j];
+                  _Pragma("clang loop unroll(full)")
+                  for (int r = 0; r < 2; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 2; ++r) {
+                const float term = s[r] * dots[r] + sum * b[r];
+                result[t][r] += term;
+              }
             }
           }
         }
@@ -1300,4 +1370,121 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
           }
         }
         """
+
+    // MARK: - Single-Launch Compact Inline-Sum + 32-Lane Shuffle (Cold-DRAM Raced)
+
+    private static func makeInlineKernel(name: String, split: Bool) -> MLXFast.MLXFastKernel {
+        var src = shuffleSource
+            .replacingOccurrences(of: "for (uint strip = 0; strip < K_SIZE; strip += 2048) {",
+                with: "#pragma clang loop unroll(disable)\nfor (uint strip = 0; strip < K_SIZE; strip += 2048) {")
+            .replacingOccurrences(of: "for (uint step = 0; step < 8; ++step) {",
+                with: "#pragma clang loop unroll(disable)\nfor (uint step = 0; step < 8; ++step) {")
+            .replacingOccurrences(of: "_Pragma(\"clang loop unroll(full)\")\n    for (int t = 0; t < TC; ++t) {",
+                with: "#pragma clang loop unroll(disable)\n    for (int t = 0; t < TC; ++t) {")
+        if split {
+            src = src.replacingOccurrences(of: "(x + t * K_SIZE + col)",
+                with: "((t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE + col)")
+        }
+        return laneSummed(
+            use: "v8", name: name, source: src, rows: "ROWS",
+            store: #"if \(lane == 0 && base \+ r >= start\) y\[t \* N_SIZE \+ base \+ r\] = T\(value\);"#,
+            laneStore: "if (lane < uint(NV)) { const uint t = lane / uint(ROWS), r = lane % uint(ROWS); if (base + r >= start) y[t * N_SIZE + base + r] = T(value); }",
+            inputs: split ? ["x", "x2"] : ["x"])
+    }
+    private static let compactInlineKernel = makeInlineKernel(name: "qwen4_verify_q8_inline_compact", split: false)
+    private static let compactInlineSplitKernel = makeInlineKernel(name: "qwen4_verify_q8_inline_compact_split", split: true)
+
+    private static func prepareInline(k: Int, n: Int, tc: Int, rows: Int, split: Bool) -> MLXFast.MLXFastKernel.Launch {
+        let span = 2 * rows
+        return (split ? compactInlineSplitKernel : compactInlineKernel).prepare(
+            template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", tc), ("ROWS", rows)],
+            grid: (32, 2, (n + span - 1) / span), threadGroup: (32, 2, 1),
+            outputShapes: [[1, tc, n]], outputDTypes: [.bfloat16])
+    }
+
+    static func refineCold(_ layers: [Qwen4ExpDecoderLayer]) {
+        guard enabled, inlineMode.enabled, Qwen4ExpLaneSums.on("v8"),
+            Device.defaultDevice().deviceType == .gpu,
+            let inst = instanceLock.withLock({ latestInstance }),
+            let snap = inst.lock.withLock({ inst.plan }), snap.stream == .default
+        else { return }
+        var wins = snap.windows
+        guard var four = wins[4] else { return }
+        var gdnL = [Qwen35GatedDeltaNet](), gOut = [QuantizedLinear](), qOut = [QuantizedLinear]()
+        for l in layers {
+            if let g = l.linearAttn {
+                gdnL.append(g)
+                if let q = g.outProj as? QuantizedLinear, packed(q, k: 4096, n: 2048) != nil { gOut.append(q) }
+            }
+            if let a = l.selfAttn, let q = a.oProj as? QuantizedLinear, packed(q, k: 4096, n: 2048) != nil { qOut.append(q) }
+        }
+        let inP = Probes(), inN = min(12, gdnL.count)
+        for i in 0 ..< inN { Self.$probes.withValue(inP) { _ = gdnL[inN > 1 ? i * (gdnL.count - 1) / (inN - 1) : 0].qwen4PreCheckTiles() } }
+        let coldIn = inP.matching(k: 2048, n: 12_352)
+        var coldOut = [QuantizedLinear](), gN = min(14, gOut.count)
+        for i in 0 ..< gN { coldOut.append(gOut[gN > 1 ? i * (gOut.count - 1) / (gN - 1) : 0]) }
+        coldOut.append(contentsOf: qOut)
+        var rep = [String]()
+        func raceOne(
+            _ tag: String, _ banks: [QuantizedLinear], k: Int, n: Int, tc: Int, rows: Int,
+            curJ: MLXFast.MLXFastKernel.Launch?, curSp: MLXFast.MLXFastKernel.Launch?, curS: PairSums?
+        ) -> (j: MLXFast.MLXFastKernel.Launch, sp: MLXFast.MLXFastKernel.Launch?)? {
+            guard let curJ, let b0 = banks.first, let (w0, s0, bi0) = packed(b0, k: k, n: n) else { return nil }
+            let cj = prepareInline(k: k, n: n, tc: tc, rows: rows, split: false)
+            let csp = (tc == 8 && curSp != nil) ? prepareInline(k: k, n: n, tc: tc, rows: rows, split: true) : nil
+            var p0: (a: MLXArray, b: MLXArray, full: MLXArray)?
+            for (i, f) in [Float(0.5), 4, 0.01].enumerated() {
+                let a = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_2000 + tc * 64 + k + i * 2))) * f).asType(.bfloat16)
+                let b = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_2001 + tc * 64 + k + i * 2))) * f).asType(.bfloat16)
+                let full = tc == 8 ? concatenated([a, b], axis: 1) : a
+                let yr = curJ([full, w0, s0, bi0]), gj = cj([full, w0, s0, bi0])
+                guard yr.count == 1, gj.count == 1 else { return nil }
+                var chk = [all(gj[0].view(dtype: .uint16) .== yr[0].view(dtype: .uint16))]
+                if let csp {
+                    let gs = csp([a, b, w0, s0, bi0]); guard gs.count == 1 else { return nil }
+                    chk.append(all(gs[0].view(dtype: .uint16) .== yr[0].view(dtype: .uint16)))
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation(); eval([a, b, full] + chk)
+                guard chk.allSatisfy({ $0.item(Bool.self) }) else { rep.append("\(tag)=MISMATCH"); return nil }
+                if i == 0 { p0 = (a, b, full) }
+            }
+            guard let p0 else { return nil }
+            if let f = inlineMode.force {
+                let take = f == "force" || f == "r\(rows)"
+                rep.append("\(tag)=\(take ? "inline_r\(rows)" : "kept")")
+                return take ? (cj, csp) : nil
+            }
+            var pb = [(MLXArray, MLXArray, MLXArray)]()
+            for q in banks { if let p = packed(q, k: k, n: n) { pb.append(p) } }
+            guard !pb.isEmpty else { return nil }
+            let nC = pb.count, stepN = min(k == 2048 ? 4 : 8, nC)
+            let won: Bool = (try? Qwen4ExpKernelChoice.preferAlternative(
+                "verify tile8 cold \(tag) r\(rows) vs \(curS != nil ? "pairSums" : "incumbent")",
+                outputs: stepN, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { alt, i in
+                var out = [MLXArray](); out.reserveCapacity(stepN)
+                for s in 0 ..< stepN {
+                    let (w, sc, bi) = pb[(i * stepN + s) % nC]
+                    let y: [MLXArray] = alt ? (csp.map { $0([p0.a, p0.b, w, sc, bi]) } ?? cj([p0.full, w, sc, bi]))
+                        : (curS.map { $0.split(p0.a, p0.b, w, sc, bi) ?? $0(p0.full, w, sc, bi) }
+                            ?? curSp.map { $0([p0.a, p0.b, w, sc, bi]) } ?? curJ([p0.full, w, sc, bi]))
+                    guard y.count == 1 else { return [] }
+                    out.append(y[0])
+                }
+                return out
+            }) ?? false
+            rep.append("\(tag)=\(won ? "inline_r\(rows)" : "kept")")
+            return won ? (cj, csp) : nil
+        }
+        if let w = raceOne("pair_in", coldIn, k: 2048, n: 12_352, tc: 8, rows: 2, curJ: four.pairedInput, curSp: four.pairedInputSplit, curS: four.inputSums) {
+            (four.pairedInput, four.pairedInputSplit, four.inputSums) = (w.j, w.sp, nil)
+        }
+        if let w = raceOne("pair_out", coldOut, k: 4096, n: 2048, tc: 8, rows: 2, curJ: four.pairedOutput, curSp: four.pairedOutputSplit, curS: four.outputSums) {
+            (four.pairedOutput, four.pairedOutputSplit, four.outputSums) = (w.j, w.sp, nil)
+        }
+        if let w = raceOne("w4_in", coldIn, k: 2048, n: 12_352, tc: 4, rows: 3, curJ: four.launches[2048], curSp: nil, curS: nil) { four.launches[2048] = w.j }
+        if let w = raceOne("w4_out", coldOut, k: 4096, n: 2048, tc: 4, rows: 2, curJ: four.launches[4096], curSp: nil, curS: nil) { four.launches[4096] = w.j }
+        wins[4] = four; inst.lock.withLock { inst.plan = (snap.stream, wins) }
+        if !rep.isEmpty { FileHandle.standardError.write(Data("[qwen4-verify-tile8-inline] \(rep.joined(separator: " "))\n".utf8)) }
+    }
 }

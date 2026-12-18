@@ -42,13 +42,14 @@ enum Qwen4ExpGDNDeferred {
         let device = Device.defaultDevice()
     }
 
-    // Publish only decisions. A keep of zero means the ordinary window.
     private struct Selection {
         let key: ReplayKey
         let replay: Bool
         let packed: [Int: Set<Int>]
-        /// Two four-row windows may take one step launch (`pairStep`).
         let pair: Bool
+        let foldSplit: Int
+        let stepSplit: [Int: Int]
+        let pairSplit: Int
     }
 
     nonisolated(unsafe) private static var selection: Selection?
@@ -60,15 +61,26 @@ enum Qwen4ExpGDNDeferred {
     }
 
     fileprivate static func options(hk: Int, hv: Int, channels: Int, steps: Int)
-        -> (replay: Bool, packed: Set<Int>)
+        -> (replay: Bool, packed: Set<Int>, split: Int)
     {
         let key = ReplayKey(hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         return lock.withLock {
-            guard let selection, selection.key == key else { return (false, []) }
-            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
+            guard let selection, selection.key == key else { return (false, [], 0) }
+            return (
+                selection.replay && (2 ... 8).contains(steps),
+                selection.packed[steps] ?? [],
+                selection.stepSplit[steps] ?? 0
+            )
         }
     }
+
+    private static let foldOptMode: String = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_OPT"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    static let foldOptEnabled: Bool = !["0", "false", "no", "off"].contains(foldOptMode)
+    private static let splitOptMode: String = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_OPT"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    static let splitOptEnabled: Bool = !["0", "false", "no", "off"].contains(splitOptMode)
 
     /// Kill: `DARKBLOOM_QWEN4_GDN_FUSED_REPLAY=0`.
     static let fusedReplayEnabled: Bool = {
@@ -179,6 +191,20 @@ enum Qwen4ExpGDNDeferred {
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
 
+    private static func makeSplitStepKernel(replay: Bool, carry: Bool, pair: Bool) -> MLXFast.MLXFastKernel? {
+        guard let src = Qwen4ExpGDNPackedWindow.splitSource(carry: carry, replay: replay, pair: pair) else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_split" + (pair ? "_pair" : (replay ? (carry ? "_prefix" : "_replay") : "")),
+            inputNames: ["qkv", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs"]
+                + (replay ? ["prev_tape", "prev_gb", "PREV_KEEP"] : []),
+            outputNames: ["y_raw", "conv_stack", "state_final", "tape", "tape_gb"],
+            source: src, header: Qwen4ExpGDNPackedWindow.header, ensureRowContiguous: false)
+    }
+    private static let splitStepKernel = makeSplitStepKernel(replay: false, carry: false, pair: false)
+    private static let splitReplayKernel = makeSplitStepKernel(replay: true, carry: false, pair: false)
+    private static let splitPrefixKernel = makeSplitStepKernel(replay: true, carry: true, pair: false)
+    private static let splitPairKernel = makeSplitStepKernel(replay: false, carry: false, pair: true)
+
     private struct StepLaunchKey: Hashable {
         let kernel: ObjectIdentifier
         let keyHeads: Int
@@ -187,6 +213,7 @@ enum Qwen4ExpGDNDeferred {
         let steps: Int
         let rowsPerSimdgroup: Int
         let prevKeep: Int
+        let kSplit: Int
     }
 
     private struct FoldLaunchKey: Hashable {
@@ -194,11 +221,11 @@ enum Qwen4ExpGDNDeferred {
         let valueHeads: Int
         let rowsPerSimdgroup: Int
         let keep: Int
+        let kSplit: Int
     }
 
-    // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
-    // Leave room for both ordinary kernels at widths 9 through 16.
-    private static let stepLaunchCacheLimit = 96
+    // 14 ordinary, 42 replay, 21 packed, plus split-Dv launches.
+    private static let stepLaunchCacheLimit = 160
     private static let foldLaunchCacheLimit = 64
     private static let launchCacheLock = NSLock()
     nonisolated(unsafe) private static var stepLaunchCache:
@@ -238,6 +265,19 @@ enum Qwen4ExpGDNDeferred {
             : "for (int s = 0; s < S; ++s) {"
         guard source.components(separatedBy: anchor).count == 2 else { return nil }
         let row = packed ? "sg * RPS + uint(r)" : "sg + NSG * uint(r)"
+        let vUpdate = packed ? """
+const metal::vec<T, 4> v_reg = qwen4_gdn_read4(v_ + sg * uint(RPS), 1);
+for (int r = 0; r < RPS; ++r) {
+  auto delta = (v_reg[r] - kv_mem[r]) * beta_v;
+  for (int i = 0; i < n_per_t; ++i) state[r][i] = state[r][i] + k_reg[i] * delta;
+}
+""" : """
+for (int r = 0; r < RPS; ++r) {
+  const uint dv_idx = \(row);
+  auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+  for (int i = 0; i < n_per_t; ++i) state[r][i] = state[r][i] + k_reg[i] * delta;
+}
+"""
         let replayLoop = """
             // Fused previous-round prefix replay in registers (eliminates
             // standalone fold DRAM write + reload on partial-acceptance rounds).
@@ -274,13 +314,7 @@ enum Qwen4ExpGDNDeferred {
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = simd_sum(kv_mem[r]);
               }
-              for (int r = 0; r < RPS; ++r) {
-                const uint dv_idx = \(row);
-                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
-                for (int i = 0; i < n_per_t; ++i) {
-                  state[r][i] = state[r][i] + k_reg[i] * delta;
-                }
-              }
+            \(vUpdate)
             }
             """
         return source.replacingOccurrences(of: anchor, with: replayLoop + "\n" + anchor)
@@ -338,7 +372,7 @@ enum Qwen4ExpGDNDeferred {
                 valueHeads: valueHeads,
                 channels: channels,
                 steps: steps,
-                rowsPerSimdgroup: rps, prevKeep: prevKeep)
+                rowsPerSimdgroup: rps, prevKeep: prevKeep, kSplit: 1)
         ) {
             var args: [(String, any KernelTemplateArg)] = [
                 ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
@@ -402,7 +436,7 @@ enum Qwen4ExpGDNDeferred {
                 valueHeads: valueHeads,
                 channels: channels,
                 steps: steps,
-                rowsPerSimdgroup: rps, prevKeep: 0)
+                rowsPerSimdgroup: rps, prevKeep: 0, kSplit: 1)
         ) {
             kernel.prepare(
                 template: [
@@ -425,6 +459,54 @@ enum Qwen4ExpGDNDeferred {
         guard o.count == 5 else { return nil }
         return Step(
             normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
+    }
+
+    static func stepSplit(
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
+        prevTape: MLXArray? = nil, prevTapeGB: MLXArray? = nil, prevKeep: Int = 0,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, kSplit: Int
+    ) -> Step? {
+        let steps = qkv.dim(1), channels = qkv.dim(2), rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+        guard kSplit == 2 || kSplit == 4, (2 ... 4).contains(steps) || steps == 8,
+            qkv.ndim == 3, qkv.dim(0) == 1, convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
+            ssm.shape == [1, valueHeads, 128, 128], ssm.dtype == .float32,
+            Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps),
+            Qwen4ExpGDNFusedStep.eligible(qkv: qkv, z: z, a: a, b: b, convWeight: convWeight, aLog: aLog,
+                dtBias: dtBias, qScale: qScale, normWeight: normWeight, keyHeads: keyHeads, valueHeads: valueHeads)
+        else { return nil }
+        let hasR = steps <= 4 && prevKeep > 0 && prevTape != nil && prevTapeGB != nil
+        if hasR {
+            guard prevKeep <= maxFusedReplayKeep, let pt = prevTape, let pgb = prevTapeGB,
+                pt.ndim == 5, pt.dim(0) == 1, pt.dim(1) >= prevKeep, pt.dim(2) == 3, pt.dim(3) == valueHeads,
+                pt.dim(4) == 128, pt.dtype == .bfloat16, pgb.ndim == 4, pgb.dim(0) == 1, pgb.dim(1) >= prevKeep,
+                pgb.dim(2) == valueHeads, pgb.dim(3) == 2, pgb.dtype == .float32
+            else { return nil }
+        }
+        let carry = hasR && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
+        let tSteps = steps + (carry ? prevKeep : 0)
+        guard let k = steps == 8 ? splitPairKernel
+            : (hasR ? (carry ? splitPrefixKernel : splitReplayKernel) : splitStepKernel) else { return nil }
+        let nsg = (128 / kSplit) / rps
+        let launch = cachedStepLaunch(for: StepLaunchKey(
+            kernel: ObjectIdentifier(k), keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
+            steps: steps, rowsPerSimdgroup: rps, prevKeep: hasR ? prevKeep : 0, kSplit: kSplit)) {
+            k.prepare(
+                template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps), ("K_SPLIT", kSplit)],
+                grid: (32 * nsg, kSplit, valueHeads), threadGroup: (32 * nsg, 1, 1),
+                outputShapes: [[1, steps, valueHeads, 128], [1, steps, 3, channels],
+                    [1, valueHeads, 128, 128], [1, tSteps, 3, valueHeads, 128], [1, tSteps, valueHeads, 2]],
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        }
+        var ins = [qkv, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1])]
+        if hasR, let pt = prevTape, let pgb = prevTapeGB { ins += [contiguous(pt), contiguous(pgb), keepScalars[prevKeep - 1]] }
+        let o = launch(ins)
+        guard o.count == 5 else { return nil }
+        return Step(
+            normed: Qwen4ExpGDNGatedNorm.launchStrided(out: o[0], gate: z, weight: normWeight, eps: eps),
+            convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
 
     private static let foldKernel = MLXFast.metalKernel(
@@ -584,17 +666,66 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    private static let foldSplitKernel: MLXFast.MLXFastKernel? = {
+        guard Qwen4ExpLaneSums.on("gdn") else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_replay_fold_split",
+            inputNames: ["base", "tape", "gb"], outputNames: ["o"],
+            source: """
+constexpr int D = 128; constexpr uint NSG = uint((D / K_SPLIT) / 4);
+using V = metal::vec<T, 4>;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint dv0 = (threadgroup_position_in_grid.y * NSG + sg) * 4u, hv = threadgroup_position_in_grid.z;
+float state[4][4];
+qwen4_gdn_load_state4(base, hv, dv0, lane, 16384, 128, 1, state);
+for (int s = 0; s < KEEP; ++s) {
+  const float g_v = gb[(size_t(s) * HV + hv) * 2], beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+  const V k_vec = qwen4_gdn_read4(tape + ((size_t(s) * 3 + 1) * HV + hv) * D + 4u * lane, 1);
+  const V v_vec = qwen4_gdn_read4(tape + ((size_t(s) * 3 + 2) * HV + hv) * D + dv0, 1);
+  float kv_mem[4];
+  qwen4_gdn_kahan4(state, k_vec, g_v, kv_mem);
+  qwen4_all_sum4(kv_mem, lane);
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    auto delta = (v_vec[r] - kv_mem[r]) * beta_v;
+    for (int i = 0; i < 4; ++i) state[r][i] = state[r][i] + k_vec[i] * delta;
+  }
+}
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < 4; ++r) {
+  device float* dst = o + (size_t(hv) * D + dv0 + uint(r)) * D + 4u * lane;
+  if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
+    *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+  } else { for (int i = 0; i < 4; ++i) dst[i] = state[r][i]; }
+}
+""",
+            header: Qwen4ExpGDNPackedWindow.header, ensureRowContiguous: true)
+    }()
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
-        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int,
+        splitOverride: Int? = nil
     ) -> MLXArray {
+        let chosenSplit = splitOverride ?? lock.withLock { selection?.foldSplit ?? 0 }
+        if (chosenSplit == 4 || chosenSplit == 8), let k = foldSplitKernel {
+            let nsg = (128 / chosenSplit) / 4
+            let launch = cachedFoldLaunch(for: FoldLaunchKey(
+                kernel: ObjectIdentifier(k), valueHeads: valueHeads, rowsPerSimdgroup: 4, keep: keep, kSplit: chosenSplit)) {
+                k.prepare(
+                    template: [("T", MLX.DType.bfloat16), ("HV", valueHeads), ("K_SPLIT", chosenSplit), ("KEEP", keep)],
+                    grid: (32 * nsg, chosenSplit, valueHeads), threadGroup: (32 * nsg, 1, 1),
+                    outputShapes: [[1, valueHeads, 128, 128]], outputDTypes: [.float32])
+            }
+            return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
+        }
         let rps = foldRPS
         let k = foldVecEnabled ? foldVecKernel : foldKernel
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(k), valueHeads: valueHeads,
-                rowsPerSimdgroup: rps, keep: keep)
+                rowsPerSimdgroup: rps, keep: keep, kSplit: 1)
         ) {
             k.prepare(
                 template: [
@@ -638,14 +769,14 @@ enum Qwen4ExpGDNDeferred {
     /// skipped from eager roots (`deferFinalSSM = true`).
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray
+        convState: MLXArray, ssm: MLXArray, splitOverride: Int? = nil
     ) -> PairStep? {
         let hk = gdn.numKHeads
         let hv = gdn.numVHeads
         let channels = gdn.convDim
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        guard pairEnabled, let kernel = pairKernel,
+        guard pairEnabled,
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
             qkv.shape == [1, 8, channels],
             convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
@@ -655,29 +786,42 @@ enum Qwen4ExpGDNDeferred {
                 dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
                 keyHeads: hk, valueHeads: hv)
         else { return nil }
-        let launch = cachedStepLaunch(
-            for: StepLaunchKey(
-                kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
-                channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)
-        ) {
-            kernel.prepare(
-                template: [
-                    ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
-                    ("C", channels), ("S", 8), ("RPS", rps),
-                ],
-                grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
-                outputShapes: [
-                    [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
-                    [1, 8, 3, hv, 128], [1, 8, hv, 2],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+        let chosenSplit = splitOverride ?? lock.withLock { selection?.pairSplit ?? 0 }
+        let o: [MLXArray]
+        if chosenSplit == 2 || chosenSplit == 4,
+            let sp = stepSplit(
+                qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: gdn.conv1d.weight,
+                ssm: ssm, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                keyHeads: hk, valueHeads: hv, kSplit: chosenSplit)
+        {
+            o = sp.outputs
+        } else {
+            guard let kernel = pairKernel else { return nil }
+            let launch = cachedStepLaunch(
+                for: StepLaunchKey(
+                    kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
+                    channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0, kSplit: 1)
+            ) {
+                kernel.prepare(
+                    template: [
+                        ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
+                        ("C", channels), ("S", 8), ("RPS", rps),
+                    ],
+                    grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+                    outputShapes: [
+                        [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                        [1, 8, 3, hv, 128], [1, 8, hv, 2],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+            }
+            o = launch([
+                qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                qScale.reshaped([1]), gdn.norm.weight,
+                ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+            ])
+            guard o.count == 5 else { return nil }
         }
-        let o = launch([
-            qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
-            qScale.reshaped([1]), gdn.norm.weight,
-            ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
-        ])
-        guard o.count == 5 else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
         let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
@@ -694,7 +838,7 @@ enum Qwen4ExpGDNDeferred {
     /// Every output of `pairStep`, bit for bit, against two ordinary four-row
     /// launches on this model's own parameters: the projection laid out as
     /// `projectInputs` returns it, three input and state scales.
-    private static func pairSelfCheck(_ gdn: Qwen35GatedDeltaNet) -> Bool {
+    private static func pairSelfCheck(_ gdn: Qwen35GatedDeltaNet, splitOverride: Int = 0) -> Bool {
         let hv = gdn.numVHeads
         let channels = gdn.convDim
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
@@ -728,7 +872,8 @@ enum Qwen4ExpGDNDeferred {
                         4 ..< 8, first.convStack.reshaped(4, 3, channels)[3 ..< 4],
                         first.stateFinal),
                     let pair = pairStep(
-                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
+                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state,
+                        splitOverride: splitOverride)
                 else { return false }
                 try error.check()
                 var expected = first.outputs + second.outputs
@@ -777,6 +922,118 @@ enum Qwen4ExpGDNDeferred {
     }
 
     // MARK: load-time self-check
+
+    private static func preferColdGDN(
+        _ label: String, count: Int, trials: Int = 16, cutoff: Double = 0.985, run: (Bool, Int) -> [MLXArray]
+    ) -> Bool {
+        func sample(_ alt: Bool) -> Double? {
+            var res = [MLXArray](); res.reserveCapacity(count * 5)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for i in 0 ..< count {
+                let arr = run(alt, i); guard !arr.isEmpty else { return nil }; res.append(contentsOf: arr)
+            }
+            eval(res); let dt = DispatchTime.now().uptimeNanoseconds - t0
+            return dt == 0 ? nil : Double(dt)
+        }
+        guard sample(false) != nil, sample(true) != nil else { return false }
+        var ratios = [Double](); ratios.reserveCapacity(trials)
+        for t in 0 ..< trials {
+            let af = t % 2 == 1; guard let a = sample(af), let b = sample(!af) else { return false }
+            ratios.append(af ? a / b : b / a)
+        }
+        let ratio = ratios.sorted()[trials / 2], won = ratio < cutoff
+        FileHandle.standardError.write(Data("[qwen4-gdn-race] \(label) upper median \(String(format: "%.4f", ratio)) \(won ? "selected" : "kept")\n".utf8))
+        return won
+    }
+
+    private static func probeColdOptimizations(
+        _ gdn: Qwen35GatedDeltaNet, scale: MLXArray, probePacked: Bool, replayOK: Bool, pairOK: Bool
+    ) -> (foldSplit: Int, pairSplit: Int, stepSplit: [Int: Int]) {
+        guard foldOptEnabled || (probePacked && splitOptEnabled) else { return (0, 0, [:]) }
+        return (try? withError { err -> (Int, Int, [Int: Int]) in
+            let hk = gdn.numKHeads, hv = gdn.numVHeads, c = gdn.convDim, end = c + hv * 128
+            // 24 distinct 2 MiB FP32 states = 96 MiB read+write (2x M5 Max SLC).
+            var states = [MLXArray](); states.reserveCapacity(24)
+            for idx in 0 ..< 24 {
+                states.append((MLXRandom.normal([1, hv, 128, 128], key: MLXRandom.key(UInt64(0x6D00 + idx))) * 0.1).asType(.float32))
+            }
+            let pp = MLXRandom.normal([1, 8, end + 2 * hv], key: MLXRandom.key(0x7101)).asType(.bfloat16)
+            let pc = MLXRandom.normal([1, 3, c], key: MLXRandom.key(0x7102)).asType(.bfloat16)
+            try checkedEval(states + [pp, pc])
+            let pQkv = pp[0..., 0..., 0 ..< c], pZ = pp[0..., 0..., c ..< end].reshaped(1, 8, hv, 128)
+            let pB = pp[0..., 0..., end ..< (end + hv)], pA = pp[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+            func runW(_ w: Int, _ ssm: MLXArray, _ pt: MLXArray? = nil, _ pgb: MLXArray? = nil, _ pk: Int = 0, _ ks: Int = 0) -> Step? {
+                let q = pQkv[0..., 0 ..< w], z = pZ[0..., 0 ..< w], a = pA[0..., 0 ..< w], b = pB[0..., 0 ..< w]
+                if ks > 0 {
+                    return stepSplit(qkv: q, z: z, a: a, b: b, convState: pc, convWeight: gdn.conv1d.weight, ssm: ssm,
+                        prevTape: pt, prevTapeGB: pgb, prevKeep: pk, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, kSplit: ks)
+                }
+                if pk > 0, let pt, let pgb {
+                    return stepWithPrevReplay(qkv: q, z: z, a: a, b: b, convState: pc, convWeight: gdn.conv1d.weight,
+                        baseSSM: ssm, prevTape: pt, prevTapeGB: pgb, prevKeep: pk, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        qScale: scale, normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true, packed: true)
+                }
+                return step(qkv: q, z: z, a: a, b: b, convState: pc, convWeight: gdn.conv1d.weight, ssm: ssm,
+                    aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                    keyHeads: hk, valueHeads: hv, vec: true, packed: w <= 4)
+            }
+            var foldK = 0, pairK = 0, stepK = [Int: Int]()
+            if foldOptEnabled, foldSplitKernel != nil, let fs = runW(8, states[0]) {
+                try checkedEval([fs.tape, fs.tapeGB])
+                let fForced: Int? = foldOptMode == "split8" ? 8 : (["split4", "force", "always"].contains(foldOptMode) ? 4 : nil)
+                for ks in (fForced.map { [$0] } ?? [4, 8]) {
+                    var ok = true
+                    for k in 1 ... 7 where ok {
+                        ok = bitEqual([fold(base: states[0], tape: fs.tape, tapeGB: fs.tapeGB, keep: k, valueHeads: hv, splitOverride: 0)],
+                            [fold(base: states[0], tape: fs.tape, tapeGB: fs.tapeGB, keep: k, valueHeads: hv, splitOverride: ks)])
+                    }
+                    guard ok else { continue }
+                    if fForced != nil || preferColdGDN("gdn fold s\(ks) vs s\(foldK)", count: states.count, run: { alt, i in
+                        [fold(base: states[i], tape: fs.tape, tapeGB: fs.tapeGB, keep: 4, valueHeads: hv, splitOverride: alt ? ks : foldK)]
+                    }) { foldK = ks }
+                }
+            }
+            if probePacked, splitOptEnabled, splitStepKernel != nil {
+                let sForced: Int? = splitOptMode == "split2" ? 2 : (["split4", "force", "always"].contains(splitOptMode) ? 4 : nil)
+                let cands = sForced.map { [$0] } ?? [2, 4]
+                if pairOK, splitPairKernel != nil {
+                    for ks in cands where pairSelfCheck(gdn, splitOverride: ks) {
+                        if sForced != nil || preferColdGDN("gdn pair8 s\(ks) vs s\(pairK)", count: states.count, run: { alt, i in
+                            guard let ps = pairStep(gdn, qkv: pQkv, z: pZ, a: pA, b: pB, convState: pc,
+                                ssm: states[i], splitOverride: alt ? ks : pairK) else { return [] }
+                            return [ps.normed, ps.second.stateFinal, ps.second.convStack, ps.second.tape, ps.second.tapeGB]
+                        }) { pairK = ks }
+                    }
+                }
+                if let rp = runW(4, states[0]) {
+                    try checkedEval([rp.tape, rp.tapeGB])
+                    for w in 2 ... 4 {
+                        var bestK = 0
+                        for ks in cands {
+                            guard let r0 = runW(w, states[0]), let g0 = runW(w, states[0], nil, nil, 0, ks),
+                                bitEqual(r0.outputs, g0.outputs) else { continue }
+                            var okR = true
+                            if replayOK {
+                                for pk in [1, 2, 4] where okR {
+                                    guard let rR = runW(w, states[0], rp.tape, rp.tapeGB, pk),
+                                        let gR = runW(w, states[0], rp.tape, rp.tapeGB, pk, ks),
+                                        bitEqual(rR.outputs, gR.outputs) else { okR = false; break }
+                                }
+                            }
+                            guard okR else { continue }
+                            if sForced != nil || preferColdGDN("gdn w=\(w) s\(ks) vs s\(bestK)", count: states.count, run: { alt, i in
+                                runW(w, states[i], nil, nil, 0, alt ? ks : bestK)?.outputs ?? []
+                            }) { bestK = ks }
+                        }
+                        if bestK > 0 { stepK[w] = bestK }
+                    }
+                }
+            }
+            try err.check()
+            return (foldK, pairK, stepK)
+        }) ?? (0, 0, [:])
+    }
 
     // Compare every element as an integer word. Schedule the predicates
     // together so a probe needs one GPU wait instead of one per array.
@@ -1030,10 +1287,18 @@ enum Qwen4ExpGDNDeferred {
         }
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
         let pairOK = ordinaryOK && probePacked && pairEnabled
-            && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
+            && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn, splitOverride: 0)
+        let opt = ordinaryOK
+            ? probeColdOptimizations(gdn, scale: scale, probePacked: probePacked, replayOK: replayOK, pairOK: pairOK)
+            : (0, 0, [Int: Int]())
+        FileHandle.standardError.write(Data(
+            "[qwen4-gdn-opt] foldSplit=\(opt.0) pairSplit=\(opt.1) stepSplit=\(opt.2)\n".utf8))
         lock.withLock {
             selection = ordinaryOK
-                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
+                ? Selection(
+                    key: key, replay: replayOK, packed: packed, pair: pairOK,
+                    foldSplit: opt.0, stepSplit: opt.2, pairSplit: opt.1)
+                : nil
         }
         return (checked, failed)
     }
@@ -1165,11 +1430,18 @@ extension Qwen35GatedDeltaNet {
         let options = vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
-            : (replay: false, packed: Set<Int>())
+            : (replay: false, packed: Set<Int>(), split: 0)
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
         // `computed` (`qwen4PairStep`) started from this very state.
         var fused = state?.pendingReplay == nil ? computed : nil
+        func runSplit(_ ssm: MLXArray, _ p: CBv2RecurrentLayerState.PendingReplay? = nil) -> Qwen4ExpGDNDeferred.Step? {
+            Qwen4ExpGDNDeferred.stepSplit(
+                qkv: qkv, z: z, a: a, b: b, convState: convState, convWeight: conv1d.weight, ssm: ssm,
+                prevTape: p?.tape, prevTapeGB: p?.tapeGB, prevKeep: p?.keep ?? 0, aLog: aLog, dtBias: dtBias,
+                qScale: qScale, normWeight: norm.weight, eps: norm.eps,
+                keyHeads: numKHeads, valueHeads: numVHeads, kSplit: options.split)
+        }
         if fused == nil, let pending = candidate {
             func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.stepWithPrevReplay(
@@ -1180,7 +1452,8 @@ extension Qwen35GatedDeltaNet {
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
                     valueHeads: numVHeads, vec: vec, packed: packed)
             }
-            if options.packed.contains(pending.keep) { fused = replay(true) }
+            if options.split > 0, options.packed.contains(pending.keep) { fused = runSplit(pending.base, pending) }
+            if fused == nil, options.packed.contains(pending.keep) { fused = replay(true) }
             if fused == nil { fused = replay(false) }
         }
         // A replay guard miss must use the committed lazy fold for both step and commit.
@@ -1193,7 +1466,8 @@ extension Qwen35GatedDeltaNet {
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
                     keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
             }
-            if options.packed.contains(0) { fused = ordinary(true) }
+            if options.split > 0, options.packed.contains(0) { fused = runSplit(ssmState) }
+            if fused == nil, options.packed.contains(0) { fused = ordinary(true) }
             if fused == nil { fused = ordinary(false) }
         }
         guard let fused else { return nil }

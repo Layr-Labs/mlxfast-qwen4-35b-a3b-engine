@@ -14,7 +14,53 @@ import MLXNN
 /// the same chain as in the whole window. Checked at load against MLX's
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
+    enum RaceMode { case off, race, force }
+
+    static func parseRaceMode(_ key: String) -> RaceMode {
+        let r = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if r == "force" { return .force }
+        return ["0", "false", "off", "no"].contains(r ?? "") ? .off : .race
+    }
+
+    static func spreadSample<T>(_ items: [T], cap: Int) -> [T] {
+        var out = [T]()
+        let step = max(1, items.count / max(1, cap))
+        var i = 0
+        while i < items.count && out.count < cap { out.append(items[i]); i += step }
+        return out
+    }
+
+    /// Alternating cold-layer race (weights >> M5 Max SLC), selects when upper median `< cutoff`.
+    static func coldRace(
+        pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double) {
+        for alt in [false, true] {
+            let o = try run(alt)
+            guard !o.isEmpty else { return (false, 1.0) }
+            try checkedEval(o)
+        }
+        var rs = [Double]()
+        rs.reserveCapacity(pairs)
+        for t in 0 ..< pairs {
+            let af = t % 2 == 1
+            func smp(_ alt: Bool) throws -> Double? {
+                let o = try run(alt)
+                guard !o.isEmpty else { return nil }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                try checkedEval(o)
+                let dt = DispatchTime.now().uptimeNanoseconds - t0
+                return dt == 0 ? nil : Double(dt)
+            }
+            guard let a = try smp(af), let b = try smp(!af) else { return (false, 1.0) }
+            rs.append(af ? a / b : b / a)
+        }
+        let r = rs.sorted()[pairs / 2]
+        return (r < cutoff, r)
+    }
+
+    static let mode16K = parseRaceMode("DARKBLOOM_QWEN4_GDN_HALF_OUT_16K")
     nonisolated(unsafe) static var verified = false
+    nonisolated(unsafe) static var use16K = false
 
     static func supports(_ linear: Linear) -> QuantizedLinear? {
         guard let q = linear as? QuantizedLinear,
@@ -31,40 +77,84 @@ enum Qwen4ExpGDNHalfOut {
     static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
         // Launch order (`Qwen4ExpPrefillDense`).
         if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+        return launchDirect(x, q, use16K: use16K)
+    }
+
+    static func launchDirect(_ x: MLXArray, _ q: QuantizedLinear, use16K: Bool) -> MLXArray {
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
-        return kernel(
+        return (use16K ? kernel16K : kernel)(
             [x, q.weight, q.scales, q.biases!],
             template: [("T", x.dtype), ("K", k), ("N", n)],
             grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
     }
 
-    /// Both halves of a 512-row window against MLX's whole-window result.
-    static func preCheck(_ linear: Linear?) {
+    /// Both halves of a 512-row window against MLX's whole-window result, plus
+    /// cold-layer race of the 16,384 B `r4_xor` BCF kernel vs 18,432 B staged.
+    static func preCheck(_ linear: Linear?, coldBanks: [Linear] = []) {
         verified = false
+        use16K = false
         guard let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
+        var pick16K = false
+        var note16K = "off"
         let ok = (try? withError { error -> Bool in
+            var flats = [MLXArray]()
+            var wants = [MLXArray]()
             for seed in 0 ..< 2 {
                 let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
                 let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
                 let flat = x.reshaped([512, k])
                 let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+                    [launchDirect(flat[..<256], q, use16K: false),
+                     launchDirect(flat[256...], q, use16K: false)], axis: 0)
                 try error.check()
                 try checkedEval(want, got)
                 guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
+                flats.append(flat)
+                wants.append(want)
+            }
+            if mode16K != .off {
+                (pick16K, note16K) = try check16K(
+                    q, k: k, flats: flats, wants: wants, coldBanks: coldBanks, error: error)
             }
             return true
         }) ?? false
         verified = ok
+        use16K = ok && pick16K
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
-            Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
+            Data(String(
+                format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@ (16k=%@), %.0f ms\n",
+                ok ? "same" : "DIFFERENT, off", note16K, ms).utf8))
+    }
+
+    private static func check16K(
+        _ q: QuantizedLinear, k: Int, flats: [MLXArray], wants: [MLXArray],
+        coldBanks: [Linear], error: ErrorBox
+    ) throws -> (Bool, String) {
+        for i in 0 ..< flats.count {
+            let g = concatenated([launchDirect(flats[i][..<256], q, use16K: true), launchDirect(flats[i][256...], q, use16K: true)], axis: 0)
+            try error.check(); try checkedEval(g)
+            if !Qwen4ExpPrefillMoE.sameBits(wants[i], g) { return (false, "mismatch") }
+        }
+        if mode16K == .force { return (true, "forced") }
+        var ms = [QuantizedLinear]()
+        for lin in coldBanks { if let b = supports(lin), b.weight.shape == q.weight.shape { ms.append(b) } }
+        let qs = spreadSample(ms, cap: 16)
+        guard qs.count >= 8 else { return (false, "no-cold") }
+        let xh = MLXRandom.normal([256, k], key: MLXRandom.key(6310)).asType(.bfloat16)
+        try checkedEval(xh)
+        let r = try coldRace(pairs: 12, cutoff: 0.985) { alt in
+            var o = [MLXArray](); o.reserveCapacity(qs.count)
+            for b in qs { o.append(launchDirect(xh, b, use16K: alt)) }
+            return o
+        }
+        return (r.won, String(format: "%@ %.4f (%dc)", r.won ? "bcf16k" : "kept18k", r.ratio, qs.count))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -81,6 +171,90 @@ enum Qwen4ExpGDNHalfOut {
         header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + staged + "\n",
         ensureRowContiguous: true)
+
+    /// 16,384 B TGP (`2 TGs/core`), 85 GPR, 0 B spill, `r4_xor` BCF + `2x packed_uint4`.
+    private static let kernel16K = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_bcf16k",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+threadgroup T Ws[8192];
+qwen4_dense_bcf16k<T, K, N>(x, w, scales, biases, y, Ws, int(x_shape[0]),
+  threadgroup_position_in_grid, simdgroup_index_in_threadgroup, ushort(thread_index_in_simdgroup));
+""",
+        header: Qwen4ExpHCPrefillNax.header + bcf16KHeader,
+        ensureRowContiguous: true)
+
+    static let bcf16KHeader = #"""
+#define Q4U _Pragma("clang loop unroll(full)")
+struct Q4DenseStage8BCF {
+  uint32_t wv[8]; float s, b;
+  inline void fetch(const device uint32_t* p, float sc, float bs) thread {
+    const uint4 a = uint4(((const device packed_uint4*)p)[0]), c = uint4(((const device packed_uint4*)p)[1]);
+    wv[0]=a.x; wv[1]=a.y; wv[2]=a.z; wv[3]=a.w; wv[4]=c.x; wv[5]=c.y; wv[6]=c.z; wv[7]=c.w; s=sc; b=bs;
+  }
+  template <typename T> inline void store(threadgroup T* d, int o0, int o1) thread const {
+    Q4U for (int i = 0; i < 8; i++) {
+      vec<T, 4> v; Q4U for (int j = 0; j < 4; j++) v[j] = T(s * float((wv[i] >> (8 * j)) & 0xffu) + b);
+      *(threadgroup vec<T, 4>*)(d + (i >> 2) * 1024 + ((i & 2) ? o1 : o0) + (i & 1) * 4) = v;
+    }
+  }
+};
+inline int q4_bcf_lo(short2 c) { return ((c.y >> 2) & 1) * 64 + (c.y & 3) * 8 + (((c.y >> 2) ^ (c.x >> 3)) & 1) * 32 + (c.x & 4); }
+template <typename T> inline vec<T, 8> q4_ld_b(const threadgroup T* p) {
+  const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)p, u1 = *(const threadgroup vec<T, 4>*)(p + 128);
+  return vec<T, 8>(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3]);
+}
+template <typename T, int K, int N>
+inline void qwen4_dense_bcf16k(
+  const device T* x, const device uint32_t* w, const device T* sc, const device T* bs,
+  device T* y, threadgroup T* Ws, int M, uint3 tid, uint sg, ushort lane) {
+  const int yr = int(tid.y) * 64, yc = int(tid.x) * 64, tix = int(sg) * 32 + int(lane), bi = tix >> 1, bj = tix & 1;
+  const device uint32_t* ls = w + size_t(yc + bi) * (K / 4) + bj * 8;
+  const device T* lsc = sc + size_t(yc + bi) * (K / 64), *lbs = bs + size_t(yc + bi) * (K / 64);
+  const int o0 = ((bi >> 2) & 1) * 32, o1 = o0 ^ 32;
+  threadgroup T* ld = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+  Q4DenseStage8BCF st;
+  const int tr = min(64, M - yr), sm = 16 * int(sg), rows = min(16, tr - sm);
+  const short2 c = hcn_frag_coord(lane);
+  const int lo = q4_bcf_lo(c), r0 = min(sm + int(c.y), tr - 1), r1 = min(sm + int(c.y) + 8, tr - 1);
+  const device T* x0 = x + size_t(yr + r0) * K + c.x, *x1 = x + size_t(yr + r1) * K + c.x;
+  hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+  st.fetch(ls, float(lsc[0]), float(lbs[0])); st.store(ld, o0, o1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int k = 0, it = 0; k < K; k += 64, it++) {
+    const bool more = k + 64 < K;
+    if (more) st.fetch(ls + (it + 1) * 16, float(lsc[it + 1]), float(lbs[it + 1]));
+    if (rows > 0) {
+      const threadgroup T* ws = Ws + (it & 1) * 4096 + lo;
+      _Pragma("clang loop unroll(disable)")
+      for (short s = 0; s < 4; s++) {
+        const threadgroup T* ps = ws + s * 1024;
+        const vec<T, 4> u0 = *(const device vec<T, 4>*)(x0 + k + s * 16), u1 = *(const device vec<T, 4>*)(x1 + k + s * 16);
+        vec<T, 8> a(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3]);
+        hcn_mma<T>(D[0], D[1], a, q4_ld_b<T>(ps), q4_ld_b<T>(ps + 256));
+        hcn_mma<T>(D[2], D[3], a, q4_ld_b<T>(ps + 512), q4_ld_b<T>(ps + 768));
+      }
+    }
+    if (more) { st.store(ld + ((it + 1) & 1) * 4096, o0, o1); threadgroup_barrier(mem_flags::mem_threadgroup); }
+  }
+  if (rows <= 0) return;
+  device T* yp = y + size_t(yr + sm) * N + yc;
+  if (rows == 16) {
+    Q4U for (short j = 0; j < 4; j++) Q4U for (short h = 0; h < 2; h++) {
+      vec<T, 4> o; Q4U for (short i = 0; i < 4; i++) o[i] = T(D[j][h * 4 + i]);
+      *(device vec<T, 4>*)(yp + size_t(c.y + h * 8) * N + j * 16 + c.x) = o;
+    }
+  } else {
+    for (short j = 0; j < 4; j++) for (short i = 0; i < 8; i++) {
+      const int r = c.y + (i / 4) * 8, col = j * 16 + c.x + (i % 4);
+      if (r < rows) yp[size_t(r) * N + col] = T(D[j][i]);
+    }
+  }
+}
+#undef Q4U
+
+"""#
 
     // MLX quantized_nax.h (Apple, MIT): pack helpers, dequantize, the staged
     // loader and qmm_t_nax_staged_impl, unchanged except that K, N and M are

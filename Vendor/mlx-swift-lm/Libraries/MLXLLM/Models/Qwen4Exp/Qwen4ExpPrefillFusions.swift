@@ -35,12 +35,15 @@ private func qwen4Shot4Noise(_ shape: [Int], seed: UInt64, scale: Float) -> MLXA
 enum Qwen4ExpMoEPrefillCombine {
     static let flag = "DARKBLOOM_QWEN4_MOE_PREFILL_FUSED_COMBINE"
     static let vecFlag = "DARKBLOOM_QWEN4_PFMOE_VEC_COMBINE"
+    static let vec8Flag = "DARKBLOOM_QWEN4_PFMOE_COMBINE_VEC8"
     static let enabledByEnvironment = !qwen4Shot4Off(flag)
     static let vecEnabledByEnvironment = !qwen4Shot4Off(vecFlag)
+    static let vec8Mode = Qwen4ExpGDNHalfOut.parseRaceMode(vec8Flag)
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedFlag = false
     nonisolated(unsafe) private static var vecVerifiedFlag = false
+    nonisolated(unsafe) private static var vec8VerifiedFlag = false
     /// Set by `preCheck` only.
     static var verified: Bool { lock.withLock { verifiedFlag } }
 
@@ -50,7 +53,9 @@ enum Qwen4ExpMoEPrefillCombine {
         sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
         sharedGate: MLXArray, sharedY: MLXArray, outputShape: [Int]
     ) -> MLXArray? {
-        let (isVerified, useVec) = lock.withLock { (verifiedFlag, vecVerifiedFlag) }
+        let (isVerified, useVec, useVec8) = lock.withLock {
+            (verifiedFlag, vecVerifiedFlag, vec8VerifiedFlag)
+        }
         guard enabledByEnvironment, isVerified,
             covers(
                 sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
@@ -58,7 +63,8 @@ enum Qwen4ExpMoEPrefillCombine {
         else { return nil }
         return launch(
             sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
-            sharedGate: sharedGate, sharedY: sharedY, vectorized: useVec
+            sharedGate: sharedGate, sharedY: sharedY,
+            width: useVec8 ? 8 : (useVec ? 4 : 1)
         ).reshaped(outputShape)
     }
 
@@ -83,7 +89,7 @@ enum Qwen4ExpMoEPrefillCombine {
 
     private static func launch(
         sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
-        sharedGate: MLXArray, sharedY: MLXArray, vectorized: Bool
+        sharedGate: MLXArray, sharedY: MLXArray, width: Int
     ) -> MLXArray {
         let hidden = sortedOutputs.dim(1)
         let tokens = weights.dim(0)
@@ -91,13 +97,12 @@ enum Qwen4ExpMoEPrefillCombine {
             sortedOutputs, inverseOrder, weights, sharedGate.reshaped([tokens]),
             sharedY.reshaped([tokens, hidden]),
         ]
-        if vectorized {
-            let hidden4 = hidden / 4
-            let tgx = min(64, hidden4)
-            return vec4Kernel(
+        if width == 8 || width == 4 {
+            let h = hidden / width
+            return (width == 8 ? vec8Kernel : vec4Kernel)(
                 inputs,
                 template: [("T", sortedOutputs.dtype), ("K", weights.dim(1))],
-                grid: (hidden4, tokens, 1), threadGroup: (tgx, 4, 1),
+                grid: (h, tokens, 1), threadGroup: (min(64, h), 4, 1),
                 outputShapes: [[tokens, hidden]], outputDTypes: [.bfloat16])[0]
         }
         return kernel(
@@ -108,14 +113,16 @@ enum Qwen4ExpMoEPrefillCombine {
     }
 
     /// Bit check against the two-launch path at T = 17, 128 and 512 (K = 8,
-    /// H = 2048), three magnitudes. One mismatch falls back from vec4 to scalar,
-    /// or keeps today's two-launch path.
+    /// H = 2048), three magnitudes. Also verifies and load-races 128-bit `vec8`
+    /// against `vec4` on 512-token probes.
     @discardableResult
     static func preCheck(hidden: Int = 2_048, topK: Int = 8) -> (checked: Int, failed: Int) {
         guard enabledByEnvironment, Qwen4ExpFusions.isEnabled,
             Qwen4WeightedExpertUnsort.isEnabled()
         else { return (0, 0) }
-        func checkVariant(vectorized: Bool) -> (checked: Int, failed: Int) {
+        typealias Probe = (s: MLXArray, inv: MLXArray, w: MLXArray, g: MLXArray, sh: MLXArray)
+        var probes512 = [Probe]()
+        func checkVariant(width: Int, capture512: Bool = false) -> (checked: Int, failed: Int) {
             var checked = 0
             var failed = 0
             for (index, tokens) in [17, 128, 512].enumerated() {
@@ -136,9 +143,13 @@ enum Qwen4ExpMoEPrefillCombine {
                             sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
                             sharedGate: gate, sharedY: shared)
                     else { return (checked, checked) }
+                    if capture512 && tokens == 512 {
+                        eval(sorted, inverse, weights, gate, shared)
+                        probes512.append((sorted, inverse, weights, gate, shared))
+                    }
                     let got = launch(
                         sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
-                        sharedGate: gate, sharedY: shared, vectorized: vectorized
+                        sharedGate: gate, sharedY: shared, width: width
                     ).reshaped([1, tokens, hidden])
                     let want = Qwen4ExpFusions.sharedExpertCombine(
                         weightedExpertUnsort(
@@ -153,22 +164,35 @@ enum Qwen4ExpMoEPrefillCombine {
             return (checked, failed)
         }
         if vecEnabledByEnvironment {
-            let vecRes = checkVariant(vectorized: true)
-            if vecRes.checked > 0 && vecRes.failed == 0 {
-                lock.withLock {
-                    verifiedFlag = true
-                    vecVerifiedFlag = true
+            let v4 = checkVariant(width: 4, capture512: vec8Mode != .off)
+            if v4.checked > 0 && v4.failed == 0 {
+                var use8 = false, note = ""
+                if vec8Mode != .off {
+                    let v8 = checkVariant(width: 8)
+                    if v8.checked > 0 && v8.failed == 0 {
+                        if vec8Mode == .force { use8 = true; note = ", vec8 forced" }
+                        else if probes512.count == 3 {
+                            use8 = (try? Qwen4ExpKernelChoice.preferAlternative(
+                                "moe prefill combine vec8 vs vec4", outputs: 1, trials: 16, cutoff: 0.985
+                            ) { alt, i in
+                                let p = probes512[i]
+                                return [launch(sortedOutputs: p.s, inverseOrder: p.inv, weights: p.w, sharedGate: p.g, sharedY: p.sh, width: alt ? 8 : 4)]
+                            }) ?? false
+                            note = use8 ? ", vec8 selected" : ", vec8 kept vec4"
+                        }
+                    } else { note = ", vec8 \(v8.failed) bad" }
                 }
-                qwen4Shot4Log("moe-prefill-combine vec4 self-check: \(vecRes.checked) probes, 0 mismatched")
-                return vecRes
+                lock.withLock { verifiedFlag = true; vecVerifiedFlag = true; vec8VerifiedFlag = use8 }
+                qwen4Shot4Log("moe-prefill-combine vec4 self-check: \(v4.checked) probes, 0 mismatched\(note)")
+                return v4
             }
-            qwen4Shot4Log(
-                "moe-prefill-combine vec4 self-check: \(vecRes.checked) probes, \(vecRes.failed) mismatched (falling back to scalar)")
+            qwen4Shot4Log("moe-prefill-combine vec4 self-check: \(v4.checked) probes, \(v4.failed) mismatched (falling back to scalar)")
         }
-        let scalarRes = checkVariant(vectorized: false)
+        let scalarRes = checkVariant(width: 1)
         lock.withLock {
             verifiedFlag = scalarRes.checked > 0 && scalarRes.failed == 0
             vecVerifiedFlag = false
+            vec8VerifiedFlag = false
         }
         qwen4Shot4Log(
             "moe-prefill-combine self-check: \(scalarRes.checked) probes, \(scalarRes.failed) mismatched"
@@ -198,7 +222,49 @@ enum Qwen4ExpMoEPrefillCombine {
           acc[2] = acc[2] + w2;
           acc[3] = acc[3] + w3;
         }
+        template <typename T>
+        inline void qwen4_combine_vec8_step(
+          thread vec<T, 4>& a0, thread vec<T, 4>& a1, const device uint4* s8,
+          uint row, uint h8, uint f8, T wt) {
+          #pragma clang fp contract(off)
+          const uint4 raw = s8[size_t(row) * size_t(h8) + size_t(f8)];
+          const vec<T, 4> v0 = as_type<vec<T, 4>>(raw.xy), v1 = as_type<vec<T, 4>>(raw.zw);
+          const float wf = (float)wt;
+          for (int c = 0; c < 4; ++c) {
+            const T w0 = (T)((float)v0[c] * wf), w1 = (T)((float)v1[c] * wf);
+            a0[c] = a0[c] + w0; a1[c] = a1[c] + w1;
+          }
+        }
+
         """
+
+    private static let vec8Kernel = MLXFast.metalKernel(
+        name: "qwen4_moe_prefill_unsort_combine_shared_vec8",
+        inputNames: ["sorted_outputs", "inverse_order", "weights", "gate", "shared"],
+        outputNames: ["output"],
+        source: """
+#pragma clang fp contract(off)
+const uint f8 = thread_position_in_grid.x, tok = thread_position_in_grid.y, h8 = threads_per_grid.x, base = tok * (uint)K;
+const device uint4* s8 = (const device uint4*)sorted_outputs;
+vec<T, 4> a0 = vec<T, 4>((T)0), a1 = vec<T, 4>((T)0);
+if (K == 8) {
+  const uint4 r[2] = {*((const device uint4*)(inverse_order + base)), *((const device uint4*)(inverse_order + base + 4))};
+  const uint4 wr = *((const device uint4*)(weights + base));
+  const vec<T, 4> w[2] = {as_type<vec<T, 4>>(wr.xy), as_type<vec<T, 4>>(wr.zw)};
+  for (int p = 0; p < 2; ++p) for (int i = 0; i < 4; ++i) qwen4_combine_vec8_step(a0, a1, s8, r[p][i], h8, f8, w[p][i]);
+} else {
+  for (uint slot = 0; slot < (uint)K; ++slot) qwen4_combine_vec8_step(a0, a1, s8, inverse_order[base + slot], h8, f8, weights[base + slot]);
+}
+const T s = Qwen4PrefillCombineSigmoid()(gate[tok]);
+const size_t oi = size_t(tok) * size_t(h8) + size_t(f8);
+const uint4 sh = ((const device uint4*)shared)[oi];
+const vec<T, 4> sh0 = as_type<vec<T, 4>>(sh.xy), sh1 = as_type<vec<T, 4>>(sh.zw);
+vec<T, 4> o0, o1;
+for (int c = 0; c < 4; ++c) { const T ws0 = s * sh0[c], ws1 = s * sh1[c]; o0[c] = a0[c] + ws0; o1[c] = a1[c] + ws1; }
+((device uint4*)output)[oi] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+""",
+        header: sigmoidHeader,
+        ensureRowContiguous: true)
 
     private static let vec4Kernel = MLXFast.metalKernel(
         name: "qwen4_moe_prefill_unsort_combine_shared_vec4",

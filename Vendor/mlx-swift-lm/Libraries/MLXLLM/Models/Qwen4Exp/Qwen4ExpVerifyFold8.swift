@@ -64,10 +64,23 @@ enum Qwen4ExpVerifyFold8 {
         return rowsOverride ?? (tokenRows <= 2 ? 4 : 3)
     }
 
+    static let compactMode: (enabled: Bool, force: String?) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_FOLD8_COMPACT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "no", "off"].contains(raw) { return (false, nil) }
+        if raw.isEmpty || ["1", "true", "yes", "on"].contains(raw) { return (true, nil) }
+        return (true, raw)
+    }()
+
     private struct VerdictKey: Hashable {
         let sizes: [Int]
         let tokenRows: Int
         let rowsPerSG: Int
+    }
+
+    private struct CompactKey: Hashable {
+        let sizes: [Int]
+        let tokenRows: Int
     }
 
     private struct MetaKey: Hashable {
@@ -80,10 +93,12 @@ enum Qwen4ExpVerifyFold8 {
         let tokenRows: Int
         let rowsPerSG: Int
         let leading: [Int]
+        let compact: Bool
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verdicts: [VerdictKey: Bool] = [:]
+    nonisolated(unsafe) private static var compactSelection: [CompactKey: Int] = [:]
     nonisolated(unsafe) private static var metaCache: [MetaKey: (meta: MLXArray, totalTiles: Int)] = [:]
     nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
@@ -125,9 +140,10 @@ enum Qwen4ExpVerifyFold8 {
             (used == 2 && (1 ... 4).contains(rows))
                 || (used == 4 && ((2 ... 4).contains(rows) || rows == 8))
         else { return nil }
-        let r = rowsPerSimdgroup(for: rows)
-        guard validate(projections, minRows: r) else { return nil }
         let sizes = projections.map { $0.weight.dim(0) }
+        let compactRows = lock.withLock { compactSelection[CompactKey(sizes: sizes, tokenRows: rows)] }
+        let r = compactRows ?? rowsPerSimdgroup(for: rows)
+        guard validate(projections, minRows: r) else { return nil }
         let vKey = VerdictKey(sizes: sizes, tokenRows: rows, rowsPerSG: r)
         guard ensureVerdict(key: vKey, projections: projections, when: "first use") else {
             return nil
@@ -135,7 +151,7 @@ enum Qwen4ExpVerifyFold8 {
         let leading = Array(x.shape.dropLast())
         return dispatch(
             x: x, projections: projections, sizes: sizes, tokenRows: rows, rowsPerSG: r,
-            leading: leading)
+            leading: leading, compact: compactRows != nil)
     }
 
     /// Load-time `0-ULP` `.uint16` self-check across requested widths.
@@ -327,17 +343,19 @@ enum Qwen4ExpVerifyFold8 {
 
     private static func dispatch(
         x: MLXArray, projections: [Qwen4ExpTileProjection], sizes: [Int],
-        tokenRows: Int, rowsPerSG: Int, leading: [Int]
+        tokenRows: Int, rowsPerSG: Int, leading: [Int], compact: Bool = false
     ) -> [MLXArray]? {
         let (meta, totalTiles) = cachedMeta(sizes: sizes, rowsPerSG: rowsPerSG)
-        let lKey = LaunchKey(sizes: sizes, tokenRows: tokenRows, rowsPerSG: rowsPerSG, leading: leading)
+        let lKey = LaunchKey(
+            sizes: sizes, tokenRows: tokenRows, rowsPerSG: rowsPerSG, leading: leading,
+            compact: compact)
         let launch: MLXFast.MLXFastKernel.Launch? = lock.withLock {
             if let hit = launchCache[lKey] { return hit }
             guard let built = makeLaunch(
                 used: projections.count, sizes: sizes, totalTiles: totalTiles,
-                tokenRows: tokenRows, rowsPerSG: rowsPerSG, leading: leading)
+                tokenRows: tokenRows, rowsPerSG: rowsPerSG, leading: leading, compact: compact)
             else { return nil }
-            if launchCache.count < 64 { launchCache[lKey] = built }
+            if launchCache.count < 128 { launchCache[lKey] = built }
             return built
         }
         guard let launch else { return nil }
@@ -355,57 +373,95 @@ enum Qwen4ExpVerifyFold8 {
     }
 
     private static func makeLaunch(
-        used: Int, sizes: [Int], totalTiles: Int, tokenRows: Int, rowsPerSG: Int, leading: [Int]
+        used: Int, sizes: [Int], totalTiles: Int, tokenRows: Int, rowsPerSG: Int, leading: [Int],
+        compact: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        let kernel = used == 2 ? pairKernel : quadKernel
+        let kernel: MLXFast.MLXFastKernel
+        if compact && useLaneSums {
+            kernel = used == 2 ? compactPairKernel : compactQuadKernel
+        } else {
+            kernel = used == 2 ? pairKernel : quadKernel
+        }
         let grid = (32, 2, totalTiles)
         let tg = (32, 2, 1)
         let shapes = sizes.map { leading + [$0] }
         let dtypes = Array(repeating: DType.bfloat16, count: used)
-        switch (tokenRows, rowsPerSG) {
-        case (1, 3):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 1), ("ROWS", 3)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (1, 4):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 1), ("ROWS", 4)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (2, 3):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 2), ("ROWS", 3)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (2, 4):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 2), ("ROWS", 4)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (3, 3):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 3), ("ROWS", 3)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (3, 4):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 3), ("ROWS", 4)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (4, 3):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 4), ("ROWS", 3)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (4, 4):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 4), ("ROWS", 4)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (8, 2):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 8), ("ROWS", 2)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        case (8, 3):
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("TC", 8), ("ROWS", 3)],
-                grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
-        default:
-            return nil
+        let tpl: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("TC", tokenRows), ("ROWS", rowsPerSG),
+        ]
+        guard (1 ... 4).contains(tokenRows) && (rowsPerSG == 3 || rowsPerSG == 4)
+            || (tokenRows == 8 && (rowsPerSG == 2 || rowsPerSG == 3))
+        else { return nil }
+        return kernel.prepare(
+            template: tpl, grid: grid, threadGroup: tg, outputShapes: shapes, outputDTypes: dtypes)
+    }
+
+    static func refineCold(_ layers: [Qwen4ExpDecoderLayer]) {
+        lock.withLock { compactSelection.removeAll(); launchCache.removeAll() }
+        guard isEnabled, compactMode.enabled, useLaneSums, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpAffineQMM.isEnabled(), Qwen4ExpAffineQMV.isEnabled()
+        else { return }
+        var pleB = [[Qwen4ExpTileProjection]](), qsaB = [[Qwen4ExpTileProjection]](), qsaK = [[Qwen4ExpTileProjection]]()
+        let pack: (Linear) -> Qwen4ExpTileProjection? = { Qwen4ExpMoEDecodeFolds.qmvPacking($0, rows: 1) }
+        for l in layers {
+            if let p = l.ple, let p0 = pack(p.keyProj), let p1 = pack(p.valueProj), validate([p0, p1], minRows: 4) { pleB.append([p0, p1]) }
+            if let a = l.selfAttn, let p0 = pack(a.qProj), let p1 = pack(a.kProj), let p2 = pack(a.vProj) {
+                if let p3 = pack(a.indexer.indexQKProj), validate([p0, p1, p2, p3], minRows: 4) { qsaB.append([p0, p1, p2, p3]) }
+                if let kL = a.indexer.denseKeyOnlyLinear(), let p3 = pack(kL), validate([p0, p1, p2, p3], minRows: 4) { qsaK.append([p0, p1, p2, p3]) }
+            }
         }
+        var spPLE = [[Qwen4ExpTileProjection]]()
+        if pleB.count > 12 { for i in 0 ..< 12 { spPLE.append(pleB[i * (pleB.count - 1) / 11]) } } else { spPLE = pleB }
+        var sum = [String]()
+        func race(_ name: String, _ banks: [[Qwen4ExpTileProjection]], _ widths: [Int]) {
+            guard let b0 = banks.first else { return }
+            var sz = [Int]()
+            for p in b0 { sz.append(p.weight.dim(0)) }
+            let nC = banks.count, stepN = min(4, nC)
+            for w in widths {
+                let incR = rowsPerSimdgroup(for: w), cr = w == 8 ? 2 : 3
+                var prs = [MLXArray]()
+                for (i, sc) in [Float(0.5), 4.0, 0.01].enumerated() {
+                    prs.append((MLXRandom.normal([1, w, supportedInputDim], key: MLXRandom.key(UInt64(0x5646_8000 + w * 16 + i))) * sc).asType(.bfloat16))
+                }
+                prs.append(makeEdgeProbe(rows: w))
+                var ok = true
+                for pr in prs {
+                    guard let r = dispatch(x: pr, projections: b0, sizes: sz, tokenRows: w, rowsPerSG: incR, leading: [1, w], compact: false),
+                        let g = dispatch(x: pr, projections: b0, sizes: sz, tokenRows: w, rowsPerSG: cr, leading: [1, w], compact: true),
+                        g.count == r.count else { ok = false; break }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation(); eval(r + g)
+                    for idx in g.indices {
+                        if notEqual(g[idx].view(dtype: .uint16), r[idx].view(dtype: .uint16)).asType(.int32).sum().item(Int.self) != 0 { ok = false; break }
+                    }
+                    if !ok { break }
+                }
+                guard ok else { sum.append("\(name)w\(w)=MISMATCH"); continue }
+                let take: Bool = compactMode.force.map { $0 == "force" || $0 == "r\(cr)" } ?? ((try? Qwen4ExpKernelChoice.preferAlternative(
+                    "verify fold8 cold \(name)w\(w) cr\(cr) vs stock\(incR)",
+                    outputs: stepN * sz.count, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                ) { alt, i in
+                    var out = [MLXArray](); out.reserveCapacity(stepN * sz.count)
+                    for s in 0 ..< stepN {
+                        guard let y = dispatch(x: prs[0], projections: banks[(i * stepN + s) % nC], sizes: sz,
+                                               tokenRows: w, rowsPerSG: alt ? cr : incR, leading: [1, w], compact: alt)
+                        else { return [] }
+                        out.append(contentsOf: y)
+                    }
+                    return out
+                }) ?? false)
+                if take {
+                    lock.withLock {
+                        compactSelection[CompactKey(sizes: sz, tokenRows: w)] = cr
+                        verdicts[VerdictKey(sizes: sz, tokenRows: w, rowsPerSG: cr)] = true
+                    }
+                    sum.append("\(name)w\(w)=r\(cr)")
+                } else { sum.append("\(name)w\(w)=stock") }
+            }
+        }
+        race("ple_", spPLE, [2, 3, 4])
+        if Qwen4ExpTileQMV.enabledInProcess { race("qsa_", qsaB, [2, 3, 4, 8]); race("qsak_", qsaK, [2, 3, 4, 8]) }
+        if !sum.isEmpty { FileHandle.standardError.write(Data("[qwen4-verify-fold8-compact] \(sum.joined(separator: " "))\n".utf8)) }
     }
 
     private static let useLaneSums: Bool = {
@@ -584,4 +640,43 @@ enum Qwen4ExpVerifyFold8 {
             """,
         header: kernelHeader,
         ensureRowContiguous: true)
+
+    private static let compactKernelHeader: String = kernelHeader
+        .replacingOccurrences(
+            of: "for (uint step = 0u; step < 8u; ++step) {",
+            with: "#pragma clang loop unroll(disable)\nfor (uint step = 0u; step < 8u; ++step) {")
+        .replacingOccurrences(
+            of: "_Pragma(\"clang loop unroll(full)\")\n        for (int t = 0; t < TC; ++t) {",
+            with: "#pragma clang loop unroll(disable)\nfor (int t = 0; t < TC; ++t) {")
+        + "\n"
+
+    private static let compactPairKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_fold8_pair_compact",
+        inputNames: ["x", "w0", "scales0", "biases0", "w1", "scales1", "biases1", "meta"],
+        outputNames: ["y0", "y1"],
+        source: """
+const uint z = threadgroup_position_in_grid.z, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, t1 = meta[2];
+const bool b0 = z < t1;
+vf8_project_bank<T, TC, ROWS>(x, b0 ? w0 : w1, b0 ? scales0 : scales1, b0 ? biases0 : biases1, b0 ? y0 : y1, b0 ? meta[0] : meta[1], b0 ? z : z - t1, sg, lane);
+""",
+        header: compactKernelHeader, ensureRowContiguous: true)
+
+    private static let compactQuadKernel = MLXFast.metalKernel(
+        name: "qwen4_verify_fold8_quad_compact",
+        inputNames: [
+            "x", "w0", "scales0", "biases0", "w1", "scales1", "biases1",
+            "w2", "scales2", "biases2", "w3", "scales3", "biases3", "meta",
+        ],
+        outputNames: ["y0", "y1", "y2", "y3"],
+        source: """
+const uint z = threadgroup_position_in_grid.z, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint t1 = meta[4], t2 = meta[5], t3 = meta[6];
+const device uint* w; const device T* sc; const device T* bs; device T* y; uint ns, nt;
+if (z < t1) { w = w0; sc = scales0; bs = biases0; y = y0; ns = meta[0]; nt = z; }
+else if (z < t2) { w = w1; sc = scales1; bs = biases1; y = y1; ns = meta[1]; nt = z - t1; }
+else if (z < t3) { w = w2; sc = scales2; bs = biases2; y = y2; ns = meta[2]; nt = z - t2; }
+else { w = w3; sc = scales3; bs = biases3; y = y3; ns = meta[3]; nt = z - t3; }
+vf8_project_bank<T, TC, ROWS>(x, w, sc, bs, y, ns, nt, sg, lane);
+""",
+        header: compactKernelHeader, ensureRowContiguous: true)
 }

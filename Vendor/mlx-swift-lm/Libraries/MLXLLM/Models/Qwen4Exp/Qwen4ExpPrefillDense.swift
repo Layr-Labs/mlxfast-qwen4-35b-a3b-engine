@@ -49,13 +49,17 @@ enum Qwen4ExpPrefillDense {
     /// The whole window and its halves (`Qwen4ExpGDNPrefill`).
     private static let parts = [512, 256]
 
+    private static let mode16K = Qwen4ExpGDNHalfOut.parseRaceMode("DARKBLOOM_QWEN4_PREFILL_DENSE_16K")
+    private static let outMode = Qwen4ExpGDNHalfOut.parseRaceMode("DARKBLOOM_QWEN4_PREFILL_DENSE_OUT")
+
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
+    nonisolated(unsafe) private static var table:
+        [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, use16K: Bool)] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
-    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear)? {
+    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, use16K: Bool)? {
         lock.withLock { table[ObjectIdentifier(bank)] }
     }
 
@@ -74,7 +78,7 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]))
+        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), use16K: e.use16K)
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
@@ -83,13 +87,15 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x)
+        return run(e.kind, e.bank, x, use16K: e.use16K)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
-    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
+    private static func run(
+        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, use16K: Bool = false
+    ) -> MLXArray {
         let rows = x.dim(0)
-        return kernel(
+        return (use16K ? kernel16K : kernel)(
             [x, bank.weight, bank.scales, bank.biases!],
             template: [
                 ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
@@ -103,53 +109,117 @@ enum Qwen4ExpPrefillDense {
 
     static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention]) {
         guard active else { return }
+        lock.withLock { table = [:] }
         let start = DispatchTime.now().uptimeNanoseconds
         // The fused in-projection is private to its layer: a call of
         // `projectInputs` passes it through `apply`. Nothing is evaluated.
-        var jobs = [(Kind, Linear)]()
+        var byKind: [Kind: [(Linear, QuantizedLinear)]] = [:]
+        func addSupported(_ kind: Kind, _ linear: Linear) {
+            guard let q = Qwen4ExpGDNHalfOut.supports(linear), q.weight.dim(0) == kind.n,
+                q.weight.dim(1) * 4 == kind.k
+            else { return }
+            byKind[kind, default: []].append((linear, q))
+        }
         for layer in gdn {
             capturing = true
             captured = []
             _ = layer.projectInputs(
                 MLXArray.zeros([1, 512, Kind.gdnIn.k], dtype: .bfloat16), B: 1, S: 512)
             capturing = false
-            if captured.count == 1 { jobs.append((.gdnIn, captured[0])) }
+            if captured.count == 1 { addSupported(.gdnIn, captured[0]) }
+            addSupported(.gdnOut, layer.outProj)
         }
         captured = []
-        jobs += gdn.map { (.gdnOut, $0.outProj) }
-        jobs += attention.map { (.qsaQ, $0.qProj) }
-        jobs += attention.map { (.qsaO, $0.oProj) }
+        for attn in attention {
+            addSupported(.qsaQ, attn.qProj)
+            addSupported(.qsaO, attn.oProj)
+        }
 
-        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)]()
+        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, use16K: Bool)]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
-        for (kind, linear) in jobs where kinds.contains(kind.name) {
-            guard let q = Qwen4ExpGDNHalfOut.supports(linear), q.weight.dim(0) == kind.n,
-                q.weight.dim(1) * 4 == kind.k
-            else { continue }
-            if verify(kind, linear, q) {
-                next[ObjectIdentifier(linear)] = (kind, q)
-                same[kind, default: 0] += 1
-            } else {
-                different[kind, default: 0] += 1
+        var notes = [String]()
+        for kind in Kind.allCases {
+            let entries = byKind[kind] ?? []
+            guard !entries.isEmpty else { continue }
+            let inDefault = kinds.contains(kind.name)
+            let tryOut16K = !inDefault && (kind == .gdnOut || kind == .qsaO)
+                && outMode != .off && mode16K != .off
+            guard inDefault || tryOut16K else { continue }
+
+            let (serveKind, pick16K, note) = select16K(
+                kind: kind, entries: entries, inDefault: inDefault, tryOut16K: tryOut16K)
+            if let note { notes.append(note) }
+            guard serveKind else { continue }
+            for (linear, q) in entries {
+                if verify(kind, linear, q, use16K: pick16K) {
+                    next[ObjectIdentifier(linear)] = (kind, q, pick16K)
+                    same[kind, default: 0] += 1
+                } else if pick16K && inDefault && verify(kind, linear, q, use16K: false) {
+                    next[ObjectIdentifier(linear)] = (kind, q, false)
+                    same[kind, default: 0] += 1
+                } else {
+                    different[kind, default: 0] += 1
+                }
             }
         }
         lock.withLock { table = next }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        let list = Kind.allCases.map { kind -> String in
+        var list = [String]()
+        for kind in Kind.allCases {
             let bad = different[kind] ?? 0
-            return "\(kind.name) \(same[kind] ?? 0) of \(jobs.filter { $0.0 == kind }.count)"
-                + (bad > 0 ? " (\(bad) DIFFERENT, stock)" : "")
+            let total = byKind[kind]?.count ?? 0
+            list.append(
+                "\(kind.name) \(same[kind] ?? 0) of \(total)"
+                    + (bad > 0 ? " (\(bad) DIFFERENT, stock)" : ""))
         }
+        let raceSummary = notes.isEmpty ? "" : " [" + notes.joined(separator: ", ") + "]"
         FileHandle.standardError.write(
             Data(
-                ("[qwen4-prefill-dense] band \(band): "
+                ("[qwen4-prefill-dense] band \(band)\(raceSummary): "
                     + "bit-identical and served: " + list.joined(separator: ", ")
                     + String(format: "; %.0f ms\n", ms)).utf8))
     }
 
+    private static func select16K(
+        kind: Kind, entries: [(Linear, QuantizedLinear)], inDefault: Bool, tryOut16K: Bool
+    ) -> (serve: Bool, use16K: Bool, note: String?) {
+        guard mode16K != .off, verify(kind, entries[0].0, entries[0].1, use16K: true) else {
+            return (inDefault, false, nil)
+        }
+        if mode16K == .force || (tryOut16K && outMode == .force) {
+            return (true, true, "\(kind.name)=16k(forced)")
+        }
+        let smp = Qwen4ExpGDNHalfOut.spreadSample(entries, cap: kind == .gdnIn || kind == .gdnOut ? 16 : entries.count)
+        guard smp.count >= 8 else { return (inDefault, false, nil) }
+        let rows = (kind == .gdnIn || kind == .gdnOut) ? 256 : 512
+        let x = MLXRandom.normal([rows, kind.k], key: MLXRandom.key(UInt64(8350 + kind.rawValue))).asType(.bfloat16)
+        let x3 = x.reshaped([1, rows, kind.k])
+        let passes = kind == .qsaO ? 2 : 1
+        guard let r = try? withError({ error -> (won: Bool, ratio: Double) in
+            try checkedEval(x)
+            let res = try Qwen4ExpGDNHalfOut.coldRace(pairs: 12, cutoff: 0.985) { alt in
+                var o = [MLXArray](); o.reserveCapacity(smp.count * passes)
+                for _ in 0 ..< passes {
+                    for (lin, q) in smp {
+                        if alt { o.append(run(kind, q, x, use16K: true)) }
+                        else if inDefault { o.append(run(kind, q, x, use16K: false)) }
+                        else if kind == .gdnOut { o.append(Qwen4ExpGDNHalfOut.launchDirect(x, q, use16K: false)) }
+                        else { o.append(Qwen4ExpAffineQMM.apply(lin, x3)) }
+                    }
+                }
+                return o
+            }
+            try error.check(); return res
+        }) else { return (inDefault, false, nil) }
+        let tag = r.won ? "16k" : (inDefault ? "18k" : "stock")
+        return (tryOut16K ? r.won : inDefault, r.won, String(format: "%@=%@(%.4f,%dc)", kind.name, tag, r.ratio, smp.count))
+    }
+
     /// Today's path against this kernel, whole window and both parts.
-    private static func verify(_ kind: Kind, _ linear: Linear, _ q: QuantizedLinear) -> Bool {
+    private static func verify(
+        _ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, use16K: Bool = false
+    ) -> Bool {
         (try? withError { error -> Bool in
             var want = [MLXArray]()
             var got = [MLXArray]()
@@ -161,8 +231,10 @@ enum Qwen4ExpPrefillDense {
                     .reshaped([512, kind.n])
                 want += [stock, stock]
                 got += [
-                    run(kind, q, flat),
-                    concatenated([run(kind, q, flat[..<h]), run(kind, q, flat[h...])], axis: 0),
+                    run(kind, q, flat, use16K: use16K),
+                    concatenated(
+                        [run(kind, q, flat[..<h], use16K: use16K),
+                         run(kind, q, flat[h...], use16K: use16K)], axis: 0),
                 ]
             }
             try error.check()
@@ -194,6 +266,24 @@ enum Qwen4ExpPrefillDense {
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + Qwen4ExpGDNHalfOut.staged + "\n",
+        ensureRowContiguous: true)
+
+    /// 16,384 B TGP (`2 TGs/core`), 85 GPR, 0 B spill, `r4_xor` BCF + `2x packed_uint4`.
+    private static let kernel16K = MLXFast.metalKernel(
+        name: "qwen4_prefill_dense_bcf16k",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+threadgroup T Ws[8192];
+uint3 tid = threadgroup_position_in_grid;
+const uint gx = threadgroups_per_grid.x, gy = threadgroups_per_grid.y;
+const uint i = tid.y * gx + tid.x, first = i / (uint(BAND) * gy) * uint(BAND);
+const uint width = min(uint(BAND), gx - first), j = i - first * gy;
+tid.x = first + j % width; tid.y = j / width;
+qwen4_dense_bcf16k<T, K, N>(x, w, scales, biases, y, Ws, int(x_shape[0]),
+  tid, simdgroup_index_in_threadgroup, ushort(thread_index_in_simdgroup));
+""",
+        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpGDNHalfOut.bcf16KHeader,
         ensureRowContiguous: true)
 }
 

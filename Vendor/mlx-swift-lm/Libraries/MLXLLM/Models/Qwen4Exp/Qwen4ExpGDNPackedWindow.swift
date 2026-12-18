@@ -31,10 +31,8 @@ enum Qwen4ExpGDNPackedWindow {
 
     private static let stateLoad = """
         float state_rows[RPS][n_per_t];
-        for (int r = 0; r < RPS; ++r) {
-          const uint dv_row = sg * RPS + uint(r);
-          \(Qwen4ExpGDNFusedStep.vecStateLoad)
-        }
+        qwen4_gdn_load_state4(state_in, hv, sg * RPS, lane,
+            state_in_strides[1], state_in_strides[2], state_in_strides[3], state_rows);
 
         """
 
@@ -57,16 +55,68 @@ enum Qwen4ExpGDNPackedWindow {
 
     static let header = Qwen4ExpGDNFusedStep.header + "\n"
         + (Qwen4ExpLaneSums.on("gdn") ? Qwen4ExpLaneSums.header : "") + """
-        template <typename U>
-        inline metal::vec<U, 4> qwen4_gdn_read4(const device U* p, int64_t stride) {
-          if (stride == 1 && (reinterpret_cast<ulong>(p) & 7ul) == 0) {
-            return *(const device metal::vec<U, 4>*)p;
-          }
-          metal::vec<U, 4> v;
-          for (int i = 0; i < 4; ++i) v[i] = p[i * stride];
-          return v;
-        }
-        """
+template <typename U>
+inline metal::vec<U, 4> qwen4_gdn_read4(const device U* p, int64_t stride) {
+  if (stride == 1 && (reinterpret_cast<ulong>(p) & 7ul) == 0) return *(const device metal::vec<U, 4>*)p;
+  metal::vec<U, 4> v;
+  for (int i = 0; i < 4; ++i) v[i] = p[i * stride];
+  return v;
+}
+template <typename T>
+inline metal::vec<T, 4> qwen4_gdn_conv4(
+    const device T* st, const device T* qkv, const device T* cw, device T* conv_stack,
+    int64_t st1, int64_t st2, int64_t q1, int64_t q2, int64_t cw0, int64_t cw1,
+    int s, int C, uint ch, bool wconv) {
+  metal::vec<T, 4> rows[4], x;
+  for (int tap = 0; tap < 4; ++tap) {
+    const int j = s + tap;
+    rows[tap] = j < 3 ? qwen4_gdn_read4(st + j * st1 + ch * st2, st2)
+                      : qwen4_gdn_read4(qkv + (j - 3) * q1 + ch * q2, q2);
+    if (wconv && tap != 0) *(device metal::vec<T, 4>*)(conv_stack + (s * 3 + tap - 1) * C + ch) = rows[tap];
+  }
+  for (int i = 0; i < 4; ++i) {
+    const metal::vec<T, 4> w = qwen4_gdn_read4(cw + (ch + uint(i)) * cw0, cw1);
+    float acc = 0.0f;
+    for (int tap = 0; tap < 4; ++tap) acc += static_cast<float>(rows[tap][i]) * w[tap];
+    const T c = static_cast<T>(acc); x[i] = c * Qwen4StepConvSigmoid()(c);
+  }
+  return x;
+}
+template <typename T>
+inline void qwen4_gdn_kahan4(
+    thread float (&state)[4][4], metal::vec<T, 4> k_vec, float g_v, thread float (&kv_mem)[4]) {
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    kv_mem[r] = 0.0f;
+    {
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float kc = 0.0f;
+      for (int i = 0; i < 4; ++i) {
+        state[r][i] = state[r][i] * g_v;
+        auto prod = state[r][i] * k_vec[i], corr = prod - kc, ns = kv_mem[r] + corr;
+        kc = (ns - kv_mem[r]) - corr; kv_mem[r] = ns;
+      }
+    }
+  }
+}
+inline void qwen4_gdn_load_state4(
+    const device float* st, uint hv, uint dv0, uint lane,
+    int64_t s1, int64_t s2, int64_t s3, thread float (&dst)[4][4]) {
+  const bool vok = s3 == 1;
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    const int64_t base = int64_t(hv) * s1 + int64_t(dv0 + uint(r)) * s2;
+    const device float* rp = st + base + int64_t(4u * lane) * s3;
+    if (vok && (reinterpret_cast<ulong>(rp) & 15ul) == 0) {
+      const float4 v4 = *(const device float4*)rp;
+      dst[r][0] = v4.x; dst[r][1] = v4.y; dst[r][2] = v4.z; dst[r][3] = v4.w;
+    } else {
+      for (int i = 0; i < 4; ++i) dst[r][i] = st[base + int64_t(4u * lane + uint(i)) * s3];
+    }
+  }
+}
+""" + "\n"
 
     /// `source` (with or without a replayed prefix) with each position's
     /// four `kv_mem` sums and four output sums taken by `Qwen4ExpLaneSums`:
@@ -130,6 +180,107 @@ enum Qwen4ExpGDNPackedWindow {
         let old = "S >= 2 && S <= 4"
         guard text.components(separatedBy: old).count == 2 else { return nil }
         return laneSummed(text.replacingOccurrences(of: old, with: "S == 8"))
+    }
+
+    static func splitSource(carry: Bool, replay: Bool, pair: Bool) -> String? {
+        guard Qwen4ExpLaneSums.on("gdn") else { return nil }
+        let sCheck = pair ? "S == 8" : "S >= 2 && S <= 4"
+        let carryBlock = (carry && replay) ? """
+if (part == 0u) {
+  for (uint t = sg; t < 3u * uint(PREV_KEEP); t += NSG) {
+    const uint off = (t * uint(HV) + hv) * D + 4u * lane;
+    *(device V*)(tape + off) = qwen4_gdn_read4(prev_tape + off, 1);
+  }
+  if (sg == 0u && lane < uint(PREV_KEEP)) {
+    const uint off = (lane * uint(HV) + hv) * 2u;
+    tape_gb[off] = prev_gb[off]; tape_gb[off + 1u] = prev_gb[off + 1u];
+  }
+}
+tape += PREV_KEEP * 3 * HV * D; tape_gb += PREV_KEEP * HV * 2;
+""" : ""
+        let replayBlock = replay ? """
+for (int ps = 0; ps < PREV_KEEP; ++ps) {
+  const float g_v = prev_gb[(size_t(ps) * HV + hv) * 2], beta_v = prev_gb[(size_t(ps) * HV + hv) * 2 + 1];
+  const V k_vec = qwen4_gdn_read4(prev_tape + ((size_t(ps) * 3 + 1) * HV + hv) * D + 4u * lane, 1);
+  const V v_vec = qwen4_gdn_read4(prev_tape + ((size_t(ps) * 3 + 2) * HV + hv) * D + dv0, 1);
+  float kv_mem[4];
+  qwen4_gdn_kahan4(state, k_vec, g_v, kv_mem);
+  qwen4_all_sum4(kv_mem, lane);
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    auto delta = (v_vec[r] - kv_mem[r]) * beta_v;
+    for (int i = 0; i < 4; ++i) state[r][i] = state[r][i] + k_vec[i] * delta;
+  }
+}
+""" : ""
+        return """
+static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && \(sCheck), "split GDN");
+constexpr int D = 128; constexpr uint NSG = uint((D / K_SPLIT) / 4);
+using V = metal::vec<T, 4>;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const uint part = threadgroup_position_in_grid.y, hv = threadgroup_position_in_grid.z;
+const uint hk = hv / uint(HV / HK), dv_base = part * uint(D / K_SPLIT), dv0 = dv_base + sg * 4u;
+threadgroup V tq[S * 32], tk[S * 32], tv[S * NSG];
+threadgroup float tg_g[S], tg_beta[S];
+\(carryBlock)
+#pragma clang loop unroll(disable)
+for (uint task = sg; task < 2u * uint(S); task += NSG) {
+  const int s = int(task >> 1u); const uint w0 = task & 1u;
+  const uint ch = (w0 == 0u ? hk : uint(HK) + hk) * D + 4u * lane;
+  V x = qwen4_gdn_conv4(st, qkv, cw, conv_stack, st_strides[1], st_strides[2],
+      qkv_strides[1], qkv_strides[2], cw_strides[0], cw_strides[1], s, C, ch,
+      (part == 0u) && ((hv % uint(HV / HK)) == 0u));
+  T total = static_cast<T>(0);
+  for (int i = 0; i < 4; ++i) total = (x[i] * x[i]) + total;
+  total = static_cast<T>(0) + static_cast<T>(simd_sum(static_cast<float>(total)));
+  const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(total + static_cast<T>(1e-6f))));
+  const T sc = qs[0];
+  for (int i = 0; i < 4; ++i) { T yv = x[i] * inv; if (w0 == 0u) yv = yv * sc; x[i] = yv; }
+  if (w0 == 0u) tq[uint(s) * 32u + lane] = x; else tk[uint(s) * 32u + lane] = x;
+  if (part == 0u) *(device V*)(tape + ((uint(s) * 3u + w0) * uint(HV) + hv) * D + 4u * lane) = x;
+}
+for (uint s = sg; s < uint(S); s += NSG) {
+  if (lane < NSG) {
+    const uint dv_off = dv_base + 4u * lane, ch = (2u * uint(HK) + hv) * D + dv_off;
+    const V x = qwen4_gdn_conv4(st, qkv, cw, conv_stack, st_strides[1], st_strides[2],
+        qkv_strides[1], qkv_strides[2], cw_strides[0], cw_strides[1], int(s), C, ch, true);
+    tv[s * NSG + lane] = x;
+    *(device V*)(tape + ((s * 3u + 2u) * uint(HV) + hv) * D + dv_off) = x;
+  }
+}
+if (sg == NSG - 1u && lane < uint(S)) {
+  const uint s = lane;
+  const T av = ga[s * ga_strides[1] + hv * ga_strides[2]], bv = gb[s * gb_strides[1] + hv * gb_strides[2]];
+  const T sp = Qwen4StepLogAddExp()(av + dtb[hv * dtb_strides[0]], static_cast<T>(0));
+  const float g = metal::precise::exp(-metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]])) * static_cast<float>(sp));
+  const float beta = static_cast<float>(Qwen4StepSigmoid()(bv));
+  tg_g[s] = g; tg_beta[s] = beta;
+  if (part == 0u) { tape_gb[(s * uint(HV) + hv) * 2u] = g; tape_gb[(s * uint(HV) + hv) * 2u + 1u] = beta; }
+}
+float state[4][4];
+qwen4_gdn_load_state4(state_in, hv, dv0, lane, state_in_strides[1], state_in_strides[2], state_in_strides[3], state);
+\(replayBlock)
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int s = 0; s < S; ++s) {
+  const float g_v = tg_g[s], beta_v = tg_beta[s];
+  const V k_vec = tk[s * 32 + lane], q_vec = tq[s * 32 + lane], v_vec = tv[s * NSG + sg];
+  float kv_mem[4], out[4];
+  qwen4_gdn_kahan4(state, k_vec, g_v, kv_mem);
+  qwen4_all_sum4(kv_mem, lane);
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 4; ++r) {
+    auto delta = (v_vec[r] - kv_mem[r]) * beta_v; out[r] = 0.0f;
+    for (int i = 0; i < 4; ++i) { state[r][i] = state[r][i] + k_vec[i] * delta; out[r] += state[r][i] * q_vec[i]; }
+  }
+  const float mine = qwen4_lane_sum<4>(out, lane);
+  if (lane < 4u) y_raw[(size_t(s) * HV + hv) * D + dv0 + lane] = static_cast<T>(mine);
+}
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < 4; ++r) {
+  *(device float4*)(state_final + (size_t(hv) * D + dv0 + uint(r)) * D + 4u * lane) =
+      float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+}
+"""
     }
 
     static func source(carry: Bool) -> String {

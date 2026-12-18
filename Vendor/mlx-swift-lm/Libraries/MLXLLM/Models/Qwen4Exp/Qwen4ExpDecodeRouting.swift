@@ -469,17 +469,75 @@ enum Qwen4ExpRouterGEMV {
                 of: row, with: "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"),
             ensureRowContiguous: true)
     }()
-    nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
+    static let pairCompactMode: (enabled: Bool, force: String?) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_PAIR_COMPACT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return (false, nil) }
+        if raw.isEmpty || ["1", "true", "on", "yes"].contains(raw) { return (true, nil) }
+        return (true, raw)
+    }()
 
-    /// The router scores of two four-row windows `[1, 4, 2048]` from one
-    /// launch of `pairKernel`, split by window, or nil. Unchecked here:
-    /// `Qwen4ExpPairExperts` compares it with two `apply` launches and times
-    /// it at load before it serves.
+    private static let pairCompactKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_pair_compact",
+        inputNames: ["x", "x2", "w"], outputNames: ["y"],
+        source: """
+constexpr int TN = 4, BLOCK_N = 32 * TN;
+const uint lane = thread_index_in_simdgroup;
+const uint n = threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup;
+if (n >= uint(N)) return;
+const device T* mat = w + size_t(n) * K;
+float v[R] = {};
+int bn = int(lane) * TN;
+#pragma clang loop unroll(disable)
+for (int i = 0; i < K / (BLOCK_N * U); ++i) {
+  _Pragma("clang loop unroll(full)")
+  for (int u = 0; u < U; ++u) {
+    const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) {
+      const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn);
+      v[r] += wv[0] * float(xv[0]); v[r] += wv[1] * float(xv[1]);
+      v[r] += wv[2] * float(xv[2]); v[r] += wv[3] * float(xv[3]);
+    }
+    bn += BLOCK_N;
+  }
+}
+const bool b4 = (lane & 16u) != 0u, b3 = (lane & 8u) != 0u, b2 = (lane & 4u) != 0u;
+float s4[4], s2[2];
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i) s4[i] = (b4 ? v[2*i+1] : v[2*i]) + simd_shuffle_xor(b4 ? v[2*i] : v[2*i+1], ushort(16));
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 2; ++i) s2[i] = (b3 ? s4[2*i+1] : s4[2*i]) + simd_shuffle_xor(b3 ? s4[2*i] : s4[2*i+1], ushort(8));
+float acc = (b2 ? s2[1] : s2[0]) + simd_shuffle_xor(b2 ? s2[0] : s2[1], ushort(4));
+acc = acc + simd_shuffle_xor(acc, ushort(2));
+acc = acc + simd_shuffle_xor(acc, ushort(1));
+if ((lane & 3u) == 0u) y[size_t(uint(b4) | (uint(b3) << 1u) | (uint(b2) << 2u)) * N + n] = static_cast<T>(acc);
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+    nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairCompactLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var pairCompactUnroll: Int?
+
+    static func setPairCompactUnroll(_ unroll: Int?) {
+        multiTokenLock.withLock { pairCompactUnroll = unroll }
+    }
+
+    static func applyPairCompact(
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, unroll: Int
+    ) -> (MLXArray, MLXArray)? {
+        applyPairWith(linear, first, second, compactUnroll: unroll)
+    }
+
     static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
         -> (MLXArray, MLXArray)?
     {
-        guard isEnabled, let pairKernel,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+        applyPairWith(linear, first, second, compactUnroll: multiTokenLock.withLock { pairCompactUnroll })
+    }
+
+    private static func applyPairWith(
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, compactUnroll: Int?
+    ) -> (MLXArray, MLXArray)? {
+        guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu
         else { return nil }
         let weight = linear.weight
@@ -487,7 +545,18 @@ enum Qwen4ExpRouterGEMV {
             first.dtype == .bfloat16, second.dtype == .bfloat16,
             first.shape == [1, 4, 2048], second.shape == first.shape
         else { return nil }
-        let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+        let launch: MLXFast.MLXFastKernel.Launch? = multiTokenLock.withLock {
+            if let u = compactUnroll {
+                guard u == 1 || u == 2 else { return nil }
+                if let hit = pairCompactLaunches[u] { return hit }
+                let built = pairCompactKernel.prepare(
+                    template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8), ("U", u)],
+                    grid: (32, 256, 1), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, 8, 256]], outputDTypes: [.bfloat16])
+                pairCompactLaunches[u] = built
+                return built
+            }
+            guard let pairKernel else { return nil }
             if let pairLaunch { return pairLaunch }
             let built = pairKernel.prepare(
                 template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
@@ -496,7 +565,7 @@ enum Qwen4ExpRouterGEMV {
             pairLaunch = built
             return built
         }
-        guard let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
+        guard let y = launch?([first, second, weight]).first, y.shape == [1, 8, 256] else {
             return nil
         }
         return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
