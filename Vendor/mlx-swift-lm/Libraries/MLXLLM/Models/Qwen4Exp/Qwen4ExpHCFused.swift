@@ -1192,6 +1192,10 @@ private let normSource = """
     const uint nsimd = nthreads / 32;
     const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
     const size_t branch_base = size_t(tok) * H + lid * 4;
+    // Each thread also owns four adjacent gains. Make these independent
+    // reads visible before the threadgroup waits on the row reduction.
+    WT gamma[4];
+    for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
     float xs[4];
     float total = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -1211,24 +1215,21 @@ private let normSource = """
         total = sq + total;
     }
     threadgroup float shared[32];
-    threadgroup float row_sum[1];
     float partial = simd_sum(total);
     if (lane == 0) {
         shared[simd_gid] = partial;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float value = (lid < nsimd) ? shared[lid] : 0.0f;
+    // Each SIMD group can reconstruct the same sum locally. The 32
+    // inputs and their lane order are identical to those of group zero.
+    float value = (lane < nsimd) ? shared[lane] : 0.0f;
     float sum = simd_sum(value);
-    if (lid == 0) {
-        row_sum[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = row_sum[0] * inv[0];
+    float mean = sum * inv[0];
     float shifted = mean + eps[0];
     float r = metal::precise::rsqrt(shifted);
     for (int i = 0; i < 4; ++i) {
         float scaled = xs[i] * r;
-        float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+        float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
     }

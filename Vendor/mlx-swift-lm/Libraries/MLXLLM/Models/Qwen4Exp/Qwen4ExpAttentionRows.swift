@@ -34,13 +34,15 @@ struct Qwen4ExpAttentionRows {
     private var trimOutput = false
     private var assistantWidths = Set<Int>()
 
-    private static func supported(_ linear: Linear, k: Int, n: Int) -> Bool {
+    private static func supported(_ linear: Linear, k: Int, n: Int, assistant: Bool = false) -> Bool {
         guard let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.mode == .affine, q.bits == 8, q.groupSize == 64,
+            q.mode == .affine,
+            assistant ? [4, 6, 8].contains(q.bits) : q.bits == 8,
+            q.groupSize == 64,
             q.bias == nil, q.globalScale == nil, let biases = q.biases
         else { return false }
-        return q.weight.dtype == .uint32 && q.weight.shape == [n, k / 4]
+        return q.weight.dtype == .uint32 && q.weight.shape == [n, k * q.bits / 32]
             && q.scales.dtype == .bfloat16 && q.scales.shape == [n, k / 64]
             && biases.dtype == .bfloat16 && biases.shape == q.scales.shape
     }
@@ -88,7 +90,7 @@ struct Qwen4ExpAttentionRows {
             Qwen4ExpAffineQMM.isEnabled(), Device.defaultDevice().deviceType == .gpu,
             attention.attentionHeads == 16,
             attention.kvHeads == 2, attention.headDim == 256,
-            supported(attention.oProj, k: 4096, n: 2048)
+            supported(attention.oProj, k: 4096, n: 2048, assistant: assistant)
         else { return result }
         result.stream = .default
         let output = { (x: MLXArray) in

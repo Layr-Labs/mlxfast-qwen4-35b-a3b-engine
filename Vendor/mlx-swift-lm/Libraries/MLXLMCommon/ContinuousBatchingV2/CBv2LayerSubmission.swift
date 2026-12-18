@@ -29,6 +29,9 @@ public final class CBv2LayerSubmission {
     static let flag = "DARKBLOOM_CBV2_LAYER_SUBMIT"
     static let prefillFlag = "DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL"
     private static let threadKey = "darkbloom.cbv2.layerSubmission"
+    /// Set on this thread while an engine step builds its graph
+    /// (`EngineLoopV2.withLayerSubmission`, every branch), scope or not.
+    private static let engineStepKey = "darkbloom.cbv2.engineStep"
 
     static let configuredStride = CBv2LayerSubmission.stride(
         ProcessInfo.processInfo.environment[flag])
@@ -52,6 +55,24 @@ public final class CBv2LayerSubmission {
 
     static var current: CBv2LayerSubmission? {
         Thread.current.threadDictionary[threadKey] as? CBv2LayerSubmission
+    }
+
+    /// True while a scope is open on this thread.
+    public static var hasOpenScope: Bool { current != nil }
+
+    /// True while an engine step builds its graph on this thread, whether or
+    /// not it opened a scope. Outside it (a teacher-forced stepper's forward,
+    /// load-time checks) a model's own prompt submission may apply.
+    public static var insideEngineStep: Bool {
+        Thread.current.threadDictionary[engineStepKey] != nil
+    }
+
+    /// `body` with the engine-step mark set on this thread (nesting keeps it).
+    static func markingEngineStep<R>(_ body: () throws -> R) rethrows -> R {
+        guard !insideEngineStep else { return try body() }
+        Thread.current.threadDictionary[engineStepKey] = true
+        defer { Thread.current.threadDictionary.removeObject(forKey: engineStepKey) }
+        return try body()
     }
 
     private static let lock = NSLock()
@@ -157,8 +178,19 @@ extension EngineLoopV2 {
     /// construction and submission. Native-tracked engines, step-owned paged
     /// attention, native paged bindings and attention capture keep whole-graph
     /// submission. `promptWork` is read only for decode-only submission.
+    /// Every branch runs with the engine-step mark set
+    /// (`CBv2LayerSubmission.insideEngineStep`), so a model's unscoped prompt
+    /// submission never applies inside an engine step.
     func withLayerSubmission<R>(
         promptWork: @autoclosure () -> Bool = false, _ body: () throws -> R
+    ) rethrows -> R {
+        try CBv2LayerSubmission.markingEngineStep {
+            try withLayerSubmissionUnmarked(promptWork: promptWork(), body)
+        }
+    }
+
+    private func withLayerSubmissionUnmarked<R>(
+        promptWork: @autoclosure () -> Bool, _ body: () throws -> R
     ) rethrows -> R {
         if submitsPromptLayersEarly, config.layerSubmissionStride == nil,
             CBv2LayerSubmission.configuredStride == 0
