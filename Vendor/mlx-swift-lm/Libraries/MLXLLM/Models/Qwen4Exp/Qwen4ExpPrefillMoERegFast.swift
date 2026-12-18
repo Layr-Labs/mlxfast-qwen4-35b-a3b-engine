@@ -381,6 +381,20 @@ enum Qwen4ExpPrefillMoERegFast {
                     from.lowerBound ..< to.lowerBound,
                     with: "          thread NAXTile<T, 1, 2>& Atile = Aall[kk1 / kSK][i];\n")
                 header = header.replacingOccurrences(of: c, with: earlyLoads + c)
+                // Each register tile has at most 32 rows. The split dispatch
+                // above already specializes the loop for exactly one or two
+                // live fragments. Reject empty tiles before loading weights,
+                // so the inner MMA loop needs no per-fragment predicate.
+                if !packed && wideEarly {
+                    let count = "const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);"
+                    let predicate = "if (kF > 1 || i < m_frags) {"
+                    if [count, predicate].allSatisfy({ header.components(separatedBy: $0).count == 2 }) {
+                        header = header.replacingOccurrences(
+                            of: count,
+                            with: "if (rows <= 0) return;\n  const short m_frags = 1 + short(rows > 16);"
+                        ).replacingOccurrences(of: predicate, with: "{")
+                    }
+                }
             }
         }
         // Optional fourth change (`DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT`, off): the
