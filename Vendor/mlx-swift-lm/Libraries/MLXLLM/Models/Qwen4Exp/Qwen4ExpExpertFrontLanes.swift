@@ -98,13 +98,8 @@ extension Qwen4ExpExpertFront {
 
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
     /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
-    /// raced per width at load. Opt-in (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`): on M5 Max
-    /// the load-time race coin-flips into a slower `P1` path.
-    static let oneGroupR4Enabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
-    }()
+    /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
+    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
@@ -134,12 +129,12 @@ extension Qwen4ExpExpertFront {
     /// front (`qwen4_moe_front_single_dedup_route` + `qwen4_moe_front_single_dedup`):
     /// heavy-first `simd_ballot` compaction, 1x shared `gate+up` & `gate_logit`,
     /// 1x routed weight read per unique expert (`<= 64 GPR, 0 B spill, 0 B TGP`).
-    /// Opt-in (`DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=1|force`): regresses `W=2..4` on M5 Max.
+    /// `DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=0` disables; `=force` skips race.
     static let singleDedupMode: (enabled: Bool, force: Bool) = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force" { return (true, true) }
-        return (["1", "true", "yes", "on"].contains(raw ?? ""), false)
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
     }()
     private static let singleDedupLock = NSLock()
     nonisolated(unsafe) private static var singleDedupLaunchCache =
@@ -2388,4 +2383,3 @@ extension Qwen4ExpExpertFront {
         }
         """
 }
-// Archive revision marker for paired-runner re-measurement; no compiled logic change.
