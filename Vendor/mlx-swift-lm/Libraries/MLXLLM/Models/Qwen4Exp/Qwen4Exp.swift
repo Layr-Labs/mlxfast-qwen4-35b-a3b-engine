@@ -3586,6 +3586,12 @@ final class Qwen4ExpTextModelInner: Module {
                 startLayer = staged.layerCount
                 adoptedLead = staged.lead
                 if staged.isAdjacent, startLayer == layers.count {
+                    if let head = staged.pairPick,
+                        head.limit == Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+                    {
+                        // Reuse the very same pre-mixer input for Lightning MTP.
+                        residual = .hidden(head.hidden)
+                    }
                     Qwen4ExpCopyPrefix.noteWholeAdopted(
                         layers: startLayer, attention: adoptedAttentionLayers)
                 }
@@ -6238,6 +6244,39 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         }
     }
 
+    /// Build only after the engine submits verify. Hold the pending branch by
+    /// its integer bits so the final injection sees the same BF16 values.
+    private func preparePairPick(limit: Int) {
+        guard !Qwen4ExpCopyPrefix.checkEnabled,
+            let scope = CBv2MTPCopyPrefixScope.adjacent,
+            let staged = scope.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            staged.owner === model, staged.isAdjacent, staged.expectedTokens.count == 4,
+            staged.layerCount == model.layers.count, let last = model.layers.last,
+            case .pending(let branch, _, _) = staged.residual
+        else { return }
+        let mixer = Qwen4ExpHCWindow.current
+        let tile = Qwen4ExpVerifyTile8.window
+        scope.pairPick = { [self] root -> CBv2MTPCopyPrefixScope.Adjacent.PairPick? in
+            guard staged.stream == MLX.Stream.defaultStream,
+                let held = Qwen4ExpCopyPrefix.bits(branch, behind: root)
+            else { return nil }
+            return Qwen4ExpHCWindow.$current.withValue(mixer) {
+                Qwen4ExpVerifyTile8.$window.withValue(tile) {
+                    let hidden: MLXArray = last.materialize(staged.residual.replacingBranch(held))
+                    let next: MLXArray = self.model.hyperConnectionMixer.mix(hidden)
+                    guard let pick = self.planeHead.pick(self.lmHead, x: next, limit: limit)
+                    else { return nil }
+                    return (pick.tokens, pick.nonFinite, {
+                        staged.pairPick = (hidden, pick.tokens, pick.nonFinite, limit)
+                        if Qwen4ExpCopyPrefix.logEnabled {
+                            FileHandle.standardError.write(Data("[qwen4-pair-pick] submitted\n".utf8))
+                        }
+                    })
+                }
+            }
+        }
+    }
+
     fileprivate func hiddenCapture(
         _ tokens: MLXArray, caches: [KVCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
@@ -6291,15 +6330,27 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
+        let limit: Int = Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+        let greedyMask: CBv2ParallelArgMax.DeferredValidVocab? =
+            masksReservedTokens && P.dumpDirectory == nil && Qwen4ExpStageRepeat.spec == nil
+            && !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
+            ? CBv2ParallelArgMax.deferredValidVocab : nil
+        if let deferredMask = greedyMask,
+            let adoption = CBv2MTPCopyPrefixScope.current, adoption.adopted,
+            let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            let head = staged.pairPick, head.limit == limit, head.hidden === residual
+        {
+            deferredMask.picked = (head.tokens, head.nonFinite)
+            if Qwen4ExpCopyPrefix.logEnabled {
+                FileHandle.standardError.write(Data("[qwen4-pair-pick] adopted\n".utf8))
+            }
+            return (MLXArray.zeros([1, 4, 1], dtype: .bfloat16), residual)
+        }
         let mixed = model.hyperConnectionMixer.mix(residual)
         // Only a greedy verify window offers this scope, and it reads nothing
         // of the logits but their first maximum and the non-finite flag.
-        if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
-            P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
-            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
-            let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
-        {
+        if let deferredMask = greedyMask, let picked = planeHead.pick(lmHead, x: mixed, limit: limit) {
+            if Qwen4ExpCopyPrefix.pairPick { preparePairPick(limit: limit) }
             deferredMask.picked = picked
             return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
         }
@@ -6504,6 +6555,7 @@ enum Qwen4ExpCopyPrefix {
         }
         return on
     }()
+    static let pairPick: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_PICK")
     nonisolated(unsafe) private static var wholeNoted = false
 
     /// One line the first time a paired window of all `layers` layers is adopted.
@@ -7074,6 +7126,7 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     let attentionViews: [PagedLayerCache]
     let attentionChain: PagedLayerCache.AheadChain?
 
+    var pairPick: (hidden: MLXArray, tokens: MLXArray, nonFinite: MLXArray, limit: Int)?
     var isAdjacent = false
     var opensPair = false
     /// The second window of a pair lead (`buildPairLead`).

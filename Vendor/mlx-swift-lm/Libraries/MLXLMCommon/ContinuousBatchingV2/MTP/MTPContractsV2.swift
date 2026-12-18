@@ -1428,6 +1428,11 @@ package enum CBv2MTPCopyPrefixScope {
         package var extraRoots: [MLXArray] = []
         /// The pair lead behind the paired window this round adopted.
         package var adoptedLead: (any CBv2MTPSpeculativeVerifyPrefix)?
+        /// A complete paired window can score its four rows after verify.
+        /// Publish only once both outputs have been submitted successfully.
+        package typealias PairPick = (tokens: MLXArray, nonFinite: MLXArray, publish: () -> Void)
+        package var pairPick: ((MLXArray) -> PairPick?)?
+
         /// The paired window's last layer, when it is left for the time in which
         /// the host reads this round back. Called once, after the round was
         /// submitted, with an output the layer has to wait for. Returns the

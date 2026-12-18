@@ -172,6 +172,9 @@ extension EngineLoopV2 {
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)
             }
             step.nativeRootIDs = nativeShutdownState?.rootIDs(since: nativeMark) ?? []
+            var leadAfter: MLXArray? = graph.verify?.targetTokens
+            let pairPick = adjacent.pairPick
+            adjacent.pairPick = nil
             if graph.verify == nil {
                 pendingMTPCopyPrefix = nil
             } else if let prefix = adjacent.prefix, let prediction = adjacent.prediction,
@@ -184,6 +187,25 @@ extension EngineLoopV2 {
                 Self.positionOffset(kvState) == prediction.position
             {
                 pendingMTPCopyPrefix = prefix
+                if let pairPick, (try? requireNativeWork()) != nil,
+                    let pick = pairPick(verify.targetTokens)
+                {
+                    let roots: [MLXArray] = [pick.tokens, pick.nonFinite]
+                    if let handle = retainNativeWork(roots, owners: [prefix]) {
+                        step.nativeRootIDs.append(handle)
+                    }
+                    do {
+                        try withError { fault in
+                            asyncEval(roots)
+                            try fault.check()
+                        }
+                        try nativeWorkSubmitted()
+                        pick.publish()
+                        leadAfter = pick.tokens
+                    } catch {
+                        // Keep the prefix. Its short round will score it normally.
+                    }
+                }
             }
             // The round that adopted a paired window hands on the lead behind it.
             if let lead = adjacent.adoptedLead, graph.verify != nil, pendingMTPCopyPrefix == nil {
@@ -239,9 +261,6 @@ extension EngineLoopV2 {
             // is the same window, so nothing further ahead is started.
             let pairTail = adjacent.tail
             adjacent.tail = nil
-            // What the pair lead below waits for: this round's result, or the
-            // paired window's last layer where that runs in the same gap.
-            var leadAfter = graph.verify?.targetTokens
             if let pairTail, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                 !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
@@ -303,8 +322,8 @@ extension EngineLoopV2 {
             // recurrent layers of the two copied windows after the paired one, for
             // the pass after next, which then starts behind them with both
             // windows. They read the paired window's states only, write no K/V,
-            // and never run a last layer or a head. The next round needs the
-            // paired window's layer 38 first, so the lead waits for it here.
+            // and never run a last layer or a head. The held layers wait for
+            // verify or the paired window's submitted head or tail.
             let pairLeadLayers =
                 (mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0
             if pairLeadLayers > 0, adjacent.started, let source = pendingMTPCopyPrefix,
