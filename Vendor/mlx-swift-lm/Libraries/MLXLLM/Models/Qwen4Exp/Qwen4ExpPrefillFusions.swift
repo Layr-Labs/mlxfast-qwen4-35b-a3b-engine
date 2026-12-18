@@ -34,6 +34,9 @@ enum Qwen4ExpMoEPrefillCombine {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verifiedFlag = false
+    nonisolated(unsafe) private static var useVec8 = false
+    /// Kill/override: `DARKBLOOM_QWEN4_MOE_COMBINE_VEC8=0|race|force` (8-layer cold-DRAM `168 MB`, cutoff=0.985).
+    private static let vec8Mode = Qwen4ExpGDNHalfOut.triMode("DARKBLOOM_QWEN4_MOE_COMBINE_VEC8")
     /// Set by `preCheck` only.
     static var verified: Bool { lock.withLock { verifiedFlag } }
 
@@ -75,17 +78,20 @@ enum Qwen4ExpMoEPrefillCombine {
 
     private static func launch(
         sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
-        sharedGate: MLXArray, sharedY: MLXArray
+        sharedGate: MLXArray, sharedY: MLXArray, vec8: Bool? = nil
     ) -> MLXArray {
         let hidden = sortedOutputs.dim(1)
         let tokens = weights.dim(0)
-        return kernel(
+        let topK = weights.dim(1)
+        let v8 = (vec8 ?? lock.withLock { useVec8 }) && topK == 8
+        let kObj = v8 ? kernelVec8 : kernel
+        return kObj(
             [
                 sortedOutputs, inverseOrder, weights, sharedGate.reshaped([tokens]),
                 sharedY.reshaped([tokens, hidden]),
             ],
-            template: [("T", sortedOutputs.dtype), ("K", weights.dim(1))],
-            grid: (hidden, tokens, 1), threadGroup: (64, 4, 1),
+            template: [("T", sortedOutputs.dtype), ("K", topK)],
+            grid: (v8 ? hidden / 8 : hidden, tokens, 1), threadGroup: (64, 4, 1),
             outputShapes: [[tokens, hidden]], outputDTypes: [.bfloat16])[0]
     }
 
@@ -96,44 +102,56 @@ enum Qwen4ExpMoEPrefillCombine {
         guard enabledByEnvironment, Qwen4ExpFusions.isEnabled,
             Qwen4WeightedExpertUnsort.isEnabled()
         else { return (0, 0) }
-        var checked = 0
-        var failed = 0
+        var checked = 0, failed = 0, vec8Failed = 0
         for (index, tokens) in [17, 128, 512].enumerated() {
             for (m, magnitude) in [Float(0.05), 1, 30].enumerated() {
-                let seed = UInt64(12_000 + index * 10 + m)
-                let assignments = tokens * topK
-                let sorted = qwen4Shot4Noise([assignments, hidden], seed: seed, scale: magnitude)
-                // A real permutation: the order of random keys.
-                let inverse = argSort(MLXRandom.normal([assignments], key: MLXRandom.key(seed + 1)))
-                    .asType(.uint32)
-                let weights = MLX.softmax(
-                    MLXRandom.normal([tokens, topK], key: MLXRandom.key(seed + 2)), axis: -1
-                ).asType(.bfloat16)
+                let seed = UInt64(12_000 + index * 10 + m), n = tokens * topK
+                let sorted = qwen4Shot4Noise([n, hidden], seed: seed, scale: magnitude)
+                let inverse = argSort(MLXRandom.normal([n], key: MLXRandom.key(seed + 1))).asType(.uint32)
+                let weights = MLX.softmax(MLXRandom.normal([tokens, topK], key: MLXRandom.key(seed + 2)), axis: -1).asType(.bfloat16)
                 let gate = qwen4Shot4Noise([1, tokens, 1], seed: seed + 3, scale: 4)
                 let shared = qwen4Shot4Noise([1, tokens, hidden], seed: seed + 4, scale: magnitude)
-                guard
-                    covers(
-                        sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
-                        sharedGate: gate, sharedY: shared)
-                else { return (checked, checked) }
-                let got = launch(
-                    sortedOutputs: sorted, inverseOrder: inverse, weights: weights,
-                    sharedGate: gate, sharedY: shared
-                ).reshaped([1, tokens, hidden])
-                let want = Qwen4ExpFusions.sharedExpertCombine(
-                    weightedExpertUnsort(
-                        sortedOutputs: sorted, inverseOrder: inverse, weights: weights
-                    ).reshaped([1, tokens, hidden]), gate, shared)
+                guard covers(sortedOutputs: sorted, inverseOrder: inverse, weights: weights, sharedGate: gate, sharedY: shared) else { return (checked, checked) }
+                let got = launch(sortedOutputs: sorted, inverseOrder: inverse, weights: weights, sharedGate: gate, sharedY: shared, vec8: false).reshaped([1, tokens, hidden])
+                let want = Qwen4ExpFusions.sharedExpertCombine(weightedExpertUnsort(sortedOutputs: sorted, inverseOrder: inverse, weights: weights).reshaped([1, tokens, hidden]), gate, shared)
                 CBv2DeferredHostFill.resolveBeforeEvaluation()
-                eval(got, want)
+                if topK == 8 && vec8Mode != "off" {
+                    let gotV8 = launch(sortedOutputs: sorted, inverseOrder: inverse, weights: weights, sharedGate: gate, sharedY: shared, vec8: true).reshaped([1, tokens, hidden])
+                    eval(got, gotV8, want)
+                    if qwen4Shot4Mismatches(gotV8, want) != 0 { vec8Failed += 1 }
+                } else { eval(got, want) }
                 checked += 1
                 if qwen4Shot4Mismatches(got, want) != 0 { failed += 1 }
             }
         }
-        lock.withLock { verifiedFlag = checked > 0 && failed == 0 }
-        qwen4Shot4Log(
-            "moe-prefill-combine self-check: \(checked) probes, \(failed) mismatched"
-                + (failed == 0 ? "" : " (keeps the two-launch path)"))
+        var wonVec8 = false, v8Note = ""
+        if checked > 0 && failed == 0 && topK == 8 && vec8Mode != "off" {
+            if vec8Failed != 0 { v8Note = ", vec8=DIFFERENT(\(vec8Failed))" }
+            else if vec8Mode == "force" { wonVec8 = true; v8Note = ", vec8=forced" }
+            else {
+                // 8 distinct evaluated layers (~168 MB >> 48 MB SLC, cutoff=0.985), released on exit.
+                let tokens = 512, n = tokens * topK
+                var ps = [(so: MLXArray, inv: MLXArray, w: MLXArray, g: MLXArray, sh: MLXArray)](); ps.reserveCapacity(8)
+                for li in 0 ..< 8 {
+                    let s = UInt64(12_500 + li * 10)
+                    let so = qwen4Shot4Noise([n, hidden], seed: s, scale: 1)
+                    let inv = argSort(MLXRandom.normal([n], key: MLXRandom.key(s + 1))).asType(.uint32)
+                    let w = MLX.softmax(MLXRandom.normal([tokens, topK], key: MLXRandom.key(s + 2)), axis: -1).asType(.bfloat16)
+                    let g = qwen4Shot4Noise([1, tokens, 1], seed: s + 3, scale: 4), sh = qwen4Shot4Noise([1, tokens, hidden], seed: s + 4, scale: 1)
+                    ps.append((so, inv, w, g, sh)); let _ = try? checkedEval(so, inv, w, g, sh)
+                }
+                if let res = try? withError({ err -> (won: Bool, ratio: Double) in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(ps.count)
+                        for p in ps { outs.append(launch(sortedOutputs: p.so, inverseOrder: p.inv, weights: p.w, sharedGate: p.g, sharedY: p.sh, vec8: alt)) }
+                        try err.check(); return outs
+                    }
+                    try err.check(); return r
+                }) { wonVec8 = res.won; v8Note = String(format: ", vec8=%@(8 cold, %.4f)", res.won ? "on" : "off", res.ratio) }
+            }
+        }
+        lock.withLock { verifiedFlag = checked > 0 && failed == 0; useVec8 = wonVec8 }
+        qwen4Shot4Log("moe-prefill-combine self-check: \(checked) probes, \(failed) mismatched" + (failed == 0 ? "" : " (keeps the two-launch path)") + v8Note)
         return (checked, failed)
     }
 
@@ -162,14 +180,44 @@ enum Qwen4ExpMoEPrefillCombine {
             const T weighted_shared = s * shared[token * threads_per_grid.x + feature];
             output[token * threads_per_grid.x + feature] = accumulator + weighted_shared;
             """,
-        header: """
-            struct Qwen4PrefillCombineSigmoid {
-              template <typename U>
-              U operator()(U x) thread {
-                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-                return (x < 0) ? y : 1 - y;
-              }
-            };
-            """,
+        header: combineSigmoidHeader,
         ensureRowContiguous: true)
+    /// `uint4` 8x BF16/thread (`47 GPR, 0 B spill, 0 B TGP`), 8x MLP gather issue, 0-ULP split FMA.
+    private static let kernelVec8 = MLXFast.metalKernel(
+        name: "qwen4_moe_prefill_unsort_combine_shared_vec8",
+        inputNames: ["sorted_outputs", "inverse_order", "weights", "gate", "shared"],
+        outputNames: ["output"],
+        source: """
+            const uint vi = thread_position_in_grid.x, tok = thread_position_in_grid.y, H8 = threads_per_grid.x, ab = tok * (uint)K;
+            const device uint4* so4 = (const device uint4*)sorted_outputs;
+            uint sr[K]; float w[K]; uint4 raw[K];
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < (uint)K; ++s) { sr[s] = (uint)inverse_order[ab + s]; w[s] = (float)weights[ab + s]; }
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < (uint)K; ++s) raw[s] = so4[size_t(sr[s]) * H8 + vi];
+            vec<T, 8> acc = vec<T, 8>((T)0);
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < (uint)K; ++s) {
+              const vec<T, 8> v = as_type<vec<T, 8>>(raw[s]); const float ws = w[s];
+              #pragma clang loop unroll(full)
+              for (uint i = 0; i < 8u; ++i) { const T wt = (T)((float)v[i] * ws); acc[i] = acc[i] + wt; }
+            }
+            const T g = Qwen4PrefillCombineSigmoid()(gate[tok]);
+            const vec<T, 8> sh = as_type<vec<T, 8>>(((const device uint4*)shared)[size_t(tok) * H8 + vi]);
+            vec<T, 8> out;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < 8u; ++i) { const T wg = g * sh[i]; out[i] = acc[i] + wg; }
+            ((device uint4*)output)[size_t(tok) * H8 + vi] = as_type<uint4>(out);
+            """,
+        header: combineSigmoidHeader,
+        ensureRowContiguous: true)
+    private static let combineSigmoidHeader = """
+        struct Qwen4PrefillCombineSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        """
 }

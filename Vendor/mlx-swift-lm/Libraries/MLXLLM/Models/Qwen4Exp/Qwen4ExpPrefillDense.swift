@@ -38,6 +38,7 @@ enum Qwen4ExpPrefillDense {
         var k: Int { [2048, 4096, 2048, 4096][rawValue] }
         var n: Int { [12352, 2048, 8192, 2048][rawValue] }
     }
+    private static let explicitBanks = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] != nil
     private static let kinds: Set<String> = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] ?? "gdn_in,qsa_q"
         let names = raw.lowercased().split(separator: ",").map {
@@ -46,12 +47,26 @@ enum Qwen4ExpPrefillDense {
         return names.isEmpty ? Set(Kind.allCases.map(\.name)) : Set(names)
     }()
 
+    /// Kill/override: `DARKBLOOM_QWEN4_SHARED_GATE_N1=0|race|force` (default `race`, `cutoff=0.985`).
+    private static let sharedGateMode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_GATE_N1"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        if raw == "force" || raw == "1" || raw == "true" { return "force" }
+        return "race"
+    }()
+
+    /// Kill/override: `DARKBLOOM_QWEN4_PREFILL_DENSE_V2=0|race|force` (16 KiB + `streamA`, cutoff=0.985).
+    private static let v2Mode = Qwen4ExpGDNHalfOut.triMode("DARKBLOOM_QWEN4_PREFILL_DENSE_V2")
+    nonisolated(unsafe) private static var v2Kinds: Set<Kind> = []
+
     /// The whole window and its halves (`Qwen4ExpGDNPrefill`).
     private static let parts = [512, 256]
 
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
     nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
+    nonisolated(unsafe) private static var sharedGateTable: [ObjectIdentifier: (bank: QuantizedLinear, useNax: Bool)] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
@@ -69,10 +84,16 @@ enum Qwen4ExpPrefillDense {
             captured.append(linear)
             return nil
         }
-        guard x.dtype == .bfloat16, x.ndim == 2 || (x.ndim == 3 && x.dim(0) == 1),
-            x.dim(-2) >= 64, let e = entry(for: linear), x.dim(-1) == e.kind.k
-        else { return nil }
+        guard x.dtype == .bfloat16, x.ndim == 2 || (x.ndim == 3 && x.dim(0) == 1) else { return nil }
         let rows = x.dim(-2)
+        guard rows >= 64 else { return nil }
+        if rows <= 512, x.dim(-1) == 2048,
+            let sg = lock.withLock({ sharedGateTable[ObjectIdentifier(linear)] })
+        {
+            return runSharedGateN1(sg.bank, x.reshaped([rows, 2048]), useNax: sg.useNax)
+                .reshaped(Array(x.shape.dropLast()) + [1])
+        }
+        guard let e = entry(for: linear), x.dim(-1) == e.kind.k else { return nil }
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
         return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]))
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
@@ -87,9 +108,11 @@ enum Qwen4ExpPrefillDense {
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
-    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
+    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, v2: Bool? = nil) -> MLXArray {
         let rows = x.dim(0)
-        return kernel(
+        let useV2 = v2 ?? lock.withLock { v2Kinds.contains(kind) }
+        let kObj = useV2 ? kernelV2 : kernel
+        return kObj(
             [x, bank.weight, bank.scales, bank.biases!],
             template: [
                 ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
@@ -99,9 +122,27 @@ enum Qwen4ExpPrefillDense {
             outputDTypes: [x.dtype])[0]
     }
 
+    private static func runSharedGateN1(_ bank: QuantizedLinear, _ x: MLXArray, useNax: Bool) -> MLXArray {
+        let rows = x.dim(0)
+        if useNax {
+            return sharedGateN1NaxKernel(
+                [x, bank.weight, bank.scales, bank.biases!],
+                template: [("T", x.dtype), ("K", 2048)],
+                grid: (32, (rows + 15) / 16, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[rows, 1]], outputDTypes: [x.dtype])[0]
+        }
+        return sharedGateN1Kernel(
+            [x, bank.weight, bank.scales, bank.biases!],
+            template: [("T", x.dtype), ("K", 2048)],
+            grid: (((rows + 7) / 8) * 32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[rows, 1]], outputDTypes: [x.dtype])[0]
+    }
+
     // MARK: Load
 
-    static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention]) {
+    static func prepare(
+        gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention], moe: [Qwen35SparseMoeBlock] = []
+    ) {
         guard active else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         // The fused in-projection is private to its layer: a call of
@@ -121,35 +162,189 @@ enum Qwen4ExpPrefillDense {
         jobs += attention.map { (.qsaO, $0.oProj) }
 
         var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)]()
+        var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
-        for (kind, linear) in jobs where kinds.contains(kind.name) {
+        let raceQsaOV2 = !explicitBanks && v2Mode != "off"
+        for (kind, linear) in jobs where kinds.contains(kind.name) || (raceQsaOV2 && kind == .qsaO) {
             guard let q = Qwen4ExpGDNHalfOut.supports(linear), q.weight.dim(0) == kind.n,
                 q.weight.dim(1) * 4 == kind.k
             else { continue }
-            if verify(kind, linear, q) {
-                next[ObjectIdentifier(linear)] = (kind, q)
-                same[kind, default: 0] += 1
+            if kinds.contains(kind.name) {
+                if verify(kind, linear, q, v2: false) {
+                    next[ObjectIdentifier(linear)] = (kind, q)
+                    byKind[kind, default: []].append((linear, q))
+                    same[kind, default: 0] += 1
+                } else {
+                    different[kind, default: 0] += 1
+                }
             } else {
-                different[kind, default: 0] += 1
+                byKind[kind, default: []].append((linear, q))
             }
         }
-        lock.withLock { table = next }
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        let list = Kind.allCases.map { kind -> String in
-            let bad = different[kind] ?? 0
-            return "\(kind.name) \(same[kind] ?? 0) of \(jobs.filter { $0.0 == kind }.count)"
-                + (bad > 0 ? " (\(bad) DIFFERENT, stock)" : "")
+        var wonV2 = Set<Kind>()
+        var v2Notes = [Kind: String]()
+        if v2Mode != "off" {
+            for kind in Kind.allCases {
+                guard let banks = byKind[kind], !banks.isEmpty else { continue }
+                let vsStock = (kind == .qsaO && !kinds.contains(kind.name))
+                let exactFirst = verify(kind, banks[0].0, banks[0].1, v2: true)
+                    && (banks.count == 1 || verify(kind, banks[banks.count - 1].0, banks[banks.count - 1].1, v2: true))
+                guard exactFirst else { v2Notes[kind] = "v2=DIFFERENT"; continue }
+                if v2Mode == "force" {
+                    wonV2.insert(kind); v2Notes[kind] = "v2=forced"
+                    if vsStock { for (lin, q) in banks { next[ObjectIdentifier(lin)] = (kind, q) }; same[kind] = banks.count }
+                    continue
+                }
+                let maxCold = 12
+                let step = max(1, banks.count / maxCold)
+                var cold = [(Linear, QuantizedLinear)]()
+                var idx = 0
+                while idx < banks.count && cold.count < maxCold {
+                    cold.append(banks[idx])
+                    idx += step
+                }
+                let px = MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8340 + kind.rawValue))).asType(.bfloat16)
+                let px3 = px.reshaped([1, 512, kind.k])
+                let _ = try? checkedEval(px, px3)
+                let res = try? withError { err -> (won: Bool, ratio: Double) in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs = [MLXArray](); outs.reserveCapacity(cold.count)
+                        for (lin, cq) in cold {
+                            if alt { outs.append(run(kind, cq, px, v2: true)) }
+                            else if vsStock { outs.append(Qwen4ExpAffineQMM.apply(lin, px3).reshaped([512, kind.n])) }
+                            else { outs.append(run(kind, cq, px, v2: false)) }
+                        }
+                        try err.check(); return outs
+                    }
+                    try err.check(); return r
+                }
+                if let res {
+                    if res.won {
+                        wonV2.insert(kind)
+                        if vsStock { for (lin, q) in banks { next[ObjectIdentifier(lin)] = (kind, q) }; same[kind] = banks.count }
+                    }
+                    v2Notes[kind] = String(format: "v2=%@(%d cold, %.4f)", res.won ? "on" : "off", cold.count, res.ratio)
+                }
+            }
         }
-        FileHandle.standardError.write(
-            Data(
-                ("[qwen4-prefill-dense] band \(band): "
-                    + "bit-identical and served: " + list.joined(separator: ", ")
-                    + String(format: "; %.0f ms\n", ms)).utf8))
+        lock.withLock {
+            table = next
+            v2Kinds = wonV2
+        }
+        let sgNote = prepareSharedGateN1(moe)
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        var list = [String]()
+        for kind in Kind.allCases {
+            let bad = different[kind] ?? 0
+            let total = jobs.filter { $0.0 == kind }.count
+            var entry = "\(kind.name) \(same[kind] ?? 0) of \(total)"
+            if bad > 0 { entry += " (\(bad) DIFFERENT, stock)" }
+            if let n = v2Notes[kind] { entry += " [\(n)]" }
+            list.append(entry)
+        }
+        if !sgNote.isEmpty { list.append(sgNote) }
+        var msg = "[qwen4-prefill-dense] band \(band): bit-identical and served: "
+        msg += list.joined(separator: ", ")
+        msg += String(format: "; %.0f ms\n", ms)
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
+    /// 0-ULP bit-check + 16-layer cold race (`cutoff=0.985`) for `shared_expert_gate` (`N=1, K=2048`).
+    private static func prepareSharedGateN1(_ moe: [Qwen35SparseMoeBlock]) -> String {
+        lock.withLock { sharedGateTable = [:] }
+        guard sharedGateMode != "off", !moe.isEmpty else { return "" }
+        var jobs = [(lin: Linear, q: QuantizedLinear)]()
+        for blk in moe {
+            guard let q = blk.sharedExpertGate as? QuantizedLinear,
+                ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+                q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil, q.biases != nil,
+                q.weight.dim(0) == 1, q.weight.dim(1) * 4 == 2048
+            else { continue }
+            jobs.append((blk.sharedExpertGate, q))
+        }
+        guard !jobs.isEmpty else { return "" }
+        func verifySG(_ job: (lin: Linear, q: QuantizedLinear), useNax: Bool) -> Bool {
+            (try? withError { err -> Bool in
+                var want = [MLXArray]()
+                var got = [MLXArray]()
+                for (si, m) in [(0, 512), (1, 256), (2, 128)] {
+                    let scale: Float = si == 1 ? 24.0 : 1.0
+                    let flat = (MLXRandom.normal([m, 2048], key: MLXRandom.key(UInt64(8450 + si))) * scale)
+                        .asType(.bfloat16)
+                    let stock = Qwen4ExpAffineQMM.apply(job.lin, flat.reshaped([1, m, 2048])).reshaped([m, 1])
+                    want.append(stock)
+                    got.append(runSharedGateN1(job.q, flat, useNax: useNax))
+                }
+                try err.check()
+                return try Qwen4ExpGDNPrefill.sameBits(got, want)
+            }) ?? false
+        }
+        var chosenNax: Bool?
+        for tryNax in [true, false] {
+            if verifySG(jobs[0], useNax: tryNax)
+                && (jobs.count == 1 || verifySG(jobs[jobs.count - 1], useNax: tryNax))
+            {
+                chosenNax = tryNax
+                break
+            }
+        }
+        guard let useNax = chosenNax else {
+            return "sh_gate 0 of \(jobs.count)"
+        }
+        var won = false
+        var note = ""
+        if sharedGateMode == "force" {
+            won = true
+            note = "[forced]"
+        } else {
+            let maxCold = 16
+            let step = max(1, jobs.count / maxCold)
+            var cold = [(lin: Linear, q: QuantizedLinear)]()
+            var idx = 0
+            while idx < jobs.count && cold.count < maxCold {
+                cold.append(jobs[idx])
+                idx += step
+            }
+            let px = (MLXRandom.normal([512, 2048], key: MLXRandom.key(8460)) * Float(1.0)).asType(.bfloat16)
+            let px3 = px.reshaped([1, 512, 2048])
+            let _ = try? checkedEval(px, px3)
+            let res = try? withError { err -> (won: Bool, ratio: Double) in
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                    var outs = [MLXArray]()
+                    outs.reserveCapacity(cold.count)
+                    for j in cold {
+                        if alt {
+                            outs.append(runSharedGateN1(j.q, px, useNax: useNax))
+                        } else {
+                            outs.append(Qwen4ExpAffineQMM.apply(j.lin, px3).reshaped([512, 1]))
+                        }
+                    }
+                    try err.check()
+                    return outs
+                }
+                try err.check()
+                return r
+            }
+            if let res {
+                won = res.won
+                note = String(format: "[%.4f]", res.ratio)
+            }
+        }
+        let tag = useNax ? "nax" : "steel"
+        guard won else { return "sh_gate(\(tag)) 0 of \(jobs.count)\(note)" }
+        var nextSG = [ObjectIdentifier: (bank: QuantizedLinear, useNax: Bool)]()
+        var okCount = 0
+        for j in jobs where verifySG(j, useNax: useNax) {
+            nextSG[ObjectIdentifier(j.lin)] = (j.q, useNax)
+            okCount += 1
+        }
+        lock.withLock { sharedGateTable = nextSG }
+        return "sh_gate(\(tag)) \(okCount) of \(jobs.count)\(note)"
     }
 
     /// Today's path against this kernel, whole window and both parts.
-    private static func verify(_ kind: Kind, _ linear: Linear, _ q: QuantizedLinear) -> Bool {
+    private static func verify(_ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, v2: Bool) -> Bool {
         (try? withError { error -> Bool in
             var want = [MLXArray]()
             var got = [MLXArray]()
@@ -161,8 +356,8 @@ enum Qwen4ExpPrefillDense {
                     .reshaped([512, kind.n])
                 want += [stock, stock]
                 got += [
-                    run(kind, q, flat),
-                    concatenated([run(kind, q, flat[..<h]), run(kind, q, flat[h...])], axis: 0),
+                    run(kind, q, flat, v2: v2),
+                    concatenated([run(kind, q, flat[..<h], v2: v2), run(kind, q, flat[h...], v2: v2)], axis: 0),
                 ]
             }
             try error.check()
@@ -170,30 +365,138 @@ enum Qwen4ExpPrefillDense {
         }) ?? false
     }
 
+    private static let bandIndexSource = """
+        uint3 tid = threadgroup_position_in_grid;
+        const uint gx = threadgroups_per_grid.x;
+        const uint gy = threadgroups_per_grid.y;
+        const uint i = tid.y * gx + tid.x;
+        const uint first = i / (uint(BAND) * gy) * uint(BAND);
+        const uint width = min(uint(BAND), gx - first);
+        const uint j = i - first * gy;
+        tid.x = first + j % width;
+        tid.y = j / width;
+        """
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_prefill_dense",
         inputNames: ["x", "w", "scales", "biases"],
         outputNames: ["y"],
-        source: """
-            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
-            uint3 tid = threadgroup_position_in_grid;
-            // Cell i of the grid, counted along x: bands of `width` columns,
-            // row-major inside a band. The last band may be narrower.
-            const uint gx = threadgroups_per_grid.x;
-            const uint gy = threadgroups_per_grid.y;
-            const uint i = tid.y * gx + tid.x;
-            const uint first = i / (uint(BAND) * gy) * uint(BAND);
-            const uint width = min(uint(BAND), gx - first);
-            const uint j = i - first * gy;
-            tid.x = first + j % width;
-            tid.y = j / width;
-            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
-                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-            """,
+        source: "threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];\n" + bandIndexSource
+            + "\nqmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K, tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + Qwen4ExpGDNHalfOut.staged + "\n",
+        ensureRowContiguous: true)
+    private static let kernelV2 = MLXFast.metalKernel(
+        name: "qwen4_prefill_dense_v2",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: "threadgroup T Ws[2 * 64 * 64];\n" + bandIndexSource
+            + "\nqmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16, true>(w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K, tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader
+            + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + Qwen4ExpGDNHalfOut.staged + "\n",
+        ensureRowContiguous: true)
+    /// 37-GPR 0-spill 1,280 B TGP 1-launch exact `split_k=32` 8x8x8 MMA kernel for `shared_expert_gate` (`N=1`).
+    private static let sharedGateN1Kernel = MLXFast.metalKernel(
+        name: "qwen4_shared_gate_n1",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            constexpr int P = K / 64;
+            const int M = x_shape[0], row0 = int(threadgroup_position_in_grid.x) * 8;
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup T Xs[8 * 32];
+            threadgroup T Ws[8 * 32];
+            threadgroup float Cs[64];
+            for (uint i = lane; i < 8 * 32; i += 32) Ws[i] = T(0);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float row_tot = 0.0f;
+            const uint lr = lane >> 2, lc0 = (lane & 3u) * 8u;
+            const int rr = min(row0 + int(lr), M - 1);
+            const device T* xr = x + size_t(rr) * K + lc0;
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < P; ++p) {
+              const float sf = float(scales[p]), bf = float(biases[p]);
+              simdgroup_matrix<float, 8, 8> acc_p(0.0f);
+              for (int half_k = 0; half_k < 2; ++half_k) {
+                const int k_base = p * 64 + half_k * 32;
+                const uint wbyte = (w[(k_base >> 2) + (lane >> 2)] >> ((lane & 3u) * 8u)) & 0xffu;
+                Ws[lane] = T(sf * float(wbyte) + bf);
+                *(threadgroup vec<T, 4>*)(Xs + lr * 32 + lc0) = *(const device vec<T, 4>*)(xr + k_base);
+                *(threadgroup vec<T, 4>*)(Xs + lr * 32 + lc0 + 4) = *(const device vec<T, 4>*)(xr + k_base + 4);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (int kk = 0; kk < 4; ++kk) {
+                  simdgroup_matrix<T, 8, 8> A, B;
+                  simdgroup_load(A, Xs + kk * 8, 32);
+                  simdgroup_load(B, Ws + kk * 8, 32, ulong2(0, 0), true);
+                  simdgroup_multiply_accumulate(acc_p, A, B, acc_p);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+              }
+              simdgroup_store(acc_p, Cs, 8);
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+              if (lane < 8u) {
+                #pragma clang fp reassociate(off)
+                row_tot += Cs[lane * 8u];
+              }
+            }
+            if (lane < 8u && row0 + int(lane) < M) y[row0 + int(lane)] = T(row_tot);
+            """,
+        header: "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        ensureRowContiguous: true)
+    /// 0-TGP 0-barrier 0-spill 32-TG NAX `16x32x16` kernel for `shared_expert_gate` (`N=1`) matching `qmm_t_nax_tgp_impl` 0-ULP on M5 Max.
+    private static let sharedGateN1NaxKernel = MLXFast.metalKernel(
+        name: "qwen4_shared_gate_n1_nax",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            constexpr int P = K / 64;
+            const int M = x_shape[0], row0 = int(threadgroup_position_in_grid.y) * 16;
+            const short sgp_sm = short(min(16, M - row0));
+            if (sgp_sm <= 0) return;
+            const short2 sc = BaseNAXFrag::get_coord();
+            const bool is_row0 = (sc.y == 0);
+            const device uint8_t* wb = (const device uint8_t*)w;
+            const device T* xr = x + size_t(row0) * K;
+            NAXTile<float, 1, 2> Dtile;
+            Dtile.clear();
+            const BaseNAXFrag::dtype_frag_t<T> bz(T(0));
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < P; ++p) {
+              const float sf = float(scales[p]), bf = float(biases[p]);
+              #pragma clang loop unroll(full)
+              for (int kk1 = 0; kk1 < 64; kk1 += 32) {
+                NAXTile<T, 1, 2> Atile;
+                if (sgp_sm == 16) {
+                  Atile.load(xr + p * 64 + kk1, K);
+                } else {
+                  Atile.load_safe(xr + p * 64 + kk1, K, short2(32, sgp_sm));
+                }
+                BaseNAXFrag::dtype_frag_t<T> b0(T(0)), b1(T(0));
+                if (is_row0) {
+                  const device uint8_t* w0 = wb + p * 64 + kk1 + sc.x;
+                  const device uint8_t* w1 = w0 + 16;
+                  #pragma clang loop unroll(full)
+                  for (int j = 0; j < 4; ++j) {
+                    b0[j] = T(sf * float(w0[j]) + bf);
+                    b1[j] = T(sf * float(w1[j]) + bf);
+                  }
+                }
+                BaseNAXFrag::mma(
+                    Dtile.frag_at(0, 0), Dtile.frag_at(0, 1),
+                    Atile.frag_at(0, 0), metal::bool_constant<false>{},
+                    b0, bz, metal::bool_constant<true>{});
+                BaseNAXFrag::mma(
+                    Dtile.frag_at(0, 0), Dtile.frag_at(0, 1),
+                    Atile.frag_at(0, 1), metal::bool_constant<false>{},
+                    b1, bz, metal::bool_constant<true>{});
+              }
+            }
+            Dtile.store_safe(y + row0, 1, short2(1, sgp_sm));
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader
+            + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 }
 
@@ -201,8 +504,12 @@ extension Qwen4ExpTextModel {
     /// `Qwen4ExpPrefillDense`'s load-time comparison; nothing with it off.
     func preparePrefillDenseBanks() {
         guard Qwen4ExpPrefillDense.active else { return }
+        var moeBlocks = [Qwen35SparseMoeBlock]()
+        moeBlocks.reserveCapacity(model.layers.count)
+        for layer in model.layers { moeBlocks.append(layer.mlp) }
         Qwen4ExpPrefillDense.prepare(
             gdn: model.layers.compactMap(\.linearAttn),
-            attention: model.layers.compactMap(\.selfAttn))
+            attention: model.layers.compactMap(\.selfAttn),
+            moe: moeBlocks)
     }
 }
