@@ -3046,6 +3046,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let project: MLXFast.MLXFastKernel.Launch
         /// Both windows of a copied pair in one launch each (`choosePair`).
         var pair: Pair? = nil
+        var pairLeadMLP: Bool = false
 
         func callAsFunction(_ x: [MLXArray]) -> [MLXArray] {
             if let out = Qwen4ExpHCWindow.paired(pair, x) { return out }
@@ -3458,6 +3459,117 @@ extension Qwen4ExpHCWindow {
 
     /// Hold `mlp_hc` for a pair only where the pair launches were chosen.
     static var pairsMLP: Bool { pairMLPEnabled && current?.pair != nil }
+
+    /// Race the lead's actual MLP banks after the window, quad upmix and
+    /// expert choices. Keep the result on this device's checked W=4 window.
+    func prepareLeadMLP(_ layers: [Qwen4ExpDecoderLayer]) {
+        let mode = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LEAD_PAIR_HC_MLP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let depth = Qwen4ExpCopyPrefix.pairLeadLayers
+        let label = "lead MLP HC rows=8 layers=\(depth)"
+        var status: String? = "unavailable, kept original"
+        defer {
+            if let status {
+                FileHandle.standardError.write(Data("[qwen4-kernel-choice] \(label) \(status)\n".utf8))
+            }
+        }
+        if ["0", "off", "false", "no"].contains(mode) {
+            status = "disabled"
+            return
+        }
+        let (version, ready) = lock.withLock { (generation, prepared) }
+        guard depth > 0, layers.count >= depth, Self.pairMLPEnabled,
+            let ready, ready.device == Device.defaultDevice(), let window = ready.windows[4],
+            window.pair != nil, Qwen4ExpHCFused.pairUpmixLaunch() != nil,
+            Qwen4ExpPairExperts.isServed, Qwen4ExpStageRepeat.spec == nil,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil
+        else { return }
+
+        // Chain all three outputs into the next layer. The mixed rows stand
+        // in for the next attention branch, with no MoE or cache work timed.
+        typealias State = (hyper: MLXArray, branch: MLXArray, inject: MLXArray)
+        func input(_ seed: UInt64) -> State {
+            func sample(_ width: Int, _ offset: UInt64) -> MLXArray {
+                MLXRandom.normal([1, 4, width], key: MLXRandom.key(seed + offset)).asType(.bfloat16)
+            }
+            return (sample(8192, 0), sample(2048, 1), (sigmoid(sample(4, 2)) * 2).asType(.bfloat16))
+        }
+        func hold(_ x: State) -> MixerHold {
+            let h = MixerHold()
+            h.inputs = (x.branch, x.hyper, x.inject)
+            h.finish = { rows, _ in rows }
+            return h
+        }
+        func chain(_ paired: Bool, _ start: (State, State), trace: Bool) -> [MLXArray] {
+            var (a, b) = start
+            var outputs: [MLXArray] = []
+            for (i, layer) in layers.prefix(depth).enumerated() {
+                let mixer = layer.mlpHyperConnection
+                if trace {
+                    guard mixer.canInjectThenProject(branch: a.branch, hyper: a.hyper, injection: a.inject),
+                        mixer.canInjectThenProject(branch: b.branch, hyper: b.hyper, injection: b.inject)
+                    else { return [] }
+                }
+                if paired {
+                    let mixed = layer.pairedMLPMixers(hold(a), hold(b), requirePair: trace)
+                    guard let first = mixed.first, let second = mixed.second,
+                        case .pending(_, let ah, let ai) = first.residual,
+                        case .pending(_, let bh, let bi) = second.residual
+                    else { return [] }
+                    a = (ah, first.rows, ai)
+                    b = (bh, second.rows, bi)
+                } else {
+                    a = mixer.injectThenProject(branch: a.branch, hyper: a.hyper, injection: a.inject)
+                    b = mixer.injectThenProject(branch: b.branch, hyper: b.hyper, injection: b.inject)
+                }
+                if trace || i + 1 == depth {
+                    outputs += [a.hyper, a.branch, a.inject, b.hyper, b.branch, b.inject]
+                }
+            }
+            return outputs
+        }
+
+        status = "check failed, kept original"
+        let selected: Bool = Self.$current.withValue(window) {
+            (try? withError { error -> Bool in
+                let starts: [(State, State)] = (0 ..< 3).map { i in
+                    let seed = UInt64(13500 + 8 * i)
+                    return (input(seed), input(seed + 4))
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for start in starts {
+                    let ref = chain(false, start, trace: true)
+                    let got = chain(true, start, trace: true)
+                    try error.check()
+                    guard ref.count == 6 * depth, got.count == ref.count else { return false }
+                    var checks: [MLXArray] = []
+                    for (x, y) in zip(ref, got) {
+                        guard x.shape == y.shape, x.dtype == .bfloat16, y.dtype == .bfloat16
+                        else { return false }
+                        checks.append(arrayEqual(x.view(dtype: .uint16), y.view(dtype: .uint16)))
+                    }
+                    try checkedEval(checks)
+                    try error.check()
+                    guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                }
+                if mode == "force" { return true }
+                let win = try Qwen4ExpKernelChoice.preferAlternative(
+                    label, outputs: 6, trials: 16, cutoff: 0.99
+                ) { paired, i in
+                    let result = chain(paired, starts[i], trace: false)
+                    try error.check()
+                    return result
+                }
+                status = nil // preferAlternative emitted the decision.
+                return win
+            }) ?? false
+        }
+        guard selected else { return }
+        lock.withLock {
+            if generation == version { prepared?.windows[4]?.pairLeadMLP = true }
+        }
+        if mode == "force" { status = "forced after bit check" }
+    }
 
     /// One window's `mlp_hc` inputs, held by `cbv2ForwardDeferred` where the
     /// window's experts are held too, so that the caller can make both
