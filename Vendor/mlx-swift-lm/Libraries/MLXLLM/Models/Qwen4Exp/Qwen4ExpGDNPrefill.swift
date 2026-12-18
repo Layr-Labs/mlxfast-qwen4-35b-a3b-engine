@@ -282,8 +282,14 @@ enum Qwen4ExpGDNPrefill {
                 let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
             else { return nil }
             recB = rB
-            let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
-            output = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+            // JOIN (`Qwen4ExpGDNHalfOutJoin`): out(B) also writes out(A)'s rows,
+            // so the window needs no concatenation launch; same bits, checked at
+            // load. Nil: today's two launches and concatenation.
+            let inputB = normB.reshaped([h, -1])
+            let joined =
+                Qwen4ExpGDNHalfOut.launchJoined(first: outA, inputB, half)
+                ?? concatenated([outA, Qwen4ExpGDNHalfOut.launch(inputB, half)], axis: 0)
+            output = joined.reshaped(1, S, -1)
         } else {
             guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
                 let normA = norm(recA.0, a0.z), let normB = norm(rB.0, b0.z)
@@ -303,11 +309,14 @@ enum Qwen4ExpGDNPrefill {
 
     /// Load check of SPLIT_ROWS on the first GDN layer: output and both
     /// states, split against whole, bit for bit, cold and warm states.
+    /// The full form runs with JOIN where `preCheckJoin` passed; a full-form
+    /// miss with JOIN on turns JOIN off and checks the full form again.
     static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
         guard let gdn else { return }
         PromptDelta.reset()
         let start = DispatchTime.now().uptimeNanoseconds
         Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
+        Qwen4ExpGDNHalfOut.preCheckJoin(gdn.outProj)
         var lines = [String]()
         let ok = (try? withError { error -> Bool in
             for (i, warm) in [false, true].enumerated() {
@@ -331,7 +340,22 @@ enum Qwen4ExpGDNPrefill {
                         let sc = split.states.first?.conv, let ss = split.states.first?.ssm
                     else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
                     try error.check()
-                    let same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                    var same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                    if !same, full, Qwen4ExpGDNHalfOut.joinVerified {
+                        // JOIN off, then the full form once more without it.
+                        Qwen4ExpGDNHalfOut.joinVerified = false
+                        lines.append("warm=\(warm) full=true join: DIFFERENT, join off")
+                        if let again = $splitFullOverride.withValue(true, operation: {
+                            splitRecurrent(gdn, x, states: states, tieStates: false)
+                        }),
+                            let againConv = again.states.first?.conv,
+                            let againSsm = again.states.first?.ssm
+                        {
+                            try error.check()
+                            same = try sameBits(
+                                [again.output, againConv, againSsm], [whole.output, wc, ws])
+                        }
+                    }
                     lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
                     if !same {
                         if full { Qwen4ExpGDNHalfOut.verified = false; continue }
@@ -342,11 +366,13 @@ enum Qwen4ExpGDNPrefill {
             return true
         }) ?? false
         splitVerified = ok
+        if !Qwen4ExpGDNHalfOut.verified { Qwen4ExpGDNHalfOut.joinVerified = false }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
             Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
                 + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
                 + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
+                + "; join \(Qwen4ExpGDNHalfOut.joinVerified ? "on" : "off")"
                 + String(format: "; %.0f ms", ms)
                 + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
         if ok { PromptDelta.prepare(gdn) }

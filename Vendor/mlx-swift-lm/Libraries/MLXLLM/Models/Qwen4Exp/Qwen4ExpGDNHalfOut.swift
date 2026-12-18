@@ -477,3 +477,124 @@ enum Qwen4ExpGDNHalfOut {
         }
         """#
 }
+
+
+/// JOIN: the second out-projection half of a split prompt window
+/// (`Qwen4ExpGDNPrefill.splitRecurrent`, full form) writes the whole `[2h, N]`
+/// window in one launch: its own rows at `h ..< 2h` through the same
+/// `qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>` call, template, grid
+/// and tiles as `Qwen4ExpGDNHalfOut.launch` (the same chain per element), plus
+/// a bitwise `uint4` copy of the first half's rows at `0 ..< h` by the same
+/// threadgroups (one 64 x 64 block each, before the GEMM). This replaces
+/// `concatenated([outA, outB], axis: 0)` on each GDN layer's critical path
+/// (MLX's concatenate: two copy dispatches behind a barrier, 2 MiB read and
+/// 2 MiB written, then another barrier before the MLP mixer reads it).
+///
+/// No arithmetic changes: the GEMM text is `staged` unchanged and the copy is
+/// bit for bit. Checked at load against `concatenated([launch(A), launch(B)])`
+/// (`preCheckJoin`, three windows on the first GDN layer's real weights) and
+/// end to end inside `Qwen4ExpGDNPrefill.preCheckSplit`'s full-form comparison;
+/// any mismatch or launch failure leaves JOIN off (today's concatenation).
+/// Where `Qwen4ExpPrefillDense` serves the bank, today's form is kept.
+/// Kill: `DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN=0`.
+extension Qwen4ExpGDNHalfOut {
+    static let joinEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Set by `preCheckJoin` (and cleared by `preCheckSplit` on a full-form miss).
+    nonisolated(unsafe) static var joinVerified = false
+
+    /// `concatenated([first, launch(x, q)], axis: 0)`, the same bits, or nil
+    /// where JOIN does not apply (the caller then concatenates as today).
+    static func launchJoined(first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear) -> MLXArray? {
+        guard joinEnabled, joinVerified else { return nil }
+        // The banded dense kernel serves this bank: keep today's form exactly.
+        if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) {
+            return concatenated([first, y], axis: 0)
+        }
+        return runJoined(first: first, x, q)
+    }
+
+    private static func runJoined(first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear)
+        -> MLXArray?
+    {
+        let n = q.weight.dim(0)
+        let k = q.weight.dim(1) * 4
+        guard x.ndim == 2, first.ndim == 2, x.dim(1) == k, x.dtype == .bfloat16,
+            first.dtype == x.dtype, first.dim(1) == n, n % 64 == 0
+        else { return nil }
+        let m = x.dim(0)
+        // The copy maps threadgroup row tile i of `x` to row tile i of `first`.
+        guard m > 0, first.dim(0) == m, let biases = q.biases else { return nil }
+        let out = joinKernel(
+            [x, q.weight, q.scales, biases, first],
+            template: [("T", x.dtype), ("K", k), ("N", n)],
+            grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[2 * m, n]], outputDTypes: [x.dtype])
+        guard out.count == 1, out[0].shape == [2 * m, n] else { return nil }
+        return out[0]
+    }
+
+    /// Load-time: JOIN against `concatenated([launch(A), launch(B)])` (the served
+    /// path), bit for bit: two 512-row windows (unit and 24x scale) and one
+    /// 256-row window. Needs `verified` (the half kernel itself checked).
+    static func preCheckJoin(_ linear: Linear?) {
+        joinVerified = false
+        guard joinEnabled, verified, let linear, let q = supports(linear) else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let k = q.weight.dim(1) * 4
+        let ok = (try? withError { error -> Bool in
+            for seed in 0 ..< 3 {
+                let half = seed == 2 ? 128 : 256
+                let x = (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6330 + seed)))
+                    * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
+                let a = x[..<half]
+                let b = x[half...]
+                let outA = launch(a, q)
+                let want = concatenated([outA, launch(b, q)], axis: 0)
+                guard let got = runJoined(first: outA, b, q) else { return false }
+                try error.check()
+                guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+            }
+            return true
+        }) ?? false
+        joinVerified = ok
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(String(format: "[qwen4-gdn-half-out-join] load-time check against the concatenated halves: %@, %.0f ms\n", ok ? "same, on" : "DIFFERENT, off", ms).utf8))
+    }
+
+    /// `staged` unchanged; the source differs from `launch`'s kernel only by the
+    /// leading block copy and the output offset of the GEMM rows.
+    private static let joinKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_staged_join",
+        inputNames: ["x", "w", "scales", "biases", "first"],
+        outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            {
+              // This threadgroup's 64 x 64 block of the first half, bit for bit.
+              const int rows_a = int(first_shape[0]);
+              const int r0 = int(threadgroup_position_in_grid.y) * 64;
+              const int c0 = int(threadgroup_position_in_grid.x) * 64;
+              const uint lid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+              for (uint i = lid; i < 512u; i += 128u) {
+                const int r = r0 + int(i >> 3);
+                if (r < rows_a) {
+                  const size_t o = size_t(r) * size_t(N) + size_t(c0) + size_t(i & 7u) * 8;
+                  *((device uint4*)(y + o)) = *((const device uint4*)(first + o));
+                }
+              }
+            }
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+                w, scales, biases, x, y + size_t(first_shape[0]) * size_t(N), Ws, K, N,
+                int(x_shape[0]), K, threadgroup_position_in_grid,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + staged + "\n",
+        ensureRowContiguous: true)
+}

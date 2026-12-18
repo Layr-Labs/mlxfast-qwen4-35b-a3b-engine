@@ -98,8 +98,13 @@ extension Qwen4ExpExpertFront {
 
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
     /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
-    /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
-    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
+    /// raced per width at load. Opt-in (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`): on M5 Max
+    /// the load-time race coin-flips into a slower `P1` path.
+    static let oneGroupR4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
@@ -129,12 +134,12 @@ extension Qwen4ExpExpertFront {
     /// front (`qwen4_moe_front_single_dedup_route` + `qwen4_moe_front_single_dedup`):
     /// heavy-first `simd_ballot` compaction, 1x shared `gate+up` & `gate_logit`,
     /// 1x routed weight read per unique expert (`<= 64 GPR, 0 B spill, 0 B TGP`).
-    /// `DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=0` disables; `=force` skips race.
+    /// Opt-in (`DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=1|force`): regresses `W=2..4` on M5 Max.
     static let singleDedupMode: (enabled: Bool, force: Bool) = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force" { return (true, true) }
-        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+        return (["1", "true", "yes", "on"].contains(raw ?? ""), false)
     }()
     private static let singleDedupLock = NSLock()
     nonisolated(unsafe) private static var singleDedupLaunchCache =
@@ -513,6 +518,60 @@ extension Qwen4ExpExpertFront {
         return kernel.prepare(
             template: [("T", DType.bfloat16)],
             grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
+            outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+    }
+
+    /// `pairedDedupFrontLaunch` with its routed tiles walked by `experts * 128`
+    /// threadgroups in a grid stride over the `u_count * 128` (unique expert,
+    /// row tile) items, instead of one threadgroup for every row tile of all 64
+    /// slots, so that the `(64 - u_count) * 128` threadgroups that only read
+    /// `u_count` and leave are not dispatched. The shared gate/up tiles
+    /// (`tile < 128`) and the gate-logit tile (`tile == 128`) are unchanged.
+    /// Each item runs the stock body: the same loads, products, order of
+    /// additions, roundings and its one store per `yr` slot; only which
+    /// threadgroup runs it changes, and items keep their heavy-first order
+    /// within each pass. The routed body holds no barrier and every simdgroup of
+    /// a threadgroup walks the same items. Checked bit for bit and raced in
+    /// `Qwen4ExpPairExperts.prepare` (`DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE`).
+    static func pairedDedupFrontStridedLaunch(experts: Int) -> MLXFast.MLXFastKernel.Launch? {
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let head = "const uint t_idx = tile - 129u, u = t_idx >> 7;"
+        let exit = "if (u >= u_count[0]) { return; }"
+        let source = pairedDedupFrontSource
+        guard pairDedupEnabled, lanesEnabled, bandFolded, oneGroup,
+            Qwen4ExpLaneSums.on("front"), packs == 2, logitPacks == 1,
+            (1 ... 63).contains(experts),
+            source.components(separatedBy: head).count == 2,
+            source.components(separatedBy: exit).count == 2
+        else { return nil }
+        // u_count is at most 64 (the stock grid's bound): the clamp keeps the
+        // two forms covering exactly the same items even on a corrupt count.
+        let loop = """
+            const uint n_items = min(u_count[0], 64u) * 128u;
+            for (uint t_idx = tile - 129u; t_idx < n_items; t_idx += uint(STRIDE)) {
+            const uint u = t_idx >> 7;
+            """
+        let strided =
+            source
+            .replacingOccurrences(of: head, with: loop)
+            .replacingOccurrences(of: exit, with: "") + "\n}\n"
+        let names = ["x", "x2"] + Array(lanesInputs.dropFirst()) + ["u_info", "u_ranks", "u_count"]
+        let header =
+            lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
+            + Qwen4ExpLaneSums.header
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_paired_dedup_strided",
+            inputNames: names,
+            outputNames: ["y", "yl", "yr"],
+            source: strided,
+            header: header,
+            ensureRowContiguous: true)
+        let stride = experts * 128
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("STRIDE", stride)],
+            grid: (32, 4, 128 + 1 + stride), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
     }
