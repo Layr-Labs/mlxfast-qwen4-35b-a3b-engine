@@ -46,24 +46,9 @@ enum Qwen4ExpPrefillMoERegFast {
         FileHandle.standardError.write(Data("[qwen4-pfmoe-reg-fast] \(message)\n".utf8))
     }
 
-    private enum SplitEarlyMode { case off, race, force }
-
-    /// 96-GPR 0-spill split-fetch (`2x packed_uint4` + 1-shuffle `sb` + `GX=64`) candidate
-    /// cold-raced head-to-head against `07fdeb5`'s `wideEarly` (`126 GPR`, `48 B` spill).
-    /// Kill: `DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY=0|race|force`.
-    private static let splitEarlyMode: SplitEarlyMode = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "force" { return .force }
-        if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
-        return .race
-    }()
-    nonisolated(unsafe) private static var splitEarlyServed: (up: Bool, down: Bool) = (false, false)
-
     static func disable(_ reason: String) {
         verified = false
         packedVerified = false
-        splitEarlyServed = (false, false)
         Qwen4ExpPrefillMoEAhead.disable()
         log("off: \(reason)")
     }
@@ -102,137 +87,6 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Both halves of a step's activations are
     /// loaded before its weights are unpacked. nil: use `kernel`.
     private static let earlyKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
-    /// Zero-spill `splitEarly` kernel (`96 GPR`, `0 B` spill, `0 B` TGP vs `126 GPR` / `48 B` spill
-    /// in `earlyKernel`): single-shuffle packed `(scale, bias)` uint, split-fetch `2x packed_uint4`,
-    /// per-`s4` early activation loads for BOTH `gate+up` and `down`, launched at `GX = 64`.
-    private static let splitEarlyKernel = splitRows && earlyX ? makeSplitEarlyKernel() : nil
-
-    private static func makeSplitEarlyKernel() -> MLXFast.MLXFastKernel? {
-        var header = Qwen4ExpPrefillMoENax.tileHeader(
-            "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
-        let loaderEdits = [
-            ("  uint32_t raw[kWords];\n  float s;\n  float b;", "  uint4 r0, r1;\n  uint sb;"),
-            (
-                """
-                    const device uint32_t* p = src + kb * (kBK / 8);
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < kWords; i++) {
-                      raw[i] = p[i];
-                    }
-                    const int g = (kb * kBK + col) / kGS;
-                    s = float(scales[g]);
-                    b = float(biases[g]);
-                """,
-                """
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]); r1 = uint4(p4[1]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                """
-            ),
-        ]
-        for (old, new) in loaderEdits {
-            guard header.components(separatedBy: old).count == 2 else {
-                log("splitEarly: loader pattern not found once: off")
-                return nil
-            }
-            header = header.replacingOccurrences(of: old, with: new)
-        }
-        let storeAnchor = "  METAL_FUNC void store(threadgroup T* Ws) const thread {"
-        let storeEnd = "};\n"
-        guard let s0 = header.range(of: storeAnchor),
-            let s1 = header.range(of: storeEnd, range: s0.upperBound ..< header.endIndex)
-        else {
-            log("splitEarly: store range not found: off")
-            return nil
-        }
-        header.replaceSubrange(
-            s0.lowerBound ..< s1.lowerBound,
-            with: """
-                  METAL_FUNC void fetch_lo(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r0 = uint4(p4[0]);
-                    const int g = (kb * kBK + col) / kGS;
-                    sb = as_type<uint>(ushort2(as_type<ushort>(scales[g]), as_type<ushort>(biases[g])));
-                  }
-                  METAL_FUNC void fetch_hi(const int kb) thread {
-                    const device packed_uint4* p4 = (const device packed_uint4*)(src + kb * (kBK / 8));
-                    r1 = uint4(p4[1]);
-                  }
-
-                """)
-        let kStepAnchor = "  auto k_step = [&](const threadgroup T* wb, const int kb) {"
-        let loopAnchor = "  #if QWEN4_PFMOE_REGISTERS\n  for (int kb = 0; kb < K_it; kb++) {"
-        guard let k0 = header.range(of: kStepAnchor), let k1 = header.range(of: loopAnchor),
-            k0.lowerBound < k1.lowerBound
-        else {
-            log("splitEarly: k_step range not found: off")
-            return nil
-        }
-        header.replaceSubrange(k0.lowerBound ..< k1.lowerBound, with: splitEarlyKStep)
-        let oldLoop = "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);\n  }"
-        let newLoop = """
-          loader.fetch(0);
-          if (m_frags <= 1) {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, 1>{});
-          } else {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, kTM>{});
-          }
-        """
-        guard header.components(separatedBy: oldLoop).count == 2 else {
-            log("splitEarly: loop pattern not found once: off")
-            return nil
-        }
-        header = header.replacingOccurrences(of: oldLoop, with: newLoop)
-        return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_split_early",
-            source: Qwen4ExpPrefillMoENax.source, header: header)
-    }
-
-    private static let splitEarlyKStep = #"""
-  auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
-    constexpr short kF = decltype(frags)::value;
-    uint4 sh_sb;
-    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-      sh_sb[r] = simd_shuffle(loader.sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
-    }
-    STEEL_PRAGMA_NO_UNROLL
-    for (short s4 = 0; s4 < 4; s4++) {
-      const int k = kb * kBK + int(s4) * 16;
-      NAXTile<T, 1, 1> Acur[kF];
-      STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
-        STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
-          const vec<T, 4> a0 = *(const device vec<T, 4>*)(x + x_off[i][h] + k);
-          STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) Acur[i].frag_at(0, 0)[h * 4 + c] = a0[c];
-        }
-      }
-      const uint2 w2 = (s4 == 0) ? uint2(loader.r0.x, loader.r0.y)
-          : (s4 == 1) ? uint2(loader.r0.z, loader.r0.w)
-          : (s4 == 2) ? uint2(loader.r1.x, loader.r1.y) : uint2(loader.r1.z, loader.r1.w);
-      if (s4 == 1 && kb + 1 < K_it) loader.fetch_lo(kb + 1);
-      else if (s4 == 3 && kb + 1 < K_it) loader.fetch_hi(kb + 1);
-      NAXTile<T, kTN, 1> Btile;
-      const ushort4 packs = transpose_packs(w2, lane);
-      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-        const ushort2 u = as_type<ushort2>(sh_sb[r]);
-        const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
-        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-          const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
-          Btile.frag_at(r / 2, 0)[(r & 1) * 4 + j] = static_cast<T>(sr * float(q) + br);
-        }
-      }
-      STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
-        BaseNAXFrag::mma(
-            D.frag_at(i, 0), D.frag_at(i, 1), Acur[i].frag_at(0, 0),
-            metal::bool_constant<false>{}, Btile.frag_at(0, 0), Btile.frag_at(1, 0),
-            metal::bool_constant<true>{});
-      }
-    }
-  };
-
-"""#
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
     private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
@@ -507,22 +361,22 @@ enum Qwen4ExpPrefillMoERegFast {
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil, packed: Bool? = nil, splitEarly: Bool? = nil
+        tileMajor major: Bool? = nil, packed: Bool? = nil
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
         let byTile = major ?? (tileMajor && tileMajorVerified && gridX == 32)
         let usePacked = packed ?? (packedVerified && Qwen4ExpPackedScales.promptEnabled)
         let wide = wideEarly && !usePacked && earlyKernel != nil && x.dtype == .bfloat16
+        let gx = byTile ? 0 : (wide && gridX == 8 ? 64 : gridX)
+        let grid =
+            byTile
+            ? (n / 64 * 32, sorted.maxTiles * 2, 1)
+            : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
         if usePacked,
             let copy = Qwen4ExpPackedScales.bank(for: weight),
             let found = swiGLU ? packedKernel : packedDownKernel ?? packedKernel
         {
-            let gx = byTile ? 0 : gridX
-            let grid =
-                byTile
-                ? (n / 64 * 32, sorted.maxTiles * 2, 1)
-                : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
             return found(
                 [
                     x.reshaped([-1, k]), weight, copy.p, copy.nibbles, sorted.tiles,
@@ -537,8 +391,8 @@ enum Qwen4ExpPrefillMoERegFast {
                 outputShapes: [[sorted.ids.size, 1, swiGLU ? n / 2 : n]],
                 outputDTypes: [x.dtype])[0]
         }
-        // Persistent-accumulator look-ahead (`Qwen4ExpPrefillMoEAhead`, cold-raced head-to-head).
-        if major == nil, packed == nil, splitEarly == nil,
+        // Persistent-accumulator look-ahead (`Qwen4ExpPrefillMoEAhead`, raced at load).
+        if major == nil, packed == nil,
             let y = Qwen4ExpPrefillMoEAhead.launch(
                 x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
                 biases: biases, gateUp: swiGLU)
@@ -547,23 +401,15 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         // An opt-in form (`Qwen4ExpPromptExpertForms`) of the dense path only: where the packed
         // scales above apply, they win. The load-time runs name an order (`major`) and skip it.
-        if major == nil, packed == nil, splitEarly == nil,
+        if major == nil, packed == nil,
             let y = Qwen4ExpPromptExpertForms.launch(
                 x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
                 biases: biases, gateUp: swiGLU)
         {
             return y
         }
-        let useSplit =
-            (splitEarly ?? (!byTile && (swiGLU ? splitEarlyServed.up : splitEarlyServed.down)))
-            && splitEarlyKernel != nil && x.dtype == .bfloat16
         let useEarly = wide || (!swiGLU && !wideEarly)
-        let gx = byTile ? 0 : ((useSplit || wide) && gridX == 8 ? 64 : gridX)
-        let grid =
-            gx == 0
-            ? (n / 64 * 32, sorted.maxTiles * 2, 1)
-            : (gx * 32, ((sorted.maxTiles + gx - 1) / gx) * (n / 64) * 2, 1)
-        let project = useSplit ? splitEarlyKernel! : (useEarly ? earlyKernel ?? kernel! : kernel!)
+        let project = useEarly ? earlyKernel ?? kernel! : kernel!
         return project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
@@ -604,7 +450,6 @@ enum Qwen4ExpPrefillMoERegFast {
     /// the fast kernel may serve.
     static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
         verified = false
-        splitEarlyServed = (false, false)
         guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
             let banks = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP)
         else {
@@ -664,10 +509,6 @@ enum Qwen4ExpPrefillMoERegFast {
         ]
         var lines = [String]()
         var tileMajorOK = true
-        var splitEarlyOK: (up: Bool, down: Bool) = (
-            splitEarlyMode != .off && splitEarlyKernel != nil,
-            splitEarlyMode != .off && splitEarlyKernel != nil
-        )
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
         Qwen4ExpPromptExpertForms.begin()
         Qwen4ExpPrefillMoEAhead.begin()
@@ -710,17 +551,11 @@ enum Qwen4ExpPrefillMoERegFast {
                         let got = launch(
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: false, splitEarly: false)
+                            swiGLU: gateUp, tileMajor: false)
                         let byTile = launch(
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                            swiGLU: gateUp, tileMajor: true, splitEarly: false)
-                        let seGot: MLXArray? = (gateUp ? splitEarlyOK.up : splitEarlyOK.down)
-                            ? launch(
-                                x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
-                                weight: bank.weight, scales: bank.scales, biases: bank.biases,
-                                swiGLU: gateUp, tileMajor: false, splitEarly: true)
-                            : nil
+                            swiGLU: gateUp, tileMajor: true)
                         // The packed form, when its switch is on: same bits as `want`.
                         var packedGot: MLXArray?
                         if Qwen4ExpPackedScales.promptEnabled {
@@ -744,13 +579,6 @@ enum Qwen4ExpPrefillMoERegFast {
                                 lines.append("\(name) \(gateUp ? "gateup" : "down") packed scales: DIFFERENT")
                             }
                         }
-                        if let seGot {
-                            try checkedEval(seGot)
-                            if !Qwen4ExpPrefillMoE.sameBits(want, seGot) {
-                                if gateUp { splitEarlyOK.up = false } else { splitEarlyOK.down = false }
-                                lines.append("\(name) \(gateUp ? "gateup" : "down") splitEarly: DIFFERENT")
-                            }
-                        }
                         let same =
                             Qwen4ExpPrefillMoE.sameBits(s64.ids, s32.ids)
                             && Qwen4ExpPrefillMoE.sameBits(want, got)
@@ -768,7 +596,7 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPrefillMoEAhead.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
-                        if name == "random" || name == "skewed" {
+                        if name == "random" {
                             aheadProbes.append(
                                 .init(
                                     gateUp: gateUp, x: x, sorted: s32,
@@ -781,55 +609,12 @@ enum Qwen4ExpPrefillMoERegFast {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
         Qwen4ExpPromptExpertForms.finish(ok)
-        var seNotes = [String]()
-        if ok, splitEarlyMode != .off {
-            for gateUp in [true, false] {
-                let tag = gateUp ? "up" : "down"
-                let passed = gateUp ? splitEarlyOK.up : splitEarlyOK.down
-                guard passed else { seNotes.append("\(tag)=bad"); continue }
-                if splitEarlyMode == .force {
-                    if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
-                    seNotes.append("\(tag)=forced")
-                    continue
-                }
-                var ps = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
-                for p in aheadProbes where p.gateUp == gateUp { ps.append(p) }
-                guard !ps.isEmpty else { continue }
-                let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
-                        var outs = [MLXArray]()
-                        outs.reserveCapacity(ps.count)
-                        for p in ps {
-                            outs.append(
-                                launch(
-                                    x: p.x, sorted: p.sorted, rowMap: p.rowMap,
-                                    weight: p.bank.weight, scales: p.bank.scales,
-                                    biases: p.bank.biases, swiGLU: gateUp, tileMajor: false,
-                                    splitEarly: alt))
-                        }
-                        try fault.check()
-                        return outs
-                    }
-                    try fault.check()
-                    return r
-                }
-                if let res {
-                    if res.won {
-                        if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
-                    }
-                    seNotes.append(String(format: "%@=%.4f(%@)", tag, res.ratio, res.won ? "win" : "kept"))
-                }
-            }
-        }
-        if splitEarlyMode != .force {
-            Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
-        }
+        Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
-                + (seNotes.isEmpty ? "" : "splitEarly[\(seNotes.joined(separator: ", "))]; ")
                 + (Qwen4ExpPackedScales.promptEnabled
                     ? "packed scales \(packedVerified ? "same" : "off"); " : "")
                 + lines.joined(separator: "; ") + String(format: "; %.0f ms", ms)

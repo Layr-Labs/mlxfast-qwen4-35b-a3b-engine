@@ -38,8 +38,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// uint32 of one tile in the upper region (1,024 codes, 128 factors, 4
     /// limits, padding to 64 bytes) and in the lower region.
     static let upperStride = 1_168
-    /// V3 4-bit tile with 16-bit exact factors (1024 codes, 64 factor uints, 16 bound uints = 4416 B).
-    static let upperStrideF16 = 1_104
     static let lowerStride = 512
     /// The same for three upper bits: 768 codes, 128 factors, 4 limits, padding.
     static let upperStride3 = 912
@@ -61,8 +59,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
-    /// Exact FP16 `half4` inner-dot for 4-bit V3 scan (raced against FP32 at
-    /// load, conservative Higham bound `0x1.4p-8f` + `0x1p-15f`/block subnormal
+    /// Exact FP16 `half4` inner-dot for 4-bit V3 scan at `rows >= 3` (raced against
+    /// FP32 at load, conservative Higham bound `0x1.4p-8f` + `0x1p-15f`/block subnormal
     /// slack). Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_FP16=0`.
     static let fp16Enabled: Bool = {
         guard v3Enabled else { return false }
@@ -81,13 +79,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
-    /// 16-bit exact factor codec for 4-bit V3 (`274.1 MB`, 0-inexact checked).
-    /// `DARKBLOOM_QWEN4_PLANE_V3_F16=0` disables; `=force` forces FP16+F16 post bit-check.
-    private static let v3F16Mode: String =
-        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_V3_F16"] ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    static let v3F16Enabled = v3Enabled && !["0", "false", "off", "no"].contains(v3F16Mode)
-    static let v3F16Forced = v3F16Enabled && v3F16Mode == "force"
     /// Tiles one SIMD group of the 3-bit rescue looks at, far apart in the
     /// vocabulary because survivors come in clusters.
     static let rescueSpan3 = 16
@@ -192,7 +183,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let limit: Int
         let routes: [Int: Route]
         let pair8: Pair8?
-        let f16Factors: Bool
     }
 
     private let lock = NSLock()
@@ -347,51 +337,27 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let split = Self.bits == 3
             let v3 = !split && Self.v3Enabled
             let useFP16Bank = v3 && Self.fp16Enabled
+            let packKernel = split ? Self.pack3 : (v3 ? Self.packV3 : Self.pack)
+            let stride = split
+                ? Self.upperStride3 + Self.lowerStride3
+                : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
             let packTemplate: [(String, any KernelTemplateArg)] =
                 v3 ? [("FP16", useFP16Bank)] : []
-            var useF16Bank = false
-            var builtPlanes: MLXArray?
-            if v3 && Self.v3F16Enabled {
-                let p = Self.packV3F16(
-                    sources, template: packTemplate,
-                    grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
-                    outputShapes: [[Self.tiles * Self.upperStrideF16], [Self.tiles]],
-                    outputDTypes: [.uint32, .uint32])
-                if p.count == 2 {
-                    let badSum = p[1].sum()
-                    try error.check()
-                    CBv2DeferredHostFill.resolveBeforeEvaluation()
-                    try checkedEval(p[0], badSum)
-                    let bad = badSum.item(Int.self)
-                    if bad == 0 { builtPlanes = p[0]; useF16Bank = true }
-                    FileHandle.standardError.write(Data(
-                        "[qwen4-plane-head-f16] 16-bit factors: \(bad) inexact pairs, \(bad == 0 ? "served (274.1 MB)" : "fallback")\n".utf8))
-                }
-            }
-            if builtPlanes == nil {
-                let packKernel = split ? Self.pack3 : (v3 ? Self.packV3 : Self.pack)
-                let stride = split
-                    ? Self.upperStride3 + Self.lowerStride3
-                    : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
-                guard let fb = packKernel(
-                    sources, template: packTemplate,
-                    grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
-                    outputShapes: [[Self.tiles * stride]], outputDTypes: [.uint32]
-                ).first else { return nil }
-                try error.check()
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                try checkedEval(fb)
-                builtPlanes = fb
-            }
-            guard let planes = builtPlanes else { return nil }
+            guard let planes = packKernel(
+                sources, template: packTemplate,
+                grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
+                outputShapes: [[Self.tiles * stride]],
+                outputDTypes: [.uint32]
+            ).first else { return nil }
+            try error.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            try checkedEval(planes)
 
             var routes: [Int: Route] = [:]
             for rows in 2 ... 4 {
                 var route = split
                     ? Self.route3(rows: rows, limit: limit)
-                    : (v3
-                        ? Self.routeV3(rows: rows, limit: limit, f16Factors: useF16Bank)
-                        : Self.route(rows: rows, limit: limit))
+                    : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 // K2: the new seed / rescue launches against today's V3 route,
@@ -400,8 +366,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 // rows only: at four rows (copied text) the base's form was faster.
                 var useK2 = false
                 if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
-                    let k2 = Self.routeV3(
-                        rows: rows, limit: limit, k2: true, f16Factors: useF16Bank)
+                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
                     try error.check()
                     var same = true
                     for x in probes {
@@ -429,23 +394,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         useK2 = true
                     }
                 }
-                var refCache: [Int: (tokens: MLXArray, nonFinite: MLXArray)] = [:]
                 func verifyAgainstFull(_ candidate: Route) throws -> Bool {
                     for (probeIndex, x) in probes.enumerated() {
                         let out = candidate.run(x, planes, sources)
-                        let reference: (tokens: MLXArray, nonFinite: MLXArray)
-                        if let cached = refCache[probeIndex] {
-                            reference = cached
-                        } else {
-                            guard let picked = CBv2ParallelArgMax.pick(
+                        guard out.count == 3,
+                            let reference = CBv2ParallelArgMax.pick(
                                 full(x).reshaped([rows, Self.n]), validVocab: limit)
-                            else { return false }
-                            try error.check()
-                            try checkedEval(picked.tokens, picked.nonFinite)
-                            refCache[probeIndex] = picked
-                            reference = picked
-                        }
-                        guard out.count == 3 else { return false }
+                        else { return false }
                         // A flagged position commits nothing, so its token is not read.
                         var checks = [
                             all(out[1] .== reference.nonFinite),
@@ -478,48 +433,31 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     }
                     return true
                 }
-                let tryFP16 = useFP16Bank && (useF16Bank || rows >= 3)
-                let forceFP16 = tryFP16 && useF16Bank && Self.v3F16Forced
-                let fp16Tag = useF16Bank ? "fp16+f16" : "fp16"
-                var served = false
-                if tryFP16 {
-                    let fp16Route = Self.routeV3(
-                        rows: rows, limit: limit, k2: useK2, fp16: true, f16Factors: useF16Bank)
+                guard try verifyAgainstFull(route) else { continue }
+                if useFP16Bank, rows >= 3 {
+                    let fp16Route = Self.routeV3(rows: rows, limit: limit, k2: useK2, fp16: true)
                     try error.check()
-                    if forceFP16 {
-                        if try verifyAgainstFull(fp16Route) {
-                            route = fp16Route; served = true
-                            FileHandle.standardError.write(Data(
-                                "[qwen4-plane-head] v3 \(fp16Tag) rows=\(rows) bit-exact, forced\n".utf8))
-                        } else {
-                            FileHandle.standardError.write(Data(
-                                "[qwen4-plane-head] v3 \(fp16Tag) rows=\(rows) MISMATCH, kept fp32\n".utf8))
+                    if try verifyAgainstFull(fp16Route) {
+                        let useFP16 = try Qwen4ExpKernelChoice.preferAlternative(
+                            "plane head v3 fp16 rows=\(rows)", outputs: 2,
+                            trials: 16, cutoff: 0.99
+                        ) { alternative, i in
+                            Array((alternative ? fp16Route : route).run(probes[i], planes, sources).prefix(2))
                         }
+                        try error.check()
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-plane-head] v3 fp16 rows=\(rows) bit-exact, \(useFP16 ? "selected" : "kept fp32")\n"
+                                .utf8))
+                        if useFP16 { route = fp16Route }
                     } else {
-                        guard try verifyAgainstFull(route) else { continue }
-                        served = true
-                        if try verifyAgainstFull(fp16Route) {
-                            let useFP16 = try Qwen4ExpKernelChoice.preferAlternative(
-                                "plane head v3 \(fp16Tag) rows=\(rows)", outputs: 2,
-                                trials: 16, cutoff: 0.99
-                            ) { alt, i in
-                                Array((alt ? fp16Route : route).run(probes[i], planes, sources).prefix(2))
-                            }
-                            try error.check()
-                            FileHandle.standardError.write(Data(
-                                "[qwen4-plane-head] v3 \(fp16Tag) rows=\(rows) bit-exact, \(useFP16 ? "selected" : "kept fp32")\n".utf8))
-                            if useFP16 { route = fp16Route }
-                        } else {
-                            FileHandle.standardError.write(Data(
-                                "[qwen4-plane-head] v3 \(fp16Tag) rows=\(rows) MISMATCH, kept fp32\n".utf8))
-                        }
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-plane-head] v3 fp16 rows=\(rows) MISMATCH, kept fp32\n".utf8))
                     }
                 }
-                if !served { guard try verifyAgainstFull(route) else { continue } }
                 // The first three probes have a clear winner, as accepted text does.
                 let label = split
                     ? "plane head 3 bits rows=\(rows)"
-                    : (v3 ? (useF16Bank ? "plane head v3 f16 rows=\(rows)" : "plane head v3 rows=\(rows)") : "plane head rows=\(rows)")
+                    : (v3 ? "plane head v3 rows=\(rows)" : "plane head rows=\(rows)")
                 let faster = try Self.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
                     label, outputs: 2
                 ) { alternative, i in
@@ -544,7 +482,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             }
             return Bank(
                 sources: sources, identities: ids, stream: .default,
-                planes: planes, limit: limit, routes: routes, pair8: pair8, f16Factors: useF16Bank)
+                planes: planes, limit: limit, routes: routes, pair8: pair8)
         }
         lock.withLock {
             checked = bank
@@ -555,9 +493,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             pair8Busy = 0
             pair8Pause = 0
         }
-        let tag = Self.bits == 3
-            ? "3 upper bits, "
-            : (Self.v3Enabled ? (bank?.f16Factors == true ? "v3 4-bit f16, " : "v3 4-bit, ") : "")
+        let tag = Self.bits == 3 ? "3 upper bits, " : (Self.v3Enabled ? "v3 4-bit, " : "")
         FileHandle.standardError.write(
             Data("[qwen4-plane-head] \(tag)selected widths \(bank?.routes.keys.sorted() ?? [])\n".utf8))
     }
@@ -591,7 +527,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     /// `k2`: the K2 forms where their switch is on and their text was found.
     private static func routeV3(
-        rows: Int, limit: Int, k2: Bool = false, fp16: Bool = false, f16Factors: Bool = false
+        rows: Int, limit: Int, k2: Bool = false, fp16: Bool = false
     ) -> Route {
         let partCount = (limit + 15) / 16
         let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
@@ -599,16 +535,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let shape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
         ]
-        let scanKernelForMode = f16Factors
-            ? (fp16 ? scanV3FP16F16Kernel : scanV3F16Kernel)
-            : (fp16 ? scanV3FP16Kernel : scanV3Kernel)
         return Route(
             terms: termsV3Kernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows, 8, 256], [rows, 8, 32], [rows, 16]],
                 outputDTypes: [.float32, .float16, .float32, .float32]),
-            scan: scanKernelForMode.prepare(
+            scan: (fp16 ? scanV3FP16Kernel : scanV3Kernel).prepare(
                 template: shape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
@@ -1348,33 +1281,23 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     // MARK: V3 4-bit upper-only plane (no lower plane, 8-block CS, FP16 inner-dot, draft-seeded).
 
-    private static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers + "\n"
-    private static let headerV3F16 = headerV3 + v3F16Helpers + "\n"
+    private static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers
     private static let packV3 = MLXFast.metalKernel(
         name: "qwen4_plane_head_pack_v3",
         inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
-        source: makePackV3Source(f16Factors: false), header: headerV3, ensureRowContiguous: true)
-    private static let packV3F16 = MLXFast.metalKernel(
-        name: "qwen4_plane_head_pack_v3_f16",
-        inputNames: ["w", "scales", "biases"], outputNames: ["bank", "tile_inexact"],
-        source: makePackV3Source(f16Factors: true), header: headerV3F16, ensureRowContiguous: true)
+        source: packV3Source, header: headerV3, ensureRowContiguous: true)
     private static let termsV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_terms_v3",
         inputNames: ["x"], outputNames: ["terms", "scan_x", "sums_hat", "meta"],
         source: termsV3Source, header: headerV3, ensureRowContiguous: true)
-    private static func makeScanV3Kernel(
-        _ name: String, fp16: Bool, f16: Bool
-    ) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-            name: name, inputNames: ["scan_x", "sums_hat", "meta", "bank"],
-            outputNames: ["limits", "part_best"],
-            source: makeScanV3Source(fp16: fp16, f16Factors: f16),
-            header: f16 ? headerV3F16 : headerV3, ensureRowContiguous: true)
-    }
-    private static let scanV3Kernel = makeScanV3Kernel("qwen4_plane_head_scan_v3", fp16: false, f16: false)
-    private static let scanV3FP16Kernel = makeScanV3Kernel("qwen4_plane_head_scan_v3_fp16", fp16: true, f16: false)
-    private static let scanV3F16Kernel = makeScanV3Kernel("qwen4_plane_head_scan_v3_f16", fp16: false, f16: true)
-    private static let scanV3FP16F16Kernel = makeScanV3Kernel("qwen4_plane_head_scan_v3_fp16_f16", fp16: true, f16: true)
+    private static let scanV3Kernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_scan_v3",
+        inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+        source: makeScanV3Source(fp16: false), header: headerV3, ensureRowContiguous: true)
+    private static let scanV3FP16Kernel = MLXFast.metalKernel(
+        name: "qwen4_plane_head_scan_v3_fp16",
+        inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+        source: makeScanV3Source(fp16: true), header: headerV3, ensureRowContiguous: true)
     private static let seedV3Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_seed_v3",
         inputNames: ["terms", "part_best", "seed_tokens", "w", "scales", "biases"],
@@ -1550,74 +1473,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    /// 16-bit exact factor codec (`s == bf16(-b / n)`, `n in [29, 60]`).
-    private static let v3F16Helpers = """
-        constant float kPlaneRcp[32] = {
-          1.f/29.f,1.f/30.f,1.f/31.f,1.f/32.f,1.f/33.f,1.f/34.f,1.f/35.f,1.f/36.f,
-          1.f/37.f,1.f/38.f,1.f/39.f,1.f/40.f,1.f/41.f,1.f/42.f,1.f/43.f,1.f/44.f,
-          1.f/45.f,1.f/46.f,1.f/47.f,1.f/48.f,1.f/49.f,1.f/50.f,1.f/51.f,1.f/52.f,
-          1.f/53.f,1.f/54.f,1.f/55.f,1.f/56.f,1.f/57.f,1.f/58.f,1.f/59.f,1.f/60.f
-        };
-        inline half2 plane_decode_f16(ushort code) {
-          const ushort bu = (code & 0x8000u) | (ushort((code >> 5u) & 0x03ffu) + ushort(118u << 7u));
-          const float b = as_type<float>(uint(bu) << 16u);
-          const float s = float(bfloat(-b * kPlaneRcp[code & 31u]));
-          return half2(half(4.0f * s), half(b + 1.5f * s));
-        }
-        """
-
-    private static func makePackV3Source(f16Factors: Bool) -> String {
-        let strideU = f16Factors ? "1104u" : "1168u"
-        let reachOff = f16Factors ? "1088u" : "1152u"
-        let badDecl = f16Factors ? "threadgroup uint tg_bad[8];" : ""
-        let factorStore = f16Factors ? """
-            uint bad = 0u;
-            if (lane < 16u) {
-              const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
-              const bfloat sb = scales[idx], bb = biases[idx];
-              const float s = float(sb), b = float(bb);
-              const half h_s4 = half(4.0f * s), h_mid = half(b + 1.5f * s);
-              const ushort bu = as_type<ushort>(bb);
-              const uint bexp = (uint(bu) >> 7u) & 0xffu;
-              ushort code = 0u; bool exact = false;
-              if (bexp >= 118u && bexp <= 125u && isfinite(s) && s != 0.0f && isfinite(h_s4) && isfinite(h_mid)
-                  && (!FP16 || metal::abs(float(h_s4)) <= 0.03125f)) {
-                const int nc = int(metal::rint(-b / s));
-                const ushort base_code = (bu & 0x8000u) | ushort((bexp - 118u) << 12u) | ushort((bu & 0x7fu) << 5u);
-                const uint want_bits = as_type<uint>(half2(h_s4, h_mid));
-                for (int d = 0; d < 3; ++d) {
-                  const int cand = nc + (d == 0 ? 0 : (d == 1 ? -1 : 1));
-                  if (cand < 29 || cand > 60) continue;
-                  const ushort tc = base_code | ushort(cand - 29);
-                  if (as_type<uint>(plane_decode_f16(tc)) == want_bits) { code = tc; exact = true; break; }
-                }
-              }
-              ((device ushort*)(upper + 1024u))[block * 16u + lane] = code;
-              if (!exact) bad = 1u;
-            }
-            bad = simd_sum(bad);
-            if (lane == 0u) tg_bad[block] = bad;
-            """ : """
-            if (lane < 16u) {
-              const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
-              const float s = float(scales[idx]), b = float(biases[idx]);
-              upper[1024u + block * 16u + lane] = as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));
-            }
-            """
-        let badEpilogue = f16Factors ? """
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0u && block == 0u) {
-              uint tot = 0u; for (uint k = 0; k < 8u; ++k) tot += tg_bad[k];
-              tile_inexact[tile] = tot;
-            }
-            """ : ""
-        return """
+    /// 4-bit V3 upper-only packer (`FP16`: conservative Higham bound `0x1.4p-8f`
+    /// and `|s4_h| <= 0.03125f` guard certifying exact FP16 `half4` inner-dot).
+    private static let packV3Source = """
         const uint lane = thread_position_in_threadgroup.x;
         const uint block = thread_position_in_threadgroup.y;
         const uint tile = threadgroup_position_in_grid.z;
-        \(badDecl)
-        device uint* upper = bank + tile * \(strideU);
-        const device ushort* src = (const device ushort*)w + tile * 4u * 768u + block * 96u + lane * 3u;
+        device uint* upper = bank + tile * 1168u;
+        const device ushort* src = (const device ushort*)w
+            + tile * 4u * 768u + block * 96u + lane * 3u;
         uint4 high = uint4(0);
         float4 rest = float4(0.0f), hi_sq = float4(0.0f), size = float4(0.0f);
         for (uint r = 0; r < 4; ++r) {
@@ -1627,12 +1491,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           const float s_raw = float(scales[idx]), b_raw = float(biases[idx]);
           const half h_s4 = half(4.0f * s_raw), h_mid = half(b_raw + 1.5f * s_raw);
           const float s4_h = float(h_s4), mid_h = float(h_mid);
-          if (!isfinite(h_s4) || !isfinite(h_mid) || (FP16 && metal::abs(s4_h) > 0.03125f)) rest[r] = INFINITY;
+          if (!isfinite(h_s4) || !isfinite(h_mid) || (FP16 && metal::abs(s4_h) > 0.03125f)) {
+            rest[r] = INFINITY;
+          }
           for (uint i = 0; i < 8; ++i) {
-            const uint q = uint(bits >> (6 * i)) & 63u, hi = q >> 2;
+            const uint q = uint(bits >> (6 * i)) & 63u;
+            const uint hi = q >> 2;
             high[r] |= hi << (8 * (i % 4) + 4 * (i / 4));
-            const float d = metal::abs((float(q) * s_raw + b_raw) - (float(hi) * s4_h + mid_h))
-                + metal::abs(mid_h - b_raw) * 0.015625f;
+            const float w_ex = float(q) * s_raw + b_raw;
+            const float w_ap = float(hi) * s4_h + mid_h;
+            const float d = metal::abs(w_ex - w_ap) + metal::abs(mid_h - b_raw) * 0.015625f;
             rest[r] += d * d;
             const float wh = metal::abs(float(hi) * s4_h);
             hi_sq[r] += wh * wh;
@@ -1641,18 +1509,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           }
         }
         ((device uint4*)(upper + block * 128u))[lane] = high;
-        \(factorStore)
+        if (lane < 16u) {
+          const uint idx = (tile * 4u + lane % 4u) * 32u + block * 4u + lane / 4u;
+          const float s = float(scales[idx]), b = float(biases[idx]);
+          upper[1024u + block * 16u + lane] =
+              as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));
+        }
         rest = simd_sum(rest); hi_sq = simd_sum(hi_sq); size = simd_sum(size);
         if (lane == 0u) {
           const float hi_fac = FP16 ? 0x1.4p-8f : 0x1p-11f;
           const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * hi_fac
               + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);
-          half4 hb; for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
-          ((device half4*)(upper + \(reachOff)))[block] = hb;
+          half4 hb;
+          for (uint r = 0; r < 4; ++r) hb[r] = plane_half_up(bound[r]);
+          ((device half4*)(upper + 1152u))[block] = hb;
         }
-        \(badEpilogue)
         """
-    }
 
     private static let termsV3Source = """
         const uint t = threadgroup_position_in_grid.y;
@@ -1692,7 +1564,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         sums_hat[(t * 8u + block) * 32u + lane] = lsum * inv;
         """
 
-    private static func makeScanV3Source(fp16: Bool, f16Factors: Bool) -> String {
+    private static func makeScanV3Source(fp16: Bool) -> String {
         let unpack = fp16
             ? """
               const half4 lo = half4(c & uchar4(15));
@@ -1713,37 +1585,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
               """
         // Additive subnormal slack: 8 blocks x 0x1p-15f = 0x1p-12f for FP16 inner-dot.
         let errInit = fp16 ? "0x1p-12f" : "0.0f"
-        let tgFacDecl = f16Factors ? "threadgroup half2 tg_fac[4][128];" : ""
-        let tileSetup = f16Factors
-            ? """
-              const device uint* upper = bank + tile * 1104u;
-              const ushort4 c4 = ((const device ushort4*)(upper + 1024u))[lane];
-              tg_fac[sg][lane * 4u + 0u] = plane_decode_f16(c4.x);
-              tg_fac[sg][lane * 4u + 1u] = plane_decode_f16(c4.y);
-              tg_fac[sg][lane * 4u + 2u] = plane_decode_f16(c4.z);
-              tg_fac[sg][lane * 4u + 3u] = plane_decode_f16(c4.w);
-              simdgroup_barrier(mem_flags::mem_threadgroup);
-              """
-            : """
-              const device uint* upper = bank + tile * 1168u;
-              const device uint4* factors = (const device uint4*)(upper + 1024u);
-              """
-        let factorPrep = f16Factors
-            ? "const uint fbase = k * 16u + (lane >> 3u) * 4u;"
-            : "const uint4 f = factors[k * 4u + lane / 8u];"
-        let factorLoad = f16Factors
-            ? "const half2 sm = tg_fac[sg][fbase + uint(r)];"
-            : "const half2 sm = as_type<half2>(f[r]);"
-        let reachOffset = f16Factors ? "1088u" : "1152u"
         return """
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tg = threadgroup_position_in_grid.z;
             const uint tile = tg * 4u + sg;
             threadgroup uint tg_words[TC][4];
-            \(tgFacDecl)
             if (tile * 4u < uint(LIMIT)) {
-              \(tileSetup)
+              const device uint* upper = bank + tile * 1168u;
+              const device uint4* factors = (const device uint4*)(upper + 1024u);
               float partial[TC][4];
               _Pragma("clang loop unroll(full)")
               for (int t = 0; t < TC; ++t) {
@@ -1752,7 +1602,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
               }
               for (uint k = 0; k < 8; ++k) {
                 const uint4 codes = ((const device uint4*)(upper + k * 128u))[lane];
-                \(factorPrep)
+                const uint4 f = factors[k * 4u + lane / 8u];
                 half4 a[TC], b[TC];
                 float sums[TC];
                 _Pragma("clang loop unroll(full)")
@@ -1766,7 +1616,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 for (int r = 0; r < 4; ++r) {
                   const uchar4 c = as_type<uchar4>(codes[r]);
                   \(unpack)
-                  \(factorLoad)
+                  const half2 sm = as_type<half2>(f[r]);
                   const float s4 = float(sm.x), mid = float(sm.y);
                   _Pragma("clang loop unroll(full)")
                   for (int t = 0; t < TC; ++t) {
@@ -1774,7 +1624,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                   }
                 }
               }
-              const device half* reach_h = (const device half*)(upper + \(reachOffset));
+              const device half* reach_h = (const device half*)(upper + 1152u);
               const uint ids = uint(metal::min(4, LIMIT - int(tile) * 4));
               constexpr int LS = (TC <= 2) ? 8 : 16;
               float flat[LS];

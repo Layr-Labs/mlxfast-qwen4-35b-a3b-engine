@@ -3757,7 +3757,7 @@ extension PagedLayerCache {
     /// Returns `nil` before any state mutation when ineligible.
     public func qwen4AttendDenseGatedPair8(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+    ) -> (first: MLXArray, second: MLXArray, viewB: PagedLayerCache)? {
         guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.shape == [1, 16, 8, PagedDirectVectorSDPA.headDim],
@@ -3901,7 +3901,7 @@ extension PagedLayerCache {
         Qwen4DenseDecodeReadInvocation.record(width: 4)
 
         let out = finishAttentionCall(direct.output)
-        return (out[0..., 0 ..< 4, 0...], out[0..., 4 ..< 8, 0...], out, direct.sums, viewB)
+        return (out[0..., 0 ..< 4, 0...], out[0..., 4 ..< 8, 0...], viewB)
     }
 
     private func qwen4AttendDenseGatedWindow(

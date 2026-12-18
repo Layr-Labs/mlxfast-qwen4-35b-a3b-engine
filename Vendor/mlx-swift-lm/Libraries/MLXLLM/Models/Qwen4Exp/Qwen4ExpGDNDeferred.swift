@@ -616,8 +616,6 @@ enum Qwen4ExpGDNDeferred {
     struct PairStep {
         /// [1, 8, HV, 128]: both windows' gated outputs, contiguous.
         let normed: MLXArray
-        /// [8 * HV * 16] float32: exact 8-element lane sums matching VerifyTile8.
-        let normedSums: MLXArray
         let first: Step
         let second: Step
     }
@@ -630,7 +628,7 @@ enum Qwen4ExpGDNDeferred {
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
             ],
-            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
             source: source, header: Qwen4ExpGDNPackedWindow.header,
             ensureRowContiguous: false)
     }()
@@ -670,16 +668,16 @@ enum Qwen4ExpGDNDeferred {
                 grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
                 outputShapes: [
                     [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
-                    [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16],
+                    [1, 8, 3, hv, 128], [1, 8, hv, 2],
                 ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
         let o = launch([
             qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
             qScale.reshaped([1]), gdn.norm.weight,
             ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
         ])
-        guard o.count == 6 else { return nil }
+        guard o.count == 5 else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
         let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
@@ -690,7 +688,7 @@ enum Qwen4ExpGDNDeferred {
             normed: o[0][0..., 4 ..< 8], convStack: o[1][0..., 4 ..< 8], stateFinal: o[2],
             tape: o[3][0..., 4 ..< 8], tapeGB: o[4][0..., 4 ..< 8],
             pairBase: (ssm, o[3], o[4]))
-        return PairStep(normed: o[0], normedSums: o[5], first: first, second: second)
+        return PairStep(normed: o[0], first: first, second: second)
     }
 
     /// Every output of `pairStep`, bit for bit, against two ordinary four-row
@@ -735,14 +733,6 @@ enum Qwen4ExpGDNDeferred {
                 try error.check()
                 var expected = first.outputs + second.outputs
                 var actual = pair.first.outputs + pair.second.outputs
-                if let refSums = Qwen4ExpVerifyTile8.referenceLaneSums(
-                    pair.normed.reshaped(1, 8, -1))
-                {
-                    expected.append(refSums)
-                    actual.append(pair.normedSums)
-                } else {
-                    return false
-                }
                 if let pb = pair.second.pairBase {
                     for keep in 1 ... 3 {
                         expected.append(

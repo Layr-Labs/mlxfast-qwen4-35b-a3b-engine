@@ -146,20 +146,6 @@ final class Qwen4ExpMTPContextCopy {
     /// realignment counts as long, as without it. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
-    /// Require contiguous 2-token evidence (`[tail, head] == [q-1, q]`) for
-    /// immediate `confirm = 0` long realignment: when `since > 0 && bestBack == 0`,
-    /// `tokens[tail]` disagrees with `tokens[q - 1]`, so a disconnected `fits`
-    /// token `since + 1` earlier is not contiguous evidence. Kill: `=0`.
-    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = !off(
-        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS")
-    /// Minimum verbatim match before a break for `realignLongEnabled` to grant
-    /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default `resumeMinimum = 28`).
-    nonisolated(unsafe) static var realignLongMinMatch: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let v = Int(raw), v >= resumeMinimum, v <= maximumMatch else { return resumeMinimum }
-        return v
-    }()
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -329,9 +315,7 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight, before >= Self.realignLongMinMatch,
-            evidence || !Self.realignLongNeedsEvidence
-        {
+        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
             confirm = 0
         }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
@@ -536,15 +520,12 @@ final class Qwen4ExpMTPContextCopy {
         // One-token substitution, insertion or deletion: the source resumes
         // within one position of the nominal point, and every token since the
         // break (after the edited one) already follows it.
-        let hasEvidence = Self.realignLongContiguousEvidence
-            ? (bestBack >= 1 || (hit.since == 0 && bestKey.1 == 0))
-            : (bestKey.1 == 0 || bestBack >= 1)
         noteRealigned(
             start: tokens.count, source: bestStart, drafts: last - bestStart,
             before: hit.length,
             single: abs(bestStart - nominal) <= 1 && bestBack == hit.since,
             prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack,
-            evidence: hasEvidence)
+            evidence: bestKey.1 == 0 || bestBack >= 1)
         return tokens[bestStart ..< last].map(Int.init)
     }
 

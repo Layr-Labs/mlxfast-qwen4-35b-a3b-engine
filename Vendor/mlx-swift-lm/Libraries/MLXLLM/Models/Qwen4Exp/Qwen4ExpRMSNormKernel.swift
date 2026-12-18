@@ -376,16 +376,7 @@ enum Qwen4ExpIndexQueryKernel {
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchCache:
         [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-    static let narrowSG1EnvKey = "DARKBLOOM_QWEN4_INDEX_QUERY_NARROW_SG1"
-    private enum NarrowMode: Sendable { case off, race, force }
-    private static let narrowSG1Mode: NarrowMode = {
-        let r = Qwen4ExpEnvironment.snapshot[narrowSG1EnvKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["0", "false", "no", "off"].contains(r) { return .off }
-        return r == "force" ? .force : .race
-    }()
     nonisolated(unsafe) private static var fastSelected: [DType: Bool] = [:]
-    nonisolated(unsafe) private static var narrowSG1Selected: [DType: Bool] = [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
@@ -475,30 +466,6 @@ enum Qwen4ExpIndexQueryKernel {
         launchLock.withLock { fastSelected[dtype] = won }
         FileHandle.standardError.write(
             Data("[qwen4-index-query] dtype=\(dtype) 0-tg fast \(won ? "selected" : "kept baseline")\n".utf8))
-        if won, narrowSG1Mode != .off {
-            let sg1: Bool = (try? withError { fault -> Bool in
-                let pos4 = MLXArray((0 ..< 4).map { Int32(512 + $0) }).reshaped([1, 4])
-                var p4: [MLXArray] = []
-                for p in 0 ..< 12 {
-                    p4.append((MLXRandom.normal([1, 4, heads + 1, dimensions], key: MLXRandom.key(UInt64(0x4951_8000 + p))) * Float(0.5)).asType(dtype))
-                }
-                try checkedEval(p4 + [pos4])
-                func runIQ(_ x: MLXArray, _ sg: Int) -> MLXArray {
-                    fastKernel([x, weight, epsArray, pos4, invFreq], template: [("T", dtype), ("D", dimensions), ("H", heads), ("ROT", rotaryDim)], grid: (32, sg, (4 * heads) / sg), threadGroup: (32, sg, 1), outputShapes: [[1, 4, heads, dimensions]], outputDTypes: [dtype])[0]
-                }
-                let eq = all(runIQ(p4[0], 4).view(dtype: .uint16) .== runIQ(p4[0], 1).view(dtype: .uint16))
-                try checkedEval(eq); try fault.check()
-                guard eq.item(Bool.self) else { return false }
-                if narrowSG1Mode == .force { return true }
-                return try Qwen4ExpKernelChoice.preferAlternative("index query narrow L=4 sg1 vs sg4", outputs: 4, timeGraphConstruction: false, trials: 16, cutoff: 0.985, run: { alt, i in
-                    var ys: [MLXArray] = []
-                    for j in 0 ..< 4 { ys.append(runIQ(p4[i * 4 + j], alt ? 1 : 4)) }
-                    return ys
-                })
-            }) ?? false
-            launchLock.withLock { narrowSG1Selected[dtype] = sg1 }
-            FileHandle.standardError.write(Data("[qwen4-index-query] dtype=\(dtype) narrow_sg1=\(sg1)\n".utf8))
-        }
     }
 
     /// `projected [B, L, heads + kv, D]` (the index projection), `positions
@@ -523,18 +490,16 @@ enum Qwen4ExpIndexQueryKernel {
             batch * length * heads <= Qwen4ExpRMSNormKernel.maxRows
         else { return nil }
         let totalRows = batch * length * heads
-        let (useFast, useSG1) = launchLock.withLock {
-            (fastSelected[projected.dtype] == true, narrowSG1Selected[projected.dtype] == true)
-        }
-        let activeFast = dimensions == 128 && rotaryDim % 8 == 0 && fastEnabledByEnvironment && useFast
-        let sgPerTG = activeFast && !(useSG1 && totalRows <= 32) && totalRows % 4 == 0 ? 4 : 1
+        let useFast = dimensions == 128 && rotaryDim % 8 == 0 && fastEnabledByEnvironment
+            && launchLock.withLock { fastSelected[projected.dtype] == true }
+        let sgPerTG = useFast && totalRows % 4 == 0 ? 4 : 1
         let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
         let launch = cachedLaunch(
             for: LaunchKey(
-                fast: activeFast, dtype: projected.dtype, batch: batch, length: length,
+                fast: useFast, dtype: projected.dtype, batch: batch, length: length,
                 dimensions: dimensions, heads: heads, rotaryDim: rotaryDim, sgPerTG: sgPerTG)
         ) {
-            let chosen = activeFast ? fastKernel : kernel
+            let chosen = useFast ? fastKernel : kernel
             return chosen.prepare(
                 template: [
                     ("T", projected.dtype), ("D", dimensions), ("H", heads),
@@ -776,7 +741,6 @@ enum Qwen4ExpQSAQKKernel {
         let rotaryDim: Int
         let contract: Int
         let lanes: Bool
-        let fastQG: Int
     }
 
     private static let launchCacheLimit = 128
@@ -823,16 +787,27 @@ enum Qwen4ExpQSAQKKernel {
             (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
             batch * length * (queryHeads + keyHeads) <= rowCap
         else { return nil }
-        let contract = contractOverride ?? 2, lanes = Qwen4ExpQSAQKLanes.active
-        let fastQG = Qwen4ExpQSAQKLanes.selectedFastQG(length: length, pair: false, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, dtype: q.dtype)
-        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps), logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
-        let launch = cachedLaunch(for: LaunchKey(dtype: q.dtype, batch: batch, length: length, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, contract: contract, lanes: lanes, fastQG: fastQG)) {
-            let sh = [[batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions]]
-            let base: [(String, any KernelTemplateArg)] = [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads), ("ROT", rotaryDim), ("CONTRACT", contract)]
-            if fastQG > 0 {
-                return Qwen4ExpQSAQKLanes.fastGrpKernel.prepare(template: base + [("PAIR_OUT", false), ("QG", fastQG)], grid: (32, 1, Qwen4ExpQSAQKLanes.fastGridZ(batch: batch, length: length, queryHeads: queryHeads, keyHeads: keyHeads, qg: fastQG)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [q.dtype, q.dtype])
-            }
-            return (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel).prepare(template: base, grid: (32, 1, batch * length * (queryHeads + keyHeads)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [q.dtype, q.dtype])
+        let contract = contractOverride ?? 2
+        let lanes = Qwen4ExpQSAQKLanes.active
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let launch = cachedLaunch(
+            for: LaunchKey(
+                dtype: q.dtype, batch: batch, length: length, dimensions: dimensions,
+                queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
+                contract: contract, lanes: lanes)
+        ) {
+            (lanes ? Qwen4ExpQSAQKLanes.kernel : kernel).prepare(
+                template: [
+                    ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                    ("ROT", rotaryDim), ("CONTRACT", contract),
+                ],
+                grid: (32, 1, batch * length * (queryHeads + keyHeads)),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],
+                ],
+                outputDTypes: [q.dtype, q.dtype])
         }
         let outputs = launch([q, k, qWeight, kWeight, epsArray, offsets, logBaseArray])
         guard outputs.count == 2 else { return nil }
@@ -882,16 +857,27 @@ enum Qwen4ExpQSAQKKernel {
             (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
             8 * (queryHeads + keyHeads) <= rowCap
         else { return nil }
-        let contract = contractOverride ?? 2, lanes = Qwen4ExpQSAQKLanes.active
-        let fastQG = Qwen4ExpQSAQKLanes.selectedFastQG(length: 8, pair: true, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, dtype: q.dtype)
-        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps), logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
-        let launch = cachedPairLaunch(for: LaunchKey(dtype: q.dtype, batch: 1, length: 8, dimensions: dimensions, queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim, contract: contract, lanes: lanes, fastQG: fastQG)) {
-            let sh = [[2, queryHeads, 4, dimensions], [2, keyHeads, 4, dimensions]]
-            let base: [(String, any KernelTemplateArg)] = [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads), ("ROT", rotaryDim), ("CONTRACT", contract)]
-            if fastQG > 0 {
-                return Qwen4ExpQSAQKLanes.fastGrpKernel.prepare(template: base + [("PAIR_OUT", true), ("QG", fastQG)], grid: (32, 1, Qwen4ExpQSAQKLanes.fastGridZ(batch: 1, length: 8, queryHeads: queryHeads, keyHeads: keyHeads, qg: fastQG)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [q.dtype, q.dtype])
-            }
-            return (lanes ? Qwen4ExpQSAQKLanes.pairKernel : pairKernel).prepare(template: base, grid: (32, 1, 8 * (queryHeads + keyHeads)), threadGroup: (32, 1, 1), outputShapes: sh, outputDTypes: [q.dtype, q.dtype])
+        let contract = contractOverride ?? 2
+        let lanes = Qwen4ExpQSAQKLanes.active
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let launch = cachedPairLaunch(
+            for: LaunchKey(
+                dtype: q.dtype, batch: 1, length: 8, dimensions: dimensions,
+                queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
+                contract: contract, lanes: lanes)
+        ) {
+            (lanes ? Qwen4ExpQSAQKLanes.pairKernel : pairKernel).prepare(
+                template: [
+                    ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                    ("ROT", rotaryDim), ("CONTRACT", contract),
+                ],
+                grid: (32, 1, 8 * (queryHeads + keyHeads)),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [2, queryHeads, 4, dimensions], [2, keyHeads, 4, dimensions],
+                ],
+                outputDTypes: [q.dtype, q.dtype])
         }
         let outputs = launch([q, k, qWeight, kWeight, epsArray, offsets, logBaseArray])
         guard outputs.count == 2 else { return nil }
