@@ -123,7 +123,7 @@ enum Qwen4ExpSparseMoePrefill {
     /// (`Qwen4ExpLastLayerTail.preCheckOneRowMoE`).
     static func apply(
         _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
-        replicateLastRow: Bool = false
+        replicateLastRow: Bool = false, panels: Qwen4ExpPrefillMoEAhead.Panels? = nil
     ) -> MLXArray? {
         let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
@@ -334,10 +334,11 @@ enum Qwen4ExpSparseMoePrefill {
             _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
             fallback: () -> MLXArray
         ) -> MLXArray {
+            let panel = swiGLU ? panels?.up : panels?.down
             if regFast {
                 return Qwen4ExpPrefillMoERegFast.project(
                     kind, input, owned: owned, rowMap: rowMap, bank: bank, swiGLU: swiGLU,
-                    experts: block.numExperts, fallback: fallback)
+                    experts: block.numExperts, panel: panel, fallback: fallback)
             }
             guard let owned,
                 Qwen4ExpPrefillMoENax.supports(
@@ -347,7 +348,13 @@ enum Qwen4ExpSparseMoePrefill {
             return Qwen4ExpNAXGateUp.checked(
                 "pfmoe \(kind) \(schedule)", rows: owned.ids.size, experts: block.numExperts,
                 kernel: {
-                    Qwen4ExpPrefillMoENax.launch(
+                    if let panel, panel.gateUp == swiGLU, panel.matches(bank),
+                        input.dtype == .bfloat16, (rowMap != nil) == swiGLU,
+                        panel.serves(owned)
+                    {
+                        return panel.project(input, owned, rowMap)
+                    }
+                    return Qwen4ExpPrefillMoENax.launch(
                         x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
                         scales: bank.scales, biases: bank.biases, swiGLU: swiGLU,
                         schedule: schedule)
