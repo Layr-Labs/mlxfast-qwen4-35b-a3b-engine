@@ -4,6 +4,30 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+/// Per-event graph counts. Sum by operation across the desired interval.
+enum Qwen4ExpWork {
+    static let logging: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WORK_LOG"] == "1"
+    static let reuseHistory: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_REUSE_CONV_HISTORY")
+    static let longRows: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LONG_EMBED_ROWS")
+    /// Opt-in (`1`, `true`, `yes`, `on`): the compact last-layer tail never ran in a
+    /// parity pass; the other two change which launch the load-time race keeps.
+    static let trimTail: Bool = optIn("DARKBLOOM_QWEN4_SKIP_TAIL_PAD")
+    static let pinHead: Bool = optIn("DARKBLOOM_QWEN4_PIN_TAIL_HEAD")
+    static let rotateBanks: Bool = optIn("DARKBLOOM_QWEN4_PFMOE_AHEAD_ROTATE")
+
+    private static func optIn(_ name: String) -> Bool {
+        let raw: String? = Qwen4ExpEnvironment.snapshot[name]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+
+    static func count(_ op: String, would: Int, did: Int) {
+        guard logging else { return }
+        let line: String = "[qwen4-work] \(op) would=\(would) did=\(did)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+}
+
 /// Compare two already warmed and bit-checked implementations at model load.
 /// Both use the same synthetic inputs and real weights. A close result keeps
 /// the original layout. No request state or model outputs survive a trial.
@@ -138,7 +162,7 @@ enum Qwen4ExpKernelChoice {
         "copy KV and raw index width=3": true,
         "copy KV and raw index width=4": true,
         "double-inject residual norm": true,
-        "prompt tail 1-row head": true,
+        Qwen4ExpWork.pinHead ? "prompt tail 1-row head (coalesced)" : "prompt tail 1-row head": true,
         "attn mixer up warm (W=4)": false,
         "warm packed head (8MB, W=4)": false,
         "warm ple key_proj (4MB, W=4)": false,
@@ -176,6 +200,17 @@ enum Qwen4ExpKernelChoice {
         trials customTrials: Int? = nil, cutoff: Double = 0.98,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
+        let traceHead: Bool = Qwen4ExpWork.logging && label == "prompt tail 1-row head (coalesced)"
+        var headCalls: Int = 0
+        defer {
+            if traceHead {
+                let custom: Bool = !(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS"]?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let skipped: Bool = !custom && pins[label] != nil
+                Qwen4ExpWork.count(
+                    "tail_head_projections", would: skipped ? 6 * trials : headCalls, did: headCalls)
+            }
+        }
         if let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
@@ -189,6 +224,7 @@ enum Qwen4ExpKernelChoice {
             // fresh lazy graphs first so per-call Swift setup cannot decide a win.
             let beforeBuild = timeGraphConstruction ? DispatchTime.now().uptimeNanoseconds : nil
             for i in 0 ..< 3 {
+                if traceHead { headCalls += 1 }
                 let arrays = try run(alternative, i)
                 guard arrays.count == outputs else { return nil }
                 results.append(contentsOf: arrays)

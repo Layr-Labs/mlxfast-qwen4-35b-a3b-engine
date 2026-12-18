@@ -10,7 +10,8 @@
 // Preserves `REG_FAST`'s exact `matmul2d_descriptor(16, 32, 16, false, true, true,
 // multiply_accumulate)` MMA chain and K order -> 0-ULP bit-exact, 0 B spill, 0 B TGP.
 // Load-time 0-ULP checked against `REG_FAST` across all 3 routes and raced
-// (`trials: 24, cutoff: 0.99`) against the active incumbent before serving.
+// (`trials: 24, cutoff: 0.99`) against the active incumbent before serving. Opt-in
+// `DARKBLOOM_QWEN4_PFMOE_AHEAD_ROTATE=1`: 24 pairs across four layers, cutoff 0.975.
 // Kill: `DARKBLOOM_QWEN4_PFMOE_AHEAD=0` (or `.._AHEAD_UP=0`, `.._AHEAD_DOWN=0`).
 
 import Foundation
@@ -139,14 +140,20 @@ enum Qwen4ExpPrefillMoEAhead {
     static func coldRace(
         pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
     ) throws -> (won: Bool, ratio: Double) {
+        try pairedRace(pairs: pairs, cutoff: cutoff) { alt, _ in try run(alt) }
+    }
+
+    private static func pairedRace(
+        pairs: Int, cutoff: Double, run: (Bool, Int) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double) {
         for alt in [false, true] {
-            let o = try run(alt); guard !o.isEmpty else { return (false, 1.0) }; try checkedEval(o)
+            let o = try run(alt, 0); guard !o.isEmpty else { return (false, 1.0) }; try checkedEval(o)
         }
         var rs = [Double](); rs.reserveCapacity(pairs)
         for t in 0 ..< pairs {
             let af = t % 2 == 1
             func smp(_ alt: Bool) throws -> Double? {
-                let o = try run(alt); guard !o.isEmpty else { return nil }
+                let o = try run(alt, t); guard !o.isEmpty else { return nil }
                 let t0 = DispatchTime.now().uptimeNanoseconds; try checkedEval(o)
                 let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
             }
@@ -167,9 +174,34 @@ enum Qwen4ExpPrefillMoEAhead {
             swiGLU: p.gateUp, tileMajor: false)
     }
 
-    /// Cold-race every 0-ULP-verified candidate across random + skewed full-512 routes
-    /// (`570 MB` up / `286 MB` down >> M5 Max SLC, `pairs: 12, cutoff: 0.985`).
-    static func finish(_ ok: Bool, probes: [RaceProbe]) {
+    /// Each bank sees both routes three times, leading three times per side.
+    /// Keep both sides of a pair on the same bank and route. One projection
+    /// per sample doubles the pair count without increasing timed projections.
+    private static func schedule(
+        _ routes: [RaceProbe], blocks: [Qwen35SparseMoeBlock], gateUp: Bool
+    ) -> [RaceProbe]? {
+        guard routes.count == 2, blocks.count == 4,
+            Set(blocks.map { ObjectIdentifier($0) }).count == 4 else { return nil }
+        var banks: [Qwen4ExpSparseMoePrefill.Bank] = []
+        for block in blocks {
+            guard let pair = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP) else { return nil }
+            let bank: Qwen4ExpSparseMoePrefill.Bank = gateUp ? pair.gateUp : pair.down
+            let reference: Qwen4ExpSparseMoePrefill.Bank = routes[0].bank
+            guard bank.weight.shape == reference.weight.shape,
+                bank.scales.shape == reference.scales.shape, bank.biases.shape == reference.biases.shape
+            else { return nil }
+            banks.append(bank)
+        }
+        return (0 ..< 24).map { (t: Int) -> RaceProbe in
+            let round: Int = t / 4
+            let route: RaceProbe = routes[(round + round / 2) % 2]
+            return RaceProbe(
+                gateUp: gateUp, x: route.x, sorted: route.sorted, rowMap: route.rowMap,
+                bank: banks[(t + round) % 4])
+        }
+    }
+
+    static func finish(_ ok: Bool, probes: [RaceProbe], blocks: [Qwen35SparseMoeBlock]) {
         guard ok else { lock.withLock { served = (nil, nil) }; return }
         let forcedV2 = v2Override != nil && !["0", "false", "off", "no"].contains(v2Override!)
         var chosenUp: Spec?, chosenDown: Spec?
@@ -179,14 +211,24 @@ enum Qwen4ExpPrefillMoEAhead {
             let specs = candidates(gateUp: gateUp)
             let flags = lock.withLock { gateUp ? passing.up : passing.down }
             guard !ps.isEmpty, !specs.isEmpty else { continue }
+            let rotation: [RaceProbe]? = Qwen4ExpWork.rotateBanks && !forcedV2
+                ? schedule(ps, blocks: blocks, gateUp: gateUp) : nil
+            if Qwen4ExpWork.rotateBanks && !forcedV2 && rotation == nil {
+                log("fewer than four compatible layers or missing routes, keeping incumbent")
+                continue
+            }
             var best: Spec?, bestName = "incumbent", notes = [String]()
             for (idx, spec) in specs.enumerated() {
                 guard idx < flags.count && flags[idx] else { notes.append("\(spec.name)=bad"); continue }
                 if forcedV2 { best = spec; bestName = spec.name; notes.append("\(spec.name)=forced"); break }
+                var calls: Int = 0
                 let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try coldRace(pairs: 12, cutoff: 0.985) { alt in
+                    let r = try pairedRace(
+                        pairs: rotation?.count ?? 12, cutoff: rotation == nil ? 0.985 : 0.975
+                    ) { alt, t in
                         var outs = [MLXArray](); outs.reserveCapacity(ps.count)
-                        for p in ps {
+                        let sample: [RaceProbe] = rotation.map { [$0[t]] } ?? ps
+                        for p in sample {
                             if let sp = alt ? spec : best {
                                 outs.append(run(
                                     sp, x: p.x, sorted: p.sorted, rowMap: p.rowMap,
@@ -194,17 +236,22 @@ enum Qwen4ExpPrefillMoEAhead {
                                     biases: p.bank.biases, gateUp: gateUp))
                             } else { outs.append(evalIncumbent(p)) }
                         }
+                        calls += outs.count
                         try fault.check(); return outs
                     }
                     try fault.check(); return r
                 }
+                Qwen4ExpWork.count(
+                    gateUp ? "ahead_up_projections" : "ahead_down_projections",
+                    would: 26 * ps.count, did: calls)
                 if let res {
                     notes.append(String(format: "%@=%.4f", spec.name, res.ratio))
                     if res.won { best = spec; bestName = spec.name }
                 }
             }
             if gateUp { chosenUp = best } else { chosenDown = best }
-            log("\(gateUp ? "up" : "down") (\(ps.count) cold): winner=\(bestName) [\(notes.joined(separator: ", "))]")
+            let race: String = forcedV2 ? "forced" : (rotation == nil ? "12 pairs, 1 layer" : "24 pairs, 4 layers")
+            log("\(gateUp ? "up" : "down") (\(race)): winner=\(bestName) [\(notes.joined(separator: ", "))]")
         }
         lock.withLock { served = (chosenUp, chosenDown) }
     }

@@ -602,7 +602,7 @@ enum Qwen4ExpPrefillMoERegFast {
 
     /// The load-time bit check against the record's register kernel; true when
     /// the fast kernel may serve.
-    static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
+    static func prepare(block: Qwen35SparseMoeBlock, raceBlocks: [Qwen35SparseMoeBlock] = []) -> Bool {
         verified = false
         splitEarlyServed = (false, false)
         guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
@@ -822,7 +822,7 @@ enum Qwen4ExpPrefillMoERegFast {
             }
         }
         if splitEarlyMode != .force {
-            Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes)
+            Qwen4ExpPrefillMoEAhead.finish(ok, probes: aheadProbes, blocks: raceBlocks)
         }
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK

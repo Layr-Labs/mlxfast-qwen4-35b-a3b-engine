@@ -149,9 +149,14 @@ final class Qwen4ExpMTPContextCopy {
     /// Require contiguous 2-token evidence (`[tail, head] == [q-1, q]`) for
     /// immediate `confirm = 0` long realignment: when `since > 0 && bestBack == 0`,
     /// `tokens[tail]` disagrees with `tokens[q - 1]`, so a disconnected `fits`
-    /// token `since + 1` earlier is not contiguous evidence. Kill: `=0`.
-    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = !off(
-        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS")
+    /// token `since + 1` earlier is not contiguous evidence. Default off restores
+    /// the pre-19bcd1ef evidence test (`bestKey.1 == 0 || bestBack >= 1`);
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS=1` requires the evidence again.
+    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "on", "true", "yes"].contains(raw ?? "")
+    }()
     /// Minimum verbatim match before a break for `realignLongEnabled` to grant
     /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default `resumeMinimum = 28`).
     nonisolated(unsafe) static var realignLongMinMatch: Int = {

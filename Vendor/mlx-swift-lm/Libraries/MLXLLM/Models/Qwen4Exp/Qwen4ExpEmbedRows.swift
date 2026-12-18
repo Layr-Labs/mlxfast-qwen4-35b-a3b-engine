@@ -42,7 +42,7 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
     /// `embed(ids)` for `[B, T]` int ids, or nil where the probe has not
     /// passed for this embedding or its layout is not 8-bit affine bf16.
     func apply(_ embed: Embedding, _ ids: MLXArray) -> MLXArray? {
-        guard ids.ndim == 2, ids.dim(1) <= 16,
+        guard ids.ndim == 2,
             Self.enabledByEnvironment, let quantized = embed as? QuantizedEmbedding,
             let bound = lock.withLock({ () -> Bound? in
                 guard let checked, checked.0 == ObjectIdentifier(quantized),
@@ -53,6 +53,15 @@ final class Qwen4ExpEmbedRows: @unchecked Sendable {
                 return checked.2
             })
         else { return nil }
+        if ids.dim(1) > 16 {
+            // Only the grid height changes. Keep stock indexing for wider ID types
+            // and for subclasses that might override QuantizedEmbedding's arithmetic.
+            guard ids.dtype == .int32, ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedEmbedding.self)
+            else { return nil }
+            let rows: MLXArray? = Qwen4ExpWork.longRows ? Self.launch(quantized, bound: bound, ids) : nil
+            Qwen4ExpWork.count("embedding_gathers", would: 3, did: rows == nil ? 3 : 0)
+            return rows
+        }
         return Self.launch(quantized, bound: bound, ids)
     }
 
