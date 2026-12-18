@@ -88,6 +88,11 @@ enum Qwen4ExpPrefillDense {
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
+        if let y = Qwen4ExpPrefillDenseAhead.apply(kind, bank, x) { return y }
+        return runStaged(kind, bank, x)
+    }
+
+    static func runStaged(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
         let rows = x.dim(0)
         return kernel(
             [x, bank.weight, bank.scales, bank.biases!],
@@ -102,6 +107,7 @@ enum Qwen4ExpPrefillDense {
     // MARK: Load
 
     static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention]) {
+        Qwen4ExpPrefillDenseAhead.reset()
         guard active else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         // The fused in-projection is private to its layer: a call of
@@ -146,6 +152,7 @@ enum Qwen4ExpPrefillDense {
                 ("[qwen4-prefill-dense] band \(band): "
                     + "bit-identical and served: " + list.joined(separator: ", ")
                     + String(format: "; %.0f ms\n", ms)).utf8))
+        Qwen4ExpPrefillDenseAhead.prepare(jobs: jobs, verifiedKinds: Set(same.keys))
     }
 
     /// Today's path against this kernel, whole window and both parts.

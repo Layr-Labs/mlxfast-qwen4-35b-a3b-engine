@@ -272,6 +272,22 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 let msg = "[qwen4-pair-q8-sums] eight-row q8 launches read lane sums from one launch: input=\(four.inputSums != nil) output=\(four.outputSums != nil) split=\(four.inputSums?.mainSplit != nil),\(four.outputSums?.mainSplit != nil)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
             }
+            if Qwen4ExpVerifyNax8.mode.enabled {
+                if let joined = four.pairedInput,
+                    let nax = Qwen4ExpVerifyNax8.qualify(
+                        inputs, k: 2048, n: 12_352, joined: joined,
+                        split: four.pairedInputSplit, sums: four.inputSums)
+                {
+                    (four.pairedInput, four.pairedInputSplit, four.inputSums) = (nax.joined, nax.split, nil)
+                }
+                if let joined = four.pairedOutput,
+                    let nax = Qwen4ExpVerifyNax8.qualify(
+                        probes.matching(k: 4096, n: 2048), k: 4096, n: 2048, joined: joined,
+                        split: four.pairedOutputSplit, sums: four.outputSums)
+                {
+                    (four.pairedOutput, four.pairedOutputSplit, four.outputSums) = (nax.joined, nax.split, nil)
+                }
+            }
             if four.pairedInput != nil { windows[4] = four }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
                 let msg = "[qwen4-pair] qualified=\(four.pairedInput != nil) output=\(four.pairedOutput != nil) split=\(four.pairedInputSplit != nil),\(four.pairedOutputSplit != nil) banks=\(inputs.count)\n"

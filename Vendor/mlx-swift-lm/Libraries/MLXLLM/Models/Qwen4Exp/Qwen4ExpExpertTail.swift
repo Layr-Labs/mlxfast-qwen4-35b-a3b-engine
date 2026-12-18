@@ -65,6 +65,7 @@ struct Qwen4ExpExpertTail {
 
     private static let singleTailTgpMode = tgpEnvMode("DARKBLOOM_QWEN4_SINGLE_TAIL_TGP")
     static let downSBMode = tgpEnvMode("DARKBLOOM_QWEN4_MOE_DOWN_SB")
+    static let pairTailDedupMode = tgpEnvMode("DARKBLOOM_QWEN4_PAIR_TAIL_DEDUP")
 
     static func downSB(for bank: Packed) -> MLXArray? {
         guard downSBMode.enabled else { return nil }
@@ -756,6 +757,66 @@ struct Qwen4ExpExpertTail {
     }
 
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
+
+    struct PairedDedup2Pass: Sendable {
+        let label: String
+        let sb: Bool
+        let compact: MLXFast.MLXFastKernel.Launch
+        let pass1: MLXFast.MLXFastKernel.Launch
+        let combine: MLXFast.MLXFastKernel.Launch
+
+        func run(
+            xs: MLXArray, ws: MLXArray, ss: MLXArray, bs: MLXArray,
+            xr: MLXArray, ids: MLXArray, routeInfo: (MLXArray, MLXArray, MLXArray)?,
+            wr: MLXArray, sr: MLXArray, br: MLXArray?, sbBank: MLXArray?,
+            scores: MLXArray, gate: MLXArray
+        ) -> (MLXArray, MLXArray)? {
+            let u0: MLXArray, u1: MLXArray, u2: MLXArray
+            if let routeInfo {
+                (u0, u1, u2) = routeInfo
+            } else {
+                let c = compact([ids])
+                guard c.count == 3 else { return nil }
+                (u0, u1, u2) = (c[0], c[1], c[2])
+            }
+            let p1: [MLXArray]
+            if sb {
+                guard let sbBank else { return nil }
+                p1 = pass1([xs, ws, ss, bs, xr, u0, u1, u2, wr, sbBank, scores])
+            } else {
+                guard let br else { return nil }
+                p1 = pass1([xs, ws, ss, bs, xr, u0, u1, u2, wr, sr, br, scores])
+            }
+            guard p1.count == 2 else { return nil }
+            let out = combine([p1[1], p1[0], gate])
+            return out.count == 2 ? (out[0], out[1]) : nil
+        }
+    }
+
+    static func pairedDedup2Plans(interleavedSB: Bool) -> [PairedDedup2Pass] {
+        guard allowed, pairTailDedupMode.enabled, Qwen4ExpLaneSums.on("tail"),
+            !interleavedSB || downSBMode.enabled
+        else { return [] }
+        let comp = pairedCompact64Kernel.prepare(
+            template: [], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[64], [64], [1]], outputDTypes: [.uint32, .uint32, .uint32])
+        let comb = pairedCombine8Kernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (512, 8, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        let p1Kernel = interleavedSB ? sbPairedDedupPass1Kernel : pairedDedupPass1Kernel
+        let sfx = interleavedSB ? "_sb" : ""
+        return [2, 4].map { r in
+            let colTgs = 2048 / (4 * r)
+            let p1 = p1Kernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", r)],
+                grid: (32, 4, colTgs + 64 * colTgs), threadGroup: (32, 4, 1),
+                outputShapes: [[8, 2048], [64, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+            return PairedDedup2Pass(
+                label: "dedup2_r\(r)\(sfx)", sb: interleavedSB,
+                compact: comp, pass1: p1, combine: comb)
+        }
+    }
 
     private static let packDownSBKernel = MLXFast.metalKernel(
         name: "qwen4_pack_down_sb", inputNames: ["scales", "biases"], outputNames: ["sb"],
@@ -1542,4 +1603,163 @@ const uint total_items = u_cnt[0] + 1u;
         inputNames: names + ["scores", "gate"], outputNames: ["y"],
         source: singleTgpDedupSource,
         header: tgpDedupHeader, ensureRowContiguous: true)
+
+    private static let pairedCompact64Kernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_compact64",
+        inputNames: ["idx"], outputNames: ["u_info", "u_ranks", "u_count"],
+        source: """
+const uint lane = thread_index_in_simdgroup;
+const uint e0 = idx[lane], e1 = idx[32u + lane];
+uint m0 = 0u, r0 = 0u, m1 = 0u, r1 = 0u;
+bool f0 = true, f1 = (e1 != e0);
+_Pragma("clang loop unroll(full)")
+for (ushort j = 0; j < 32; ++j) {
+  const uint ej0 = simd_shuffle(e0, j), ej1 = simd_shuffle(e1, j);
+  const uint t0 = uint(j) >> 3u, k0 = uint(j) & 7u, t1 = 4u + t0;
+  if (ej0 == e0) { m0 |= (1u << t0); r0 |= (k0 << (4u * t0)); if (uint(j) < lane) f0 = false; }
+  if (ej1 == e0) { m0 |= (1u << t1); r0 |= (k0 << (4u * t1)); }
+  if (ej0 == e1) { m1 |= (1u << t0); r1 |= (k0 << (4u * t0)); f1 = false; }
+  if (ej1 == e1) { m1 |= (1u << t1); r1 |= (k0 << (4u * t1)); if (uint(j) < lane) f1 = false; }
+}
+const uint o0 = simd_prefix_exclusive_sum(uint(f0));
+if (f0) { u_info[o0] = (e0 & 0xFFu) | (m0 << 8u); u_ranks[o0] = r0; }
+const uint c0 = simd_broadcast(o0 + uint(f0), ushort(31));
+const uint o1 = c0 + simd_prefix_exclusive_sum(uint(f1));
+if (f1) { u_info[o1] = (e1 & 0xFFu) | (m1 << 8u); u_ranks[o1] = r1; }
+if (lane == 31u) u_count[0] = o1 + uint(f1);
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let pairedDedupPass1Source = """
+constexpr uint COL_TGS = uint(N) / uint(4 * R);
+const uint tile = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+if (tile < COL_TGS) {
+  const uint n = (tile * 4u + sg) * uint(R);
+  half4 lo0[R], hi0[R], lo1[R], hi1[R];
+  T s0[R], b0[R], s1[R], b1[R];
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < R; ++r) {
+    const uint row = n + uint(r), p0 = row * 128u + lane * 2u, g0 = row * 4u + (lane >> 4);
+    const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0)), pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+    lo0[r] = half4(as_type<uchar4>(pw0.x)); hi0[r] = half4(as_type<uchar4>(pw0.y));
+    lo1[r] = half4(as_type<uchar4>(pw1.x)); hi1[r] = half4(as_type<uchar4>(pw1.y));
+    s0[r] = s_s[g0]; b0[r] = b_s[g0]; s1[r] = s_s[g0 + 2u]; b1[r] = b_s[g0 + 2u];
+  }
+  constexpr int CHUNK_T = 16 / R;
+  _Pragma("clang loop unroll(full)")
+  for (int bt = 0; bt < 8; bt += CHUNK_T) {
+    float flat[16];
+    _Pragma("clang loop unroll(full)")
+    for (int dt = 0; dt < CHUNK_T; ++dt) {
+      float acc[R] = {};
+      const device T* xt = xs + uint(bt + dt) * 512u + lane * 8u;
+      tail_shared8_blk<T, R>(xt, lo0, hi0, s0, b0, acc);
+      tail_shared8_blk<T, R>(xt + 256u, lo1, hi1, s1, b1, acc);
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) flat[dt * R + r] = acc[r];
+    }
+    const float sv = qwen4_lane_sum<16>(flat, lane);
+    if (lane < 16u) {
+      const uint dt = lane / uint(R), r = lane % uint(R);
+      shared_out[uint(bt + int(dt)) * uint(N) + n + r] = T(sv);
+    }
+  }
+  return;
+}
+const uint t_idx = tile - COL_TGS, u = t_idx / COL_TGS;
+if (u >= u_count[0]) return;
+const uint n = ((t_idx % COL_TGS) * 4u + sg) * uint(R);
+const uint info = u_info[u], first = (info & 0xFFu) * uint(N) + n;
+uint rem = (info >> 8u) & 0xFFu;
+const uint ranks = u_ranks[u];
+float sc[R], bs[R]; half4 hw[R][4];
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < R; ++r) {
+  const uint p = (first + uint(r)) * 64u + lane * 2u, g = (first + uint(r)) * 8u + (lane >> 2);
+  tail_unpack4_half(uint2(*(const device packed_uint2*)(w_r + p)), hw[r]);
+  sc[r] = float(s_r[g]); bs[r] = float(b_r[g]);
+}
+while (rem != 0u) {
+  uint pack_t = 0u, cnt = 0u;
+  _Pragma("clang loop unroll(full)")
+  for (uint i = 0u; i < 4u; ++i) {
+    if (rem != 0u) { pack_t |= (ctz(rem) << (i * 4u)); rem &= rem - 1u; cnt += 1u; }
+  }
+  float flat[4 * R] = {};
+  #pragma clang loop unroll(disable)
+  for (uint i = 0u; i < cnt; ++i) {
+    const uint ti = (pack_t >> (i * 4u)) & 7u;
+    const uint slot = ti * 8u + ((ranks >> (4u * ti)) & 7u);
+    const device packed_ushort4* xa = (const device packed_ushort4*)(xr + slot * 512u + lane * 16u);
+    float sum = 0.0f, ag[R] = {};
+    #pragma clang loop unroll(disable)
+    for (int j = 0; j < 4; ++j) {
+      const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+      sum += float(((vx[0] + vx[1]) + vx[2]) + vx[3]);
+      const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        const half4 wv = hw[r][j];
+        ag[r] += (x0 * float(wv[0]) + x1 * float(wv[1]) + x2 * float(wv[2]) + x3 * float(wv[3]));
+      }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) flat[i * uint(R) + uint(r)] = sc[r] * ag[r] + sum * bs[r];
+  }
+  const float red = qwen4_lane_sum<4 * R>(flat, lane);
+  if (lane < cnt * uint(R)) {
+    const uint bi = lane / uint(R), r = lane % uint(R);
+    const uint ti = (pack_t >> (bi * 4u)) & 7u;
+    const uint slot = ti * 8u + ((ranks >> (4u * ti)) & 7u);
+    const T val = T(red);
+    slot_out[slot * uint(N) + n + r] = T(float(val) * float(scores[slot]));
+  }
+}
+"""
+
+    private static let pairedDedupPass1Names = [
+        "xs", "w_s", "s_s", "b_s", "xr", "u_info", "u_ranks", "u_count", "w_r", "s_r", "b_r", "scores",
+    ]
+    private static let sbPairedDedupPass1Names = [
+        "xs", "w_s", "s_s", "b_s", "xr", "u_info", "u_ranks", "u_count", "w_r", "sb_r", "scores",
+    ]
+
+    private static let pairedDedupPass1Kernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_dedup_pass1",
+        inputNames: pairedDedupPass1Names, outputNames: ["shared_out", "slot_out"],
+        source: pairedDedupPass1Source,
+        header: tgpDedupHeader, ensureRowContiguous: true)
+
+    private static let sbPairedDedupPass1Kernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_dedup_pass1_sb",
+        inputNames: sbPairedDedupPass1Names, outputNames: ["shared_out", "slot_out"],
+        source: pairedDedupPass1Source.replacingOccurrences(
+            of: "sc[r] = float(s_r[g]); bs[r] = float(b_r[g]);",
+            with: "const ushort2 pair = as_type<ushort2>(sb_r[g]); sc[r] = float(as_type<T>(pair.x)); bs[r] = float(as_type<T>(pair.y));"),
+        header: tgpDedupHeader, ensureRowContiguous: true)
+
+    private static let pairedCombine8Kernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_combine8",
+        inputNames: ["slot_out", "shared_out", "gate"], outputNames: ["y", "y2"],
+        source: """
+const uint col = thread_position_in_grid.x * 4u, t = thread_position_in_grid.y;
+vec<T, 4> acc = vec<T, 4>(T(0.0f));
+_Pragma("clang loop unroll(full)")
+for (uint k = 0u; k < 8u; ++k) {
+  const vec<T, 4> p = *(const device vec<T, 4>*)(slot_out + (t * 8u + k) * 2048u + col);
+  _Pragma("clang loop unroll(full)")
+  for (int j = 0; j < 4; ++j) acc[j] = T(float(acc[j]) + float(p[j]));
+}
+const T s = DedupSharedSigmoid()(gate[t]);
+const vec<T, 4> sh = *(const device vec<T, 4>*)(shared_out + t * 2048u + col);
+vec<T, 4> out;
+_Pragma("clang loop unroll(full)")
+for (int j = 0; j < 4; ++j) {
+  const T weighted = s * sh[j];
+  out[j] = acc[j] + weighted;
+}
+*(device vec<T, 4>*)((t < 4u ? y : y2) + (t & 3u) * 2048u + col) = out;
+""",
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
 }

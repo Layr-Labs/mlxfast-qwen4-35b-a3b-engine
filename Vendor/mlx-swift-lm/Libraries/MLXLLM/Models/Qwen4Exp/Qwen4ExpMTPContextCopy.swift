@@ -33,6 +33,7 @@
 // `DARKBLOOM_QWEN4_MTP_COPY_REALIGN` (on by default; `=0` turns it off).
 
 import Foundation
+import MLXLMCommon
 
 final class Qwen4ExpMTPContextCopy {
     static let maximumMatch = 64
@@ -49,6 +50,10 @@ final class Qwen4ExpMTPContextCopy {
     private var quiet = 0
     private var shortMisses = 0
     private var shortQuiet = 0
+    /// Sticky per-request flag: set once any verbatim match reaches `enterMatch` (12)
+    /// or any copy round commits all 3 drafts cleanly. Never reset on edit breaks so
+    /// post-edit copy re-entry arms `Pair8` + `cacheOnly` prefold at 6..8 matched tokens.
+    private var hasConfirmedLongCopy = false
 
     static let shortMissesBeforeQuiet = 2
     static let shortQuietRounds = 16
@@ -89,9 +94,56 @@ final class Qwen4ExpMTPContextCopy {
         return raw.flatMap { Float($0.trimmingCharacters(in: .whitespaces)) } ?? 0.5
     }()
     private static func off(_ name: String) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[name]?
+        let raw = (Qwen4ExpEnvironment.snapshot[name] ?? ProcessInfo.processInfo.environment[name])?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["0", "off", "false", "no"].contains(raw ?? "")
+    }
+    /// After a request has confirmed at least one long copy (`hasConfirmedLongCopy`),
+    /// lower the post-edit long-copy and adjacent-window pair threshold from `enterMatch` (12)
+    /// to 8 (or 6 on a contiguous resumed alignment) while keeping cold entry at 12.
+    /// `DARKBLOOM_QWEN4_COPY_EARLY_PAIR=0` disables.
+    nonisolated(unsafe) static var earlyPairEnabled: Bool = !off("DARKBLOOM_QWEN4_COPY_EARLY_PAIR")
+    static let earlyPairMinimumMatch = 8
+    static let earlyResumeMinimumMatch = 6
+
+    private var hasContiguousResume6: Bool {
+        guard let r = resume, r.delta > 0, r.start >= r.delta,
+            tokens.count - r.start >= Self.earlyResumeMinimumMatch
+        else { return false }
+        for p in r.start ..< tokens.count where tokens[p] != tokens[p - r.delta] { return false }
+        return true
+    }
+
+    private func rawTailMatchLength() -> Int {
+        let tail = tokens.count - 1
+        guard tail >= 2,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return 0 }
+        var best = 0
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            var raw = 3
+            let cap = min(Self.maximumMatch, end + 1)
+            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                raw += 1
+            }
+            if raw > best {
+                best = raw
+                if best >= Self.enterMatch { break }
+            }
+        }
+        return best
+    }
+
+    private var effectiveEnterMatch: Int {
+        guard Self.earlyPairEnabled, hasConfirmedLongCopy, quiet == 0 else {
+            return Self.enterMatch
+        }
+        return hasContiguousResume6 ? Self.earlyResumeMinimumMatch : Self.earlyPairMinimumMatch
     }
     /// Realigned copy after a break (`realignedProposal`), on by default.
     /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN=0/off` keeps the proposals of the
@@ -204,11 +256,17 @@ final class Qwen4ExpMTPContextCopy {
     /// (the one-round cooldown after a dropped window, and `misses` of the
     /// round that broke). Any later break makes this false for good.
     var resumesCopy: Bool {
-        guard Self.resumePairsEnabled, let r = resume, r.delta > 0, r.start >= r.delta,
-            tokens.count - r.start >= r.confirm
-        else { return false }
-        for p in r.start ..< tokens.count where tokens[p] != tokens[p - r.delta] { return false }
-        return true
+        if Self.resumePairsEnabled, let r = resume, r.delta > 0, r.start >= r.delta,
+            tokens.count - r.start >= r.confirm,
+            (r.start ..< tokens.count).allSatisfy({ tokens[$0] == tokens[$0 - r.delta] })
+        {
+            return true
+        }
+        guard Self.earlyPairEnabled, hasConfirmedLongCopy, quiet == 0, misses <= 1 else {
+            return false
+        }
+        if hasContiguousResume6 { return true }
+        return rawTailMatchLength() >= Self.earlyPairMinimumMatch
     }
 
     /// `length`, the backward match of the newest token at `tail` against the
@@ -385,6 +443,7 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        if length == 0 { hasConfirmedLongCopy = false }
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -440,7 +499,7 @@ final class Qwen4ExpMTPContextCopy {
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
-        let long = proposal(limit: limit, enter: Self.enterMatch)
+        let long = proposal(limit: limit, enter: effectiveEnterMatch)
         if !long.isEmpty { return (long, false, false) }
         guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
         let tinyEnter = Self.tinyEnterMatch
@@ -601,6 +660,7 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
             }
         }
+        if bestLength >= Self.enterMatch { hasConfirmedLongCopy = true }
         guard bestLength >= enter else { return ([], 0) }
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
@@ -623,9 +683,15 @@ final class Qwen4ExpMTPContextCopy {
         ahead: Int = 1,
         minimumMatch: Int = Qwen4ExpMTPContextCopy.enterMatch
     ) -> [Int]? {
+        let effectiveMin: Int = {
+            guard Self.earlyPairEnabled, hasConfirmedLongCopy, quiet == 0,
+                minimumMatch == Self.enterMatch
+            else { return minimumMatch }
+            return hasContiguousResume6 ? Self.earlyResumeMinimumMatch : Self.earlyPairMinimumMatch
+        }()
         guard ahead >= 1, quiet == 0, misses == 0 || resumesCopy, depth >= Self.minimumCopy,
             currentDrafts.count >= depth,
-            tokens.count > minimumMatch
+            tokens.count > effectiveMin
         else { return nil }
         let tail = tokens.count - 1
         guard tail >= 2,
@@ -655,14 +721,15 @@ final class Qwen4ExpMTPContextCopy {
             }
         }
         // A tight realignment has no 3-gram at its alignment yet: use the resume's.
-        if bestLength < minimumMatch, Self.realignLongEnabled, Self.generalResumeEnabled,
+        if bestLength < effectiveMin, Self.realignLongEnabled, Self.generalResumeEnabled,
             let r = resume, r.confirm == 0, r.delta > 0, r.start >= r.delta, tail >= r.delta,
             (r.start ..< tokens.count).allSatisfy({ tokens[$0] == tokens[$0 - r.delta] })
         {
             bestEnd = tail - r.delta
             bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
         }
-        guard bestLength >= minimumMatch else { return nil }
+        if bestLength >= Self.enterMatch { hasConfirmedLongCopy = true }
+        guard bestLength >= effectiveMin else { return nil }
         let currentFirst = bestEnd + 1
         let nextFirst = currentFirst + depth + (ahead - 1) * (1 + depth)
         let nextLast = nextFirst + 1 + depth
@@ -685,6 +752,10 @@ final class Qwen4ExpMTPContextCopy {
         if short {
             if accepted > 0 {
                 shortMisses = 0
+                if accepted >= 3 && quiet == 0 && shortQuiet == 0 {
+                    hasConfirmedLongCopy = true
+                    misses = 0
+                }
                 return
             }
             shortMisses += 1
@@ -696,6 +767,9 @@ final class Qwen4ExpMTPContextCopy {
         }
         if accepted > 0 {
             misses = 0
+            if accepted >= 3 && quiet == 0 {
+                hasConfirmedLongCopy = true
+            }
             return
         }
         misses += 1

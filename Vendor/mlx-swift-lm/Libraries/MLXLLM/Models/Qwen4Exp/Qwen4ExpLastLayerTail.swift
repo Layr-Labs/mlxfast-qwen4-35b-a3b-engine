@@ -295,4 +295,10 @@ enum Qwen4ExpLastLayerTail {
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
+
+    static func prepareOneRowFrontier(
+        _ layer: Qwen4ExpDecoderLayer?, finalMixer: Qwen4ExpGatedResidual
+    ) {
+        Qwen4ExpLastLayerOneRow.prepare(layer: layer, finalMixer: finalMixer)
+    }
 }

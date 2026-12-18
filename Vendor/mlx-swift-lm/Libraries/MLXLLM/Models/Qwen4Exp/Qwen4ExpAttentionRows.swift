@@ -56,7 +56,9 @@ struct Qwen4ExpAttentionRows {
     func prompt(_ x: MLXArray, cache: any CBv2AttendingLayerCache, budget: Int)
         -> (query: Bool, output: Bool)
     {
-        guard trimQuery || trimOutput, stream == StreamOrDevice.default,
+        guard (trimQuery || trimOutput || Qwen4ExpLastLayerOneRow.canProjectQ
+            || Qwen4ExpLastLayerOneRow.canProjectO),
+            stream == StreamOrDevice.default,
             x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16,
             x.dim(1) > Self.outputRows, x.dim(1) % 64 == 0,
             x.dim(1) < Qwen4ExpAffineQMM.q8Floor(), x.dim(1) <= budget,
@@ -66,7 +68,10 @@ struct Qwen4ExpAttentionRows {
             paged.offset <= budget - x.dim(1), CBv2CertifiedTokenRequest.current == nil,
             Qwen4ExpLastLayerTail.mixVerified
         else { return (false, false) }
-        return (trimQuery, trimOutput)
+        return (
+            trimQuery || Qwen4ExpLastLayerOneRow.canProjectQ,
+            trimOutput || Qwen4ExpLastLayerOneRow.canProjectO
+        )
     }
 
     func assistant(_ x: MLXArray, cache: any CBv2AttendingLayerCache) -> Bool {

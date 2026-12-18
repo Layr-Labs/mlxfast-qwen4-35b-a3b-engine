@@ -103,6 +103,7 @@ enum Qwen4ExpGDNPrefill {
         {
             return split
         }
+        let isColdZeroSSM = (states[0]?.ssm == nil)
 
         let (qkv, z, b, a) = P.substage(
             "gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
@@ -161,7 +162,9 @@ enum Qwen4ExpGDNPrefill {
         let (out, newSsmState) = P.substage(
             "gdn.recur",
             {
-                PromptDelta(q: q, k: k, v: v, a: a, b: b, state: ssmState).update(gdn)
+                PromptDelta(
+                    q: q, k: k, v: v, a: a, b: b, state: ssmState, isZeroState: isColdZeroSSM
+                ).update(gdn)
             }, arrays: { [$0.0, $0.1] })
         // As the shared prompt path: a one-request window drops the last
         // multirow step's batched states (they would stay resident).
@@ -227,6 +230,7 @@ enum Qwen4ExpGDNPrefill {
             states[0]?.ssm
             ?? coldStates?.ssm
             ?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
+        let isColdZeroA = (states[0]?.ssm == nil)
         func prework(_ conv: MLXArray, _ qkv: MLXArray)
             -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)?
         {
@@ -236,9 +240,11 @@ enum Qwen4ExpGDNPrefill {
                 valueDim: gdn.headVDim)
         }
         func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
-            state: MLXArray
+            state: MLXArray, isZeroState: Bool = false
         ) -> (MLXArray, MLXArray)? {
-            PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
+            PromptDelta(
+                q: p.q, k: p.k, v: p.v, a: a, b: b, state: state, isZeroState: isZeroState
+            ).update(gdn)
         }
         // The whole-window path's own choice, per half (row-wise).
         func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
@@ -252,7 +258,9 @@ enum Qwen4ExpGDNPrefill {
         }
         let a0 = gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
         guard let preA = prework(convState, a0.qkv),
-            let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
+            let recA = recur(
+                (preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState,
+                isZeroState: isColdZeroA)
         else { return nil }
         // Encode in(B) after rec(A): an order-only dependency, no shared buffer.
         // Full form: A's gate rows are made contiguous here (the copy the gated
@@ -857,11 +865,17 @@ enum Qwen4ExpGDNPrefillPrework {
 // shared fallback) is the opponent and remains the default on any failure.
 private struct PromptDelta {
     let q, k, v, a, b, state: MLXArray
+    var isZeroState: Bool = false
 
     private typealias Launch = MLXFast.MLXFastKernel.Launch
+    private struct WinnerPair {
+        let warm: Launch
+        let zero: Launch?
+    }
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
+    private static let zeroEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ZERO")
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
+    nonisolated(unsafe) private static var prepared: (Device, [Int: WinnerPair])?
 
     static func reset() {
         lock.withLock { prepared = nil }
@@ -883,21 +897,24 @@ private struct PromptDelta {
             && state.shape == [1, 32, 128, 128] && state.dtype == .float32
     }
 
-    private func run(_ layer: Qwen35GatedDeltaNet, _ launch: Launch) -> [MLXArray] {
+    private func run(_ layer: Qwen35GatedDeltaNet, _ launch: Launch, zero: Bool = false) -> [MLXArray] {
         let gates = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias)
         guard gates.g.dtype == .float32, gates.beta.dtype == .float32,
             gates.g.shape == a.shape, gates.beta.shape == b.shape
         else { return [] }
-        return launch([q, k, v, gates.g, gates.beta, state])
+        return zero
+            ? launch([q, k, v, gates.g, gates.beta])
+            : launch([q, k, v, gates.g, gates.beta, state])
     }
 
     func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
         let t = q.dim(1)
         if Self.enabled, t == 256 || t == 512,
             let (device, winners) = Self.lock.withLock({ Self.prepared }),
-            let launch = winners[t], device == Device.defaultDevice(), matches(t)
+            let pair = winners[t], device == Device.defaultDevice(), matches(t)
         {
-            let out = run(layer, launch)
+            let useZero = isZeroState && pair.zero != nil
+            let out = run(layer, useZero ? pair.zero! : pair.warm, zero: useZero)
             if out.count == 2 { return (out[0], out[1]) }
         }
         return incumbent(layer)
@@ -916,7 +933,7 @@ private struct PromptDelta {
             layer.hiddenSize == 2048
         else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
-        var winners = [Int: Launch]()
+        var winners = [Int: WinnerPair]()
         for t in [256, 512] {
             guard let probes = try? withError({ error in
                 try samples(layer, t, error)
@@ -924,12 +941,23 @@ private struct PromptDelta {
             var prior = "incumbent"
             for lanes in [8, 16] {
                 do {
-                    let winner = try withError { error -> Launch? in
+                    let winner = try withError { error -> WinnerPair? in
+                        let tpl: [(String, any KernelTemplateArg)] = [
+                            ("T", DType.bfloat16), ("STEPS", t), ("LANES", lanes),
+                        ]
                         let launch = kernel.prepare(
-                            template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", lanes)],
+                            template: tpl,
                             grid: (32, 4 * lanes, 32), threadGroup: (32, 4, 1),
                             outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
                             outputDTypes: [.bfloat16, .float32])
+                        var zLaunch: Launch? = nil
+                        if zeroEnabled {
+                            zLaunch = zeroKernel.prepare(
+                                template: tpl,
+                                grid: (32, 4 * lanes, 32), threadGroup: (32, 4, 1),
+                                outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                                outputDTypes: [.bfloat16, .float32])
+                        }
                         try error.check()
                         for (i, probe) in probes.enumerated() {
                             let got = probe.input.run(layer, launch)
@@ -942,15 +970,26 @@ private struct PromptDelta {
                                 FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
                                 return nil
                             }
+                            if probe.input.isZeroState, let zl = zLaunch {
+                                let zGot = probe.input.run(layer, zl, zero: true)
+                                try error.check()
+                                guard zGot.count == 2 else { zLaunch = nil; continue }
+                                try checkedEval(zGot)
+                                if !(try Qwen4ExpGDNPrefill.sameBits(zGot, probe.reference)) {
+                                    zLaunch = nil
+                                }
+                            }
                         }
+                        let cand = WinnerPair(warm: launch, zero: zLaunch)
                         let faster = try Qwen4ExpKernelChoice.preferAlternative(
                             "GDN prompt XOR T=\(t) lanes=\(lanes) vs \(prior)",
                             outputs: 2, timeGraphConstruction: false
                         ) { alternative, i in
                             let w = probes[i].input
                             let result: [MLXArray]
-                            if let selected = alternative ? launch : winners[t] {
-                                result = w.run(layer, selected)
+                            if let selected = alternative ? cand : winners[t] {
+                                let useZ = w.isZeroState && selected.zero != nil
+                                result = w.run(layer, useZ ? selected.zero! : selected.warm, zero: useZ)
                             } else {
                                 let ref = w.incumbent(layer)
                                 result = [ref.0, ref.1]
@@ -959,7 +998,7 @@ private struct PromptDelta {
                             return result
                         }
                         try error.check()
-                        return faster ? launch : nil
+                        return faster ? cand : nil
                     }
                     if let winner {
                         winners[t] = winner
@@ -998,7 +1037,9 @@ private struct PromptDelta {
                 bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32,
                 keyDim: 128, valueDim: 128)
             else { return [] }
-            let w = PromptDelta(q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state)
+            let w = PromptDelta(
+                q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state,
+                isZeroState: continuation == nil && i == 0)
             try error.check()
             guard w.matches(t) else { return [] }
             try checkedEval(w.q, w.k, w.v, w.a, w.b, w.state)
@@ -1018,14 +1059,25 @@ private struct PromptDelta {
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_gdn_prompt_xor",
         inputNames: ["q", "k", "v", "g", "beta", "state_in"],
-        outputNames: ["y", "state_out"], source: source,
+        outputNames: ["y", "state_out"], source: makeSource(zeroState: false),
+        header: "#include <metal_stdlib>\nusing namespace metal;\n",
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let zeroKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_zero",
+        inputNames: ["q", "k", "v", "g", "beta"],
+        outputNames: ["y", "state_out"], source: makeSource(zeroState: true),
         header: "#include <metal_stdlib>\nusing namespace metal;\n",
         ensureRowContiguous: true, mathMode: .safe)
 
     // Two or four contiguous four-element Kahan chains per lane.
     // Carry only the prior local output dot. Its shuffle levels can issue
     // beside the current memory dot, outside the state feedback chain.
-    private static let source = """
+    private static func makeSource(zeroState: Bool) -> String {
+        let initS = zeroState
+            ? "for (int j = 0; j < 4; ++j) s[c][j] = 0.0f;"
+            : "for (int j = 0; j < 4; ++j) s[c][j] = state_in[base + c * 4 + j];"
+        return """
         static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
         static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
         static_assert(LANES == 8 || LANES == 16, "row geometry");
@@ -1040,7 +1092,7 @@ private struct PromptDelta {
         float4 s[chains];
         #pragma clang loop unroll(full)
         for (int c = 0; c < chains; ++c) {
-            for (int j = 0; j < 4; ++j) s[c][j] = state_in[base + c * 4 + j];
+            \(initS)
         }
         float pending = 0.0f;
         #pragma clang loop unroll_count(2)
@@ -1106,4 +1158,5 @@ private struct PromptDelta {
             for (int j = 0; j < 4; ++j) state_out[base + c * 4 + j] = s[c][j];
         }
         """
+    }
 }
