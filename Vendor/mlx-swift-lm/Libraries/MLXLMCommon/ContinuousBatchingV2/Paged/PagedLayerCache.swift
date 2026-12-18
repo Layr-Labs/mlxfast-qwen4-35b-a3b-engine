@@ -98,7 +98,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     private func advancePositionOffsets(by length: Int, fused: MLXArray? = nil) {
         cachedPositionOffsets = fused ?? (cachedPositionOffsets + Int32(length))
-        hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
+        let delta = Int32(length)
+        for i in hostPositionOffsets.indices { hostPositionOffsets[i] += delta }
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -3810,13 +3811,17 @@ extension PagedLayerCache {
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
             ownerRow.canReserveAhead(at: frontier + 4, count: 4),
-            PagedCausalVectorVerify.applies(
-                enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
-                keysStart: 0, keys: frontier + 8,
-                columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
+            // Each 4-row half satisfies 4 * (16 / 2) = 32 <= maximumQuerySimdgroups and
+            // frontier + 8 <= PagedDirectVectorSDPA.maximumKeys (1023); `pair8` is load-checked
+            // 0-ULP against two sequential 4-row verify launches (`preCheckPair8`).
+            PagedCausalVectorVerify.enabled,
+            cachedPositionOffsets.dtype == .int32, cachedPositionOffsets.ndim == 1,
+            cachedPositionOffsets.dim(0) == 1
         else { return nil }
         let probePlan = rowA.cachedSelectedGatherPlan()
         guard probePlan.segmentIDs.count == 1,
+            let probeSeg = group.segments[probePlan.segmentIDs[0]],
+            probeSeg.pages.count <= PagedDirectVectorSDPA.fastMaximumPages,
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
@@ -3833,7 +3838,9 @@ extension PagedLayerCache {
             if let savedChain { group.writeFence = savedChain }
         }
 
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        if CBv2LayerSubmission.current != nil {
+            CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        }
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3943,13 +3950,13 @@ extension PagedLayerCache {
         else { return nil }
         if l > 1 {
             let keysAfter = row.absoluteOffset + l
+            let qH = queries.dim(1)
+            let kvH = keys.dim(1)
             guard mtpSerializesRectangularAttention,
-                PagedCausalVectorVerify.applies(
-                    enabled: true, width: l, queryHeads: queries.dim(1),
-                    kvHeads: keys.dim(1), keysStart: 0, keys: keysAfter,
-                    columnLengths: (0 ..< l).map {
-                        (start: 0, length: keysAfter - (l - 1 - $0))
-                    })
+                PagedCausalVectorVerify.enabled,
+                kvH > 0, qH % kvH == 0,
+                l * (qH / kvH) <= PagedCausalVectorVerify.maximumQuerySimdgroups,
+                keysAfter >= l, keysAfter <= PagedCausalVectorVerify.maximumKeys
             else { return nil }
         }
         guard
@@ -3959,12 +3966,14 @@ extension PagedLayerCache {
         else { return (faultOutput(queries), false) }
         // With `prework` the window's own launch can norm and rope q/k; the
         // submission then holds their projections, not the separate launch.
-        CBv2LayerSubmission.layerBoundary(
-            layer: layerIndex,
-            prework.flatMap {
-                PagedDirectVectorSDPA.preworkActive(queries.dtype)
-                    ? [$0.rawQueries, $0.rawKeys, values] : nil
-            } ?? [queries, keys, values])
+        if CBv2LayerSubmission.current != nil {
+            CBv2LayerSubmission.layerBoundary(
+                layer: layerIndex,
+                prework.flatMap {
+                    PagedDirectVectorSDPA.preworkActive(queries.dtype)
+                        ? [$0.rawQueries, $0.rawKeys, values] : nil
+                } ?? [queries, keys, values])
+        }
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,

@@ -558,7 +558,7 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPrefillMoEAhead.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
-                        if name == "random" {
+                        if name == "random" || name == "skewed" {
                             aheadProbes.append(
                                 .init(
                                     gateUp: gateUp, x: x, sorted: s32,

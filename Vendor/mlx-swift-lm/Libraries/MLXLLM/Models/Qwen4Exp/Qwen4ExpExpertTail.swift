@@ -18,6 +18,7 @@ struct Qwen4ExpExpertTail {
 
     private enum Method: String {
         case parallel, split, parallelR2, splitR2, dedup4, dedup2, balanced4
+        case tgpDedupU8R2, tgpDedupU4R2, tgpDedupU8R1
     }
 
     private struct Plan {
@@ -27,10 +28,23 @@ struct Qwen4ExpExpertTail {
         let stream: StreamOrDevice
         /// The routed down bank is read from the packed copy.
         var packed = false
+        /// The routed down bank reads interleaved `(scale, bias)` `uint32` pairs.
+        var interleavedSB = false
+    }
+
+    private final class DownSBBank: @unchecked Sendable {
+        let weight: MLXArray
+        let scales: MLXArray
+        let biases: MLXArray
+        let sb: MLXArray
+        init(weight: MLXArray, scales: MLXArray, biases: MLXArray, sb: MLXArray) {
+            self.weight = weight; self.scales = scales; self.biases = biases; self.sb = sb
+        }
     }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Plan]()
+    nonisolated(unsafe) private static var downSBBanks = [ObjectIdentifier: DownSBBank]()
     private static let enabled =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_PACKED_TAIL")
         && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE")
@@ -40,6 +54,75 @@ struct Qwen4ExpExpertTail {
     /// and hoisted 2-block shared-expert loads in `tail_down_lane`. Bit-checked
     /// against `tryMoETail` at load. Kill: `DARKBLOOM_QWEN4_TAIL_VEC=0`.
     private static let tailVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_VEC")
+
+    private static func tgpEnvMode(_ key: String) -> (enabled: Bool, force: String?) {
+        let raw = Qwen4ExpEnvironment.snapshot[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return (false, nil) }
+        if raw.isEmpty || ["1", "true", "on", "yes"].contains(raw) { return (true, nil) }
+        return (true, raw)
+    }
+
+    private static let singleTailTgpMode = tgpEnvMode("DARKBLOOM_QWEN4_SINGLE_TAIL_TGP")
+    static let downSBMode = tgpEnvMode("DARKBLOOM_QWEN4_MOE_DOWN_SB")
+
+    static func downSB(for bank: Packed) -> MLXArray? {
+        guard downSBMode.enabled else { return nil }
+        let hit = lock.withLock { downSBBanks[ObjectIdentifier(bank.weight)] }
+        guard let hit, hit.weight === bank.weight, hit.scales === bank.scales,
+            hit.biases === bank.biases
+        else { return nil }
+        return hit.sb
+    }
+
+    @discardableResult
+    static func packDownSB(_ blocks: [Qwen35SparseMoeBlock]) -> Bool {
+        guard downSBMode.enabled, Device.defaultDevice().deviceType == .gpu else { return false }
+        let dummy = MLXArray.zeros([1, 8], dtype: .uint32)
+        var pending = [(w: MLXArray, s: MLXArray, b: MLXArray, sb: MLXArray)]()
+        func flush() {
+            guard !pending.isEmpty else { return }
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var arr = [MLXArray](); for p in pending { arr.append(p.sb) }; eval(arr)
+            lock.withLock {
+                for p in pending {
+                    downSBBanks[ObjectIdentifier(p.w)] = DownSBBank(weight: p.w, scales: p.s, biases: p.b, sb: p.sb)
+                }
+            }
+            pending.removeAll(keepingCapacity: true)
+        }
+        for blk in blocks {
+            guard let b = blk.switchMLP.qwen4DecodeBanks(dummy)?.down,
+                b.bits == 4, b.groupSize == 64, b.weight.dtype == .uint32, b.weight.shape == [256, 2048, 64],
+                b.scales.dtype == .bfloat16, b.biases.dtype == .bfloat16,
+                b.scales.shape == [256, 2048, 8], b.biases.shape == [256, 2048, 8]
+            else { return false }
+            if downSB(for: b) != nil { continue }
+            guard let sb = packDownSBKernel(
+                [b.scales, b.biases], grid: (256 * 2048 * 8 / 4, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[256, 2048, 8]], outputDTypes: [.uint32]).first
+            else { return false }
+            pending.append((b.weight, b.scales, b.biases, sb))
+            if pending.count >= 8 { flush() }
+        }
+        flush()
+        return true
+    }
+
+    @discardableResult
+    static func ensureAllDownSB(_ layers: [Qwen4ExpDecoderLayer]) -> Bool {
+        var blocks = [Qwen35SparseMoeBlock](); blocks.reserveCapacity(layers.count)
+        for l in layers { blocks.append(l.mlp) }
+        return packDownSB(blocks)
+    }
+
+    static func releaseDownSBIfUnused(_ pairUsesDownSB: Bool) {
+        lock.withLock {
+            var any = pairUsesDownSB
+            for p in selected.values where p.interleavedSB { any = true }
+            if !any { downSBBanks.removeAll() }
+        }
+    }
 
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
@@ -80,6 +163,13 @@ struct Qwen4ExpExpertTail {
         _ plan: Plan, _ xs: MLXArray, _ xr: MLXArray, _ ids: MLXArray,
         _ scores: MLXArray, _ gate: MLXArray
     ) -> MLXArray? {
+        if plan.interleavedSB {
+            guard let sb = Self.downSB(for: routed) else { return nil }
+            return plan.launch([
+                xs, shared.weight, shared.scales, shared.biases, xr, ids,
+                routed.weight, sb, scores, gate,
+            ]).first
+        }
         if plan.packed {
             guard let copy = Qwen4ExpPackedScales.bank(for: routed.weight) else { return nil }
             return plan.launch([
@@ -104,7 +194,10 @@ struct Qwen4ExpExpertTail {
             xs, shared.weight, shared.scales, shared.biases, xr, ids,
             routed.weight, routed.scales, routed.biases,
         ]
-        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4 {
+        if plan.method == .parallel || plan.method == .parallelR2 || plan.method == .balanced4
+            || plan.method == .tgpDedupU8R2 || plan.method == .tgpDedupU4R2
+            || plan.method == .tgpDedupU8R1
+        {
             inputs.append(contentsOf: [scores, gate])
             return plan.launch(inputs).first
         }
@@ -119,7 +212,7 @@ struct Qwen4ExpExpertTail {
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
         typealias Folds = Qwen4ExpMoEDecodeFolds
-        lock.withLock { selected.removeAll() }
+        lock.withLock { selected.removeAll(); downSBBanks.removeAll() }
         guard allowed, layers.count >= 3, Device.defaultDevice().deviceType == .gpu,
             Folds.isEnabled, Folds.frontEnabled, Folds.tailEnabled, Folds.combineEnabled,
             Folds.routerFoldOverride ?? Folds.routerFoldEnabled,
@@ -127,12 +220,35 @@ struct Qwen4ExpExpertTail {
             Qwen4ExpFusedRouter.isEnabled
         else { return }
         let blocks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
+        var coldBlocks = [Qwen35SparseMoeBlock]()
+        let coldCount = min(12, layers.count)
+        for i in 0 ..< coldCount {
+            let idx = coldCount > 1 ? i * (layers.count - 1) / (coldCount - 1) : 0
+            coldBlocks.append(layers[idx].mlp)
+        }
+        if downSBMode.enabled && !Qwen4ExpPackedScales.decodeEnabled {
+            _ = packDownSB(blocks + coldBlocks)
+        }
+        var anySB = false
         for rows in 2 ... 4 {
-            let plan = try? withError { _ in try select(blocks, rows: rows) }
+            let plan: Plan? =
+                (try? withError { _ in try select(blocks, coldBlocks: coldBlocks, rows: rows) })
+                ?? nil
+            if plan?.interleavedSB == true { anySB = true }
             lock.withLock { selected[rows] = plan }
-            let name = plan?.method.rawValue ?? "stock"
+            let name = plan.map { $0.method.rawValue + ($0.interleavedSB ? "+sb" : "") } ?? "stock"
             let message = "[qwen4-expert-tail] rows=\(rows) selected \(name)\n"
             FileHandle.standardError.write(Data(message.utf8))
+        }
+        if anySB {
+            if !ensureAllDownSB(layers) {
+                lock.withLock {
+                    for rows in 2 ... 4 where selected[rows]?.interleavedSB == true {
+                        selected[rows] = nil
+                    }
+                    downSBBanks.removeAll()
+                }
+            }
         }
     }
 
@@ -154,7 +270,9 @@ struct Qwen4ExpExpertTail {
         return Qwen4ExpCompiledMoE.isEnabled ? compile(inputs: [], outputs: [], run) : run
     }
 
-    private static func select(_ blocks: [Qwen35SparseMoeBlock], rows: Int) throws -> Plan? {
+    private static func select(
+        _ blocks: [Qwen35SparseMoeBlock], coldBlocks: [Qwen35SparseMoeBlock], rows: Int
+    ) throws -> Plan? {
         var problems = [Self]()
         var best = [Run]()
         var probes = [(bank: Int, args: [MLXArray], reference: MLXArray)]()
@@ -222,6 +340,20 @@ struct Qwen4ExpExpertTail {
                 return faster || forced != nil ? (plan, runs) : nil
             }
             if let trial { (winner, best) = trial }
+        }
+        if forced == nil, singleTailTgpMode.enabled, Qwen4ExpLaneSums.on("tail"),
+            let tgp = try selectSingleTgp(
+                problems: problems, probes: probes, coldBlocks: coldBlocks,
+                rows: rows, incumbent: winner)
+        {
+            winner = tgp
+        }
+        if downSBMode.enabled, !Qwen4ExpPackedScales.decodeEnabled, let won = winner,
+            let sbPlan = try selectDownSB(
+                problems: problems, probes: probes, coldBlocks: coldBlocks,
+                rows: rows, incumbent: won)
+        {
+            winner = sbPlan
         }
         // Packed scales and biases (a switch, off by default): the schedule that
         // won, over the packed copy, taken on a bit match on every probe. No timing.
@@ -332,6 +464,151 @@ struct Qwen4ExpExpertTail {
         ]
     }
 
+    private static func coldSamples(
+        _ coldBlocks: [Qwen35SparseMoeBlock], rows: Int, requireSB: Bool = false
+    ) throws -> (probs: [Self], args: [[MLXArray]]) {
+        var probs = [Self](), args = [[MLXArray]]()
+        for (i, blk) in coldBlocks.enumerated() {
+            let a = realisticInputs(rows: rows, layerOffset: i)
+            guard let sh = Qwen4ExpMoEDecodeFolds.qmvPacking(blk.sharedExpert.downProj, rows: rows),
+                let b = blk.switchMLP.qwen4DecodeBanks(a[2])
+            else { continue }
+            let p = Self(shared: sh, routed: b.down, rows: rows)
+            guard p.validBanks, !requireSB || downSB(for: b.down) != nil else { continue }
+            try checkedEval(a)
+            probs.append(p); args.append(a)
+        }
+        return (probs, args)
+    }
+
+    private static func raceCold(
+        _ label: String, alt: [Run], base: [Run], args: [[MLXArray]]
+    ) -> Bool {
+        let nCold = args.count, perStep = min(4, nCold)
+        return (try? withError { err -> Bool in
+            let r = try Qwen4ExpKernelChoice.preferAlternative(
+                label, outputs: perStep, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { useAlt, i in
+                var out = [MLXArray](); out.reserveCapacity(perStep)
+                for step in 0 ..< perStep {
+                    let k = (i * perStep + step) % nCold
+                    let y = (useAlt ? alt[k] : base[k])(args[k])
+                    guard y.count == 1 else { return [] }
+                    out.append(y[0])
+                }
+                return out
+            }
+            try err.check()
+            return r
+        }) ?? false
+    }
+
+    private static func selectSingleTgp(
+        problems: [Self], probes: [(bank: Int, args: [MLXArray], reference: MLXArray)],
+        coldBlocks: [Qwen35SparseMoeBlock], rows: Int, incumbent: Plan?
+    ) throws -> Plan? {
+        let (coldProbs, coldArgs) = try coldSamples(coldBlocks, rows: rows)
+        guard !coldProbs.isEmpty else { return nil }
+        var extra = probes
+        let baseRun = problems[0].runner(nil)
+        for f in [Float(4), 0.05] {
+            var a = probes[0].args
+            a[0] = (a[0] * f).asType(.bfloat16); a[1] = (a[1] * f).asType(.bfloat16)
+            guard let ref = baseRun(a).first else { return nil }
+            try checkedEval(ref)
+            extra.append((0, a, ref))
+        }
+        var exact = [(m: Method, plan: Plan, runs: [Run])](), log = [String]()
+        for m in [Method.tgpDedupU8R2, .tgpDedupU4R2, .tgpDedupU8R1] {
+            let ok: (Plan, [Run])? = (try? withError { err -> (Plan, [Run])? in
+                let plan = makePlan(m, rows: rows); try err.check()
+                var r0 = [Run](); for p in problems { r0.append(p.runner(plan)) }
+                for p in extra {
+                    guard let y = r0[p.bank](p.args).first else { return nil }
+                    try err.check(); try checkedEval(y)
+                    guard Qwen4ExpPrefillMoE.sameBits(y, p.reference) else { return nil }
+                }
+                var cRuns = [Run](); for p in coldProbs { cRuns.append(p.runner(plan)) }
+                try err.check()
+                return (plan, cRuns)
+            }) ?? nil
+            log.append("\(m.rawValue)=\(ok != nil ? "exact" : "MISMATCH")")
+            if let (plan, cRuns) = ok { exact.append((m, plan, cRuns)) }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-single-tail-tgp-check] rows=\(rows) \(log.joined(separator: " "))\n".utf8))
+        guard !exact.isEmpty else { return nil }
+        if let f = singleTailTgpMode.force {
+            return f == "force" ? exact[0].plan : exact.first { $0.m.rawValue.lowercased() == f }?.plan
+        }
+        var bestPlan: Plan?, bestName = incumbent?.method.rawValue ?? "stock", bestRuns = [Run]()
+        for p in coldProbs { bestRuns.append(p.runner(incumbent)) }
+        for e in exact where raceCold("expert tail cold \(e.m.rawValue) vs \(bestName) rows=\(rows)", alt: e.runs, base: bestRuns, args: coldArgs) {
+            (bestPlan, bestName, bestRuns) = (e.plan, e.m.rawValue, e.runs)
+        }
+        return bestPlan
+    }
+
+    private static func selectDownSB(
+        problems: [Self], probes: [(bank: Int, args: [MLXArray], reference: MLXArray)],
+        coldBlocks: [Qwen35SparseMoeBlock], rows: Int, incumbent: Plan
+    ) throws -> Plan? {
+        guard Qwen4ExpLaneSums.on("tail"), let sbPlan = makeSBPlan(incumbent.method, rows: rows) else { return nil }
+        var ok = true
+        let runs: [Run] = problems.map { $0.runner(sbPlan) }
+        for p in probes {
+            guard let y = runs[p.bank](p.args).first else { ok = false; break }
+            try checkedEval(y)
+            if !Qwen4ExpPrefillMoE.sameBits(y, p.reference) { ok = false; break }
+        }
+        if ok {
+            let baseRun = problems[0].runner(nil)
+            for f in [Float(4), 0.05] {
+                var a = probes[0].args
+                a[0] = (a[0] * f).asType(.bfloat16); a[1] = (a[1] * f).asType(.bfloat16)
+                guard let ref = baseRun(a).first, let got = runs[0](a).first else { ok = false; break }
+                try checkedEval([ref, got])
+                if !Qwen4ExpPrefillMoE.sameBits(got, ref) { ok = false; break }
+            }
+        }
+        func log(_ status: String) {
+            FileHandle.standardError.write(Data("[qwen4-expert-tail-sb] rows=\(rows) \(incumbent.method.rawValue): \(status)\n".utf8))
+        }
+        guard ok else { log("MISMATCH"); return nil }
+        if downSBMode.force != nil { log("forced"); return sbPlan }
+        let (coldProbs, coldArgs) = try coldSamples(coldBlocks, rows: rows, requireSB: true)
+        guard !coldProbs.isEmpty else { return nil }
+        var baseRuns = [Run](), sbRuns = [Run]()
+        for p in coldProbs { baseRuns.append(p.runner(incumbent)); sbRuns.append(p.runner(sbPlan)) }
+        let won = raceCold("expert tail cold \(incumbent.method.rawValue)+sb vs dense rows=\(rows)", alt: sbRuns, base: baseRuns, args: coldArgs)
+        log(won ? "on" : "kept dense")
+        return won ? sbPlan : nil
+    }
+
+    // Realistic Pair-1 overlap: 14/16 (W=2), 19/24 (W=3), 25/32 (W=4) unique.
+    private static func realisticInputs(rows: Int, layerOffset: Int) -> [MLXArray] {
+        let seed = UInt64(0x5441_5200 + 64 * rows + layerOffset)
+        let cnts: [Int] = rows == 2 ? [2, 2] + Array(repeating: 1, count: 12)
+            : (rows == 3 ? [3, 2, 2, 2] + Array(repeating: 1, count: 15)
+                : [4, 3, 2, 2] + Array(repeating: 1, count: 21))
+        var grid = [UInt32](repeating: 0, count: rows * 8), slot = [Int](repeating: 0, count: rows), cur = 0
+        for (idx, c) in cnts.enumerated() {
+            let eid = UInt32((idx * 37 + layerOffset * 11) & 255)
+            for _ in 0 ..< c {
+                while slot[cur] >= 8 { cur = (cur + 1) % rows }
+                grid[cur * 8 + slot[cur]] = eid; slot[cur] += 1; cur = (cur + 1) % rows
+            }
+        }
+        var scores = [Float](repeating: 0, count: rows * 8)
+        for t in 0 ..< rows { for k in 0 ..< 8 { scores[t * 8 + k] = Float(k + 1) / 36 } }
+        return [
+            MLXRandom.normal([1, rows, 512], key: MLXRandom.key(seed)).asType(.bfloat16),
+            MLXRandom.normal([rows * 8, 512], key: MLXRandom.key(seed + 1)).asType(.bfloat16),
+            MLXArray(grid).reshaped(rows, 8), MLXArray(scores).reshaped(rows, 8).asType(.bfloat16),
+            MLXRandom.normal([1, rows, 1], key: MLXRandom.key(seed + 2)).asType(.bfloat16),
+        ]
+    }
+
     // MARK: - Kernels
 
     private static let names = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r"]
@@ -431,11 +708,15 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     /// `packed`: the routed down bank from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
-    static func pairedWindowsLaunch(packed: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedWindowsLaunch(
+        packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false
+    ) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
+                || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
+        guard !interleavedSB || (downSBMode.enabled && laneSum && !packed) else { return nil }
         let balancedForm = method == .balanced4 || pairBalanced
         let store = balancedForm ? "y[t * N + n + channel] = " : "y[t * N + n + lane] = "
         var src =
@@ -445,16 +726,17 @@ struct Qwen4ExpExpertTail {
         var inputs = names + ["scores", "gate"]
         var hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
             + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
+        var suffix = ""
         if packed {
             guard let rewritten = packedTailSource(src) else { return nil }
-            src = rewritten
-            inputs = packedNames
-            hdr = packedHeader(laneSum: laneSum)
+            src = rewritten; inputs = packedNames; hdr = packedHeader(laneSum: laneSum); suffix = "_sb20"
+        } else if interleavedSB {
+            guard let rewritten = sbTailSource(src) else { return nil }
+            src = rewritten; inputs = sbNames; hdr = downLaneSBHeader; suffix = compactSB ? "_sb_c" : "_sb"
         }
         guard src.components(separatedBy: store).count == 2 else { return nil }
         let kernel = MLXFast.metalKernel(
-            name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows")
-                + (packed ? "_sb20" : ""),
+            name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows") + suffix,
             inputNames: inputs, outputNames: ["y", "y2"],
             source: src.replacingOccurrences(
                 of: store,
@@ -462,16 +744,117 @@ struct Qwen4ExpExpertTail {
                     ? "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = "
                     : "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
             header: hdr, ensureRowContiguous: true)
-        if balancedForm {
-            return kernel.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
-                grid: (32, 10 * 8, 512), threadGroup: (32, 10, 1),
-                outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
-        }
+        var tpl: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("N", 2048), ("R", balancedForm ? 4 : 2),
+        ]
+        if interleavedSB { tpl.append(("COMPACT", balancedForm && compactSB ? 1 : 0)) }
         return kernel.prepare(
-            template: [("T", DType.bfloat16), ("N", 2048), ("R", 2)],
-            grid: (32, 9 * 8, 1024), threadGroup: (32, 9, 1),
+            template: tpl,
+            grid: balancedForm ? (32, 10 * 8, 512) : (32, 9 * 8, 1024),
+            threadGroup: balancedForm ? (32, 10, 1) : (32, 9, 1),
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
+
+    private static let packDownSBKernel = MLXFast.metalKernel(
+        name: "qwen4_pack_down_sb", inputNames: ["scales", "biases"], outputNames: ["sb"],
+        source: """
+const uint i = thread_position_in_grid.x;
+const ushort4 sv = ((const device ushort4*)scales)[i];
+const ushort4 bv = ((const device ushort4*)biases)[i];
+((device uint4*)sb)[i] = uint4(
+    as_type<uint>(ushort2(sv[0], bv[0])), as_type<uint>(ushort2(sv[1], bv[1])),
+    as_type<uint>(ushort2(sv[2], bv[2])), as_type<uint>(ushort2(sv[3], bv[3])));
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let downLaneSBHeader: String = {
+        let loadFn = tailVecEnabled ? "tail_load_vector" : "dedup_qmv_load_vector"
+        return Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader + """
+
+template <typename T>
+inline float tail_sb4_dot(const thread uint2& w, uint sb, const thread float* xv, float sum) {
+  const ushort2 p = as_type<ushort2>(sb);
+#if QWEN4_MAGIC_DECODE
+  return tail_qdot4(w, xv, float(as_type<T>(p.x)), float(as_type<T>(p.y)), sum);
+#else
+  return dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&w, xv, float(as_type<T>(p.x)), float(as_type<T>(p.y)), sum);
+#endif
+}
+template <typename T, int R, int COMPACT>
+inline T tail_down_lane_sb4(const device T* x, const device uint* w, const device uint* sb_r, uint first, uint lane) {
+  float xv[16]; float sum = 0.0f; uint2 words[R]; uint sb[R];
+  if (COMPACT != 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) {
+    words[r] = uint2(*(const device packed_uint2*)(w + (first + r) * 64u + lane * 2u));
+    sb[r] = sb_r[(first + r) * 8u + (lane >> 2)];
+  }
+  if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
+  float acc[R] = {};
+  if (COMPACT != 0) {
+    #pragma clang loop unroll(disable)
+    for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
+  } else {
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
+  }
+  return T(qwen4_lane_sum<R>(acc, lane));
+}
+
+"""
+    }()
+
+    private static func sbTailSource(_ src: String) -> String? {
+        let old = "tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);"
+        guard src.components(separatedBy: old).count == 2 else { return nil }
+        return src.replacingOccurrences(of: old, with: "tail_down_lane_sb4<T, R, COMPACT>(xr + slot * 512, w_r, sb_r, first, lane);")
+    }
+
+    private static let sbParallel: MLXFast.MLXFastKernel? = sbTailSource(parallelLaneSource).map {
+        MLXFast.metalKernel(
+            name: "qwen4_tail_packed_parallel_sb", inputNames: sbNames, outputNames: ["y"],
+            source: $0, header: downLaneSBHeader, ensureRowContiguous: true)
+    }
+    private static let sbBalanced: MLXFast.MLXFastKernel? = sbTailSource(balancedLaneSource).map {
+        MLXFast.metalKernel(
+            name: "qwen4_tail_balanced_packed_parallel_sb", inputNames: sbNames, outputNames: ["y"],
+            source: $0, header: downLaneSBHeader, ensureRowContiguous: true)
+    }
+    private static let sbSingleTgpDedupKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_tgp_dedup_sb", inputNames: sbNames, outputNames: ["y"],
+        source: singleTgpDedupSource.replacingOccurrences(
+            of: "sc[r] = float(s_r[g]); bs[r] = float(b_r[g]);",
+            with: "const ushort2 pair = as_type<ushort2>(sb_r[g]); sc[r] = float(as_type<T>(pair.x)); bs[r] = float(as_type<T>(pair.y));"),
+        header: tgpDedupHeader, ensureRowContiguous: true)
+
+    private static func makeSBPlan(_ method: Method, rows: Int) -> Plan? {
+        let launch: Launch
+        switch method {
+        case .balanced4:
+            guard let k = sbBalanced else { return nil }
+            launch = k.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("COMPACT", 1)],
+                grid: (32, 10 * rows, 512), threadGroup: (32, 10, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .parallel, .parallelR2:
+            guard let k = sbParallel else { return nil }
+            let r = method == .parallelR2 ? 2 : 4
+            launch = k.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", r), ("COMPACT", r == 4 ? 1 : 0)],
+                grid: (32, 9 * rows, 2048 / r), threadGroup: (32, 9, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        case .tgpDedupU8R2, .tgpDedupU4R2, .tgpDedupU8R1:
+            let s = method == .tgpDedupU4R2 ? 4 : 8, r = method == .tgpDedupU8R1 ? 1 : 2
+            launch = sbSingleTgpDedupKernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("W", rows), ("S", s), ("R", r)],
+                grid: (32, s, 2048 / r), threadGroup: (32, s, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        default:
+            return nil
+        }
+        return Plan(method: method, compact: nil, launch: launch, stream: .default, interleavedSB: true)
     }
 
     private static func makePackedPlan(_ method: Method, rows: Int) -> Plan? {
@@ -530,6 +913,15 @@ struct Qwen4ExpExpertTail {
                 grid: (32, 2 * (1 + 8 * rows), 2048 / (2 * r)), threadGroup: (32, 2, 1),
                 outputShapes: [[rows, 2048], [rows, 8, 2048]],
                 outputDTypes: [.bfloat16, .bfloat16])
+        case .tgpDedupU8R2, .tgpDedupU4R2, .tgpDedupU8R1:
+            let s = method == .tgpDedupU4R2 ? 4 : 8
+            let r = method == .tgpDedupU8R1 ? 1 : 2
+            launch = singleTgpDedupKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("S", s), ("R", r),
+                ],
+                grid: (32, s, 2048 / r), threadGroup: (32, s, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
         }
         return Plan(method: method, compact: compact, launch: launch, stream: .default)
     }
@@ -989,4 +1381,165 @@ struct Qwen4ExpExpertTail {
           if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;
         }
         """
+
+    private static let tgpDedupHeader: String =
+        Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n"
+        + Qwen4ExpMagicDecode.define + """
+static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "align");
+inline void tail_unpack4_half(uint2 packed, thread half4* hw) {
+  const ushort4 ws = as_type<ushort4>(packed);
+  _Pragma("clang loop unroll(full)")
+  for (int j = 0; j < 4; ++j) {
+#if QWEN4_MAGIC_DECODE
+    hw[j] = half4(half(qwen4_magic_u(uint(ws[j]) & 0xfu)), half(qwen4_magic_u(uint(ws[j]) & 0xf0u)),
+                  half(qwen4_magic_u(uint(ws[j]) & 0xf00u)), half(qwen4_magic_u(uint(ws[j]) & 0xf000u)));
+#else
+    hw[j] = half4(half(uint(ws[j]) & 0xfu), half(uint(ws[j]) & 0xf0u),
+                  half(uint(ws[j]) & 0xf00u), half(uint(ws[j]) & 0xf000u));
+#endif
+  }
+}
+template <typename T, int R>
+inline T tail_routed4_dot_half(
+    const device T* xp, const thread half4 (*hw)[4], const thread float* sc, const thread float* bs, uint lane) {
+  const device packed_ushort4* xa = (const device packed_ushort4*)xp;
+  float sum = 0.0f, ag[R] = {};
+  _Pragma("clang loop unroll(disable)")
+  for (int j = 0; j < 4; ++j) {
+    const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+    sum += float(((vx[0] + vx[1]) + vx[2]) + vx[3]);
+    const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) {
+      const half4 w = hw[r][j];
+      ag[r] += (x0 * float(w[0]) + x1 * float(w[1]) + x2 * float(w[2]) + x3 * float(w[3]));
+    }
+  }
+  float acc[R] = {};
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < R; ++r) acc[r] += sc[r] * ag[r] + sum * bs[r];
+  return T(qwen4_lane_sum<R>(acc, lane));
+}
+template <typename T, int R>
+inline void tail_shared8_blk(
+    const device T* xp, const thread half4* lo, const thread half4* hi,
+    const thread T* sc, const thread T* bs, thread float* acc) {
+  const device packed_ushort4* xa = (const device packed_ushort4*)xp;
+  const float4 v0 = float4(as_type<vec<T, 4>>(ushort4(xa[0]))), v1 = float4(as_type<vec<T, 4>>(ushort4(xa[1])));
+  float sum = 0.0f;
+  sum += v0[0]; sum += v0[1]; sum += v0[2]; sum += v0[3];
+  sum += v1[0]; sum += v1[1]; sum += v1[2]; sum += v1[3];
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < R; ++r) {
+    float d = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) d += v0[i] * float(lo[r][i]);
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) d += v1[i] * float(hi[r][i]);
+    acc[r] += float(sc[r]) * d + sum * float(bs[r]);
+  }
+}
+template <typename T, int R, int W>
+inline void tail_shared8_unpack_once(
+    const device T* xs, const device uint* w_s, const device T* s_s, const device T* b_s,
+    uint row0, uint lane, threadgroup T* shared_val) {
+  half4 lo0[R], hi0[R], lo1[R], hi1[R];
+  T s0[R], b0[R], s1[R], b1[R];
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < R; ++r) {
+    const uint row = row0 + uint(r), p0 = row * 128u + lane * 2u, g0 = row * 4u + (lane >> 4);
+    const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0)), pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+    lo0[r] = half4(as_type<uchar4>(pw0.x)); hi0[r] = half4(as_type<uchar4>(pw0.y));
+    lo1[r] = half4(as_type<uchar4>(pw1.x)); hi1[r] = half4(as_type<uchar4>(pw1.y));
+    s0[r] = s_s[g0]; b0[r] = b_s[g0]; s1[r] = s_s[g0 + 2u]; b1[r] = b_s[g0 + 2u];
+  }
+  #pragma clang loop unroll(disable)
+  for (int t = 0; t < W; ++t) {
+    float acc[R] = {};
+    const device T* xt = xs + uint(t) * 512u + lane * 8u;
+    tail_shared8_blk<T, R>(xt, lo0, hi0, s0, b0, acc);
+    tail_shared8_blk<T, R>(xt + 256u, lo1, hi1, s1, b1, acc);
+    const T sval = T(qwen4_lane_sum<R>(acc, lane));
+    if (lane < uint(R)) shared_val[uint(t) * uint(R) + lane] = sval;
+  }
+}
+
+"""
+
+    private static func tgpDedupSource(
+        preamble: String, w: String, uLoad: String, slotPop: String, store: String
+    ) -> String {
+        """
+const uint n = threadgroup_position_in_grid.z * uint(R);
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+threadgroup T slot_val[\(w) * 8 * R], shared_val[\(w) * R];
+\(preamble)
+uint base = 0u, phase = 0u;
+#pragma clang loop unroll(disable)
+while (base < total_items) {
+  const uint item = base + ((phase & 1u) == 0u ? sg : (uint(S) - 1u - sg));
+  base += uint(S); phase += 1u;
+  if (item >= total_items) break;
+  if (item == 0u) {
+    tail_shared8_unpack_once<T, R, \(w)>(xs, w_s, s_s, b_s, n, lane, shared_val);
+  } else {
+    const uint u = item - 1u;
+    \(uLoad)
+    const uint first = eid * N + n;
+    float sc[R], bs[R]; half4 hw[R][4];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) {
+      const uint p = (first + uint(r)) * 64u + lane * 2u, g = (first + uint(r)) * 8u + (lane >> 2);
+      tail_unpack4_half(uint2(*(const device packed_uint2*)(w_r + p)), hw[r]);
+      sc[r] = float(s_r[g]); bs[r] = float(b_r[g]);
+    }
+    while (rem != 0u) {
+      \(slotPop)
+      const T val = tail_routed4_dot_half<T, R>(xr + slot * 512u + lane * 16u, hw, sc, bs, lane);
+      if (lane < uint(R)) slot_val[slot * uint(R) + lane] = T(float(val) * float(scores[slot]));
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && lane < uint(\(w) * R)) {
+  const uint t = lane / uint(R), r = lane % uint(R);
+  T acc = T(0.0f);
+  _Pragma("clang loop unroll(full)")
+  for (uint k = 0u; k < 8u; ++k) acc = T(float(acc) + float(slot_val[(t * 8u + k) * uint(R) + r]));
+  const T weighted = DedupSharedSigmoid()(gate[t]) * shared_val[t * uint(R) + r];
+  \(store) = acc + weighted;
+}
+"""
+    }
+
+    private static let singleTgpDedupSource: String = tgpDedupSource(
+        preamble: """
+constexpr uint TOTAL = uint(W) * 8u;
+static_assert(TOTAL <= 32u, "one SG compacts W*8 slots");
+threadgroup uint u_exp[32], u_mask[32], u_cnt[1];
+if (sg == 0u) {
+  const uint e = lane < TOTAL ? idx[lane] : 0xFFFFFFFFu;
+  uint mask = 0u; bool first = lane < TOTAL;
+  _Pragma("clang loop unroll(full)")
+  for (ushort j = 0; j < TOTAL; ++j) {
+    const bool match = simd_shuffle(e, j) == e;
+    first = first && !(match && uint(j) < lane);
+    mask |= match ? (1u << uint(j)) : 0u;
+  }
+  const uint o = simd_prefix_exclusive_sum(uint(first));
+  if (first) { u_exp[o] = e; u_mask[o] = mask; }
+  if (lane == 31u) u_cnt[0] = o + uint(first);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const uint total_items = u_cnt[0] + 1u;
+""",
+        w: "W", uLoad: "const uint eid = u_exp[u]; uint rem = u_mask[u];",
+        slotPop: "const uint slot = ctz(rem); rem &= rem - 1u;",
+        store: "y[t * N + n + r]")
+
+    private static let singleTgpDedupKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_tgp_dedup",
+        inputNames: names + ["scores", "gate"], outputNames: ["y"],
+        source: singleTgpDedupSource,
+        header: tgpDedupHeader, ensureRowContiguous: true)
 }

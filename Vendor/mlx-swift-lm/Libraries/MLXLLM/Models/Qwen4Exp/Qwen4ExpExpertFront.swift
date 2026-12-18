@@ -19,6 +19,8 @@ struct Qwen4ExpExpertFront {
         case foldedLanesPrepX = "folded-lanes-prep-x"
         /// The one-group front over the packed routed scales and biases.
         case foldedLanesPacked = "folded-lanes-packed"
+        /// Single-window (W = 2..4) heavy-first route + pure-register 0 B-TGP dedup front.
+        case singleDedup = "single-dedup"
     }
 
     let gate: Packed
@@ -102,6 +104,9 @@ struct Qwen4ExpExpertFront {
         case .foldedLanesPacked:
             guard eligible(input) else { return nil }
             return laneProducts(input, routeOnce: false, packedScales: true)
+        case .singleDedup:
+            guard eligible(input) else { return nil }
+            return singleDedupProducts(input)
         case .deduplicated:
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
@@ -139,7 +144,7 @@ struct Qwen4ExpExpertFront {
         let lanes = (2 ... 4).filter {
             switch choices.methods[$0] {
             case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX,
-                .foldedLanesPacked: true
+                .foldedLanesPacked, .singleDedup: true
             default: false
             }
         }
@@ -342,6 +347,18 @@ struct Qwen4ExpExpertFront {
         {
             return packed
         }
+        // Single-window (W = 2..4) pure-register 0 B-TGP deduplicated MoE front:
+        // bit-checked on all probes (real, tie, overlap, all-same, all-distinct,
+        // 3 scales, contraction) and load-raced on realistic ~30% overlap routes.
+        if singleDedupMode.enabled, Qwen4ExpSmallRows.frontShape(rows: rows) == nil,
+            Qwen4ExpLaneSums.on("front")
+        {
+            let dedupChoice: Method? =
+                (try? withError { _ in
+                    try selectSingleDedup(probes, rows: rows, incumbent: dense)
+                }) ?? nil
+            if let dedupChoice { return dedupChoice }
+        }
         return dense
     }
 
@@ -490,6 +507,141 @@ struct Qwen4ExpExpertFront {
         FileHandle.standardError.write(
             Data("[qwen4-expert-front] rows=\(rows) packed scales checked\n".utf8))
         return .foldedLanesPacked
+    }
+
+    /// Realistic overlapping routes for single-window `W = 2, 3, 4` covering every
+    /// multiplicity bucket `1 ... W`: `13/16` unique (`W=2`), `17/24` (`W=3`), `22/32` (`W=4`).
+    private static func singleOverlapLogits(rows: Int, layerOffset: Int) -> MLXArray {
+        var scores = [Float](repeating: 0, count: rows * 256)
+        func set(_ tok: Int, _ slot: Int, _ idx: Int) {
+            let eid = (idx * 37 + layerOffset * 7) & 255
+            scores[tok * 256 + eid] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
+        }
+        if rows == 2 {
+            for s in 0 ..< 3 { set(0, s, s); set(1, s, s) }
+            var next = 3
+            for s in 3 ..< 8 {
+                for t in 0 ..< 2 { set(t, s, next); next += 1 }
+            }
+        } else if rows == 3 {
+            for s in 0 ..< 2 {
+                for t in 0 ..< 3 { set(t, s, s) }
+            }
+            set(0, 2, 2); set(1, 2, 2)
+            set(2, 2, 3); set(0, 3, 3)
+            set(1, 3, 4); set(2, 3, 4)
+            var next = 5
+            for s in 4 ..< 8 {
+                for t in 0 ..< 3 { set(t, s, next); next += 1 }
+            }
+        } else {
+            for t in 0 ..< 4 { set(t, 0, 0) }
+            for t in 0 ..< 3 { set(t, 1, 1) }
+            set(3, 1, 2); set(0, 2, 2); set(1, 2, 2)
+            set(2, 2, 3); set(3, 2, 3)
+            set(0, 3, 4); set(1, 3, 4)
+            set(2, 3, 5); set(3, 3, 5)
+            var next = 6
+            for s in 4 ..< 8 {
+                for t in 0 ..< 4 { set(t, s, next); next += 1 }
+            }
+        }
+        return MLXArray(scores).reshaped(1, rows, 256).asType(.bfloat16)
+    }
+
+    /// 0-ULP bit-check and load-race `.singleDedup` against `incumbent` on
+    /// realistic overlapping routes for width `rows` (`2, 3, 4`).
+    private static func selectSingleDedup(
+        _ original: [Probe], rows: Int, incumbent: Method
+    ) throws -> Method? {
+        guard original.count >= 4 else { return nil }
+        var checkProbes = [(bankIdx: Int, probe: Probe)]()
+        for (i, p) in original.enumerated() {
+            checkProbes.append((i < 3 ? i : 0, p))
+        }
+        checkProbes.append((0, try overlapProbe(original[0], rows: rows)))
+        // All-same (8 unique, cnt=W) and all-distinct (W*8 unique, cnt=1).
+        for allSame in [true, false] {
+            var vals = [Float](repeating: 0, count: rows * 256)
+            for t in 0 ..< rows {
+                for k in 0 ..< 8 {
+                    let eid = allSame ? ((k * 31 + 5) & 255) : ((t * 8 + k) * 7 + 3) & 255
+                    vals[t * 256 + eid] = 8.0 - Float(k) * 0.5 + Float(t) * 0.01
+                }
+            }
+            let logits = MLXArray(vals).reshaped(1, rows, 256).asType(.bfloat16)
+            let p = original[0].problem.withLogits(logits)
+            let ref = p.outputs(.folded, original[0].x)
+            guard ref.count == 5 else { return nil }
+            try checkedEval(ref)
+            checkProbes.append((0, (p, original[0].x, ref)))
+        }
+        // Realistic ~30% overlap on all 3 layers + 3 input scales on layer 0.
+        var raceProbes = [Probe]()
+        for i in 0 ..< 3 {
+            let logits = singleOverlapLogits(rows: rows, layerOffset: i)
+            let p = original[i].problem.withLogits(logits)
+            let ref = p.outputs(.folded, original[i].x)
+            guard ref.count == 5 else { return nil }
+            try checkedEval(ref)
+            let probe: Probe = (p, original[i].x, ref)
+            raceProbes.append(probe)
+            checkProbes.append((i, probe))
+        }
+        for (sIdx, scale) in [Float(0.5), 4.0, 0.01].enumerated() {
+            let key = MLXRandom.key(UInt64(0x5344_4600 + 8 * rows + sIdx))
+            let sx = (MLXRandom.normal([1, rows, 2048], key: key) * scale).asType(.bfloat16)
+            let p = raceProbes[0].problem
+            let ref = p.outputs(.folded, sx)
+            guard ref.count == 5 else { return nil }
+            try checkedEval(ref)
+            checkProbes.append((0, (p, sx, ref)))
+        }
+
+        // Verify 0-ULP bit-exactness across all probes (compiled replay x2) + contraction.
+        var candRunners = [Run]()
+        var incRunners = [Run]()
+        for i in 0 ..< 3 {
+            candRunners.append(original[i].problem.runner(.singleDedup))
+            incRunners.append(original[i].problem.runner(incumbent))
+        }
+        for entry in checkProbes {
+            let p = entry.probe
+            for _ in 0 ..< 2 {
+                let got = candRunners[entry.bankIdx]([p.x, p.problem.logits])
+                guard try matches(p.reference, got) else {
+                    FileHandle.standardError.write(
+                        Data("[qwen4-single-dedup-front] rows=\(rows): MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+                    return nil
+                }
+            }
+        }
+        guard try lanesContractionMatches(rows: rows, routeOnce: false, singleDedup: true) else {
+            FileHandle.standardError.write(
+                Data("[qwen4-single-dedup-front] rows=\(rows): contraction MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+            return nil
+        }
+        if singleDedupMode.force {
+            FileHandle.standardError.write(
+                Data("[qwen4-single-dedup-front] rows=\(rows): bit-exact, forced\n".utf8))
+            return .singleDedup
+        }
+        // Warm incumbent runners on the 3 race probes before timing.
+        for i in 0 ..< 3 {
+            let p = raceProbes[i]
+            let out = incRunners[i]([p.x, p.problem.logits])
+            guard try matches(p.reference, out) else { return nil }
+        }
+        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+            "expert front single-dedup vs \(incumbent.rawValue) rows=\(rows)", outputs: 5,
+            timeGraphConstruction: false, trials: 16, cutoff: 0.99
+        ) { useCandidate, i in
+            let p = raceProbes[i]
+            return (useCandidate ? candRunners[i] : incRunners[i])([p.x, p.problem.logits])
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-single-dedup-front] rows=\(rows): bit-exact, \(faster ? "selected" : "kept \(incumbent.rawValue)")\n".utf8))
+        return faster ? .singleDedup : nil
     }
 
     // Evaluate the bit differences together. A failed MLX operation can

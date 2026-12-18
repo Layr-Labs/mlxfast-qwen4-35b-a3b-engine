@@ -33,10 +33,21 @@ enum Qwen4ExpLayerSubmission {
         return value
     }
 
-    /// Group up to three layers only when the GPU is still behind. An explicit
-    /// layer stride (including 1) or `DARKBLOOM_QWEN4_VERIFY_COALESCE=0`
-    /// keeps the fixed cadence.
+    /// Group up to `coalesceMax` layers (default 4, aligning on Qwen4's
+    /// 4-layer 3-GDN + 1-QSA block boundary) only when the GPU is still
+    /// behind. An explicit layer stride (including 1) or
+    /// `DARKBLOOM_QWEN4_VERIFY_COALESCE=0` keeps the fixed cadence;
+    /// `DARKBLOOM_QWEN4_VERIFY_COALESCE_MAX=<n>` overrides the group cap.
     static let coalesceFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE"
+    static let coalesceMaxFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE_MAX"
+    static let defaultCoalesceMax = 4
+
+    static func coalesceMax(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
+        guard let raw = environment[coalesceMaxFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), value >= 1
+        else { return defaultCoalesceMax }
+        return min(value, 12)
+    }
 
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
@@ -50,16 +61,23 @@ enum Qwen4ExpLayerSubmission {
         guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
             (1 ... 6).contains(sequenceWidth), !hasEmbeddings, !hasPositions, !caches.isEmpty
         else { return nil }
-        let native = caches.compactMap { $0 as? PagedLayerCache }
-        guard native.count == caches.count,
-            native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
-        else { return nil }
+        var native: [PagedLayerCache] = []
+        native.reserveCapacity(caches.count)
+        for cache in caches {
+            guard let paged = cache as? PagedLayerCache,
+                paged.rows.count == batchSize, !paged.qwen4HasWriteFault
+            else { return nil }
+            native.append(paged)
+        }
+        let noDeferredFill = CBv2DeferredHostFill.current == nil
         let coalesce = verifyLayers > 4 && batchSize == 1 && (2 ... 4).contains(sequenceWidth)
             && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
-            && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
+            && noDeferredFill && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
-            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0)
+            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0,
+            coalesceMax: coalesce ? coalesceMax(environment: environment) : defaultCoalesceMax,
+            noDeferredHostFill: noDeferredFill)
     }
 
     final class Plan {
@@ -71,20 +89,25 @@ enum Qwen4ExpLayerSubmission {
 
         private var failed = false
         private var verifyLayersLeft: Int
+        private let coalesceMax: Int
+        private let noDeferredHostFill: Bool
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
         private let sharedFaultCache: PagedLayerCache?
 
         init(
             batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1,
-            verifyLayers: Int = 0
+            verifyLayers: Int = 0, coalesceMax: Int = Qwen4ExpLayerSubmission.defaultCoalesceMax,
+            noDeferredHostFill: Bool = false
         ) {
             self.batchSize = batchSize
             self.sequenceWidth = sequenceWidth
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
+            self.coalesceMax = max(1, coalesceMax)
+            self.noDeferredHostFill = noDeferredHostFill
             // Pool identity is fixed. Each pool shares a single write-fault latch.
-            if verifyLayers > 0, let first = caches.first,
+            if let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
             {
                 sharedFaultCache = first
@@ -112,7 +135,7 @@ enum Qwen4ExpLayerSubmission {
                 // the oldest of four submitted branches is unfinished, three
                 // newer submissions are queued behind it. Check once per
                 // boundary, never wait. A ready branch or probe error submits.
-                if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
+                if verifyLayersLeft > 0, layersSinceSubmit < coalesceMax, let oldest = recent.0 {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
@@ -121,11 +144,13 @@ enum Qwen4ExpLayerSubmission {
             guard hidden.ndim == 3, hidden.dim(0) == batchSize,
                 hidden.dim(1) == sequenceWidth, healthy
             else { return false }
-            // Chained decode can reference unfilled host-backed PLE inputs.
-            // Drain registered fills, but leave the engine's scope OPEN so
-            // later layers can register more. Never submit a stale placeholder.
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            guard healthy else { return false }
+            if !noDeferredHostFill {
+                // Chained decode can reference unfilled host-backed PLE inputs.
+                // Drain registered fills, but leave the engine's scope OPEN so
+                // later layers can register more. Never submit a stale placeholder.
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                guard healthy else { return false }
+            }
             do {
                 try withError { error in
                     if let paired, paired.ndim == 3, paired.shape3 == hidden.shape3,
