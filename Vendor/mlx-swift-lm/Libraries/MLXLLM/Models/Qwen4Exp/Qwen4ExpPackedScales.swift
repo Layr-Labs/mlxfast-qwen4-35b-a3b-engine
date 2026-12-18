@@ -400,3 +400,145 @@ enum Qwen4ExpPackedScales {
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
+
+/// 20B `(scale, bias)` (`-37.5%` DRAM). `DARKBLOOM_QWEN4_MOE_SB20` / `DARKBLOOM_QWEN4_MOE_FRONT_SB20=0|race|force`.
+enum Qwen4ExpSB20Interleaved {
+    typealias Packed = Qwen4ExpMoEDecodeFolds.Packed
+    static func envMode(_ key: String) -> (enabled: Bool, force: String?) {
+        let r = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(r) { return (false, nil) }
+        if ["", "1", "true", "on", "yes", "race"].contains(r) { return (true, nil) }
+        return (true, r)
+    }
+    static let mode = envMode("DARKBLOOM_QWEN4_MOE_SB20")
+    static let frontMode = envMode("DARKBLOOM_QWEN4_MOE_FRONT_SB20")
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var banks = [ObjectIdentifier: (w: MLXArray, s: MLXArray, b: MLXArray, pkts: MLXArray, meta: MLXArray, gateUp: Bool)]()
+    static func bank(forWeight w: MLXArray, scales s: MLXArray, biases b: MLXArray) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard let h = lock.withLock({ banks[ObjectIdentifier(w)] }), h.w === w, h.s === s, h.b === b else { return nil }
+        return (h.pkts, h.meta)
+    }
+    static func bank(for b: Packed) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard mode.enabled else { return nil }
+        return bank(forWeight: b.weight, scales: b.scales, biases: b.biases)
+    }
+    static func gateUpBank(for b: Packed) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard frontMode.enabled else { return nil }
+        return bank(forWeight: b.weight, scales: b.scales, biases: b.biases)
+    }
+    static func releaseAll() { lock.withLock { banks = banks.filter { $0.value.gateUp } } }
+    static func releaseGateUpIfUnused(_ keep: Bool) { if !keep { lock.withLock { banks = banks.filter { !$0.value.gateUp } } } }
+
+    static let decodeHeader = """
+inline uint2 sb20i_bits(uint p, uint nb, uint lut, const device uint* m) {
+  const uint lh = simd_shuffle(lut, ushort(((p >> 15u) << 4u) | (nb & 15u)));
+  if (nb == 15u) { const uint r = m[32u + p]; return uint2(r >> 16u, r & 0xFFFFu); }
+  const uint sg = (p >> 14u) & 1u;
+  return uint2((sg << 15u) | (lh & 0xFFFFu) | (p & 0x7Fu), ((sg ^ 1u) << 15u) | (lh >> 16u) | ((p >> 7u) & 0x7Fu));
+}
+inline float2 sb20i_row(uint pw0, uint r, uint g, uint lut, const device uint* m) {
+  const uint pw = simd_shuffle(pw0, ushort(r * 5u + (g >> 1))), nw = simd_shuffle(pw0, ushort(r * 5u + 4u));
+  const uint2 v = sb20i_bits((g & 1u) ? (pw >> 16u) : (pw & 0xFFFFu), (nw >> (4u * g)) & 15u, lut, m);
+  return float2(as_type<float>(v.x << 16u), as_type<float>(v.y << 16u));
+}
+inline ushort2 sb20i_load_u2(const device uint* pkts, const device uint* m, size_t pkt, uint g, uint lut) {
+  const size_t base = pkt * 5u;
+  const uint pw = pkts[base + (g >> 1)], nw = pkts[base + 4u];
+  return ushort2(sb20i_bits((g & 1u) ? (pw >> 16u) : (pw & 0xFFFFu), (nw >> (4u * g)) & 15u, lut, m));
+}
+inline float2 sb20i_load_f(const device uint* pkts, const device uint* m, size_t pkt, uint g, uint lut) {
+  const ushort2 u = sb20i_load_u2(pkts, m, pkt, g, lut);
+  return float2(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u));
+}
+
+"""
+    private static let packHeader = "using namespace metal;\n" + decodeHeader + """
+inline bool sb20i_find(uint sv, uint cv, const threadgroup uint* tl, thread uint& p, thread uint& nb) {
+  if (((sv ^ cv) & 0x8000u) == 0u) return false;
+  const uint t = ((cv & 0x7F80u) << 16u) | (sv & 0x7F80u);
+  for (uint s = 0u; s < 31u; ++s) if ((s & 15u) != 15u && tl[s] == t) {
+    p = ((s >> 4u) << 15u) | (((sv >> 15u) & 1u) << 14u) | ((cv & 0x7Fu) << 7u) | (sv & 0x7Fu); nb = s & 15u; return true;
+  }
+  return false;
+}
+
+"""
+    private static let tlPre = "threadgroup uint tl[32]; const uint lid = thread_position_in_threadgroup.x, w = thread_position_in_grid.x;\nif (lid < 32u) tl[lid] = lut[lid]; threadgroup_barrier(mem_flags::mem_threadgroup);\nconst size_t b = size_t(w) * 8u;\n"
+    private static let flagK = MLXFast.metalKernel(name: "qwen4_sb20i_flag", inputNames: ["s", "c", "lut"], outputNames: ["cnt"], source: tlPre + """
+uint e = 0u;
+for (uint j = 0u; j < 8u; ++j) { uint p = 0u, nb = 0u; if (!sb20i_find(uint(s[b + j]), uint(c[b + j]), tl, p, nb)) ++e; }
+cnt[w] = int(e);
+""", header: packHeader, ensureRowContiguous: true)
+    private static let packK = MLXFast.metalKernel(name: "qwen4_sb20i_pack", inputNames: ["s", "c", "lut", "eb"], outputNames: ["pkts", "meta", "bad"], source: tlPre + """
+const uint ln = thread_index_in_simdgroup; if (w < 32u) meta[w] = tl[w];
+uint ep = eb[w], pa[8], nw = 0u;
+for (uint j = 0u; j < 8u; ++j) {
+  const uint sv = uint(s[b + j]), cv = uint(c[b + j]); uint p = 0u, nb = 0u;
+  if (!sb20i_find(sv, cv, tl, p, nb)) { meta[32u + ep] = (sv << 16u) | cv; p = ep++; nb = 15u; }
+  pa[j] = p; nw |= nb << (4u * j);
+}
+device uint* d = pkts + size_t(w) * 5u;
+for (uint k = 0u; k < 4u; ++k) d[k] = (pa[2u * k] & 0xFFFFu) | (pa[2u * k + 1u] << 16u);
+d[4] = nw;
+const uint lutv = tl[ln], nw2 = d[4]; uint be = 0u;
+for (uint j = 0u; j < 8u; ++j) {
+  const uint pw = d[j >> 1];
+  const uint2 v = sb20i_bits((j & 1u) ? (pw >> 16u) : (pw & 0xFFFFu), (nw2 >> (4u * j)) & 15u, lutv, meta);
+  be += uint(any(v != uint2(s[b + j], c[b + j])));
+}
+const uint bs = simd_sum(be); if (ln == 0u) bad[w >> 5u] = bs;
+""", header: packHeader, ensureRowContiguous: true)
+
+    static func packArrays(scales: MLXArray, biases: MLXArray) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard Device.defaultDevice().deviceType == .gpu, scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+            biases.shape == scales.shape, scales.size > 0, scales.size % 2048 == 0 else { return nil }
+        let nP = scales.size / 8, g = (nP, 1, 1), tg = (256, 1, 1), st = max(1, scales.size / 65536)
+        let s = scales.view(dtype: .uint16).reshaped(-1), c = biases.view(dtype: .uint16).reshaped(-1)
+        let sS = s[.stride(by: st)], sC = c[.stride(by: st)]
+        guard (try? checkedEval([sS, sC])) != nil else { return nil }
+        let ss = sS.asArray(UInt16.self), cs = sC.asArray(UInt16.self); var h = [UInt32: Int](), lh = [UInt32](repeating: 0xFFFF_FFFF, count: 32)
+        for i in 0 ..< ss.count { let sv = UInt32(ss[i]), cv = UInt32(cs[i]); if ((sv ^ cv) & 0x8000) != 0 { h[((cv & 0x7F80) << 16) | (sv & 0x7F80), default: 0] += 1 } }
+        for sl in 0 ..< 31 where (sl & 15) != 15 && !h.isEmpty { var bk: UInt32 = 0, bv = -1; for (k, v) in h where v > bv || (v == bv && k < bk) { bk = k; bv = v }; lh[sl] = bk; h.removeValue(forKey: bk) }
+        let lut = MLXArray(lh)
+        guard let cnt = flagK([s, c, lut], grid: g, threadGroup: tg, outputShapes: [[nP]], outputDTypes: [.int32]).first else { return nil }
+        let tot = cnt.sum(), eb = cumsum(cnt, axis: 0, inclusive: false).asType(.uint32); guard (try? checkedEval([tot, eb])) != nil else { return nil }
+        let nE = tot.item(Int.self); guard nE >= 0, nE <= 65536 else { return nil }
+        let pk = packK([s, c, lut, eb], grid: g, threadGroup: tg, outputShapes: [[nP, 5], [32 + max(1, nE)], [nP / 32]], outputDTypes: [.uint32, .uint32, .uint32], initValue: 0)
+        guard pk.count == 3 else { return nil }
+        let bs = pk[2].sum(); guard (try? checkedEval([pk[0], pk[1], bs])) != nil, bs.item(Int.self) == 0 else { return nil }
+        return (pk[0], pk[1])
+    }
+
+    @discardableResult
+    static func packBank(weight: MLXArray, scales: MLXArray, biases: MLXArray) -> Bool {
+        if bank(forWeight: weight, scales: scales, biases: biases) != nil { return true }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        guard let pk = packArrays(scales: scales, biases: biases) else { return false }
+        lock.withLock { banks[ObjectIdentifier(weight)] = (weight, scales, biases, pk.pkts, pk.meta, scales.dim(-1) == 32) }
+        return true
+    }
+
+    @discardableResult
+    static func packDown(_ blocks: [Qwen35SparseMoeBlock]) -> Bool {
+        guard mode.enabled else { return false }
+        let z = MLXArray.zeros([1, 8], dtype: .uint32)
+        for blk in blocks {
+            guard let b = blk.switchMLP.qwen4DecodeBanks(z)?.down, b.bits == 4, b.groupSize == 64,
+                b.scales.shape == [256, 2048, 8], packBank(weight: b.weight, scales: b.scales, biases: b.biases) else { return false }
+        }
+        return true
+    }
+
+    @discardableResult
+    static func packGateUp(_ blocks: [Qwen35SparseMoeBlock]) -> Bool {
+        guard frontMode.enabled else { return false }
+        let z = MLXArray.zeros([1, 8], dtype: .uint32)
+        for blk in blocks {
+            guard let b = blk.switchMLP.qwen4DecodeBanks(z)?.gateUp, b.bits == 4, b.groupSize == 64,
+                b.scales.shape == [256, 1024, 32], packBank(weight: b.weight, scales: b.scales, biases: b.biases) else { return false }
+        }
+        return true
+    }
+    @discardableResult static func ensureAllDown(_ layers: [Qwen4ExpDecoderLayer]) -> Bool { var bs = [Qwen35SparseMoeBlock](); for l in layers { bs.append(l.mlp) }; return packDown(bs) }
+    @discardableResult static func ensureAllGateUp(_ layers: [Qwen4ExpDecoderLayer]) -> Bool { var bs = [Qwen35SparseMoeBlock](); for l in layers { bs.append(l.mlp) }; return packGateUp(bs) }
+}

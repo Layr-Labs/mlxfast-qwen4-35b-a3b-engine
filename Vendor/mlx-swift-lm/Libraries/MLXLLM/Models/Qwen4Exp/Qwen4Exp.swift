@@ -5680,6 +5680,17 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            // Share one SB20 bank across PrefillMoERegFast & PrefillMoEAhead (0 B dup RAM; 0 B if unselected).
+            if Qwen4ExpPrefillMoERegFast.sb20Active.up || Qwen4ExpPrefillMoEAhead.sb20Active.up {
+                _ = Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers)
+            }
+            if Qwen4ExpPrefillMoERegFast.sb20Active.down || Qwen4ExpPrefillMoEAhead.sb20Active.down {
+                _ = Qwen4ExpSB20Interleaved.ensureAllDown(model.layers)
+            }
+            Qwen4ExpPrefillMoERegFast.sb20BankProvider = {
+                Qwen4ExpSB20Interleaved.bank(forWeight: $0, scales: $1, biases: $2)
+            }
+            Qwen4ExpPrefillMoERegFast.releaseLocalSB20()
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
         }
