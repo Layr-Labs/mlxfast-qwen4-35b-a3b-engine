@@ -97,9 +97,18 @@ extension Qwen4ExpExpertFront {
     static let frontVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC")
 
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
-    /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
-    /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
-    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
+    /// opt-in only (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`). Disabled by default
+    /// because M5 Max `1334fecf`/`2f548115` vs `59c8f7dd`/`62775daa` showed
+    /// `+14..19 us/tok` Prompt 1 regression when `QR = 4` won the load race.
+    static let oneGroupR4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+
+    /// Vectorized reads-first `pair_rows_sums` for `folded-lanes-sums`.
+    /// Kill: `DARKBLOOM_QWEN4_FRONT_VEC_SUMS=0`.
+    static let frontVecSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC_SUMS")
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
@@ -307,10 +316,12 @@ extension Qwen4ExpExpertFront {
             outputNames: routeFirst ? ["y", "yl", "yr"] : ["y", "yl", "yr", "ids_out", "scores_out"],
             source: tall ? text4 : text,
             header: packed ? packedHeader : oneGroupKernelSpec.header, ensureRowContiguous: true)
-        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
-        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
-            template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
+            template: [
+                ("T", DType.bfloat16), ("BAND", pairBand),
+                ("PPT", Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)),
+                ("PPT2", Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)),
+            ],
             grid: (32, 8, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
                 ? [[1, 8, 512], [1, 8, 1], [64, 512]]
@@ -1214,6 +1225,39 @@ extension Qwen4ExpExpertFront {
           const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
           const int gi = out_row * WG + int(lane) / STEP;
           const device T* xp = x_row + int(lane) * VPT;
+          \(frontVecSumsEnabled ? """
+          if constexpr (PPT == 2 && BITS == 4) {
+            for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+              uint2 gw[RR], uw[RR];
+              T gs_r[RR], gb_r[RR], us_r[RR], ub_r[RR];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RR; ++r) {
+                const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+                gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+                uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+                gs_r[r] = sg_[q]; gb_r[r] = bg_[q];
+                us_r[r] = su_[q]; ub_r[r] = bu_[q];
+              }
+              const float sum = sums_row[kb * 32 + int(lane)];
+              float xv[16];
+              const device packed_ushort4* xa = (const device packed_ushort4*)(xp + k);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+                xv[4 * j] = vx[0];
+                xv[4 * j + 1] = vx[1] / 16.0f;
+                xv[4 * j + 2] = vx[2] / 256.0f;
+                xv[4 * j + 3] = vx[3] / 4096.0f;
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RR; ++r) {
+                gate[r] += pair_qdot4(gw[r], xv, float(gs_r[r]), float(gb_r[r]), sum);
+                up[r] += pair_qdot4(uw[r], xv, float(us_r[r]), float(ub_r[r]), sum);
+              }
+            }
+            return;
+          }
+          """ : "")
           for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
             float xv[VPT];
             const float sum = sums_row[kb * 32 + int(lane)];

@@ -137,6 +137,18 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// `realignLongEnabled` also for a realigned multi-token edit outside the
+    /// tight bounds (from settled `b136059d`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_WIDE=0/off`
+    /// keeps the tight bounds. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongWideEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_WIDE")
+    /// Require at least one previously accepted long-copy round in this request
+    /// (and no unrecovered realign-long miss) before granting speculative
+    /// `confirm = 0` pairing on a break, preventing non-copy prompts from
+    /// false-triggering speculative paired rollbacks on a prompt-only repeat.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_PRIOR=0/off` disables the guard.
+    nonisolated(unsafe) static var realignLongPriorEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_PRIOR")
     /// `realignLongEnabled` only when the realignment rests on at least two
     /// tokens: the token before the resume point is the one the target put at
     /// the break (a deletion or skip), or tokens since the break already follow
@@ -177,6 +189,7 @@ final class Qwen4ExpMTPContextCopy {
     }
     private var resume: Resume?
     private var lastResumeStart = Int.min / 2
+    private var confirmedLongCopyRounds = 0
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
     /// (needs `resumeEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR=0/off`:
@@ -315,7 +328,11 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
+        let priorOK = !Self.realignLongPriorEnabled || confirmedLongCopyRounds >= 1
+        if Self.realignLongEnabled, priorOK,
+            tight || Self.realignLongWideEnabled,
+            evidence || !Self.realignLongNeedsEvidence
+        {
             confirm = 0
         }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
@@ -369,6 +386,7 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        confirmedLongCopyRounds = 0
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -411,7 +429,7 @@ final class Qwen4ExpMTPContextCopy {
         guard Self.realignEnabled, let consult else { return base }
         let drafts = realignedProposal(limit: limit, consult: consult)
         if drafts.isEmpty { return base }
-        // A tight realignment (`realignLongEnabled`): a full window, as a long copy.
+        // A tight or wide realignment (`realignLongEnabled`): a full window, as a long copy.
         if Self.realignLongEnabled, Self.generalResumeEnabled, drafts.count >= limit,
             let r = resume, r.confirm == 0, r.start <= tokens.count
         {
@@ -677,6 +695,7 @@ final class Qwen4ExpMTPContextCopy {
         }
         if accepted > 0 {
             misses = 0
+            confirmedLongCopyRounds += 1
             return
         }
         misses += 1

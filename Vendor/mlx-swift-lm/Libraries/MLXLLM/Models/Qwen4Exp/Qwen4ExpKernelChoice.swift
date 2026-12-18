@@ -156,6 +156,21 @@ enum Qwen4ExpKernelChoice {
         // them by chance; their median time was above the separate launches'.
         "HC window pair rows=8": false,
         "HC upmix pair rows=8": false,
+        // Load-time choices of the plane head, prompt GDN XOR tiles, prompt MoE
+        // router, index query, prompt top-k and QSA pair qk 8-row (calibrated
+        // M5 Max pins; decode choices like pair dedup front and draft Q4 staged
+        // remain unpinned so M5 Max races them live without hurting P2/P3).
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "pfmoe router sg vs 64t rows=512": true,
+        "index query norm+rope 0-tg fast vs baseline": true,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        "qsa pair qk 8-row": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
