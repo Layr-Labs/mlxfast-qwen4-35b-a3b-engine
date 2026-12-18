@@ -267,7 +267,11 @@ enum Qwen4ExpGDNPrefill {
             depends(
                 input: inputs[0..., h..., 0...], dependencies: zCopy ? [recA.0, zA] : [recA.0]),
             B: 1, S: h)
-        guard let preB = prework(contiguous(a0.qkv[0..., (h - nKeep)..., 0...]), b0.qkv)
+        let convB =
+            Qwen4ExpGDNPrefillPrework.reuseConvEnabled
+            ? (preA.convState ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...]))
+            : contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
+        guard let preB = prework(convB, b0.qkv)
         else { return nil }
         let output: MLXArray
         let recB: (MLXArray, MLXArray)
@@ -419,6 +423,10 @@ enum Qwen4ExpGDNPrefillPrework {
             return s
         }
     }
+
+    /// Reuse `preA.convState` instead of slicing/copying `a0.qkv`.
+    /// Kill: `DARKBLOOM_QWEN4_GDN_REUSE_CONV=0`.
+    static let reuseConvEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_REUSE_CONV")
 
     /// `(q, k, v, convState?)` `[1, S, H, 128]` + optional `[1, 3, C]`.
     static func applyWithConvState(

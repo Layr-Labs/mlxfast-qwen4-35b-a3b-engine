@@ -224,7 +224,8 @@ enum Qwen4ExpGDNHalfOut {
             short dst_ld,
             short tgp_size,
             short group_size,
-            short bits>
+            short bits,
+            bool SWZ = false>
         struct QuantizedBlockLoaderStaged {
           MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
           MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
@@ -293,10 +294,20 @@ enum Qwen4ExpGDNHalfOut {
               dequantize<T, pack_factor, bits>(
                   b + i * bytes_per_pack, scale, bias, v + i * pack_factor);
             }
-            dst += bi * dst_ld + bj * pack_factor;
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < n_vals; i += 8) {
-              *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+            if constexpr (SWZ) {
+              const short base_col8 = (bj * pack_factor) >> 3;
+              dst += bi * dst_ld;
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < n_vals; i += 8) {
+                const short c8 = (base_col8 + (i >> 3)) ^ (bi & 7);
+                *(threadgroup vec<T, 8>*)(dst + (c8 << 3)) = *(thread vec<T, 8>*)(v + i);
+              }
+            } else {
+              dst += bi * dst_ld + bj * pack_factor;
+              STEEL_PRAGMA_UNROLL
+              for (short i = 0; i < n_vals; i += 8) {
+                *(threadgroup vec<T, 8>*)(dst + i) = *(thread vec<T, 8>*)(v + i);
+              }
             }
           }
         };
@@ -311,7 +322,8 @@ enum Qwen4ExpGDNHalfOut {
             int BM = 64,
             int BK = 64,
             int BN = 64,
-            int SM = 16>
+            int SM = 16,
+            bool SWZ = false>
         METAL_FUNC void qmm_t_nax_staged_impl(
             const device uint32_t* w,
             const device T* scales,
@@ -333,7 +345,7 @@ enum Qwen4ExpGDNHalfOut {
 
           constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
           constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-          constexpr int BK_padded = (BK + 16 / sizeof(T));
+          constexpr int BK_padded = SWZ ? BK : (BK + 16 / sizeof(T));
           constexpr int tile_size = BN * BK_padded;
 
           using loader_w_t = QuantizedBlockLoaderStaged<
@@ -343,7 +355,8 @@ enum Qwen4ExpGDNHalfOut {
               BK_padded,
               (BM / SM) * SIMD_SIZE,
               group_size,
-              bits>;
+              bits,
+              SWZ>;
           using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
 
           const int K_w = K * bytes_per_pack / pack_factor;
@@ -377,92 +390,158 @@ enum Qwen4ExpGDNHalfOut {
 
           NAXTile<float, TM, BN / 16> Dtile;
           Dtile.clear();
-          vec<T, 4> a_cur[BK / 16][TM][2];
-          vec<T, 4> a_next[BK / 16][TM][2];
 
-          loader_w.fetch(0);
-          loader_w.store(Ws);
-          if (rows > 0) {
-            STEEL_PRAGMA_UNROLL
-            for (short s = 0; s < BK / 16; s++) {
-              STEEL_PRAGMA_UNROLL
-              for (short m = 0; m < TM; m++) {
-                a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
-                a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
-              }
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if constexpr (SWZ) {
+            loader_w.fetch(0);
+            loader_w.store(Ws);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-          for (int k = 0, it = 0; k < k_end; k += BK, it++) {
-            const bool more = k + BK < k_end;
-            if (more) {
-              loader_w.fetch(k + BK);
-            }
-            if (rows > 0) {
-              const int kn = more ? k + BK : k;
-              STEEL_PRAGMA_UNROLL
-              for (short s = 0; s < BK / 16; s++) {
-                STEEL_PRAGMA_UNROLL
-                for (short m = 0; m < TM; m++) {
-                  a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
-                  a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
-                }
+            for (int k = 0, it = 0; k < k_end; k += BK, it++) {
+              const bool more = k + BK < k_end;
+              if (more) {
+                loader_w.fetch(k + BK);
               }
-              const threadgroup T* ws =
-                  Ws + (it & 1) * tile_size + sc.y * BK_padded + sc.x;
-              STEEL_PRAGMA_UNROLL
-              for (short s = 0; s < BK / 16; s++) {
-                STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < BN / 16; j += 2) {
-                  const threadgroup T* p0 = ws + (j * 16) * BK_padded + s * 16;
-                  const threadgroup T* p1 = p0 + 16 * BK_padded;
-                  frag_t b0;
-                  frag_t b1;
-                  STEEL_PRAGMA_UNROLL
-                  for (short h = 0; h < 2; h++) {
-                    const vec<T, 4> u0 =
-                        *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_padded);
-                    const vec<T, 4> u1 =
-                        *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_padded);
-                    STEEL_PRAGMA_UNROLL
-                    for (short c = 0; c < 4; c++) {
-                      b0[h * 4 + c] = u0[c];
-                      b1[h * 4 + c] = u1[c];
-                    }
-                  }
+              if (rows > 0) {
+                const threadgroup T* ws = Ws + (it & 1) * tile_size;
+                const short sc_x4 = sc.x & 4;
+                const short sc_c8 = sc.x >> 3;
+                STEEL_PRAGMA_NO_UNROLL
+                for (short s = 0; s < BK / 16; s++) {
+                  vec<T, 4> a0_buf[TM], a1_buf[TM];
                   STEEL_PRAGMA_UNROLL
                   for (short m = 0; m < TM; m++) {
-                    frag_t a;
+                    a0_buf[m] = *(const device vec<T, 4>*)(x0[m] + k + s * 16);
+                    a1_buf[m] = *(const device vec<T, 4>*)(x1[m] + k + s * 16);
+                  }
+                  const short c8 = (s * 2 + sc_c8) ^ (sc.y & 7);
+                  const short coff = (c8 << 3) + sc_x4;
+                  STEEL_PRAGMA_UNROLL
+                  for (short j = 0; j < BN / 16; j += 2) {
+                    frag_t b0, b1;
                     STEEL_PRAGMA_UNROLL
-                    for (short c = 0; c < 4; c++) {
-                      a[c] = a_cur[s][m][0][c];
-                      a[4 + c] = a_cur[s][m][1][c];
+                    for (short h = 0; h < 2; h++) {
+                      const int rb0 = (j * 16 + h * 8 + sc.y) * BK_padded + coff;
+                      const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(ws + rb0);
+                      const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(ws + rb0 + 16 * BK_padded);
+                      STEEL_PRAGMA_UNROLL
+                      for (short c = 0; c < 4; c++) {
+                        b0[h * 4 + c] = u0[c];
+                        b1[h * 4 + c] = u1[c];
+                      }
                     }
-                    BaseNAXFrag::mma(
-                        Dtile.frag_at(m, j),
-                        Dtile.frag_at(m, j + 1),
-                        a,
-                        metal::bool_constant<false>{},
-                        b0,
-                        b1,
-                        metal::bool_constant<true>{});
+                    STEEL_PRAGMA_UNROLL
+                    for (short m = 0; m < TM; m++) {
+                      frag_t a;
+                      STEEL_PRAGMA_UNROLL
+                      for (short c = 0; c < 4; c++) {
+                        a[c] = a0_buf[m][c];
+                        a[4 + c] = a1_buf[m][c];
+                      }
+                      BaseNAXFrag::mma(
+                          Dtile.frag_at(m, j),
+                          Dtile.frag_at(m, j + 1),
+                          a,
+                          metal::bool_constant<false>{},
+                          b0,
+                          b1,
+                          metal::bool_constant<true>{});
+                    }
                   }
                 }
               }
+              if (more) {
+                loader_w.store(Ws + ((it + 1) & 1) * tile_size);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+          } else {
+            vec<T, 4> a_cur[BK / 16][TM][2];
+            vec<T, 4> a_next[BK / 16][TM][2];
+
+            loader_w.fetch(0);
+            loader_w.store(Ws);
+            if (rows > 0) {
               STEEL_PRAGMA_UNROLL
               for (short s = 0; s < BK / 16; s++) {
                 STEEL_PRAGMA_UNROLL
                 for (short m = 0; m < TM; m++) {
-                  a_cur[s][m][0] = a_next[s][m][0];
-                  a_cur[s][m][1] = a_next[s][m][1];
+                  a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
+                  a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
                 }
               }
             }
-            if (more) {
-              loader_w.store(Ws + ((it + 1) & 1) * tile_size);
-            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int k = 0, it = 0; k < k_end; k += BK, it++) {
+              const bool more = k + BK < k_end;
+              if (more) {
+                loader_w.fetch(k + BK);
+              }
+              if (rows > 0) {
+                const int kn = more ? k + BK : k;
+                STEEL_PRAGMA_UNROLL
+                for (short s = 0; s < BK / 16; s++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; m++) {
+                    a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
+                    a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+                  }
+                }
+                const threadgroup T* ws =
+                    Ws + (it & 1) * tile_size + sc.y * BK_padded + sc.x;
+                STEEL_PRAGMA_UNROLL
+                for (short s = 0; s < BK / 16; s++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short j = 0; j < BN / 16; j += 2) {
+                    const threadgroup T* p0 = ws + (j * 16) * BK_padded + s * 16;
+                    const threadgroup T* p1 = p0 + 16 * BK_padded;
+                    frag_t b0;
+                    frag_t b1;
+                    STEEL_PRAGMA_UNROLL
+                    for (short h = 0; h < 2; h++) {
+                      const vec<T, 4> u0 =
+                          *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_padded);
+                      const vec<T, 4> u1 =
+                          *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_padded);
+                      STEEL_PRAGMA_UNROLL
+                      for (short c = 0; c < 4; c++) {
+                        b0[h * 4 + c] = u0[c];
+                        b1[h * 4 + c] = u1[c];
+                      }
+                    }
+                    STEEL_PRAGMA_UNROLL
+                    for (short m = 0; m < TM; m++) {
+                      frag_t a;
+                      STEEL_PRAGMA_UNROLL
+                      for (short c = 0; c < 4; c++) {
+                        a[c] = a_cur[s][m][0][c];
+                        a[4 + c] = a_cur[s][m][1][c];
+                      }
+                      BaseNAXFrag::mma(
+                          Dtile.frag_at(m, j),
+                          Dtile.frag_at(m, j + 1),
+                          a,
+                          metal::bool_constant<false>{},
+                          b0,
+                          b1,
+                          metal::bool_constant<true>{});
+                    }
+                  }
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short s = 0; s < BK / 16; s++) {
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; m++) {
+                    a_cur[s][m][0] = a_next[s][m][0];
+                    a_cur[s][m][1] = a_next[s][m][1];
+                  }
+                }
+              }
+              if (more) {
+                loader_w.store(Ws + ((it + 1) & 1) * tile_size);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
           }
 
           if (rows <= 0) {

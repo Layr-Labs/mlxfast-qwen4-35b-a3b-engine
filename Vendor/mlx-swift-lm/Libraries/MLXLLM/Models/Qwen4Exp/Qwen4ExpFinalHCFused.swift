@@ -30,14 +30,60 @@ enum Qwen4ExpFinalHCFused {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    static let reuseNextStateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_NEXT_STATE_REUSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     private struct Entry {
         let downPtr: UnsafeMutableRawPointer?
         let upPtr: UnsafeMutableRawPointer?
         let zeroInject: QuantizedLinear
     }
 
+    private struct CachedMixed {
+        weak var hyper: MLXArray?
+        let hyperCtx: UnsafeMutableRawPointer?
+        let mixed: MLXArray
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified: [ObjectIdentifier: Entry] = [:]
+    nonisolated(unsafe) private static var mixedCacheMixers: Set<ObjectIdentifier> = []
+    nonisolated(unsafe) private static var recentMixed: [ObjectIdentifier: [CachedMixed]] = [:]
+
+    static func enableMixedCache(for mixer: Qwen4ExpGatedResidual) {
+        guard reuseNextStateEnabled, !mixer.useCombine else { return }
+        let id = ObjectIdentifier(mixer)
+        lock.withLock { _ = mixedCacheMixers.insert(id) }
+    }
+
+    static func cachedMixed(for mixer: Qwen4ExpGatedResidual, hyper: MLXArray) -> MLXArray? {
+        guard reuseNextStateEnabled, !mixer.useCombine else { return nil }
+        let id = ObjectIdentifier(mixer)
+        let ctx = hyper.ctx.ctx
+        return lock.withLock {
+            guard var entries = recentMixed[id], !entries.isEmpty else { return nil }
+            entries.removeAll { $0.hyper == nil }
+            var hit: MLXArray? = nil
+            if let idx = entries.lastIndex(where: { $0.hyper === hyper && $0.hyperCtx == ctx }) {
+                hit = entries.remove(at: idx).mixed
+            }
+            recentMixed[id] = entries.isEmpty ? nil : entries
+            return hit
+        }
+    }
+
+    static func discardCachedMixed(for mixer: Qwen4ExpGatedResidual, hyper: MLXArray) {
+        let id = ObjectIdentifier(mixer)
+        let ctx = hyper.ctx.ctx
+        lock.withLock {
+            guard var entries = recentMixed[id], !entries.isEmpty else { return }
+            entries.removeAll { $0.hyper == nil || ($0.hyper === hyper && $0.hyperCtx == ctx) }
+            recentMixed[id] = entries.isEmpty ? nil : entries
+        }
+    }
 
     static func verifiedInject(for mixer: Qwen4ExpGatedResidual) -> QuantizedLinear? {
         guard enabledByEnvironment, !mixer.useCombine, mixer.blockInjectWeight == nil,
@@ -66,6 +112,18 @@ enum Qwen4ExpFinalHCFused {
                 plan, hyper: hyperInput, pending: nil, norm: mixer.hcNorm,
                 down: mixer.inputMixWeightDown, injection: zeroInject)
         else { return nil }
+        if reuseNextStateEnabled {
+            let id = ObjectIdentifier(mixer)
+            let ctx = hyperInput.ctx.ctx
+            lock.withLock {
+                guard mixedCacheMixers.contains(id) else { return }
+                var entries = recentMixed[id] ?? []
+                entries.removeAll { $0.hyper == nil || $0.hyperCtx == ctx }
+                entries.append(CachedMixed(hyper: hyperInput, hyperCtx: ctx, mixed: out.1))
+                if entries.count > 2 { entries.removeFirst(entries.count - 2) }
+                recentMixed[id] = entries
+            }
+        }
         return out.1
     }
 

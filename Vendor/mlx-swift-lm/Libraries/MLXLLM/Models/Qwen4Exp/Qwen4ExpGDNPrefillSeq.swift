@@ -78,9 +78,33 @@ enum Qwen4ExpGDNPrefillSeq {
         let tokensScalar: MLXArray
     }
 
+    enum FastKind: String, CaseIterable, Sendable {
+        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v
+        var rowsPerSG: Int { self == .p4v ? 8 : 4 }
+        var tgSG: Int {
+            switch self {
+            case .p8g1: 1
+            case .p8g2: 2
+            case .p8g8: 8
+            case .p8g16: 16
+            default: 4
+            }
+        }
+    }
+
+    private static let fastMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        return FastKind(rawValue: r)?.rawValue ?? "race"
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
         [Geometry: (variant: Variant?, paired: Bool)] = [:]
+    nonisolated(unsafe) private static var selectedFast: [Geometry: FastKind] = [:]
+    nonisolated(unsafe) private static var fastLaunches: [String: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var fastKernels: [FastKind: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
     /// Launches bound once per shape (`MLXFastKernel.prepare`): the same
     /// kernel, template, grid and outputs, so the same bits; only the
@@ -211,9 +235,23 @@ enum Qwen4ExpGDNPrefillSeq {
         q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray, aLog: MLXArray,
         dtBias: MLXArray, state: MLXArray
     ) -> (MLXArray, MLXArray)? {
-        guard enabledInProcess, sharedPathIsExactBlocked, q.ndim == 4, v.ndim == 4,
-            let plan = lock.withLock({ selected[geometry(q: q, v: v)] }),
-            covers(q: q, v: v, valueBlock: plan.variant?.valueBlock ?? 32)
+        guard enabledInProcess, sharedPathIsExactBlocked, q.ndim == 4, v.ndim == 4 else {
+            return nil
+        }
+        let geom = geometry(q: q, v: v)
+        let fast = lock.withLock { selectedFast[geom] }
+        let plan = lock.withLock { selected[geom] }
+        guard fast != nil || plan != nil else { return nil }
+        if let fast, q.dtype == .bfloat16, q.dim(1) >= minT, q.dim(3) == keyHeadDim,
+            v.dim(3) == keyHeadDim, q.dim(2) > 0, v.dim(2) % q.dim(2) == 0,
+            Device.defaultDevice().deviceType == .gpu
+        {
+            let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+            let st = state.dtype == .float32 ? state : state.asType(.float32)
+            let out = runFast(fast, q: q, k: k, v: v, g: g, beta: beta, state: st)
+            if out.count == 2 { return (out[0], out[1]) }
+        }
+        guard let plan, covers(q: q, v: v, valueBlock: plan.variant?.valueBlock ?? 32)
         else { return nil }
         let paired = plan.paired && q.dim(1).isMultiple(of: 4)
             && Device.defaultDevice().deviceType == .gpu
@@ -441,10 +479,21 @@ enum Qwen4ExpGDNPrefillSeq {
             dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
             valueHeadDim: valueDim)
         let paired = choosePair(w, incumbent: candidates[winner].body)
-        lock.withLock { selected[geometry] = (chosen, paired) }
+        let chosenFast = chooseFast(
+            geometry: geometry, keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim,
+            valueDim: valueDim, dtype: dtype, incumbent: candidates[winner].body)
+        lock.withLock {
+            selected[geometry] = (chosen, paired)
+            selectedFast[geometry] = chosenFast
+        }
         // Bind the serving launches now: the split prompt's 256-token halves
         // (`Qwen4ExpGDNPrefill`) and whole 512-token windows.
         for t in [256, 512] {
+            if let chosenFast {
+                _ = cachedFastLaunch(
+                    chosenFast, B: 1, T: t, Hk: keyHeads, Hv: valueHeads, Dk: keyDim,
+                    Dv: valueDim, dtype: dtype)
+            }
             if paired { _ = pairLaunch(tokens: t) }
             if Qwen4ExpGDNPromptPlan.enabled, let chosen {
                 _ = cachedPreparedLaunch(
@@ -461,9 +510,315 @@ enum Qwen4ExpGDNPrefillSeq {
             "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/"
             + "\(variants.count) variants exact; T=512 \(timings); "
             + "fallback=\(candidates[winner].name), paired tiles=\(paired), "
+            + "fast=\(chosenFast?.rawValue ?? "off"), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
+
+    private static func cachedFastLaunch(
+        _ kind: FastKind, B: Int, T: Int, Hk: Int, Hv: Int, Dk: Int, Dv: Int, dtype: DType
+    ) -> MLXFast.MLXFastKernel.Launch {
+        let key = "\(kind.rawValue)_\(B)_\(T)_\(Hk)_\(Hv)_\(Dk)_\(Dv)_\(dtype)"
+        return lock.withLock {
+            if let l = fastLaunches[key] { return l }
+            let k = fastKernels[kind] ?? {
+                let built = MLXFast.metalKernel(
+                    name: "darkbloom_qwen4_gdn_prefill_\(kind.rawValue)",
+                    inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+                    outputNames: ["y", "state_out"],
+                    source: gdnPrefillFastSource(kind),
+                    header: gdnPrefillSeqHeader, ensureRowContiguous: true)
+                fastKernels[kind] = built
+                return built
+            }()
+            let l = k.prepare(
+                template: [("InT", dtype), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
+                grid: (32, Dv / kind.rowsPerSG, Hv * B),
+                threadGroup: (32, kind.tgSG, 1),
+                outputShapes: [[B, T, Hv, Dv], [B, Hv, Dv, Dk]],
+                outputDTypes: [dtype, .float32])
+            if fastLaunches.count >= preparedLaunchLimit { fastLaunches.removeAll() }
+            fastLaunches[key] = l
+            return l
+        }
+    }
+
+    private static func runFast(
+        _ kind: FastKind, q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray,
+        state: MLXArray
+    ) -> [MLXArray] {
+        cachedFastLaunch(
+            kind, B: q.dim(0), T: q.dim(1), Hk: q.dim(2), Hv: v.dim(2), Dk: q.dim(3),
+            Dv: v.dim(3), dtype: q.dtype
+        )([q, k, v, g, beta, state])
+    }
+
+    /// 0-ULP check against both DB=32 and `incumbent`, then cold-DRAM race across
+    /// 10 independent `T=512` windows (`~100 MB >> 48 MB` M5 Max SLC, `cutoff=0.985`).
+    private static func chooseFast(
+        geometry: Geometry, keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int,
+        dtype: DType, incumbent: (Window) -> (MLXArray, MLXArray)
+    ) -> FastKind? {
+        guard fastMode != "off", dtype == .bfloat16, keyDim == 128, valueDim == 128,
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let cands =
+            fastMode == "race"
+            ? FastKind.allCases
+            : FastKind.allCases.filter { $0.rawValue == fastMode }
+        guard !cands.isEmpty else { return nil }
+        var testWins = [Window]()
+        for (i, t) in [512, 256, 77, 160].enumerated() {
+            testWins.append(
+                randomWindow(
+                    seed: UInt64(9500 + i), T: t, keyHeads: keyHeads, valueHeads: valueHeads,
+                    keyDim: keyDim, valueDim: valueDim, dtype: dtype))
+        }
+        var ok = [FastKind]()
+        for kind in cands {
+            var pass = true
+            for w in testWins where pass {
+                let got = runFast(kind, q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+                guard got.count == 2 else { pass = false; break }
+                let ref = run(
+                    q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state, valueBlock: 32,
+                    deferY: false)
+                let inc = incumbent(w)
+                pass =
+                    ((try? Qwen4ExpGDNPrefill.sameBits(got, [ref.0, ref.1])) ?? false)
+                    && ((try? Qwen4ExpGDNPrefill.sameBits(got, [inc.0, inc.1])) ?? false)
+            }
+            if pass { ok.append(kind) }
+        }
+        guard !ok.isEmpty else {
+            FileHandle.standardError.write(
+                Data("[qwen4-gdn-prefill-fast] 0/\(cands.count) passed 0-ULP check\n".utf8))
+            return nil
+        }
+        if fastMode != "race" {
+            FileHandle.standardError.write(
+                Data("[qwen4-gdn-prefill-fast] forced \(ok[0].rawValue)\n".utf8))
+            return ok[0]
+        }
+        // 10 independent T=512 windows (~100 MB >> 48 MB SLC).
+        let raceWins = (0 ..< 10).map { i in
+            randomWindow(
+                seed: UInt64(9600 + i), T: 512, keyHeads: keyHeads, valueHeads: valueHeads,
+                keyDim: keyDim, valueDim: valueDim, dtype: dtype)
+        }
+        func smp(_ kind: FastKind?) -> Double? {
+            var outs = [MLXArray]()
+            outs.reserveCapacity(raceWins.count * 2)
+            for w in raceWins {
+                if let kind {
+                    outs += runFast(kind, q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
+                } else {
+                    let (y, s) = incumbent(w)
+                    outs.append(y)
+                    outs.append(s)
+                }
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            eval(outs)
+            let dt = DispatchTime.now().uptimeNanoseconds - t0
+            return dt == 0 ? nil : Double(dt)
+        }
+        var best: FastKind? = nil
+        var notes = [String]()
+        for cand in ok {
+            guard smp(best) != nil, smp(cand) != nil else { continue }
+            var rs = [Double]()
+            let trials = 12
+            var valid = true
+            for t in 0 ..< trials {
+                let af = t % 2 == 1
+                guard let a = smp(af ? cand : best), let b = smp(af ? best : cand) else {
+                    valid = false; break
+                }
+                rs.append(af ? a / b : b / a)
+            }
+            if valid, rs.count == trials {
+                let med = rs.sorted()[trials / 2]
+                notes.append(String(format: "%@=%.4f", cand.rawValue, med))
+                if med < 0.985 { best = cand }
+            }
+        }
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-gdn-prefill-fast] 10 cold T=512: winner=\(best?.rawValue ?? "incumbent") [\(notes.joined(separator: ", "))]\n"
+                    .utf8))
+        return best
+    }
+}
+
+private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> String {
+    if kind == .p4v {
+        return """
+            const int T = q_shape[1];
+            const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint lr = lane & 3u, rg = lane >> 2u;
+            const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 8u + rg;
+            const uint dk0 = lr * 32u;
+            const device InT* q_ = q + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+            const device InT* k_ = k + (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+            const device InT* v_ = v + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+            device InT* y_ = y + (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+            const device float* g_ = g + size_t(b_idx) * T * Hv + hv;
+            const device float* b_ = beta + size_t(b_idx) * T * Hv + hv;
+            const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
+            float4 st[8];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 8; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+            for (int t = 0; t < T; ++t) {
+              const float gt = *g_, bt = *b_, vt = float(*v_);
+              float kv_mem;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kc[8];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 8; ++c) {
+                  const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
+                  float cs = 0.0f, cp = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
+                  kc[c] = cs;
+                }
+                kv_mem = ((kc[0]+kc[1])+(kc[2]+kc[3])) + ((kc[4]+kc[5])+(kc[6]+kc[7]));
+              }
+              kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2);
+              const float delta = (vt - kv_mem) * bt;
+              float oc[8];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 8; ++c) {
+                const float4 kf = float4(*(const device vec<InT,4>*)(k_ + c * 4));
+                const float4 qf = float4(*(const device vec<InT,4>*)(q_ + c * 4));
+                float co = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
+                oc[c] = co;
+              }
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = ((oc[0]+oc[1])+(oc[2]+oc[3])) + ((oc[4]+oc[5])+(oc[6]+oc[7]));
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2);
+              if (lr == 0) *y_ = InT(out);
+              q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y_ += Hv * Dv; g_ += Hv; b_ += Hv;
+            }
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+            """
+    }
+    let stepBody = """
+              const size_t tk = size_t(ts) * (Hk * Dk);
+              const size_t tv = size_t(ts) * (Hv * Dv);
+              const size_t tg = size_t(ts) * Hv;
+              const uint4 kr0 = *(const device uint4*)(k + qk_off + tk);
+              const uint4 kr1 = *(const device uint4*)(k + qk_off + tk + 8);
+              const float gt = g[gb_off + tg], bt = beta[gb_off + tg], vt = float(v[vy_off + tv]);
+              float kv_mem = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kc[4];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                  const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                  const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                  float cs = 0.0f, cp = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
+                  kc[c] = cs;
+                }
+                kv_mem = (kc[0]+kc[1])+(kc[2]+kc[3]);
+              }
+              kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2); kv_mem += simd_shuffle_xor(kv_mem, 4);
+              const float delta = (vt - kv_mem) * bt;
+              const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);
+              const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);
+              float oc[4];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 4; ++c) {
+                const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                const uint2 qw = (c==0)?qr0.xy:(c==1)?qr0.zw:(c==2)?qr1.xy:qr1.zw;
+                const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                const float4 qf = float4(as_type<vec<InT,4>>(qw));
+                float co = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
+                oc[c] = co;
+              }
+        """
+    let delay = kind == .p8d4 ? 4 : (kind == .p8d2 ? 2 : 1)
+    let tgSG = kind.tgSG
+    let dvExpr = tgSG > 1 ? "(threadgroup_position_in_grid.y * \(tgSG)u + sg) * 4u + rg" : "threadgroup_position_in_grid.y * 4u + rg"
+    let loopSrc: String
+    if delay == 1 {
+        loopSrc = """
+            for (int t0 = 0; t0 < T; ++t0) {
+              const int ts = t0;
+              \(stepBody)
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = (oc[0]+oc[1])+(oc[2]+oc[3]);
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+              if (lr == 0) y[vy_off + tv] = InT(out);
+            }
+            """
+    } else {
+        loopSrc = """
+            int t0 = 0;
+            for (; t0 + \(delay - 1) < T; t0 += \(delay)) {
+              float pend[\(delay)];
+              #pragma clang loop unroll(disable)
+              for (int r = 0; r < \(delay); ++r) {
+                const int ts = t0 + r;
+                \(stepBody)
+                {
+                  #pragma clang fp reassociate(off)
+                  pend[r] = (oc[0]+oc[1])+(oc[2]+oc[3]);
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < \(delay); ++r) {
+                float out = pend[r];
+                out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+                if (lr == 0) y[vy_off + size_t(t0 + r) * (Hv * Dv)] = InT(out);
+              }
+            }
+            for (; t0 < T; ++t0) {
+              const int ts = t0;
+              \(stepBody)
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = (oc[0]+oc[1])+(oc[2]+oc[3]);
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+              if (lr == 0) y[vy_off + tv] = InT(out);
+            }
+            """
+    }
+    return """
+        const int T = q_shape[1];
+        const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const uint lr = lane & 7u, rg = lane >> 3u;
+        const uint dv = \(dvExpr);
+        const uint dk0 = lr * 16u;
+        const size_t qk_off = (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+        const size_t vy_off = (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+        const size_t gb_off = size_t(b_idx) * T * Hv + hv;
+        const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
+        float4 st[4];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+        \(loopSrc)
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+        """
 }
 
 extension Qwen4ExpTextModel {
