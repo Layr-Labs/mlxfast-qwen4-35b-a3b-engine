@@ -332,9 +332,274 @@ enum Qwen4ExpHCFused {
 
     /// Widths (tokens) whose up-mix takes the quad launch.
     nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var quadUpmixSB20Launches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var sb20UpBanks:
+        [ObjectIdentifier: (w: MLXArray, s: MLXArray, b: MLXArray, pkts: MLXArray, meta: MLXArray)] = [:]
+
+    static let upSB20Mode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_HC_UP_SB20")
+
+    static func sb20UpBank(for up: QuantizedLinear) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard upSB20Mode.enabled, let biases = up.biases else { return nil }
+        return launchCacheLock.withLock {
+            guard let h = sb20UpBanks[ObjectIdentifier(up.weight)],
+                h.w === up.weight, h.s === up.scales, h.b === biases
+            else { return nil }
+            return (h.pkts, h.meta)
+        }
+    }
 
     private static func quadUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { quadUpmixLaunches[tokens] }
+    }
+
+    private static func quadUpmixSB20Launch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { quadUpmixSB20Launches[tokens] }
+    }
+
+    private static let quadUpmixSB20Kernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_sb20i",
+        inputNames: ["combined", "w", "sb_pkts", "sb_meta", "normed", "act"],
+        outputNames: ["mixed", "injection"],
+        source: upmixSB20Source(pair: false),
+        header: upmixHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader,
+        ensureRowContiguous: true)
+
+    private static let pairUpmixSB20Kernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_pair8_sb20i",
+        inputNames: ["combined", "w", "sb_pkts", "sb_meta", "normed", "act", "combined2", "normed2", "act2"],
+        outputNames: ["mixed", "injection", "mixed2", "injection2"],
+        source: upmixSB20Source(pair: true),
+        header: upmixHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader,
+        ensureRowContiguous: true)
+
+    private static func upmixSB20Source(pair: Bool) -> String {
+        let inj = pair
+            ? """
+              if (tg == 512u) {
+                  if (sg == 0u) {
+                      const bool second = lane >= 16u;
+                      const uint l = second ? lane - 16u : lane;
+                      const device T* c_p = second ? combined2 : combined;
+                      device T* inj_p = second ? injection2 : injection;
+                      T raw = c_p[(l / 4u) * 260u + 256u + (l % 4u)];
+                      inj_p[l] = T(2.0f) * hcu_sigmoid(raw / T(4.0f));
+                  }
+                  return;
+              }
+              """
+            : """
+              if (tg == 512u) {
+                  if (sg == 0u && lane < uint(TOKENS) * 4u) {
+                      T raw = combined[(lane / 4u) * 260u + 256u + (lane % 4u)];
+                      injection[lane] = T(2.0f) * hcu_sigmoid(raw / T(4.0f));
+                  }
+                  return;
+              }
+              """
+        let streamLoad = pair
+            ? """
+              T stream_a = T(0), stream_b = T(0);
+              if (lane < 16u) { const uint soff = lt * 8192u + column + ls * 2048u; stream_a = normed[soff]; stream_b = normed2[soff]; }
+              _Pragma("clang loop unroll(disable)")
+              for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                  const device T* act_p = half_idx == 0 ? act : act2;
+                  device T* mixed_p = half_idx == 0 ? mixed : mixed2;
+                  const T stream_v = half_idx == 0 ? stream_a : stream_b;
+                  float v[16];
+              """
+            : """
+              T stream_v = T(0);
+              if (lt < uint(TOKENS)) stream_v = normed[lt * 8192u + column + ls * 2048u];
+              const device T* act_p = act;
+              device T* mixed_p = mixed;
+              {
+                  float v[16] = {};
+              """
+        let tokLim = pair ? "4" : "TOKENS"
+        let tPragma = "_Pragma(\"clang loop unroll(disable)\")"
+        let outGuard = pair ? "ls == 0u && lane < 16u" : "ls == 0u && lane < uint(TOKENS) * 4u"
+        return """
+            const uint tg = threadgroup_position_in_grid.y;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            \(inj)
+            const uint column = tg * 4u + sg;
+            const uint lt = (lane / 4u) % 4u, ls = lane % 4u;
+            const uint lut = sb_meta[lane], grp = lane >> 3u;
+            \(streamLoad)
+                _Pragma("clang loop unroll(disable)")
+                for (int s = 0; s < 4; ++s) {
+                    const uint row = column + uint(s) * 2048u;
+                    const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+                    const uchar4 lo = as_type<uchar4>(words.x), hi = as_type<uchar4>(words.y);
+                    const float2 sbv = sb20i_load_f(sb_pkts, sb_meta, size_t(row >> 1u), ((row & 1u) << 2u) | grp, lut);
+                    const float sc = sbv.x, bi = sbv.y;
+                    \(tPragma)
+                    for (int t = 0; t < \(tokLim); ++t) {
+                        const device packed_ushort4* a = (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
+                        const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+                        const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+                        float sum = 0.0f, accum = 0.0f;
+                        _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) { sum += a0[i]; accum += float(a0[i]) * lo[i]; }
+                        _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) { sum += a1[i]; accum += float(a1[i]) * hi[i]; }
+                        v[t * 4 + s] = sc * accum + sum * bi;
+                    }
+                }
+                const T up = T(qwen4_lane_sum<16>(v, lane));
+                const T lifted = hcu_sigmoid(up) * stream_v + T(0);
+                const float l1 = quad_broadcast(float(lifted), ushort(1));
+                const float l2 = quad_broadcast(float(lifted), ushort(2));
+                const float l3 = quad_broadcast(float(lifted), ushort(3));
+                if (\(outGuard)) {
+                    T total = lifted;
+                    total = T(l1) + total;
+                    total = T(l2) + total;
+                    total = T(l3) + total;
+                    mixed_p[lt * 2048u + column] = total * T(0.25f);
+                }
+            }
+            """
+    }
+
+    static func prepareUpSB20(_ layers: [Qwen4ExpDecoderLayer]) {
+        launchCacheLock.withLock {
+            quadUpmixSB20Launches = [:]
+            pairUpmix8SB20 = nil
+            sb20UpBanks = [:]
+        }
+        guard upSB20Mode.enabled, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpLaneSums.on("quad"), isEnabled(), twoLaunch
+        else { return }
+        let forced = upSB20Mode.force != nil
+        let quadWidths = quadUpmixWidths.filter { quadUpmixLaunch(tokens: $0) != nil }
+        let pairRef = pairUpmixLaunch()
+        guard !quadWidths.isEmpty || pairRef != nil else { return }
+        var ups = [QuantizedLinear]()
+        for layer in layers {
+            for mixer in [layer.attnHyperConnection, layer.mlpHyperConnection] {
+                guard let q = mixer.inputMixWeightUp as? QuantizedLinear,
+                    ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+                    q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64,
+                    q.weight.dtype == .uint32, q.weight.shape == [8192, 64],
+                    q.scales.dtype == .bfloat16, q.scales.shape == [8192, 4],
+                    let bi = q.biases, bi.dtype == .bfloat16, bi.shape == [8192, 4]
+                else { continue }
+                ups.append(q)
+            }
+        }
+        guard !ups.isEmpty else { return }
+        let sampleCount = min(ups.count, 24)
+        let sample = ups.count > sampleCount
+            ? (0 ..< sampleCount).map { ups[$0 * (ups.count - 1) / (sampleCount - 1)] }
+            : ups
+        var packedMap = [ObjectIdentifier: (w: MLXArray, s: MLXArray, b: MLXArray, pkts: MLXArray, meta: MLXArray)]()
+        func packList(_ list: [QuantizedLinear]) -> Int {
+            var ok = 0
+            for q in list {
+                let id = ObjectIdentifier(q.weight)
+                if packedMap[id] != nil { ok += 1; continue }
+                guard let bi = q.biases,
+                    let p = Qwen4ExpSB20Interleaved.packArrays(scales: q.scales, biases: bi)
+                else { continue }
+                packedMap[id] = (q.weight, q.scales, bi, p.pkts, p.meta)
+                ok += 1
+            }
+            return ok
+        }
+        guard packList(sample) == sample.count else {
+            FileHandle.standardError.write(Data("[qwen4-hc-up-sb20] pack failed on sample, keeping dense\n".utf8))
+            return
+        }
+        func sameAll(_ a: [MLXArray], _ b: [MLXArray]) throws -> Bool {
+            guard a.count == b.count else { return false }
+            try checkedEval(a, b)
+            for (x, y) in zip(a, b) {
+                guard x.shape == y.shape, x.dtype == .bfloat16, y.dtype == .bfloat16 else { return false }
+                let eq = arrayEqual(x.view(dtype: .uint16), y.view(dtype: .uint16))
+                try checkedEval(eq)
+                if !eq.item(Bool.self) { return false }
+            }
+            return true
+        }
+        var wonAny = false
+        var wonTags = [String]()
+        for width in quadWidths {
+            guard let ref = quadUpmixLaunch(tokens: width) else { continue }
+            let won = (try? withError { err -> MLXFast.MLXFastKernel.Launch? in
+                let cand = quadUpmixSB20Kernel.prepare(
+                    template: [("T", DType.bfloat16), ("TOKENS", width)],
+                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, width, 2048], [1, width, 4]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                func mk(_ n: Int, _ sd: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, width, n], key: MLXRandom.key(sd)).asType(.bfloat16)
+                }
+                let inputs = (0 ..< sample.count).map { i -> ([MLXArray], [MLXArray]) in
+                    let sd = UInt64(0x4855_0000 + width * 64 + i * 4)
+                    let c = mk(260, sd), nm = mk(8192, sd + 1), ac = mk(256, sd + 2)
+                    let q = sample[i], p = packedMap[ObjectIdentifier(q.weight)]!
+                    return ([c, q.weight, q.scales, p.b, nm, ac], [c, q.weight, p.pkts, p.meta, nm, ac])
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for (rIn, sIn) in inputs.prefix(6) {
+                    guard try sameAll(ref(rIn), cand(sIn)) else { return nil }
+                    try err.check()
+                }
+                if forced { return cand }
+                let (pass, ratio) = Qwen4ExpVerifyTile8.coldRace(count: inputs.count, trials: 12, cutoff: 0.985) { alt, i in
+                    alt ? cand(inputs[i].1) : ref(inputs[i].0)
+                }
+                FileHandle.standardError.write(Data(String(format: "[qwen4-hc-up-sb20] quad r%d (%d): %.4f -> %@\n", width, inputs.count, ratio, pass ? "sb20" : "dense").utf8))
+                return pass ? cand : nil
+            }) ?? nil
+            if let won {
+                launchCacheLock.withLock { quadUpmixSB20Launches[width] = won }
+                wonAny = true
+                wonTags.append("r\(width)")
+            }
+        }
+        if let ref = pairRef {
+            let won = (try? withError { err -> MLXFast.MLXFastKernel.Launch? in
+                let cand = pairUpmixSB20Kernel.prepare(
+                    template: [("T", DType.bfloat16)],
+                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4]],
+                    outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                func mk(_ n: Int, _ sd: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, 4, n], key: MLXRandom.key(sd)).asType(.bfloat16)
+                }
+                let inputs = (0 ..< sample.count).map { i -> ([MLXArray], [MLXArray]) in
+                    let sd = UInt64(0x4856_0000 + i * 8)
+                    let c = mk(260, sd), nm = mk(8192, sd + 1), ac = mk(256, sd + 2)
+                    let c2 = mk(260, sd + 3), nm2 = mk(8192, sd + 4), ac2 = mk(256, sd + 5)
+                    let q = sample[i], p = packedMap[ObjectIdentifier(q.weight)]!
+                    return ([c, q.weight, q.scales, p.b, nm, ac, c2, nm2, ac2], [c, q.weight, p.pkts, p.meta, nm, ac, c2, nm2, ac2])
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for (rIn, sIn) in inputs.prefix(6) {
+                    guard try sameAll(ref(rIn), cand(sIn)) else { return nil }
+                    try err.check()
+                }
+                if forced { return cand }
+                let (pass, ratio) = Qwen4ExpVerifyTile8.coldRace(count: inputs.count, trials: 12, cutoff: 0.985) { alt, i in
+                    alt ? cand(inputs[i].1) : ref(inputs[i].0)
+                }
+                FileHandle.standardError.write(Data(String(format: "[qwen4-hc-up-sb20] pair8 (%d): %.4f -> %@\n", inputs.count, ratio, pass ? "sb20" : "dense").utf8))
+                return pass ? cand : nil
+            }) ?? nil
+            if let won {
+                launchCacheLock.withLock { pairUpmix8SB20 = won }
+                wonAny = true
+                wonTags.append("pair8")
+            }
+        }
+        if wonAny {
+            _ = packList(ups)
+            launchCacheLock.withLock { sb20UpBanks = packedMap }
+            FileHandle.standardError.write(Data("[qwen4-hc-up-sb20] active=[\(wonTags.joined(separator: ","))] packed=\(packedMap.count)/\(ups.count)\n".utf8))
+        } else {
+            FileHandle.standardError.write(Data("[qwen4-hc-up-sb20] off (0 B retained)\n".utf8))
+        }
     }
 
     static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
@@ -598,8 +863,12 @@ enum Qwen4ExpHCFused {
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if let quad, let activated {
                 let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed, activated]
+                let sb = sb20UpBank(for: plan.up)
                 // Both copied windows' up-mix in one launch (`preCheckPairUpmix8`).
-                if let out = Qwen4ExpHCWindow.pairedUpmix(inputs) { return out }
+                if let out = Qwen4ExpHCWindow.pairedUpmix(inputs, sb: sb) { return out }
+                if let sb, let qSB = quadUpmixSB20Launch(tokens: tokens) {
+                    return qSB([combined, plan.up.weight, sb.pkts, sb.meta, normed, activated])
+                }
                 return quad(inputs)
             }
             if actKernel != nil, let activated {
@@ -1192,6 +1461,9 @@ private let normSource = """
     const uint nsimd = nthreads / 32;
     const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
     const size_t branch_base = size_t(tok) * H + lid * 4;
+    // Early gain loads overlap with the reduction barrier.
+    WT gamma[4];
+    for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
     float xs[4];
     float total = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -1211,24 +1483,20 @@ private let normSource = """
         total = sq + total;
     }
     threadgroup float shared[32];
-    threadgroup float row_sum[1];
     float partial = simd_sum(total);
     if (lane == 0) {
         shared[simd_gid] = partial;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float value = (lid < nsimd) ? shared[lid] : 0.0f;
+    // Each SIMD group reconstructs the identical reduction locally (1 barrier).
+    float value = (lane < nsimd) ? shared[lane] : 0.0f;
     float sum = simd_sum(value);
-    if (lid == 0) {
-        row_sum[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = row_sum[0] * inv[0];
+    float mean = sum * inv[0];
     float shifted = mean + eps[0];
     float r = metal::precise::rsqrt(shifted);
     for (int i = 0; i < 4; ++i) {
         float scaled = xs[i] * r;
-        float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+        float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
     }
@@ -2681,39 +2949,28 @@ private let readsFirstUpmixSource = """
     const uint column = tg * 4 + sg;
     const uint lt = (lane / 4) % 4;
     const uint ls = lane % 4;
-    // Every read first.
-    uchar4 lo[4], hi[4];
-    float scale[4], bias[4];
-    _Pragma("clang loop unroll(full)")
+    T stream_v = T(0);
+    if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
+    // v[4t + s]: this lane's term of token t, stream s (s-outer cuts r4 66->57 GPR, 0B spill).
+    float v[16] = {};
+    _Pragma("clang loop unroll(disable)")
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
-        lo[s] = as_type<uchar4>(words.x);
-        hi[s] = as_type<uchar4>(words.y);
-        scale[s] = float(scales[row * 4 + lane / 8]);
-        bias[s] = float(biases[row * 4 + lane / 8]);
-    }
-    T stream_v = T(0);
-    if (lt < uint(TOKENS)) stream_v = normed[lt * 8192 + column + ls * 2048];
-    // v[4t + s]: this lane's term of token t, stream s.
-    float v[16] = {};
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TOKENS; ++t) {
-        const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
-        const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
-        const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-        float xv[8];
-        float sum = 0.0f;
+        const uchar4 lo = as_type<uchar4>(words.x), hi = as_type<uchar4>(words.y);
+        const float sc = float(scales[row * 4 + lane / 8]);
+        const float bi = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
-        _Pragma("clang loop unroll(full)")
-        for (int s = 0; s < 4; ++s) {
-            float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
-            for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
-            v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+        for (int t = 0; t < TOKENS; ++t) {
+            const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
+            const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+            const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+            float sum = 0.0f, accum = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i) { sum += a0[i]; accum += float(a0[i]) * lo[i]; }
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i) { sum += a1[i]; accum += float(a1[i]) * hi[i]; }
+            v[t * 4 + s] = sc * accum + sum * bi;
         }
     }
     T mine = T(0);
@@ -3544,7 +3801,9 @@ extension Qwen4ExpHCWindow {
     /// outputs, and B's are still kept): both windows' up-mix in one launch,
     /// B's kept. Window B: B's kept up-mix, only for the very arrays it was
     /// computed from. nil: the window's own quad launch.
-    static func pairedUpmix(_ x: [MLXArray]) -> [MLXArray]? {
+    static func pairedUpmix(
+        _ x: [MLXArray], sb: (pkts: MLXArray, meta: MLXArray)? = nil
+    ) -> [MLXArray]? {
         guard let slot = pairSlot, x.count == 6 else { return nil }
         if let up = slot.up {
             guard (0 ..< 6).allSatisfy({ x[$0] === up.inputs[$0] }) else { return nil }
@@ -3552,15 +3811,22 @@ extension Qwen4ExpHCWindow {
             return up.out
         }
         guard !slot.upSpent, let a = slot.firstOut, let b = slot.second, a.count == 4,
-            b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3],
-            let launch = Qwen4ExpHCFused.pairUpmixLaunch()
+            b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3]
         else { return nil }
+        let launchSB = sb != nil ? Qwen4ExpHCFused.pairUpmixSB20Launch() : nil
+        let launchDense = launchSB == nil ? Qwen4ExpHCFused.pairUpmixLaunch() : nil
+        guard launchSB != nil || launchDense != nil else { return nil }
         slot.upSpent = true
         let shapes = [[1, 4, 260], [1, 4, 8192], [1, 4, 256]]
         for (j, k) in [0, 4, 5].enumerated() {
             guard x[k].shape == shapes[j], x[k].dtype == .bfloat16 else { return nil }
         }
-        let out = launch(x + [b[2], b[1], b[3]])
+        let out: [MLXArray]
+        if let launchSB, let sb {
+            out = launchSB([x[0], x[1], sb.pkts, sb.meta, x[4], x[5], b[2], b[1], b[3]])
+        } else {
+            out = launchDense!(x + [b[2], b[1], b[3]])
+        }
         guard out.count == 4 else { return nil }
         slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
         return [out[0], out[1]]
@@ -3665,9 +3931,14 @@ extension Qwen4ExpHCFused {
     }()
 
     nonisolated(unsafe) private static var pairUpmix8: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairUpmix8SB20: MLXFast.MLXFastKernel.Launch?
 
     static func pairUpmixLaunch() -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { pairUpmix8 }
+    }
+
+    static func pairUpmixSB20Launch() -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { pairUpmix8SB20 }
     }
 
     private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
@@ -3701,17 +3972,6 @@ extension Qwen4ExpHCFused {
         const uint column = tg * 4u + sg;
         const uint lt = (lane / 4u) % 4u;
         const uint ls = lane % 4u;
-        uchar4 lo[4], hi[4];
-        float scale[4], bias[4];
-        _Pragma("clang loop unroll(full)")
-        for (int s = 0; s < 4; ++s) {
-            const uint row = column + uint(s) * 2048u;
-            const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
-            lo[s] = as_type<uchar4>(words.x);
-            hi[s] = as_type<uchar4>(words.y);
-            scale[s] = float(scales[row * 4u + lane / 8u]);
-            bias[s] = float(biases[row * 4u + lane / 8u]);
-        }
         T stream_a = T(0), stream_b = T(0);
         if (lane < 16u) {
             const uint soff = lt * 8192u + column + ls * 2048u;
@@ -3724,24 +3984,26 @@ extension Qwen4ExpHCFused {
             device T* mixed_p = half_idx == 0 ? mixed : mixed2;
             const T stream_v = half_idx == 0 ? stream_a : stream_b;
             float v[16];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 4; ++t) {
-                const device packed_ushort4* a =
-                    (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
-                const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
-                const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-                float xv[8];
-                float sum = 0.0f;
+            // s-outer cuts pair8 80/77 -> 64/63 GPR (0 B spill); w/s/b hit L1 on half_idx=1.
+            _Pragma("clang loop unroll(disable)")
+            for (int s = 0; s < 4; ++s) {
+                const uint row = column + uint(s) * 2048u;
+                const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+                const uchar4 lo = as_type<uchar4>(words.x), hi = as_type<uchar4>(words.y);
+                const float sc = float(scales[row * 4u + lane / 8u]);
+                const float bi = float(biases[row * 4u + lane / 8u]);
                 _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
-                _Pragma("clang loop unroll(full)")
-                for (int s = 0; s < 4; ++s) {
-                    float accum = 0.0f;
-                    for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
-                    for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
-                    v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+                for (int t = 0; t < 4; ++t) {
+                    const device packed_ushort4* a =
+                        (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
+                    const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+                    const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+                    float sum = 0.0f, accum = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i) { sum += a0[i]; accum += float(a0[i]) * lo[i]; }
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i) { sum += a1[i]; accum += float(a1[i]) * hi[i]; }
+                    v[t * 4 + s] = sc * accum + sum * bi;
                 }
             }
             \(pairUpmixReduce)

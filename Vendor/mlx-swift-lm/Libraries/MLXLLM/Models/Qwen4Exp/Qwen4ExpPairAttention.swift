@@ -225,6 +225,7 @@ enum Qwen4ExpPairAttention {
     private static let attentionSizes = [8192, 512, 512, 128]
     private static let lock = NSLock()
     nonisolated(unsafe) private static var attentionPlan: (sums: Launch?, main: Launch)?
+    nonisolated(unsafe) private static var attentionSBPlan: (mode: Int, sums: Launch, main: Launch)?
 
     private static func inputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
         banks.flatMap { [$0.weight, $0.scales, $0.biases] }
@@ -253,7 +254,57 @@ enum Qwen4ExpPairAttention {
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
             let plan = lock.withLock({ attentionPlan }), valid(banks)
         else { return nil }
+        if let sb = lock.withLock({ attentionSBPlan }),
+            let out = runSB(sb, pair.0, pair.1, banks)
+        {
+            return out
+        }
         return run(plan, pair.0, pair.1, inputs(banks))
+    }
+
+    private static func runSB(
+        _ sb: (mode: Int, sums: Launch, main: Launch), _ a: MLXArray, _ b: MLXArray,
+        _ banks: [Qwen4ExpTileProjection]
+    ) -> [MLXArray]? {
+        var inp = [MLXArray](); inp.reserveCapacity(12)
+        for bank in banks {
+            guard let p = Qwen4ExpVerifyTile8.q8SB(for: bank.weight, mode: sb.mode) else { return nil }
+            inp.append(bank.weight); inp.append(p.0); inp.append(p.1)
+        }
+        guard let s = sb.sums([a, b]).first else { return nil }
+        let out = sb.main([a, b, s] + inp); return out.count == 4 ? out : nil
+    }
+
+    static func prepareQ8SB(_ tuples: [[Qwen4ExpTileProjection]], interOK: Bool, sb20OK: Bool) -> (inter: Bool, sb20: Bool) {
+        lock.withLock { attentionSBPlan = nil }
+        guard let base = lock.withLock({ attentionPlan }), let sums = base.sums,
+            interOK || sb20OK, tuples.allSatisfy({ valid($0) })
+        else { return (false, false) }
+        let t = attentionSizes.map { ($0 + 3) / 4 }, probeSet = probes(2048, seed: 3)
+        eval(probeSet.flatMap { [$0.a, $0.b] })
+        var cs: [Int: (mode: Int, sums: Launch, main: Launch)] = [:]
+        for m in [1, 2] where (m == 1 ? interOK : sb20OK) {
+            let main = attentionSBKernel.prepare(
+                template: [("T", DType.bfloat16), ("SBM", m), ("T1", t[0]), ("T2", t[0] + t[1]), ("T3", t[0] + t[1] + t[2])],
+                grid: (32, 2, t.reduce(0, +)), threadGroup: (32, 2, 1),
+                outputShapes: attentionSizes.map { [1, 8, $0] }, outputDTypes: Array(repeating: .bfloat16, count: 4))
+            let c = (m, sums, main)
+            var ok = true
+            for banks in tuples where ok {
+                let bi = inputs(banks)
+                for p in probeSet where ok {
+                    guard let want = run(base, p.a, p.b, bi), (try? same(runSB(c, p.a, p.b, banks) ?? [], want)) == true else { ok = false; break }
+                }
+            }
+            if ok { cs[m] = c }
+        }
+        guard !cs.isEmpty else { return (false, false) }
+        let w = Qwen4ExpVerifyTile8.pickWinner("qsa_qkvi r8", count: tuples.count, interOK: cs[1] != nil, sb20OK: cs[2] != nil) { m, i in
+            let b = tuples[i], p = probeSet[i % probeSet.count]
+            return m == 0 ? run(base, p.a, p.b, inputs(b)) : cs[m].flatMap { runSB($0, p.a, p.b, b) }
+        }
+        if let c = cs[w] { lock.withLock { attentionSBPlan = c }; return (w == 1, w == 2) }
+        return (false, false)
     }
 
     private static func valid(_ banks: [Qwen4ExpTileProjection]) -> Bool {
@@ -418,4 +469,17 @@ enum Qwen4ExpPairAttention {
         outputNames: ["y0", "y1", "y2", "y3"],
         source: attentionSource(hasSums: true),
         header: header, ensureRowContiguous: true)
+
+    private static let attentionSBKernel = MLXFast.metalKernel(
+        name: "qwen4_pair_attention_inputs_sb",
+        inputNames: ["x", "x2", "sums"] + (0 ..< 4).flatMap { ["w\($0)", "sb\($0)", "tbl\($0)"] },
+        outputNames: ["y0", "y1", "y2", "y3"],
+        source: """
+const uint sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup,z=threadgroup_position_in_grid.z;
+if(z<uint(T1))q8_sb_project<T,2048,8,2,SBM,true,true>(x,x2,sums,w0,sb0,tbl0,y0,8192u,(z*2u+sg)*2u,0u,lane);
+else if(z<uint(T2))q8_sb_project<T,2048,8,2,SBM,true,true>(x,x2,sums,w1,sb1,tbl1,y1,512u,((z-uint(T1))*2u+sg)*2u,0u,lane);
+else if(z<uint(T3))q8_sb_project<T,2048,8,2,SBM,true,true>(x,x2,sums,w2,sb2,tbl2,y2,512u,((z-uint(T2))*2u+sg)*2u,0u,lane);
+else q8_sb_project<T,2048,8,2,SBM,true,true>(x,x2,sums,w3,sb3,tbl3,y3,128u,((z-uint(T3))*2u+sg)*2u,0u,lane);
+""",
+        header: Qwen4ExpVerifyTile8.q8SBHeader, ensureRowContiguous: true)
 }

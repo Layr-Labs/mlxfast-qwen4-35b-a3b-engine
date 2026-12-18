@@ -18,7 +18,7 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpPrefillMoEAhead {
-    enum Mode: Int, Sendable { case base64 = 0, bn128Reg, bn128Deep, bn128TgpX }
+    enum Mode: Int, Sendable { case base64 = 0, bn128Reg, bn128Deep, bn128TgpX, bn256TgpX }
 
     struct Spec: Sendable {
         let ahead: Int, early: Bool, mode: Mode, gx: Int
@@ -29,6 +29,7 @@ enum Qwen4ExpPrefillMoEAhead {
             case .bn128Reg: return "bn128-reg\(sfx)"
             case .bn128Deep: return "bn128-\(ahead)ec\(sfx)"
             case .bn128TgpX: return "bn128-tgpx\(sfx)"
+            case .bn256TgpX: return "bn256-tgpx\(sfx)"
             }
         }
     }
@@ -69,6 +70,9 @@ enum Qwen4ExpPrefillMoEAhead {
             if ov == "bn128_tgpx" || ov == "force" {
                 return [Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64)]
             }
+            if ov == "bn256_tgpx" {
+                return [Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64)]
+            }
         }
         return [
             base,
@@ -77,6 +81,8 @@ enum Qwen4ExpPrefillMoEAhead {
             Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 64),
             Spec(ahead: 1, early: true, mode: .bn128Reg, gx: 8),
             Spec(ahead: 1, early: true, mode: .bn128TgpX, gx: 8),
+            Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 64),
+            Spec(ahead: 1, early: true, mode: .bn256TgpX, gx: 8),
         ]
     }
 
@@ -242,6 +248,17 @@ enum Qwen4ExpPrefillMoEAhead {
                 grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
                 outputShapes: outShape, outputDTypes: [x.dtype])[0]
         }
+        if spec.mode == .bn256TgpX {
+            let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
+            return tgpX256Kernel(
+                inputs,
+                template: [
+                    ("T", x.dtype), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("GX", gx),
+                ],
+                grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: outShape, outputDTypes: [x.dtype])[0]
+        }
         let groups = (sorted.maxTiles + gx - 1) / gx * (n / 128)
         let kObj = spec.mode == .bn128TgpX ? tgpXKernel : (spec.mode == .bn128Reg ? bn128RegKernel : bn128DeepKernel)
         var tmpl: [(String, any KernelTemplateArg)] = [
@@ -287,6 +304,14 @@ enum Qwen4ExpPrefillMoEAhead {
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let tgpX256Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_ahead_bn256_tgpx",
+        inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
+        outputNames: ["y"],
+        source: "threadgroup T Xs[2 * 32 * 72]; const uint32_t tc = tile_count[0]; qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX>(x, w, scales, biases, tiles, tc, row_map, y, Xs, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);",
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
+        ensureRowContiguous: true, mathMode: .safe)
+
     private static let source = """
 const uint32_t tc = tile_count[0];
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, EARLY, GX>(
@@ -320,14 +345,21 @@ struct Qwen4NAXMultiply { template <typename T> T operator()(T x, T y) thread { 
 
 template <typename T> struct WeightSlot { uint4 r0, r1; uint sb; };
 
-template <typename T, bool EPI, int N_C, int K_C, int BN>
+template <typename T, bool EPI, int N_C, int K_C, int BN, bool PANEL = false>
 struct AheadLoader {
   const device uint32_t* src;
+  uint threadLane;
   const device T* scales;
   const device T* biases;
   METAL_FUNC AheadLoader(
       const device uint32_t* w, const device T* sc, const device T* bi,
-      const uint expert, const int col_block, const uint lid) thread {
+      const uint expert, const int col_block, const uint lid, const uint lane = 0) thread {
+    if constexpr (PANEL) {
+      const uint group = (expert * N_C + col_block * BN + (lid & ~31u)) / 32u;
+      threadLane = lane;
+      src = w + group * (K_C / kGS) * 288u;
+      return;
+    }
     const int row = int(lid);
     const int r = EPI
         ? ((row / 16) & 1) * (N_C / 2) + col_block * (BN / 2) + ((row / 16) >> 1) * 16 + (row & 15)
@@ -338,25 +370,43 @@ struct AheadLoader {
     biases = bi + wr * size_t(K_C / kGS);
   }
   METAL_FUNC void fetch(thread WeightSlot<T>& dst, const int kb) const thread {
+    if constexpr (PANEL) {
+      const device uint* panel = src + kb * 288;
+      dst.sb = panel[threadLane];
+      dst.r0 = uint4(*(const device packed_uint4*)(panel + 32 + 4 * threadLane));
+      dst.r1 = uint4(*(const device packed_uint4*)(panel + 160 + 4 * threadLane));
+      return;
+    }
     const device packed_uint4* p = (const device packed_uint4*)(src + kb * 8);
     dst.r0 = uint4(p[0]); dst.r1 = uint4(p[1]);
     dst.sb = as_type<uint>(ushort2(as_type<ushort>(scales[kb]), as_type<ushort>(biases[kb])));
   }
   METAL_FUNC void fetch_lo(thread WeightSlot<T>& dst, const int kb) const thread {
+    if constexpr (PANEL) {
+      const device uint* panel = src + kb * 288;
+      dst.sb = panel[threadLane];
+      dst.r0 = uint4(*(const device packed_uint4*)(panel + 32 + 4 * threadLane));
+      return;
+    }
     const device packed_uint4* p = (const device packed_uint4*)(src + kb * 8);
     dst.r0 = uint4(p[0]);
     dst.sb = as_type<uint>(ushort2(as_type<ushort>(scales[kb]), as_type<ushort>(biases[kb])));
   }
   METAL_FUNC void fetch_hi(thread WeightSlot<T>& dst, const int kb) const thread {
+    if constexpr (PANEL) {
+      const device uint* panel = src + kb * 288;
+      dst.r1 = uint4(*(const device packed_uint4*)(panel + 160 + 4 * threadLane));
+      return;
+    }
     const device packed_uint4* p = (const device packed_uint4*)(src + kb * 8);
     dst.r1 = uint4(p[1]);
   }
 };
 
-template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF>
+template <typename T, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, short kF, bool BYTES = false, bool PANEL = false>
 METAL_FUNC void ahead_loop(
     const device T* x, const thread uint (*x_off)[2],
-    const thread AheadLoader<T, EPI, N_C, K_C, BN>& loader,
+    const thread AheadLoader<T, EPI, N_C, K_C, BN, PANEL>& loader,
     device T* y, const int row_start, const int rows, const int col_block,
     const uint sgid, const uint lane) {
   constexpr int K_it = K_C / kBK;
@@ -405,13 +455,22 @@ METAL_FUNC void ahead_loop(
             a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
           }
         }
-        const ushort4 packs = transpose_packs(sub == 0 ? uint2(w4.x, w4.y) : uint2(w4.z, w4.w), lane);
+        const uint2 words = sub == 0 ? uint2(w4.x, w4.y) : uint2(w4.z, w4.w);
+        const ushort4 packs = PANEL ? as_type<ushort4>(words) : transpose_packs(words, lane);
         STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
           const ushort2 u = as_type<ushort2>(sh_sb[r]);
           const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-            const uint qv = (uint(packs[r]) >> (4 * j)) & 0xfu;
-            ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(sr * float(qv) + br);
+          if constexpr (BYTES) {
+            const uint code = (w4[r] >> (4 * sub)) & 0x0f0f0f0fu;
+            const half4 qv = half4(as_type<uchar4>(code));
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
+              ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(sr * float(qv[j]) + br);
+            }
+          } else {
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
+              const uint qv = (uint(packs[r]) >> (4 * j)) & 0xfu;
+              ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(sr * float(qv) + br);
+            }
           }
         }
         if constexpr (!EARLY) {
@@ -466,7 +525,7 @@ METAL_FUNC void ahead_loop(
   }
 }
 
-template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX>
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int BN, int AHEAD, bool EARLY, int GX, bool PANEL = false, bool BYTES = false>
 METAL_FUNC void run_tile(
     const device T* x, const device uint32_t* w, const device T* scales,
     const device T* biases, const device uint32_t* tiles, const uint32_t tc,
@@ -480,7 +539,7 @@ METAL_FUNC void run_tile(
   if (rows <= 0) return;
   const short m_frags = short((rows + 15) / 16);
   const short2 sc = BaseNAXFrag::get_coord();
-  AheadLoader<T, EPI, N_C, K_C, BN> loader(w, scales, biases, desc.y, col_block, sgid * 32 + uint(sc.y + 2 * sc.x));
+  AheadLoader<T, EPI, N_C, K_C, BN, PANEL> loader(w, scales, biases, desc.y, col_block, sgid * 32 + uint(sc.y + 2 * sc.x), lane);
   uint x_off[kTM][2];
   STEEL_PRAGMA_UNROLL for (short i = 0; i < kTM; i++) {
     STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
@@ -493,9 +552,9 @@ METAL_FUNC void run_tile(
     }
   }
   if (m_frags <= 1) {
-    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 1>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane);
+    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 1, BYTES, PANEL>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane);
   } else {
-    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 2>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane);
+    ahead_loop<T, EPI, N_C, K_C, BN, AHEAD, EARLY, 2, BYTES, PANEL>(x, x_off, loader, y, row_start, rows, col_block, sgid, lane);
   }
 }
 }
@@ -697,4 +756,402 @@ METAL_FUNC void run_bn128_tgpx(
 }
 
 """#
+
+    /// `BN=256` (`8` SGs/TG, 1 coalesced `uint4` x-load/thread, `9,216 B` TGP, `2 TGs/core`)
+    /// with compile-time `kF=1` vs `kF=2` specialization (`104 GPR, 0 B spill` on `g17s`).
+    private static let bn256Header = #"""
+namespace qwen4_ahead {
+template <typename T, bool EPI, int N_C, int K_C, short kF, bool PANEL = false, bool BYTES = false>
+METAL_FUNC void bn256_tgpx_loop(
+    const device T* x_ld, bool ld_act, threadgroup T* Xs,
+    const device uint32_t* wsrc, const device T* sc_src, const device T* bi_src,
+    device T* y, int row_start, int rows, int col_block, uint sgid, uint lane, uint tid, short2 sc) {
+  constexpr int K_it = K_C / kBK, kLDX = 72, kS = 32 * kLDX;
+  const int ld_r = int(tid >> 3), ld_c = int(tid & 7u) * 8;
+  uint4 r0, r1;
+  uint sb;
+  if constexpr (PANEL) {
+    sb = wsrc[lane];
+    r0 = uint4(*(const device packed_uint4*)(wsrc + 32 + 4 * lane));
+    r1 = uint4(*(const device packed_uint4*)(wsrc + 160 + 4 * lane));
+  } else {
+    const device packed_uint4* wp0 = (const device packed_uint4*)wsrc;
+    r0 = uint4(wp0[0]); r1 = uint4(wp0[1]);
+    sb = as_type<uint>(vec<T, 2>(sc_src[0], bi_src[0]));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr auto desc_m = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_m, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+  using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+  auto c0 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  auto c1 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  STEEL_PRAGMA_UNROLL for (short e = 0; e < 16; e++) { c0[e] = 0.0f; if constexpr (kF > 1) c1[e] = 0.0f; }
+  STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++) {
+    uint4 sh_sb;
+    STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) sh_sb[rr] = simd_shuffle(sb, ushort((lane & ~9u) | uint((rr & 1) + (rr >> 1) * 8)));
+    const threadgroup T* xs_cur = Xs + (kb & 1) * kS;
+    if (kb + 1 < K_it && ld_act) {
+      *(threadgroup uint4*)(Xs + ((kb + 1) & 1) * kS + ld_r * kLDX + ld_c) = *(const device uint4*)(x_ld + (kb + 1) * kBK);
+    }
+    STEEL_PRAGMA_NO_UNROLL for (short s4 = 0; s4 < 4; s4++) {
+      const int kc = int(s4) * 16 + int(sc.x);
+      const vec<T, 4> a00 = *(const threadgroup vec<T, 4>*)(xs_cur + int(sc.y) * kLDX + kc);
+      const vec<T, 4> a01 = *(const threadgroup vec<T, 4>*)(xs_cur + (int(sc.y) + 8) * kLDX + kc);
+      const uint4 w4 = (s4 < 2) ? r0 : r1;
+      const uint2 w2 = (s4 & 1) ? uint2(w4.z, w4.w) : uint2(w4.x, w4.y);
+      if (s4 == 1 && kb + 1 < K_it) {
+        if constexpr (PANEL) {
+          const device uint* p = wsrc + (kb + 1) * 288;
+          sb = p[lane];
+          r0 = uint4(*(const device packed_uint4*)(p + 32 + 4 * lane));
+        } else {
+          const device packed_uint4* p = (const device packed_uint4*)(wsrc + (kb + 1) * 8);
+          r0 = uint4(p[0]); sb = as_type<uint>(vec<T, 2>(sc_src[kb + 1], bi_src[kb + 1]));
+        }
+      } else if (s4 == 3 && kb + 1 < K_it) {
+        if constexpr (PANEL) r1 = uint4(*(const device packed_uint4*)(wsrc + (kb + 1) * 288 + 160 + 4 * lane));
+        else r1 = uint4(((const device packed_uint4*)(wsrc + (kb + 1) * 8))[1]);
+      }
+      const ushort4 packs = PANEL ? as_type<ushort4>(w2) : transpose_packs(w2, lane);
+      STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
+        const vec<T, 2> v = as_type<vec<T, 2>>(sh_sb[rr]); const float srf = float(v[0]), brf = float(v[1]);
+        if constexpr (BYTES) {
+          const uint code = (w4[rr] >> (4 * (s4 & 1))) & 0x0f0f0f0fu;
+          const half4 qv = half4(as_type<uchar4>(code));
+          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float(qv[j]) + brf);
+        } else {
+          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float((uint(packs[rr]) >> (4 * j)) & 0xfu) + brf);
+        }
+      }
+      STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+      op.run(ct_a, ct_b, c0);
+      if constexpr (kF > 1) {
+        const vec<T, 4> a10 = *(const threadgroup vec<T, 4>*)(xs_cur + (16 + int(sc.y)) * kLDX + kc);
+        const vec<T, 4> a11 = *(const threadgroup vec<T, 4>*)(xs_cur + (24 + int(sc.y)) * kLDX + kc);
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
+        op.run(ct_a, ct_b, c1);
+      }
+    }
+    if (kb + 1 < K_it) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if constexpr (EPI) {
+    device T* yb = y + size_t(row_start) * size_t(N_C / 2) + col_block * 128 + 16 * sgid;
+    st_epi16(c0, yb, N_C / 2, sc, 0, rows); if constexpr (kF > 1) st_epi16(c1, yb, N_C / 2, sc, 16, rows);
+  } else {
+    device T* yb = y + size_t(row_start) * size_t(N_C) + col_block * 256 + kSN * sgid;
+    st_lin16(c0, yb, N_C, sc, 0, rows); if constexpr (kF > 1) st_lin16(c1, yb, N_C, sc, 16, rows);
+  }
+}
+
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int GX, bool PANEL = false, bool BYTES = false>
+METAL_FUNC void run_bn256_tgpx(
+    const device T* x, const device uint32_t* w, const device T* scales,
+    const device T* biases, const device uint32_t* tiles, const uint32_t tc,
+    const device uint32_t* row_map, device T* y, threadgroup T* Xs, uint3 tg, uint sgid, uint lane) {
+  constexpr int col_blocks = N_C / 256, kLDX = 72;
+  const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+  if (tile >= int(tc)) return;
+  const int col_block = int(tg.y % uint(col_blocks));
+  const uint4 desc = *((const device uint4*)tiles + tile);
+  const int row_start = int(desc.x), rows = min(int(kSM), int(desc.z));
+  if (rows <= 0) return;
+  const uint tid = sgid * 32u + lane;
+  const int ld_r = int(tid >> 3), ld_c = int(tid & 7u) * 8;
+  const bool two_frags = rows > 16, ld_act = two_frags || ld_r < 16;
+  const int sr = row_start + min(ld_r, rows - 1);
+  const device T* x_ld = x + size_t(ROW_MAP ? row_map[sr] : uint(sr)) * size_t(K_C) + ld_c;
+  if (ld_act) *(threadgroup uint4*)(Xs + ld_r * kLDX + ld_c) = *(const device uint4*)x_ld;
+  const short2 sc = BaseNAXFrag::get_coord();
+  const device uint32_t* wsrc;
+  const device T* sc_src = nullptr, *bi_src = nullptr;
+  if constexpr (PANEL) {
+    const uint group = (desc.y * uint(N_C) + uint(col_block * 256) + sgid * 32u) / 32u;
+    wsrc = w + size_t(group) * size_t(K_C / kGS) * 288u;
+  } else {
+    const int row = int(sgid * 32 + uint(sc.y + 2 * sc.x));
+    const int r = EPI ? ((row / 16) & 1) * (N_C / 2) + col_block * 128 + ((row / 16) >> 1) * 16 + (row & 15) : col_block * 256 + row;
+    const size_t wr = size_t(desc.y) * size_t(N_C) + size_t(r);
+    wsrc = w + wr * size_t(K_C / 8);
+    sc_src = scales + wr * size_t(K_C / kGS);
+    bi_src = biases + wr * size_t(K_C / kGS);
+  }
+  if (two_frags) bn256_tgpx_loop<T, EPI, N_C, K_C, 2, PANEL, BYTES>(x_ld, ld_act, Xs, wsrc, sc_src, bi_src, y, row_start, rows, col_block, sgid, lane, tid, sc);
+  else bn256_tgpx_loop<T, EPI, N_C, K_C, 1, PANEL, BYTES>(x_ld, ld_act, Xs, wsrc, sc_src, bi_src, y, row_start, rows, col_block, sgid, lane, tid, sc);
+}
+}
+
+"""#
+}
+
+// Lossless 1,152 B coalesced prompt panels (32 rows x 64 K per SG, pre-transposed).
+// Shared by BN=64 (`b3674e6f`) and BN=256 (`tgpx`, 4x fewer x reads).
+// Kill/override: `DARKBLOOM_QWEN4_PFMOE_PANELS=0|race|force|bn256`.
+extension Qwen4ExpPrefillMoEAhead {
+    private static let packKernel = MLXFast.metalKernel(
+        name: "qwen4_pack_prompt_panels",
+        inputNames: ["w", "scales", "biases"], outputNames: ["panels"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y;
+            const uint e = threadgroup_position_in_grid.z;
+            const uint stripe = g / (K_C / 64);
+            const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+            qwen4_ahead::AheadLoader<T, EPI, N_C, K_C, 64> loader(
+                w, scales, biases, e, stripe / 2, (stripe & 1) * 32 + uint(sc.y + 2 * sc.x), lane);
+            qwen4_ahead::WeightSlot<T> slot;
+            loader.fetch(slot, g % (K_C / 64));
+            device uint* dst = panels + (e * (N_C / 32) * (K_C / 64) + g) * 288u;
+            dst[lane] = slot.sb;
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+                const uint4 v = h == 0 ? slot.r0 : slot.r1;
+                const ushort4 lo = qwen4_ahead::transpose_packs(v.xy, lane);
+                const ushort4 hi = qwen4_ahead::transpose_packs(v.zw, lane);
+                uint4 out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+                if constexpr (BYTES) {
+                    out = uint4(0);
+                    for (uint j = 0; j < 4; ++j) {
+                        out |= (((uint4(lo) >> (4u * j)) & 15u)
+                             | (((uint4(hi) >> (4u * j)) & 15u) << 4u)) << (8u * j);
+                    }
+                }
+                *(device packed_uint4*)(dst + 32 + h * 128 + lane * 4) = packed_uint4(out);
+            }
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let checkKernel = MLXFast.metalKernel(
+        name: "qwen4_check_prompt_panels",
+        inputNames: ["w", "scales", "biases", "panels"], outputNames: ["bad"],
+        source: """
+            const uint l = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y;
+            const uint e = threadgroup_position_in_grid.z;
+            const uint stripe = g / (K_C / 64);
+            const uint kb = g % (K_C / 64);
+            const uint index = e * (N_C / 32) * (K_C / 64) + g;
+            const device uint* p = panels + index * 288u;
+            const uint col = (l & 1u) + ((l >> 2) & 2u);
+            const uint base = e * N_C + stripe * (EPI ? 16u : 32u)
+                              + ((l >> 1) & 3u) + ((l >> 2) & 4u);
+            bool mismatch = false;
+            for (uint r = 0; r < 4; ++r) {
+                const uint row = base + (r & 1u) * 8u + (r >> 1) * (EPI ? N_C / 2 : 16);
+                const uint group = row * (K_C / 64) + kb;
+                const uint owner = (l & ~9u) + (r & 1u) + (r >> 1) * 8u;
+                if (col == 0) {
+                    const uint sb = uint(as_type<ushort>(scales[group]))
+                                  | (uint(as_type<ushort>(biases[group])) << 16);
+                    mismatch |= p[owner] != sb;
+                }
+                for (uint i = 0; i < 4; ++i) {
+                    const uint word = w[group * 8u + 2u * i + col / 2u];
+                    const uint start = 32u + (i / 2u) * 128u + 4u * l;
+                    const ushort want = ushort(word >> (16u * (col & 1u)));
+                    if (BYTES) {
+                        const uint got = p[start + r] >> (4u * (i & 1u));
+                        for (uint j = 0; j < 4; ++j) {
+                            mismatch |= ((got >> (8u * j)) & 15u) != ((uint(want) >> (4u * j)) & 15u);
+                        }
+                    } else {
+                        const uint got = p[start + 2u * (i & 1u) + r / 2u];
+                        mismatch |= want != ushort(got >> (16u * (r & 1u)));
+                    }
+                }
+            }
+            if (l == 0u) bad[index] = uint(simd_any(mismatch));
+            """, ensureRowContiguous: true)
+
+    private static let panelKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 64, AHEAD, true, GX, true, BYTES>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel256Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup T Xs[2 * 32 * 72];
+            qwen4_ahead::run_bn256_tgpx<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y, Xs,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    typealias Bank = Qwen4ExpSparseMoePrefill.Bank
+
+    struct Panel {
+        let bank: Bank
+        let data: MLXArray
+        let gateUp: Bool
+        let ahead: Int
+        let bytePairs: Bool
+        let bn256: Bool
+        let gx: Int
+
+        var label: String {
+            bn256 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)" : "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)"
+        }
+
+        func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
+            -> MLXArray
+        {
+            let n = bank.weight.dim(1), k = bank.weight.dim(2) * 8
+            let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
+            let inputs = [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
+            if bn256 {
+                let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
+                return panel256Kernel(
+                    inputs,
+                    template: [
+                        ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                        ("N_C", n), ("K_C", k), ("GX", gx), ("BYTES", bytePairs),
+                    ],
+                    grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
+                    outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+            }
+            let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
+            return panelKernel(
+                inputs,
+                template: [
+                    ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                    ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
+                ],
+                grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+        }
+
+        func matches(_ other: Bank) -> Bool {
+            bank.weight === other.weight && bank.scales === other.scales && bank.biases === other.biases
+        }
+    }
+
+    final class Panels {
+        var up: Panel?
+        var down: Panel?
+    }
+
+    private static let panelsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        return r == "bn256" ? "bn256" : (r == "force" ? "force" : "race")
+    }()
+
+    private static func pack(_ bank: Bank, gateUp: Bool, bytePairs: Bool) throws -> MLXArray? {
+        let n = gateUp ? 1024 : 2048, k = gateUp ? 2048 : 512
+        guard bank.bits == 4, bank.groupSize == 64, bank.weight.dtype == .uint32,
+            bank.weight.shape == [256, n, k / 8], bank.scales.dtype == .bfloat16,
+            bank.biases.dtype == .bfloat16, bank.scales.shape == [256, n, k / 64],
+            bank.biases.shape == bank.scales.shape
+        else { return nil }
+        let groups = n / 32 * (k / 64)
+        let template: [(String, any KernelTemplateArg)] = [
+            ("EPI", gateUp), ("N_C", n), ("K_C", k), ("BYTES", bytePairs),
+        ]
+        let src = [bank.weight, bank.scales, bank.biases]
+        let packed = packKernel(
+            src, template: template + [("T", DType.bfloat16)],
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups, 288]], outputDTypes: [.uint32])
+        guard packed.count == 1 else { return nil }
+        let check = checkKernel(
+            src + packed, template: template,
+            grid: (32, groups, 256), threadGroup: (32, 1, 1),
+            outputShapes: [[256, groups]], outputDTypes: [.uint32])
+        guard check.count == 1 else { return nil }
+        let errors = check[0].sum()
+        try checkedEval(errors)
+        return errors.item(UInt32.self) == 0 ? packed[0] : nil
+    }
+
+    private static func choosePanel(_ probes: [RaceProbe], gateUp: Bool) throws -> Panel? {
+        guard probes.count == 3, let bank = probes.first?.bank else { return nil }
+        func original(_ p: RaceProbe) -> MLXArray { evalIncumbent(p) }
+        let reference = probes.map(original)
+        try checkedEval(reference)
+        let timed = probes.filter { $0.sorted.ids.size == 512 * 8 }
+        guard timed.count == 2 else { return nil }
+        var best: Panel?
+        for bytePairs in [false, true] {
+            guard let data = try pack(bank, gateUp: gateUp, bytePairs: bytePairs) else { continue }
+            var cands = [Panel]()
+            if panelsMode == "bn256" {
+                cands.append(Panel(bank: bank, data: data, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
+            } else {
+                for ahead in [1, 2, 3] {
+                    cands.append(Panel(bank: bank, data: data, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32))
+                }
+                for gx in [8, 32] {
+                    cands.append(Panel(bank: bank, data: data, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
+                }
+            }
+            for candidate in cands {
+                var exact = true
+                for (p, want) in zip(probes, reference) {
+                    let got = candidate.project(p.x, p.sorted, p.rowMap)
+                    try checkedEval(got)
+                    if !Qwen4ExpPrefillMoE.sameBits(want, got) { exact = false; break }
+                }
+                guard exact else {
+                    log("panels \(candidate.label) gateUp=\(gateUp) mismatch")
+                    continue
+                }
+                if panelsMode == "force" || panelsMode == "bn256" {
+                    log("panels \(candidate.label) gateUp=\(gateUp) forced")
+                    return candidate
+                }
+                let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
+                    timed.map { p in (alt ? candidate : best)?.project(p.x, p.sorted, p.rowMap) ?? original(p) }
+                }
+                log(String(format: "panels %@ gateUp=%@ vs %@ ratio=%.4f", candidate.label, "\(gateUp)", best?.label ?? "incumbent", result.ratio))
+                if result.won { best = candidate }
+            }
+        }
+        return best
+    }
+
+    static func preparePanels(_ layers: [Qwen4ExpDecoderLayer], probes: [RaceProbe]) {
+        for layer in layers { layer.promptPanels.up = nil; layer.promptPanels.down = nil }
+        guard master, panelsMode != "off",
+            Qwen4ExpPrefillMoERegFast.enabled, !Qwen4ExpPackedScales.promptEnabled,
+            !layers.isEmpty, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let bytes = layers.count * 256 * 3 * 2048 * 512 / 64 * 36
+        let ram = Int(ProcessInfo.processInfo.physicalMemory)
+        guard bytes <= ram / 5,
+            Memory.activeMemory + bytes + (16 << 30) <= min(ram, Memory.memoryLimit)
+        else { return }
+        for gateUp in [true, false] {
+            guard let winner = try? withError({
+                try choosePanel(probes.filter { $0.gateUp == gateUp }, gateUp: gateUp)
+            }) else { continue }
+            var installed = 0
+            for layer in layers {
+                guard let banks = Qwen4ExpSparseMoePrefill.expertBanks(layer.mlp.switchMLP) else { continue }
+                let bank = gateUp ? banks.gateUp : banks.down
+                let panel: Panel
+                if winner.matches(bank) {
+                    panel = winner
+                } else {
+                    guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
+                    panel = Panel(bank: bank, data: data, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                }
+                if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
+                installed += 1
+            }
+            log("panels \(winner.label) gateUp=\(gateUp) installed=\(installed)")
+        }
+    }
 }

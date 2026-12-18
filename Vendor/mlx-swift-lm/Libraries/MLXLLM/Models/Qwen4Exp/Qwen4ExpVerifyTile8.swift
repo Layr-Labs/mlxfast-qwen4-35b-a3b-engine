@@ -91,7 +91,11 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             else { return nil }
             let outputs: [MLXArray]
             let sums = Qwen4ExpVerifyTile8.window?.inputSums.flatMap { $0.joined === launch ? $0 : nil }
-            if let split, let parts {
+            if let sb = Qwen4ExpVerifyTile8.window?.pairedInputSB,
+                let out = sb.run((sb.split != nil && parts != nil) ? nil : x, w, parts)
+            {
+                outputs = out
+            } else if let split, let parts {
                 outputs = sums?.split(parts.0, parts.1, w, scales, biases)
                     ?? split([parts.0, parts.1, w, scales, biases])
             } else {
@@ -145,6 +149,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         /// (`PairSums`), checked at load against the launch in `joined`.
         var inputSums: PairSums? = nil
         var outputSums: PairSums? = nil
+        var pairedInputSB: SBLaunch? = nil
+        var pairedOutputSB: SBLaunch? = nil
+        var sbLaunches = [Int: (mode: Int, launch: MLXFast.MLXFastKernel.Launch)]()
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
 
         func apply(
@@ -158,7 +165,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 Qwen4ExpAffineQMV.isEnabled(environment: environment),
                 let (weight, scales, biases) = packed(q, k: k, n: n)
             else { return nil }
-            let outputs = launch([x, weight, scales, biases])
+            let outputs: [MLXArray]
+            if let sb = sbLaunches[k], let packedSB = Qwen4ExpVerifyTile8.q8SB(for: weight, mode: sb.mode) {
+                outputs = sb.launch([x, weight, packedSB.0, packedSB.1])
+            } else {
+                outputs = launch([x, weight, scales, biases])
+            }
             return outputs.count == 1 ? checked(outputs[0], rows: rows, n: n) : nil
         }
     }
@@ -310,7 +322,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         else { return nil }
         let outputs: [MLXArray]
         let sums = window?.outputSums.flatMap { $0.joined === launch ? $0 : nil }
-        if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
+        if let sb = window?.pairedOutputSB, let out = sb.run(
+            (joined?.shape == [1, 8, 4096] && joined?.dtype == .bfloat16) ? joined : nil, w, (first, second),
+            (fusedOutputSumsEnabled && precomputedSums?.shape == [4096] && precomputedSums?.dtype == .float32) ? precomputedSums : nil)
+        {
+            outputs = out
+        } else if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
             if let sums, fusedOutputSumsEnabled, let precomputedSums,
                 precomputedSums.shape == [4096], precomputedSums.dtype == .float32
             {
@@ -1389,4 +1406,248 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
           }
         }
         """
+
+    // MARK: - Lossless Q8 scale/bias compression (inter uint32 & SB20i)
+    /// `DARKBLOOM_QWEN4_Q8_SB_PACK=0|race|force|inter|sb20` (default `race`).
+    static let q8SBMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SB_PACK"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "no", "off"].contains(r) { return "off" }
+        return r == "inter" ? "inter" : (["sb20", "force", "1", "true", "on", "yes"].contains(r) ? "sb20" : "race")
+    }()
+    struct SBLaunch: Sendable {
+        let mode: Int
+        let main: MLXFast.MLXFastKernel.Launch
+        let split, sums, sumsSplit: MLXFast.MLXFastKernel.Launch?
+        func run(_ j: MLXArray?, _ w: MLXArray, _ sp: (MLXArray, MLXArray)? = nil, _ ps: MLXArray? = nil) -> [MLXArray]? {
+            guard let p = q8SB(for: w, mode: mode) else { return nil }
+            if let j {
+                if let ps, sums != nil { return main([j, ps, w, p.0, p.1]) }
+                return sums.map { $0([j]).first.map { main([j, $0, w, p.0, p.1]) } } ?? main([j, w, p.0, p.1])
+            }
+            guard let sp else { return nil }
+            if let split { return sumsSplit.map { $0([sp.0, sp.1]).first.map { split([sp.0, sp.1, $0, w, p.0, p.1]) } } ?? split([sp.0, sp.1, w, p.0, p.1]) }
+            let b = concatenated([sp.0, sp.1], axis: 1)
+            return sums.map { $0([b]).first.map { main([b, $0, w, p.0, p.1]) } } ?? main([b, w, p.0, p.1])
+        }
+    }
+    private struct Q8SBEntry: @unchecked Sendable {
+        let ctx: UnsafeMutableRawPointer?
+        var inter, sb20, tbl: MLXArray?
+    }
+    private static let sbLock = NSLock()
+    nonisolated(unsafe) private static var sbEntries = [UnsafeMutableRawPointer: Q8SBEntry]()
+    nonisolated(unsafe) private static let dummyTbl: MLXArray = { let a = MLXArray.zeros([8], dtype: .uint32); eval(a); return a }()
+    static func q8SB(for weight: MLXArray, mode: Int) -> (MLXArray, MLXArray)? {
+        guard let k = weight.ctx.ctx else { return nil }
+        return sbLock.withLock {
+            guard let e = sbEntries[k], e.ctx == k else { return nil }
+            return mode == 1 ? e.inter.map { ($0, dummyTbl) } : (mode == 2 ? e.sb20.flatMap { v in e.tbl.map { (v, $0) } } : nil)
+        }
+    }
+    /// Shared 0-ULP Metal header (`SBM=1`: inter uint32, `SBM=2`: SB20i `esLo=114,dLo=4`).
+    /// Hoists `lo/hi` per row with `t` unrolled: `47-63 GPR` (`r<=4`), `86-95 GPR` (`r8`), `0 B` spill on `g17s`.
+    static let q8SBHeader = Qwen4ExpLaneSums.header + """
+inline float2 q8_sb20(uint p,uint nib,const device uint* tbl){
+  const uint fd=nib>>1;
+  if(fd==0){const uint t=tbl[(p&0xffffu)|((nib&1u)<<16)];return float2(as_type<float>(t&0xffff0000u),as_type<float>(t<<16));}
+  const uint es=114u+((p>>15)|((nib&1u)<<1)),eb=es+fd+3u,sg=(p>>14)&1u;
+  return float2(as_type<float>(((sg<<15)|(es<<7)|(p&127u))<<16),as_type<float>((((sg^1u)<<15)|(eb<<7)|((p>>7)&127u))<<16));
+}
+template<typename T,int K,int TC,int R,int SBM,bool HS,bool SP>
+inline void q8_sb_project(const device T* xa,const device T* xb,const device float* sums,const device uint* w,const device uint* sb,const device uint* tbl,device T* y,uint ns,uint start,uint t0,uint lane){
+  static_assert(alignof(packed_uint2)==4&&alignof(packed_ushort4)==2&&K%2048==0,"align");
+  if(start>=ns)return;
+  const uint base=min(start,ns-uint(R));
+  constexpr uint G=uint(K)/64u,W20=(uint(K)/512u)*5u;
+  float res[TC][R]={};
+  #pragma clang loop unroll(disable)
+  for(uint st=0u;st<uint(K);st+=2048u){
+    uint fac[R];
+    _Pragma("clang loop unroll(full)") for(int r=0;r<R;++r)
+      fac[r]=(SBM==1)?sb[(base+uint(r))*G+(st>>6u)+lane]:(lane<20u?sb[(base+uint(r))*W20+((st>>9u)*5u)+lane]:0u);
+    #pragma clang loop unroll(disable)
+    for(uint sp=0u;sp<8u;++sp){
+      const uint col=st+sp*256u+lane*8u;const ushort own=ushort(sp*4u+(lane>>3u));
+      const ushort ps=(own>>3u)*5u+((own&7u)>>1u),nsrc=(own>>3u)*5u+4u;
+      const uint shp=(own&1u)?16u:0u,shn=(own&7u)*4u;
+      _Pragma("clang loop unroll(full)") for(int r=0;r<R;++r){
+        float sr,br;
+        if(SBM==1){const ushort2 p=as_type<ushort2>(simd_shuffle(fac[r],own));sr=float(as_type<T>(p.x));br=float(as_type<T>(p.y));}
+        else{const float2 v=q8_sb20((simd_shuffle(fac[r],ps)>>shp)&0xffffu,(simd_shuffle(fac[r],nsrc)>>shn)&0xfu,tbl);sr=v.x;br=v.y;}
+        const uint2 pw=uint2(*(const device packed_uint2*)(w+(base+uint(r))*(uint(K)/4u)+(col>>2u)));
+        const half4 lo=half4(as_type<uchar4>(pw.x)),hi=half4(as_type<uchar4>(pw.y));
+        _Pragma("clang loop unroll(full)") for(int t=0;t<TC;++t){
+          const device packed_ushort4* a=(const device packed_ushort4*)(((SP&&t>=4)?xb:xa)+uint(SP?(t&3):t)*uint(K)+col);
+          const float4 u=float4(as_type<vec<T,4>>(ushort4(a[0]))),v=float4(as_type<vec<T,4>>(ushort4(a[1])));
+          float sum;
+          if(HS) sum=sums[(t0+uint(t))*(uint(K)/8u)+(col>>3u)];
+          else{sum=0.0f;for(int j=0;j<4;++j)sum+=u[j];for(int j=0;j<4;++j)sum+=v[j];}
+          float d=0.0f;for(int j=0;j<4;++j)d+=u[j]*float(lo[j]);for(int j=0;j<4;++j)d+=v[j]*float(hi[j]);
+          const float term=sr*d+sum*br;res[t][r]+=term;
+        }
+      }
+    }
+  }
+  constexpr int NV=TC*R,NA0=NV<16?NV:16,NP=NA0<=4?4:(NA0<=8?8:16);
+  float flat[NP];_Pragma("clang loop unroll(full)") for(int i=0;i<NP;++i)flat[i]=i<NA0?res[i/R][i%R]:0.0f;
+  const float val0=qwen4_lane_sum<NP>(flat,lane);
+  if(lane<uint(NA0)){const uint r=lane%uint(R);if(base+r>=start)y[(t0+lane/uint(R))*ns+base+r]=T(val0);}
+}
+"""
+    private static let sbInterPackK = MLXFast.metalKernel(
+        name: "qwen4_q8_sb_inter_pack", inputNames: ["scales", "biases"], outputNames: ["out"],
+        source: "const uint i=thread_position_in_grid.x; if(i<uint(N_SIZE)*uint(G)) out[i]=as_type<uint>(ushort2(as_type<ushort>(scales[i]),as_type<ushort>(biases[i])));",
+        ensureRowContiguous: true)
+    private static let sb20PackK = MLXFast.metalKernel(
+        name: "qwen4_q8_sb20i_pack", inputNames: ["scales", "biases"],
+        outputNames: ["out", "esc", "counter", "bad"],
+        source: """
+const uint c=thread_position_in_grid.x; if(c>=uint(N_SIZE)*(uint(G)/8u)) return;
+const uint g0=c*8u, o=c*5u; uint ps[8], nib=0u;
+#define ST(p,i,v) atomic_store_explicit((p)+(i),(v),memory_order_relaxed)
+for(uint j=0u;j<8u;++j){
+  const uint rs=uint(as_type<ushort>(scales[g0+j])), rb=uint(as_type<ushort>(biases[g0+j]));
+  const uint sg=rs>>15, es=(rs>>7)&0xffu, sgb=rb>>15, eb=(rb>>7)&0xffu; uint p=0u, n=0u;
+  if(es>=114u&&es<=117u&&sgb==(sg^1u)&&eb>=es+4u&&eb<=es+10u){
+    const uint q=es-114u, fd=eb-es-3u; p=(rs&0x7fu)|((rb&0x7fu)<<7)|(sg<<14)|((q&1u)<<15); n=((q>>1)&1u)|(fd<<1);
+  } else {
+    const uint i=atomic_fetch_add_explicit(counter,1u,memory_order_relaxed);
+    if(i<uint(ESC_CAP)){ ST(esc,i,(rs<<16)|rb); p=i&0xffffu; n=(i>>16)&1u; }
+    else atomic_fetch_add_explicit(bad,1u,memory_order_relaxed);
+  }
+  const uint t=(n>>1)==0u?atomic_load_explicit(esc+((p&0xffffu)|((n&1u)<<16)),memory_order_relaxed):0u;
+  const float2 d=(n>>1)==0u?float2(as_type<float>(t&0xffff0000u),as_type<float>(t<<16)):q8_sb20(p,n,nullptr);
+  if(as_type<uint>(d.x)!=as_type<uint>(float(scales[g0+j]))||as_type<uint>(d.y)!=as_type<uint>(float(biases[g0+j])))
+    atomic_fetch_add_explicit(bad,1u,memory_order_relaxed);
+  ps[j]=p; nib|=(n&0xfu)<<(4u*j);
+}
+ST(out,o,ps[0]|(ps[1]<<16)); ST(out,o+1u,ps[2]|(ps[3]<<16)); ST(out,o+2u,ps[4]|(ps[5]<<16)); ST(out,o+3u,ps[6]|(ps[7]<<16)); ST(out,o+4u,nib);
+#undef ST
+""", header: q8SBHeader, ensureRowContiguous: true, atomicOutputs: true)
+    private static func sbKer(_ n: String, _ s: Bool, _ sp: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(name: n, inputNames: (sp ? ["x", "x2"] : ["x"]) + (s ? ["sums"] : []) + ["w", "sb", "tbl"], outputNames: ["y"],
+            source: "q8_sb_project<T,K_SIZE,TC,2,SBM,\(s),\(sp)>(x,\(sp ? "x2" : "x"),\(s ? "sums" : "nullptr"),w,sb,tbl,y,uint(N_SIZE),(threadgroup_position_in_grid.z*2u+simdgroup_index_in_threadgroup)*2u,0u,thread_index_in_simdgroup);",
+            header: q8SBHeader, ensureRowContiguous: true)
+    }
+    private static let sbKernels: [Int: MLXFast.MLXFastKernel] = [0: sbKer("qwen4_q8_sb_proj", false, false), 1: sbKer("qwen4_q8_sb_proj_s", true, false), 2: sbKer("qwen4_q8_sb_proj_split", false, true), 3: sbKer("qwen4_q8_sb_proj_split_s", true, true)]
+    private static func spread<T>(_ xs: [T], _ n: Int) -> [T] { xs.count > n && n > 1 ? (0 ..< n).map { xs[$0 * (xs.count - 1) / (n - 1)] } : xs }
+    private static func packBank(_ w: MLXArray, _ sc: MLXArray, _ bi: MLXArray, _ ni: Bool, _ ns: Bool) -> Bool {
+        guard ni || ns, let key = w.ctx.ctx, w.dtype == .uint32, w.ndim == 2, sc.dtype == .bfloat16, bi.dtype == .bfloat16,
+            sc.shape == bi.shape, sc.ndim == 2, sc.dim(0) == w.dim(0), sc.dim(1) % 32 == 0, w.dim(1) == sc.dim(1) * 16 else { return false }
+        let n = sc.dim(0), g = sc.dim(1); var e = sbLock.withLock { sbEntries[key] } ?? Q8SBEntry(ctx: key)
+        if ni && e.inter == nil {
+            let l = sbInterPackK.prepare(template: [("T", DType.bfloat16), ("N_SIZE", n), ("G", g)], grid: ((n * g + 255) & ~255, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[n, g]], outputDTypes: [.uint32])
+            if let o = l([sc, bi]).first { eval(o); e.inter = o }
+        }
+        if ns && (e.sb20 == nil || e.tbl == nil) {
+            let ch = n * (g / 8), cap = 65_536
+            let l = sb20PackK.prepare(template: [("T", DType.bfloat16), ("N_SIZE", n), ("G", g), ("ESC_CAP", cap)], grid: ((ch + 255) & ~255, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[n, (g / 8) * 5], [cap], [1], [1]], outputDTypes: [.uint32, .uint32, .uint32, .uint32], initValue: 0)
+            let os = l([sc, bi])
+            if os.count == 4 {
+                eval(os[0], os[2], os[3]); let cnt = Int(os[2].item(UInt32.self))
+                if os[3].item(UInt32.self) == 0 && cnt <= cap { let t = contiguous(os[1][0 ..< max(8, cnt)]); eval(t); e.sb20 = os[0]; e.tbl = t }
+            }
+        }
+        sbLock.withLock { sbEntries[key] = e }; return (!ni || e.inter != nil) && (!ns || e.sb20 != nil)
+    }
+    private static func dropFmt(_ ws: [MLXArray], _ di: Bool, _ ds: Bool) {
+        guard di || ds else { return }
+        sbLock.withLock { for w in ws { guard let k = w.ctx.ctx, var e = sbEntries[k] else { continue }; if di { e.inter = nil }; if ds { e.sb20 = nil; e.tbl = nil }; sbEntries[k] = (e.inter == nil && e.sb20 == nil) ? nil : e } }
+    }
+    /// Cold-DRAM AB/BA race across ALL `count` banks (`>> 48 MB` SLC, `cutoff = 0.985`).
+    static func coldRace(count: Int, trials: Int = 12, cutoff: Double = 0.985, run: (Bool, Int) -> [MLXArray]?) -> (Bool, Double) {
+        func smp(_ a: Bool) -> Double? {
+            var outs = [MLXArray](); for i in 0 ..< count { guard let r = run(a, i), !r.isEmpty else { return nil }; outs += r }
+            let t0 = DispatchTime.now().uptimeNanoseconds; eval(outs); let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
+        }
+        guard count > 0, smp(false) != nil, smp(true) != nil else { return (false, 1.0) }
+        var rs = [Double](); for t in 0 ..< trials { let af = t % 2 == 1; guard let f = smp(af), let s = smp(!af) else { return (false, 1.0) }; rs.append(af ? f / s : s / f) }
+        let r = rs.sorted()[trials / 2]; return (r < cutoff, r)
+    }
+    static func pickWinner(_ lbl: String, count: Int, interOK: Bool, sb20OK: Bool, run: (Int, Int) -> [MLXArray]?) -> Int {
+        if q8SBMode == "inter" { return interOK ? 1 : 0 }
+        if q8SBMode == "sb20" { return sb20OK ? 2 : 0 }
+        let r1 = interOK ? coldRace(count: count) { run($0 ? 1 : 0, $1) } : (false, 1.0)
+        let r2 = sb20OK ? coldRace(count: count) { run($0 ? 2 : 0, $1) } : (false, 1.0)
+        let (w, vs): (Int, String) = (r1.0 && r2.0) ? { let x = coldRace(count: count) { run($0 ? 2 : 1, $1) }; return (x.0 ? 2 : 1, String(format: " sb20/inter=%.4f", x.1)) }() : (r2.0 ? 2 : (r1.0 ? 1 : 0), "")
+        FileHandle.standardError.write(Data(String(format: "[qwen4-q8-sb] %@ (%d): inter=%.4f sb20=%.4f%@ -> %@\n", lbl, count, r1.1, r2.1, vs, w == 2 ? "sb20" : (w == 1 ? "inter" : "dense")).utf8))
+        return w
+    }
+    private static func sbL(_ k: Int, _ n: Int, _ r: Int, _ m: Int, _ s: Bool, _ sp: Bool) -> MLXFast.MLXFastKernel.Launch {
+        sbKernels[(sp ? 2 : 0) + (s ? 1 : 0)]!.prepare(template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", r), ("SBM", m)],
+            grid: (32, 2, n / 4), threadGroup: (32, 2, 1), outputShapes: [[1, r, n]], outputDTypes: [.bfloat16])
+    }
+    /// Pack, 0-ULP check, and cold-DRAM race `inter` & `sb20i` across all 40 layers' Q8 dense banks.
+    func prepareQ8SB(_ layers: [Qwen4ExpDecoderLayer]) {
+        Self.sbLock.withLock { Self.sbEntries.removeAll() }
+        guard Self.q8SBMode != "off", Self.enabled, Device.defaultDevice().deviceType == .gpu else { return }
+        let wantI = Self.q8SBMode != "sb20", wantS = Self.q8SBMode != "inter"
+        let psAll = Probes(); Self.$probes.withValue(psAll) { for l in layers { _ = l.linearAttn?.qwen4PreCheckTiles() } }
+        let inB = psAll.matching(k: 2048, n: 12_352); var outB = psAll.matching(k: 4096, n: 2048), qsaT = [[Qwen4ExpTileProjection]]()
+        for l in layers {
+            guard let a = l.selfAttn else { continue }
+            if let q = a.oProj as? QuantizedLinear, Self.packed(q, k: 4096, n: 2048) != nil { outB.append(q) }
+            if let k = a.indexer.denseKeyOnlyLinear() { let p = [a.qProj, a.kProj, a.vProj, k].compactMap { Qwen4ExpMoEDecodeFolds.qmvPacking($0, rows: 4) }; if p.count == 4 { qsaT.append(p) } }
+        }
+        guard var curPlan = lock.withLock({ plan }) else { return }
+        func eq(_ g: MLXArray?, _ w: MLXArray?) -> Bool { guard let g, let w, g.shape == w.shape, g.dtype == w.dtype else { return false }; let ok = all(g.view(dtype: .uint16) .== w.view(dtype: .uint16)); eval(ok); return ok.item(Bool.self) }
+        func packAll(_ bs: [(MLXArray, MLXArray, MLXArray)], _ iOK: inout Bool, _ sOK: inout Bool) {
+            for b in bs where !Self.packBank(b.0, b.1, b.2, iOK, sOK) { if iOK && Self.q8SB(for: b.0, mode: 1) == nil { iOK = false }; if sOK && Self.q8SB(for: b.0, mode: 2) == nil { sOK = false } }
+        }
+        for (tag, k, n, allB, rc) in [("in_proj", 2048, 12_352, inB, 12), ("out_proj", 4096, 2048, outB, 16)] where !allB.isEmpty {
+            let race = Self.spread(allB, rc); var iOK = wantI, sOK = wantS, keepI = false, keepS = false
+            packAll(race.compactMap { Self.packed($0, k: k, n: n) }, &iOK, &sOK)
+            func mkX(_ r: Int, _ sd: UInt64) -> [MLXArray] { let xs = [Float(0.5), 4, 0.01].enumerated().map { (MLXRandom.normal([1, r, k], key: MLXRandom.key(sd + UInt64($0.0))) * $0.1).asType(.bfloat16) }; eval(xs); return xs }
+            for rows in 2 ... 4 {
+                guard var win = curPlan.windows[rows], let inc = win.launches[k] else { continue }
+                let xs = mkX(rows, UInt64(0x5B00_0000 + k + rows * 16))
+                var ls = [Int: MLXFast.MLXFastKernel.Launch]()
+                for m in [1, 2] where (m == 1 ? iOK : sOK) {
+                    let l = Self.sbL(k, n, rows, m, false, false); var ok = true
+                    for x in xs where ok { for q in race where ok { guard let (w, sc, bi) = Self.packed(q, k: k, n: n), let b = Self.q8SB(for: w, mode: m), eq(l([x, w, b.0, b.1]).first, inc([x, w, sc, bi]).first) else { ok = false; break } } }
+                    if ok { ls[m] = l }
+                }
+                if !ls.isEmpty {
+                    let w = Self.pickWinner("\(tag) r\(rows)", count: race.count, interOK: ls[1] != nil, sb20OK: ls[2] != nil) { m, i in
+                        guard let (wt, sc, bi) = Self.packed(race[i], k: k, n: n) else { return nil }; let x = xs[i % 3]
+                        return m == 0 ? inc([x, wt, sc, bi]) : ls[m].flatMap { l in Self.q8SB(for: wt, mode: m).map { l([x, wt, $0.0, $0.1]) } }
+                    }
+                    if let l = ls[w] { win.sbLaunches[k] = (w, l); if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[rows] = win }
+                }
+            }
+            if var four = curPlan.windows[4], let incJ = (k == 2048 ? four.pairedInput : four.pairedOutput) {
+                let incSp = k == 2048 ? four.pairedInputSplit : four.pairedOutputSplit, ps = k == 2048 ? four.inputSums : four.outputSums
+                let xs8 = mkX(8, UInt64(0x5B08_0000 + k)).map { ($0[0..., ..<4, 0...], $0[0..., 4..., 0...], $0) }
+                var cs = [Int: SBLaunch]()
+                for m in [1, 2] where (m == 1 ? iOK : sOK) {
+                    let c = SBLaunch(mode: m, main: Self.sbL(k, n, 8, m, ps != nil, false), split: incSp == nil ? nil : Self.sbL(k, n, 8, m, ps != nil, true), sums: ps?.sums, sumsSplit: ps?.sumsSplit)
+                    var ok = true
+                    for p in xs8 where ok { for q in race where ok {
+                        guard let (w, sc, bi) = Self.packed(q, k: k, n: n) else { ok = false; break }
+                        let ref = ps.flatMap { $0(p.2, w, sc, bi).first } ?? incJ([p.2, w, sc, bi]).first
+                        let refS = incSp.flatMap { sp in ps.flatMap { $0.split(p.0, p.1, w, sc, bi)?.first } ?? sp([p.0, p.1, w, sc, bi]).first }
+                        ok = eq(c.run(p.2, w)?.first, ref) && (incSp == nil || eq(c.run(nil, w, (p.0, p.1))?.first, refS))
+                    } }
+                    if ok { cs[m] = c }
+                }
+                if !cs.isEmpty {
+                    let w = Self.pickWinner("\(tag) r8", count: race.count, interOK: cs[1] != nil, sb20OK: cs[2] != nil) { m, i in
+                        let p = xs8[i % 3]; guard let (wt, sc, bi) = Self.packed(race[i], k: k, n: n) else { return nil }
+                        return m == 0 ? (ps.map { $0(p.2, wt, sc, bi) } ?? incJ([p.2, wt, sc, bi])) : cs[m]?.run(p.2, wt)
+                    }
+                    if let c = cs[w] { if k == 2048 { four.pairedInputSB = c } else { four.pairedOutputSB = c }; if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[4] = four }
+                }
+            }
+            Self.dropFmt(race.map(\.weight), !keepI, !keepS)
+            if keepI || keepS { var ki = keepI, ks = keepS; packAll(allB.compactMap { Self.packed($0, k: k, n: n) }, &ki, &ks) }
+        }
+        lock.withLock { plan = curPlan }
+        if !qsaT.isEmpty {
+            let flat = qsaT.flatMap { $0 }; var iOK = wantI, sOK = wantS
+            packAll(flat.map { ($0.weight, $0.scales, $0.biases) }, &iOK, &sOK)
+            let kept = Qwen4ExpPairAttention.prepareQ8SB(qsaT, interOK: iOK, sb20OK: sOK)
+            Self.dropFmt(flat.map(\.weight), !kept.inter, !kept.sb20)
+        }
+    }
 }

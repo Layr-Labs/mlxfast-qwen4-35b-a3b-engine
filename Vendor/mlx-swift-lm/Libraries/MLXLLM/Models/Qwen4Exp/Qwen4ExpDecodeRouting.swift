@@ -328,7 +328,8 @@ enum Qwen4ExpRouterGEMV {
             if let cached = launchCache[lkey] { return cached }
             let built: MLXFast.MLXFastKernel.Launch
             if useMT {
-                built = multiTokenKernel.prepare(
+                let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
+                built = mt.prepare(
                     template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
                     grid: (32, outputs, 1), threadGroup: (32, 2, 1),
                     outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
@@ -372,7 +373,8 @@ enum Qwen4ExpRouterGEMV {
                 * Float(0.5)).asType(weight.dtype)
             checked += 1
             let ok = (try? withError { fault -> Bool in
-                let got = multiTokenKernel(
+                let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
+                let got = mt(
                     [x, weight],
                     template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
                     grid: (32, outputs, 1), threadGroup: (32, 2, 1),
@@ -406,7 +408,12 @@ enum Qwen4ExpRouterGEMV {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    private static let multiTokenSource = """
+    private static func makeMultiTokenSource(unrollCount: Int, pair: Bool = false) -> String {
+        let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
+        let xAddr = pair
+            ? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
+            : "(x + size_t(r) * K + bn)"
+        return """
             constexpr int TN = 4;
             constexpr int BLOCK_N = 32 * TN;
             const uint lane = thread_index_in_simdgroup;
@@ -421,12 +428,12 @@ enum Qwen4ExpRouterGEMV {
               result[r] = 0.0f;
             }
             int bn = int(lane) * TN;
-            \(multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(4)\")" : "")
+            \(pragma)
             for (int i = 0; i < K / BLOCK_N; ++i) {
               const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
               #pragma unroll
               for (int r = 0; r < R; ++r) {
-                const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(x + size_t(r) * K + bn);
+                const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)\(xAddr);
                 result[r] += wv[0] * float(xv[0]);
                 result[r] += wv[1] * float(xv[1]);
                 result[r] += wv[2] * float(xv[2]);
@@ -445,30 +452,31 @@ enum Qwen4ExpRouterGEMV {
               }
             }
             """
+    }
 
     private static let multiTokenKernel = MLXFast.metalKernel(
         name: "qwen4_router_gemv_mt",
         inputNames: ["x", "w"],
         outputNames: ["y"],
-        source: multiTokenSource,
+        source: makeMultiTokenSource(unrollCount: 4),
         ensureRowContiguous: true)
 
-    /// `multiTokenKernel` reading rows `0 ..< R / 2` from `x` and the others
+    private static let multiTokenKernelU2 = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_u2",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: makeMultiTokenSource(unrollCount: 2),
+        ensureRowContiguous: true)
+
+    /// `multiTokenKernelU2` reading rows `0 ..< R / 2` from `x` and the others
     /// from `x2`: the paired round's two windows in one launch, each weight
-    /// row read once for both. Only the row address differs, so every row
-    /// keeps its sums in their order. nil if the source no longer has that
-    /// one address.
-    private static let pairKernel: MLXFast.MLXFastKernel? = {
-        let row = "(x + size_t(r) * K + bn)"
-        guard multiTokenSource.components(separatedBy: row).count == 2 else { return nil }
-        return MLXFast.metalKernel(
-            name: "qwen4_router_gemv_mt_pair",
-            inputNames: ["x", "x2", "w"],
-            outputNames: ["y"],
-            source: multiTokenSource.replacingOccurrences(
-                of: row, with: "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"),
-            ensureRowContiguous: true)
-    }()
+    /// row read once for both (unroll 2 keeps g17s at 62 GPR vs 98 GPR).
+    private static let pairKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_pair",
+        inputNames: ["x", "x2", "w"],
+        outputNames: ["y"],
+        source: makeMultiTokenSource(unrollCount: 2, pair: true),
+        ensureRowContiguous: true)
     nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
 
     /// The router scores of two four-row windows `[1, 4, 2048]` from one
@@ -478,7 +486,7 @@ enum Qwen4ExpRouterGEMV {
     static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
         -> (MLXArray, MLXArray)?
     {
-        guard isEnabled, let pairKernel,
+        guard isEnabled,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu
         else { return nil }
