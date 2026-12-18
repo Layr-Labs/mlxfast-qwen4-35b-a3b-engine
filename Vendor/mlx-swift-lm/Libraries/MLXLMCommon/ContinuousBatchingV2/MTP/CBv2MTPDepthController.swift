@@ -358,9 +358,10 @@ final class CBv2MTPDepthController {
         guard decodeRowBucket > 0, depth >= 0, depth <= maxDepth, wallTimeNanos > 0 else {
             return
         }
-        var state = buckets[decodeRowBucket] ?? BucketState()
-        var cost = state.costs[depth] ?? CostState()
+        let bucket = buckets[decodeRowBucket] ?? BucketState()
+        var cost = bucket.costs[depth] ?? CostState()
         cost.observe(wallTimeNanos)
+        var state = bucket
         state.costs[depth] = cost
         buckets[decodeRowBucket] = state
     }
