@@ -38,6 +38,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// uint32 of one tile in the upper region (1,024 codes, 128 factors, 4
     /// limits, padding to 64 bytes) and in the lower region.
     static let upperStride = 1_168
+    /// V3 upper tile with 16-bit exact factor codes (1,024 codes, 64 uints of
+    /// 128 uint16 factor codes, 16 uints of 8 half4 block bounds = 4,416 B).
+    static let upperStrideF16 = 1_104
     static let lowerStride = 512
     /// The same for three upper bits: 768 codes, 128 factors, 4 limits, padding.
     static let upperStride3 = 912
@@ -56,6 +59,27 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     static let v3Enabled: Bool = {
         guard bits == 4 else { return false }
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_V3"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// V3 half-precision dot-product scan (`dot(half4, half4)` per 8-weight lane
+    /// with FP32 accumulation and a proven `7 * 2^-11 = 0x1.cp-9f` rounding term
+    /// in the 8-block Cauchy-Schwarz bound). Cuts 4-row scan ALU in half so 2/3/4
+    /// rows all become DRAM-bound and unlocks the 16-bit factor bank (-15.9 MB).
+    /// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_H4=0` restores exact stock V3 FP32 scan.
+    static let v3H4Enabled: Bool = {
+        guard v3Enabled else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_H4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// 16-bit exact factor encoding for `v3H4` (decoded once per tile into
+    /// `threadgroup half2` memory, shrinking the V3 bank from 290.0 MB to
+    /// 274.1 MB). Falls back automatically to 32-bit factors if any pair is
+    /// inexact. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_H4_F16=0`.
+    static let v3H4F16Enabled: Bool = {
+        guard v3H4Enabled else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_H4_F16"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
@@ -200,24 +224,56 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let bank: Bank? = try? withError { error -> Bank? in
             let split = Self.bits == 3
             let v3 = !split && Self.v3Enabled
-            let packKernel = split ? Self.pack3 : (v3 ? Self.packV3 : Self.pack)
-            let stride = split
-                ? Self.upperStride3 + Self.lowerStride3
-                : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
-            guard let planes = packKernel(
-                sources, grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
-                outputShapes: [[Self.tiles * stride]],
-                outputDTypes: [.uint32]
-            ).first else { return nil }
-            try error.check()
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            try checkedEval(planes)
+            var h4 = v3 && Self.v3H4Enabled
+            var h4F16 = false
+            var planes: MLXArray? = nil
+            if h4, Self.v3H4F16Enabled, let pkF16 = Self.packV3H4F16, Self.scanV3H4F16Kernel != nil {
+                let packed = pkF16(
+                    sources, grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
+                    outputShapes: [[Self.tiles * Self.upperStrideF16], [Self.tiles * 8]],
+                    outputDTypes: [.uint32, .uint32])
+                if packed.count == 2 {
+                    let inexact = packed[1].sum()
+                    try error.check()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(packed[0], inexact)
+                    let badCount = inexact.item(UInt32.self)
+                    FileHandle.standardError.write(Data(
+                        ("[qwen4-plane-head-h4] 16-bit factors: \(badCount) inexact pairs"
+                            + "\(badCount == 0 ? ", served (274.1 MB)" : ", fell back to 32-bit factors")\n").utf8))
+                    if badCount == 0 {
+                        planes = packed[0]
+                        h4F16 = true
+                    }
+                }
+            }
+            if planes == nil {
+                if h4 && (Self.packV3H4 == nil || Self.scanV3H4Kernel == nil) { h4 = false }
+                let packKernel = split
+                    ? Self.pack3
+                    : (v3 ? (h4 ? (Self.packV3H4 ?? Self.packV3) : Self.packV3) : Self.pack)
+                let stride = split
+                    ? Self.upperStride3 + Self.lowerStride3
+                    : (v3 ? Self.upperStride : Self.upperStride + Self.lowerStride)
+                guard let packed = packKernel(
+                    sources, grid: (32, 8, Self.tiles), threadGroup: (32, 8, 1),
+                    outputShapes: [[Self.tiles * stride]],
+                    outputDTypes: [.uint32]
+                ).first else { return nil }
+                try error.check()
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(packed)
+                planes = packed
+            }
+            guard let planes else { return nil }
 
             var routes: [Int: Route] = [:]
             for rows in 2 ... 4 {
                 var route = split
                     ? Self.route3(rows: rows, limit: limit)
-                    : (v3 ? Self.routeV3(rows: rows, limit: limit) : Self.route(rows: rows, limit: limit))
+                    : (v3
+                        ? Self.routeV3(rows: rows, limit: limit, h4: h4, h4F16: h4F16)
+                        : Self.route(rows: rows, limit: limit))
                 try error.check()
                 let probes = Self.probes(rows: rows, limit: limit, sources: sources)
                 // K2: the new seed / rescue launches against today's V3 route,
@@ -225,7 +281,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 // on every probe; any difference keeps today's route. Two and three
                 // rows only: at four rows (copied text) the base's form was faster.
                 if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
-                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true)
+                    let k2 = Self.routeV3(rows: rows, limit: limit, k2: true, h4: h4, h4F16: h4F16)
                     try error.check()
                     var same = true
                     for x in probes {
@@ -331,10 +387,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     }
 
     /// `k2`: the K2 forms where their switch is on and their text was found.
-    private static func routeV3(rows: Int, limit: Int, k2: Bool = false) -> Route {
+    private static func routeV3(
+        rows: Int, limit: Int, k2: Bool = false, h4: Bool = false, h4F16: Bool = false
+    ) -> Route {
         let partCount = (limit + 15) / 16
         let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
         let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
+        let scanKernel: MLXFast.MLXFastKernel =
+            (h4 && h4F16 ? scanV3H4F16Kernel : nil)
+            ?? (h4 ? scanV3H4Kernel : nil)
+            ?? scanV3Kernel
         let shape: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
         ]
@@ -344,7 +406,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 8, 288], [rows, 8, 256], [rows, 8, 32], [rows, 16]],
                 outputDTypes: [.float32, .float16, .float32, .float32]),
-            scan: scanV3Kernel.prepare(
+            scan: scanKernel.prepare(
                 template: shape, grid: (32, 4, partCount), threadGroup: (32, 4, 1),
                 outputShapes: [[partCount * 4, rows], [partCount, rows]],
                 outputDTypes: [.uint16, .uint32]),
@@ -1162,6 +1224,156 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             name: "qwen4_plane_head_seed_v3_wide",
             inputNames: ["terms", "part_best", "w", "scales", "biases"], outputNames: ["seeds"],
             source: $0, header: headerV3, ensureRowContiguous: true)
+    }
+
+    // MARK: V3 half-precision dot scan + exact 16-bit factor bank (-15.9 MB)
+
+    private static func replacingOnce(_ text: String, _ pairs: [(String, String)]) -> String? {
+        var out = text
+        for (old, new) in pairs {
+            guard out.components(separatedBy: old).count == 2 else { return nil }
+            out = out.replacingOccurrences(of: old, with: new)
+        }
+        return out
+    }
+
+    /// Exact 16-bit `(scale, bias)` codec for affine 6-bit groups where
+    /// `scale = bf16(-bias / n)` with `n in 29...60` and `bias` exponent in `118...125`.
+    private static let f16FactorHelpers = """
+        constant float qwen4_head_recip[32] = {
+            \((29 ... 60).map { "1.0f / \($0).0f" }.joined(separator: ", "))
+        };
+        inline float2 qwen4_head_factors(const uint c) {
+            const float bias = as_type<float>((((c & 0x7fe0u) << 11) + (118u << 23)) | ((c & 0x8000u) << 16));
+            const float s = as_type<float>((as_type<uint>(-bias * qwen4_head_recip[c & 31u]) + 0x8000u) & 0xffff0000u);
+            return float2(4.0f * s, bias + 1.5f * s);
+        }
+        inline uint qwen4_head_code(const ushort scale, const ushort bias) {
+            const uint e = (uint(bias) >> 7) & 255u;
+            const float n = metal::rint(-float(as_type<bfloat>(bias)) / float(as_type<bfloat>(scale)));
+            if (!(n >= 29.0f && n <= 60.0f) || e < 118u || e > 125u) return 65536u;
+            const uint c = (uint(bias) & 0x8000u) | ((e - 118u) << 12) | ((uint(bias) & 127u) << 5) | (uint(n) - 29u);
+            const float b = float(as_type<bfloat>(bias)), s = float(as_type<bfloat>(scale));
+            const float2 f = qwen4_head_factors(c);
+            const half hs = half(f.x), hm = half(f.y);
+            return (f.x == 4.0f * s && f.y == b + 1.5f * s && isfinite(hs) && isfinite(hm)) ? c : 65536u;
+        }
+        """
+
+    private static let headerV3F16 = headerV3 + "\n" + f16FactorHelpers + "\n"
+
+    /// Proven bound for half-precision lane dots (`dot(half4, half4) + dot(half4, half4)`)
+    /// with FP32 accumulation: input `half` rounding (`2^-11`) plus up to 5 binary16
+    /// ops (`gamma_5 * (1 + 2^-11) < 5.02 * 2^-11`), conservatively bounded by
+    /// `7 * 2^-11 = 0x1.cp-9f` plus subnormal floor `0x1p-19f`.
+    private static let packV3H4Source: String? = replacingOnce(packV3Source, [
+        (
+            "const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1p-11f\n"
+                + "      + metal::sqrt(size) * 0x1p-14f) * (1.0f + 0x1p-9f);",
+            "const float4 bound = (metal::sqrt(rest) + metal::sqrt(hi_sq) * 0x1.cp-9f\n"
+                + "      + metal::sqrt(size) * 0x1p-14f + 0x1p-19f) * (1.0f + 0x1p-9f);"
+        ),
+    ])
+
+    private static let packV3H4F16Source: String? = packV3H4Source.flatMap {
+        replacingOnce($0, [
+            ("bank + tile * 1168u;", "bank + tile * 1104u;"),
+            (
+                "uint4 high = uint4(0);",
+                "uint4 high = uint4(0);\nuint bad_cnt = 0u;"
+            ),
+            (
+                "  const float s = float(scales[idx]);\n"
+                    + "  const float b = float(biases[idx]);\n"
+                    + "  upper[1024u + block * 16u + lane] =\n"
+                    + "      as_type<uint>(half2(half(4.0f * s), half(b + 1.5f * s)));",
+                "  const uint code = qwen4_head_code(as_type<ushort>(scales[idx]), as_type<ushort>(biases[idx]));\n"
+                    + "  if (code > 65535u) bad_cnt = 1u;\n"
+                    + "  ((device ushort*)(upper + 1024u))[block * 16u + lane] = ushort(code & 65535u);"
+            ),
+            (
+                "rest = simd_sum(rest);",
+                "bad_cnt = simd_sum(bad_cnt);\nrest = simd_sum(rest);"
+            ),
+            (
+                "  ((device half4*)(upper + 1152u))[block] = hb;",
+                "  ((device half4*)(upper + 1088u))[block] = hb;\n  bad[tile * 8u + block] = bad_cnt;"
+            ),
+        ])
+    }
+
+    private static let scanV3H4Source: String? = replacingOnce(scanV3Source, [
+        (
+            "      const float4 lo = float4(c & uchar4(15));\n"
+                + "      const float4 hi = float4(c >> uchar4(4));\n"
+                + "      const half2 sm = as_type<half2>(f[r]);\n"
+                + "      const float s4 = float(sm.x);\n"
+                + "      const float mid = float(sm.y);\n"
+                + "      _Pragma(\"clang loop unroll(full)\")\n"
+                + "      for (int t = 0; t < TC; ++t) {\n"
+                + "        partial[t][r] += s4 * (dot(lo, float4(a[t])) + dot(hi, float4(b[t])))\n"
+                + "            + mid * sums[t];\n"
+                + "      }",
+            "      const half4 lo = half4(c & uchar4(15));\n"
+                + "      const half4 hi = half4(c >> uchar4(4));\n"
+                + "      const half2 sm = as_type<half2>(f[r]);\n"
+                + "      const float s4 = float(sm.x);\n"
+                + "      const float mid = float(sm.y);\n"
+                + "      _Pragma(\"clang loop unroll(full)\")\n"
+                + "      for (int t = 0; t < TC; ++t) {\n"
+                + "        const half d = dot(lo, a[t]) + dot(hi, b[t]);\n"
+                + "        partial[t][r] += s4 * float(d) + mid * sums[t];\n"
+                + "      }"
+        ),
+    ])
+
+    private static let scanV3H4F16Source: String? = scanV3H4Source.flatMap {
+        replacingOnce($0, [
+            ("threadgroup uint tg_words[TC][4];", "threadgroup uint tg_words[TC][4];\nthreadgroup half2 tg_fac[512];"),
+            ("bank + tile * 1168u;", "bank + tile * 1104u;"),
+            (
+                "const device uint4* factors = (const device uint4*)(upper + 1024u);",
+                "const device ushort4* codes16 = (const device ushort4*)(upper + 1024u);\n"
+                    + "  threadgroup half2* factors = tg_fac + sg * 128u;\n"
+                    + "  {\n"
+                    + "    const ushort4 c4 = codes16[lane];\n"
+                    + "    _Pragma(\"clang loop unroll(full)\")\n"
+                    + "    for (uint r = 0; r < 4; ++r) {\n"
+                    + "      const float2 fm = qwen4_head_factors(uint(c4[r]));\n"
+                    + "      factors[lane * 4u + r] = half2(half(fm.x), half(fm.y));\n"
+                    + "    }\n"
+                    + "  }\n"
+                    + "  simdgroup_barrier(mem_flags::mem_threadgroup);"
+            ),
+            ("const uint4 f = factors[k * 4u + lane / 8u];", "const threadgroup half2* f = factors + (k * 4u + lane / 8u) * 4u;"),
+            ("const half2 sm = as_type<half2>(f[r]);", "const half2 sm = f[r];"),
+            ("(upper + 1152u);", "(upper + 1088u);"),
+        ])
+    }
+
+    private static let packV3H4: MLXFast.MLXFastKernel? = packV3H4Source.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_pack_v3_h4",
+            inputNames: ["w", "scales", "biases"], outputNames: ["bank"],
+            source: $0, header: headerV3, ensureRowContiguous: true)
+    }
+    private static let packV3H4F16: MLXFast.MLXFastKernel? = packV3H4F16Source.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_pack_v3_h4_f16",
+            inputNames: ["w", "scales", "biases"], outputNames: ["bank", "bad"],
+            source: $0, header: headerV3F16, ensureRowContiguous: true)
+    }
+    private static let scanV3H4Kernel: MLXFast.MLXFastKernel? = scanV3H4Source.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_scan_v3_h4",
+            inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+            source: $0, header: headerV3, ensureRowContiguous: true)
+    }
+    private static let scanV3H4F16Kernel: MLXFast.MLXFastKernel? = scanV3H4F16Source.map {
+        MLXFast.metalKernel(
+            name: "qwen4_plane_head_scan_v3_h4_f16",
+            inputNames: ["scan_x", "sums_hat", "meta", "bank"], outputNames: ["limits", "part_best"],
+            source: $0, header: headerV3F16, ensureRowContiguous: true)
     }
 
     private static let v3Helpers = """
