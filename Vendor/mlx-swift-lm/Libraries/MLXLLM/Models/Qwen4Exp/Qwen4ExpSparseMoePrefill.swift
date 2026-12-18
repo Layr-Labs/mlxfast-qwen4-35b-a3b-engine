@@ -283,7 +283,16 @@ enum Qwen4ExpSparseMoePrefill {
         let ids = sorted.ids
         // Opt-in (`Qwen4ExpPromptExpertForms.sharedLast`): the shared expert behind the
         // routed launch of each stage, where it runs while that one drains.
+        // With `sharedWithSort` (`DARKBLOOM_QWEN4_SHARED_WITH_SORT`, default on),
+        // `CBv2Qwen4SharedGateUp` + `sharedExpertGate` are encoded in the 1-TG
+        // `moe.sort` epoch instead of behind `moe.gateup`, while `sharedDown`
+        // stays behind `moe.down`.
         let sharedLast = besideExperts && Qwen4ExpPromptExpertForms.sharedLast
+        let sharedWithSort = sharedLast && Qwen4ExpPrefillShared.withSort
+        let sharedFront: (act: MLXArray, gate: MLXArray)? =
+            sharedWithSort
+            ? Qwen4ExpPrefillShared.front(block, depends(input: x, dependencies: [ids]))
+            : nil
         var early =
             routerEarly
             ?? (besideExperts && !sharedLast
@@ -306,12 +315,21 @@ enum Qwen4ExpSparseMoePrefill {
         }
         let naxIDs = ids.dtype == .uint32 ? ids : ids.asType(.uint32)
         let naxGateUpInputPlain = rowMapped ? flatX : (sorted.rows ?? flatX)
-        // Beside the experts: the shared gate/up and gate are encoded just before
-        // the routed gate/up, in its epoch (no buffer of theirs is read by it).
-        let naxGateUpInput =
-            besideExperts && routerEarly == nil && early != nil
-            ? depends(input: naxGateUpInputPlain, dependencies: [early!.act, early!.gate])
-            : naxGateUpInputPlain
+        // Beside the experts: the shared gate/up and gate are encoded after
+        // `moe.sort` (in its epoch, since neither reads sort outputs) and
+        // ordered before routed gate/up.
+        let gateUpDeps: [MLXArray]?
+        if let front = sharedFront {
+            gateUpDeps = [front.act, front.gate]
+        } else if besideExperts, routerEarly == nil, let early {
+            gateUpDeps = [early.act, early.gate]
+        } else {
+            gateUpDeps = nil
+        }
+        let naxGateUpInput: MLXArray =
+            gateUpDeps.map { (deps: [MLXArray]) -> MLXArray in
+                depends(input: naxGateUpInputPlain, dependencies: deps)
+            } ?? naxGateUpInputPlain
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(
@@ -395,7 +413,7 @@ enum Qwen4ExpSparseMoePrefill {
         if besideExperts, routerEarly == nil, !sharedLast, let early {
             activated = depends(input: activated, dependencies: [early.output])
         }
-        if sharedLast {
+        if sharedLast, !sharedWithSort {
             early = Qwen4ExpPrefillShared.early(
                 block, depends(input: x, dependencies: [activated]))
             // The routed down waits for this stage, the shared down for the routed one.
@@ -420,13 +438,22 @@ enum Qwen4ExpSparseMoePrefill {
         } else {
             down = P.substage("moe.down") { gatherQMM(activated, banks.down) }
         }
-        if sharedLast, let first = early {
-            early = (
-                first.act,
-                Qwen4ExpPrefillShared.down(
-                    block.sharedExpert, depends(input: first.act, dependencies: [down])),
-                first.gate
-            )
+        if sharedLast {
+            if let front = sharedFront {
+                early = (
+                    front.act,
+                    Qwen4ExpPrefillShared.down(
+                        block.sharedExpert, depends(input: front.act, dependencies: [down])),
+                    front.gate
+                )
+            } else if let first = early {
+                early = (
+                    first.act,
+                    Qwen4ExpPrefillShared.down(
+                        block.sharedExpert, depends(input: first.act, dependencies: [down])),
+                    first.gate
+                )
+            }
         }
         // Shared expert, its N = 1 gate (kept on full x so split-K matches
         // bit-for-bit, then sliced to the active tail), and the gated combine.

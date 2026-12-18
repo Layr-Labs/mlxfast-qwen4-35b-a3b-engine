@@ -126,6 +126,11 @@ enum Qwen4ExpPrefillShared {
     /// instead of the router (same kernels and bits). Read per window.
     /// `DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS`.
     nonisolated(unsafe) static var besideExperts = on("DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS")
+    /// Under `SHARED_LAST`, schedule `CBv2Qwen4SharedGateUp` + `sharedExpertGate`
+    /// in the 1-TG `moe.sort` epoch instead of behind `moe.gateup`, keeping
+    /// `sharedDown` behind `moe.down`. Order only (0-ULP).
+    /// Kill: `DARKBLOOM_QWEN4_SHARED_WITH_SORT=0`.
+    static let withSort = on("DARKBLOOM_QWEN4_SHARED_WITH_SORT")
     private static let check = Qwen4ExpPromptLaunchCheck()
 
     private static func bank(_ linear: Linear, inputs: Int) -> CBv2Qwen4SharedGateUp.Bank? {
@@ -177,6 +182,15 @@ enum Qwen4ExpPrefillShared {
     /// The second half of `output`: the shared down projection of `act`.
     static func down(_ mlp: Qwen3NextMLP, _ act: MLXArray) -> MLXArray {
         Qwen4ExpAffineQMM.apply(mlp.downProj, act)
+    }
+
+    /// The first half of `early`: the shared gate/up SwiGLU activation and the
+    /// N = 1 shared gate, without constructing a `downProj` node.
+    static func front(_ block: Qwen35SparseMoeBlock, _ x: MLXArray)
+        -> (act: MLXArray, gate: MLXArray)?
+    {
+        guard runsEarly, let act = act(block.sharedExpert, x) else { return nil }
+        return (act, Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x))
     }
 
     static func early(_ block: Qwen35SparseMoeBlock, _ x: MLXArray)
