@@ -2328,23 +2328,38 @@ final class Qwen4ExpAttention: Module {
             attentionHeads == 16, kvHeads == 2, headDim == 256
         else { return nil }
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(joined[0].dtype)
-        guard qsaType == joined[0].dtype, PagedLayerCache.qwen4Pair8SDPAActive(qsaType) else {
-            return nil
-        }
         let frontier = cache.offset
+        let usePrework = ropeDims == 64
+            && PagedLayerCache.qwen4Pair8PreworkActive(qsaType, frontier: frontier)
+        guard qsaType == joined[0].dtype,
+            usePrework || PagedLayerCache.qwen4Pair8SDPAActive(qsaType)
+        else { return nil }
         let qg = joined[0].reshaped(1, 8, attentionHeads, -1).split(parts: 2, axis: -1)
         let qRaw = qg[0]
         let gate = qg[1]
         let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
         let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
-        guard
+        let res: (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)
+        if usePrework,
+            cache.qwen4ValidateProjectedKV(keys: kRaw.transposed(0, 2, 1, 3), values: v),
+            let direct = cache.qwen4AttendDenseGatedPair8Prework(
+                rawQueries: qRaw, rawKeys: kRaw, values: v, gate: gate, scale: scale,
+                queryNorm: qNorm.weight, keyNorm: kNorm.weight, eps: qNorm.eps,
+                logBase: log2(ropeBase), rotaryDim: ropeDims)
+        {
+            res = direct
+        } else if PagedLayerCache.qwen4Pair8SDPAActive(qsaType),
             let qk = Qwen4ExpQSAQKKernel.apply(
                 q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
             cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
-            let res = cache.qwen4AttendDenseGatedPair8(
+            let direct = cache.qwen4AttendDenseGatedPair8(
                 queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
-        else { return nil }
+        {
+            res = direct
+        } else {
+            return nil
+        }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
             length: 4, rawIndexKeys: leftRawIndex, needsQueries: false)
@@ -5680,6 +5695,17 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            // Share one SB20 bank across PrefillMoERegFast & PrefillMoEAhead (0 B dup RAM; 0 B if unselected).
+            if Qwen4ExpPrefillMoERegFast.sb20Active.up || Qwen4ExpPrefillMoEAhead.sb20Active.up {
+                _ = Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers)
+            }
+            if Qwen4ExpPrefillMoERegFast.sb20Active.down || Qwen4ExpPrefillMoEAhead.sb20Active.down {
+                _ = Qwen4ExpSB20Interleaved.ensureAllDown(model.layers)
+            }
+            Qwen4ExpPrefillMoERegFast.sb20BankProvider = {
+                Qwen4ExpSB20Interleaved.bank(forWeight: $0, scales: $1, biases: $2)
+            }
+            Qwen4ExpPrefillMoERegFast.releaseLocalSB20()
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
         }

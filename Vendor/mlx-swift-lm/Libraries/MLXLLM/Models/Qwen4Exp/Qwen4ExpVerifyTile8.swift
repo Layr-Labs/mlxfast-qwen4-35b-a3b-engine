@@ -48,6 +48,54 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return (!["0", "false", "no", "off"].contains(raw ?? ""), false)
     }()
 
+    /// Cold-DRAM raced strip-preloaded R=2/R=3 kernels for `rows == 4` (`K=2048/N=12352`
+    /// and `K=4096/N=2048`). Env: `DARKBLOOM_QWEN4_VERIFY_TILE8_W4_VEC=0|race|force|r2|r3`.
+    private static let w4VecMode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_VERIFY_TILE8_W4_VEC")
+
+    /// Cold-DRAM raced 32-lane strip-preloaded + `sums` kernels for `TC == 8` (70 launches/cycle).
+    /// Env: `DARKBLOOM_QWEN4_PAIR_Q8_STRIP=0|race|force|r2u1|r2u8|r3u1`.
+    private static let pairStripMode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_PAIR_Q8_STRIP")
+
+    private static func coldRing(
+        _ banks: [QuantizedLinear], k: Int, n: Int
+    ) throws -> [(w: MLXArray, s: MLXArray, b: MLXArray)] {
+        var ring = [(w: MLXArray, s: MLXArray, b: MLXArray)]()
+        for q in banks { if let p = packed(q, k: k, n: n) { ring.append(p) } }
+        guard !ring.isEmpty else { return [] }
+        let bpb = n * (k + (k / 64) * 4)
+        let target = max(ring.count, min(14, (132 * 1024 * 1024 + bpb - 1) / max(1, bpb)))
+        let z32 = MLXArray(UInt32(0)), z16 = MLXArray(UInt16(0)), baseN = ring.count
+        var evals = [MLXArray]()
+        while ring.count < target {
+            let src = ring[ring.count % baseN]
+            let w2 = src.w ^ z32
+            let s2 = (src.s.view(dtype: .uint16) ^ z16).view(dtype: .bfloat16)
+            let b2 = (src.b.view(dtype: .uint16) ^ z16).view(dtype: .bfloat16)
+            ring.append((w2, s2, b2)); evals += [w2, s2, b2]
+        }
+        if !evals.isEmpty { try checkedEval(evals) }
+        return ring
+    }
+
+    private static func coldRace(
+        _ name: String, ring: [(w: MLXArray, s: MLXArray, b: MLXArray)], per: Int,
+        run: (Bool, (w: MLXArray, s: MLXArray, b: MLXArray)) -> MLXArray?
+    ) -> Bool {
+        (try? withError { p -> Bool in
+            let r = try Qwen4ExpKernelChoice.preferAlternative(
+                name, outputs: per, timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { alt, si in
+                var o = [MLXArray](); o.reserveCapacity(per)
+                for s in 0 ..< per {
+                    guard let y = run(alt, ring[(si * per + s) % ring.count]) else { return [] }
+                    o.append(y)
+                }
+                return o
+            }
+            try p.check(); return r
+        }) ?? false
+    }
+
     // Only the representative banks already visited by prepareTileSelfChecks.
     // The GDN input bank is private to Qwen35GatedDeltaNet. Do not rebuild it.
     final class Probes: @unchecked Sendable {
@@ -470,7 +518,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             let wantGDNVec = gdnW23VecEnabled && k == 2048 && n == 12_352 && (rows == 2 || rows == 3)
             let wantOutVec =
                 outW23VecMode.enabled && k == 4096 && n == 2048 && (rows == 2 || rows == 3)
-            var vecR2 = (wantGDNVec || wantOutVec) ? makeGDNW23Vec(k: k, n: n, rows: rows) : nil
+            var vecR2 = (wantGDNVec || wantOutVec)
+                ? makeStripVec(k: k, n: n, rows: rows, r: 2, tu: 1).map { Window(rows: rows, launches: [k: $0]) }
+                : nil
             var shuffle = shuffleEnabled ? makeShuffle(k: k, n: n, rows: rows) : nil
             func stock(_ q: QuantizedLinear, _ x: MLXArray, tile: Bool) -> MLXArray? {
                 guard let biases = q.biases else { return nil }
@@ -638,78 +688,93 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     "[qwen4-verify-tile8] \(label) vec_r2: bit-exact, \(verdict)\n".utf8))
                 if useVec { incumbent = vecR2.launches[k] }
             }
+            if rows == 4, k % 2048 == 0, w4VecMode.enabled {
+                var cands = [(tag: String, launch: MLXFast.MLXFastKernel.Launch)]()
+                if let l = makeStripVec(k: k, n: n, rows: 4, r: 2, tu: 1) { cands.append(("r2", l)) }
+                if let l = makeStripVec(k: k, n: n, rows: 4, r: 3, tu: 0) { cands.append(("r3", l)) }
+                var exact = [(tag: String, launch: MLXFast.MLXFastKernel.Launch)]()
+                for c in cands {
+                    var ok = true
+                    for x in inputs where ok {
+                        for q in banks {
+                            guard let (w, sc, bs) = packed(q, k: k, n: n),
+                                let ref = stock(q, x, tile: true),
+                                let y = c.launch([x, w, sc, bs]).first,
+                                let chk = checked(y, rows: 4, n: n)
+                            else { ok = false; break }
+                            let same = all(chk.view(dtype: .uint16) .== ref.view(dtype: .uint16))
+                            try checkedEval([same])
+                            if !same.item(Bool.self) { ok = false; break }
+                        }
+                    }
+                    if ok { exact.append(c) }
+                }
+                if !exact.isEmpty {
+                    var chosen: (tag: String, launch: MLXFast.MLXFastKernel.Launch)?
+                    if let f = w4VecMode.force {
+                        chosen = exact.first { $0.tag == f } ?? exact[0]
+                    } else if let ring = try? coldRing(banks, k: k, n: n), !ring.isEmpty {
+                        let per = k == 2048 ? min(2, ring.count) : min(4, ring.count)
+                        let x0 = inputs[0]; try checkedEval([x0])
+                        for c in exact {
+                            let curL = chosen?.launch ?? incumbent
+                            let curTag = chosen?.tag ?? "incumbent"
+                            if coldRace(label + " cold \(c.tag) vs \(curTag)", ring: ring, per: per, run: { alt, bk in
+                                if alt { return c.launch([x0, bk.w, bk.s, bk.b]).first }
+                                if let curL { return curL([x0, bk.w, bk.s, bk.b]).first }
+                                return Qwen4ExpAffineQMV.tryMatmul(
+                                    x: x0, weight: bk.w, scales: bk.s, biases: bk.b,
+                                    bits: 8, groupSize: 64, tile: true)
+                            }) { chosen = c }
+                        }
+                    }
+                    let v = chosen.map { w4VecMode.force != nil ? "forced \($0.tag)" : "selected \($0.tag)" } ?? "kept incumbent"
+                    FileHandle.standardError.write(Data("[qwen4-verify-tile8-w4vec] \(label): bit-exact, \(v)\n".utf8))
+                    if let chosen { incumbent = chosen.launch }
+                }
+            }
             return finish(incumbent)
         }
     }
 
-    private static func makeGDNW23Vec(k: Int, n: Int, rows: Int) -> Window? {
-        guard k % 2048 == 0, n % 4 == 0, rows == 2 || rows == 3 else { return nil }
+    private static func makeStripVec(k: Int, n: Int, rows: Int, r: Int, tu: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard k % 2048 == 0, n >= r, (r == 3 || n % 4 == 0), (2 ... 4).contains(rows),
+            Qwen4ExpLaneSums.on("v8")
+        else { return nil }
         return try? withError { probe in
-            let launch = gdnW23VecKernel.prepare(
+            let launch = vecStripKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
+                    ("ROWS", r), ("TU", tu),
                 ],
-                grid: (32, 2, n / 4), threadGroup: (32, 2, 1),
+                grid: (32, 2, r == 3 ? (n + 5) / 6 : n / 4), threadGroup: (32, 2, 1),
                 outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
             try probe.check()
-            return Window(rows: rows, launches: [k: launch])
+            return launch
         }
     }
 
-    private static let gdnW23VecKernel = laneSummed(
-        use: "v8", name: "qwen4_verify_q8_gdn_vec_r2", source: gdnW23VecSource, rows: "2",
-        store: #"if \(lane == 0\) y\[t \* N_SIZE \+ row \+ r\] = T\(value\);"#,
-        laneStore: """
-            if (lane < uint(NV)) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
-            """)
-
-    // VerifyFold8-style vectorized R=2 kernel for K % 2048 == 0 (GDN in_proj
-    // K=2048/N=12352 and GDN+QSA out_proj K=4096/N=2048, TC=2|3):
-    // 32-lane (scale, bias) strip preload + simd_shuffle, reads-first packed_uint2
-    // weight loads, half4(uchar4) expansion, packed_ushort4 activation loads,
-    // qwen4_lane_sum closing reduction (42-59 GPR, 0 B spill, 0 B TGP on g17s).
-    private static let gdnW23VecSource = """
-        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                      "packed loads need only scalar alignment");
-        static_assert(K_SIZE % 2048 == 0 && N_SIZE % 4 == 0, "whole strip tiles");
-        const uint lane = thread_index_in_simdgroup;
-        const uint row = threadgroup_position_in_grid.z * 4u + simdgroup_index_in_threadgroup * 2u;
-        float result[TC][2] = {};
-        #pragma clang loop unroll(disable)
-        for (uint strip = 0u; strip < uint(K_SIZE); strip += 2048u) {
-          uint factors[2];
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            const uint gi = (row + uint(r)) * (uint(K_SIZE) / 64u) + (strip >> 6u) + lane;
-            factors[r] = as_type<uint>(ushort2(
-                as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
-          }
-          #pragma clang loop unroll(disable)
-          for (uint step = 0u; step < 8u; ++step) {
-            const uint col = strip + step * 256u + lane * 8u;
-            const ushort owner = ushort(step * 4u + (lane >> 3u));
-            uint2 pw[2];
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 2; ++r) {
-              pw[r] = uint2(*(const device packed_uint2*)(
-                  w + (row + uint(r)) * (uint(K_SIZE) / 4u) + (col >> 2u)));
-            }
-            half4 bytes[2][2];
-            float s[2], b[2];
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 2; ++r) {
-              bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
-              bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
-              const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
-              s[r] = float(as_type<T>(sb.x));
-              b[r] = float(as_type<T>(sb.y));
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              const device packed_ushort4* a =
-                  (const device packed_ushort4*)(x + uint(t) * uint(K_SIZE) + col);
-              float sum = 0.0f;
-              float dots[2] = {};
+    // Unified 32-lane 2048-col (scale, bias) strip-preloaded Q8 verify kernel for
+    // TC in {2,3,4} (inline sums, ROWS=2|3) and TC=8 (precomputed `sums`, ROWS=2|3,
+    // joined & split). Zero spill, zero TGP on applegpu_g17s.
+    private static func stripKernel(
+        name: String, inputs: [String], token: String, useSums: Bool
+    ) -> MLXFast.MLXFastKernel {
+        let tBody = useSums ? """
+              const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+              const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+              const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+              const float sum = sums[uint(t) * (uint(K_SIZE) / 8u) + (col >> 3u)];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < ROWS; ++r) {
+                float dot8 = 0.0f;
+                for (int j = 0; j < 4; ++j) dot8 += u[j] * float(bytes[r][0][j]);
+                for (int j = 0; j < 4; ++j) dot8 += v[j] * float(bytes[r][1][j]);
+                result[t][r] += s[r] * dot8 + sum * b[r];
+              }
+        """ : """
+              const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+              float sum = 0.0f; float dots[ROWS] = {};
               _Pragma("clang loop unroll(full)")
               for (int h = 0; h < 2; ++h) {
                 const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[h])));
@@ -717,26 +782,94 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 for (int j = 0; j < 4; ++j) {
                   sum += v[j];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 2; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
+                  for (int r = 0; r < ROWS; ++r) dots[r] += v[j] * float(bytes[r][h][j]);
                 }
               }
               _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < 2; ++r) {
-                const float term = s[r] * dots[r] + sum * b[r];
-                result[t][r] += term;
+              for (int r = 0; r < ROWS; ++r) result[t][r] += s[r] * dots[r] + sum * b[r];
+        """
+        return MLXFast.metalKernel(
+            name: name,
+            inputNames: inputs + (useSums ? ["sums", "w", "scales", "biases"] : ["w", "scales", "biases"]),
+            outputNames: ["y"],
+            source: """
+            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "packed loads");
+            static_assert(K_SIZE % 2048 == 0 && N_SIZE >= ROWS && (ROWS == 3 || N_SIZE % 4 == 0), "strips");
+            const uint lane = thread_index_in_simdgroup;
+            const uint start = (threadgroup_position_in_grid.z * 2u + simdgroup_index_in_threadgroup) * uint(ROWS);
+            if constexpr (ROWS == 3) { if (start >= uint(N_SIZE)) return; }
+            const uint base = (ROWS == 3) ? min(start, uint(N_SIZE - ROWS)) : start;
+            float result[TC][ROWS] = {};
+            #pragma clang loop unroll(disable)
+            for (uint strip = 0u; strip < uint(K_SIZE); strip += 2048u) {
+              uint factors[ROWS];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < ROWS; ++r) {
+                const uint gi = (base + uint(r)) * (uint(K_SIZE) / 64u) + (strip >> 6u) + lane;
+                factors[r] = as_type<uint>(ushort2(as_type<ushort>(scales[gi]), as_type<ushort>(biases[gi])));
+              }
+              #pragma clang loop unroll(disable)
+              for (uint step = 0u; step < 8u; ++step) {
+                const uint col = strip + step * 256u + lane * 8u;
+                const ushort owner = ushort(step * 4u + (lane >> 3u));
+                uint2 pw[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) pw[r] = uint2(*(const device packed_uint2*)(w + (base + uint(r)) * (uint(K_SIZE) / 4u) + (col >> 2u)));
+                half4 bytes[ROWS][2]; float s[ROWS], b[ROWS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                  bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
+                  bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
+                  const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
+                  s[r] = float(as_type<T>(sb.x)); b[r] = float(as_type<T>(sb.y));
+                }
+                if constexpr (TU == 0) {
+                  #pragma clang loop unroll(disable)
+                  for (int t = 0; t < TC; ++t) {
+            \(tBody)
+                  }
+                } else {
+                  _Pragma("clang loop unroll(full)")
+                  for (int t = 0; t < TC; ++t) {
+            \(tBody)
+                  }
+                }
               }
             }
-          }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int t = 0; t < TC; ++t) {
-          _Pragma("clang loop unroll(full)")
-          for (int r = 0; r < 2; ++r) {
-            const float value = simd_sum(result[t][r]);
-            if (lane == 0) y[t * N_SIZE + row + r] = T(value);
-          }
-        }
-        """
+            constexpr int NV = TC * ROWS;
+            if constexpr (NV <= 16) {
+              constexpr int NP = NV <= 4 ? 4 : (NV <= 8 ? 8 : 16);
+              float flat[NP];
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < NP; ++i) flat[i] = i < NV ? result[i / ROWS][i % ROWS] : 0.0f;
+              const float val = qwen4_lane_sum<NP>(flat, lane);
+              if (lane < uint(NV)) {
+                const uint t = lane / uint(ROWS), r = lane % uint(ROWS);
+                if (ROWS == 2 || base + r >= start) y[t * uint(N_SIZE) + base + r] = T(val);
+              }
+            } else {
+              {
+                float flat[16];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 16; ++i) flat[i] = result[i / ROWS][i % ROWS];
+                const float val = qwen4_lane_sum<16>(flat, lane);
+                if (lane < 16u) { const uint t = lane / uint(ROWS), r = lane % uint(ROWS); if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(val); }
+              }
+              {
+                float rest[8];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / ROWS][(16 + i) % ROWS];
+                const float val = qwen4_lane_sum<8>(rest, lane);
+                if (lane < 8u) { const uint t = (16u + lane) / uint(ROWS), r = (16u + lane) % uint(ROWS); if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(val); }
+              }
+            }
+            """,
+            header: Qwen4ExpLaneSums.header + "\n", ensureRowContiguous: true)
+    }
+
+    private static let vecStripKernel = stripKernel(
+        name: "qwen4_verify_q8_strip_vec", inputs: ["x"],
+        token: "x + uint(t) * uint(K_SIZE)", useSums: false)
 
     private static func makeShuffle(k: Int, n: Int, rows: Int) -> Window? {
         try? withError { probe in
@@ -1212,6 +1345,13 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     }
 
+    private static let stripSummed8Kernel = stripKernel(
+        name: "qwen4_verify_q8_strip_sum8", inputs: ["x"],
+        token: "x + uint(t) * uint(K_SIZE)", useSums: true)
+    private static let stripSummed8SplitKernel = stripKernel(
+        name: "qwen4_verify_q8_strip_sum8_split", inputs: ["x", "x2"],
+        token: "(t < 4 ? x : x2) + uint(t & 3) * uint(K_SIZE)", useSums: true)
+
     private static let summedKernel3 = threeRowSummed(
         name: "qwen4_verify_q8_packed_load_summed_r3", inputs: ["x"], token: "x + t * K_SIZE")
     private static let summedSplitKernel3 = threeRowSummed(
@@ -1247,6 +1387,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 mainSplit: mainSplitKernel.map(main))
             try fault.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var probes = [(a: MLXArray, b: MLXArray, both: MLXArray)]()
             for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
                 func probe(_ window: Int) -> MLXArray {
                     let key: MLXArray = MLXRandom.key(UInt64(0x5144_0C00 + i * 2 + window))
@@ -1257,6 +1398,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 let b = probe(1)
                 let both = concatenated([a, b], axis: 1)
                 try checkedEval([a, b, both])
+                probes.append((a, b, both))
                 for q in banks {
                     guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
                     let want = joined([both, w, scales, biases])
@@ -1274,7 +1416,72 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
                 }
             }
-            return plan
+            guard rows == 2, k % 2048 == 0, pairStripMode.enabled, Qwen4ExpLaneSums.on("v8") else {
+                return plan
+            }
+            let specs: [(tag: String, r: Int, tu: Int)] = [("r2u1", 2, 0), ("r2u8", 2, 1), ("r3u1", 3, 0)]
+            var exact = [(tag: String, plan: PairSums)]()
+            for sp in specs {
+                func mkS(_ kr: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                    kr.prepare(
+                        template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8), ("ROWS", sp.r), ("TU", sp.tu)],
+                        grid: (32, 2, sp.r == 3 ? (n + 5) / 6 : n / 4), threadGroup: (32, 2, 1),
+                        outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+                }
+                let cand = PairSums(
+                    joined: joined, sums: plan.sums, main: mkS(stripSummed8Kernel),
+                    sumsSplit: plan.sumsSplit, mainSplit: split == nil ? nil : mkS(stripSummed8SplitKernel))
+                var ok = true
+                for pr in probes where ok {
+                    for q in banks {
+                        guard let (w, sc, bs) = packed(q, k: k, n: n) else { ok = false; break }
+                        let want = joined([pr.both, w, sc, bs])
+                        var got = cand(pr.both, w, sc, bs)
+                        if split != nil {
+                            guard let y = cand.split(pr.a, pr.b, w, sc, bs) else { ok = false; break }
+                            got += y
+                        }
+                        try fault.check()
+                        guard want.count == 1, got.count == (split == nil ? 1 : 2) else { ok = false; break }
+                        let words = want[0].view(dtype: .uint16)
+                        var checks = [MLXArray]()
+                        for g in got { checks.append(all(g.view(dtype: .uint16) .== words)) }
+                        try checkedEval(checks)
+                        for ch in checks where !ch.item(Bool.self) { ok = false }
+                        if !ok { break }
+                    }
+                }
+                if ok { exact.append((sp.tag, cand)) }
+            }
+            guard !exact.isEmpty else {
+                FileHandle.standardError.write(Data("[qwen4-pair-q8-strip] K=\(k) N=\(n): MISMATCH\n".utf8))
+                return plan
+            }
+            if let f = pairStripMode.force {
+                let pick = exact.first { $0.tag == f } ?? exact[0]
+                FileHandle.standardError.write(Data("[qwen4-pair-q8-strip] K=\(k) N=\(n): bit-exact, forced \(pick.tag)\n".utf8))
+                return pick.plan
+            }
+            var bestTag = "incumbent", bestPlan = plan
+            if let ring = try? coldRing(banks, k: k, n: n), !ring.isEmpty, let p0 = probes.first {
+                let useSplit = plan.mainSplit != nil && plan.sumsSplit != nil
+                let s0Arr = useSplit ? plan.sumsSplit!([p0.a, p0.b]) : plan.sums([p0.both])
+                if let s0 = s0Arr.first {
+                    try checkedEval([s0])
+                    let per = k == 2048 ? min(2, ring.count) : min(4, ring.count)
+                    for c in exact {
+                        let curL = useSplit ? bestPlan.mainSplit! : bestPlan.main
+                        let altL = useSplit ? c.plan.mainSplit! : c.plan.main
+                        if coldRace("pair q8 cold \(c.tag) vs \(bestTag) K=\(k) N=\(n)", ring: ring, per: per, run: { alt, bk in
+                            let l = alt ? altL : curL
+                            let y = useSplit ? l([p0.a, p0.b, s0, bk.w, bk.s, bk.b]) : l([p0.both, s0, bk.w, bk.s, bk.b])
+                            return y.first
+                        }) { (bestTag, bestPlan) = (c.tag, c.plan) }
+                    }
+                }
+            }
+            FileHandle.standardError.write(Data("[qwen4-pair-q8-strip] K=\(k) N=\(n): bit-exact, \(bestTag)\n".utf8))
+            return bestPlan
         }
         if rows == 3 {
             let verdict = qualified == nil ? "DIFFERENT or failed: kept two rows" : "bit-exact, used"

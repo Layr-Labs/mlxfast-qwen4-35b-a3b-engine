@@ -99,7 +99,13 @@ extension Qwen4ExpExpertFront {
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
     /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
     /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
-    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
+    /// Opt-in (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`): halving tiles 256->128 can win
+    /// warm 3-layer load races yet regress 40-core M5 Max Pair 1 (+38 us/tok).
+    static let oneGroupR4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 

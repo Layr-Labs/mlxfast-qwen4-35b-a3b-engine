@@ -3750,6 +3750,10 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    public static func qwen4Pair8PreworkActive(_ dtype: DType, frontier: Int) -> Bool {
+        PagedDirectVectorSDPA.pair8PreworkActive(dtype, frontier: frontier)
+    }
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
@@ -3758,7 +3762,39 @@ extension PagedLayerCache {
     public func qwen4AttendDenseGatedPair8(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
     ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
-        guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
+        qwen4AttendDenseGatedPair8Impl(
+            queries: queries, keys: keys, values: values, gate: gate, scale: scale, prework: nil)
+    }
+
+    /// Paired 8-row direct paged write + causal gated SDPA with union-aliased Q/K
+    /// RMSNorm + partial RoPE (`ROT=64`) prework (`PagedDirectVectorSDPA`).
+    public func qwen4AttendDenseGatedPair8Prework(
+        rawQueries: MLXArray, rawKeys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int
+    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+        guard pagedRows.count == 1, rotaryDim == 64,
+            PagedDirectVectorSDPA.pair8PreworkActive(
+                rawQueries.dtype, frontier: pagedRows[0].absoluteOffset),
+            rawQueries.shape == [1, 8, 16, PagedDirectVectorSDPA.headDim],
+            rawKeys.shape == [1, 8, 2, PagedDirectVectorSDPA.headDim],
+            queryNorm.shape == [PagedDirectVectorSDPA.headDim],
+            keyNorm.shape == [PagedDirectVectorSDPA.headDim]
+        else { return nil }
+        let pw = Qwen4QKPrework(
+            rawQueries: rawQueries, rawKeys: rawKeys, queryNorm: queryNorm, keyNorm: keyNorm,
+            eps: eps, logBase: logBase, rotaryDim: rotaryDim)
+        return qwen4AttendDenseGatedPair8Impl(
+            queries: rawQueries.transposed(0, 2, 1, 3), keys: rawKeys.transposed(0, 2, 1, 3),
+            values: values, gate: gate, scale: scale, prework: pw)
+    }
+
+    private func qwen4AttendDenseGatedPair8Impl(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        prework: Qwen4QKPrework?
+    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+        if prework == nil {
+            guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
+        }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.shape == [1, 16, 8, PagedDirectVectorSDPA.headDim],
             keys.shape == [1, 2, 8, PagedDirectVectorSDPA.headDim],
@@ -3809,12 +3845,17 @@ extension PagedLayerCache {
             frontier + 8 <= rowA.maxLength,
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
-            ownerRow.canReserveAhead(at: frontier + 4, count: 4),
-            PagedCausalVectorVerify.applies(
+            ownerRow.canReserveAhead(at: frontier + 4, count: 4)
+        else { return nil }
+        if prework != nil {
+            guard groupKey.kvHeads == 2 else { return nil }
+        } else {
+            guard PagedCausalVectorVerify.applies(
                 enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
                 keysStart: 0, keys: frontier + 8,
                 columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
-        else { return nil }
+            else { return nil }
+        }
         let probePlan = rowA.cachedSelectedGatherPlan()
         guard probePlan.segmentIDs.count == 1,
             pool.writeValidation.validate(
@@ -3833,7 +3874,9 @@ extension PagedLayerCache {
             if let savedChain { group.writeFence = savedChain }
         }
 
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        CBv2LayerSubmission.layerBoundary(
+            layer: layerIndex,
+            prework.map { [$0.rawQueries, $0.rawKeys, values] } ?? [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3868,7 +3911,7 @@ extension PagedLayerCache {
                 group: group, segment: segment, plan: plan,
                 pages: aheadB.table, offsets: cachedPositionOffsets,
                 writeSlotsA: writeSlotsA, writeSlotsB: writeSlotsB,
-                frontier: frontier, scale: scale)
+                frontier: frontier, scale: scale, prework: prework)
         else {
             aheadWindow?.failed = true
             return nil
