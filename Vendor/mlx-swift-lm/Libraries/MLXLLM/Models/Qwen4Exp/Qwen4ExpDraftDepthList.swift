@@ -47,10 +47,10 @@ enum Qwen4ExpDraftDepthList {
         return modelType.hasPrefix("qwen4_moe") ? moeDefaultRescoreK : 0
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS=1,2`: the draft depths rescored
-    /// (default all three).
+    /// `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS=1,2,3`: the draft depths rescored
+    /// (default first two; include 3 to restore all-depth rescoring).
     nonisolated(unsafe) static var rescoreDepths: Set<Int> = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS") else { return [1, 2, 3] }
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS") else { return [1, 2] }
         return Set(raw.split(separator: ",").compactMap { Int($0) })
     }()
 
