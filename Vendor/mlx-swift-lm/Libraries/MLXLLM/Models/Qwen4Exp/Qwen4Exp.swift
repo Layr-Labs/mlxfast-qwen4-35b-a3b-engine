@@ -3564,6 +3564,7 @@ final class Qwen4ExpTextModelInner: Module {
         var adoptedAttentionLayers = 0
         var prefixCheck: Qwen4ExpCopyPrefixCheck?
         var adoptedLead: Qwen4ExpPairLeadLane?
+        var adoptedMaterialized: MLXArray?
         var checkLead: Qwen4ExpPairLeadLane?
         var checkLeadKV: [[MLXArray]]?
         var residual: Qwen4ExpDecoderLayer.Residual
@@ -3641,6 +3642,7 @@ final class Qwen4ExpTextModelInner: Module {
                 startLayer = staged.layerCount
                 adoptedLead = staged.lead
                 if staged.isAdjacent, startLayer == layers.count {
+                    adoptedMaterialized = staged.materializedResidual
                     Qwen4ExpCopyPrefix.noteWholeAdopted(
                         layers: startLayer, attention: adoptedAttentionLayers)
                 }
@@ -4003,6 +4005,9 @@ final class Qwen4ExpTextModelInner: Module {
                     branch: branch[0..., start..., 0...],
                     hyper: hyper[0..., start..., 0...],
                     injection: injection[0..., start..., 0...]))
+        }
+        if let adoptedMaterialized {
+            return adoptedMaterialized
         }
         return last.materialize(residual)
     }
@@ -6378,6 +6383,23 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: captureRecurrentWindow, decodePLE: tokens.dim(1) == 1)
+        let validLimit = Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+        // Short round adopting a whole-model paired window whose greedy tokens
+        // were already computed beside Window A in one 8-row NAX head pass.
+        if masksReservedTokens, let deferredMask = CBv2ParallelArgMax.deferredValidVocab,
+            P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
+            !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
+            let adoption = CBv2MTPCopyPrefixScope.current, adoption.adopted,
+            let staged = adoption.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+            staged.isAdjacent, staged.layerCount == model.layers.count,
+            !Qwen4ExpCopyPrefix.checkEnabled,
+            !(Qwen4ExpCopyPrefix.leadCheckEnabled && staged.lead != nil),
+            let prePicked = staged.pickedHead, prePicked.limit == validLimit
+        {
+            staged.pickedHead = nil
+            deferredMask.picked = (prePicked.tokens, prePicked.nonFinite)
+            return (MLXArray.zeros([1, residual.dim(1), 1], dtype: .bfloat16), residual)
+        }
         let mixed = model.hyperConnectionMixer.mix(residual)
         // Only a greedy verify window offers this scope, and it reads nothing
         // of the logits but their first maximum and the non-finite flag.
@@ -6385,6 +6407,39 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction
         {
+            if let adjacent = CBv2MTPCopyPrefixScope.adjacent,
+                let adj = adjacent.prefix as? Qwen4ExpSpeculativeVerifyPrefix,
+                adj.isAdjacent, adj.layerCount == model.layers.count,
+                !Qwen4ExpCopyPrefix.checkEnabled,
+                !(Qwen4ExpCopyPrefix.leadCheckEnabled && adj.lead != nil),
+                planeHead.admitPair8(limit: validLimit),
+                let last = model.layers.last
+            {
+                let residualB = last.materialize(adj.residual)
+                let mixedB = model.hyperConnectionMixer.mix(residualB)
+                let seed8: MLXArray? =
+                    tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == 4
+                    && adj.expectedTokens.count == 4
+                    ? concatenated([
+                        tokens[0, 1...].asType(.int32),
+                        MLXArray(adj.expectedTokens.map { Int32($0) }),
+                        MLXArray([Int32(-1)]),
+                    ], axis: 0)
+                    : nil
+                if let pickedPair = planeHead.pickPair8(
+                    lmHead, a: mixed, b: mixedB, limit: validLimit, seedTokens: seed8)
+                {
+                    adj.materializedResidual = residualB
+                    adj.pickedHead = (
+                        tokens: pickedPair.b.tokens, nonFinite: pickedPair.b.nonFinite,
+                        limit: validLimit)
+                    adjacent.extraRoots.append(contentsOf: [
+                        residualB, pickedPair.b.tokens, pickedPair.b.nonFinite,
+                    ])
+                    deferredMask.picked = pickedPair.a
+                    return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+                }
+            }
             let draftSeeds: MLXArray? =
                 tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == mixed.dim(1)
                 && mixed.dim(1) > 1
@@ -6392,8 +6447,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                     [tokens[0, 1...].asType(.int32), MLXArray([Int32(-1)])], axis: 0)
                 : nil
             if let picked = planeHead.pick(
-                lmHead, x: mixed, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
-                seedTokens: draftSeeds)
+                lmHead, x: mixed, limit: validLimit, seedTokens: draftSeeds)
             {
                 deferredMask.picked = picked
                 return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
@@ -7172,6 +7226,10 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
 
     var isAdjacent = false
     var opensPair = false
+    /// Materialized final residual (`[1, 4, 8192]` BF16) and greedy head picks
+    /// computed alongside Window A when the paired 8-row NAX head ran.
+    var materializedResidual: MLXArray?
+    var pickedHead: (tokens: MLXArray, nonFinite: MLXArray, limit: Int)?
     /// The second window of a pair lead (`buildPairLead`).
     var lead: Qwen4ExpPairLeadLane?
     var carriesPairLead: Bool { lead != nil }
