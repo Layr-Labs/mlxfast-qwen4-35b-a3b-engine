@@ -2315,7 +2315,7 @@ final class Qwen4ExpAttention: Module {
         joined: [MLXArray], left: MLXArray, right: MLXArray,
         leftRawIndex: MLXArray, rightRawIndex: MLXArray,
         cache: PagedLayerCache, expectedSecondOffset: Int
-    ) -> (first: MLXArray, second: MLXArray, viewB: PagedLayerCache)? {
+    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray?, sums: MLXArray?, viewB: PagedLayerCache)? {
         guard Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
             !cache.qwen4HasWriteFault,
             cache.offset + 4 == expectedSecondOffset,
@@ -2359,7 +2359,11 @@ final class Qwen4ExpAttention: Module {
         }
         Qwen4ExpQSAInvocation.recordDense()
         Qwen4ExpQSAInvocation.recordDense()
-        return (res.first.asType(left.dtype), res.second.asType(right.dtype), res.viewB)
+        let sameType = res.joined.dtype == left.dtype
+        return (
+            res.first.asType(left.dtype), res.second.asType(right.dtype),
+            sameType ? res.joined : nil, sameType ? res.sums : nil, res.viewB
+        )
     }
 
     /// Single 8-row Q/K norm + RoPE launch for both four-row windows before
@@ -2389,9 +2393,11 @@ final class Qwen4ExpAttention: Module {
 
     /// The output projection of two windows, together where the eight-row
     /// launch was checked.
-    func pairedOutput(_ first: MLXArray, _ second: MLXArray) -> (MLXArray, MLXArray) {
+    func pairedOutput(
+        _ first: MLXArray, _ second: MLXArray, joined: MLXArray? = nil, sums: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
         if tileOutProjection,
-            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second)
+            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second, joined: joined, sums: sums)
         {
             return pair
         }
@@ -3095,7 +3101,7 @@ final class Qwen4ExpDecoderLayer: Module {
             return (gdn.qwen4VerifyOutput(a), nil)
         }
         if let pair = Qwen4ExpVerifyTile8.pairOutput(
-            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1))
+            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1), sums: joint?.normedSums)
         {
             return pair
         }
@@ -4109,7 +4115,8 @@ final class Qwen4ExpTextModelInner: Module {
                 if let w = pair8.viewB.aheadWindow, w.isComplete, !w.failed, w.indexWindow != nil,
                     !pair8.viewB.qwen4HasWriteFault
                 {
-                    let pair = attention.pairedOutput(pair8.first, pair8.second)
+                    let pair = attention.pairedOutput(
+                        pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
                     return (prepared, (pair.0, pair.1))
                 }
                 return (prepared, (attention.verifyOutput(pair8.first), nil))
@@ -4687,7 +4694,8 @@ final class Qwen4ExpTextModelInner: Module {
                             viewB = pair8.viewB
                             guard Self.leadWindowBuilt(first), Self.leadWindowBuilt(pair8.viewB)
                             else { return false }
-                            let pair = attention.pairedOutput(pair8.first, pair8.second)
+                            let pair = attention.pairedOutput(
+                        pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
                             prepared = (input.left, input.right)
                             branches = (pair.0, pair.1)
                         } else {
