@@ -132,6 +132,36 @@ enum Qwen4ExpGDNPackedWindow {
         return laneSummed(text.replacingOccurrences(of: old, with: "S == 8"))
     }
 
+    /// `pairSource()` also writing the exact left-to-right 8-element FP32 lane
+    /// sums `y_sums[8 * 512]` of `y [1, 8, 32, 128]` (for paired `out_proj`),
+    /// eliminating 30 standalone `laneSums` launches per paired round (0-ULP,
+    /// 0 extra DRAM reads, 0 extra barriers).
+    static func pairSourceWithSums() -> String? {
+        guard let base = pairSource() else { return nil }
+        let store = "*(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;"
+        guard base.components(separatedBy: store).count == 2 else { return nil }
+        let fused = """
+            *(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;
+              {
+                const float r0 = float(result[0]);
+                const float r1 = float(result[1]);
+                const float r2 = float(result[2]);
+                const float r3 = float(result[3]);
+                const float v0 = simd_shuffle_xor(r0, ushort(1));
+                const float v1 = simd_shuffle_xor(r1, ushort(1));
+                const float v2 = simd_shuffle_xor(r2, ushort(1));
+                const float v3 = simd_shuffle_xor(r3, ushort(1));
+                if ((lane & 1u) == 0u) {
+                  float sum = 0.0f;
+                  sum += r0; sum += r1; sum += r2; sum += r3;
+                  sum += v0; sum += v1; sum += v2; sum += v3;
+                  y_sums[(norm_s * uint(HV) + hv) * 16u + (lane >> 1u)] = sum;
+                }
+              }
+            """
+        return base.replacingOccurrences(of: store, with: fused)
+    }
+
     static func source(carry: Bool) -> String {
         """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");

@@ -2292,14 +2292,16 @@ final class Qwen4ExpAttention: Module {
 
     /// The input projections of two four-row windows in one eight-row launch
     /// (`Qwen4ExpLocalTileFold`, checked at load), split by window plus joined.
-    func pairedProjections(_ first: MLXArray, _ second: MLXArray)
+    func pairedProjections(
+        _ first: MLXArray, _ second: MLXArray, precomputedSums: MLXArray? = nil
+    )
         -> (left: [MLXArray], right: [MLXArray], joined: [MLXArray])?
     {
         guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
             let key = indexer.denseKeyOnlyLinear(),
             let folded = Qwen4ExpLocalTileFold.project(
                 concatenated([first, second], axis: 1), [qProj, kProj, vProj, key], tile: true,
-                pair: (first, second)),
+                pair: (first, second), pairSums: precomputedSums),
             folded.count == 4
         else { return nil }
         let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
@@ -2991,13 +2993,18 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // Where checked at load, A's and B's norm and window projection run
         // in one launch each (`Qwen4ExpHCWindow.Pair`).
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        let ((left, right), fusedSums) = Qwen4ExpHCWindow.pairingWithSums(
+            hyper: bh, branch: bb, inject: bi
+        ) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
+        let inSums: MLXArray? =
+            fusedSums.flatMap { $0.left === left.1 && $0.right === right.1 ? $0.sums : nil }
+        guard let projected = selfAttn.pairedProjections(left.1, right.1, precomputedSums: inSums)
+        else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
             PreparedInput(mixer: right, projection: nil),
@@ -3018,13 +3025,18 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        let ((left, right), fusedSums) = Qwen4ExpHCWindow.pairingWithSums(
+            hyper: bh, branch: bb, inject: bi
+        ) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
+        let inSums: MLXArray? =
+            fusedSums.flatMap { $0.left === left.1 && $0.right === right.1 ? $0.sums : nil }
+        guard let pair = gdn.pairedInputs(left.1, right.1, precomputedSums: inSums)
+        else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
             PreparedInput(mixer: right, projection: pair.1)
@@ -3095,7 +3107,8 @@ final class Qwen4ExpDecoderLayer: Module {
             return (gdn.qwen4VerifyOutput(a), nil)
         }
         if let pair = Qwen4ExpVerifyTile8.pairOutput(
-            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1))
+            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1),
+            joinedSums: joint?.normedSums)
         {
             return pair
         }
@@ -4723,6 +4736,10 @@ final class Qwen4ExpTextModelInner: Module {
                 let held =
                     Qwen4ExpPairExperts.isServed
                     ? (first: Qwen4ExpPairExperts.Held(), second: Qwen4ExpPairExperts.Held()) : nil
+                let holds =
+                    (held != nil && Qwen4ExpCopyPrefix.pairLeadMLPMix && Qwen4ExpHCWindow.pairsMLP)
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold())
+                    : nil
                 let touch: Qwen4ExpWeightWarm.PairTouch? =
                     Qwen4ExpWeightWarm.PairTouch.enabled ? .init() : nil
                 let seeded = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) { () -> Bool in
@@ -4731,7 +4748,7 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewA,
                         recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
-                        expertsInput: held?.first, pleHidden: pleHidden?.0)
+                        expertsInput: held?.first, mixerHold: holds?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
                     if let first = viewA, !shared {
                         // The second window's view opens after the first's write.
@@ -4746,11 +4763,25 @@ final class Qwen4ExpTextModelInner: Module {
                         attentionCache: shared ? nil : viewB,
                         recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
-                        expertsInput: held?.second, pleHidden: pleHidden?.1)
+                        expertsInput: held?.second, mixerHold: holds?.second,
+                        pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
                     return true
                 }
                 guard seeded else { return false }
+                if let held, let holds {
+                    let mixed = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
+                        layer.pairedMLPMixers(holds.first, holds.second)
+                    }
+                    if let first = mixed.first {
+                        held.first.rows = first.rows
+                        a = first.residual
+                    }
+                    if let second = mixed.second {
+                        held.second.rows = second.rows
+                        b = second.residual
+                    }
+                }
                 if let held {
                     guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
                     let out = layer.pairedBranches(rowsA, rowsB)
@@ -6654,6 +6685,7 @@ enum Qwen4ExpCopyPrefix {
         }
         return on
     }()
+    static let pairLeadMLPMix: Bool = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PAIR_LEAD_MLP_MIX")
     nonisolated(unsafe) private static var wholeNoted = false
 
     /// One line the first time a paired window of all `layers` layers is adopted.

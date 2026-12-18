@@ -49,12 +49,15 @@ enum Qwen4ExpGDNDeferred {
         let packed: [Int: Set<Int>]
         /// Two four-row windows may take one step launch (`pairStep`).
         let pair: Bool
+        /// `pairStep` also emits `0-ULP` FP32 `out_proj` lane sums (`y_sums [4096]`).
+        let pairSums: Bool
     }
 
     nonisolated(unsafe) private static var selection: Selection?
     static var verified: Bool { lock.withLock { selection != nil } }
     static var fusedReplayVerified: Bool { lock.withLock { selection?.replay == true } }
     static var pairVerified: Bool { lock.withLock { selection?.pair == true } }
+    static var pairSumsVerified: Bool { lock.withLock { selection?.pairSums == true } }
     static var packedCount: Int {
         lock.withLock { selection?.packed.values.reduce(0) { $0 + $1.count } ?? 0 }
     }
@@ -616,6 +619,8 @@ enum Qwen4ExpGDNDeferred {
     struct PairStep {
         /// [1, 8, HV, 128]: both windows' gated outputs, contiguous.
         let normed: MLXArray
+        /// [4096] float32: exact 8-element lane sums of `normed` for paired `out_proj`.
+        let normedSums: MLXArray?
         let first: Step
         let second: Step
     }
@@ -633,19 +638,35 @@ enum Qwen4ExpGDNDeferred {
             ensureRowContiguous: false)
     }()
 
+    private static let pairSumsKernel: MLXFast.MLXFastKernel? = {
+        guard let source = Qwen4ExpGDNPackedWindow.pairSourceWithSums() else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_pair_sums",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"],
+            source: source, header: Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
     /// Eight rows as two four-row windows: only `state_final` (after step 8)
     /// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
     /// skipped from eager roots (`deferFinalSSM = true`).
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray
+        convState: MLXArray, ssm: MLXArray, writeSums: Bool? = nil
     ) -> PairStep? {
         let hk = gdn.numKHeads
         let hv = gdn.numVHeads
         let channels = gdn.convDim
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        guard pairEnabled, let kernel = pairKernel,
+        let emitSums =
+            (writeSums ?? (pairSumsVerified && Qwen4ExpVerifyTile8.fusedPairSumsEnabled))
+            && pairSumsKernel != nil
+        guard pairEnabled, let kernel = emitSums ? pairSumsKernel : pairKernel,
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
             qkv.shape == [1, 8, channels],
             convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
@@ -660,24 +681,30 @@ enum Qwen4ExpGDNDeferred {
                 kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
                 channels: channels, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)
         ) {
-            kernel.prepare(
+            var shapes: [[Int]] = [
+                [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                [1, 8, 3, hv, 128], [1, 8, hv, 2],
+            ]
+            var dtypes: [DType] = [.bfloat16, .bfloat16, .float32, .bfloat16, .float32]
+            if emitSums {
+                shapes.append([8 * hv * 16])
+                dtypes.append(.float32)
+            }
+            return kernel.prepare(
                 template: [
                     ("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv),
                     ("C", channels), ("S", 8), ("RPS", rps),
                 ],
                 grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
-                outputShapes: [
-                    [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
-                    [1, 8, 3, hv, 128], [1, 8, hv, 2],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+                outputShapes: shapes,
+                outputDTypes: dtypes)
         }
         let o = launch([
             qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
             qScale.reshaped([1]), gdn.norm.weight,
             ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
         ])
-        guard o.count == 5 else { return nil }
+        guard o.count == (emitSums ? 6 : 5) else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
         let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
@@ -688,7 +715,7 @@ enum Qwen4ExpGDNDeferred {
             normed: o[0][0..., 4 ..< 8], convStack: o[1][0..., 4 ..< 8], stateFinal: o[2],
             tape: o[3][0..., 4 ..< 8], tapeGB: o[4][0..., 4 ..< 8],
             pairBase: (ssm, o[3], o[4]))
-        return PairStep(normed: o[0], first: first, second: second)
+        return PairStep(normed: o[0], normedSums: emitSums ? o[5] : nil, first: first, second: second)
     }
 
     /// Every output of `pairStep`, bit for bit, against two ordinary four-row
@@ -728,7 +755,8 @@ enum Qwen4ExpGDNDeferred {
                         4 ..< 8, first.convStack.reshaped(4, 3, channels)[3 ..< 4],
                         first.stateFinal),
                     let pair = pairStep(
-                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
+                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state,
+                        writeSums: false)
                 else { return false }
                 try error.check()
                 var expected = first.outputs + second.outputs
@@ -744,6 +772,43 @@ enum Qwen4ExpGDNDeferred {
                     }
                 }
                 guard bitEqual(expected, actual) else { return false }
+            }
+            return true
+        }) ?? false
+    }
+
+    /// Bit-for-bit (`uint32` exact) self-check of fused `y_sums` inside `pairStep`
+    /// against `Qwen4ExpVerifyTile8.referencePairLaneSums` across all three scales.
+    private static func pairSumsSelfCheck(_ gdn: Qwen35GatedDeltaNet) -> Bool {
+        let hv = gdn.numVHeads
+        let channels = gdn.convDim
+        guard hv == 32, pairSumsKernel != nil else { return false }
+        return (try? withError { error -> Bool in
+            let scales: [(input: Float, state: Float)] = [(1, 0.1), (4, 1), (0.05, 0)]
+            for (i, scale) in scales.enumerated() {
+                func rnd(_ shape: [Int], _ k: Int, _ factor: Float) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5054_0000 + i * 16 + k))
+                    return (MLXRandom.normal(shape, key: key) * factor)
+                }
+                let end = channels + hv * 128
+                let projection = rnd([1, 8, end + 2 * hv], 1, scale.input).asType(.bfloat16)
+                let conv = rnd([1, 3, channels], 2, scale.input).asType(.bfloat16)
+                let state = rnd([1, hv, 128, 128], 3, scale.state).asType(.float32)
+                try checkedEval([projection, conv, state])
+                let qkv = projection[0..., 0..., 0 ..< channels]
+                let z = projection[0..., 0..., channels ..< end].reshaped(1, 8, hv, 128)
+                let b = projection[0..., 0..., end ..< (end + hv)]
+                let a = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                guard
+                    let ref = pairStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state, writeSums: false),
+                    let got = pairStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state, writeSums: true),
+                    let gotSums = got.normedSums,
+                    let refSums = Qwen4ExpVerifyTile8.referencePairLaneSums(joined: ref.normed.reshaped(1, 8, 4096), k: 4096)
+                else { return false }
+                try error.check()
+                guard bitEqual(ref.first.outputs + ref.second.outputs + [refSums],
+                               got.first.outputs + got.second.outputs + [gotSums])
+                else { return false }
             }
             return true
         }) ?? false
@@ -1031,9 +1096,11 @@ enum Qwen4ExpGDNDeferred {
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
         let pairOK = ordinaryOK && probePacked && pairEnabled
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
+        let pairSumsOK = pairOK && Qwen4ExpVerifyTile8.fusedPairSumsEnabled
+            && pairSumsSelfCheck(gdn)
         lock.withLock {
             selection = ordinaryOK
-                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
+                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK, pairSums: pairSumsOK) : nil
         }
         return (checked, failed)
     }
@@ -1056,6 +1123,7 @@ extension Qwen4ExpTextModel {
             + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
             + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
             + "pair=\(Qwen4ExpGDNDeferred.pairVerified), "
+            + "pairSums=\(Qwen4ExpGDNDeferred.pairSumsVerified), "
             + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
             + "\(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
@@ -1066,7 +1134,7 @@ extension Qwen35GatedDeltaNet {
     typealias PairedProjection = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
 
     /// Each window's input projection, and both as the one array they share.
-    func pairedInputs(_ first: MLXArray, _ second: MLXArray)
+    func pairedInputs(_ first: MLXArray, _ second: MLXArray, precomputedSums: MLXArray? = nil)
         -> (PairedProjection, PairedProjection, both: PairedProjection)?
     {
         guard qwen4Tile, hasFusedInputProjection, convDim == 8192,
@@ -1080,7 +1148,7 @@ extension Qwen35GatedDeltaNet {
         let joined = concatenated([first, second], axis: 1)
         let ticket = Qwen4ExpVerifyTile8.PairTicket(
             joined, launch, split: Qwen4ExpVerifyTile8.window?.pairedInputSplit,
-            parts: (first, second))
+            parts: (first, second), precomputedSums: precomputedSums)
         let p = Qwen4ExpVerifyTile8.$pair.withValue(ticket) {
             projectInputs(joined, B: 1, S: 8)
         }

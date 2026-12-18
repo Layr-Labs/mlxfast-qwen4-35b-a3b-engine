@@ -19,6 +19,8 @@ struct Qwen4ExpExpertFront {
         case foldedLanesPrepX = "folded-lanes-prep-x"
         /// The one-group front over the packed routed scales and biases.
         case foldedLanesPacked = "folded-lanes-packed"
+        /// Zero-spill deduplicated single-window front (`1 row/SG`, `4 SGs/TG`).
+        case singleDedup = "single-dedup"
     }
 
     let gate: Packed
@@ -106,6 +108,9 @@ struct Qwen4ExpExpertFront {
             return Qwen4ExpMoEFrontDedup.project(
                 x: input, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routed,
                 routerLogits: logits)
+        case .singleDedup:
+            guard eligible(input) else { return nil }
+            return singleDedupProducts(input)
         }
     }
 
@@ -331,6 +336,13 @@ struct Qwen4ExpExpertFront {
             (try? withError { _ in
                 try selectLanes(probes, blocks: blocks, rows: rows, incumbent: winner)
             }) ?? winner
+        if dense == .foldedLanes, singleDedupMode.enabled,
+            (try? withError { _ in
+                try selectSingleDedup(probes, blocks: blocks, rows: rows, incumbent: dense)
+            }) == true
+        {
+            return .singleDedup
+        }
         // Packed scales and biases (a switch, off by default): the one-group lanes
         // form over the packed copy, taken when its five outputs match on every
         // probe and on the compiled replay. No timing.
@@ -456,6 +468,98 @@ struct Qwen4ExpExpertFront {
             }
         }
         return best
+    }
+
+    /// Realistic single-window overlap logits matching real text locality
+    /// (`W=4`: 22/32 unique [31%], `W=3`: 17/24 unique [29%], `W=2`: 13/16 unique [19%]).
+    private static func realisticSingleOverlapLogits(rows: Int, layerOffset: Int) -> MLXArray {
+        var scores = [Float](repeating: 0, count: rows * 256)
+        func eid(_ idx: Int) -> Int { (idx * 37 + layerOffset * 7) & 255 }
+        func set(_ tok: Int, _ slot: Int, _ idx: Int) {
+            scores[tok * 256 + eid(idx)] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
+        }
+        var next = 0
+        if rows == 4 {
+            // 1 expert x 4 tokens (4 slots), 2 experts x 3 (6 slots), 3 experts x 2 (6 slots),
+            // 16 experts x 1 (16 slots) -> 22 unique / 32 slots (31.25% overlap).
+            for t in 0 ..< 4 { set(t, 0, next) }; next += 1
+            for t in 0 ..< 3 { set(t, 1, next) }; next += 1
+            set(3, 1, next); set(0, 2, next); set(1, 2, next); next += 1
+            set(2, 2, next); set(3, 2, next); next += 1
+            set(0, 3, next); set(1, 3, next); next += 1
+            set(2, 3, next); set(3, 3, next); next += 1
+            for slot in 4 ..< 8 {
+                for t in 0 ..< 4 { set(t, slot, next); next += 1 }
+            }
+        } else if rows == 3 {
+            // 2 experts x 3 (6 slots), 3 experts x 2 (6 slots), 12 experts x 1 (12 slots) -> 17/24.
+            for slot in 0 ..< 2 {
+                for t in 0 ..< 3 { set(t, slot, next) }; next += 1
+            }
+            set(0, 2, next); set(1, 2, next); next += 1
+            set(2, 2, next); set(0, 3, next); next += 1
+            set(1, 3, next); set(2, 3, next); next += 1
+            for slot in 4 ..< 8 {
+                for t in 0 ..< 3 { set(t, slot, next); next += 1 }
+            }
+        } else {
+            // rows == 2: 3 shared experts (6 slots) + 10 unique (10 slots) -> 13/16 (18.75% overlap).
+            for slot in 0 ..< 3 {
+                set(0, slot, next); set(1, slot, next); next += 1
+            }
+            for slot in 3 ..< 8 {
+                set(0, slot, next); next += 1
+                set(1, slot, next); next += 1
+            }
+        }
+        return MLXArray(scores).reshaped(1, rows, 256).asType(.bfloat16)
+    }
+
+    /// Bit-check zero-spill deduplicated single-window front on all real banks,
+    /// ties, overlap, contraction and compiled replay; race on realistic overlap
+    /// chaining 3 distinct layer banks sequentially so warm-cache artifacts cannot
+    /// skew selection.
+    private static func selectSingleDedup(
+        _ original: [Probe], blocks: [Qwen35SparseMoeBlock], rows: Int, incumbent: Method
+    ) throws -> Bool {
+        guard singleDedupMode.enabled, lanesEnabled, bandFolded, oneGroup,
+            Qwen4ExpLaneSums.on("front"), original.count >= 4, blocks.count >= 3
+        else { return false }
+        let probes = original + [try overlapProbe(original[0], rows: rows)]
+        for p in probes {
+            let run = p.problem.runner(.singleDedup)
+            for _ in 0 ..< 2 {
+                guard try matches(p.reference, run([p.x, p.problem.logits])) else { return false }
+            }
+        }
+        guard try singleDedupContractionMatches(rows: rows) else { return false }
+        if singleDedupMode.force { return true }
+        let overlapCases: [(x: MLXArray, logits: MLXArray, inc: Run, cand: Run)] = (0 ..< 3).map { i in
+            let p = original[i].problem
+            let ol = realisticSingleOverlapLogits(rows: rows, layerOffset: i)
+            return (original[i].x, ol, p.runner(incumbent), p.runner(.singleDedup))
+        }
+        for c in overlapCases {
+            guard try matches(c.inc([c.x, c.logits]), c.cand([c.x, c.logits])) else { return false }
+        }
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "expert front single-dedup vs \(incumbent.rawValue) rows=\(rows)", outputs: 5,
+            timeGraphConstruction: false, trials: 16, cutoff: 0.99
+        ) { useCandidate, i in
+            var lastOut: [MLXArray] = []
+            for step in 0 ..< 3 {
+                let c = overlapCases[(i + step) % overlapCases.count]
+                let xIn: MLXArray
+                if let prev = lastOut.first {
+                    let dep = prev[0..., 0..., 0 ..< 1]
+                    xIn = c.x + (dep - dep)
+                } else {
+                    xIn = c.x
+                }
+                lastOut = (useCandidate ? c.cand : c.inc)([xIn, c.logits])
+            }
+            return lastOut
+        }
     }
 
     /// `.foldedLanesPacked` when every routed bank of the probes has a checked

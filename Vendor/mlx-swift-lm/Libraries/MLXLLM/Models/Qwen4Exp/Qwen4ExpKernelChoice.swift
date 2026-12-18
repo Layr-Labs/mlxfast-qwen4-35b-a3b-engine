@@ -40,10 +40,8 @@ enum Qwen4ExpKernelChoice {
     private static let calibrated: [String: Bool] = [
         "8-bit verify K=2048 N=12352 rows=2": false,
         "8-bit verify K=2048 N=12352 rows=2 shuffle vs stock": false,
-        "8-bit verify K=2048 N=12352 rows=2 vec_r2": true,
         "8-bit verify K=2048 N=12352 rows=3": false,
         "8-bit verify K=2048 N=12352 rows=3 shuffle vs stock": false,
-        "8-bit verify K=2048 N=12352 rows=3 vec_r2": true,
         "8-bit verify K=2048 N=12352 rows=4": false,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs stock": true,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs W8": true,

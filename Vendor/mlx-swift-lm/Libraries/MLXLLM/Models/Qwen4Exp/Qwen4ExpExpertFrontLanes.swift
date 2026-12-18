@@ -99,7 +99,13 @@ extension Qwen4ExpExpertFront {
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
     /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
     /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
-    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
+    /// Opt-in only (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`): M5 Max `1334fecf`/`2f548115`
+    /// showed `+14..19 us/tok` on Prompt 1 when `QR = 4` won its load race.
+    static let oneGroupR4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
@@ -117,6 +123,20 @@ extension Qwen4ExpExpertFront {
         return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
     }()
     static var pairDedupEnabled: Bool { pairDedupMode.enabled }
+
+    /// Zero-spill deduplicated single-window front (`rows = 2..4`, Prompt 1):
+    /// 1-TG route+compact (ascending expert order) + 1x shared gate+up/logit +
+    /// 1x unique routed gate+up (`1 row/SG`, `4 SGs/TG`, single pass, 0 B spill).
+    /// `DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT=0` disables; `=force` skips race.
+    static let singleDedupMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+    private static let singleDedupLock = NSLock()
+    nonisolated(unsafe) private static var singleDedupCache:
+        [Int: (route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch)] = [:]
 
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
     private static func lanes(
@@ -415,6 +435,95 @@ extension Qwen4ExpExpertFront {
             grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+    }
+
+    private static func singleDedupLaunches(rows: Int)
+        -> (route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch)?
+    {
+        guard (2 ... 4).contains(rows), lanesEnabled, bandFolded, oneGroup,
+            Qwen4ExpLaneSums.on("front")
+        else { return nil }
+        return singleDedupLock.withLock {
+            if let cached = singleDedupCache[rows] { return cached }
+            let maxU = rows * 8
+            let route = singleDedupRouteKernel.prepare(
+                template: [("T", DType.bfloat16), ("W", rows)],
+                grid: (32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[rows, 8], [rows, 8], [maxU], [maxU], [1]],
+                outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32])
+            let front = singleDedupFrontKernel.prepare(
+                template: [("T", DType.bfloat16), ("W", rows)],
+                grid: (32, 4, 128 + 1 + maxU * 128), threadGroup: (32, 4, 1),
+                outputShapes: [[1, rows, 512], [1, rows, 1], [maxU, 512]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+            let pair = (route, front)
+            singleDedupCache[rows] = pair
+            return pair
+        }
+    }
+
+    func singleDedupProducts(_ x: MLXArray) -> Output? {
+        func valid(_ bank: Packed, _ shape: [Int]) -> Bool {
+            bank.weight.dtype == .uint32 && bank.scales.dtype == .bfloat16
+                && bank.biases.dtype == .bfloat16 && bank.scales.shape == shape
+                && bank.biases.shape == shape
+        }
+        let rows = x.dim(1)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        guard x.ndim == 3, (2 ... 4).contains(rows), packs == 2, logitPacks == 1,
+            valid(gate, [512, 16]), valid(up, [512, 16]),
+            valid(gateLogit, [1, 32]), valid(routed, [256, 1024, 32]),
+            let launches = Self.singleDedupLaunches(rows: rows)
+        else { return nil }
+        let routedOut = launches.route([logits.reshaped(rows, 256)])
+        guard routedOut.count == 5 else { return nil }
+        let frontOut = launches.front([
+            x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+            gateLogit.weight, gateLogit.scales, gateLogit.biases,
+            routed.weight, routed.scales, routed.biases,
+            routedOut[2], routedOut[3], routedOut[4],
+        ])
+        guard frontOut.count == 3 else { return nil }
+        return (frontOut[0], frontOut[1], frontOut[2], routedOut[0], routedOut[1])
+    }
+
+    static func singleDedupContractionMatches(rows: Int) throws -> Bool {
+        guard let launches = singleDedupLaunches(rows: rows) else { return false }
+        var values = [Float](repeating: 0, count: rows * 2048)
+        var scores = [Float](repeating: 0, count: rows * 256)
+        for t in 0 ..< rows {
+            let i = t * 2048 + (t % 2) * 2
+            values[i] = 1
+            values[i + 1] = 0x1p-23
+            for k in 0 ..< 8 { scores[t * 256 + k] = 4 + Float(k) * 0.5 }
+        }
+        let x = MLXArray(values).reshaped(1, rows, 2048).asType(.bfloat16)
+        let logitsArr = MLXArray(scores).reshaped(rows, 256).asType(.bfloat16)
+        func bank(_ shape: [Int], _ pattern: MLXArray, _ bits: Int, _ gs: Int) -> Packed {
+            let groups = Array(shape.dropLast()) + [2048 / gs]
+            return (
+                MLXArray.full(shape, values: pattern, dtype: .uint32),
+                MLXArray.full(groups, values: MLXArray(Float(1.5)), dtype: .bfloat16),
+                MLXArray.full(groups, values: MLXArray(Float(-1.5)), dtype: .bfloat16), bits, gs
+            )
+        }
+        let g = bank([512, 512], MLXArray(UInt32(0x0202_0101)), 8, 128)
+        let u = bank([512, 512], MLXArray(UInt32(0x0101_0202)), 8, 128)
+        let l = bank([1, 512], MLXArray(UInt32(0x0101_0101)), 8, 64)
+        let pattern = (0 ..< 1024).map { UInt32($0 < 512 ? 0x2211_2211 : 0x1122_1122) }
+        let r = bank([8, 1024, 256], MLXArray(pattern).reshaped(1, 1024, 1), 4, 64)
+        let ref = lanes(x, g, u, l, r, select: logitsArr, routes: true)
+        guard ref.count == 5 else { return false }
+        let routedOut = launches.route([logitsArr])
+        guard routedOut.count == 5 else { return false }
+        let frontOut = launches.front([
+            x, g.weight, g.scales, g.biases, u.weight, u.scales, u.biases,
+            l.weight, l.scales, l.biases, r.weight, r.scales, r.biases,
+            routedOut[2], routedOut[3], routedOut[4],
+        ])
+        guard frontOut.count == 3 else { return false }
+        return try matches(ref, [frontOut[0], frontOut[1], frontOut[2], routedOut[0], routedOut[1]])
     }
 
     /// Contraction check for the deduplicated 8-row front against two 4-row
@@ -1525,6 +1634,225 @@ extension Qwen4ExpExpertFront {
             const T gv = T(s8), uv = T(u8v);
             yr[size_t(slot) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
           }
+        }
+        """
+
+    private static let singleDedupRouteKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_single_dedup_route",
+        inputNames: ["logits"],
+        outputNames: ["ids_out", "scores_out", "u_info", "u_ranks", "u_count"],
+        source: singleDedupRouteSource,
+        header: "using namespace metal;\n",
+        ensureRowContiguous: true)
+
+    private static let singleDedupFrontKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_front_single_dedup",
+        inputNames: lanesInputs + ["u_info", "u_ranks", "u_count"],
+        outputNames: ["y", "yl", "yr"],
+        source: singleDedupFrontSource,
+        header: lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
+            + Qwen4ExpLaneSums.header,
+        ensureRowContiguous: true)
+
+    private static let singleDedupRouteSource = """
+        const uint b_idx = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tid = b_idx * 32u + lane;
+        threadgroup uint tg_ids[W * 8];
+        threadgroup atomic_uint tg_mask[256];
+        threadgroup atomic_uint tg_ranks[256];
+        threadgroup uint sg_totals[8];
+
+        atomic_store_explicit(&tg_mask[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_ranks[tid], 0u, memory_order_relaxed);
+
+        if (b_idx < uint(W)) {
+          float v0[4];
+          float v1[4];
+          const device T* in = logits + size_t(b_idx) * 256u;
+          for (int i = 0; i < 4; ++i) {
+            v0[i] = float(in[int(lane) * 4 + i]);
+            v1[i] = float(in[(32 + int(lane)) * 4 + i]);
+          }
+          float m0 = -metal::numeric_limits<float>::max();
+          float m1 = -metal::numeric_limits<float>::max();
+          for (int i = 0; i < 4; ++i) {
+            m0 = (m0 < v0[i]) ? v0[i] : m0;
+            m1 = (m1 < v1[i]) ? v1[i] : m1;
+          }
+          m0 = simd_max(m0);
+          m1 = simd_max(m1);
+          const float maxval = simd_max(
+              lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+          float n0 = 0.0f;
+          float n1 = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            float e0 = metal::fast::exp(v0[i] - maxval);
+            v0[i] = e0;
+            n0 += e0;
+            float e1 = metal::fast::exp(v1[i] - maxval);
+            v1[i] = e1;
+            n1 += e1;
+          }
+          n0 = simd_sum(n0);
+          n1 = simd_sum(n1);
+          const float normalizer = 1.0f / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+          uint keys[8];
+          for (int i = 0; i < 4; ++i) {
+            const float p0 = float(bfloat(v0[i] * normalizer));
+            const float p1 = float(bfloat(v1[i] * normalizer));
+            keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
+            keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
+          }
+          uint own = 0u;
+          for (int rank = 0; rank < 8; ++rank) {
+            uint best = 0u;
+            for (int j = 0; j < 8; ++j) { best = max(best, keys[j]); }
+            const uint winner = simd_max(best);
+            for (int j = 0; j < 8; ++j) { if (keys[j] == winner) keys[j] = 0u; }
+            if (int(lane) == 7 - rank) own = winner - 1u;
+          }
+          const float prob = as_type<float>(own & 0xFFFF0000u);
+          bfloat denominator = bfloat(0.0f);
+          for (int output = 0; output < 8; ++output) {
+            denominator = bfloat(float(denominator) + simd_shuffle(prob, ushort(output)));
+          }
+          if (lane < 8u) {
+            const uint eid = own & 0xFFFFu;
+            ids_out[b_idx * 8u + lane] = eid;
+            scores_out[b_idx * 8u + lane] = bfloat(prob / float(denominator));
+            tg_ids[b_idx * 8u + lane] = eid;
+          }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < uint(W * 8)) {
+          const uint tok = tid >> 3;
+          const uint rnk = tid & 7u;
+          const uint eid = tg_ids[tid];
+          atomic_fetch_or_explicit(&tg_mask[eid], 1u << tok, memory_order_relaxed);
+          atomic_fetch_or_explicit(&tg_ranks[eid], rnk << (4u * tok), memory_order_relaxed);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m = atomic_load_explicit(&tg_mask[tid], memory_order_relaxed);
+        const uint hit = m != 0u ? 1u : 0u;
+        const uint local_off = simd_prefix_exclusive_sum(hit);
+        if (lane == 31u) {
+          sg_totals[b_idx] = local_off + hit;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b_idx == 0u) {
+          const uint sg_c = lane < 8u ? sg_totals[lane] : 0u;
+          const uint sg_base = simd_prefix_exclusive_sum(sg_c);
+          if (lane < 8u) { sg_totals[lane] = sg_base; }
+          if (lane == 7u) { u_count[0] = sg_base + sg_c; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (hit != 0u) {
+          const uint out_idx = sg_totals[b_idx] + local_off;
+          u_info[out_idx] = tid | (m << 8u);
+          u_ranks[out_idx] = atomic_load_explicit(&tg_ranks[tid], memory_order_relaxed);
+        }
+        """
+
+    private static let singleDedupFrontSource = """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tile < 128u) {
+          const uint out_row = tile * 4u + sg;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const int gi = int(out_row) * 16 + int(lane >> 4);
+          float gate[W] = {}; float up[W] = {};
+          #pragma clang loop unroll(disable)
+          for (int k = 0; k < 2048; k += 256) {
+            const int q = gi + (k >> 7);
+            const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
+            const uint2 uw = uint2(*(const device packed_uint2*)(u8 + k));
+            const half4 glo = half4(as_type<uchar4>(gw.x)), ghi = half4(as_type<uchar4>(gw.y));
+            const half4 ulo = half4(as_type<uchar4>(uw.x)), uhi = half4(as_type<uchar4>(uw.y));
+            const float gs = float(s_g[q]), gb = float(b_g[q]), us = float(s_u[q]), ub = float(b_u[q]);
+            #pragma clang loop unroll(disable)
+            for (int t = 0; t < W; ++t) {
+              step_shared8_1row<T>(
+                  x + size_t(t) * 2048u + size_t(k) + size_t(lane) * 8u,
+                  glo, ghi, ulo, uhi, gs, gb, us, ub, gate[t], up[t]);
+            }
+          }
+          float flat[8] = {};
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < W; ++t) { flat[t] = gate[t]; flat[4 + t] = up[t]; }
+          const float s = qwen4_lane_sum<8>(flat, lane);
+          const float uv_f = simd_shuffle_down(s, ushort(4));
+          if (lane < uint(W)) {
+            const T gv = T(s), uv = T(uv_f);
+            y[size_t(lane) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
+          }
+          return;
+        }
+        if (tile == 128u) {
+          if (sg != 0u) { return; }
+          float acc[4] = {};
+          #pragma clang loop unroll(disable)
+          for (int k = 0; k < 2048; k += 128) {
+            const uint word = w_l[(k >> 2) + int(lane)];
+            const int q = (k >> 6) + int(lane >> 4);
+            const float sc = float(s_l[q]), bs = float(b_l[q]);
+            const half4 w4 = half4(as_type<uchar4>(word));
+            #pragma clang loop unroll(disable)
+            for (int t = 0; t < W; ++t) {
+              const device T* xp = x + size_t(t) * 2048u + size_t(k) + size_t(lane) * 4u;
+              const float4 vx = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xp)));
+              float sum = 0.0f; sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
+              float accum = 0.0f;
+              accum += vx[0] * float(w4[0]); accum += vx[1] * float(w4[1]);
+              accum += vx[2] * float(w4[2]); accum += vx[3] * float(w4[3]);
+              acc[t] += sc * accum + sum * bs;
+            }
+          }
+          const float val = qwen4_lane_sum<4>(acc, lane);
+          if (lane < uint(W)) { yl[lane] = T(val); }
+          return;
+        }
+        const uint t_idx = tile - 129u, u = t_idx >> 7;
+        if (u >= u_count[0]) { return; }
+        const uint out_row = (t_idx & 127u) * 4u + sg;
+        const uint info = u_info[u], row_idx = (info & 0xFFu) * 1024u + out_row;
+        uint rem = (info >> 8u) & 0xFu;
+        const uint ranks = u_ranks[u];
+        uint pack_t = 0u, cnt = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0; i < uint(W); ++i) {
+          if (rem != 0u) { pack_t |= (ctz(rem) << (i * 4u)); rem &= rem - 1u; cnt += 1u; }
+        }
+        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < 2048; k += 512) {
+          const device uint8_t* g8 = (const device uint8_t*)w_r
+              + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);
+          const size_t q = size_t(row_idx) * 32u + size_t(lane >> 2) + size_t(k >> 6);
+          const uint2 gw = uint2(*(const device packed_uint2*)(g8));
+          const uint2 uw = uint2(*(const device packed_uint2*)(g8 + 512u * 1024u));
+          const T gs = s_r[q], gb = b_r[q], us = s_r[q + 512u * 32u], ub = b_r[q + 512u * 32u];
+          const size_t xl = size_t(k) + size_t(lane) * 16u;
+          const uint t0 = pack_t & 3u;
+          step_routed4_1row<T>(x + size_t(t0) * 2048u + xl, gw, uw, gs, gb, us, ub, g0, u0);
+          if (cnt > 1u) { const uint t1 = (pack_t >> 4u) & 3u; step_routed4_1row<T>(x + size_t(t1) * 2048u + xl, gw, uw, gs, gb, us, ub, g1, u1); }
+          if (W > 2 && cnt > 2u) { const uint t2 = (pack_t >> 8u) & 3u; step_routed4_1row<T>(x + size_t(t2) * 2048u + xl, gw, uw, gs, gb, us, ub, g2, u2); }
+          if (W > 3 && cnt > 3u) { const uint t3 = (pack_t >> 12u) & 3u; step_routed4_1row<T>(x + size_t(t3) * 2048u + xl, gw, uw, gs, gb, us, ub, g3, u3); }
+        }
+        float flat[8] = {g0, g1, g2, g3, u0, u1, u2, u3};
+        const float s8 = qwen4_lane_sum<8>(flat, lane);
+        const float u8v = simd_shuffle_down(s8, ushort(4));
+        if (lane < cnt) {
+          const uint ti = (pack_t >> (lane * 4u)) & 3u;
+          const uint slot = ti * 8u + ((ranks >> (4u * ti)) & 0xFu);
+          const T gv = T(s8), uv = T(u8v);
+          yr[size_t(slot) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
         }
         """
 

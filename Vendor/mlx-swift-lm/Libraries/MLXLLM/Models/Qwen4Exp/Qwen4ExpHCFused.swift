@@ -3473,6 +3473,7 @@ extension Qwen4ExpHCWindow {
         let hyper: MLXArray
         let branch: MLXArray
         let inject: MLXArray
+        let wantSums: Bool
         var first: [MLXArray]?
         var second: [MLXArray]?
         var spent = false
@@ -3481,9 +3482,12 @@ extension Qwen4ExpHCWindow {
         /// B's up-mix inputs and outputs from the pair up-mix, until B asks.
         var up: (inputs: [MLXArray], out: [MLXArray])?
         var upSpent = false
+        /// Exact 8-element FP32 lane sums `[2048]` emitted alongside `(mixed, mixed2)`.
+        var sumsOut: (left: MLXArray, right: MLXArray, sums: MLXArray)?
 
-        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray) {
-            (self.hyper, self.branch, self.inject) = (hyper, branch, inject)
+        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray, wantSums: Bool = false) {
+            (self.hyper, self.branch, self.inject, self.wantSums) =
+                (hyper, branch, inject, wantSums)
         }
     }
 
@@ -3498,6 +3502,20 @@ extension Qwen4ExpHCWindow {
         guard pairEnabled, current?.pair != nil else { return body() }
         return $pairSlot.withValue(
             PairSlot(hyper: hyper, branch: branch, inject: inject), operation: body)
+    }
+
+    /// `pairing` for `attn_hc`: also returns the fused `[2048]` FP32 lane sums
+    /// of `(mixedA, mixedB)` when `pairUpmix8Sums` ran, verified by object identity.
+    static func pairingWithSums<R>(
+        hyper: MLXArray, branch: MLXArray, inject: MLXArray, _ body: () -> R
+    ) -> (R, (left: MLXArray, right: MLXArray, sums: MLXArray)?) {
+        guard pairEnabled, current?.pair != nil else { return (body(), nil) }
+        let slot = PairSlot(
+            hyper: hyper, branch: branch, inject: inject,
+            wantSums: Qwen4ExpVerifyTile8.fusedPairSumsEnabled
+                && Qwen4ExpHCFused.pairUpmixSumsLaunch() != nil)
+        let result = $pairSlot.withValue(slot, operation: body)
+        return (result, slot.sumsOut)
     }
 
     struct Pair: Sendable {
@@ -3553,14 +3571,21 @@ extension Qwen4ExpHCWindow {
         }
         guard !slot.upSpent, let a = slot.firstOut, let b = slot.second, a.count == 4,
             b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3],
-            let launch = Qwen4ExpHCFused.pairUpmixLaunch()
+            let fallback = Qwen4ExpHCFused.pairUpmixLaunch()
         else { return nil }
         slot.upSpent = true
         let shapes = [[1, 4, 260], [1, 4, 8192], [1, 4, 256]]
         for (j, k) in [0, 4, 5].enumerated() {
             guard x[k].shape == shapes[j], x[k].dtype == .bfloat16 else { return nil }
         }
-        let out = launch(x + [b[2], b[1], b[3]])
+        if slot.wantSums, let launchSums = Qwen4ExpHCFused.pairUpmixSumsLaunch() {
+            let out = launchSums(x + [b[2], b[1], b[3]])
+            guard out.count == 5 else { return nil }
+            slot.sumsOut = (out[0], out[2], out[4])
+            slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
+            return [out[0], out[1]]
+        }
+        let out = fallback(x + [b[2], b[1], b[3]])
         guard out.count == 4 else { return nil }
         slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
         return [out[0], out[1]]
@@ -3665,9 +3690,14 @@ extension Qwen4ExpHCFused {
     }()
 
     nonisolated(unsafe) private static var pairUpmix8: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairUpmix8Sums: MLXFast.MLXFastKernel.Launch?
 
     static func pairUpmixLaunch() -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { pairUpmix8 }
+    }
+
+    static func pairUpmixSumsLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { pairUpmix8Sums }
     }
 
     private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
@@ -3761,6 +3791,99 @@ extension Qwen4ExpHCFused {
         }
         """
 
+    // 8-SG (8 contiguous columns/TG) paired up-mix also emitting exact left-to-right
+    // 8-element FP32 lane sums `[2048]` (`256 B` double-buffered TGP, 0-ULP),
+    // eliminating 40 standalone `in_proj` `laneSums` launches per paired round.
+    private static let pairUpmixReuseSumsSource = """
+        const uint tg = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tg == 256u) {
+            if (sg == 0u) {
+                const bool second = lane >= 16u;
+                const uint l = second ? lane - 16u : lane;
+                const device T* c_p = second ? combined2 : combined;
+                device T* inj_p = second ? injection2 : injection;
+                T raw = c_p[(l / 4u) * 260u + 256u + (l % 4u)];
+                T scaled = raw / T(4.0f);
+                T gate = hcu_sigmoid(scaled);
+                inj_p[l] = T(2.0f) * gate;
+            }
+            return;
+        }
+        const uint column = tg * 8u + sg;
+        const uint lt = (lane / 4u) % 4u;
+        const uint ls = lane % 4u;
+        threadgroup float tg_col[2][4][8];
+        uchar4 lo[4], hi[4];
+        float scale[4], bias[4];
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            const uint row = column + uint(s) * 2048u;
+            const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+            lo[s] = as_type<uchar4>(words.x);
+            hi[s] = as_type<uchar4>(words.y);
+            scale[s] = float(scales[row * 4u + lane / 8u]);
+            bias[s] = float(biases[row * 4u + lane / 8u]);
+        }
+        T stream_a = T(0), stream_b = T(0);
+        if (lane < 16u) {
+            const uint soff = lt * 8192u + column + ls * 2048u;
+            stream_a = normed[soff];
+            stream_b = normed2[soff];
+        }
+        #pragma clang loop unroll(disable)
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            const device T* act_p = half_idx == 0 ? act : act2;
+            device T* mixed_p = half_idx == 0 ? mixed : mixed2;
+            const T stream_v = half_idx == 0 ? stream_a : stream_b;
+            float v[16];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 4; ++t) {
+                const device packed_ushort4* a =
+                    (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
+                const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
+                const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
+                float xv[8];
+                float sum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 4; ++s) {
+                    float accum = 0.0f;
+                    for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
+                    for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+                    v[t * 4 + s] = scale[s] * accum + sum * bias[s];
+                }
+            }
+            \(pairUpmixReduce)
+            const T gate = hcu_sigmoid(up);
+            const T product = gate * stream_v;
+            const T lifted = product + T(0);
+            const float l1 = quad_broadcast(float(lifted), ushort(1));
+            const float l2 = quad_broadcast(float(lifted), ushort(2));
+            const float l3 = quad_broadcast(float(lifted), ushort(3));
+            if (ls == 0u && lane < 16u) {
+                T total = lifted;
+                total = T(l1) + total;
+                total = T(l2) + total;
+                total = T(l3) + total;
+                const T out_v = total * T(0.25f);
+                mixed_p[lt * 2048u + column] = out_v;
+                tg_col[half_idx][lt][sg] = float(out_v);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane < 4u) {
+                float sum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) sum += tg_col[half_idx][lane][j];
+                sums[(uint(half_idx) * 4u + lane) * 256u + tg] = sum;
+            }
+        }
+        """
+
     private static let pairUpmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix_act_quad_pair8_reuse",
         inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2",
@@ -3771,17 +3894,30 @@ extension Qwen4ExpHCFused {
             ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
         ensureRowContiguous: true)
 
+    private static let pairUpmixSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_pair8_reuse_sums",
+        inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2",
+            "normed2", "act2"],
+        outputNames: ["mixed", "injection", "mixed2", "injection2", "sums"],
+        source: pairUpmixReuseSumsSource,
+        header: Qwen4ExpLaneSums.on("quad")
+            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
+        ensureRowContiguous: true)
+
     /// After `preCheckQuadUpmix`. The pair launch beside two width-4 quad
     /// launches on each real up bank (A and B: fresh inputs on the same
     /// bank), kept only if all four outputs match bit for bit on every bank
     /// and it is faster (`preferAlternative`). Its own error scope: a compile
     /// or check failure leaves the two quad launches.
     static func preCheckPairUpmix8(_ mixers: [Qwen4ExpGatedResidual]) {
-        launchCacheLock.withLock { pairUpmix8 = nil }
+        launchCacheLock.withLock { pairUpmix8 = nil; pairUpmix8Sums = nil }
         var chosen: MLXFast.MLXFastKernel.Launch? = nil
+        var chosenSums: MLXFast.MLXFastKernel.Launch? = nil
         defer {
             FileHandle.standardError.write(
-                Data("[qwen4-hc-pair] upmix pair8 \(chosen != nil ? "on" : "off")\n".utf8))
+                Data(
+                    ("[qwen4-hc-pair] upmix pair8 \(chosen != nil ? "on" : "off"), "
+                        + "pair8+sums \(chosenSums != nil ? "on" : "off")\n").utf8))
         }
         guard Qwen4ExpHCWindow.pairEnabled, Qwen4ExpHCWindow.pairFixedEnabled, pairUpmixEnabled,
             Device.defaultDevice().deviceType == .gpu, !mixers.isEmpty,
@@ -3845,6 +3981,76 @@ extension Qwen4ExpHCFused {
             return faster ? candidate : nil
         }
         chosen = selected ?? nil
-        if let chosen { launchCacheLock.withLock { pairUpmix8 = chosen } }
+        if let chosen {
+            launchCacheLock.withLock { pairUpmix8 = chosen }
+            if Qwen4ExpVerifyTile8.fusedPairSumsEnabled {
+                let selectedSums = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+                    let cand = pairUpmixSumsKernel.prepare(
+                        template: [("T", DType.bfloat16)],
+                        grid: (32, 8 * 257, 1), threadGroup: (32, 8, 1),
+                        outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4], [2048]],
+                        outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32])
+                    try error.check()
+                    var samples = [([MLXArray], [MLXArray])]()
+                    for (i, mixer) in mixers.enumerated() {
+                        let seed = UInt64(9900 + 8 * i)
+                        func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
+                            MLXRandom.normal([1, 4, n], key: MLXRandom.key(seed + offset))
+                                .asType(.bfloat16)
+                        }
+                        let normed = sample(8192, 0)
+                        try error.check()
+                        guard let plan = mixer.fusedPlan(normed), plan.hidden == 2048,
+                            plan.hcCount == 4, plan.rows == 256, plan.packsPerThread == 2,
+                            plan.up.bits == 8, plan.up.groupSize == 64, let biases = plan.up.biases
+                        else { return nil }
+                        let a = [sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2)]
+                        let b = [
+                            sample(260, 3), plan.up.weight, plan.up.scales, biases, sample(8192, 4),
+                            sample(256, 5),
+                        ]
+                        try error.check()
+                        samples.append((a, b))
+                    }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    for (a, b) in samples {
+                        let ref4 = chosen(a + [b[0], b[4], b[5]])
+                        let got5 = cand(a + [b[0], b[4], b[5]])
+                        try error.check()
+                        guard ref4.count == 4, got5.count == 5,
+                            let refSum = Qwen4ExpVerifyTile8.referencePairLaneSumsSplit(ref4[0], ref4[2], k: 2048)
+                        else { return nil }
+                        let ref5 = ref4 + [refSum]
+                        try checkedEval(ref5, got5)
+                        for j in 0 ..< 5 {
+                            let word: DType = j == 4 ? .uint32 : .uint16
+                            guard ref5[j].shape == got5[j].shape, ref5[j].dtype == got5[j].dtype else { return nil }
+                            let same = arrayEqual(ref5[j].view(dtype: word), got5[j].view(dtype: word))
+                            try error.check()
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
+                    }
+                    try error.check()
+                    if Qwen4ExpVerifyTile8.fusedPairSumsMode.force { return cand }
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC upmix pair8+sums vs pair8+laneSums", outputs: 5, trials: 16, cutoff: 1.00
+                    ) { alt, i in
+                        let (a, b) = samples[i % samples.count]
+                        let args = a + [b[0], b[4], b[5]]
+                        if alt { return cand(args) }
+                        let ref4 = chosen(args)
+                        guard ref4.count == 4,
+                            let s = Qwen4ExpVerifyTile8.referencePairLaneSumsSplit(ref4[0], ref4[2], k: 2048)
+                        else { return [] }
+                        return ref4 + [s]
+                    }
+                    try error.check()
+                    return faster ? cand : nil
+                }
+                chosenSums = selectedSums ?? nil
+                if let chosenSums { launchCacheLock.withLock { pairUpmix8Sums = chosenSums } }
+            }
+        }
     }
 }
