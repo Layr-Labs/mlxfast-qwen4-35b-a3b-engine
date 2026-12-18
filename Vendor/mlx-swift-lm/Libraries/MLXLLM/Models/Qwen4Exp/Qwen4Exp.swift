@@ -1475,7 +1475,13 @@ final class Qwen4ExpAttention: Module {
             } : (folded?[0] ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
+        let prefillKVI: (k: MLXArray, v: MLXArray, idx: MLXArray)?
+        if B == 1, denseIndexKeyOnly, folded == nil, let dk = indexer.denseKeyOnlyLinear() {
+            prefillKVI = Qwen4ExpPrefillDense.applyQSAKVI(x, kProj: kProj, vProj: vProj, indexKey: dk)
+        } else {
+            prefillKVI = nil
+        }
+        let keyProjection = (folded?[1] ?? prefillKVI?.k ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
@@ -1506,7 +1512,7 @@ final class Qwen4ExpAttention: Module {
             ? copyCache.project(self, x, offsets: cache.positionOffsets) : nil
         let keys =
             copied?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
-        let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
+        let values = (copied?.values ?? folded?[2] ?? prefillKVI?.v ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
         var alreadyGated = false
@@ -1531,6 +1537,8 @@ final class Qwen4ExpAttention: Module {
                     } else {
                         rawIndexKeysArg = f[3][0..., 0..., (indexer.nHeads * indexer.headDim)...]
                     }
+                } else if let kvi = prefillKVI {
+                    rawIndexKeysArg = kvi.idx
                 } else {
                     rawIndexKeysArg = nil
                 }
@@ -5808,7 +5816,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         let start = DispatchTime.now().uptimeNanoseconds
         var checked = 0
         var failed = 0
-        verifyTile8.prepare(configuration) {
+        verifyTile8.prepare(
+            configuration,
+            outputBanks: model.layers.compactMap { $0.linearAttn?.outProj ?? $0.selfAttn?.oProj }
+        ) {
             if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
                 let result = gdn.qwen4PreCheckTiles()
                 checked += result.checked

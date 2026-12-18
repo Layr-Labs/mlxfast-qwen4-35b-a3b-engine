@@ -80,13 +80,14 @@ enum Qwen4ExpGDNPrefillSeq {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
-        [Geometry: (variant: Variant?, paired: Bool)] = [:]
+        [Geometry: (variant: Variant?, paired: Bool, pair2FGates: Bool)] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
     /// Launches bound once per shape (`MLXFastKernel.prepare`): the same
     /// kernel, template, grid and outputs, so the same bits; only the
     /// per-call config rebuild drops. Bounded.
     nonisolated(unsafe) private static var preparedLaunches: [PreparedKey: PreparedLaunch] = [:]
     nonisolated(unsafe) private static var pairLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var pair2FGLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
     private static let preparedLaunchLimit = 64
 
     private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
@@ -215,11 +216,18 @@ enum Qwen4ExpGDNPrefillSeq {
             let plan = lock.withLock({ selected[geometry(q: q, v: v)] }),
             covers(q: q, v: v, valueBlock: plan.variant?.valueBlock ?? 32)
         else { return nil }
+        let usePair2FG = plan.pair2FGates && q.dim(1).isMultiple(of: 2)
+            && Device.defaultDevice().deviceType == .gpu
         let paired = plan.paired && q.dim(1).isMultiple(of: 4)
             && Device.defaultDevice().deviceType == .gpu
-        guard paired || plan.variant != nil else { return nil }
-        let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+        guard usePair2FG || paired || plan.variant != nil else { return nil }
         let state = state.dtype == .float32 ? state : state.asType(.float32)
+        if usePair2FG {
+            let outputs = pair2FGates(
+                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state)
+            if outputs.count == 2 { return (outputs[0], outputs[1]) }
+        }
+        let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
         if paired {
             let outputs = pair(Window(q: q, k: k, v: v, g: g, beta: beta, state: state))
             if outputs.count == 2 { return (outputs[0], outputs[1]) }
@@ -287,6 +295,136 @@ enum Qwen4ExpGDNPrefillSeq {
             outputs[1].shape == w.state.shape, outputs[1].dtype == .float32
         else { return [] }
         return outputs
+    }
+
+    /// 50-GPR 0-spill 2-step tile with inline exact `gdnGates` (strided `a`/`b`, 2x SIMD occupancy).
+    /// Kill/override: `DARKBLOOM_QWEN4_GDN_PREFILL_FGATES=0|race|pair2|xor8|xor16`.
+    static let fgatesMode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FGATES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw.isEmpty ? "race" : raw
+    }()
+
+    static let fgatesHeader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        template <typename U>
+        inline U q4_gdn_sigmoid(U x) {
+          auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+          return (x < 0) ? y : 1 - y;
+        }
+        template <typename U>
+        inline U q4_gdn_logaddexp(U x, U y) {
+          if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<U>::quiet_NaN();
+          constexpr U inf = metal::numeric_limits<U>::infinity();
+          U maxval = metal::max(x, y), minval = metal::min(x, y);
+          return (minval == -inf || maxval == inf) ? maxval : (maxval + log1p(metal::exp(minval - maxval)));
+        }
+
+        """
+
+    private static let pair2FGatesKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_pair2_fgates",
+        inputNames: ["q", "k", "v", "a", "b", "a_log", "dt_bias", "state_in"],
+        outputNames: ["y", "state_out"], source: gdnPrefillPair2FGatesSource,
+        header: fgatesHeader, ensureRowContiguous: false, mathMode: .safe)
+
+    static func pair2FGatesLaunch(tokens t: Int) -> MLXFast.MLXFastKernel.Launch {
+        if let existing = lock.withLock({ pair2FGLaunches[t] }) { return existing }
+        let template: [(String, any KernelTemplateArg)] = [
+            ("InT", DType.bfloat16), ("Dk", 128), ("Dv", 128), ("Hk", 16), ("Hv", 32),
+        ]
+        let launch: MLXFast.MLXFastKernel.Launch = pair2FGatesKernel.prepare(
+            template: template, grid: (32, 64, 32), threadGroup: (32, 4, 1),
+            outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+        lock.withLock {
+            if pair2FGLaunches.count >= preparedLaunchLimit {
+                pair2FGLaunches.removeAll(keepingCapacity: true)
+            }
+            pair2FGLaunches[t] = launch
+        }
+        return launch
+    }
+
+    static func pair2FGates(
+        q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, state: MLXArray
+    ) -> [MLXArray] {
+        let t = q.dim(1)
+        guard t >= minT, t.isMultiple(of: 2), q.shape == [1, t, 16, 128], k.shape == q.shape,
+            v.shape == [1, t, 32, 128], q.dtype == .bfloat16, k.dtype == .bfloat16,
+            v.dtype == .bfloat16, a.shape == [1, t, 32], b.shape == a.shape,
+            a.dtype == .bfloat16, b.dtype == .bfloat16, aLog.shape == [32],
+            dtBias.shape == [32], aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
+            state.shape == [1, 32, 128, 128], state.dtype == .float32
+        else { return [] }
+        let inputs: [MLXArray] = [
+            contiguous(q), contiguous(k), contiguous(v), a, b,
+            contiguous(aLog), contiguous(dtBias), contiguous(state),
+        ]
+        let launch: MLXFast.MLXFastKernel.Launch = pair2FGatesLaunch(tokens: t)
+        let outputs = launch(inputs)
+        guard outputs.count == 2, outputs[0].shape == v.shape, outputs[0].dtype == .bfloat16,
+            outputs[1].shape == state.shape, outputs[1].dtype == .float32
+        else { return [] }
+        return outputs
+    }
+
+    private static func choosePair2FGates(
+        _ first: Window, incumbent: (Window) -> (MLXArray, MLXArray)
+    ) -> Bool {
+        guard fgatesMode != "off", pairEnabled, Qwen4ExpGDNPrefill.isEnabled,
+            first.q.dtype == .bfloat16, first.q.dim(2) == 16, first.v.dim(2) == 32,
+            first.v.dim(3) == 128, Device.defaultDevice().deviceType == .gpu
+        else { return false }
+        return (try? withError { error -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            let length = first.q.dim(1)
+            let aLog = (MLXRandom.normal([32], key: MLXRandom.key(9301)) * 0.5).asType(.bfloat16)
+            let dtBias = (MLXRandom.normal([32], key: MLXRandom.key(9302)) * 0.5).asType(.bfloat16)
+            eval(aLog, dtBias)
+            var probes = [(w: Window, a: MLXArray, b: MLXArray)]()
+            for (i, t) in [length, length, minT, 74].enumerated() {
+                let base = randomWindow(
+                    seed: UInt64(9310 + i), T: t, keyHeads: 16, valueHeads: 32, keyDim: 128,
+                    valueDim: 128, dtype: .bfloat16)
+                let rawA = (MLXRandom.normal([1, t, 32], key: MLXRandom.key(UInt64(9320 + i))) * 0.7).asType(.bfloat16)
+                let rawB = (MLXRandom.normal([1, t, 32], key: MLXRandom.key(UInt64(9330 + i))) * 0.7).asType(.bfloat16)
+                let gates = Qwen4ExpFusions.gdnGates(a: rawA, b: rawB, aLog: aLog, dtBias: dtBias)
+                let st = i == 1 ? MLXArray.zeros(base.state.shape, dtype: .float32) : base.state
+                eval(rawA, rawB, gates.g, gates.beta, st)
+                let w = Window(q: base.q, k: base.k, v: base.v, g: gates.g, beta: gates.beta, state: st)
+                let got = pair2FGates(q: w.q, k: w.k, v: w.v, a: rawA, b: rawB, aLog: aLog, dtBias: dtBias, state: w.state)
+                try error.check()
+                guard got.count == 2 else { return false }
+                let ref = run(q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state, valueBlock: 32, deferY: false)
+                try error.check()
+                guard try Qwen4ExpGDNPrefill.sameBits(got, [ref.0, ref.1]) else { return false }
+                if i < 2 { probes.append((w, rawA, rawB)) }
+            }
+            if fgatesMode == "pair2" { return true }
+            let race = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                var outs = [MLXArray]()
+                for p in probes {
+                    if alt {
+                        let o = pair2FGates(
+                            q: p.w.q, k: p.w.k, v: p.w.v, a: p.a, b: p.b,
+                            aLog: aLog, dtBias: dtBias, state: p.w.state)
+                        outs.append(contentsOf: o)
+                    } else {
+                        let gates = Qwen4ExpFusions.gdnGates(a: p.a, b: p.b, aLog: aLog, dtBias: dtBias)
+                        let ww = Window(q: p.w.q, k: p.w.k, v: p.w.v, g: gates.g, beta: gates.beta, state: p.w.state)
+                        let r = incumbent(ww)
+                        outs.append(r.0); outs.append(r.1)
+                    }
+                }
+                try error.check()
+                return outs
+            }
+            try error.check()
+            return race.won
+        }) ?? false
     }
 
     /// Qualify the paired schedule separately. Misaligned tails and a lost
@@ -441,10 +579,21 @@ enum Qwen4ExpGDNPrefillSeq {
             dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
             valueHeadDim: valueDim)
         let paired = choosePair(w, incumbent: candidates[winner].body)
-        lock.withLock { selected[geometry] = (chosen, paired) }
+        let pairInc: (Window) -> (MLXArray, MLXArray)
+        if paired {
+            pairInc = { ww in
+                let o = pair(ww)
+                return o.count == 2 ? (o[0], o[1]) : candidates[winner].body(ww)
+            }
+        } else {
+            pairInc = candidates[winner].body
+        }
+        let pair2FG = choosePair2FGates(w, incumbent: pairInc)
+        lock.withLock { selected[geometry] = (chosen, paired, pair2FG) }
         // Bind the serving launches now: the split prompt's 256-token halves
         // (`Qwen4ExpGDNPrefill`) and whole 512-token windows.
         for t in [256, 512] {
+            if pair2FG { _ = pair2FGatesLaunch(tokens: t) }
             if paired { _ = pairLaunch(tokens: t) }
             if Qwen4ExpGDNPromptPlan.enabled, let chosen {
                 _ = cachedPreparedLaunch(
@@ -457,11 +606,9 @@ enum Qwen4ExpGDNPrefillSeq {
         let timings = candidates.indices.map {
             "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
         }.joined(separator: " ")
-        let message =
-            "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/"
-            + "\(variants.count) variants exact; T=512 \(timings); "
-            + "fallback=\(candidates[winner].name), paired tiles=\(paired), "
-            + "\(String(format: "%.0f", ms)) ms\n"
+        var message = "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/\(variants.count) variants exact; "
+        message += "T=512 \(timings); fallback=\(candidates[winner].name), "
+        message += "paired=\(paired), pair2_fgates=\(pair2FG), \(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
@@ -470,14 +617,13 @@ extension Qwen4ExpTextModel {
     /// `Qwen4ExpGDNPrefillSeq`'s load-time check and choice (one GDN layer's
     /// geometry covers every GDN layer), so serving never syncs on it.
     func prepareGDNPrefillSeqSelfCheck() {
-        guard let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn else {
-            return
-        }
+        let gdnLayers = model.layers.compactMap(\.linearAttn)
+        guard let gdn = gdnLayers.first else { return }
         Qwen4ExpGDNPrefillSeq.prepare(
             keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
             valueDim: gdn.headVDim)
         Qwen4ExpGDNPrefillPrework.prepareSliding(gdn)
-        Qwen4ExpGDNPrefill.preCheckSplit(gdn)
+        Qwen4ExpGDNPrefill.preCheckSplit(gdnLayers)
     }
 }
 
@@ -786,6 +932,76 @@ private let gdnPrefillPairSource = """
                 const size_t off = (size_t(t0 + r) * Hv + hv) * Dv + dv;
                 *(device Two*)(y + off) = pair;
             }
+        }
+    }
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 4; ++i) state_out[base + j * Dk + i] = st[j][i];
+    }
+    """
+
+/// 50-GPR 0-spill 2-step tile with inline exact `gdnGates` (strided `a`/`b`, 2x SIMD occupancy).
+private let gdnPrefillPair2FGatesSource = """
+    using Four = metal::vec<InT, 4>;
+    using Two = metal::vec<InT, 2>;
+    const int lane = thread_index_in_simdgroup;
+    const int dv = 2 * thread_position_in_grid.y;
+    const int hv = thread_position_in_grid.z;
+    const int hk = hv / (Hv / Hk);
+    const int T = q_shape[1];
+    const int d0 = lane * 4;
+    const size_t base = (size_t(hv) * Dv + dv) * Dk + d0;
+    const int64_t a_s1 = a_strides[1], b_s1 = b_strides[1];
+    const device InT* ap = a + int64_t(hv) * a_strides[2];
+    const device InT* bp = b + int64_t(hv) * b_strides[2];
+    const float decay = -metal::precise::exp(float(a_log[hv]));
+    const InT dtb_h = dt_bias[hv];
+    float st[2][4];
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 4; ++i) st[j][i] = state_in[base + j * Dk + i];
+    }
+    for (int t0 = 0; t0 < T; t0 += 2) {
+        float pending[2][2];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 2; ++r) {
+            const size_t t = size_t(t0 + r);
+            const size_t off = (t * Hk + hk) * Dk + d0;
+            const size_t h = t * Hv + hv;
+            const InT sp = q4_gdn_logaddexp(ap[int64_t(t) * a_s1] + dtb_h, InT(0));
+            const float gt = metal::precise::exp(decay * float(sp));
+            const float bt = float(q4_gdn_sigmoid(bp[int64_t(t) * b_s1]));
+            const Four kt = as_type<Four>(ushort4(*(const device packed_ushort4*)(k + off)));
+            float kv[2];
+            for (int j = 0; j < 2; ++j) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float sum = 0.0f, comp = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[j][i] = st[j][i] * gt;
+                    const float prod = st[j][i] * float(kt[i]);
+                    const float corr = prod - comp;
+                    const float next = sum + corr;
+                    comp = (next - sum) - corr;
+                    sum = next;
+                }
+                kv[j] = sum;
+            }
+            const Four qt = as_type<Four>(ushort4(*(const device packed_ushort4*)(q + off)));
+            for (int j = 0; j < 2; ++j) {
+                const float mem = simd_sum(kv[j]);
+                const float delta = (float(v[h * Dv + dv + j]) - mem) * bt;
+                float out = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    st[j][i] = st[j][i] + float(kt[i]) * delta;
+                    out += st[j][i] * float(qt[i]);
+                }
+                pending[r][j] = out;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 2; ++r) {
+            Two pair;
+            for (int j = 0; j < 2; ++j) pair[j] = (InT)simd_sum(pending[r][j]);
+            if (lane == 0) *(device Two*)(y + (size_t(t0 + r) * Hv + hv) * Dv + dv) = pair;
         }
     }
     for (int j = 0; j < 2; ++j) {
