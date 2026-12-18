@@ -17,6 +17,8 @@ struct Qwen4ExpDraftListQMV {
 
     static let fusedEnabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
         "DARKBLOOM_QWEN4_DRAFT_LIST_FUSED")
+    static let fusedPanelsEnabled = Qwen4ExpInlineMTPAssistant.enabledUnlessOff(
+        "DARKBLOOM_QWEN4_DRAFT_LIST_FUSED_PANELS")
 
     private struct Mode: Hashable {
         let tail: Bool
@@ -27,11 +29,20 @@ struct Qwen4ExpDraftListQMV {
         let partial: MLXFast.MLXFastKernel.Launch
         let finish: MLXFast.MLXFastKernel.Launch
         let confidence: Bool
+        let usePanels: Bool
 
         func run(
-            _ x: MLXArray, bank: Bank, prefixWeight: MLXArray, factors: MLXArray, entries: MLXArray?
+            _ x: MLXArray, bank: Bank, prefixWeight: MLXArray, factors: MLXArray,
+            panels: MLXArray?, entries: MLXArray?
         ) -> Pick? {
             let partialOut = try? withError {
+                if usePanels {
+                    guard let panels else { return [MLXArray]() }
+                    if let entries {
+                        return partial([x, panels, bank.weight, bank.scales, bank.biases, entries])
+                    }
+                    return partial([x, panels])
+                }
                 if let entries {
                     return partial([x, bank.weight, factors, bank.scales, bank.biases, entries])
                 }
@@ -50,6 +61,7 @@ struct Qwen4ExpDraftListQMV {
     private let bank: Bank
     private let prefixWeight: MLXArray
     private let factors: MLXArray
+    private var panels: MLXArray?
     private var launches = [Mode: MLXFast.MLXFastKernel.Launch]()
     private var fusedPlans = [Mode: FusedPlan]()
 
@@ -64,7 +76,8 @@ struct Qwen4ExpDraftListQMV {
         else { return nil }
         if let fused = fusedPlans[mode] {
             return fused.run(
-                x, bank: bank, prefixWeight: prefixWeight, factors: factors, entries: entries)
+                x, bank: bank, prefixWeight: prefixWeight, factors: factors,
+                panels: panels, entries: entries)
         }
         guard let launch = launches[mode], let p = project(launch, x, entries) else { return nil }
         return Qwen4ExpDraftListPick.apply(
@@ -236,62 +249,87 @@ struct Qwen4ExpDraftListQMV {
                     try error.check()
                     let edgeStocks = edgeProbes.map { $0.stock(prefix) }
                     try error.check()
-                    for confidence in [false, true] where !confidence || confidenceGate {
-                        guard
-                            let cand = try? withError({ probeErr -> FusedPlan? in
-                                let built = makeFusedPlan(
-                                    listed: listed, confidence: confidence, maxRow: low.rows - 1)
-                                try probeErr.check()
-                                for (probe, stock) in zip(edgeProbes, edgeStocks) {
-                                    guard
-                                        let alt = built.run(
-                                            probe.x, bank: bank, prefixWeight: prefix.weight,
-                                            factors: pairs, entries: probe.entries),
-                                        try probe.checkFused(stock, alt: alt, confidence: confidence)
-                                    else { return nil }
-                                }
-                                return built
-                            })
-                        else {
-                            FileHandle.standardError.write(
-                                Data(
-                                    "[qwen4-draft-list-fused] self-check failed tail=\(listed) confidence=\(confidence), keeping incumbent\n"
-                                        .utf8))
-                            continue
-                        }
-                        let mode = Mode(tail: listed, confidence: confidence)
-                        let incumbent = plan.launches[mode]
-                        var trialPlan = plan
-                        trialPlan.fusedPlans[mode] = cand
-                        let label = "draft Q4 fused tail=\(listed) confidence=\(confidence) vs "
-                            + (incumbent != nil ? "custom" : "stock")
-                        let won = try Qwen4ExpKernelChoice.preferAlternative(
-                            label, outputs: confidence ? 2 : 1
-                        ) { alternative, i in
-                            let probe = probes[i]
-                            let pick: Pick?
-                            if alternative {
-                                pick = trialPlan.apply(
-                                    probe.x, entries: probe.entries, confidence: confidence)
-                                try error.check()
-                            } else if incumbent != nil {
-                                pick = plan.apply(
-                                    probe.x, entries: probe.entries, confidence: confidence)
-                                try error.check()
-                            } else {
-                                let p = probe.stock(prefix)
-                                try error.check()
-                                pick = Qwen4ExpDraftListPick.apply(
-                                    p.prefix, tail: p.tail, entries: probe.entries,
-                                    confidence: confidence)
-                            }
-                            guard let pick else { return [] }
-                            return [pick.token] + [pick.confidence].compactMap { $0 }
-                        }
+                    if fusedPanelsEnabled, plan.panels == nil {
+                        let pPairs = stacked([prefix.scales, prefix.biases], axis: 2)
+                            .view(dtype: .uint32)
+                            .reshaped(12_288, 4, 4, 8).transposed(0, 2, 3, 1)
+                            .reshaped(12_288, 4, 32)
+                        let pWords = prefix.weight.reshaped(12_288, 2, 2, 4, 32, 2)
+                            .transposed(0, 3, 1, 4, 2, 5).reshaped(12_288, 4, 256)
+                        let packedPanels = concatenated([pPairs, pWords], axis: 2).contiguous()
                         try error.check()
-                        if won { plan.fusedPlans[mode] = cand }
+                        try checkedEval(packedPanels)
+                        if packedPanels.shape == [12_288, 4, 288], packedPanels.dtype == .uint32 {
+                            plan.panels = packedPanels
+                        }
+                    }
+                    for confidence in [false, true] where !confidence || confidenceGate {
+                        let mode = Mode(tail: listed, confidence: confidence)
+                        for usePanels in (plan.panels != nil ? [false, true] : [false]) {
+                            guard
+                                let cand = try? withError({ probeErr -> FusedPlan? in
+                                    let built = makeFusedPlan(
+                                        listed: listed, confidence: confidence,
+                                        maxRow: low.rows - 1, usePanels: usePanels)
+                                    try probeErr.check()
+                                    for (probe, stock) in zip(edgeProbes, edgeStocks) {
+                                        guard
+                                            let alt = built.run(
+                                                probe.x, bank: bank, prefixWeight: prefix.weight,
+                                                factors: pairs, panels: plan.panels,
+                                                entries: probe.entries),
+                                            try probe.checkFused(
+                                                stock, alt: alt, confidence: confidence)
+                                        else { return nil }
+                                    }
+                                    return built
+                                })
+                            else {
+                                let kind = usePanels ? "fused-panels" : "fused"
+                                FileHandle.standardError.write(
+                                    Data(
+                                        "[qwen4-draft-list-\(kind)] self-check failed tail=\(listed) confidence=\(confidence), keeping incumbent\n"
+                                            .utf8))
+                                continue
+                            }
+                            let hasFusedIncumbent = plan.fusedPlans[mode] != nil
+                            let hasLaunchIncumbent = plan.launches[mode] != nil
+                            var trialPlan = plan
+                            trialPlan.fusedPlans[mode] = cand
+                            let incLabel = hasFusedIncumbent ? "fused" : (hasLaunchIncumbent ? "custom" : "stock")
+                            let candLabel = usePanels ? "draft Q4 fused panels" : "draft Q4 fused"
+                            let label = "\(candLabel) tail=\(listed) confidence=\(confidence) vs \(incLabel)"
+                            let won = try Qwen4ExpKernelChoice.preferAlternative(
+                                label, outputs: confidence ? 2 : 1
+                            ) { alternative, i in
+                                let probe = probes[i]
+                                let pick: Pick?
+                                if alternative {
+                                    pick = trialPlan.apply(
+                                        probe.x, entries: probe.entries, confidence: confidence)
+                                    try error.check()
+                                } else if hasFusedIncumbent || hasLaunchIncumbent {
+                                    pick = plan.apply(
+                                        probe.x, entries: probe.entries, confidence: confidence)
+                                    try error.check()
+                                } else {
+                                    let p = probe.stock(prefix)
+                                    try error.check()
+                                    pick = Qwen4ExpDraftListPick.apply(
+                                        p.prefix, tail: p.tail, entries: probe.entries,
+                                        confidence: confidence)
+                                }
+                                guard let pick else { return [] }
+                                return [pick.token] + [pick.confidence].compactMap { $0 }
+                            }
+                            try error.check()
+                            if won { plan.fusedPlans[mode] = cand }
+                        }
                     }
                 }
+            }
+            if !plan.fusedPlans.values.contains(where: \.usePanels) {
+                plan.panels = nil
             }
             return (plan.launches.isEmpty && plan.fusedPlans.isEmpty) ? nil : plan
         }
@@ -392,18 +430,24 @@ struct Qwen4ExpDraftListQMV {
     }
 
     private static func makeFusedPlan(
-        listed: Bool, confidence: Bool, maxRow: Int
+        listed: Bool, confidence: Bool, maxRow: Int, usePanels: Bool = false
     ) -> FusedPlan {
         let prefixRows = 49_152
-        let tiles = 8
+        let tiles = 1
         let parts = prefixRows / (tiles * 32) + (listed ? 1 : 0)
         let magic = Qwen4ExpMagicDecodeExt.draftList
         let body = Qwen4ExpMagicDecodeExt.draftListText(
-            fusedPartialSource(listed: listed, confidence: confidence), on: magic)
-        let sfx = (listed ? "_tail" : "") + (confidence ? "_gate" : "")
+            fusedPartialSource(listed: listed, confidence: confidence, usePanels: usePanels),
+            on: magic)
+        let sfx = (usePanels ? "_panels" : "") + (listed ? "_tail" : "")
+            + (confidence ? "_gate" : "")
+        let partialInputs =
+            usePanels
+            ? (["x", "panels"] + (listed ? ["w", "scales", "biases", "entries"] : []))
+            : (["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []))
         let partial = MLXFast.metalKernel(
             name: "qwen4_draft_list_q4_fused\(sfx)",
-            inputNames: ["x", "w", "pairs"] + (listed ? ["scales", "biases", "entries"] : []),
+            inputNames: partialInputs,
             outputNames: confidence ? ["out_peak", "out_best", "out_sum"] : ["out_peak", "out_best"],
             source: body, header: magic ? Qwen4ExpMagicDecodeExt.function : "",
             ensureRowContiguous: true
@@ -427,7 +471,7 @@ struct Qwen4ExpDraftListQMV {
             grid: (32, 1, 1), threadGroup: (32, 1, 1),
             outputShapes: confidence ? [[1], [1]] : [[1]],
             outputDTypes: confidence ? [.int32, .float32] : [.int32])
-        return FusedPlan(partial: partial, finish: finish, confidence: confidence)
+        return FusedPlan(partial: partial, finish: finish, confidence: confidence, usePanels: usePanels)
     }
 
     private static let fusedDot4 = """
@@ -467,7 +511,9 @@ struct Qwen4ExpDraftListQMV {
         """
     }
 
-    private static func fusedPartialSource(listed: Bool, confidence: Bool) -> String {
+    private static func fusedPartialSource(
+        listed: Bool, confidence: Bool, usePanels: Bool = false
+    ) -> String {
         let tail = listed ? """
         } else {
           const uint cnt = uint(entries[0]);
@@ -525,19 +571,29 @@ struct Qwen4ExpDraftListQMV {
         \(listed ? "if (tgBase < uint(PREFIX)) {" : "{")
           for (uint tile = 0; tile < uint(TILES_PER_TG); ++tile) {
             const uint base = tgBase + tile * 32u + simd * 4u;
+            \(usePanels ? "" : """
             const device uint* wTile = w + base * 256u + lane * 2u;
             const device uint4* pTile = ((const device uint4*)pairs) + (base / 4u) * 32u + (lane / 4u);
+            """)
             float result[4] = {};
             _Pragma("clang loop unroll(disable)")
             for (uint k = 0; k < 4; ++k) {
+              \(usePanels ? """
+              const device uint4* pkt = ((const device uint4*)panels) + (base + k) * 72u;
+              const uint4 sb = pkt[lane / 4u];
+              const uint4 lo = pkt[8u + lane];
+              const uint4 hi = pkt[40u + lane];
+              uint2 raw[4] = { lo.xy, lo.zw, hi.xy, hi.zw };
+              """ : """
               const uint4 sb = pTile[k * 8u];
+              uint2 raw[4];
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r) raw[r] = uint2(*(const device packed_uint2*)(wTile + r * 256u + k * 64u));
+              """)
               const float sum = tg_x[k][16][lane];
               float xt[16];
               _Pragma("clang loop unroll(full)")
               for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
-              uint2 raw[4];
-              _Pragma("clang loop unroll(full)")
-              for (uint r = 0; r < 4; ++r) raw[r] = uint2(*(const device packed_uint2*)(wTile + r * 256u + k * 64u));
               _Pragma("clang loop unroll(disable)")
               for (uint r = 0; r < 4; ++r) {
                 const ushort4 ws = as_type<ushort4>(raw[r]);

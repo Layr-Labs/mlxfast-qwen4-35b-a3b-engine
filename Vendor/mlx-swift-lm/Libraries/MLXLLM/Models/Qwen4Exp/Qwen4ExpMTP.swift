@@ -3617,13 +3617,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             maximumHostToken: state.maximumHostToken,
             recentHighTokens: state.recentHighTokens, requestState: state,
             captureConfidence: captureGate)
-        state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
+        // The second draft reads an estimate of the target's next residual.
+        let chained =
+            Qwen4ExpMTPNextState.estimate(
+                window: targetHidden, row: accepted, headMixed: mixed,
+                targetMixer: target.model.hyperConnectionMixer) ?? residual
+        state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: chained)
         if let confidence {
             state.prefold?.confidence = confidence
-            return [draft, residual, confidence] + state.caches.flatMap { $0.innerState() }
+            return [draft, chained, confidence] + state.caches.flatMap { $0.innerState() }
                 + state.qwen4Sidecars
         }
-        return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+        return [draft, chained] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
     }
 
     /// The first draft step of a round that follows a finalized prefold: the
