@@ -80,7 +80,10 @@ enum Qwen4ExpPrefillMoERegFast {
     private static let downKernel = splitRows && earlyX ? makeKernel(earlyX: true) : nil
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
-    private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
+    // `fixed`: another kernel body and its name suffix (`Qwen4ExpPrefillMoEAhead`).
+    static func makeKernel(
+        earlyX: Bool, packed: Bool = false, fixed: (source: String, suffix: String)? = nil
+    ) -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
             "qwen4_gqmm", bm: 32, bn: 64, bk: 64, wm: 1, registers: true)
         let edits = [
@@ -248,8 +251,9 @@ enum Qwen4ExpPrefillMoERegFast {
                 ensureRowContiguous: true)
         }
         return Qwen4ExpPrefillMoENax.build(
-            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : ""),
-            source: Qwen4ExpPrefillMoENax.source, header: header)
+            name: "qwen4_pfmoe_nax_affine4_bm32_bk64_reg_pf" + (earlyX ? "_ex" : "")
+                + (fixed?.suffix ?? ""),
+            source: fixed?.source ?? Qwen4ExpPrefillMoENax.source, header: header)
     }
 
     private static let earlyLoads = """
@@ -293,7 +297,8 @@ enum Qwen4ExpPrefillMoERegFast {
     static func launch(
         x: MLXArray, sorted: Qwen4ExpPrefillMoE.Sorted, rowMap: MLXArray?,
         weight: MLXArray, scales: MLXArray, biases: MLXArray, swiGLU: Bool,
-        tileMajor major: Bool? = nil, packed: Bool? = nil
+        tileMajor major: Bool? = nil, packed: Bool? = nil,
+        ahead: Qwen4ExpPrefillMoEAhead.Pick = .served
     ) -> MLXArray {
         let n = weight.dim(1)
         let k = weight.dim(2) * 8
@@ -323,14 +328,17 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         // An opt-in form (`Qwen4ExpPromptExpertForms`) of the dense path only: where the packed
         // scales above apply, they win. The load-time runs name an order (`major`) and skip it.
-        if major == nil, packed == nil,
+        if major == nil, packed == nil, case .served = ahead,
             let y = Qwen4ExpPromptExpertForms.launch(
                 x: x, sorted: sorted, rowMap: rowMap, weight: weight, scales: scales,
                 biases: biases, gateUp: swiGLU)
         {
             return y
         }
-        let project = swiGLU ? kernel! : downKernel ?? kernel!
+        // AHEAD (`Qwen4ExpPrefillMoEAhead`), where its load-time check and race chose it.
+        let project =
+            Qwen4ExpPrefillMoEAhead.kernel(swiGLU: swiGLU, n: n, k: k, ahead)
+            ?? (swiGLU ? kernel! : downKernel ?? kernel!)
         return project(
             [
                 x.reshaped([-1, k]), weight, scales, biases, sorted.tiles, sorted.tileCount,
@@ -371,6 +379,7 @@ enum Qwen4ExpPrefillMoERegFast {
     /// the fast kernel may serve.
     static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
         verified = false
+        Qwen4ExpPrefillMoEAhead.reset()
         guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
             let banks = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP)
         else {
@@ -431,6 +440,7 @@ enum Qwen4ExpPrefillMoERegFast {
         var lines = [String]()
         var tileMajorOK = true
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
+        var probes = [Qwen4ExpPrefillMoEAhead.Probe]()
         Qwen4ExpPromptExpertForms.begin()
         let ok: Bool =
             (try? withError { error -> Bool in
@@ -451,6 +461,8 @@ enum Qwen4ExpPrefillMoERegFast {
                     }
                     let xGateUp = bf16([tokens, 2048])
                     let xDown = bf16([tokens * 8, 512])
+                    probes.append(
+                        .init(name: name, tokens: tokens, sorted: s32, gateUp: xGateUp, down: xDown))
                     for gateUp in [true, false] {
                         let bank = gateUp ? banks.gateUp : banks.down
                         let x = gateUp ? xGateUp : xDown
@@ -521,6 +533,15 @@ enum Qwen4ExpPrefillMoERegFast {
         Qwen4ExpPromptExpertForms.finish(ok)
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
+        if ok {
+            Qwen4ExpPrefillMoEAhead.prepare(probes) { probe, gateUp, pick in
+                let bank = gateUp ? banks.gateUp : banks.down
+                return launch(
+                    x: gateUp ? probe.gateUp : probe.down, sorted: probe.sorted,
+                    rowMap: gateUp ? probe.sorted.rowMap : nil, weight: bank.weight,
+                    scales: bank.scales, biases: bank.biases, swiGLU: gateUp, ahead: pick)
+            }
+        }
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "

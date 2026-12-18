@@ -146,10 +146,28 @@ final class Qwen4ExpMTPContextCopy {
     /// realignment counts as long, as without it. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
+    /// Wave-3 generalized copy-resume improvements (`DARKBLOOM_QWEN4_MTP_COPY_RESUME_V2`,
+    /// on by default; `=0/off/false/no` restores exact `9392dc2b` behavior):
+    ///   1. Widen `generalResumeTightSourceRange` to `-8 ... 16` and cap Tier-0
+    ///      `noteRealigned` `confirm` fallback at `max(3, drafts + back)`.
+    ///   2. 2-gram-guarded forward deletion scan (`nominal + 9 ... nominal + 64`,
+    ///      requiring `hit.length >= resumeMinimum`, `hit.since >= 1`,
+    ///      `head.probability >= 0.6`, and `tokens[q - 1] == tokens[tail]`).
+    ///   3. Tier-0 `anchorResumeCandidate` `confirm = 3` when `raw == 3` and
+    ///      prefolded `head` agrees on the copied first token at `probability >= 0.75`.
+    nonisolated(unsafe) static var resumeV2Enabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_RESUME_V2")
+    static let realignDeleteScanWindow = 64
+    static let realignDeleteScanConfidence: Float = 0.6
+    static let resumeV2HeadConfirmConfidence: Float = 0.75
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
-    static let generalResumeTightSourceRange = -2 ... 16
+    static let generalResumeTightSourceRangeV1 = -2 ... 16
+    static let generalResumeTightSourceRangeV2 = -8 ... 16
+    static var generalResumeTightSourceRange: ClosedRange<Int> {
+        resumeV2Enabled ? generalResumeTightSourceRangeV2 : generalResumeTightSourceRangeV1
+    }
     static let generalResumeLocalSourceRange = -4 ... 48
 
     /// The newest verified raw (un-carried) verbatim copy of at least
@@ -245,8 +263,6 @@ final class Qwen4ExpMTPContextCopy {
         guard targetGap >= 0, targetGap <= Self.generalResumeMaxTargetGap else { return nil }
         let delta = tail - end
         guard delta > 0, runStartTarget >= delta else { return nil }
-        if let r = resume, r.start == runStartTarget, r.delta == delta { return nil }
-        guard canResumeAgain(start: runStartTarget, anchorEnd: a.targetEnd) else { return nil }
         let sourceGap = runStartSource - (a.sourceEnd + 1)
         let tier: Int
         let confirm: Int
@@ -262,6 +278,12 @@ final class Qwen4ExpMTPContextCopy {
             tier = 2
             confirm = 7
         }
+        if let r = resume, r.start == runStartTarget, r.delta == delta {
+            if !(Self.resumeV2Enabled && tier == 0 && rawLength == 3 && r.confirm > 3) {
+                return nil
+            }
+        }
+        guard canResumeAgain(start: runStartTarget, anchorEnd: a.targetEnd) else { return nil }
         let cand = Resume(start: runStartTarget, delta: delta, confirm: confirm, carry: a.length)
         return (cand, (tier, -rawLength, abs(sourceGap)))
     }
@@ -309,7 +331,7 @@ final class Qwen4ExpMTPContextCopy {
             if targetGap >= 0, targetGap <= Self.generalResumeTightTargetGap,
                 Self.generalResumeTightSourceRange.contains(sourceGap)
             {
-                confirm = max(4, drafts + back)
+                confirm = max(Self.resumeV2Enabled ? 3 : 4, drafts + back)
                 tight = true
             } else {
                 confirm = 6
@@ -424,7 +446,7 @@ final class Qwen4ExpMTPContextCopy {
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
         guard quiet == 0 else { return ([], false, false) }
-        let long = proposal(limit: limit, enter: Self.enterMatch)
+        let long = proposalWithLength(limit: limit, enter: Self.enterMatch, head: head).drafts
         if !long.isEmpty { return (long, false, false) }
         guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
         let tinyEnter = Self.tinyEnterMatch
@@ -514,6 +536,33 @@ final class Qwen4ExpMTPContextCopy {
                 bestBack = back
             }
         }
+        if bestStart < 0, Self.resumeV2Enabled,
+            hit.length >= Self.resumeMinimum, hit.since >= 1,
+            head.probability >= max(Self.tinyConfidence, Self.realignDeleteScanConfidence)
+        {
+            let delLow = nominal + Self.realignWindow + 1
+            let delHigh = min(
+                tokens.count - 2, nominal + Self.realignDeleteScanWindow, tail - 1)
+            if delLow <= delHigh {
+                let tailToken = tokens[tail]
+                for q in delLow ... delHigh
+                where tokens[q] == headToken && tokens[q - 1] == tailToken {
+                    var back = 1
+                    while back < hit.since && q - 1 - back >= 0
+                        && tokens[tail - back] == tokens[q - 1 - back]
+                    {
+                        back += 1
+                    }
+                    let fits = q - 1 - hit.since >= 0 && tokens[q - 1 - hit.since] == hit.replaced
+                    let key = (-back, fits ? 0 : 1, q - nominal)
+                    if bestStart < 0 || key < bestKey {
+                        bestStart = q
+                        bestKey = key
+                        bestBack = back
+                    }
+                }
+            }
+        }
         guard bestStart >= 0 else { return [] }
         let last = min(tokens.count, bestStart + limit)
         guard last - bestStart >= Self.minimumCopy else { return [] }
@@ -539,7 +588,10 @@ final class Qwen4ExpMTPContextCopy {
         proposalWithLength(limit: limit, enter: enter).drafts
     }
 
-    private func proposalWithLength(limit: Int, enter: Int) -> (drafts: [Int], length: Int) {
+    private func proposalWithLength(
+        limit: Int, enter: Int,
+        head: (() -> (token: Int, probability: Float)?)? = nil
+    ) -> (drafts: [Int], length: Int) {
         guard limit >= Self.minimumCopy, tokens.count > enter else {
             return ([], 0)
         }
@@ -575,7 +627,26 @@ final class Qwen4ExpMTPContextCopy {
             }
         }
         if bestLength < Self.resumeMinimum, let cand = bestAnchor {
-            resume = cand.resume
+            var chosenResume = cand.resume
+            if Self.resumeV2Enabled, cand.rank.0 == 0, cand.raw == 3,
+                cand.end + 1 < tokens.count,
+                min(tokens.count, cand.end + 1 + limit) - (cand.end + 1) >= Self.minimumCopy,
+                let known = head?(),
+                known.token == Int(tokens[cand.end + 1]),
+                known.probability >= Self.resumeV2HeadConfirmConfidence
+            {
+                chosenResume = Resume(
+                    start: chosenResume.start, delta: chosenResume.delta,
+                    confirm: 3, carry: chosenResume.carry)
+            }
+            if let existing = resume, existing.start == chosenResume.start,
+                existing.delta == chosenResume.delta,
+                existing.confirm <= chosenResume.confirm || chosenResume.confirm >= 4
+            {
+                // Preserve existing resume unless head upgraded confirm to 3.
+            } else {
+                resume = chosenResume
+            }
             let length = carried(length: cand.raw, end: cand.end, tail: tail)
             if length > bestLength {
                 bestEnd = cand.end
