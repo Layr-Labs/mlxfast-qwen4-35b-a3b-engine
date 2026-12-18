@@ -453,6 +453,17 @@ enum Qwen4ExpRouterGEMV {
         source: multiTokenSource,
         ensureRowContiguous: true)
 
+    /// Compact `pairKernel` (`unroll_count(2)` + exact reverse-stride 8-way
+    /// SIMD reduction, 62 GPR / 0 B spill vs stock 90 GPR on `applegpu_g17s`).
+    /// Bit-checked and load-raced against `pairKernel` in `Qwen4ExpPairExperts`.
+    /// `DARKBLOOM_QWEN4_ROUTER_PAIR_COMPACT=0` disables; `=force` skips race.
+    static let pairCompactMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_PAIR_COMPACT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+
     /// `multiTokenKernel` reading rows `0 ..< R / 2` from `x` and the others
     /// from `x2`: the paired round's two windows in one launch, each weight
     /// row read once for both. Only the row address differs, so every row
@@ -469,16 +480,103 @@ enum Qwen4ExpRouterGEMV {
                 of: row, with: "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"),
             ensureRowContiguous: true)
     }()
+
+    /// Compact paired router kernel (`R = 8`, `unroll_count(2)`, 62 GPR / 0 B
+    /// spill on `applegpu_g17s`): replaces 4x K-unroll (90 GPR) with 2x and
+    /// replaces 8 sequential `simd_shuffle_down` loops (40 shuffles) with an
+    /// exact reverse-stride (16, 8, 4 -> down 2, 1) 8-way tree (9 shuffles)
+    /// preserving the exact FP32 addition order of `sn = 16, 8, 4, 2, 1`.
+    private static let pairCompactKernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_pair_compact",
+        inputNames: ["x", "x2", "w"],
+        outputNames: ["y"],
+        source: """
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            static_assert(R == 8, "compact pair router assumes R == 8");
+            const uint lane = thread_index_in_simdgroup;
+            const uint n = threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup;
+            if (n >= uint(N)) {
+              return;
+            }
+            const device T* mat = w + size_t(n) * K;
+            float result[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+              result[r] = 0.0f;
+            }
+            int bn = int(lane) * TN;
+            _Pragma("clang loop unroll_count(2)")
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(mat + bn);
+              #pragma unroll
+              for (int r = 0; r < R; ++r) {
+                const metal::vec<T, 4> xv = *(const device metal::vec<T, 4>*)(
+                    (r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn);
+                result[r] += wv[0] * float(xv[0]);
+                result[r] += wv[1] * float(xv[1]);
+                result[r] += wv[2] * float(xv[2]);
+                result[r] += wv[3] * float(xv[3]);
+              }
+              bn += BLOCK_N;
+            }
+            // Exact reverse-stride (16, 8, 4 -> down 2, 1) 8-way lane sum.
+            float s4[4];
+            {
+              const bool u16 = (lane & 16u) != 0u;
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 4; ++i) {
+                const float keep = u16 ? result[2 * i + 1] : result[2 * i];
+                const float send = u16 ? result[2 * i] : result[2 * i + 1];
+                s4[i] = keep + simd_shuffle_xor(send, ushort(16));
+              }
+            }
+            float s2[2];
+            {
+              const bool u8 = (lane & 8u) != 0u;
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 2; ++i) {
+                const float keep = u8 ? s4[2 * i + 1] : s4[2 * i];
+                const float send = u8 ? s4[2 * i] : s4[2 * i + 1];
+                s2[i] = keep + simd_shuffle_xor(send, ushort(8));
+              }
+            }
+            float acc;
+            {
+              const bool u4 = (lane & 4u) != 0u;
+              const float keep = u4 ? s2[1] : s2[0];
+              const float send = u4 ? s2[0] : s2[1];
+              acc = keep + simd_shuffle_xor(send, ushort(4));
+            }
+            acc += simd_shuffle_down(acc, ushort(2));
+            acc += simd_shuffle_down(acc, ushort(1));
+            if ((lane & 3u) == 0u) {
+              const uint r =
+                  ((lane >> 4) & 1u) | (((lane >> 3) & 1u) << 1) | (((lane >> 2) & 1u) << 2);
+              y[size_t(r) * N + n] = static_cast<T>(acc);
+            }
+            """,
+        ensureRowContiguous: true)
     nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairCompactLaunch: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairCompactSelected = false
+
+    static func setPairCompactSelected(_ selected: Bool) {
+        multiTokenLock.withLock { pairCompactSelected = selected }
+    }
+
+    static var isPairCompactSelected: Bool {
+        multiTokenLock.withLock { pairCompactSelected }
+    }
 
     /// The router scores of two four-row windows `[1, 4, 2048]` from one
-    /// launch of `pairKernel`, split by window, or nil. Unchecked here:
-    /// `Qwen4ExpPairExperts` compares it with two `apply` launches and times
-    /// it at load before it serves.
-    static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
-        -> (MLXArray, MLXArray)?
-    {
-        guard isEnabled, let pairKernel,
+    /// launch of `pairKernel` (or `pairCompactKernel` when checked and won),
+    /// split by window, or nil. Unchecked here: `Qwen4ExpPairExperts` compares
+    /// it with two `apply` launches and times it at load before it serves.
+    static func applyPair(
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, compact: Bool? = nil
+    ) -> (MLXArray, MLXArray)? {
+        guard isEnabled,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu
         else { return nil }
@@ -487,7 +585,18 @@ enum Qwen4ExpRouterGEMV {
             first.dtype == .bfloat16, second.dtype == .bfloat16,
             first.shape == [1, 4, 2048], second.shape == first.shape
         else { return nil }
-        let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+        let useCompact = compact ?? multiTokenLock.withLock { pairCompactSelected }
+        let launch: MLXFast.MLXFastKernel.Launch? = multiTokenLock.withLock {
+            if useCompact {
+                if let pairCompactLaunch { return pairCompactLaunch }
+                let built = pairCompactKernel.prepare(
+                    template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+                    grid: (32, 256, 1), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, 8, 256]], outputDTypes: [.bfloat16])
+                pairCompactLaunch = built
+                return built
+            }
+            guard let pairKernel else { return nil }
             if let pairLaunch { return pairLaunch }
             let built = pairKernel.prepare(
                 template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
@@ -496,7 +605,7 @@ enum Qwen4ExpRouterGEMV {
             pairLaunch = built
             return built
         }
-        guard let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
+        guard let launch, let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
             return nil
         }
         return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])

@@ -398,12 +398,18 @@ enum Qwen4ExpGDNPrefillPrework {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    private enum SlideMode: Hashable {
+        case single
+        case sliding
+        case stream
+    }
+
     private struct LaunchKey: Hashable {
         let steps: Int
         let keyHeads: Int
         let valueHeads: Int
         let channels: Int
-        let sliding: Bool
+        let mode: SlideMode
     }
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchCache:
@@ -455,7 +461,14 @@ enum Qwen4ExpGDNPrefillPrework {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
-    nonisolated(unsafe) private static var useSliding = false
+    /// DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM=0 skips the <=64-GPR streaming
+    /// 4-row sliding kernel and keeps the existing sliding/single choice.
+    private static let slideStreamEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var slideMode: SlideMode = .single
 
     /// Check all four outputs, including raw conv history, on strided fused
     /// projection views. The timing samples use distinct, evaluated inputs.
@@ -468,10 +481,12 @@ enum Qwen4ExpGDNPrefillPrework {
             gdn.conv1d.bias == nil, gdn.conv1d.weight.shape == [8192, 4, 1],
             gdn.conv1d.weight.dtype == .bfloat16
         else { return }
-        let passed = (try? withError { error -> Bool in
+        let chosen: SlideMode = (try? withError { error -> SlideMode in
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
             var inputs = [[MLXArray]]()
+            var slidingExact = true
+            var streamExact = slideStreamEnabled
             for (i, t) in [512, 512, 512, 68].enumerated() {
                 let key = MLXRandom.split(key: MLXRandom.key(UInt64(9320 + i)), into: 2)
                 let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
@@ -480,44 +495,83 @@ enum Qwen4ExpGDNPrefillPrework {
                 let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
                 try error.check()
                 try checkedEval(args)
-                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false)
-                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true)
+                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, mode: .single)
                 try error.check()
-                guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
-                    return false
+                guard ref.count == 4 else { return .single }
+                if slidingExact {
+                    let got = csOutputs(args, keyHeads: 16, valueHeads: 32, mode: .sliding)
+                    try error.check()
+                    if !(try Qwen4ExpGDNPrefill.sameBits(got, ref)) {
+                        slidingExact = false
+                    }
                 }
+                if streamExact {
+                    let gotStream = csOutputs(args, keyHeads: 16, valueHeads: 32, mode: .stream)
+                    try error.check()
+                    if !(try Qwen4ExpGDNPrefill.sameBits(gotStream, ref)) {
+                        streamExact = false
+                    }
+                }
+                if !slidingExact && !streamExact { return .single }
                 if t == 512 { inputs.append(args) }
             }
             try error.check()
-            let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                "GDN sliding prework", outputs: 4
-            ) { sliding, i in
-                let result = csOutputs(inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding)
+            var winner: SlideMode = .single
+            if slidingExact {
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN sliding prework", outputs: 4
+                ) { sliding, i in
+                    let result = csOutputs(
+                        inputs[i], keyHeads: 16, valueHeads: 32,
+                        mode: sliding ? .sliding : .single)
+                    try error.check()
+                    return result
+                }
                 try error.check()
-                return result
+                if faster { winner = .sliding }
             }
-            try error.check()
-            return faster
-        }) ?? false
-        launchLock.withLock { useSliding = passed }
+            if streamExact {
+                let incumbent = winner
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN sliding prework stream", outputs: 4
+                ) { stream, i in
+                    let result = csOutputs(
+                        inputs[i], keyHeads: 16, valueHeads: 32,
+                        mode: stream ? .stream : incumbent)
+                    try error.check()
+                    return result
+                }
+                try error.check()
+                if faster { winner = .stream }
+            }
+            return winner
+        }) ?? .single
+        launchLock.withLock { slideMode = chosen }
     }
 
     private static func csOutputs(
-        _ args: [MLXArray], keyHeads: Int, valueHeads: Int, probe: Bool? = nil
+        _ args: [MLXArray], keyHeads: Int, valueHeads: Int, mode: SlideMode? = nil
     ) -> [MLXArray] {
         let steps = args[1].dim(1)
         let channels = args[1].dim(2)
         let eligible = keyHeads == 16 && valueHeads == 32 && steps >= 64 && steps.isMultiple(of: 4)
-        guard probe != true || eligible else { return [] }
-        let (launch, sliding) = launchLock.withLock { () -> (MLXFast.MLXFastKernel.Launch, Bool) in
-            let sliding = eligible && (probe ?? useSliding)
+        if let requested = mode, requested != .single, !eligible { return [] }
+        let (launch, selected) = launchLock.withLock {
+            () -> (MLXFast.MLXFastKernel.Launch, SlideMode) in
+            let selected: SlideMode = eligible ? (mode ?? slideMode) : .single
             let key = LaunchKey(
                 steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
-                sliding: sliding)
-            if let cached = launchCache[key] { return (cached, sliding) }
-            let built = (sliding ? slidingKernel : csKernel).prepare(
+                mode: selected)
+            if let cached = launchCache[key] { return (cached, selected) }
+            let kernelForMode: MLXFast.MLXFastKernel = switch selected {
+            case .single: csKernel
+            case .sliding: slidingKernel
+            case .stream: slidingStreamKernel
+            }
+            let gridY = selected == .single ? steps : steps / 4
+            let built = kernelForMode.prepare(
                 template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
-                grid: (32, sliding ? steps / 4 : steps, 2 * keyHeads + valueHeads),
+                grid: (32, gridY, 2 * keyHeads + valueHeads),
                 threadGroup: (32, 1, 1),
                 outputShapes: [
                     [1, steps, keyHeads, 128], [1, steps, keyHeads, 128],
@@ -525,15 +579,15 @@ enum Qwen4ExpGDNPrefillPrework {
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
             if launchCache.count < 64 { launchCache[key] = built }
-            return (built, sliding)
+            return (built, selected)
         }
         let outputs = launch(args)
         guard outputs.count == 4, outputs.allSatisfy({ $0.dtype == .bfloat16 }),
             outputs[0].shape == [1, steps, keyHeads, 128], outputs[1].shape == outputs[0].shape,
             outputs[2].shape == [1, steps, valueHeads, 128], outputs[3].shape == [1, 3, channels]
         else {
-            guard probe == nil, sliding else { return [] }
-            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false)
+            guard mode == nil, selected != .single else { return [] }
+            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, mode: .single)
         }
         return outputs
     }
@@ -722,6 +776,136 @@ enum Qwen4ExpGDNPrefillPrework {
             source: slidingSource.replacingOccurrences(of: loads, with: vecLoads),
             header: csHeader, ensureRowContiguous: false)
     }()
+
+    /// Streaming 4-row sliding prework: keeps only 4 rolling input rows + 4 taps
+    /// in registers (`<= 64 GPR`, `0 B` spill on g17s) instead of `rows4[4][7]` +
+    /// `tile[4][4]` (`107 GPR`), emitting each row's `vn`/`qn`/`kn`/`cs` immediately.
+    private static let slidingStreamKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_slide4_stream",
+        inputNames: ["st", "xin", "w", "qs"],
+        outputNames: ["qn", "kn", "vn", "cs"],
+        source: """
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t0 = 4 * threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            const uint c0 = head * D + lane * 4;
+            const bool vec_w = ((reinterpret_cast<ulong>(w) & 7ul) == 0)
+                && (w_strides[1] == 1) && ((w_strides[0] & 3) == 0);
+            const bool vec_x = ((reinterpret_cast<ulong>(xin) & 7ul) == 0)
+                && (xin_strides[2] == 1) && ((xin_strides[1] & 3) == 0);
+            const bool vec_st = ((reinterpret_cast<ulong>(st) & 7ul) == 0)
+                && (st_strides[2] == 1) && ((st_strides[1] & 3) == 0);
+
+            metal::vec<T, 4> tap[4];
+            if (vec_w) {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    tap[i] = *(const device metal::vec<T, 4>*)(w + (c0 + uint(i)) * w_strides[0]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    const uint c = c0 + uint(i);
+                    for (int j = 0; j < 4; ++j) {
+                        tap[i][j] = w[c * w_strides[0] + j * w_strides[1]];
+                    }
+                }
+            }
+
+            metal::vec<T, 4> r0 = qwen4_slide_load_row(
+                st, st_strides, vec_st, xin, xin_strides, vec_x, t0, c0);
+            metal::vec<T, 4> r1 = qwen4_slide_load_row(
+                st, st_strides, vec_st, xin, xin_strides, vec_x, t0 + 1u, c0);
+            metal::vec<T, 4> r2 = qwen4_slide_load_row(
+                st, st_strides, vec_st, xin, xin_strides, vec_x, t0 + 2u, c0);
+            const bool save_cs = (t0 + 4u == S);
+            const bool is_v = (head >= uint(2 * HK));
+            const bool is_q = (head < uint(HK));
+            const T scale = qs[0];
+
+            #pragma clang loop unroll(disable)
+            for (uint u = 0; u < 4u; ++u) {
+                const metal::vec<T, 4> r3 = qwen4_slide_load_row(
+                    st, st_strides, vec_st, xin, xin_strides, vec_x, t0 + u + 3u, c0);
+                if (save_cs && u >= 1u) {
+                    *(device metal::vec<T, 4>*)(cs + size_t(u - 1u) * C + c0) = r3;
+                }
+                metal::vec<T, 4> x;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    float acc = 0.0f;
+                    acc += static_cast<float>(r0[i]) * tap[i][0];
+                    acc += static_cast<float>(r1[i]) * tap[i][1];
+                    acc += static_cast<float>(r2[i]) * tap[i][2];
+                    acc += static_cast<float>(r3[i]) * tap[i][3];
+                    const T conv = static_cast<T>(acc);
+                    const T sig = Qwen4PreworkSigmoid()(conv);
+                    x[i] = conv * sig;
+                }
+                const size_t row = size_t(t0 + u);
+                if (is_v) {
+                    *(device metal::vec<T, 4>*)(
+                        vn + (row * HV + (head - 2 * HK)) * D + lane * 4) = x;
+                } else {
+                    T total = static_cast<T>(0);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; i++) {
+                        const T squared = x[i] * x[i];
+                        total = squared + total;
+                    }
+                    total = static_cast<T>(simd_sum(static_cast<float>(total)));
+                    total = static_cast<T>(0) + total;
+                    const T shifted = total + static_cast<T>(1e-6f);
+                    const T inv = static_cast<T>(
+                        metal::precise::rsqrt(static_cast<float>(shifted)));
+                    device T* dst = (is_q ? qn : kn)
+                        + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+                    metal::vec<T, 4> out_v;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 4; i++) {
+                        T y = x[i] * inv;
+                        if (is_q) { y = y * scale; }
+                        out_v[i] = y;
+                    }
+                    *(device metal::vec<T, 4>*)dst = out_v;
+                }
+                r0 = r1;
+                r1 = r2;
+                r2 = r3;
+            }
+            """,
+        header: slidingStreamHeader, ensureRowContiguous: false)
+
+    private static let slidingStreamHeader = csHeader + """
+        template <typename T>
+        inline metal::vec<T, 4> qwen4_slide_load_row(
+            const device T* st, const constant int64_t* st_strides, bool vec_st,
+            const device T* xin, const constant int64_t* xin_strides, bool vec_x,
+            uint r, uint c0) {
+          if (r < 3u) {
+            if (vec_st) {
+              return *(const device metal::vec<T, 4>*)(st + r * st_strides[1] + c0);
+            }
+            metal::vec<T, 4> v;
+            for (int i = 0; i < 4; ++i) {
+              v[i] = st[r * st_strides[1] + (c0 + uint(i)) * st_strides[2]];
+            }
+            return v;
+          }
+          const uint xr = r - 3u;
+          if (vec_x) {
+            return *(const device metal::vec<T, 4>*)(xin + xr * xin_strides[1] + c0);
+          }
+          metal::vec<T, 4> v;
+          for (int i = 0; i < 4; ++i) {
+            v[i] = xin[xr * xin_strides[1] + (c0 + uint(i)) * xin_strides[2]];
+          }
+          return v;
+        }
+        """
 
     private static let csHeader = """
         struct Qwen4PreworkSigmoid {
