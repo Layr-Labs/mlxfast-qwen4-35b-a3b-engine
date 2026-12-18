@@ -2788,6 +2788,7 @@ final class Qwen4ExpDecoderLayer: Module {
     let tiesPrefillStates: Bool
     /// The sparse block over two verify windows (`Qwen4ExpPairExperts`).
     let pairedExperts = Qwen4ExpPairedBlock()
+    let promptPanels = Qwen4ExpPrefillMoEAhead.Panels()
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen35GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -3423,7 +3424,7 @@ final class Qwen4ExpDecoderLayer: Module {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
             if let fast = Qwen4ExpSparseMoePrefill.apply(
-                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow, panels: promptPanels)
             {
                 return fast
             }
@@ -5630,6 +5631,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+        Qwen4ExpHCFused.prepareUpSB20(model.layers)
+        Qwen4ExpHCFused.prepareDownSB20(model.layers, hcWindow: hcWindow)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -7784,7 +7787,7 @@ extension Qwen4ExpTextModel {
                         }
                         let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
                         let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
-                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                            Qwen4ExpSparseMoePrefill.apply(block, x, panels: model.layers.first?.promptPanels)
                         }
                         guard let y = result else { continue }
                         try checkedEval(y)
@@ -7795,7 +7798,7 @@ extension Qwen4ExpTextModel {
         }
         var ok = run(fast: false)
         // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block, layers: model.layers), !run(fast: true) {
             Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
             ok = run(fast: false)
         }

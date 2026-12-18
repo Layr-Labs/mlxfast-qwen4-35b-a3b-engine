@@ -332,9 +332,20 @@ enum Qwen4ExpHCFused {
 
     /// Widths (tokens) whose up-mix takes the quad launch.
     nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var quadUpmixSB20Launches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var sb20UpBanks = [ObjectIdentifier: DownSB20]()
 
     private static func quadUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { quadUpmixLaunches[tokens] }
+    }
+
+    static func quadUpmixSB20Launch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { quadUpmixSB20Launches[tokens] }
+    }
+
+    static func sb20UpBank(for up: QuantizedLinear) -> (pkts: MLXArray, meta: MLXArray)? {
+        guard upSB20Mode.enabled, let biases = up.biases else { return nil }
+        return sb20Lookup(sb20UpBanks, up.weight, up.scales, biases)
     }
 
     static func preCheckQuadUpmix(_ mixers: [Qwen4ExpGatedResidual]) {
@@ -600,6 +611,11 @@ enum Qwen4ExpHCFused {
                 let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed, activated]
                 // Both copied windows' up-mix in one launch (`preCheckPairUpmix8`).
                 if let out = Qwen4ExpHCWindow.pairedUpmix(inputs) { return out }
+                if let qSB = Qwen4ExpHCFused.quadUpmixSB20Launch(tokens: tokens),
+                    let sb = Qwen4ExpHCFused.sb20UpBank(for: plan.up)
+                {
+                    return qSB([combined, plan.up.weight, sb.pkts, sb.meta, normed, activated])
+                }
                 return quad(inputs)
             }
             if actKernel != nil, let activated {
@@ -1192,6 +1208,10 @@ private let normSource = """
     const uint nsimd = nthreads / 32;
     const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
     const size_t branch_base = size_t(tok) * H + lid * 4;
+    // Each thread also owns four adjacent gains. Make these independent
+    // reads visible before the threadgroup waits on the row reduction.
+    WT gamma[4];
+    for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
     float xs[4];
     float total = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -1211,24 +1231,21 @@ private let normSource = """
         total = sq + total;
     }
     threadgroup float shared[32];
-    threadgroup float row_sum[1];
     float partial = simd_sum(total);
     if (lane == 0) {
         shared[simd_gid] = partial;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float value = (lid < nsimd) ? shared[lid] : 0.0f;
+    // Each SIMD group can reconstruct the same sum locally. The 32
+    // inputs and their lane order are identical to those of group zero.
+    float value = (lane < nsimd) ? shared[lane] : 0.0f;
     float sum = simd_sum(value);
-    if (lid == 0) {
-        row_sum[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = row_sum[0] * inv[0];
+    float mean = sum * inv[0];
     float shifted = mean + eps[0];
     float r = metal::precise::rsqrt(shifted);
     for (int i = 0; i < 4; ++i) {
         float scaled = xs[i] * r;
-        float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+        float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
     }
@@ -1565,7 +1582,8 @@ extension Qwen4ExpHCFused {
                         hidden: plan.hidden, width: width, rows: bank.rows,
                         downBits: bank.down.bits, injectBits: bank.injection.bits, split: split,
                         groupRows: foldRows)
-                ? normHybridFoldKernel(rows: bank.rows, tokenMinor: minor, act: act) : nil
+                ? normHybridFoldKernel(
+                    rows: bank.rows, tokenMinor: minor, act: act, downBits: bank.down.bits) : nil
             let groupRows = foldKernel != nil ? foldRows : 4
             let actKernel =
                 act && foldKernel == nil
@@ -1575,7 +1593,7 @@ extension Qwen4ExpHCFused {
                 foldKernel ?? actKernel
                 ?? normHybridWideKernel(rows: bank.rows, tokenMinor: minor)
             let hasFold = foldKernel != nil
-            let pfw = hasFold ? Qwen4ExpHCFold.prefetch(tokens: tokens) : false
+            let pfw = hasFold ? Qwen4ExpHCFold.prefetch(tokens: tokens, downBits: bank.down.bits) : false
             let inputs = [
                 hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
                 bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
@@ -1595,9 +1613,21 @@ extension Qwen4ExpHCFused {
                     return (result[0], result[1], result[2], result[3])
                 }
             }
+            var launchKernel = selectedKernel
+            var launchInputs = inputs
+            if hasFold, foldDownSB20Enabled, bank.down.bits == 8, bank.injection.bits == 8,
+                width == 8192, bank.rows == 256, split == 16,
+                let sb = sb20DownBank(
+                    forWeight: bank.down.weight, scales: bank.down.scales, biases: downBiases),
+                let sbK = normHybridFoldSB20Kernel(rows: bank.rows, tokenMinor: minor, act: act)
+            {
+                launchKernel = sbK
+                launchInputs[7] = sb.pkts
+                launchInputs[8] = sb.meta
+            }
             let launch = cachedNormHybridWideLaunch(
                 for: NormHybridWideLaunchKey(
-                    kernel: ObjectIdentifier(selectedKernel),
+                    kernel: ObjectIdentifier(launchKernel),
                     tokens: tokens,
                     hidden: plan.hidden,
                     hcCount: plan.hcCount,
@@ -1619,7 +1649,7 @@ extension Qwen4ExpHCFused {
             ) {
                 let foldTemplate: [(String, any KernelTemplateArg)] =
                     hasFold ? [("RPT", foldRows), ("PFW", pfw)] : []
-                return selectedKernel.prepare(
+                return launchKernel.prepare(
                     template: [
                         ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
                         ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
@@ -1637,8 +1667,8 @@ extension Qwen4ExpHCFused {
                     outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype]
                         + (writesAct ? [hyper.dtype] : []))
             }
-            if matches { observe?(launch, inputs) }
-            let outputs = launch(inputs)
+            if matches { observe?(launch, launchInputs) }
+            let outputs = launch(launchInputs)
             guard outputs.count == (writesAct ? 4 : 3) else { return nil }
             Qwen4ExpHCHybridInvocation.recordNative()
             if foldKernel != nil { Qwen4ExpHCFoldInvocation.record() }
@@ -1829,19 +1859,22 @@ extension Qwen4ExpHCFused {
     /// The folded wide launch (`Qwen4ExpHCFold`), token-major or token-minor,
     /// with or without the act writer; nil where the act source could not be
     /// derived.
-    static func normHybridFoldKernel(rows: Int, tokenMinor: Bool, act: Bool)
+    static func normHybridFoldKernel(rows: Int, tokenMinor: Bool, act: Bool, downBits: Int = 8)
         -> MLXFast.MLXFastKernel?
     {
         normHybridWideLock.withLock {
-            let key = rows * 4 + (tokenMinor ? 1 : 0) + (act ? 2 : 0)
+            let b6 = downBits == 6
+            let key = rows * 8 + (tokenMinor ? 1 : 0) + (act ? 2 : 0) + (b6 ? 4 : 0)
             if let kernel = normHybridFoldKernels[key] { return kernel }
             let source =
                 act
-                ? qwen4HCNormHybridWideActSource(rows: rows, tokenMinor: tokenMinor, fold: true)
-                : qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: true)
+                ? qwen4HCNormHybridWideActSource(
+                    rows: rows, tokenMinor: tokenMinor, fold: true, downBits: downBits)
+                : qwen4HCNormHybridWideOrderedSource(
+                    rows: rows, tokenMinor: tokenMinor, fold: true, downBits: downBits)
             let kernel = source.map {
                 MLXFast.metalKernel(
-                    name: "qwen4_hc_norm_hybrid_fold\(act ? "_act" : "")_r\(rows)"
+                    name: "qwen4_hc_norm_hybrid_fold\(act ? "_act" : "")\(b6 ? "_b6" : "")_r\(rows)"
                         + (tokenMinor ? "_tm" : ""),
                     inputNames: [
                         "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
@@ -1849,7 +1882,7 @@ extension Qwen4ExpHCFused {
                     ],
                     outputNames: ["hidden", "normed", "combined"] + (act ? ["act"] : []),
                     source: $0,
-                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCFoldHeader
+                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + (b6 ? "" : qwen4HCFoldHeader)
                         + (act ? qwen4HCActHeader : ""),
                     ensureRowContiguous: true)
             }
@@ -2155,9 +2188,13 @@ let qwen4HCActHeader = """
     """
 
 /// `qwen4HCNormHybridWideSource` in token-major or token-minor dispatch order.
-func qwen4HCNormHybridWideOrderedSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String {
+func qwen4HCNormHybridWideOrderedSource(
+    rows: Int, tokenMinor: Bool, fold: Bool = false, downBits: Int = 8
+) -> String {
     let source =
-        fold ? qwen4HCNormHybridFoldSource(rows: rows) : qwen4HCNormHybridWideSource(rows: rows)
+        fold
+        ? qwen4HCNormHybridFoldSource(rows: rows, downBits: downBits)
+        : qwen4HCNormHybridWideSource(rows: rows)
     guard tokenMinor else { return source }
     return
         source
@@ -2173,8 +2210,11 @@ func qwen4HCNormHybridWideOrderedSource(rows: Int, tokenMinor: Bool, fold: Bool 
 /// The wide source whose down-row writer also stores `act` (the rounded down
 /// value's silu(v / hc), `hca_activate`); nil unless that writer occurs
 /// exactly once.
-func qwen4HCNormHybridWideActSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String? {
-    let source = qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: fold)
+func qwen4HCNormHybridWideActSource(
+    rows: Int, tokenMinor: Bool, fold: Bool = false, downBits: Int = 8
+) -> String? {
+    let source = qwen4HCNormHybridWideOrderedSource(
+        rows: rows, tokenMinor: tokenMinor, fold: fold, downBits: downBits)
     let writer = "if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);"
     guard source.components(separatedBy: writer).count == 2 else { return nil }
     return source.replacingOccurrences(
@@ -3044,6 +3084,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         let weightType: DType
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
+        var downRows: Int = 2
         /// Both windows of a copied pair in one launch each (`choosePair`).
         var pair: Pair? = nil
 
@@ -3051,7 +3092,14 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             if let out = Qwen4ExpHCWindow.paired(pair, x) { return out }
             let n = norm([x[0], x[1], x[2], x[3], x[4], x[5]])
             guard n.count == 2 else { return [] }
-            let p = project([n[1], x[6], x[7], x[8], x[9], x[10], x[11]])
+            let p: [MLXArray]
+            if let sbP = Qwen4ExpHCFused.windowDownSB20Launch(tokens: tokens, downRows: downRows),
+                let sb = Qwen4ExpHCFused.sb20DownBank(forWeight: x[6], scales: x[7], biases: x[8])
+            {
+                p = sbP([n[1], x[6], sb.pkts, sb.meta, x[9], x[10], x[11]])
+            } else {
+                p = project([n[1], x[6], x[7], x[8], x[9], x[10], x[11]])
+            }
             guard p.count == 2 else { return [] }
             return [n[0], n[1], p[0], p[1]]
         }
@@ -3061,6 +3109,12 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
     private let lock = NSLock()
     private var generation: UInt = 0
     private var prepared: (device: Device, windows: [Int: Window])?
+    func preparedWindows() -> [Int: Window]? {
+        lock.withLock {
+            guard let p = prepared, p.device == Device.defaultDevice() else { return nil }
+            return p.windows
+        }
+    }
 
     // An explicit choice of split, grid or folded kernel always wins.
     private static var overridden: Bool {
@@ -3233,7 +3287,9 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             if let downRows = Qwen4ExpSmallRows.mixerRows(rows: width) {
                 let shaped = smallProjection(
                     tokens: width, downRows: downRows, shapes: [shapes[2], shapes[3]]
-                ).map { Window(tokens: width, weightType: wt, norm: trial.norm, project: $0) }
+                ).map {
+                    Window(tokens: width, weightType: wt, norm: trial.norm, project: $0, downRows: downRows)
+                }
                 let same = Qwen4ExpSmallRows.passes {
                     guard let shaped else { return false }
                     for (_, x) in samples {
@@ -3846,5 +3902,198 @@ extension Qwen4ExpHCFused {
         }
         chosen = selected ?? nil
         if let chosen { launchCacheLock.withLock { pairUpmix8 = chosen } }
+    }
+}
+
+// Pair-1 ONLY (r<=4+fold) lossless SB20i for 80x HC up+down (-7.50 MiB static, -23.58 MB/rnd); pair8 untouched.
+extension Qwen4ExpHCFused {
+    typealias DownSB20 = (w: MLXArray, s: MLXArray, b: MLXArray, p: MLXArray, m: MLXArray)
+    static let upSB20Mode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_HC_UP_SB20")
+    static let downSB20Mode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_HC_DOWN_SB20")
+    nonisolated(unsafe) private static var sb20DownBanks = [ObjectIdentifier: DownSB20]()
+    nonisolated(unsafe) private static var winDownSB20 = [Int: (dr: Int, l: MLXFast.MLXFastKernel.Launch)]()
+    nonisolated(unsafe) private static var foldDownSB20 = false
+    nonisolated(unsafe) private static var foldSB20Kernels = [Int: MLXFast.MLXFastKernel?]()
+
+    static var foldDownSB20Enabled: Bool { launchCacheLock.withLock { foldDownSB20 } }
+    static func windowDownSB20Launch(tokens: Int, downRows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { winDownSB20[tokens].flatMap { $0.dr == downRows ? $0.l : nil } }
+    }
+    static func sb20DownBank(forWeight w: MLXArray, scales s: MLXArray, biases b: MLXArray) -> (pkts: MLXArray, meta: MLXArray)? {
+        downSB20Mode.enabled ? sb20Lookup(sb20DownBanks, w, s, b) : nil
+    }
+    private static func sb20Lookup(_ map: [ObjectIdentifier: DownSB20], _ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> (pkts: MLXArray, meta: MLXArray)? {
+        launchCacheLock.withLock { map[ObjectIdentifier(w)].flatMap { $0.w === w && $0.s === s && $0.b === b ? ($0.p, $0.m) : nil } }
+    }
+    private static func sb20Pack(_ qs: [QuantizedLinear], _ map: inout [ObjectIdentifier: DownSB20]) -> Int {
+        var ok = 0
+        for q in qs {
+            let id = ObjectIdentifier(q.weight)
+            if map[id] != nil { ok += 1; continue }
+            guard let bi = q.biases, let p = Qwen4ExpSB20Interleaved.packArrays(scales: q.scales, biases: bi) else { continue }
+            map[id] = (q.weight, q.scales, bi, p.pkts, p.meta); ok += 1
+        }
+        return ok
+    }
+    private static func sb20Sample<T>(_ xs: [T]) -> [T] {
+        let n = min(xs.count, 24)
+        return xs.count > n ? (0 ..< n).map { xs[$0 * (xs.count - 1) / (n - 1)] } : xs
+    }
+    private static func sb20Ok(_ q: Linear, _ ws: [Int], _ ss: [Int]) -> QuantizedLinear? {
+        guard let q = q as? QuantizedLinear, ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64, q.weight.dtype == .uint32,
+            q.weight.shape == ws, q.scales.dtype == .bfloat16, q.scales.shape == ss,
+            let bi = q.biases, bi.dtype == .bfloat16, bi.shape == ss else { return nil }
+        return q
+    }
+    private static func sb20Log(_ tag: String, _ msg: String) {
+        FileHandle.standardError.write(Data("[\(tag)] \(msg)\n".utf8))
+    }
+    private static func sbLoad(_ p: String, _ r: String, _ b: String) -> String {
+        "sb20i_load_f(\(p)_pkts,\(p)_meta,size_t(\(r))*16u+size_t((\(b))>>1u),((uint(\(b))&1u)<<2u)|(lane>>3u),lut)"
+    }
+    private static func subAll(_ s: inout String, _ ps: [(String, String)]) -> Bool {
+        for (a, b) in ps { guard s.contains(a) else { return false }; s = s.replacingOccurrences(of: a, with: b) }
+        return true
+    }
+    private static func sameBF16(_ a: [MLXArray], _ b: [MLXArray]) throws -> Bool {
+        guard a.count == b.count else { return false }
+        try checkedEval(a, b)
+        for (x, y) in zip(a, b) {
+            guard x.shape == y.shape, x.dtype == .bfloat16, y.dtype == .bfloat16 else { return false }
+            let eq = arrayEqual(x.view(dtype: .uint16), y.view(dtype: .uint16)); try checkedEval(eq)
+            if !eq.item(Bool.self) { return false }
+        }
+        return true
+    }
+    private static func raceSB20(_ tag: String, _ lbl: String, _ ref: MLXFast.MLXFastKernel.Launch, _ cand: MLXFast.MLXFastKernel.Launch, _ ins: [([MLXArray], [MLXArray])], _ forced: Bool, _ err: ErrorBox) throws -> Bool {
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        for (r, s) in ins.prefix(6) { guard try sameBF16(ref(r), cand(s)) else { return false }; try err.check() }
+        if forced { return true }
+        func smp(_ a: Bool) -> Double? {
+            var outs = [MLXArray](); for p in ins { let r = a ? cand(p.1) : ref(p.0); guard !r.isEmpty else { return nil }; outs += r }
+            let t0 = DispatchTime.now().uptimeNanoseconds; eval(outs); let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
+        }
+        guard !ins.isEmpty, smp(false) != nil, smp(true) != nil else { return false }
+        var rs = [Double](); for t in 0 ..< 12 { let af = t % 2 == 1; guard let f = smp(af), let s = smp(!af) else { return false }; rs.append(af ? f / s : s / f) }
+        let r = rs.sorted()[6], ok = r < 0.985
+        sb20Log(tag, String(format: "%@ (%d): %.4f -> %@", lbl, ins.count, r, ok ? "sb20" : "dense")); return ok
+    }
+    private static let quadUpmixSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_sb20i",
+        inputNames: ["combined", "w", "sb_pkts", "sb_meta", "normed", "act"], outputNames: ["mixed", "injection"],
+        source: """
+const uint tg=threadgroup_position_in_grid.y,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
+if(tg==512u){if(sg==0u&&lane<uint(TOKENS)*4u){T raw=combined[(lane/4u)*260u+256u+(lane%4u)];injection[lane]=T(2.0f)*hcu_sigmoid(raw/T(4.0f));}return;}
+const uint col=tg*4u+sg,lt=(lane/4u)%4u,ls=lane%4u,lut=sb_meta[lane],grp=lane>>3u;
+T sv=T(0);if(lt<uint(TOKENS))sv=normed[lt*8192u+col+ls*2048u];
+float v[16]={};
+_Pragma("clang loop unroll(disable)")
+for(int s=0;s<4;++s){
+const uint row=col+uint(s)*2048u;
+const uint2 w2=uint2(*(const device packed_uint2*)(w+row*64u+lane*2u));
+const uchar4 lo=as_type<uchar4>(w2.x),hi=as_type<uchar4>(w2.y);
+const float2 sbv=sb20i_load_f(sb_pkts,sb_meta,size_t(row>>1u),((row&1u)<<2u)|grp,lut);
+_Pragma("clang loop unroll(disable)")
+for(int t=0;t<TOKENS;++t){
+const device packed_ushort4* a=(const device packed_ushort4*)(act+uint(t)*256u+lane*8u);
+const vec<T,4> a0=as_type<vec<T,4>>(ushort4(a[0])),a1=as_type<vec<T,4>>(ushort4(a[1]));
+float sum=0.0f,acc=0.0f;
+_Pragma("clang loop unroll(full)")for(int i=0;i<4;++i){sum+=a0[i];acc+=float(a0[i])*lo[i];}
+_Pragma("clang loop unroll(full)")for(int i=0;i<4;++i){sum+=a1[i];acc+=float(a1[i])*hi[i];}
+v[t*4+s]=sbv.x*acc+sum*sbv.y;}}
+const T up=T(qwen4_lane_sum<16>(v,lane)),li=hcu_sigmoid(up)*sv+T(0);
+const float l1=quad_broadcast(float(li),ushort(1)),l2=quad_broadcast(float(li),ushort(2)),l3=quad_broadcast(float(li),ushort(3));
+if(ls==0u&&lane<uint(TOKENS)*4u){T tot=li;tot=T(l1)+tot;tot=T(l2)+tot;tot=T(l3)+tot;mixed[lt*2048u+col]=tot*T(0.25f);}
+""",
+        header: upmixHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader, ensureRowContiguous: true)
+    static func prepareUpSB20(_ layers: [Qwen4ExpDecoderLayer]) {
+        launchCacheLock.withLock { quadUpmixSB20Launches = [:]; sb20UpBanks = [:] }
+        guard upSB20Mode.enabled, Device.defaultDevice().deviceType == .gpu, Qwen4ExpLaneSums.on("quad"), isEnabled(), twoLaunch else { return }
+        let ws = quadUpmixWidths.filter { quadUpmixLaunch(tokens: $0) != nil }; guard !ws.isEmpty else { return }
+        let ups = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }.compactMap { sb20Ok($0.inputMixWeightUp, [8192, 64], [8192, 4]) }
+        guard !ups.isEmpty else { return }
+        let sample = sb20Sample(ups); var pk = [ObjectIdentifier: DownSB20]()
+        guard sb20Pack(sample, &pk) == sample.count else { sb20Log("qwen4-hc-up-sb20", "pack fail"); return }
+        var won = [String](); let f = upSB20Mode.force != nil
+        for w in ws {
+            guard let ref = quadUpmixLaunch(tokens: w) else { continue }
+            let cand = quadUpmixSB20Kernel.prepare(template: [("T", DType.bfloat16), ("TOKENS", w)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1), outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+            let ins: [([MLXArray], [MLXArray])] = (0 ..< sample.count).map { i in
+                let sd = UInt64(0x4855_0000 + w * 64 + i * 4), q = sample[i], p = pk[ObjectIdentifier(q.weight)]!
+                func m(_ n: Int, _ o: UInt64) -> MLXArray { MLXRandom.normal([1, w, n], key: MLXRandom.key(sd + o)).asType(.bfloat16) }
+                let c = m(260, 0), nm = m(8192, 1), ac = m(256, 2)
+                return ([c, q.weight, q.scales, p.b, nm, ac], [c, q.weight, p.p, p.m, nm, ac])
+            }
+            if (try? withError { try raceSB20("qwen4-hc-up-sb20", "quad r\(w)", ref, cand, ins, f, $0) }) ?? false { launchCacheLock.withLock { quadUpmixSB20Launches[w] = cand }; won.append("r\(w)") }
+        }
+        if !won.isEmpty { _ = sb20Pack(ups, &pk); launchCacheLock.withLock { sb20UpBanks = pk }; sb20Log("qwen4-hc-up-sb20", "active=[\(won.joined(separator: ","))] packed=\(pk.count)/\(ups.count)") } else { sb20Log("qwen4-hc-up-sb20", "off (0 B retained)") }
+    }
+    private static let winDownSB20Hdr: String? = {
+        let lim = "static_assert(W >= 2 && W <= 4 && R * pitch <= 62, \"HC window staging\");", sh = "sa[u][r] = float(scales[p / 64]);\n            ba[u][r] = float(biases[p / 64]);", sn = "s[r] = float(scales[p / 64]);\n            bias[r] = float(biases[p / 64]);"
+        var s = windowProjectionHeader.replacingOccurrences(of: "hc_window_project(", with: "hc_window_project_sb20(")
+        let ok = subAll(&s, [(lim, "static_assert(N==8&&W>=1&&W<=4&&W*R*pitch<=248,\"s\");"), ("const device T* scales,\n    const device T* biases, device T* combined,", "const device uint* sb_pkts,const device uint* sb_meta,device T* combined,"), ("float lead[W * R] = {};", "const uint lut=sb_meta[lane];float lead[W*R]={};")]) && (s.contains(sh) ? subAll(&s, [(sh, "const uint b0=sg*step+u;const float2 sbv=\(sbLoad("sb","row0+r","b0"));sa[u][r]=sbv.x;ba[u][r]=sbv.y;")]) : subAll(&s, [(sn, "const float2 sbv=\(sbLoad("sb","row0+r","b"));s[r]=sbv.x;bias[r]=sbv.y;")]))
+        guard ok, !s.contains("scales["), !s.contains("biases[") else { return nil }
+        return windowProjectionHeader.replacingOccurrences(of: lim, with: "static_assert(W>=1&&W<=4&&W*R*pitch<=248,\"s\");") + Qwen4ExpSB20Interleaved.decodeHeader + s
+    }()
+    private static func makeWinSB20(tokens: Int, downRows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard let hdr = winDownSB20Hdr, [1, 2, 4].contains(downRows) else { return nil }
+        let per = downRows == 1 ? 1 : tokens, inj = 4 * tokens / per
+        let src = "const uint tg=threadgroup_position_in_grid.y,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;\nthreadgroup float partial[\(tokens * downRows * 31)*32];\nif(tg<\(inj)){const uint tok=tg/4;hc_window_project<T,\(per),4,1>(x+tok*8192,inject_w,inject_s,inject_b,combined+tok*260,act+tok*256,partial,tg%4,sg,lane);}else{hc_window_project_sb20<T,\(tokens),8,\(downRows)>(x,down_w,down_pkts,down_meta,combined,act,partial,\(downRows)*(tg-\(inj)),sg,lane);}"
+        return MLXFast.metalKernel(name: "qwen4_hc_win_proj_sb20_t\(tokens)_r\(downRows)", inputNames: ["x", "down_w", "down_pkts", "down_meta", "inject_w", "inject_s", "inject_b"], outputNames: ["combined", "act"], source: src, header: qwen4HCActHeader + hdr, ensureRowContiguous: true
+        ).prepare(template: [("T", DType.bfloat16)], grid: (512, inj + 256 / downRows, 1), threadGroup: (512, 1, 1), outputShapes: [[1, tokens, 260], [1, tokens, 256]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+    private static func foldDownSB20Source(rows: Int, tokenMinor: Bool, act: Bool) -> String? {
+        var t = qwen4HCNormHybridFoldOptSource(rows: rows); let ld = sbLoad("down", "out_row+row", "b")
+        let sp = "const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;\n", bp = "const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;\n"
+        let pfw = "            \(sp)            \(bp)            #pragma unroll\n            for (int row = 0; row < RPT; ++row) {\n                wq[PFW ? q : 0][PFW ? row : 0] = *(const device uint2*)(wp + row * ROW_BYTES);\n                wsc[PFW ? q : 0][PFW ? row : 0] = float(sp[row * GROUPS]);\n                wbi[PFW ? q : 0][PFW ? row : 0] = float(bp[row * GROUPS]);\n            }"
+        let use = "        \(sp)        \(bp)        #pragma unroll\n        for (int row = 0; row < RPT; ++row) {\n            const float qv = PFW\n                ? hc_qdot_u2_regs<VPT, DOWN_BITS>(\n                      wq[PFW ? q : 0][PFW ? row : 0], xv, wsc[PFW ? q : 0][PFW ? row : 0],\n                      wbi[PFW ? q : 0][PFW ? row : 0], sum)\n                : hc_qdot_u2<VPT, DOWN_BITS>(\n                      wp + row * ROW_BYTES, xv, float(sp[row * GROUPS]), float(bp[row * GROUPS]), sum);\n            if (sg == 0) {\n                result[row] += qv;\n            } else {\n                staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] = qv;\n            }\n        }"
+        if let r = t.range(of: "constexpr int SCALE_STEP = 64 / VPT;\n") { t.removeSubrange(r) }
+        guard subAll(&t, [("const int s = (int(sg) * NQ * BLOCK) / H;", "const int s=(int(sg)*NQ*BLOCK)/H;const uint lut=down_meta[lane];"), (pfw, "#pragma unroll\nfor(int row=0;row<RPT;++row){wq[PFW?q:0][PFW?row:0]=*(const device uint2*)(wp+row*ROW_BYTES);const float2 sbv=\(ld);wsc[PFW?q:0][PFW?row:0]=sbv.x;wbi[PFW?q:0][PFW?row:0]=sbv.y;}"), (use, "if(PFW){\n#pragma unroll\nfor(int row=0;row<RPT;++row){const float qv=hc_qdot_u2_regs<VPT,DOWN_BITS>(wq[PFW?q:0][PFW?row:0],xv,wsc[PFW?q:0][PFW?row:0],wbi[PFW?q:0][PFW?row:0],sum);if(sg==0)result[row]+=qv;else staged_q[(row*(NB-NQ)+(b-NQ))*32+int(lane)]=qv;}}else{_Pragma(\"clang loop unroll(disable)\")\nfor(int row=0;row<RPT;++row){const float2 sbv=\(ld);const float qv=hc_qdot_u2<VPT,DOWN_BITS>(wp+row*ROW_BYTES,xv,sbv.x,sbv.y,sum);if(sg==0)result[row]+=qv;else staged_q[(row*(NB-NQ)+(b-NQ))*32+int(lane)]=qv;}}")]), !t.contains("down_s"), !t.contains("down_b") else { return nil }
+        if tokenMinor { t = t.replacingOccurrences(of: "const uint tg = threadgroup_position_in_grid.y;", with: "const uint tg = threadgroup_position_in_grid.z;").replacingOccurrences(of: "const uint tok = threadgroup_position_in_grid.z;", with: "const uint tok = threadgroup_position_in_grid.y;") }
+        if act { let w = "if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);"; guard t.components(separatedBy: w).count == 2 else { return nil }; t = t.replacingOccurrences(of: w, with: "if(lane==0){const T value=T(acc);combined[size_t(tok)*\(rows+4)+out_row+row]=value;act[size_t(tok)*\(rows)+out_row+row]=hca_activate(value);}") }
+        return t
+    }
+    static func normHybridFoldSB20Kernel(rows: Int, tokenMinor: Bool, act: Bool) -> MLXFast.MLXFastKernel? {
+        normHybridWideLock.withLock {
+            let key = rows * 4 + (tokenMinor ? 1 : 0) + (act ? 2 : 0); if let k = foldSB20Kernels[key] { return k }
+            let k = foldDownSB20Source(rows: rows, tokenMinor: tokenMinor, act: act).map {
+                MLXFast.metalKernel(name: "qwen4_hc_fold_sb20\(act ? "_act" : "")_r\(rows)\(tokenMinor ? "_tm" : "")", inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_pkts", "down_meta", "inject_w", "inject_s", "inject_b"], outputNames: ["hidden", "normed", "combined"] + (act ? ["act"] : []), source: $0, header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCFoldHeader + Qwen4ExpSB20Interleaved.decodeHeader + (act ? qwen4HCActHeader : ""), ensureRowContiguous: true)
+            }; foldSB20Kernels[key] = k; return k
+        }
+    }
+    static func prepareDownSB20(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
+        launchCacheLock.withLock { sb20DownBanks = [:]; winDownSB20 = [:]; foldDownSB20 = false }
+        guard downSB20Mode.enabled, Device.defaultDevice().deviceType == .gpu, isEnabled(), twoLaunch else { return }
+        let banks = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }.compactMap { m -> (d: QuantizedLinear, j: QuantizedLinear, n: Qwen4ExpRMSNorm)? in
+            guard let q = sb20Ok(m.inputMixWeightDown, [256, 2048], [256, 128]), let j = m.blockInjectWeight as? QuantizedLinear, j.bits == 8, j.biases != nil else { return nil }; return (q, j, m.hcNorm)
+        }; guard !banks.isEmpty else { return }
+        let sample = sb20Sample(banks); var pk = [ObjectIdentifier: DownSB20]()
+        guard sb20Pack(sample.map(\.d), &pk) == sample.count else { sb20Log("qwen4-hc-down-sb20", "pack fail"); return }
+        func mk(_ t: Int, _ n: Int, _ sd: UInt64) -> MLXArray { MLXRandom.normal([1, t, n], key: MLXRandom.key(sd)).asType(.bfloat16) }
+        func bIn(_ i: Int, _ x: [MLXArray], _ d: Bool) -> [MLXArray] { let e = sample[i], p = pk[ObjectIdentifier(e.d.weight)]!; return x + (d ? [e.d.weight, e.d.scales, p.b] : [e.d.weight, p.p, p.m]) + [e.j.weight, e.j.scales, e.j.biases!] }
+        var won = [String](); let f = downSB20Mode.force != nil, wins = hcWindow.preparedWindows() ?? [:]
+        for w in [4, 3, 2] {
+            guard let win = wins[w], let cand = makeWinSB20(tokens: w, downRows: win.downRows) else { continue }
+            if (try? withError { try raceSB20("qwen4-hc-down-sb20", "w\(w)dr\(win.downRows)", win.project, cand, (0 ..< sample.count).map { i in let x = [mk(w, 8192, UInt64(0x4844_1000 + w * 64 + i * 4))]; return (bIn(i, x, true), bIn(i, x, false)) }, f, $0) }) ?? false { launchCacheLock.withLock { winDownSB20[w] = (win.downRows, cand) }; won.append("w\(w)") }
+        }
+        if let rA = normHybridFoldKernel(rows: 256, tokenMinor: false, act: true), let sA = normHybridFoldSB20Kernel(rows: 256, tokenMinor: false, act: true), let rN = normHybridFoldKernel(rows: 256, tokenMinor: false, act: false), let sN = normHybridFoldSB20Kernel(rows: 256, tokenMinor: false, act: false),
+            (try? withError { err -> Bool in
+                let inv = MLXArray([Float(1.0 / 2048.0)])
+                func prep(_ k: MLXFast.MLXFastKernel, _ t: Int, _ rpt: Int, _ pfw: Bool, _ act: Bool, _ res: Bool) -> MLXFast.MLXFastKernel.Launch {
+                    k.prepare(template: [("T", DType.bfloat16), ("WT", sample[0].n.weight.dtype), ("H", 2048), ("RESIDUAL", res), ("DOWN_BITS", 8), ("INJECT_BITS", 8), ("K", 8192), ("STAGED", 240), ("WARM", warmWeights), ("SPLIT", 16), ("IRPT", 1), ("RPT", rpt), ("PFW", pfw)], grid: (512, 256 / rpt + 4, t), threadGroup: (512, 1, 1), outputShapes: [res ? [1, t, 8192] : [1], [1, t, 8192], [1, t, 260]] + (act ? [[1, t, 256]] : []), outputDTypes: [.bfloat16, .bfloat16, .bfloat16] + (act ? [.bfloat16] : []))
+                }
+                func fp(_ i: Int, _ t: Int, _ res: Bool, _ sd: UInt64) -> ([MLXArray], [MLXArray]) {
+                    let e = sample[i], h = mk(t, 8192, sd), xs = [h, res ? mk(t, 2048, sd + 1) : h, res ? sigmoid(mk(t, 4, sd + 2)).asType(.bfloat16) : h, e.n.weight, MLXArray([e.n.eps]), inv]
+                    return (bIn(i, xs, true), bIn(i, xs, false))
+                }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for (ci, c) in [(1, 2, true), (2, 4, false), (3, 8, false)].enumerated() { for (act, rk, sk) in [(true, rA, sA), (false, rN, sN)] { for res in [true, false] {
+                    let (ri, si) = fp(ci, c.0, res, UInt64(0x4844_2000 + ci * 16 + (act ? 8 : 0) + (res ? 4 : 0)))
+                    guard try sameBF16(prep(rk, c.0, c.1, c.2, act, res)(ri), prep(sk, c.0, c.1, c.2, act, res)(si)) else { return false }; try err.check()
+                }}}
+                return try raceSB20("qwen4-hc-down-sb20", "fold-t1", prep(rA, 1, 2, true, true, true), prep(sA, 1, 2, true, true, true), (0 ..< sample.count).map { fp($0, 1, true, UInt64(0x4844_3000 + $0 * 4)) }, f, err)
+            }) ?? false { launchCacheLock.withLock { foldDownSB20 = true }; won.append("fold") }
+        if !won.isEmpty { _ = sb20Pack(banks.map(\.d), &pk); launchCacheLock.withLock { sb20DownBanks = pk }; sb20Log("qwen4-hc-down-sb20", "active=[\(won.joined(separator: ","))] packed=\(pk.count)/\(banks.count)") } else { sb20Log("qwen4-hc-down-sb20", "off (0 B retained)") }
     }
 }
