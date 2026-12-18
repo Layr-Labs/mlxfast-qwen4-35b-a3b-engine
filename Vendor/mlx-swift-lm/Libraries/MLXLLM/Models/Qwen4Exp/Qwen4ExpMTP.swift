@@ -900,6 +900,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
         /// on a confirmed full-accept long-copy round.
         var copyPrefixMissCooldown = 0
+        /// This round's copy came after a realignment counted long at once
+        /// (`Qwen4ExpMTPContextCopy.realignLongQuietMiss`).
+        var roundCopyRealigned = false
+        /// The newest finalized round was such a copy: a miss of the window
+        /// paired behind it does not start `copyPrefixMissCooldown`.
+        var copyPrefixMissExempt = false
         /// Lockstep gate (`pairArmStreak`): confirmed full-depth long-copy
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
@@ -1077,6 +1083,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopy.removeAll(keepingCapacity: true)
             roundCopyShort = false
             roundCopyTiny = false
+            roundCopyRealigned = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
@@ -1100,6 +1107,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             singleRequestCopyDepth = nil
             roundStepCopied = false
             copyPrefixMissCooldown = 0
+            roundCopyRealigned = false
+            copyPrefixMissExempt = false
             fullCopyStreak = 0
             pairMisses = 0
             copyWindowsHeld = 0
@@ -2424,6 +2433,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.roundCopy = proposal.drafts
                 state.roundCopyShort = proposal.short
                 state.roundCopyTiny = proposal.tiny
+                state.roundCopyRealigned =
+                    Qwen4ExpMTPContextCopy.realignLongQuietMiss && copy.proposedRealignedLong
                 if proposal.tiny { Self.copyTinyOpened += 1 }
                 if Qwen4ExpMTPContextCopy.shortNeedsAgreement, proposal.drafts.isEmpty,
                     let known = state.copyHead?.head, state.copyHead?.count == copy.count,
@@ -3368,7 +3379,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copyWindowsBroken += 1
             state.copyBreakCounted = true
         }
-        if !state.roundCopy.isEmpty, !state.roundCopyTiny {
+        state.copyPrefixMissExempt = state.roundCopyRealigned
+        if !state.roundCopy.isEmpty, !state.roundCopyTiny,
+            !(state.roundCopyRealigned && committedDraftCount == 0)
+        {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
             if !state.roundCopyShort, state.roundDraftSteps > 0,
                 committedDraftCount == state.roundDraftSteps,
@@ -3836,7 +3850,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         hit: Bool
     ) {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
-        state.copyPrefixMissCooldown = hit ? 0 : 1
+        if hit {
+            state.copyPrefixMissCooldown = 0
+        } else if !state.copyPrefixMissExempt {
+            state.copyPrefixMissCooldown = 1
+        }
+        state.copyPrefixMissExempt = false
         if !hit, !state.copyBreakCounted {
             // Every draft was accepted but the predicted bonus token was not
             // the target's: that window did not hold either.
