@@ -421,7 +421,7 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=0` disables (on by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
     /// here an eight-group launch writes `ids` and `scores` first (dadon,
     /// `b5d5f805` / `fd95e5a5`; M1 Max only, not judged), and the front reads
@@ -430,7 +430,7 @@ extension Qwen4ExpExpertFront {
     static let pairSplitRouteEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
+        return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
     /// The route launch of the split form: inputs `logits, logits2` ([4, 256]
