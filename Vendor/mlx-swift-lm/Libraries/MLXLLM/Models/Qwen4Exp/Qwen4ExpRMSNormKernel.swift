@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 /// `Qwen4ExpRMSNorm` (zero-centred weight, no groups) in ONE launch for rows
 /// of 128 to 4096 values (QSA q/k norms, the indexer's layer norms, the MTP
@@ -702,6 +703,20 @@ enum Qwen4ExpIndexQueryKernel {
 enum Qwen4ExpQSAQKKernel {
     static let enabledByEnvironment =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_KERNEL"] != "0"
+    static let pairEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    static let pairLeadEnabled: Bool = {
+        guard pairEnabled else { return false }
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QK_LEAD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) static var pairVerified = false
+    @TaskLocal static var pairOverride: Bool?
+    static var pairActive: Bool { pairOverride ?? (pairEnabled && pairVerified) }
     static let prefillWideEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_QK_PREFILL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -798,6 +813,270 @@ enum Qwen4ExpQSAQKKernel {
         guard outputs.count == 2 else { return nil }
         return (outputs[0], outputs[1])
     }
+
+    private static let pairLaunchLock = NSLock()
+    nonisolated(unsafe) private static var pairLaunchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedPairLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        pairLaunchLock.withLock {
+            if let cached = pairLaunchCache[key] { return cached }
+            let launch = build()
+            if pairLaunchCache.count < 32 {
+                pairLaunchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    /// Single 8-row Q/K norm + RoPE launch for two adjacent 4-token windows:
+    /// rows `0..<4` rotate at `offsets`, rows `4..<8` at `offsets + 4`, written
+    /// into two contiguous `[1, H, 4, D]` slices of `[2, H, 4, D]`. Completely
+    /// isolated from single-window `launchCache` and `kernel`.
+    static func applyPair(
+        q: MLXArray, k: MLXArray, qWeight: MLXArray, kWeight: MLXArray, eps: Float,
+        offsets: MLXArray, rotaryDim: Int, base: Float
+    ) -> (first: (queries: MLXArray, keys: MLXArray), second: (queries: MLXArray, keys: MLXArray))? {
+        guard pairActive, isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
+            Device.defaultDevice().deviceType == .gpu, q.ndim == 4, k.ndim == 4,
+            q.dim(0) == 1, q.dim(1) == 8, k.dim(0) == 1, k.dim(1) == 8,
+            q.dtype == .bfloat16 || q.dtype == .float16, k.dtype == q.dtype
+        else { return nil }
+        let dimensions = q.dim(3)
+        let queryHeads = q.dim(2)
+        let keyHeads = k.dim(2)
+        let rowCap = prefillWideEnabled ? prefillMaxRows : Qwen4ExpRMSNormKernel.maxRows
+        guard [128, 256].contains(dimensions), k.dim(3) == dimensions,
+            qWeight.ndim == 1, qWeight.dim(0) == dimensions,
+            kWeight.ndim == 1, kWeight.dim(0) == dimensions,
+            offsets.ndim == 1, offsets.dim(0) == 1,
+            [.int32, .int64, .uint32].contains(offsets.dtype),
+            rotaryDim % 2 == 0, rotaryDim >= 2, rotaryDim <= dimensions,
+            (rotaryDim / 2) & (rotaryDim / 2 - 1) == 0,
+            8 * (queryHeads + keyHeads) <= rowCap
+        else { return nil }
+        let contract = contractOverride ?? 2
+        let lanes = Qwen4ExpQSAQKLanes.active
+        let epsArray = Qwen4ExpRMSNormKernel.cachedScalar(eps)
+        let logBaseArray = Qwen4ExpRMSNormKernel.cachedScalar(log2(base))
+        let launch = cachedPairLaunch(
+            for: LaunchKey(
+                dtype: q.dtype, batch: 1, length: 8, dimensions: dimensions,
+                queryHeads: queryHeads, keyHeads: keyHeads, rotaryDim: rotaryDim,
+                contract: contract, lanes: lanes)
+        ) {
+            (lanes ? Qwen4ExpQSAQKLanes.pairKernel : pairKernel).prepare(
+                template: [
+                    ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                    ("ROT", rotaryDim), ("CONTRACT", contract),
+                ],
+                grid: (32, 1, 8 * (queryHeads + keyHeads)),
+                threadGroup: (32, 1, 1),
+                outputShapes: [
+                    [2, queryHeads, 4, dimensions], [2, keyHeads, 4, dimensions],
+                ],
+                outputDTypes: [q.dtype, q.dtype])
+        }
+        let outputs = launch([q, k, qWeight, kWeight, epsArray, offsets, logBaseArray])
+        guard outputs.count == 2 else { return nil }
+        return (
+            first: (outputs[0][0 ..< 1], outputs[1][0 ..< 1]),
+            second: (outputs[0][1 ..< 2], outputs[1][1 ..< 2])
+        )
+    }
+
+    static func preCheckPair(_ layer: Qwen4ExpAttention?) {
+        pairVerified = false
+        guard pairEnabled, isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
+            let layer, layer.rope is RoPE,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let heads = layer.attentionHeads
+        let kvHeads = layer.kvHeads
+        let dimensions = layer.headDim
+        let offsets = [0, 37, 1_021, 131_068]
+        let scales: [Float] = [0.5, 4, 0.01]
+        var raceProbes: [(q8: MLXArray, k8: MLXArray, q0: MLXArray, k0: MLXArray, q1: MLXArray, k1: MLXArray, off0: MLXArray, off1: MLXArray)] = []
+        let ok = (try? withError { error -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (oi, offset) in offsets.enumerated() {
+                let off0 = MLXArray([Int32(offset)])
+                let off1 = MLXArray([Int32(offset + 4)])
+                for (si, scale) in scales.enumerated() {
+                    let seed = UInt64(0x514b_8000 + oi * 8 + si)
+                    let qWide = (MLXRandom.normal(
+                        [1, 8, heads, 2 * dimensions], key: MLXRandom.key(seed)) * scale)
+                        .asType(layer.qNorm.weight.dtype)
+                    let q8 = qWide.split(parts: 2, axis: -1)[0]
+                    let k8 = (MLXRandom.normal(
+                        [1, 8, kvHeads, dimensions], key: MLXRandom.key(seed + 1)) * scale)
+                        .asType(q8.dtype)
+                    let q0 = q8[0..., 0 ..< 4, 0..., 0...]
+                    let k0 = k8[0..., 0 ..< 4, 0..., 0...]
+                    let q1 = q8[0..., 4 ..< 8, 0..., 0...]
+                    let k1 = k8[0..., 4 ..< 8, 0..., 0...]
+                    try error.check()
+                    guard let sep0 = apply(
+                        q: q0, k: k0, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+                        eps: layer.qNorm.eps, offsets: off0, rotaryDim: layer.ropeDims,
+                        base: layer.ropeBase),
+                        let sep1 = apply(
+                            q: q1, k: k1, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+                            eps: layer.qNorm.eps, offsets: off1, rotaryDim: layer.ropeDims,
+                            base: layer.ropeBase),
+                        let pair = $pairOverride.withValue(true, operation: {
+                            applyPair(
+                                q: q8, k: k8, qWeight: layer.qNorm.weight,
+                                kWeight: layer.kNorm.weight, eps: layer.qNorm.eps, offsets: off0,
+                                rotaryDim: layer.ropeDims, base: layer.ropeBase)
+                        })
+                    else { return false }
+                    try error.check()
+                    let got = [pair.first.queries, pair.first.keys, pair.second.queries, pair.second.keys]
+                    let want = [sep0.queries, sep0.keys, sep1.queries, sep1.keys]
+                    let checks = zip(got, want).map { a, b in
+                        all(a.view(dtype: .uint16) .== b.view(dtype: .uint16))
+                    }
+                    try checkedEval(checks)
+                    guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                    if si == 1 && raceProbes.count < 3 {
+                        raceProbes.append((q8, k8, q0, k0, q1, k1, off0, off1))
+                    }
+                }
+            }
+            guard raceProbes.count == 3 else { return false }
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "qsa pair qk 8-row", outputs: 4
+            ) { alternative, i in
+                let p = raceProbes[i]
+                if alternative {
+                    guard let pair = $pairOverride.withValue(true, operation: {
+                        applyPair(
+                            q: p.q8, k: p.k8, qWeight: layer.qNorm.weight,
+                            kWeight: layer.kNorm.weight, eps: layer.qNorm.eps, offsets: p.off0,
+                            rotaryDim: layer.ropeDims, base: layer.ropeBase)
+                    }) else { return [] }
+                    try error.check()
+                    return [pair.first.queries, pair.first.keys, pair.second.queries, pair.second.keys]
+                }
+                guard let s0 = apply(
+                    q: p.q0, k: p.k0, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+                    eps: layer.qNorm.eps, offsets: p.off0, rotaryDim: layer.ropeDims,
+                    base: layer.ropeBase),
+                    let s1 = apply(
+                        q: p.q1, k: p.k1, qWeight: layer.qNorm.weight, kWeight: layer.kNorm.weight,
+                        eps: layer.qNorm.eps, offsets: p.off1, rotaryDim: layer.ropeDims,
+                        base: layer.ropeBase)
+                else { return [] }
+                try error.check()
+                return [s0.queries, s0.keys, s1.queries, s1.keys]
+            }
+            try error.check()
+            return faster
+        }) ?? false
+        pairVerified = ok
+        FileHandle.standardError.write(
+            Data("[qwen4-pair-qk] load-time self-check: \(ok ? "bit-exact, faster, used" : "kept 4-row")\n".utf8))
+    }
+
+    private static let pairKernel = MLXFast.metalKernel(
+        name: "qwen4_qsa_qk_norm_rope_pair",
+        inputNames: ["xq", "xk", "wq", "wk", "eps", "offs", "log_base"],
+        outputNames: ["yq", "yk"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int BLOCKS = D / (32 * N_READS);
+            constexpr int HALF = ROT / 2;
+            const uint lane = thread_index_in_simdgroup;
+            const uint L = uint(xq_shape[1]);
+            uint row = threadgroup_position_in_grid.z;
+            const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
+            const bool is_q = row < total_q;
+            if (!is_q) { row -= total_q; }
+            const uint heads = is_q ? uint(HQ) : uint(HK);
+            const uint l = row % uint(L);
+            const uint h = (row / uint(L)) % heads;
+            const uint b = row / (uint(L) * heads);
+            const int64_t base = is_q
+                ? b * xq_strides[0] + l * xq_strides[1] + h * xq_strides[2]
+                : b * xk_strides[0] + l * xk_strides[1] + h * xk_strides[2];
+            const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+            const device T* xr = (is_q ? xq : xk) + base;
+            threadgroup T normed[D];
+            float values[BLOCKS * N_READS];
+            float total = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+                  const float v = static_cast<float>(xr[idx * step]);
+                  values[blk * N_READS + i] = v;
+                  const float squared = v * v;
+                  total = squared + total;
+                }
+              }
+              total = 0.0f + total;
+            }
+            total = simd_sum(total);
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const float mean = total * (1.0f / float(D));
+              const float shifted = mean + eps[0];
+              const float inv = metal::precise::rsqrt(shifted);
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
+                  const float n = values[blk * N_READS + i] * inv;
+                  const float wv = static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+                  const float scale = 1.0f + wv;
+                  normed[idx] = static_cast<T>(n * scale);
+                }
+              }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint orow = (l >> 2) * heads * 4u + h * 4u + (l & 3u);
+            device T* out = (is_q ? yq : yk) + size_t(orow) * D;
+            const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
+            const float pos_l = static_cast<float>(int(l) + offset);
+            for (int blk = 0; blk < BLOCKS; ++blk) {
+              for (int i = 0; i < N_READS; ++i) {
+                const int d = blk * 32 * N_READS + int(lane) * N_READS + i;
+                if (d >= ROT) {
+                  out[d] = normed[d];
+                } else if (d < HALF) {
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  float costheta = metal::fast::cos(theta);
+                  float sintheta = metal::fast::sin(theta);
+                  float x1 = static_cast<float>(normed[d]);
+                  float x2 = static_cast<float>(normed[d + HALF]);
+                  float rx1;
+                  float rx2;
+                  if (CONTRACT == 1) {
+                    rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
+                    rx2 = metal::fma(x1, sintheta, x2 * costheta);
+                  } else if (CONTRACT == 0) {
+                    #pragma clang fp contract(off)
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
+                  } else {
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
+                  }
+                  out[d] = static_cast<T>(rx1);
+                  out[d + HALF] = static_cast<T>(rx2);
+                }
+              }
+            }
+            """,
+        ensureRowContiguous: false)
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_qsa_qk_norm_rope",
