@@ -100,6 +100,9 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     private var keys: MLXArray?
     private var values: MLXArray?
     private var capacity: Int
+    public var directWriteFence: MLXArray?
+    private var directBackingRealized = false
+    public var directOffsetNeedsSync = false
     // New contiguous-v2 only. The scalar lease owns no rows/arrays, avoiding a
     // cycle; its charge survives every typed row and authorized export alias.
     var checkpointBacking: CBv2ContiguousCheckpointBacking?
@@ -173,7 +176,37 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     deinit {
         keys = nil
         values = nil
+        directWriteFence = nil
         checkpointBacking = nil
+    }
+
+    public func flushDirectWriteFence() {
+        if let f = directWriteFence { eval(f); directWriteFence = nil }
+    }
+    public func prepareDirectWrite(count n: Int, dtype: DType) -> (keys: MLXArray, values: MLXArray, frontier: Int, capacity: Int, prev: MLXArray?)? {
+        guard n > 0, absoluteOffset + n <= maxLength, headDim == valueHeadDim, dtype == .bfloat16 || dtype == .float16 else { return nil }
+        if let k = keys, let v = values {
+            guard k.dtype == dtype, v.dtype == dtype else { return nil }
+            if absoluteOffset + n > capacity {
+                flushDirectWriteFence()
+                let nc = min(maxLength, Self.grownCapacity(current: capacity, needed: absoluteOffset + n, step: growthStep))
+                let z = MLXArray.zeros([1, kvHeads, nc - capacity, headDim], dtype: dtype)
+                keys = concatenated([k, z], axis: 2); values = concatenated([v, z], axis: 2)
+                capacity = nc; directBackingRealized = false
+            }
+        } else {
+            capacity = min(maxLength, max(capacity, absoluteOffset + n))
+            guard let zk = try? MLXArray.cbv2HostZeros([1, kvHeads, capacity, headDim], dtype: dtype),
+                let zv = try? MLXArray.cbv2HostZeros([1, kvHeads, capacity, valueHeadDim], dtype: dtype)
+            else { return nil }
+            keys = zk; values = zv; directBackingRealized = true
+        }
+        guard let k = keys, let v = values else { return nil }
+        if !directBackingRealized { eval(k, v); directBackingRealized = true }
+        return (k, v, absoluteOffset, capacity, directWriteFence)
+    }
+    public func commitDirectWrite(count n: Int, fence: MLXArray) {
+        absoluteOffset += n; directWriteFence = fence; directOffsetNeedsSync = true
     }
 
     public func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
@@ -205,11 +238,14 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
             "CBv2FullSequenceKV: append past maxLength (\(absoluteOffset) + \(n) > \(maxLength)) — admission bug"
         )
 
+        flushDirectWriteFence()
         ensureCapacity(absoluteOffset + n, keyTemplate: newKeys, valueTemplate: newValues)
 
         keys![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newKeys
         values![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newValues
         absoluteOffset += n
+        directBackingRealized = false
+        directOffsetNeedsSync = false
 
         return (
             keys![.ellipsis, ..<absoluteOffset, 0...],
@@ -218,6 +254,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     }
 
     public func snapshot() -> (keys: MLXArray, values: MLXArray, offset: Int) {
+        flushDirectWriteFence()
         guard let keys, let values else {
             return (
                 MLXArray.zeros([1, kvHeads, 0, headDim], dtype: .float16),
@@ -252,7 +289,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     }
 
     func cbv2InnerState() -> [MLXArray] {
-        [keys, values].compactMap { $0 }
+        [keys, values, directWriteFence].compactMap { $0 }
     }
 
     /// Doubling (`step` nil), or with a step: `needed` rounded up to the step,
