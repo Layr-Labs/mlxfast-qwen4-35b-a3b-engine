@@ -94,6 +94,22 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
+    /// Reduce-scatter form of the paired launch (`pair8RSKernel`): the same float
+    /// operations per value, fewer shuffles. Bit-checked against the stock paired
+    /// launch at load. Opt-in: `DARKBLOOM_QWEN4_QSA_PAIR8_RS=1` enables it.
+    static let pair8RSEnvironmentKey = "DARKBLOOM_QWEN4_QSA_PAIR8_RS"
+    static let pair8RSEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment[pair8RSEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8RSVerdicts: [DType: Bool] = [:]
+
+    static func pair8RSActive(_ dtype: DType) -> Bool {
+        pair8RSEnabled && pair8RSKernel != nil
+            && cacheLock.withLock { pair8RSVerdicts[dtype] == true }
+    }
+
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -142,6 +158,7 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        var variant: Int = 0
     }
 
     private static let launchCacheLimit = 64
@@ -409,12 +426,90 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], outputs[2], outputs[3], outputs[4])
     }
 
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+    /// One launch for a whole causal verify window of `width` rows (`wideWidths`):
+    /// the fused KV write of every row and each row's gated SDPA over the keys
+    /// before it, with `pair8RSSource`'s arithmetic (load-checked against `width / 4`
+    /// sequential four-row launches). Nil, before any launch, when ineligible.
+    ///
+    /// - Parameters:
+    ///   - queries: `[1, 16, W, 256]` rotated queries; keys and values `[1, 2, W, 256]`.
+    ///   - gate: `[1, W, 16, 256]` output gate view.
+    ///   - writeSlots: physical slots reserved for `frontier ..< frontier + W`.
+    /// - Returns: gated output `[1, W, 4096]` and the position after the window.
+    static func writeAndAttendGatedWide(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        gate: MLXArray,
+        group: PagedKVGroup,
+        segment: PagedKVSegment,
+        plan: PagedSelectedGather.Plan,
+        pages: [Int32],
+        offsets: MLXArray,
+        writeSlots: [Int32],
+        frontier: Int,
+        scale: Float
+    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+        let width = queries.ndim == 4 ? queries.dim(2) : 0
+        guard wideActive(queries.dtype, width: width),
+            Device.defaultDevice().deviceType == .gpu,
+            group.key.quantization == nil, !group.key.isAsymmetric,
+            group.pageSize == pageSize,
+            group.key.headDim == headDim, group.key.valueHeadDim == headDim,
+            keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
+            queries.shape == [1, 16, width, headDim],
+            keys.shape == [1, 2, width, headDim],
+            values.shape == [1, 2, width, headDim],
+            gate.shape == [1, width, 16, headDim],
+            keys.dtype == queries.dtype, values.dtype == queries.dtype,
+            gate.dtype == queries.dtype, group.dtype == queries.dtype,
+            offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
+            writeSlots.count == width,
+            frontier >= 0, frontier + width <= maximumKeys,
+            plan.table.size * pageSize >= frontier + width,
+            pages.count == plan.table.size,
+            let launch = wideLaunch(dtype: queries.dtype, width: width)
+        else { return nil }
+
+        let bound0 = Int32(segment.pages.lowerBound)
+        let segPageCount = Int32(segment.pages.count)
+        guard segPageCount <= fastMaximumPages else { return nil }
+        for t in 0 ..< width {
+            let physical = writeSlots[t]
+            let physPage = physical / Int32(pageSize)
+            let localPage = physPage - bound0
+            let slot = physical % Int32(pageSize)
+            let position = frontier + t
+            guard localPage > 0, localPage < segPageCount,
+                slot >= 0, slot < Int32(pageSize),
+                pages[position / pageSize] == physPage,
+                position % pageSize == Int(slot)
+            else { return nil }
+        }
+
+        let meta = windowMeta(frontier: frontier, width: width, bound: bound0)
+        let vbase = cachedVBase(segment.valueOffset)
+        let scaleArray = cachedScale(scale)
+        guard let outputs = try? withError({
+            launch([
+                queries, keys, values, gate, segment.storage,
+                plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+            ])
+        }), outputs.count == 5 else { return nil }
+
+        group.writeFence = outputs[1]
+        record(width: width)
+        return (outputs[0], outputs[3])
+    }
+
+    private static func pair8Launch(dtype: DType, rs: Bool? = nil) -> MLXFast.MLXFastKernel.Launch {
+        let rsKernel = (rs ?? pair8RSActive(dtype)) ? pair8RSKernel : nil
+        return cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0,
+                variant: rsKernel == nil ? 0 : 1)
         ) {
-            pair8VerifyKernel.prepare(
+            (rsKernel ?? pair8VerifyKernel).prepare(
                 template: [
                     ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
                 ],
@@ -928,6 +1023,296 @@ enum PagedDirectVectorSDPA {
         outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
         source: pair8PipeKernelSource,
         header: fastHeader)
+
+    /// `pair8KernelSource` with its history loop and epilogue replaced by the
+    /// reduce-scatter forms below; nil (stock launch only) if either anchor is
+    /// not found exactly once.
+    private static let pair8RSSource: String? = {
+        let stock = pair8KernelSource
+        guard let loop = stock.range(of: pair8StockLoop),
+            stock.range(of: pair8StockLoop, range: loop.upperBound ..< stock.endIndex) == nil,
+            let epilogue = stock.range(of: pair8StockEpilogueHead),
+            loop.upperBound <= epilogue.lowerBound,
+            stock.range(of: pair8StockEpilogueHead, range: epilogue.upperBound ..< stock.endIndex)
+                == nil
+        else { return nil }
+        return String(stock[..<loop.lowerBound]) + pair8RSLoop
+            + String(stock[loop.upperBound ..< epilogue.lowerBound]) + pair8RSEpilogue
+    }()
+
+    private static let pair8RSKernel: MLXFast.MLXFastKernel? = pair8RSSource.map {
+        pageKernel(
+            name: "cbv2_paged_verify_sdpa_pair8_rs", inputNames: pair8InputNames,
+            outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+            source: $0, header: fastHeader + pair8RSHeader)
+    }
+
+    private static let pair8InputNames = [
+        "q", "k", "v", "gate", "segment",
+        "table", "offsets", "meta", "vbase",
+        "previous", "scale",
+    ]
+
+    // MARK: Wide windows (W = 8, 16, 32 rows in one launch)
+
+    /// Window widths one wide launch serves.
+    static let wideWidths: [Int] = [8, 16, 32]
+    static let wideEnvironmentKey = "DARKBLOOM_QWEN4_QSA_WIDE_SDPA"
+    static let wideEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment[wideEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private struct WideKey: Hashable {
+        let dtype: DType
+        let width: Int
+    }
+    nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
+
+    static func wideActive(_ dtype: DType, width: Int) -> Bool {
+        isEnabled && wideEnabled && wideKernels[width] != nil
+            && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
+    }
+
+    /// `pair8RSSource` for a window of `width` rows: a threadgroup keeps 2 heads x 2
+    /// tokens (`t`, `t + width / 2`), the grid has `width / 2` threadgroup rows, the
+    /// fused write covers all `width` tokens, and each simdgroup takes at most one of
+    /// the window's new keys after the history loop (`width <= 32`). Nil if any
+    /// pattern is not found exactly once.
+    static func wideSource(width: Int) -> String? {
+        guard wideWidths.contains(width), var source = pair8RSSource else { return nil }
+        let half = width / 2
+        let edits: [(String, String, Int)] = [
+            (
+                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;",
+                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / \(width), wt = row_t % \(width);",
+                1
+            ),
+            ("KVH * 8 * 32", "KVH * \(width) * 32", 1),
+            ("next_offsets_a[0] = off0 + 4;", "next_offsets_a[0] = off0 + \(half);", 1),
+            ("next_offsets_b[0] = off0 + 8;", "next_offsets_b[0] = off0 + \(width);", 1),
+            (
+                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;",
+                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + \(half + 1);",
+                1
+            ),
+            ("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 2),
+        ]
+        for (from, to, count) in edits {
+            guard source.components(separatedBy: from).count == count + 1 else { return nil }
+            source = source.replacingOccurrences(of: from, with: to)
+        }
+        return source
+    }
+
+    private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
+        var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+        for width in wideWidths {
+            guard let source = wideSource(width: width) else { continue }
+            kernels[width] = pageKernel(
+                name: "cbv2_paged_verify_sdpa_wide\(width)", inputNames: pair8InputNames,
+                outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+                source: source, header: fastHeader + pair8RSHeader)
+        }
+        return kernels
+    }()
+
+    private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard let kernel = wideKernels[width] else { return nil }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+                rotaryDim: 0, variant: 2)
+        ) {
+            kernel.prepare(
+                template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
+                grid: (1024 * 8, width / 2, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+        }
+    }
+
+    /// Metal `simd_sum` adds lanes as an xor butterfly over 1, 2, 4, 8, 16. These
+    /// helpers run that same tree for several values at once (reduce-scatter).
+    private static let pair8RSHeader = """
+
+        // Four simd_sums at once; lane l ends with the sum of value
+        // ((l & 1) << 1) | ((l >> 1) & 1).
+        inline float paged_direct_rs4(const thread float* p, bool b0, bool b1) {
+          const float r0 = simd_shuffle_xor(b0 ? p[0] : p[2], ushort(1));
+          const float r1 = simd_shuffle_xor(b0 ? p[1] : p[3], ushort(1));
+          const float k0 = (b0 ? p[2] : p[0]) + r0;
+          const float k1 = (b0 ? p[3] : p[1]) + r1;
+          const float r2 = simd_shuffle_xor(b1 ? k0 : k1, ushort(2));
+          float m = (b1 ? k1 : k0) + r2;
+          m = m + simd_shuffle_xor(m, ushort(4));
+          m = m + simd_shuffle_xor(m, ushort(8));
+          m = m + simd_shuffle_xor(m, ushort(16));
+          return m;
+        }
+
+        // One butterfly step over the first N values: a lane keeps the half
+        // its bit DD selects and adds its peer lane's copy of that half.
+        template <int N, ushort DD>
+        inline void paged_direct_rs_step(thread float* vals, uint lane) {
+          const bool hb = (lane & uint(DD)) != 0u;
+          _Pragma("clang loop unroll(full)")
+          for (int k = 0; k < N / 2; ++k) {
+            const float snd = hb ? vals[k] : vals[k + N / 2];
+            const float kep = hb ? vals[k + N / 2] : vals[k];
+            vals[k] = kep + simd_shuffle_xor(snd, DD);
+          }
+        }
+        """
+
+    private static let pair8StockLoop = """
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        for (; i < frontier; i += BN, ++it) {
+          const int lp = simd_shuffle(my_page, ushort(it));
+          const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          const uint4 kp = *((const device uint4*)(kbase + src));
+          const uint4 vp = *((const device uint4*)(vbase_p + src));
+          paged_direct_unpack8<T>(kp, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            sc[qi] = simd_sum(s);
+          }
+          paged_direct_unpack8<T>(vp, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+
+        """
+
+    /// History loop: each query's score reduced by `paged_direct_rs4`, then the
+    /// stock online step's scalar part once per lane for that lane's query, and
+    /// its `fac` / `es` broadcast to every lane for the 8-wide update.
+    private static let pair8RSLoop = """
+        static_assert(NQ == 4, "pair8 rs: four queries per threadgroup");
+        float buf[8];
+        const bool rs_b0 = (simd_lid & 1u) != 0u, rs_b1 = (simd_lid & 2u) != 0u;
+        float lms = -metal::numeric_limits<float>::max(), lses = 0.0f;
+        int i = int(simd_gid), it = 0;
+        for (; i < frontier; i += BN, ++it) {
+          const int lp = simd_shuffle(my_page, ushort(it));
+          const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          const uint4 kp = *((const device uint4*)(kbase + src));
+          const uint4 vp = *((const device uint4*)(vbase_p + src));
+          paged_direct_unpack8<T>(kp, buf);
+          float p[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            p[qi] = s;
+          }
+          const float score = paged_direct_rs4(p, rs_b0, rs_b1);
+          const float nm = max(lms, score);
+          const float lfac = metal::fast::exp(lms - nm);
+          const float les = metal::fast::exp(score - nm);
+          lms = nm;
+          lses = lses * lfac + les;
+          paged_direct_unpack8<T>(vp, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const ushort src_lane = ushort(((qi & 1) << 1) | (qi >> 1));
+            const float fac = simd_shuffle(lfac, src_lane);
+            const float es = simd_shuffle(les, src_lane);
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) o[qi][j] = o[qi][j] * fac + es * buf[j];
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const ushort src_lane = ushort(((qi & 1) << 1) | (qi >> 1));
+          max_score[qi] = simd_shuffle(lms, src_lane);
+          sum_exp_score[qi] = simd_shuffle(lses, src_lane);
+        }
+
+        """
+
+    private static let pair8StockEpilogueHead = """
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        """
+
+    /// Epilogue: the stock transposes, but the 32 column sums each simdgroup
+    /// owns (4 queries x 8 dims) are one 32-value reduce-scatter; lane l then
+    /// finishes value bitreverse5(l).
+    private static let pair8RSEpilogue = """
+        const int out_d0 = int(simd_gid) * 8;
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            max_scores[qi][simd_gid] = max_score[qi];
+            sum_exp_scores[qi][simd_gid] = sum_exp_score[qi];
+          }
+        }
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float facs[NQ], tin[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = max_scores[qi][simd_lid];
+          facs[qi] = metal::fast::exp(ms - simd_max(ms));
+          tin[qi] = sum_exp_scores[qi][simd_lid] * facs[qi];
+        }
+        float vals[NQ * 8];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += RB) {
+            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b)
+              if (c0 + b < 8) outputs[b][simd_lid * BDP + simd_gid] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < RB; ++b)
+              if (c0 + b < 8) vals[qi * 8 + c0 + b] = outputs[b][simd_gid * BDP + simd_lid] * facs[qi];
+          }
+        }
+        paged_direct_rs_step<32, 1>(vals, simd_lid);
+        paged_direct_rs_step<16, 2>(vals, simd_lid);
+        paged_direct_rs_step<8, 4>(vals, simd_lid);
+        paged_direct_rs_step<4, 8>(vals, simd_lid);
+        paged_direct_rs_step<2, 16>(vals, simd_lid);
+        const float tsum = paged_direct_rs4(tin, (simd_lid & 1u) != 0u, (simd_lid & 2u) != 0u);
+        const uint vidx = ((simd_lid & 1u) << 4) | ((simd_lid & 2u) << 2) | (simd_lid & 4u)
+            | ((simd_lid & 8u) >> 2) | ((simd_lid & 16u) >> 4);
+        const int qi = int(vidx >> 3), jb = int(vidx & 7u);
+        const float total_sum = simd_shuffle(tsum, ushort(((qi & 1) << 1) | (qi >> 1)));
+        const float acc = vals[0];
+        const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+        const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+        const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+        const int64_t gb = int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jb) * g_s3;
+        PagedDirectSigmoid sig;
+        const T y_val = static_cast<T>(val) * sig(gate[gb]);
+        out[o_base + size_t(jb)] = y_val;
+        // Lane sums in the stock order (0 + y[0] + ... + y[7]); dims jb of
+        // query qi sit on lane bitreverse5(qi * 8 + jb).
+        float ys[8];
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 8; ++j) {
+          const uint sv = uint(qi * 8 + j);
+          ys[j] = simd_shuffle(static_cast<float>(y_val), ushort(((sv & 16u) >> 4) | ((sv & 8u) >> 2)
+              | (sv & 4u) | ((sv & 2u) << 2) | ((sv & 1u) << 4)));
+        }
+        if (jb == 0) {
+          float lane_sum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) lane_sum += ys[j];
+          out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
+        }
+        """
 
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
@@ -2178,7 +2563,7 @@ enum PagedDirectVectorSDPA {
             segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
         ])
         guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
+        let cand = pair8Launch(dtype: dtype, rs: false)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
         guard cand.count == 5 else { return false }
@@ -2223,8 +2608,216 @@ enum PagedDirectVectorSDPA {
                     .utf8))
             checked += 1
             if !same { failed += 1 }
+            if same {
+                preCheckPair8RS(dtype: dtype)
+            }
         }
         return (checked, failed)
+    }
+
+    /// One `pair8RSKernel` launch against the stock paired launch on identical
+    /// inputs (separate segment copies): all four outputs and the whole segment.
+    private static func checkPair8RS(
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+    ) -> Bool {
+        let kvH = 2
+        let qH = 16
+        let rowPages = (frontier + 8 + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func makeSegment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentRef = makeSegment()
+        let segmentCand = makeSegment()
+        let queries =
+            (MLXRandom.normal([1, qH, 8, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)
+        let keys = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+        let values = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+        let gate =
+            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let prev = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        let ok: Bool? = try? withError { error -> Bool in
+            try checkedEval(
+                segmentRef, segmentCand, table, queries, keys, values, gate, offsets, meta8,
+                vbase, prev, scale)
+            let ref = pair8Launch(dtype: dtype, rs: false)([
+                queries, keys, values, gate, segmentRef, table, offsets, meta8, vbase, prev, scale,
+            ])
+            let cand = pair8Launch(dtype: dtype, rs: true)([
+                queries, keys, values, gate, segmentCand, table, offsets, meta8, vbase, prev, scale,
+            ])
+            guard ref.count == 5, cand.count == 5 else { return false }
+            try error.check()
+            try checkedEval(ref + cand)
+            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+            return bits(ref[0]) == bits(cand[0])
+                && ref[1].asArray(Int32.self) == cand[1].asArray(Int32.self)
+                && ref[2].asArray(Int32.self) == cand[2].asArray(Int32.self)
+                && ref[3].asArray(Int32.self) == cand[3].asArray(Int32.self)
+                && ref[4].asArray(Float.self).map(\.bitPattern)
+                    == cand[4].asArray(Float.self).map(\.bitPattern)
+                && bits(segmentRef) == bits(segmentCand)
+        }
+        return ok == true
+    }
+
+    /// One wide launch of `width` rows against `width / 4` sequential four-row
+    /// `verifyKernel` launches on identical inputs (separate segment copies): every
+    /// output row, the position after the window and the whole written segment.
+    private static func checkWide(
+        dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float
+    ) -> Bool {
+        let kvH = 2
+        let qH = 16
+        let rowPages = (frontier + width + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func makeSegment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentRef = makeSegment()
+        let segmentCand = makeSegment()
+        let queries =
+            (MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)
+        let keys = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 3))
+            .asType(dtype)
+        let values = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype)
+        let gate =
+            (MLXRandom.normal([1, width, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let prev = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        let ok: Bool? = try? withError { error -> Bool in
+            try checkedEval(segmentRef, segmentCand, table, queries, keys, values, gate)
+            guard let wide = wideLaunch(dtype: dtype, width: width) else { return false }
+            let refLaunch = launch(
+                dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
+            var refOutputs: [MLXArray] = []
+            var fence = prev
+            var offsets = MLXArray([Int32(frontier)])
+            for w in 0 ..< width / 4 {
+                let rows = (4 * w) ..< (4 * w + 4)
+                let start = frontier + 4 * w
+                let meta = MLXArray([Int32(start + 4), Int32(start), Int32(4), Int32(bound0)])
+                let ref = refLaunch([
+                    queries[0..., 0..., rows, 0...], keys[0..., 0..., rows, 0...],
+                    values[0..., 0..., rows, 0...], gate[0..., rows, 0..., 0...],
+                    segmentRef, table, offsets, meta, vbase, fence, scale,
+                ])
+                guard ref.count == 3 else { return false }
+                refOutputs.append(ref[0])
+                fence = ref[1]
+                offsets = ref[2]
+            }
+            let meta = MLXArray([
+                Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0),
+            ])
+            let cand = wide([
+                queries, keys, values, gate, segmentCand, table, MLXArray([Int32(frontier)]),
+                meta, vbase, prev, scale,
+            ])
+            guard cand.count == 5 else { return false }
+            let refOut = concatenated(refOutputs, axis: 1)
+            let refFloat = refOut.asType(.float32)
+            try error.check()
+            try checkedEval([refOut, refFloat, offsets] + cand)
+            // out_sums[(t * 16 + h) * 32 + c] = 0 + y[8c] + ... + y[8c + 7], in that order.
+            let values = refFloat.asArray(Float.self)
+            let sums = cand[4].asArray(Float.self)
+            guard values.count == sums.count * 8 else { return false }
+            for index in 0 ..< sums.count {
+                var total: Float = 0
+                for j in 0 ..< 8 { total += values[index * 8 + j] }
+                if total.bitPattern != sums[index].bitPattern { return false }
+            }
+            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+            return bits(refOut) == bits(cand[0])
+                && offsets.asArray(Int32.self) == cand[3].asArray(Int32.self)
+                && bits(segmentRef) == bits(segmentCand)
+        }
+        return ok == true
+    }
+
+    /// Load-time 0-ULP check of each wide width against `width / 4` sequential
+    /// four-row verify launches (whose rows carry one-row decode bits): short
+    /// rows, the ranked range, the longest row, three input magnitudes. A
+    /// width that mismatches is never launched.
+    private static func preCheckWide(dtype: DType) {
+        guard wideEnabled else {
+            FileHandle.standardError.write(Data("[qwen4-sdpa-wide] disabled\n".utf8))
+            return
+        }
+        for width in wideWidths {
+            guard wideKernels[width] != nil else {
+                FileHandle.standardError.write(
+                    Data("[qwen4-sdpa-wide] W=\(width): source patterns not found\n".utf8))
+                continue
+            }
+            let frontiers = [1, 13, 31, 33, 509, 512, 600, 640, maximumKeys - width]
+            var same = true
+            for (index, frontier) in frontiers.enumerated() where same {
+                for (m, magnitude) in [Float(0.05), 1, 6].enumerated() where same {
+                    same = checkWide(
+                        dtype: dtype, width: width, frontier: frontier,
+                        seed: 701 + UInt64(64 * width + 8 * index + m), magnitude: magnitude)
+                }
+            }
+            cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = same }
+            FileHandle.standardError.write(Data(
+                "[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
+                    .utf8))
+        }
+    }
+
+    /// Load-time 0-ULP check of `pair8RSKernel` against the stock paired launch:
+    /// frontiers around page and 32-key edges, the ranked range, the longest row,
+    /// four input magnitudes. Any mismatch keeps the stock launch.
+    private static func preCheckPair8RS(dtype: DType) {
+        guard pair8RSEnabled else {
+            FileHandle.standardError.write(Data("[qwen4-sdpa-pair8-rs] disabled\n".utf8))
+            return
+        }
+        guard pair8RSKernel != nil else {
+            FileHandle.standardError.write(
+                Data("[qwen4-sdpa-pair8-rs] source anchors not found, stock launch kept\n".utf8))
+            return
+        }
+        let frontiers = [0, 1, 7, 13, 31, 32, 33, 255, 509, 512, 576, 600, 636, 640, maximumKeys - 8]
+        let magnitudes: [Float] = [0.05, 1, 6, 24]
+        var same = true
+        for (index, frontier) in frontiers.enumerated() where same {
+            for (m, magnitude) in magnitudes.enumerated() where same {
+                same = checkPair8RS(
+                    dtype: dtype, frontier: frontier,
+                    seed: 301 + UInt64(16 * index + 4 * m), magnitude: magnitude)
+            }
+        }
+        cacheLock.withLock { pair8RSVerdicts[dtype] = same }
+        FileHandle.standardError.write(Data(
+            "[qwen4-sdpa-pair8-rs] \(dtype): \(same ? "bit-exact, enabled" : "MISMATCH, stock kept")\n"
+                .utf8))
     }
 
     /// Load-time self-check of the fast verify launch at every width it
@@ -2253,6 +2846,11 @@ enum PagedDirectVectorSDPA {
             if !same { failed += 1 }
         }
         if pair8Enabled { _ = preCheckPair8(dtypes: dtypes) }
+        // The wide windows' own check (against four-row launches), whatever
+        // the paired launch's switch.
+        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+            preCheckWide(dtype: dtype)
+        }
         return (checked, failed)
     }
 

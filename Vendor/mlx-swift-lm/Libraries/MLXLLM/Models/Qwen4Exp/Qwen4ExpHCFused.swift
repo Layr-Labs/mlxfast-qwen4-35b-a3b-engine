@@ -3070,6 +3070,15 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             || Qwen4ExpHCFold.enabledOverride != nil || Qwen4ExpHCFoldRPT8.enabledOverride != nil
     }
 
+    /// The prepared `rows`-token window, for a wide window's 4-row HC chunks
+    /// (`Qwen4ExpWideWindow.hc4`); nil where `withWindow` would set none.
+    func window(rows: Int) -> Window? {
+        guard let ready = lock.withLock({ prepared }), ready.device == Device.defaultDevice(),
+            !Self.overridden
+        else { return nil }
+        return ready.windows[rows]
+    }
+
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
         guard tokens.ndim == 2, tokens.dim(0) == 1, (2 ... 4).contains(tokens.dim(1)),
             let ready = lock.withLock({ prepared }), let window = ready.windows[tokens.dim(1)],
