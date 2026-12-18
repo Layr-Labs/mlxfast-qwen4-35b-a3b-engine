@@ -146,6 +146,43 @@ final class Qwen4ExpMTPContextCopy {
     /// realignment counts as long, as without it. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
+    /// A realignment counted long at once (`realignLongEnabled`) still settles
+    /// only after the `confirm` it would have had without it: until that many
+    /// of its tokens are verified it does not start the `resumeSpacing` wait
+    /// (`lastConfirmedResumeStart`), so the next edit of a cluster may resume
+    /// as without `realignLongEnabled`.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE=0/off`: such a realignment
+    /// settles at once, as without it. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongSettles: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE")
+    /// With `realignLongSettles`: a long realignment that held at least its
+    /// first token and broke again before it settled marks an edit cluster; a
+    /// later realignment within `resumeSpacing` of it keeps its own `confirm`
+    /// (one long realignment per cluster). One that missed its first token
+    /// (a wrong alignment) does not count.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE_CLUSTER=0/off`: off.
+    /// Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongClusterOnce: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE_CLUSTER")
+    /// `realignLongEnabled` only while, in this request, the realignments it
+    /// would apply to have held at least as often as they broke: each one is
+    /// judged at the next realignment, held when its first `confirm` tokens
+    /// (the count it would have had without `realignLongEnabled`) followed the
+    /// source. Text whose copied stretches keep breaking right after a
+    /// realignment returns to that count; a copy that resumes for good keeps
+    /// the immediate long copy. `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_RATE=0/off`:
+    /// no such limit. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongRate: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_RATE")
+    /// A round copied after a realignment counted long at once
+    /// (`proposedRealignedLong`) leaves no trace when it breaks, as the tiny
+    /// round it was without `realignLongEnabled`: a miss of its first draft is
+    /// not observed, and its dropped paired window does not start the miss
+    /// cooldown (both read by the MTP driver).
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_QUIET_MISS=0/off`: counted as any
+    /// long copy. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongQuietMiss: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_QUIET_MISS")
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -174,8 +211,19 @@ final class Qwen4ExpMTPContextCopy {
         let delta: Int
         let confirm: Int
         let carry: Int
+        /// Verified tokens before it starts the `resumeSpacing` wait
+        /// (`realignLongSettles`; 0: as soon as the carry applies).
+        var settle: Int = 0
     }
     private var resume: Resume?
+    /// The newest realignment counted long at once (`realignLongSettles`).
+    /// `start` its run start, `first` the target position of its first draft.
+    private var lastLongRealign: (start: Int, first: Int, delta: Int)?
+    /// The newest realignment `realignLongRate` judges: target position `start`
+    /// holds when its `need` tokens follow the source at `delta`.
+    private var pendingRealign: (start: Int, delta: Int, need: Int)?
+    private var realignsHeld = 0
+    private var realignsBroken = 0
     private var lastResumeStart = Int.min / 2
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
@@ -206,7 +254,7 @@ final class Qwen4ExpMTPContextCopy {
         }
         let run = tail + 1 - r.start
         guard run >= r.confirm, length >= run else { return length }
-        if Self.generalResumeEnabled, r.start > lastConfirmedResumeStart {
+        if Self.generalResumeEnabled, r.start > lastConfirmedResumeStart, run >= r.settle {
             lastConfirmedResumeStart = r.start
         }
         return min(Self.maximumMatch, length + r.carry)
@@ -315,10 +363,49 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
+        var settle = 0
         if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
-            confirm = 0
+            var long = true
+            if Self.realignLongRate {
+                judgePendingRealign()
+                pendingRealign = (runStart, delta, confirm)
+                long = realignsHeld >= realignsBroken
+            }
+            if !long {
+                // Keeps `confirm` (`realignLongRate`).
+            } else if !Self.realignLongSettles {
+                confirm = 0
+            } else if !inRealignCluster(runStart: runStart) {
+                settle = confirm
+                confirm = 0
+                lastLongRealign = (runStart, start, delta)
+            }
         }
-        resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
+        resume = Resume(
+            start: runStart, delta: delta, confirm: confirm, carry: before, settle: settle)
+    }
+    /// Count the pending realignment (`realignLongRate`) as held or broken.
+    private func judgePendingRealign() {
+        guard let p = pendingRealign else { return }
+        pendingRealign = nil
+        guard p.start >= p.delta else { return }
+        var run = 0
+        while run < p.need, p.start + run < tokens.count,
+            tokens[p.start + run] == tokens[p.start + run - p.delta]
+        {
+            run += 1
+        }
+        if run >= p.need { realignsHeld += 1 } else { realignsBroken += 1 }
+    }
+    /// The newest long realignment held its first draft, has not settled, and
+    /// is less than `resumeSpacing` before `runStart` (`realignLongClusterOnce`).
+    private func inRealignCluster(runStart: Int) -> Bool {
+        guard Self.realignLongClusterOnce, let last = lastLongRealign,
+            last.start > lastConfirmedResumeStart,
+            runStart - last.start < Self.resumeSpacing,
+            last.first < tokens.count, last.first >= last.delta
+        else { return false }
+        return tokens[last.first] == tokens[last.first - last.delta]
     }
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
@@ -326,6 +413,9 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     var count: Int { tokens.count }
+    /// The newest `proposeRound(limit:head:consult:)` returned a realigned
+    /// copy counted long at once (`realignLongEnabled`).
+    private(set) var proposedRealignedLong = false
 
     private static func key(_ a: Int32, _ b: Int32, _ c: Int32) -> UInt64 {
         (UInt64(UInt32(bitPattern: a)) << 42) | (UInt64(UInt32(bitPattern: b)) << 21)
@@ -406,6 +496,7 @@ final class Qwen4ExpMTPContextCopy {
         limit: Int, head: (() -> (token: Int, probability: Float)?)?,
         consult: (() -> (token: Int, probability: Float)?)? = nil
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+        proposedRealignedLong = false
         let base = proposeBase(limit: limit, head: head)
         if !base.drafts.isEmpty || quiet > 0 { return base }
         guard Self.realignEnabled, let consult else { return base }
@@ -415,6 +506,7 @@ final class Qwen4ExpMTPContextCopy {
         if Self.realignLongEnabled, Self.generalResumeEnabled, drafts.count >= limit,
             let r = resume, r.confirm == 0, r.start <= tokens.count
         {
+            proposedRealignedLong = true
             return (drafts, false, false)
         }
         return (drafts, true, true)
