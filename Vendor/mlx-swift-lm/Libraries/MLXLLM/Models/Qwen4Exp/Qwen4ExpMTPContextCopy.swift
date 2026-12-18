@@ -137,6 +137,16 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// `realignLongEnabled` also for a realigned multi-token edit outside the
+    /// tight bounds: any realignment `realignedProposal` finds (a break within
+    /// the newest `realignLookback + 1` tokens, the source within
+    /// `realignWindow` positions of the nominal resume point), which otherwise
+    /// waits for 6 verified tokens. `realignLongNeedsEvidence` applies to it
+    /// as to a tight one. A miss drops that window like any broken pair.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_WIDE=0/off` keeps the tight
+    /// bounds. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongWideEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_WIDE")
     /// `realignLongEnabled` only when the realignment rests on at least two
     /// tokens: the token before the resume point is the one the target put at
     /// the break (a deletion or skip), or tokens since the break already follow
@@ -315,7 +325,9 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
+        if Self.realignLongEnabled, tight || Self.realignLongWideEnabled,
+            evidence || !Self.realignLongNeedsEvidence
+        {
             confirm = 0
         }
         resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
