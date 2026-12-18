@@ -60,7 +60,7 @@ struct Qwen4ExpDraftListQMV {
     static let rescoreConfMode: RescoreConfMode = {
         let raw = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RESCORE_CONF"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return RescoreConfMode(rawValue: raw) ?? .stock
+        return RescoreConfMode(rawValue: raw) ?? .flipP4
     }()
 
     static let rescoreTilesOverride: Int = {
