@@ -20,6 +20,7 @@
 // also probe a packed alternative against each verified stock launch.
 // Kill: DARKBLOOM_QWEN4_GDN_DEFERRED_STATE=0 (judge sets nothing: default on).
 
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -80,6 +81,29 @@ enum Qwen4ExpGDNDeferred {
     /// Maximum cumulative previous accepted steps replayed in registers inside
     /// `stepWithPrevReplay` before materializing a standalone `fold` flush.
     static let maxFusedReplayKeep = 6
+
+    /// `DARKBLOOM_QWEN4_GDN_TAPE_AS_IS` (default on, `0` off): the previous
+    /// round's tape and its gates go to the replay launch as they are where
+    /// they are already evaluated and row-contiguous, instead of through a
+    /// `contiguous` node each (MLX makes no copy for such an array either way:
+    /// the node shares its buffer). Two graph nodes fewer per recurrent layer
+    /// of a partially accepted round, each a graph-walk entry and an evaluation
+    /// on the host. The launch binds the same buffer, offset and bytes.
+    static let tapeAsIsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_TAPE_AS_IS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    static func denseAsIs(_ array: MLXArray) -> MLXArray {
+        guard tapeAsIsEnabled else { return contiguous(array) }
+        var ready = false
+        var dense = false
+        guard _mlx_array_is_available(&ready, array.ctx) == 0, ready,
+            _mlx_array_is_row_contiguous(&dense, array.ctx) == 0, dense
+        else { return contiguous(array) }
+        return array
+    }
 
     /// One mode for every recurrent layer of a verify transaction.
     static func active(positions: Int) -> Bool {
@@ -360,7 +384,7 @@ enum Qwen4ExpGDNDeferred {
         }
         var inputs = [
             qkv, z, a, b, convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
-            normWeight, epsilon, contiguous(prevTape), contiguous(prevTapeGB),
+            normWeight, epsilon, Self.denseAsIs(prevTape), Self.denseAsIs(prevTapeGB),
         ]
         if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
         let o = launch(inputs)
