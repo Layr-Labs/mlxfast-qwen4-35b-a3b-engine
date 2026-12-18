@@ -40,7 +40,7 @@ enum Qwen4ExpDraftDepthList {
     /// own rows for `qwen4_moe` targets when the environment switch is unset.
     /// Drafts only: the target verifies every draft, so committed tokens and
     /// target values are unchanged.
-    static let moeDefaultRescoreK = 8
+    static let moeDefaultRescoreK = 512
 
     static func resolvedRescoreK(modelType: String) -> Int {
         if let override = rescoreKOverride { return override }

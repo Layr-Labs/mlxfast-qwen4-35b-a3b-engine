@@ -153,11 +153,12 @@ final class Qwen4ExpMTPContextCopy {
     nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS")
     /// Minimum verbatim match before a break for `realignLongEnabled` to grant
-    /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default `resumeMinimum = 28`).
+    /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default 40: a short quote of
+    /// 28 to 39 matched tokens in drafted text keeps its `confirm`; `=28` restores the old rule).
     nonisolated(unsafe) static var realignLongMinMatch: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let v = Int(raw), v >= resumeMinimum, v <= maximumMatch else { return resumeMinimum }
+        guard let raw, let v = Int(raw), v >= resumeMinimum, v <= maximumMatch else { return 40 }
         return v
     }()
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
