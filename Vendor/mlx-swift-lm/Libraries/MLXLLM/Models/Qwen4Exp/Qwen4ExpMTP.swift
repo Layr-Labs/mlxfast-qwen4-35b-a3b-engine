@@ -3159,9 +3159,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return result
         }
         // Exact rescoring inside the fused DraftListQMV path: keep the fused
-        // single-pass pick and its confidence, and rescore the per-SIMD-group
-        // best candidates with the pinned head's own rows. The fused QMV and
-        // pick are not bypassed; only the candidate rescore is added.
+        // single-pass pick and rescore the per-SIMD-group best candidates with
+        // the pinned head's own rows. The fused QMV and pick are not bypassed;
+        // only the candidate rescore is added. The fused confidence describes
+        // the 4-bit pick, so when the re-rank changes the token it is marked
+        // NaN and the width gate takes its defined blind-round path instead of
+        // reading a discarded token's probability.
         if k > 0, leading == 49_152, padded == 0 || padded == 64,
             let fused = low.listQMV?.applyWithCandidates(
                 hidden, entries: list.rows?.entries, confidence: captureConfidence)
@@ -3176,7 +3179,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             {
                 Qwen4ExpDraftDepthList.record(
                     depth: depth, leading: leading, rescoredStep: true)
-                return (rescored, fused.confidence)
+                let confidence = fused.confidence.map { value in
+                    MLX.where(rescored .== fused.token, value, MLXArray(Float.nan))
+                }
+                return (rescored, confidence)
             }
             Qwen4ExpDraftDepthList.record(depth: depth, leading: leading, rescoredStep: false)
             return (fused.token, fused.confidence)
@@ -3824,6 +3830,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Already submitted: poll, so the GPU does not wait on a thread wake-up.
         CBv2ReadbackSpin.spinUntilAvailable([confidence])
         let p = confidence.item(Float.self)
+        if p.isNaN {
+            // A re-ranked draft whose fused confidence described another
+            // token: take the blind-round path.
+            return Self.blindRoundCap && drafted == 2 && planned > 2 ? 2 : nil
+        }
         if p >= gate.hi, planned > 2 { return nil }
         if p >= gate.lo { return 2 }
         // One draft: the second step added one head row past the round's
