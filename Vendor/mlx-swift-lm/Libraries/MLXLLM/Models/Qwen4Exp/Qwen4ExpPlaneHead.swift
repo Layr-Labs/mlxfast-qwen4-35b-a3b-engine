@@ -81,6 +81,20 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// Column equalization of the pair8 FP4 screen: one load-time factor
+    /// `s_k >= 1` per input channel (column RMS^0.75 of the head, from a fixed
+    /// 1-in-61 row sample of the weights, normalised to min 1). The FP4 codes
+    /// approximate `w / s` with one scale per row; the scan reads `s * x`
+    /// (the same matmul, the same bytes), and every row bound is the measured
+    /// residual of `w - alpha * s * c`, so tokens stay the full head's. About
+    /// 2 % tighter bounds than per-row FP4 alone (offline, real head).
+    /// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_PAIR8_COLEQ=0` (all `s = 1`: bit-identical
+    /// to the plain kernels).
+    static let pair8ColEq: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_PAIR8_COLEQ"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     /// 16-bit exact factor codec for 4-bit V3 (`274.1 MB`, 0-inexact checked).
     /// `DARKBLOOM_QWEN4_PLANE_V3_F16=0` disables; `=force` forces FP16+F16 post bit-check.
     private static let v3F16Mode: String =
@@ -159,6 +173,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let wNAX: MLXArray
         let rowScale: MLXArray
         let bounds: MLXArray
+        let colScale: MLXArray
         let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
         let seeds: MLXFast.MLXFastKernel.Launch
@@ -169,7 +184,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         func run(
             _ a: MLXArray, _ b: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray? = nil
         ) -> [MLXArray] {
-            let prepared = terms([a, b])
+            let prepared = terms([a, b, colScale])
             let seedHint = Route.normalizedSeeds(seedTokens, rows: 8)
             guard prepared.count == 3, sources.count == 3,
                 case let scanned = scan([prepared[1], prepared[2], wNAX, rowScale, bounds]),
@@ -1911,8 +1926,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         full: @escaping (MLXArray) -> MLXArray
     ) -> Pair8? {
         let built: Pair8? = try? withError { error -> Pair8? in
+            let colScale = Self.pair8ColumnScales(sources)
             let packed = packNAXFP4Kernel(
-                sources,
+                sources + [colScale],
                 grid: (32, 8, Self.n), threadGroup: (32, 8, 1),
                 outputShapes: [[Self.n, 1024], [Self.n], [Self.n, 8]],
                 outputDTypes: [.uint8, .float32, .float16])
@@ -1924,7 +1940,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let pc = (limit + 63) / 64
             let limTiles = max(Self.tiles, pc * 16)
             let cand = Pair8(
-                wNAX: packed[0], rowScale: packed[1], bounds: packed[2],
+                wNAX: packed[0], rowScale: packed[1], bounds: packed[2], colScale: colScale,
                 terms: termsPair8NAXKernel.prepare(
                     template: [("T", DType.bfloat16)],
                     grid: (256, 8, 1), threadGroup: (256, 1, 1),
@@ -2034,6 +2050,27 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return built
     }
 
+    /// `[2048]` float32 column factors (all >= 1) for the pair8 FP4 screen; all
+    /// ones when off or when anything about the sample is not finite.
+    private static func pair8ColumnScales(_ sources: [MLXArray]) -> MLXArray {
+        let ones = MLXArray([Float](repeating: 1, count: 2048))
+        guard pair8ColEq, sources.count == 3 else { return ones }
+        let at = MLXArray(Array(stride(from: Int32(0), to: Int32(Self.n), by: 61)))
+        let d = dequantized(
+            sources[0][at], scales: sources[1][at], biases: sources[2][at],
+            groupSize: 64, bits: 6
+        ).asType(.float32)
+        let rms = sqrt(mean(d * d, axis: 0))
+        eval(rms)
+        let r = rms.asArray(Float.self)
+        guard r.count == 2048, r.allSatisfy({ $0.isFinite && $0 > 0 }) else { return ones }
+        let p = r.map { powf($0, 0.75) }
+        guard let lo = p.min(), lo.isFinite, lo > 0 else { return ones }
+        let s = p.map { Swift.min(Swift.max($0 / lo, 1), 4) }
+        guard s.allSatisfy({ $0.isFinite && $0 >= 1 }) else { return ones }
+        return MLXArray(s)
+    }
+
     private static let fp4QuantHelper = """
         inline uint fp4_quant_code(float v, thread float& qval) {
             const uint sign = v < 0.0f ? 8u : 0u;
@@ -2059,16 +2096,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         + "using namespace mpp::tensor_ops;\n"
 
     private static let packNAXFP4Kernel = MLXFast.metalKernel(
-        name: "qwen4_plane_head_pack_nax_fp4",
-        inputNames: ["w", "scales", "biases"],
+        name: "qwen4_plane_head_pack_nax_fp4_l2opt_cs",
+        inputNames: ["w", "scales", "biases", "col_s"],
         outputNames: ["w_out", "row_scale", "bounds"],
         source: packNAXFP4Source,
         header: headerV3 + "\n" + fp4QuantHelper + "\n",
         ensureRowContiguous: true)
 
     private static let termsPair8NAXKernel = MLXFast.metalKernel(
-        name: "qwen4_plane_head_terms_pair8_nax",
-        inputNames: ["a", "b"],
+        name: "qwen4_plane_head_terms_pair8_nax_cs",
+        inputNames: ["a", "b", "col_s"],
         outputNames: ["terms", "scan_x", "meta"],
         source: termsPair8NAXSource,
         header: headerV3,
@@ -2093,19 +2130,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const uint lane = thread_position_in_threadgroup.x;
         const uint block = thread_position_in_threadgroup.y;
         const uint row = threadgroup_position_in_grid.z;
-        threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1];
+        threadgroup float tg_m[8], tg_wc[8], tg_cc[8], tg_sc[1], tg_best[1];
         const device ushort* src = (const device ushort*)w + row * 768u + block * 96u + lane * 3u;
         const ulong bits = ulong(src[0]) | (ulong(src[1]) << 16) | (ulong(src[2]) << 32);
         const uint g = block * 4u + (lane >> 3u);
         const uint idx = row * 32u + g;
         const float s_raw = float(scales[idx]);
         const float b_raw = float(biases[idx]);
-        float wx[8];
+        const device float* csrc = col_s + block * 256u + lane * 8u;
+        float wx[8], cs[8], ux[8];
         float lmax = 0.0f;
         for (uint i = 0; i < 8; ++i) {
           const uint q = uint(bits >> (6 * i)) & 63u;
           wx[i] = float(q) * s_raw + b_raw;
-          lmax = metal::max(lmax, metal::abs(wx[i]));
+          cs[i] = csrc[i];
+          ux[i] = wx[i] / cs[i];
+          lmax = metal::max(lmax, metal::abs(ux[i]));
         }
         lmax = simd_max(lmax);
         if (lane == 0u) tg_m[block] = lmax;
@@ -2113,18 +2153,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         if (lane == 0u && block == 0u) {
           float am = tg_m[0];
           for (uint k = 1; k < 8; ++k) am = metal::max(am, tg_m[k]);
-          tg_sc[0] = (am * 0.72f) / 6.0f + 1.0e-12f;
+          tg_m[0] = am;
+          tg_sc[0] = am / 6.0f + 1.0e-12f;
+          tg_best[0] = -1.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float alpha = tg_sc[0];
-        for (int pass = 0; pass < 2; ++pass) {
+        const float am = tg_m[0];
+        for (int pass = 0; pass < 11; ++pass) {
+          const float mult = (pass == 8) ? 1.00f : (0.38f + 0.0725f * float(pass));
+          const float inv_a = 1.0f / ((pass < 9) ? ((am * mult) / 6.0f + 1.0e-12f) : tg_sc[0]);
           float wc = 0.0f, cc = 0.0f;
-          const float inv_a = 1.0f / alpha;
           for (uint i = 0; i < 8; ++i) {
             float qv;
-            fp4_quant_code(wx[i] * inv_a, qv);
-            wc += wx[i] * qv;
-            cc += qv * qv;
+            fp4_quant_code(ux[i] * inv_a, qv);
+            const float cq = cs[i] * qv;
+            wc += wx[i] * cq;
+            cc += cq * cq;
           }
           wc = simd_sum(wc);
           cc = simd_sum(cc);
@@ -2133,11 +2177,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           if (lane == 0u && block == 0u) {
             float swc = 0.0f, scc = 0.0f;
             for (uint k = 0; k < 8; ++k) { swc += tg_wc[k]; scc += tg_cc[k]; }
-            tg_sc[0] = (scc > 0.0f) ? (swc / scc) : 1.0e-12f;
+            if (scc > 0.0f && swc > 0.0f) {
+              const float a_opt = swc / scc;
+              const float score = swc * a_opt;
+              if (score > tg_best[0]) { tg_best[0] = score; tg_sc[0] = a_opt; }
+            }
           }
           threadgroup_barrier(mem_flags::mem_threadgroup);
-          alpha = tg_sc[0];
         }
+        const float alpha = tg_sc[0];
         const bool alpha_ok = isfinite(alpha) && alpha > 0.0f;
         const float inv_a = alpha_ok ? (1.0f / alpha) : 0.0f;
         float rest = alpha_ok ? 0.0f : INFINITY;
@@ -2145,9 +2193,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         uint packed = 0u;
         for (uint i = 0; i < 8; ++i) {
           float qv;
-          const uint c = fp4_quant_code(wx[i] * inv_a, qv);
+          const uint c = fp4_quant_code(ux[i] * inv_a, qv);
           packed |= c << (4u * i);
-          const float w_ap = qv * alpha;
+          const float w_ap = (qv * alpha) * cs[i];
           const float d = metal::abs(wx[i] - w_ap);
           rest += d * d;
           hi_sq += w_ap * w_ap;
@@ -2202,8 +2250,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv = tg_inv[0];
         device half4* hx = (device half4*)(scan_x + (t * 8u + block) * 256u);
-        hx[2u * lane] = half4(va * inv);
-        hx[2u * lane + 1u] = half4(vb * inv);
+        const device float4* cs4 = (const device float4*)(col_s + block * 256u + lane * 8u);
+        hx[2u * lane] = half4((va * inv) * cs4[0]);
+        hx[2u * lane + 1u] = half4((vb * inv) * cs4[1]);
         """
 
     private static let scanPair8NAXFP4Source = """
@@ -2242,10 +2291,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
               const float norm_t = mt[8u];
               uint kr = 0u, sr = 0u;
               if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
-                const device half* bd = bounds + (row0 + n) * 8u;
+                const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
+                const device float4* mt4 = (const device float4*)mt;
+                const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]);
+                const float4 m0 = mt4[0], m1 = mt4[1];
                 float err = 0x1p-19f;
-                _Pragma("clang loop unroll(full)")
-                for (uint bb = 0; bb < 8; ++bb) err += float(bd[bb]) * mt[bb];
+                err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
+                err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
                 kr = plane_key(bfloat((val_hat + err) * norm_t));
                 sr = plane_key(bfloat(val_hat * norm_t));
               } else {
