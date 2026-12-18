@@ -84,26 +84,33 @@ enum Qwen4ExpPLEGroupedGather {
         let groupSize: Int
         let n: Int
         let headEmbedDim: Int
+        let tgY: Int
     }
 
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
         [:]
+    static let smallTGMode = Qwen4ExpHCWindow.envMode("DARKBLOOM_QWEN4_PLE_GATHER_TG")
+    static let smallTGEnabled = Qwen4ExpHCWindow.isOn(smallTGMode)
+    nonisolated(unsafe) private static var chosenSmallTGY = 16
+    static func setSmallTGY(_ y: Int) { launchLock.withLock { chosenSmallTGY = y } }
 
     static func preparedLaunch(
         groups: Int, scalesDType: DType, words: Int, groupsCount: Int, groupSize: Int,
         n: Int, headEmbedDim: Int
     ) -> MLXFast.MLXFastKernel.Launch {
+        let tgX = min(words, 64)
+        let activeY = launchLock.withLock { chosenSmallTGY }
+        let tgY = (n <= 256 && words == 16) ? max(1, min(n, activeY)) : max(1, min(n, 256 / tgX))
         let key = LaunchKey(
             groups: groups, scalesDType: scalesDType, words: words,
-            groupsCount: groupsCount, groupSize: groupSize, n: n, headEmbedDim: headEmbedDim)
+            groupsCount: groupsCount, groupSize: groupSize, n: n, headEmbedDim: headEmbedDim,
+            tgY: tgY)
         if let cached = launchLock.withLock({ launchCache[key] }) {
             return cached
         }
         // Acquire kernel strictly OUTSIDE launchLock to prevent lock nesting.
         let kernel = scaledKernel(groups: groups)
-        let tgX = min(words, 64)
-        let tgY = max(1, min(n, 256 / tgX))
         let built = kernel.prepare(
             template: [
                 ("T", scalesDType), ("WORDS", words),

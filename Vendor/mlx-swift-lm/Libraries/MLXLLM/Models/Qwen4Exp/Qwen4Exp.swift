@@ -2292,14 +2292,14 @@ final class Qwen4ExpAttention: Module {
 
     /// The input projections of two four-row windows in one eight-row launch
     /// (`Qwen4ExpLocalTileFold`, checked at load), split by window plus joined.
-    func pairedProjections(_ first: MLXArray, _ second: MLXArray)
+    func pairedProjections(_ first: MLXArray, _ second: MLXArray, sums: MLXArray? = nil)
         -> (left: [MLXArray], right: [MLXArray], joined: [MLXArray])?
     {
         guard tileProjectionFold, first.shape == [1, 4, 2048], second.shape == first.shape,
             let key = indexer.denseKeyOnlyLinear(),
             let folded = Qwen4ExpLocalTileFold.project(
                 concatenated([first, second], axis: 1), [qProj, kProj, vProj, key], tile: true,
-                pair: (first, second)),
+                pair: (first, second), sums: sums),
             folded.count == 4
         else { return nil }
         let left: [MLXArray] = folded.map { $0[0..., 0 ..< 4, 0...] }
@@ -2997,13 +2997,13 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // Where checked at load, A's and B's norm and window projection run
         // in one launch each (`Qwen4ExpHCWindow.Pair`).
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        let ((left, right), inSums) = Qwen4ExpHCWindow.pairingWithSums(hyper: bh, branch: bb, inject: bi) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let projected = selfAttn.pairedProjections(left.1, right.1) else { return nil }
+        guard let projected = selfAttn.pairedProjections(left.1, right.1, sums: inSums) else { return nil }
         return (
             PreparedInput(mixer: left, projection: nil),
             PreparedInput(mixer: right, projection: nil),
@@ -3024,13 +3024,13 @@ final class Qwen4ExpDecoderLayer: Module {
         else { return nil }
         // The normal callback only warms the subsequent projection. Both
         // windows here consume the same bank in one launch instead.
-        let (left, right) = Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+        let ((left, right), inSums) = Qwen4ExpHCWindow.pairingWithSums(hyper: bh, branch: bb, inject: bi) {
             (
                 attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
                 attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
             )
         }
-        guard let pair = gdn.pairedInputs(left.1, right.1) else { return nil }
+        guard let pair = gdn.pairedInputs(left.1, right.1, sums: inSums) else { return nil }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
             PreparedInput(mixer: right, projection: pair.1)
@@ -4636,19 +4636,16 @@ final class Qwen4ExpTextModelInner: Module {
                 if Qwen4ExpCopyPrefix.pairLeadShare, layer.isLinear, layer.hasPLE,
                     let ple = layer.ple, Qwen4ExpVerifyTile8.window?.pairedInput != nil
                 {
-                    let hiddenA = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(a)), inputIds: firstIds,
-                        recurrentState: [firstState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    guard
-                        secondState.seedFromDetached(
-                            Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState)
-                    else { return false }
-                    let hiddenB = ple.cbv2Forward(
-                        Qwen4ExpActivation.keep(layer.materialize(b)), inputIds: secondIds,
-                        recurrentState: [secondState], captureRecurrentWindow: true,
-                        tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
-                    pleHidden = (hiddenA, hiddenB)
+                    let mA = Qwen4ExpActivation.keep(layer.materialize(a)), mB = Qwen4ExpActivation.keep(layer.materialize(b))
+                    switch ple.cbv2ForwardPair8(mA, mB, firstIds, secondIds, firstState, secondState) {
+                    case .ok(let hA, let hB): pleHidden = (hA, hB)
+                    case .seedFailed: return false
+                    case .unavailable:
+                        let hA = ple.cbv2Forward(mA, inputIds: firstIds, recurrentState: [firstState], captureRecurrentWindow: true, tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                        guard secondState.seedFromDetached(Qwen4ExpNGramGeometry.recurrentLayerIndex(i), from: firstState) else { return false }
+                        let hB = ple.cbv2Forward(mB, inputIds: secondIds, recurrentState: [secondState], captureRecurrentWindow: true, tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
+                        pleHidden = (hA, hB)
+                    }
                 }
                 let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
                 func seed() -> Bool {
@@ -5625,11 +5622,13 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCFoldRPT8SelfChecks()
         prepareHCSelfChecks()
         Qwen4ExpCopyPrefix.warmPairFill()
-        hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection))
+        let allHCMixers = model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+        hcWindow.prepare(model.layers.prefix(3).map(\.mlpHyperConnection), coldMixers: allHCMixers)
         Qwen4ExpHCFused.preCheckPairedUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckPairUpmix8(
-            model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+            model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] },
+            coldMixers: model.layers.map(\.attnHyperConnection))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)

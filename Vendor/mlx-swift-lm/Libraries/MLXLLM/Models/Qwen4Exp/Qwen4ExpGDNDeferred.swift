@@ -1076,7 +1076,7 @@ extension Qwen35GatedDeltaNet {
     typealias PairedProjection = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
 
     /// Each window's input projection, and both as the one array they share.
-    func pairedInputs(_ first: MLXArray, _ second: MLXArray)
+    func pairedInputs(_ first: MLXArray, _ second: MLXArray, sums: MLXArray? = nil)
         -> (PairedProjection, PairedProjection, both: PairedProjection)?
     {
         guard qwen4Tile, hasFusedInputProjection, convDim == 8192,
@@ -1090,7 +1090,7 @@ extension Qwen35GatedDeltaNet {
         let joined = concatenated([first, second], axis: 1)
         let ticket = Qwen4ExpVerifyTile8.PairTicket(
             joined, launch, split: Qwen4ExpVerifyTile8.window?.pairedInputSplit,
-            parts: (first, second))
+            parts: (first, second), precomputedSums: sums)
         let p = Qwen4ExpVerifyTile8.$pair.withValue(ticket) {
             projectInputs(joined, B: 1, S: 8)
         }

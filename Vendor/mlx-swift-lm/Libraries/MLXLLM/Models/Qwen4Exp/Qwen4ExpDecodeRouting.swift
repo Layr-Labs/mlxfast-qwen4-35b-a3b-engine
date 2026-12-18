@@ -319,6 +319,8 @@ enum Qwen4ExpRouterGEMV {
             inputs < 16 * outputs
         else { return nil }
         let rows = x.dim(1)
+        if rows <= 4, outputs == 256, inputs == 2048, x.dtype == .bfloat16,
+            let y = applyBF12(weight, x, x, rows: rows, uOverride: nil) { return y }
         let useMT =
             rows <= multiTokenMaxRows
             && isMultiTokenEnabled(dtype: x.dtype, inputs: inputs, outputs: outputs)
@@ -478,8 +480,13 @@ enum Qwen4ExpRouterGEMV {
     static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
         -> (MLXArray, MLXArray)?
     {
-        guard isEnabled, let pairKernel,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+        applyPairWith(linear, first, second, bf12U: multiTokenLock.withLock { bf12U[8] })
+    }
+
+    private static func applyPairWith(
+        _ linear: Linear, _ first: MLXArray, _ second: MLXArray, bf12U: Int?
+    ) -> (MLXArray, MLXArray)? {
+        guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, Device.defaultDevice().deviceType == .gpu
         else { return nil }
         let weight = linear.weight
@@ -487,6 +494,10 @@ enum Qwen4ExpRouterGEMV {
             first.dtype == .bfloat16, second.dtype == .bfloat16,
             first.shape == [1, 4, 2048], second.shape == first.shape
         else { return nil }
+        if let u = bf12U, let y = applyBF12(weight, first, second, rows: 8, uOverride: u), y.shape == [1, 8, 256] {
+            return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
+        }
+        guard let pairKernel else { return nil }
         let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
             if let pairLaunch { return pairLaunch }
             let built = pairKernel.prepare(
@@ -539,4 +550,133 @@ enum Qwen4ExpRouterGEMV {
             }
             """,
         ensureRowContiguous: true)
+
+    // MARK: - BF12 Router (-25% DRAM)
+    private typealias OID = ObjectIdentifier
+    static let bf12Mode = Qwen4ExpExpertTail.envMode("DARKBLOOM_QWEN4_ROUTER_BF12")
+    nonisolated(unsafe) private static var bf12B = [OID: (w: MLXArray, w12: MLXArray, lut: MLXArray)]()
+    nonisolated(unsafe) private static var bf12U = [Int: Int](), bf12L = [Int: MLXFast.MLXFastKernel.Launch]()
+    static var isBF12PairActive: Bool { multiTokenLock.withLock { bf12U[8] != nil } }
+    static func setBF12PairUnroll(_ u: Int?) { multiTokenLock.withLock { bf12U[8] = u; if bf12U.isEmpty { bf12B.removeAll() } } }
+    private static let bf12Hdr = """
+using namespace metal;
+inline bfloat bf12_b(uchar c, uint e) { return as_type<bfloat>(ushort(((uint(c) & 0x80u) << 8u) | e | (uint(c) & 0x7Fu))); }
+inline bfloat4 bf12_dec(uint smw, uint e4, uint lut, const device bfloat* o) {
+  const uchar4 s = as_type<uchar4>(smw);
+  const uint e0 = simd_shuffle(lut, ushort(e4 & 15u)), e1 = simd_shuffle(lut, ushort((e4 >> 4u) & 15u));
+  const uint e2 = simd_shuffle(lut, ushort((e4 >> 8u) & 15u)), e3 = simd_shuffle(lut, ushort(e4 >> 12u)), m = e4 & (e4 >> 1u);
+  bfloat4 w(bf12_b(s[0], e0), bf12_b(s[1], e1), bf12_b(s[2], e2), bf12_b(s[3], e3));
+  if (((m & (m >> 2u)) & 0x1111u) != 0u) w = *(const device bfloat4*)o;
+  return w;
+}
+
+"""
+    private static let packBF12K = MLXFast.metalKernel(name: "qwen4_pack_router_bf12", inputNames: ["w", "lut"], outputNames: ["w12", "bad"], source: """
+const uint l = thread_position_in_grid.x, n = thread_position_in_grid.y, b = thread_position_in_grid.z, ml = l < 16u ? lut[l] : 0xFFFFu;
+const device bfloat* o = w + (size_t(n) * 16u + b) * 128u + l * 4u; const ushort4 wv = *(const device ushort4*)o; uint sm = 0u, e4 = 0u;
+_Pragma("clang loop unroll(full)")
+for (uint j = 0u; j < 4u; ++j) {
+  const uint u = uint(wv[j]), eb = u & 0x7F80u; uint nb = 15u;
+  for (ushort s = 0u; s < 15u; ++s) { const uint lv = simd_shuffle(ml, s); if (nb == 15u && lv == eb) nb = uint(s); }
+  sm |= (((u >> 8u) & 0x80u) | (u & 0x7Fu)) << (8u * j); e4 |= nb << (4u * j);
+}
+const uint hi = simd_shuffle_down(e4, ushort(1)); device uint* d = w12 + (size_t(n) * 16u + b) * 48u;
+d[l] = sm; if ((l & 1u) == 0u) d[32u + (l >> 1)] = e4 | (hi << 16u);
+simdgroup_barrier(mem_flags::mem_device);
+const ushort4 g = as_type<ushort4>(bf12_dec(d[l], uint(((const device ushort*)(d + 32u))[l]), ml, o));
+const uint s = simd_sum(uint(any(g != wv))); if (l == 0u) bad[n * 16u + b] = s;
+""", header: bf12Hdr, ensureRowContiguous: true)
+    private static let bf12K = MLXFast.metalKernel(name: "qwen4_router_bf12", inputNames: ["x", "x2", "w", "w12", "lut"], outputNames: ["y"], source: """
+const uint l = thread_index_in_simdgroup, n = threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup;
+if (n >= 256u) return;
+const uint ml = l < 16u ? lut[l] : 0u; const device uint* blk = w12 + size_t(n) * 768u;
+const device bfloat* mat = w + size_t(n) * 2048u; float res[R] = {}; int bn = int(l) * 4;
+#pragma clang loop unroll(disable)
+for (int i = 0; i < 16 / U; ++i) {
+  _Pragma("clang loop unroll(full)")
+  for (int u = 0; u < U; ++u) {
+    const bfloat4 wv = bf12_dec(blk[l], uint(((const device ushort*)(blk + 32u))[l]), ml, mat + bn);
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < R; ++r) {
+      const bfloat4 xv = *(const device bfloat4*)((r < 4 ? x : x2) + size_t(r & 3) * 2048u + bn);
+      _Pragma("clang loop unroll(full)")
+      for (int j = 0; j < 4; ++j) res[r] += wv[j] * float(xv[j]);
+    }
+    blk += 48u; bn += 128;
+  }
+}
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < R; ++r) { float a = res[r]; for (ushort sn = 16; sn >= 1; sn >>= 1) a += simd_shuffle_down(a, sn); if (l == 0u) y[size_t(r) * 256u + n] = bfloat(a); }
+""", header: bf12Hdr, ensureRowContiguous: true)
+
+    private static func applyBF12(_ w: MLXArray, _ a: MLXArray, _ b: MLXArray, rows: Int, uOverride: Int?) -> MLXArray? {
+        let hit: (MLXArray, MLXArray, MLXFast.MLXFastKernel.Launch)? = multiTokenLock.withLock {
+            guard let bk = bf12B[OID(w)], bk.w === w, let u = uOverride ?? bf12U[rows], u == 1 || u == 2 else { return nil }
+            let k = rows * 4 + u; if let l = bf12L[k] { return (bk.w12, bk.lut, l) }
+            let l = bf12K.prepare(template: [("R", rows), ("U", u)], grid: (32, 256, 1), threadGroup: (32, 2, 1), outputShapes: [[1, rows, 256]], outputDTypes: [.bfloat16])
+            bf12L[k] = l; return (bk.w12, bk.lut, l)
+        }
+        return hit.flatMap { $0.2([a, b, w, $0.0, $0.1]).first }
+    }
+
+    static func prepareBF12(_ layers: [Qwen4ExpDecoderLayer]) {
+        multiTokenLock.withLock { bf12B.removeAll(); bf12U.removeAll() }
+        guard bf12Mode.enabled, isEnabled, Device.defaultDevice().deviceType == .gpu, layers.count >= 3 else { return }
+        let t0 = DispatchTime.now().uptimeNanoseconds, ws = [1, 2, 3, 4, 8]
+        func log(_ s: String) { FileHandle.standardError.write(Data("[qwen4-router-bf12] \(s)\n".utf8)) }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        var pk = [OID: (w: MLXArray, w12: MLXArray, lut: MLXArray)](), gs = [Linear]()
+        for l in layers {
+            let g = l.mlp.gate, w = g.weight
+            guard OID(type(of: g)) == OID(Linear.self), g.bias == nil, w.dtype == .bfloat16, w.shape == [256, 2048] else { log("pack failed"); return }
+            let sp = w.view(dtype: .uint16).reshaped(-1)[.stride(by: 17)]; guard (try? checkedEval(sp)) != nil else { return }
+            var cnt = [Int](repeating: 0, count: 256), lh = [UInt32](repeating: 0xFFFF, count: 16); lh[15] = 0
+            for v in sp.asArray(UInt16.self) { cnt[Int((v >> 7) & 255)] += 1 }
+            for i in 0 ..< 15 { var be = -1, bc = 0; for e in 0 ..< 256 where cnt[e] > bc { be = e; bc = cnt[e] }; if be < 0 { break }; lh[i] = UInt32(be << 7); cnt[be] = 0 }
+            let lut = MLXArray(lh), out = packBF12K([w, lut], grid: (32, 256, 16), threadGroup: (32, 4, 1), outputShapes: [[256, 16, 48], [4096]], outputDTypes: [.uint32, .uint32])
+            guard out.count == 2 else { return }
+            let bs = out[1].sum(); guard (try? checkedEval([out[0], bs])) != nil, bs.item(Int.self) == 0 else { return }
+            pk[OID(w)] = (w, out[0], lut); gs.append(g)
+        }
+        multiTokenLock.withLock { bf12B = pk }
+        let pr = [gs[0], gs[gs.count / 2], gs[gs.count - 1]], nG = gs.count, per = min(16, nG)
+        func mk(_ r: Int, _ k: UInt64, _ f: Float = 1) -> (MLXArray, MLXArray) {
+            let x = (MLXRandom.normal([1, r, 2048], key: MLXRandom.key(k)) * f).asType(.bfloat16)
+            return r == 8 ? (contiguous(x[0..., 0 ..< 4, 0...]), contiguous(x[0..., 4 ..< 8, 0...])) : (x, x)
+        }
+        func run(_ g: Linear, _ a: MLXArray, _ b: MLXArray, _ r: Int, _ u: Int?) -> [MLXArray]? {
+            r == 8 ? applyPairWith(g, a, b, bf12U: u).map { [$0.0, $0.1] } : (u.flatMap { applyBF12(g.weight, a, a, rows: r, uOverride: $0) } ?? apply(g, a)).map { [$0] }
+        }
+        var ch = [Int: Int]()
+        for r in ws {
+            let sd = UInt64(0xBF12_0000 + r * 64); var ex = [Int]()
+            for u in [1, 2] {
+                var ok = true
+                for (i, g) in pr.enumerated() where ok { for (j, f) in [Float(1), 4, 0.05].enumerated() {
+                    let (a, b) = mk(r, sd + UInt64(i * 8 + j), f)
+                    guard let w = run(g, a, b, r, nil), let gt = run(g, a, b, r, u), (try? Qwen4ExpExpertFront.matches(w, gt)) == true else { ok = false; break }
+                } }
+                if ok { ex.append(u) }
+            }
+            guard !ex.isEmpty else { continue }
+            if let f = bf12Mode.force { ch[r] = f == "u2" ? (ex.contains(2) ? 2 : ex[0]) : ex[0]; continue }
+            let (a0, b0) = mk(r, sd + 0x1000); guard (try? checkedEval(r == 8 ? [a0, b0] : [a0])) != nil else { continue }
+            let oN = per * (r == 8 ? 2 : 1); var best: Int?
+            for u in ex {
+                let won = (try? withError { e -> Bool in
+                    let ok = try Qwen4ExpKernelChoice.preferAlternative("bf12 w\(r) u\(u)", outputs: oN, timeGraphConstruction: false, trials: 12, cutoff: 0.985) { alt, si in
+                        var o = [MLXArray](); o.reserveCapacity(oN)
+                        for s in 0 ..< per { guard let y = run(gs[(si * per + s) % nG], a0, b0, r, alt ? u : best) else { return [] }; o += y }
+                        return o
+                    }
+                    try e.check(); return ok
+                }) ?? false
+                if won { best = u }
+            }
+            if let best { ch[r] = best }
+        }
+        multiTokenLock.withLock { bf12U = ch; if ch.isEmpty { bf12B.removeAll() } }
+        var sp = [String](); for r in ws { sp.append("\(r == 8 ? "pair" : "w\(r)")=\(ch[r].map { "u\($0)" } ?? "off")") }
+        log("packed \(gs.count)/\(layers.count) \(sp.joined(separator: " ")) (\(Int(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)) ms)")
+    }
 }

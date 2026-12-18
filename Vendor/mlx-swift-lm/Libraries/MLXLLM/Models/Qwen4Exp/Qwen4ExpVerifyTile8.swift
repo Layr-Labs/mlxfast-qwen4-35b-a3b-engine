@@ -74,15 +74,18 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         /// The same launch reading the two windows where they are.
         let split: MLXFast.MLXFastKernel.Launch?
         let parts: (MLXArray, MLXArray)?
+        let precomputedSums: MLXArray?
         var used = false
         init(
             _ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch,
-            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil
+            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil,
+            precomputedSums: MLXArray? = nil
         ) {
             self.input = input
             self.launch = launch
             self.split = split
             self.parts = parts
+            self.precomputedSums = precomputedSums
         }
 
         func apply(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
@@ -91,9 +94,22 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             else { return nil }
             let outputs: [MLXArray]
             let sums = Qwen4ExpVerifyTile8.window?.inputSums.flatMap { $0.joined === launch ? $0 : nil }
+            let pre: MLXArray? =
+                (Qwen4ExpVerifyTile8.fusedInputSumsEnabled
+                    && precomputedSums?.shape == [2048]
+                    && precomputedSums?.dtype == .float32) ? precomputedSums : nil
             if let split, let parts {
-                outputs = sums?.split(parts.0, parts.1, w, scales, biases)
-                    ?? split([parts.0, parts.1, w, scales, biases])
+                if let sums, let pre,
+                    let fast = sums.split(
+                        parts.0, parts.1, precomputedSums: pre, w, scales, biases)
+                {
+                    outputs = fast
+                } else {
+                    outputs = sums?.split(parts.0, parts.1, w, scales, biases)
+                        ?? split([parts.0, parts.1, w, scales, biases])
+                }
+            } else if let sums, let pre {
+                outputs = sums.main([x, pre, w, scales, biases])
             } else {
                 outputs = sums.map { $0(x, w, scales, biases) } ?? launch([x, w, scales, biases])
             }
@@ -289,6 +305,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT=0` joins the two windows in one buffer
     /// (a copy and a barrier) before each shared projection.
     static let pairSplitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SPLIT")
+
+    /// `DARKBLOOM_QWEN4_FUSED_INPUT_SUMS=0` keeps the separate input lane-sums launch.
+    static let fusedInputSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FUSED_INPUT_SUMS")
 
     /// `DARKBLOOM_QWEN4_FUSED_OUTPUT_SUMS=0` keeps the separate lane-sums launch for `outProj`.
     static let fusedOutputSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FUSED_OUTPUT_SUMS")
@@ -1055,6 +1074,15 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             guard s.count == 1 else { return [] }
             return mainSplit([a, b, s[0], w, scales, biases])
         }
+
+        /// Split variant reusing producer-fused `[2048]` float32 lane sums.
+        func split(
+            _ a: MLXArray, _ b: MLXArray, precomputedSums: MLXArray,
+            _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
+        ) -> [MLXArray]? {
+            guard let mainSplit else { return nil }
+            return mainSplit([a, b, precomputedSums, w, scales, biases])
+        }
     }
 
     private static func laneSumsSource(token: String) -> String {
@@ -1090,6 +1118,14 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         outputNames: ["sums"],
         source: laneSumsSource(token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE"),
         ensureRowContiguous: true)
+
+    /// Reference 8-row K=2048 split lane-sums launch for load-time producer checks & races.
+    static func referenceInputLaneSumsLaunch() -> MLXFast.MLXFastKernel.Launch {
+        laneSumsSplitKernel.prepare(
+            template: [("T", DType.bfloat16), ("K_SIZE", 2048), ("TC", 8)],
+            grid: (2048, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[2048]], outputDTypes: [.float32])
+    }
 
     /// `base` with its running lane sum read from `sums`, or nil where that
     /// sum is not found exactly once.

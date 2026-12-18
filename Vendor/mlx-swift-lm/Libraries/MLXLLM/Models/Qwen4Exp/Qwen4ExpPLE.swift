@@ -1516,6 +1516,7 @@ final class Qwen4ExpPLELayer: Module {
     /// (`Qwen4ExpNGramIDKernel`, `qwen4_moe`).
     let ngramIDKernel: Bool
     private var chainsChecked = false
+    private var pair8Proj: P8P?
 
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpNGramEmbedding
     @ModuleInfo(key: "key_proj") var keyProj: Linear
@@ -2136,7 +2137,78 @@ final class Qwen4ExpPLELayer: Module {
             conv1d: conv1d, shortConvStateLen: shortConvStateLen,
             convDilation: convDilation, channels: hcCount * hiddenSize)
         Qwen4ExpVerifyFold8.preCheck([keyProj, valueProj], widths: [1, 2, 3, 4])
+        tuneGatherTG(); preparePair8()
     }
+enum Pair8Result { case unavailable, seedFailed, ok(MLXArray, MLXArray) }
+private typealias P8P = (MLXFast.MLXFastKernel.Launch, MLXArray, Qwen4ExpTileProjection, Qwen4ExpTileProjection)
+typealias SE = CBv2RecurrentStateEvaluation
+private func cat1(_ a: MLXArray, _ b: MLXArray) -> MLXArray { concatenated([a, b], axis: 1) }
+private func sl1(_ x: MLXArray, _ a: Int, _ b: Int) -> MLXArray { x[0..., a ..< b, 0...] }
+private func ssmAt(_ h: MLXArray, _ o: Int) -> MLXArray { h[0..., o ..< (o + tables.contextLen)].asType(.float32).reshaped([1, 1, 1, tables.contextLen]) }
+private func pleConv(_ h: MLXArray, _ g: MLXArray, _ n: MLXArray, _ c: MLXArray) -> (output: MLXArray, newConv: MLXArray)? { Qwen4ExpPLEConvKernel.applyForward(hidden: h, gated: g, normed: n, convState: c, conv1d: conv1d, shortConvStateLen: 9, convDilation: convDilation, addResidual: true) }
+func cbv2ForwardPair8(_ hA: MLXArray, _ hB: MLXArray, _ iA: MLXArray, _ iB: MLXArray, _ sA: SE, _ sB: SE) -> Pair8Result {
+guard let pr = pair8Proj, !pleEmbedding.mmap, Qwen4ExpDecodeProfile.dumpDirectory == nil, tables.contextLen > 0, shortConvStateLen == 9, Qwen4ExpGDNDeferred.active(positions: 4), hA.shape == [1, 4, hcCount * hiddenSize], hB.shape == hA.shape, hA.dtype == .bfloat16, iA.shape == [1, 4], iB.shape == [1, 4] else { return .unavailable }
+let idx = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex), stA = sA.inputState(modelLayerIndex: idx)
+let pv = contextFromSSM(stA?.ssm, fused: chainsChecked && Qwen4ExpPLEFusedChains.applies(hA, width: 4))
+let cs = stA?.conv ?? MLXArray.zeros([1, 9, hA.dim(-1)], dtype: .bfloat16)
+guard let c = runP8([hA, hB, iA, iB, pv, cs], pr) else { return .unavailable }
+let rep = [cs, c[6], c[7]], inB = rep.reduce(0) { $0 + $1.nbytes }
+func stage(_ ev: SE, _ off: Int, _ fc: MLXArray, _ fh: MLXArray) {
+let fin = [fc, fh], fb = fc.nbytes + fh.nbytes
+do {
+try ev.stagePrefixReplay(modelLayerIndex: idx, positions: 4, finalConv: fc, finalSSM: fh, materializedByteCount: fb + inB, evaluationRoots: fin + rep, strictReplayRetainedByteCount: inB, strictReplayRetainedRoots: rep, fullAcceptanceRetainedByteCount: fb, fullAcceptanceRetainedRoots: fin) { k in
+let t = off + k; return CBv2RecurrentLayerState(conv: t >= 9 ? self.sl1(c[6], t - 9, t) : self.cat1(self.sl1(cs, t, 9), self.sl1(c[6], 0, t)), ssm: self.ssmAt(c[7], t))
+}
+} catch { preconditionFailure("PLE p8: \(error)") }
+}
+stage(sA, 0, c[2], c[3]); guard sB.seedFromDetached(idx, from: sA) else { return .seedFailed }
+stage(sB, 4, c[4], c[5]); return .ok(c[0], c[1])
+}
+private func runP8(_ s: [MLXArray], _ pr: P8P) -> [MLXArray]? {
+let x8 = cat1(s[0], s[1]), h8 = cat1(s[4], cat1(s[2], s[3]).asType(.int64))
+let kv = pr.0([embedGPU(hidden: x8, history: h8, inputWidth: 8, decode: true), pr.2.weight, pr.2.scales, pr.2.biases, pr.3.weight, pr.3.scales, pr.3.biases, pr.1])
+guard kv.count == 2, let mx = Qwen4ExpPLEMixKernel.apply(hidden: x8, rawKeys: kv[0], values: kv[1], normKey: normKey, normQuery: normQuery, normConv: normConv, hcCount: hcCount, hiddenSize: hiddenSize), let f8 = pleConv(x8, mx.gated, mx.normed, s[5]) else { return nil }
+return [sl1(f8.output, 0, 4), sl1(f8.output, 4, 8), cat1(sl1(s[5], 4, 9), sl1(mx.normed, 0, 4)), ssmAt(h8, 4), f8.newConv, ssmAt(h8, 8), mx.normed, h8]
+}
+private func tuneGatherTG() {
+typealias GG = Qwen4ExpPLEGroupedGather; typealias HC = Qwen4ExpHCWindow
+guard !pleEmbedding.mmap, GG.smallTGEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+let fc = ["force", "always", "2"].contains(GG.smallTGMode), mx = UInt64(max(tables.paddedVocabSize, 1)), m = 8 * tables.ngramHeads; var ps = [MLXArray]()
+for s in 0 ..< (fc ? 2 : 64) { var a = [Int64](), v = UInt64(0x504C_4700 + s * 37); for _ in 0 ..< m { v = Qwen4ExpNGramGeometry.splitmix64(v); a.append(Int64(v % mx)) }; ps.append(MLXArray(a, [1, 8, tables.ngramHeads])) }
+func g(_ x: MLXArray, _ y: Int) -> MLXArray { GG.setSmallTGY(y); return pleEmbedding.gather(x, decode: true) }
+eval(ps); guard HC.bitsEqual([g(ps[0], 16)], [g(ps[0], 2)]) else { GG.setSmallTGY(16); HC.logLine("[qwen4-ple-gather-tg] MISMATCH\n"); return }
+let tk = fc || HC.preferCold("ple_gather tgY=2 vs 16", count: ps.count) { [g(ps[$1], $0 ? 2 : 16)] }
+GG.setSmallTGY(tk ? 2 : 16); HC.logLine("[qwen4-ple-gather-tg] tgY=\(tk ? 2 : 16)\n")
+}
+private static let p8Mode = Qwen4ExpHCWindow.envMode("DARKBLOOM_QWEN4_PLE_PAIR8")
+private static let p8Kernel = MLXFast.metalKernel(name: "qwen4_ple_pair8_proj", inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "meta"], outputNames: ["y0", "y1"], source: "const uint z=threadgroup_position_in_grid.z,sg=simdgroup_index_in_threadgroup,ln=thread_index_in_simdgroup,t1=meta[2];if(z<t1)ple_p8_bank<T>(x,w0,s0,b0,y0,meta[0],z,sg,ln);else ple_p8_bank<T>(x,w1,s1,b1,y1,meta[1],z-t1,sg,ln);", header: Qwen4ExpLaneSums.header + "\nusing namespace metal;\ntemplate<typename T> inline void ple_p8_bank(const device T* x,const device uint* w,const device T* sc,const device T* bi,device T* y,uint nz,uint tl,uint sg,uint ln){\nconst uint st=(tl*2u+sg)*2u,bs=min(st,nz-2u);uint fc[2];for(int r=0;r<2;++r){const uint gi=(bs+uint(r))*32u+ln;fc[r]=as_type<uint>(ushort2(as_type<ushort>(sc[gi]),as_type<ushort>(bi[gi])));}float res[8][2]={};\nfor(uint k=0u;k<8u;++k){\nconst uint col=k*256u+ln*8u;const ushort ow=ushort(k*4u+(ln>>3));uint2 pw[2];half4 by[2][2];float s[2],b[2];\nfor(int r=0;r<2;++r)pw[r]=uint2(*(const device packed_uint2*)(w+(bs+uint(r))*512u+(col>>2)));\nfor(int r=0;r<2;++r){by[r][0]=half4(as_type<uchar4>(pw[r].x));by[r][1]=half4(as_type<uchar4>(pw[r].y));const ushort2 sb=as_type<ushort2>(simd_shuffle(fc[r],ow));s[r]=float(as_type<T>(sb.x));b[r]=float(as_type<T>(sb.y));}\n#pragma clang loop unroll(disable)\nfor(int t=0;t<8;++t){const device packed_ushort4* a=(const device packed_ushort4*)(x+ulong(t)*2048ul+col);float sum=0.f,d0=0.f,d1=0.f;for(int h=0;h<2;++h){const float4 v=float4(as_type<vec<T,4>>(ushort4(a[h])));for(int j=0;j<4;++j){sum+=v[j];d0+=v[j]*float(by[0][h][j]);d1+=v[j]*float(by[1][h][j]);}}res[t][0]+=s[0]*d0+sum*b[0];res[t][1]+=s[1]*d1+sum*b[1];}\n}\nfloat fl[16];for(int i=0;i<16;++i)fl[i]=res[i>>1][i&1];const float v=qwen4_lane_sum<16>(fl,ln);if(ln<16u){const uint t=ln>>1,r=ln&1u;if(bs+r>=st)y[ulong(t)*ulong(nz)+ulong(bs+r)]=T(v);}\n}\n", ensureRowContiguous: true)
+private func preparePair8() {
+typealias HC = Qwen4ExpHCWindow; pair8Proj = nil
+guard HC.isOn(Self.p8Mode), !pleEmbedding.mmap, Device.defaultDevice().deviceType == .gpu, shortConvStateLen == 9, tables.contextLen > 0, tables.embedDim == 2048, let p0 = Qwen4ExpMoEDecodeFolds.qmvPacking(keyProj, rows: 1), let p1 = Qwen4ExpMoEDecodeFolds.qmvPacking(valueProj, rows: 1), [p0, p1].allSatisfy({ $0.bits == 8 && $0.groupSize == 64 && $0.weight.dim(1) == 512 && $0.scales.dtype == .bfloat16 }) else { return }
+let n0 = p0.weight.dim(0), n1 = p1.weight.dim(0), ch = hcCount * hiddenSize, ctx = tables.contextLen, t0 = (n0 + 3) / 4, t1 = (n1 + 3) / 4, meta = MLXArray([UInt32(n0), UInt32(n1), UInt32(t0)]); eval(meta)
+let pr: P8P = (Self.p8Kernel.prepare(template: [("T", DType.bfloat16)], grid: (32, 2, t0 + t1), threadGroup: (32, 2, 1), outputShapes: [[1, 8, n0], [1, 8, n1]], outputDTypes: [.bfloat16, .bfloat16]), meta, p0, p1)
+func s4(_ h: MLXArray, _ ids: MLXArray, _ pv: MLXArray, _ cs: MLXArray) -> [MLXArray]? {
+let hs = cat1(pv, ids.asType(.int64)), (g, nm) = mix(hidden: h, embeddings: embedGPU(hidden: h, history: hs, inputWidth: 4, decode: true), mask: nil, fused: chainsChecked)
+guard let f = pleConv(h, g, nm, cs) else { return nil }; return [f.output, f.newConv, ssmAt(hs, 4), nm]
+}
+func seq(_ s: [MLXArray]) -> [MLXArray]? { guard let a = s4(s[0], s[2], s[4], s[5]), let b = s4(s[1], s[3], contextFromSSM(a[2]), a[1]) else { return nil }; return [a[0], b[0], a[1], a[2], b[1], b[2], a[3], b[3]] }
+let eos = Int32(tables.eosTokenId); var sets = [[MLXArray]]()
+for k in 0 ..< 4 {
+let sc: Float = k == 1 ? 3 : 0.8, b = UInt64(0x504C_4538 + k * 8); var a = [Int32](), d = [Int32](), pv = [Int64]()
+for j in 0 ..< 4 { a.append(k == 1 && j == 1 ? eos : Int32(17 + k * 9 + j * 497)); d.append(k == 1 && j == 2 ? eos : Int32(77 + k * 11 + j * 709)) }
+for c in 0 ..< ctx { pv.append(k == 1 && c == 0 ? Int64(eos) : Int64(42 + k * 7 + c)) }
+let t = [HC.rnd([1, 4, ch], b, sc), HC.rnd([1, 4, ch], b + 1, sc), MLXArray(a, [1, 4]), MLXArray(d, [1, 4]), MLXArray(pv, [1, ctx]), HC.rnd([1, 9, ch], b + 2, sc)]
+eval(t); sets.append(t)
+}
+for k in 0 ..< 2 {
+let s = sets[k]
+guard let r = seq(s), let g = runP8(s, pr), HC.bitsEqual(Array(r[0...5]), Array(g[0...5])) else { HC.logLine("[qwen4-ple-pair8] MISMATCH\n"); return }
+for kp in 1 ... 3 { guard HC.bitsEqual([cat1(sl1(s[5], kp, 9), sl1(r[6], 0, kp)), cat1(sl1(r[2], kp, 9), sl1(r[7], 0, kp))], [cat1(sl1(s[5], kp, 9), sl1(g[6], 0, kp)), cat1(sl1(s[5], 4 + kp, 9), sl1(g[6], 0, 4 + kp))]) else { HC.logLine("[qwen4-ple-pair8] replay MISMATCH\n"); return } }
+}
+let fc = ["force", "always"].contains(Self.p8Mode)
+let tk = fc || HC.preferCold("ple_pair8 vs seq4+4", count: sets.count) { ($0 ? self.runP8(sets[$1], pr) : seq(sets[$1])).map { Array($0[0...1]) } ?? [] }
+if tk { pair8Proj = pr }; HC.logLine("[qwen4-ple-pair8] \(tk ? "enabled" : "kept seq4+4")\n")
+}
 
     /// Called after the engine drains, before the model container is dropped.
     /// Mutable request state belongs to the caller's cache, not this module.

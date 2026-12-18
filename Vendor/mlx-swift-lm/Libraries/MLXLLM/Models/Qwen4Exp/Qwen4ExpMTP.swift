@@ -90,6 +90,10 @@ final class Qwen4ExpMTPModule: Module {
     /// Verified at load (`preCheckFinalHCFusion`): fuses `mlp_residual` into
     /// `hyperConnectionMixer` via `cbv2ForwardDeferred` + `Qwen4ExpHCFused`.
     private var finalHCResidualFused = false
+    /// True when the MTP QSA input projections were re-quantized below 8-bit.
+    private(set) var usesAttnRequantized = false
+    /// True when `attn_hc`/`mlp_hc` down projections were re-quantized below 8-bit.
+    private(set) var usesHCDownRequantized = false
 
     private enum FinalHCFuseMode { case off, auto, force }
     private static let finalHCFuseMode: FinalHCFuseMode = {
@@ -99,6 +103,135 @@ final class Qwen4ExpMTPModule: Module {
         if raw == "force" { return .force }
         return .auto
     }()
+
+    /// Draft-only in-memory MTP body quantization (`DARKBLOOM_QWEN4_MTP_BODY_BITS`):
+    /// `6` (default: q/k/v/idx + o + fc + hc.down -> 6b g64, `-10.16 MB/step`),
+    /// `safe6`/`safe4` (keeps q/k/v/idx at 8b for `copyCache`/`LocalTileFold`,
+    /// converts o + fc + hc.down -> 6b/4b), `q6_q4` (q/k/v/idx + hc.down -> 6b,
+    /// o + fc -> 4b), `4` (all four groups -> 4b), `8`/`0`/`off` (baseline).
+    /// Always keeps `shared_expert` (8b g128), `final_hc` (8b), and `hc.up` (8b)
+    /// so every fused kernel (`ExpertFront/Tail`, `FinalHCFused`, `quadUpmix`,
+    /// `MTPFuseInputs`, `QSAProjectionFold`) stays active.
+    private struct BodyQuantSpec {
+        let name: String
+        let qkvBits: Int
+        let oBits: Int
+        let fcBits: Int
+        let hcDownBits: Int
+    }
+
+    private static let bodyQuantSpec: BodyQuantSpec = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_BODY_BITS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "6"
+        switch raw {
+        case "0", "8", "false", "no", "off", "none":
+            return BodyQuantSpec(name: "8", qkvBits: 8, oBits: 8, fcBits: 8, hcDownBits: 8)
+        case "safe6":
+            return BodyQuantSpec(name: "safe6", qkvBits: 8, oBits: 6, fcBits: 6, hcDownBits: 6)
+        case "safe4":
+            return BodyQuantSpec(name: "safe4", qkvBits: 8, oBits: 4, fcBits: 4, hcDownBits: 4)
+        case "q6_q4":
+            return BodyQuantSpec(name: "q6_q4", qkvBits: 6, oBits: 4, fcBits: 4, hcDownBits: 6)
+        case "4":
+            return BodyQuantSpec(name: "4", qkvBits: 4, oBits: 4, fcBits: 4, hcDownBits: 4)
+        default:
+            return BodyQuantSpec(name: "6", qkvBits: 6, oBits: 6, fcBits: 6, hcDownBits: 6)
+        }
+    }()
+
+    private static func requantizeLinear(_ linear: Linear, bits targetBits: Int) -> QuantizedLinear? {
+        guard targetBits == 6 || targetBits == 4,
+            let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.mode == .affine, q.bits > targetBits, q.bias == nil, q.globalScale == nil,
+            let biases = q.biases, q.weight.ndim == 2
+        else { return nil }
+        let width = q.weight.dim(1) * 32 / q.bits
+        let gs = 64
+        guard width > 0, width % gs == 0, (width * targetBits) % 32 == 0 else { return nil }
+        let dense = dequantized(
+            q.weight, scales: q.scales, biases: biases,
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        let rq = quantized(dense, groupSize: gs, bits: targetBits, mode: .affine)
+        guard let rb = rq.biases,
+            rq.scales.dtype == q.scales.dtype, rb.dtype == biases.dtype
+        else { return nil }
+        eval(rq.wq, rq.scales, rb)
+        return QuantizedLinear(
+            weight: rq.wq, bias: nil, scales: rq.scales, biases: rb,
+            groupSize: gs, bits: targetBits, mode: .affine)
+    }
+
+    func requantizeBody() {
+        guard Device.defaultDevice().deviceType == .gpu else { return }
+        let spec = Self.bodyQuantSpec
+        guard spec.qkvBits < 8 || spec.oBits < 8 || spec.fcBits < 8 || spec.hcDownBits < 8 else { return }
+        var updates: [(String, Module)] = []
+        var savedBytes = 0
+        var nextAttnRequantized = false
+        var nextHCDownRequantized = false
+        func byteSize(_ linear: Linear) -> Int {
+            guard let q = linear as? QuantizedLinear else { return 0 }
+            return q.weight.nbytes + q.scales.nbytes + (q.biases?.nbytes ?? 0)
+        }
+        if spec.fcBits < 8,
+            let qE = Self.requantizeLinear(fcEmbedding, bits: spec.fcBits),
+            let qH = Self.requantizeLinear(fcHidden, bits: spec.fcBits)
+        {
+            savedBytes += (byteSize(fcEmbedding) - byteSize(qE)) + (byteSize(fcHidden) - byteSize(qH))
+            updates.append(("fc_embedding", qE))
+            updates.append(("fc_hidden", qH))
+        }
+        for (layerIdx, layer) in layers.enumerated() {
+            let prefix = "layers.\(layerIdx)"
+            if let attn = layer.selfAttn {
+                if spec.qkvBits < 8,
+                    let qQ = Self.requantizeLinear(attn.qProj, bits: spec.qkvBits),
+                    let qK = Self.requantizeLinear(attn.kProj, bits: spec.qkvBits),
+                    let qV = Self.requantizeLinear(attn.vProj, bits: spec.qkvBits),
+                    let qIdx = Self.requantizeLinear(attn.indexer.indexQKProj, bits: spec.qkvBits)
+                {
+                    savedBytes += (byteSize(attn.qProj) - byteSize(qQ))
+                        + (byteSize(attn.kProj) - byteSize(qK))
+                        + (byteSize(attn.vProj) - byteSize(qV))
+                        + (byteSize(attn.indexer.indexQKProj) - byteSize(qIdx))
+                    updates.append(("\(prefix).self_attn.q_proj", qQ))
+                    updates.append(("\(prefix).self_attn.k_proj", qK))
+                    updates.append(("\(prefix).self_attn.v_proj", qV))
+                    updates.append(("\(prefix).self_attn.indexer.index_qk_proj", qIdx))
+                    nextAttnRequantized = true
+                }
+                if spec.oBits < 8, let qO = Self.requantizeLinear(attn.oProj, bits: spec.oBits) {
+                    savedBytes += byteSize(attn.oProj) - byteSize(qO)
+                    updates.append(("\(prefix).self_attn.o_proj", qO))
+                }
+            }
+            if spec.hcDownBits < 8 {
+                for (hcPath, mixer) in [
+                    ("\(prefix).attn_hyper_connection", layer.attnHyperConnection),
+                    ("\(prefix).mlp_hyper_connection", layer.mlpHyperConnection),
+                ] {
+                    if let qD = Self.requantizeLinear(mixer.inputMixWeightDown, bits: spec.hcDownBits) {
+                        savedBytes += byteSize(mixer.inputMixWeightDown) - byteSize(qD)
+                        updates.append(("\(hcPath).input_mix_weight_down", qD))
+                        nextHCDownRequantized = true
+                    }
+                }
+            }
+        }
+        guard !updates.isEmpty else { return }
+        do {
+            try update(modules: ModuleChildren.unflattened(updates), verify: [.noUnusedKeys])
+            usesAttnRequantized = nextAttnRequantized
+            usesHCDownRequantized = nextHCDownRequantized
+            let mb = String(format: "%.2f", Double(savedBytes) / 1_048_576.0)
+            FileHandle.standardError.write(Data(
+                "[qwen4-mtp-body-quant] mode=\(spec.name) converted=\(updates.count) (-\(mb) MB/step)\n".utf8))
+        } catch {
+            FileHandle.standardError.write(Data(
+                "[qwen4-mtp-body-quant] update(modules:) skipped: \(error)\n".utf8))
+        }
+    }
 
     @ModuleInfo(key: "pre_fc_norm_embedding") var preFcNormEmbedding: Qwen4ExpRMSNorm
     @ModuleInfo(key: "pre_fc_norm_hidden") var preFcNormHidden: Qwen4ExpRMSNorm
@@ -584,6 +717,15 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         try assistant.mtp.update(
             parameters: ModuleParameters.unflattened(indexed), verify: [.all])
         eval(assistant.mtp)
+        if Self.isMoETarget(modelType: target.configuration.modelType) {
+            assistant.mtp.requantizeBody()
+            if assistant.mtp.usesHCDownRequantized {
+                for layer in assistant.mtp.layers {
+                    _ = layer.attnHyperConnection.preCheckActOnce()
+                    _ = layer.mlpHyperConnection.preCheckActOnce()
+                }
+            }
+        }
         Qwen4ExpWideRMSNorm.preCheck(
             assistant.mtp.preFcNormHidden,
             dtype: Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens))
@@ -927,11 +1069,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// (`prefoldSkipsHeadOnCopy`); `mixed` then holds the head input so
         /// `consumePrefold` can score it if no copy comes.
         var draft: MLXArray?
-        let mixed: MLXArray?
-        let residual: MLXArray
+        var mixed: MLXArray?
+        var residual: MLXArray
         /// Only cache writes were submitted. The unchanged output graph is
         /// available until the next round chooses its actual proposal source.
         let cacheOnly: Bool
+        /// Retained `(hidden, tokens)` when `cacheOnly` ran query-free (skipping
+        /// re-quantized `q_proj` at width 3...4) so a copy break rebuilds cleanly.
+        var queryFreeInputs: (hidden: MLXArray, tokens: MLXArray)?
         /// Set by `finalizeRound`: rows kept (the committed drafts' and the
         /// carry's), and the committed pairs the ordinary state would queue.
         var keptRows: Int?
@@ -943,15 +1088,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
         init(
             baseOffset: Int, width: Int, draft: MLXArray?, mixed: MLXArray? = nil,
-            residual: MLXArray, cacheOnly: Bool = false
+            residual: MLXArray, cacheOnly: Bool = false,
+            queryFreeInputs: (hidden: MLXArray, tokens: MLXArray)? = nil
         ) {
-            precondition(draft != nil || mixed != nil, "Lightning MTP prefold holds no head input")
+            precondition(
+                draft != nil || mixed != nil || queryFreeInputs != nil,
+                "Lightning MTP prefold holds no head input")
             self.baseOffset = baseOffset
             self.width = width
             self.draft = draft
             self.mixed = mixed
             self.residual = residual
             self.cacheOnly = cacheOnly
+            self.queryFreeInputs = queryFreeInputs
         }
 
         var arrays: [MLXArray] {
@@ -981,6 +1130,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var roundTrustedHidden: [MLXArray] = []
         var roundTrustedTokens: [MLXArray] = []
         var roundRoots: [MLXArray] = []
+        var roundStep2RootStart: Int?
         /// Largest committed target token id seen on the host
         /// (`observeCommittedHostTokens`); -1 before any.
         var maximumHostToken = -1
@@ -1196,6 +1346,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundTrustedHidden.removeAll(keepingCapacity: true)
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
+            roundStep2RootStart = nil
             roundCopy.removeAll(keepingCapacity: true)
             roundCopyShort = false
             roundCopyTiny = false
@@ -2442,15 +2593,35 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// scored twice and the width gate sees its confidence. The host waits for
     /// the result (the cost of this source).
     private func consultedHead(_ state: RequestState) -> (token: Int, probability: Float)? {
-        guard let prefold = state.prefold, prefold.keptRows != nil else { return nil }
+        guard let prefold = state.prefold, let kept = prefold.keptRows else { return nil }
         if prefold.draft == nil {
+            var rebuiltCache = false
+            if prefold.mixed == nil, let qf = prefold.queryFreeInputs {
+                trim(state: state, to: prefold.baseOffset)
+                let h = kept == prefold.width ? qf.hidden : qf.hidden[0..., 0 ..< kept, 0...]
+                let t = kept == prefold.width ? qf.tokens : qf.tokens[0..., 0 ..< kept]
+                let out = mtp.forwardMixedAndResidual(
+                    hidden: h, nextTokenIds: t, embedTokens: target.model.embedTokens,
+                    cache: attendingCaches(state.caches),
+                    selectOutputRow: kept > 1 ? MLXArray([Int32(kept - 1)]) : nil)
+                prefold.mixed = out.mixed
+                prefold.residual = out.residual
+                prefold.queryFreeInputs = nil
+                rebuiltCache = true
+            }
             guard let mixed = prefold.mixed else { return nil }
             let (draft, confidence) = draftToken(
                 hidden: mixed, shortlist: nil, chained: true,
                 maximumHostToken: state.maximumHostToken,
                 recentHighTokens: state.recentHighTokens, requestState: state,
                 captureConfidence: Self.draftWidthGate != nil)
-            eval([draft] + [confidence].compactMap { $0 })
+            if rebuiltCache {
+                eval(
+                    [draft, prefold.residual] + [confidence].compactMap { $0 }
+                        + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars)
+            } else {
+                eval([draft] + [confidence].compactMap { $0 })
+            }
             prefold.draft = draft
             prefold.confidence = confidence
         }
@@ -2668,6 +2839,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                         maximumHostToken: state.maximumHostToken,
                         recentHighTokens: state.recentHighTokens, requestState: state,
                         depth: isFirstStep ? 1 : state.roundDraftSteps + 1).token
+                if !isFirstStep && state.roundDraftSteps == 1 {
+                    state.roundStep2RootStart = state.roundRoots.count
+                }
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
                 if Self.roundLog {
                     if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
@@ -3315,6 +3489,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let fused = low.listQMV?.applyWithCandidates(
                 hidden, entries: list.rows?.entries, confidence: captureConfidence)
         {
+            if k == 8, Qwen4ExpDraftEight.enabled {
+                if let listed = list.rows, list.columns == nil {
+                    list.columns = concatenated(
+                        [Self.draftListBase(leading), listed.entries[1...]], axis: 0)
+                }
+                if let token = Qwen4ExpDraftEight.pick(
+                    hidden: hidden, row: fused.candidatePeak,
+                    columns: list.columns ?? Self.draftListBase(leading),
+                    head: head, codes: fused.candidateBest)
+                {
+                    Qwen4ExpDraftDepthList.record(
+                        depth: depth, leading: leading, rescoredStep: true)
+                    return (token, fused.confidence)
+                }
+            }
             if let ids = fusedTopCandidateIDs(
                 peak: fused.candidatePeak, best: fused.candidateBest,
                 entries: list.rows?.entries, k: k),
@@ -3432,6 +3621,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             !target.configuration.tieWordEmbeddings, k != 0
         else { return nil }
+        if k == 8, leading == 49_152, Qwen4ExpDraftEight.enabled,
+            let result = Qwen4ExpDraftEight.pick(
+                hidden: hidden, row: row, columns: columns ?? Self.draftListBase(leading),
+                head: head)
+        {
+            return result
+        }
         let flat = row.reshaped([-1])
         let positions: MLXArray
         if k == Qwen4ExpDraftDepthList.blockMode {
@@ -3811,10 +4007,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
         }
-        let (mixed, residual) = mtp.forwardMixedAndResidual(
-            hidden: targetHidden, nextTokenIds: tokens,
-            embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
-            selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
+        let useQueryFreeCacheOnly =
+            cacheOnly && width >= 3 && mtp.usesAttnRequantized && Qwen4ExpPrimeQueryFree.enabled
+        let mixed: MLXArray?
+        let residual: MLXArray
+        if useQueryFreeCacheOnly {
+            residual = Qwen4ExpQSAProjectionFold.$enabledOverride.withValue(false) {
+                Qwen4ExpPrimeQueryFree.$active.withValue(true) {
+                    mtp.forwardResidual(
+                        hidden: targetHidden, nextTokenIds: tokens,
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches),
+                        selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: false)
+                }
+            }
+            mixed = nil
+        } else {
+            let out = mtp.forwardMixedAndResidual(
+                hidden: targetHidden, nextTokenIds: tokens,
+                embedTokens: target.model.embedTokens, cache: attendingCaches(state.caches),
+                selectOutputRow: width > 1 ? accepted : nil, deferCopyQuery: cacheOnly)
+            mixed = out.mixed
+            residual = out.residual
+        }
         // A round that verifies a full 12-token context copy is very likely
         // followed by another copy round, whose first draft is the copy. Skip
         // the head GEMV over the draft tier then; `consumePrefold` scores
@@ -3822,21 +4037,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if skipHead {
             state.prefold = Prefold(
                 baseOffset: base, width: width, draft: nil, mixed: mixed, residual: residual,
-                cacheOnly: cacheOnly)
+                cacheOnly: cacheOnly,
+                queryFreeInputs: useQueryFreeCacheOnly ? (targetHidden, tokens) : nil)
             Qwen4ExpPrefoldHeadSkip.record(skipped: true)
-            return (cacheOnly ? [] : [mixed, residual]) + state.caches.flatMap { $0.innerState() }
+            return (cacheOnly ? [] : [mixed!, residual]) + state.caches.flatMap { $0.innerState() }
                 + state.qwen4Sidecars
         }
         let captureGate = Self.draftWidthGate != nil
         let (draft, confidence) = draftToken(
-            hidden: mixed, shortlist: nil, chained: true,
+            hidden: mixed!, shortlist: nil, chained: true,
             maximumHostToken: state.maximumHostToken,
             recentHighTokens: state.recentHighTokens, requestState: state,
             captureConfidence: captureGate)
         // The second draft reads an estimate of the target's next residual.
         let chained =
             Qwen4ExpMTPNextState.estimate(
-                window: targetHidden, row: accepted, headMixed: mixed,
+                window: targetHidden, row: accepted, headMixed: mixed!,
                 targetMixer: target.model.hyperConnectionMixer) ?? residual
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: chained)
         if let confidence {
@@ -3862,6 +4078,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.cacheOffset == prefold.baseOffset + kept,
             (prefold.committedTokens?.dim(1) ?? 0) == kept - 1
         else { return nil }
+        let copyOnly = prefold.cacheOnly && state.copiesFullLongWindow
+        if !copyOnly, prefold.queryFreeInputs != nil { return nil }
         state.prefold = nil
         state.roundBaseOffset = prefold.baseOffset
         state.roundValidHistoryOffset = state.cacheOffset
@@ -3884,10 +4102,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         } else {
             preconditionFailure("Lightning MTP prefold holds no head input")
         }
-        // The engine evaluates both roundRoots and the returned hidden. A
-        // full copy consumes neither output, so pass the trusted carry through
-        // the copy steps. A partial copy can still chain into a model step.
-        let copyOnly = prefold.cacheOnly && state.copiesFullLongWindow
+        // Even a short copy may have to submit a previously lazy residual.
         if copyOnly, CBv2MTPGapReorder.enabled { state.heldPrefold = prefold }
         if copyOnly {
             state.roundRoots.append(draft)
@@ -3933,11 +4148,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE=0/off/false/no`: every round at its
     /// planned depth. Read once.
     static let draftWidthGate: (lo: Float, hi: Float)? = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
+        let env = ProcessInfo.processInfo.environment
+        let raw = env["DARKBLOOM_QWEN4_MTP_WIDTH_GATE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let raw, ["0", "off", "false", "no"].contains(raw) { return nil }
-        return (0.6, .infinity)
+        let lo = env["DARKBLOOM_QWEN4_MTP_WIDTH_GATE_LO"].flatMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { ($0.isFinite && $0 >= 0 && $0 <= 1) ? $0 : nil } ?? 0.6
+        let hi = env["DARKBLOOM_QWEN4_MTP_WIDTH_GATE_HI"].flatMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { ($0.isFinite && $0 >= lo && $0 <= 1) ? $0 : nil } ?? .infinity
+        return (lo, hi)
     }()
+
+    /// `DARKBLOOM_QWEN4_MTP_WAIT_CONF_STEP1=0`: keep non-blocking step-1 probe
+    /// (building and submitting step 2 before waiting for `p1`). Default on:
+    /// spin for prefolded `p1` at `drafted == 1` BEFORE building step 2, so
+    /// `p1 < lo` rounds avoid both dead ~125 MB step-2 GPU execution and
+    /// `FullSequenceKV` lazy scatter-update pollution. Drafts only. Read once.
+    static let waitConfidenceAtStep1 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WAIT_CONF_STEP1")
 
     /// `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP=0/off/false/no` disables. A head
     /// round whose first proposal has no probability to read (the request's
@@ -3961,6 +4188,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         if drafted == 1 {
             guard Self.earlyWidthGateEnabled else { return nil }
+            if Self.waitConfidenceAtStep1 {
+                CBv2ReadbackSpin.spinUntilAvailable([confidence])
+                return confidence.item(Float.self) < gate.lo ? 1 : nil
+            }
             // Nonblocking probe: if the prefolded confidence is already ready
             // and below `gate.lo`, stop at 1 draft without building/discarding step 2.
             var ready = false
@@ -3977,6 +4208,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let offset = state.roundValidHistoryOffset
         guard state.cacheOffset >= offset else { return 2 }
         trim(state: state, to: offset)
+        if let rootStart = state.roundStep2RootStart, rootStart <= state.roundRoots.count {
+            state.roundRoots.removeSubrange(rootStart...)
+            state.roundStep2RootStart = nil
+        }
+        if Self.roundLog, !state.roundLogTokens.isEmpty { state.roundLogTokens.removeLast() }
         state.roundDraftSteps = 1
         return 1
     }
@@ -4175,5 +4411,193 @@ public enum Qwen4ExpPrefoldInvocation {
 
     public static func snapshot() -> (consumed: Int, reverted: Int) {
         lock.withLock { (consumed, reverted) }
+    }
+}
+
+// Small-vocabulary draft only. Rank the BF16 scores with a sortable key,
+// breaking ties by the original column. Each SIMD group emits its best eight
+// columns. A single threadgroup merges those lists and evaluates the eight
+// rows of the 6-bit head directly. The target still verifies each proposal.
+private enum Qwen4ExpDraftEight {
+    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DRAFT_EIGHT")
+
+    private static let partial = MLXFast.metalKernel(
+        name: "qwen4_draft_eight_partial", inputNames: ["row"], outputNames: ["winners"],
+        source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup;
+        uint local[8];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j) {
+            const uint i = 256 * group + 32 * j + lane;
+            uint key = 0;
+            if (i < uint(N)) {
+                uint bits = uint(as_type<ushort>(row[i]));
+                if ((bits & 0x7fffu) == 0) bits = 0;
+                if ((bits & 0x7fffu) > 0x7f80u) bits = 0x7fffu;
+                bits ^= (bits & 0x8000u) ? 0xffffu : 0x8000u;
+                key = (bits << 16) | (0xffffu - i);
+            }
+            local[j] = key;
+        }
+        #pragma clang loop unroll(full)
+        for (uint rank = 0; rank < 8; ++rank) {
+            uint key = 0;
+            for (uint j = 0; j < 8; ++j) key = metal::max(key, local[j]);
+            const uint win = simd_max(key);
+            if (lane == 0) winners[group * 8 + rank] = win;
+            for (uint j = 0; j < 8; ++j) if (local[j] == win) local[j] = 0;
+        }
+        """, ensureRowContiguous: true)
+
+    // A fused list projection already gives one BF16 peak per SIMD
+    // group, widened to float, and its column. The lowest column among
+    // tied maxima is the fused pick, so slot zero carries that pick too.
+    // Exclude unused tail groups before using a column as an index.
+    private static let fusedInput = """
+        uint key = 0;
+        if (i < uint(COUNT)) {
+            const uint code = codes[i];
+            const uint col = code & 0x7fffffffu;
+            if (code != 0xffffffffu && col < uint(N)) {
+                uint bits = uint(as_type<ushort>(bfloat(winners[i])));
+                if ((bits & 0x7fffu) == 0) bits = 0;
+                bits ^= (bits & 0x8000u) ? 0xffffu : 0x8000u;
+                if (code < 0x80000000u) bits = 0xffffu;
+                key = (bits << 16) | (0xffffu - col);
+            }
+        }
+        local[j] = key;
+        """
+
+    private static func finish(fused: Bool, count: Int, n: Int) -> MLXFast.MLXFastKernel.Launch {
+        let input = fused ? fusedInput : "local[j] = i < uint(COUNT) ? winners[i] : 0;"
+        return MLXFast.metalKernel(
+            name: fused ? "qwen4_draft_eight_fused" : "qwen4_draft_eight_finish",
+            inputNames: (fused ? ["winners", "codes"] : ["winners"])
+                + ["columns", "x", "w", "s", "b"],
+            outputNames: ["token"],
+            source: """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            threadgroup uint shortlist[64], selected[8];
+            threadgroup float scores[8];
+            uint local[7];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 7; ++j) {
+                const uint i = sg * 32 + lane + j * 256;
+                \(input)
+            }
+            #pragma clang loop unroll(full)
+            for (uint rank = 0; rank < 8; ++rank) {
+                uint key = 0;
+                for (uint j = 0; j < 7; ++j) key = metal::max(key, local[j]);
+                const uint win = simd_max(key);
+                if (lane == 0) shortlist[sg * 8 + rank] = win;
+                for (uint j = 0; j < 7; ++j) if (local[j] == win) local[j] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                uint a = shortlist[lane], b2 = shortlist[lane + 32];
+                #pragma clang loop unroll(full)
+                for (uint rank = 0; rank < 8; ++rank) {
+                    const uint win = simd_max(metal::max(a, b2));
+                    const uint col = 0xffffu - (win & 0xffffu);
+                    if (lane == 0) selected[rank] = uint(columns[col]);
+                    if (a == win) a = 0;
+                    if (b2 == win) b2 = 0;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint id = selected[sg];
+            // Same two six-bit packs per lane as MLX qmv_fast_impl and
+            // qdot6_fast_pair in quantized.h. No temporary gathered banks.
+            float result = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint k = 0; k < 8; ++k) {
+                const device ushort* p = (const device ushort*)w + id * 768 + 96 * k + lane * 3;
+                const int lo = p[0], mid = p[1], hi = p[2];
+                const device bfloat* v = x + 256 * k + 8 * lane;
+                float sum = 0.0f;
+                float d[8];
+                for (uint j = 0; j < 8; j += 4) {
+                    sum += float(v[j]) + float(v[j+1]) + float(v[j+2]) + float(v[j+3]);
+                    d[j] = float(v[j]);
+                    d[j+1] = float(v[j+1]) / 64.0f;
+                    d[j+2] = float(v[j+2]) / 16.0f;
+                    d[j+3] = float(v[j+3]) / 4.0f;
+                }
+                float acc = 0.0f;
+                acc += (lo & 0x3f) * d[0];
+                acc += (lo & 0xc0) * d[1];
+                acc += ((lo >> 8) & 0x0f) * (d[1] * 256.0f);
+                acc += ((lo >> 8) & 0xf0) * d[2];
+                acc += (mid & 0x03) * (d[2] * 256.0f);
+                acc += (mid & 0xfc) * d[3];
+                acc += ((mid >> 8) & 0x3f) * d[4];
+                acc += ((mid >> 8) & 0xc0) * d[5];
+                acc += (hi & 0x0f) * (d[5] * 256.0f);
+                acc += (hi & 0xf0) * d[6];
+                acc += ((hi >> 8) & 0x03) * (d[6] * 256.0f);
+                acc += ((hi >> 8) & 0xfc) * d[7];
+                const uint idx = id * 32 + k * 4 + lane / 8;
+                result += float(s[idx]) * acc + sum * float(b[idx]);
+            }
+            const float score = float(bfloat(simd_sum(result)));
+            if (lane == 0) scores[sg] = score;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                uint best = 0;
+                for (uint j = 1; j < 8; ++j) {
+                    if (scores[j] > scores[best]) best = j;
+                }
+                token[0] = int(selected[best]);
+            }
+            """, ensureRowContiguous: true
+        ).prepare(
+            template: [("COUNT", count), ("N", n)], grid: (256, 1, 1),
+            threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
+    }
+
+    private static func first(_ n: Int) -> MLXFast.MLXFastKernel.Launch {
+        let groups = (n + 2047) / 2048
+        return partial.prepare(
+            template: [("N", n)], grid: (groups * 256, 1, 1),
+            threadGroup: (256, 1, 1), outputShapes: [[groups * 64]], outputDTypes: [.uint32])
+    }
+
+    private static let firstBase = first(49_152)
+    private static let firstTail = first(49_216)
+    private static let finalBase = finish(fused: false, count: 1536, n: 49_152)
+    private static let finalTail = finish(fused: false, count: 1600, n: 49_216)
+    private static let fusedBase = finish(fused: true, count: 1536, n: 49_152)
+    private static let fusedTail = finish(fused: true, count: 1544, n: 49_216)
+
+    static func pick(
+        hidden: MLXArray, row: MLXArray, columns: MLXArray, head: QuantizedLinear,
+        codes: MLXArray? = nil
+    ) -> MLXArray? {
+        let n = columns.size
+        guard (n == 49_152 || n == 49_216), columns.dtype == .int32,
+            hidden.size == 2048,
+            hidden.dtype == .bfloat16, head.weight.shape == [248320, 384],
+            head.weight.dtype == .uint32, head.mode == .affine, head.bits == 6,
+            head.groupSize == 64, head.globalScale == nil, let biases = head.biases,
+            head.scales.shape == [248320, 32], biases.shape == head.scales.shape,
+            biases.dtype == .bfloat16, head.scales.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let tail = n > 49_152
+        let weights = [columns, hidden, head.weight, head.scales, biases]
+        if let codes {
+            guard row.dtype == .float32, codes.dtype == .uint32, row.size == codes.size,
+                codes.size == (tail ? 1544 : 1536)
+            else { return nil }
+            return (tail ? fusedTail : fusedBase)([row, codes] + weights).first
+        }
+        guard row.size == n, row.dtype == .bfloat16,
+            let keys = (tail ? firstTail : firstBase)([row]).first
+        else { return nil }
+        return (tail ? finalTail : finalBase)([keys] + weights).first
     }
 }

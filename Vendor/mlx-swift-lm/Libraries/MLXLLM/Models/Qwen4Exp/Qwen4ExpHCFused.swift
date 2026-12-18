@@ -3042,8 +3042,8 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
     struct Window: Sendable {
         let tokens: Int
         let weightType: DType
-        let norm: MLXFast.MLXFastKernel.Launch
-        let project: MLXFast.MLXFastKernel.Launch
+        var norm: MLXFast.MLXFastKernel.Launch
+        var project: MLXFast.MLXFastKernel.Launch
         /// Both windows of a copied pair in one launch each (`choosePair`).
         var pair: Pair? = nil
 
@@ -3081,7 +3081,7 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         return Self.$current.withValue(window, operation: body)
     }
 
-    func prepare(_ mixers: [Qwen4ExpGatedResidual]) {
+    func prepare(_ mixers: [Qwen4ExpGatedResidual], coldMixers: [Qwen4ExpGatedResidual] = []) {
         let current = lock.withLock {
             prepared = nil
             generation &+= 1
@@ -3105,8 +3105,14 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             Qwen4ExpHCFused.hcSplitByEnvironment == nil,
             !Qwen4ExpHCFused.tokenMinorByEnvironment
         else { return }
+        let cold = Self.coldBanks(coldMixers, wt: mixers[0].hcNorm.weight.dtype)
+        let pool: [MLXArray]? = (Self.normOptOn && Self.normOptNS == nil && !cold.isEmpty) ? {
+            let a = Self.rnd([256, 1, 4, 8192], 0x4843_4E01), b = Self.rnd([256, 1, 4, 2048], 0x4843_4E02)
+            let c = (sigmoid(MLXRandom.normal([256, 1, 4, 4], key: MLXRandom.key(0x4843_4E03))) * 2).asType(.bfloat16)
+            eval(a, b, c); return [a, b, c]
+        }() : nil
         var windows = [Int: Window]()
-        for width in 2 ... 4 { windows[width] = Self.choose(mixers, width) }
+        for width in 2 ... 4 { windows[width] = Self.choose(mixers, width, cold: cold, pool: pool) }
         lock.withLock {
             if generation == current { prepared = (device, windows) }
         }
@@ -3159,7 +3165,10 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
     }
 
-    private static func choose(_ mixers: [Qwen4ExpGatedResidual], _ width: Int) -> Window? {
+    private static func choose(
+        _ mixers: [Qwen4ExpGatedResidual], _ width: Int,
+        cold: [([MLXArray], MLXArray)], pool: [MLXArray]?
+    ) -> Window? {
         try? withError { error -> Window? in
             let wt = mixers[0].hcNorm.weight.dtype
             let x = [1, width, 8192]
@@ -3257,6 +3266,8 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                             + "\(chosen.pair != nil && Qwen4ExpHCWindow.pairMLPEnabled ? "on" : "off")\n")
                             .utf8))
             }
+            let ins = samples.map { $0.1 }
+            _ = try? withError { try tuneAll(&chosen, width, wt, ins, cold, pool, [shapes[2], shapes[3]], $0) }
             return chosen
         }
     }
@@ -3473,6 +3484,7 @@ extension Qwen4ExpHCWindow {
         let hyper: MLXArray
         let branch: MLXArray
         let inject: MLXArray
+        let wantsSums: Bool
         var first: [MLXArray]?
         var second: [MLXArray]?
         var spent = false
@@ -3481,9 +3493,10 @@ extension Qwen4ExpHCWindow {
         /// B's up-mix inputs and outputs from the pair up-mix, until B asks.
         var up: (inputs: [MLXArray], out: [MLXArray])?
         var upSpent = false
+        var inSums: MLXArray?
 
-        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray) {
-            (self.hyper, self.branch, self.inject) = (hyper, branch, inject)
+        init(hyper: MLXArray, branch: MLXArray, inject: MLXArray, wantsSums: Bool = false) {
+            (self.hyper, self.branch, self.inject, self.wantsSums) = (hyper, branch, inject, wantsSums)
         }
     }
 
@@ -3500,8 +3513,14 @@ extension Qwen4ExpHCWindow {
             PairSlot(hyper: hyper, branch: branch, inject: inject), operation: body)
     }
 
+    static func pairingWithSums<R>(hyper: MLXArray, branch: MLXArray, inject: MLXArray, _ body: () -> R) -> (R, MLXArray?) {
+        guard pairEnabled, current?.pair != nil else { return (body(), nil) }
+        let slot = PairSlot(hyper: hyper, branch: branch, inject: inject, wantsSums: true)
+        return ($pairSlot.withValue(slot, operation: body), slot.up == nil ? slot.inSums : nil)
+    }
+
     struct Pair: Sendable {
-        let norm: MLXFast.MLXFastKernel.Launch
+        var norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
 
         /// A's and B's twelve window inputs (same bank) -> each window's four.
@@ -3552,16 +3571,22 @@ extension Qwen4ExpHCWindow {
             return up.out
         }
         guard !slot.upSpent, let a = slot.firstOut, let b = slot.second, a.count == 4,
-            b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3],
-            let launch = Qwen4ExpHCFused.pairUpmixLaunch()
+            b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3]
         else { return nil }
+        let sumsLaunch = slot.wantsSums ? Qwen4ExpHCFused.pairUpmixSumsLaunch() : nil
+        guard let launch = sumsLaunch ?? Qwen4ExpHCFused.pairUpmixLaunch() else { return nil }
         slot.upSpent = true
         let shapes = [[1, 4, 260], [1, 4, 8192], [1, 4, 256]]
         for (j, k) in [0, 4, 5].enumerated() {
             guard x[k].shape == shapes[j], x[k].dtype == .bfloat16 else { return nil }
         }
         let out = launch(x + [b[2], b[1], b[3]])
-        guard out.count == 4 else { return nil }
+        if sumsLaunch != nil {
+            guard out.count == 5 else { return nil }
+            slot.inSums = out[4]
+        } else {
+            guard out.count == 4 else { return nil }
+        }
         slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
         return [out[0], out[1]]
     }
@@ -3651,6 +3676,92 @@ extension Qwen4ExpHCWindow {
     }
 }
 
+private let wCmpHdr = "\ntemplate<typename T,int W,int N,int R,int P> inline void hc_wp_cmp(const device T* x,const device uint* w,const device T* sc,const device T* bi,device T* cb,device T* ac,threadgroup float* pt,uint r0,uint sg,uint ln){\nconstexpr int PB=(8192/(32*N))/P,ST=PB/8,OS=W*R;float acc=0.f;\n#pragma clang loop unroll(disable)\nfor(int p=0;p<P;++p){\nif(p>0)threadgroup_barrier(mem_flags::mem_threadgroup);\nuchar4 qa[ST][R][N/4];float sa[ST][R],ba[ST][R];\nfor(int u=0;u<ST;++u)hc_pair_load<T,N,R>(w,sc,bi,r0,((uint(p*PB)+sg*uint(ST)+uint(u))*32u+ln)*uint(N),qa[u],sa[u],ba[u]);\nfor(int u=0;u<ST;++u){\nconst uint lb=sg*uint(ST)+uint(u),col=((uint(p*PB)+lb)*32u+ln)*uint(N);\n#pragma clang loop unroll(disable)\nfor(int t=0;t<W;++t){\nconst device packed_ushort4* a=(const device packed_ushort4*)(x+uint(t)*8192u+col);float4 xv[N/4];float sum=0.f;\nfor(int j=0;j<N/4;++j){xv[j]=float4(as_type<vec<T,4>>(ushort4(a[j])));for(int k=0;k<4;++k)sum+=xv[j][k];}\nfor(int r=0;r<R;++r){float dot=0.f;for(int j=0;j<N/4;++j)for(int k=0;k<4;++k)dot+=xv[j][k]*qa[u][r][j][k];pt[(uint(t*R+r)*uint(PB)+lb)*32u+ln]=sa[u][r]*dot+sum*ba[u][r];}\n}}\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nif(sg<uint(OS))for(int i=0;i<PB;++i)acc+=pt[(sg*uint(PB)+uint(i))*32u+ln];\n}\nif(sg<uint(OS)){const float rd=simd_sum(acc);if(ln==0u){const uint tk=sg/uint(R),rw=r0+sg%uint(R);const T v=T(rd);cb[tk*260u+(N==8?0u:256u)+rw]=v;if(N==8)ac[tk*256u+rw]=hca_activate(v);}}\n}\n"
+
+private let wNormHdr = "using namespace metal;\ntemplate<typename T> inline vec<T,4> hc_l4(const device T* p){return as_type<vec<T,4>>(ushort4(*(const device packed_ushort4*)p));}\ntemplate<typename T> inline void hc_s4(device T* p,vec<T,4> v){*(device packed_ushort4*)p=packed_ushort4(as_type<ushort4>(v));}\ntemplate<typename W> inline float4 hc_w4(const device W* p){if constexpr(sizeof(W)==2)return float4(hc_l4<W>(p));else return float4(*(const device packed_float4*)p);}\n"
+
+private func mkNormSrc(_ p8: Bool) -> String {
+let p = p8
+ ? "const uint t8=threadgroup_position_in_grid.z,tk=t8&3u;const bool s2=t8>=4u;const device T* hp=s2?hyper2:hyper,*bp=s2?branch2:branch,*ip=s2?inject2:inject;device T* hdp=s2?hidden2:hidden,*np=s2?normed2:normed;"
+ : "const uint tk=threadgroup_position_in_grid.z;const device T* hp=hyper,*bp=branch,*ip=inject;device T* hdp=hidden,*np=normed;"
+return "constexpr int V=(H/128)/NS;const uint st=threadgroup_position_in_grid.y,sg=simdgroup_index_in_threadgroup,ln=thread_index_in_simdgroup;\(p)const size_t rb=(size_t(tk)*4u+st)*size_t(H),bb=size_t(tk)*size_t(H);const T g=ip[tk*4u+st];float4 xs[V];threadgroup float sh[H/128];for(int u=0;u<V;++u){const uint vg=sg*uint(V)+uint(u),of=(vg*32u+ln)*4u;vec<T,4> hv=hc_l4<T>(hp+rb+of),bv=hc_l4<T>(bp+bb+of),h;for(int i=0;i<4;++i){T w=bv[i]*g;h[i]=hv[i]+w;}hc_s4<T>(hdp+rb+of,h);float tot=0.f;for(int i=0;i<4;++i){float y=float(h[i]);xs[u][i]=y;tot=y*y+tot;}float pt=simd_sum(tot);if(ln==0u)sh[vg]=pt;}threadgroup_barrier(mem_flags::mem_threadgroup);float r=metal::precise::rsqrt(simd_sum(ln<uint(H/128)?sh[ln]:0.f)*inv[0]+eps[0]);for(int u=0;u<V;++u){const uint vg=sg*uint(V)+uint(u),of=(vg*32u+ln)*4u;float4 wv=hc_w4<WT>(weight+st*uint(H)+of);vec<T,4> ov;for(int i=0;i<4;++i)ov[i]=T((xs[u][i]*r)*(1.f+wv[i]));hc_s4<T>(np+rb+of,ov);}"
+}
+
+extension Qwen4ExpHCWindow {
+static func envMode(_ k: String) -> String { (Qwen4ExpEnvironment.snapshot[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+static func isOn(_ m: String) -> Bool { !["0", "false", "off", "no"].contains(m) }
+static func logLine(_ s: String) { FileHandle.standardError.write(Data(s.utf8)) }
+static func rnd(_ sh: [Int], _ k: UInt64, _ s: Float = 1) -> MLXArray { (MLXRandom.normal(sh, key: MLXRandom.key(k)) * s).asType(.bfloat16) }
+static func bitsEqual(_ a: [MLXArray], _ b: [MLXArray]) -> Bool { (try? Qwen4ExpSmallRows.same(a, b)) == true }
+private static let w4Mode = envMode("DARKBLOOM_QWEN4_HC_W4_OPT"), normMode = envMode("DARKBLOOM_QWEN4_HC_NORM_OPT")
+static let normOptOn = isOn(normMode)
+static let normOptNS: Int? = { switch normMode { case "force128": return 4; case "force", "always", "force256": return 8; case "force512": return 16; default: return nil } }()
+private static func mkNormK(_ p8: Bool) -> MLXFast.MLXFastKernel {
+let ni = ["hyper", "branch", "inject", "weight", "eps", "inv"], no = ["hidden", "normed"]
+return MLXFast.metalKernel(name: p8 ? "qwen4_hc_norm_pair8_vec4" : "qwen4_hc_norm_vec4", inputNames: p8 ? ni + ["hyper2", "branch2", "inject2"] : ni, outputNames: p8 ? no + ["hidden2", "normed2"] : no, source: mkNormSrc(p8), header: wNormHdr, ensureRowContiguous: true)
+}
+private static let cmpProjK = MLXFast.metalKernel(name: "qwen4_hc_window_projection_compact", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"], outputNames: ["combined", "act"], source: "const uint tg=threadgroup_position_in_grid.y,sg=simdgroup_index_in_threadgroup,ln=thread_index_in_simdgroup;threadgroup float pt[(TOKENS*2*(32/PASSES))*32];if(tg<4u)hc_wp_cmp<T,TOKENS,4,1,PASSES>(x,inject_w,inject_s,inject_b,combined,act,pt,tg,sg,ln);else hc_wp_cmp<T,TOKENS,8,2,PASSES>(x,down_w,down_s,down_b,combined,act,pt,2u*(tg-4u),sg,ln);", header: qwen4HCActHeader + windowPairProjectionHeader + wCmpHdr, ensureRowContiguous: true)
+private static let normV4K = mkNormK(false), pNormV4K = mkNormK(true)
+static func coldBanks(_ ms: [Qwen4ExpGatedResidual], wt: DType) -> [([MLXArray], MLXArray)] {
+var o = [([MLXArray], MLXArray)]()
+for m in ms where o.count < 60 {
+guard let d = m.inputMixWeightDown as? QuantizedLinear, let j = m.blockInjectWeight as? QuantizedLinear, d.bits == 8, d.groupSize == 64, j.bits == 8, j.groupSize == 64, d.weight.shape == [256, 2048], j.weight.shape == [4, 2048], let db = d.biases, let jb = j.biases, m.hcNorm.weight.dtype == wt else { continue }
+o.append(([d.weight, d.scales, db, j.weight, j.scales, jb], m.hcNorm.weight))
+}
+return o
+}
+static func preferCold(_ lb: String, count: Int, cutoff: Double = 0.985, _ run: (Bool, Int) -> [MLXArray]) -> Bool {
+func s(_ a: Bool) -> Double? {
+var r = [MLXArray](); let t0 = DispatchTime.now().uptimeNanoseconds
+for i in 0 ..< count { let o = run(a, i); guard !o.isEmpty else { return nil }; r.append(contentsOf: o) }
+eval(r); let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
+}
+guard s(false) != nil, s(true) != nil else { return false }
+var rs = [Double]()
+for t in 0 ..< 16 { let f = t & 1 == 1; guard let a = s(f), let b = s(!f) else { return false }; rs.append(f ? a / b : b / a) }
+let m = rs.sorted()[8], won = m < cutoff
+logLine("[qwen4-cold-race] \(lb) \(String(format: "%.4f", m)) \(won ? "selected" : "kept")\n"); return won
+}
+private static func tuneAll(_ w: inout Window, _ wd: Int, _ wt: DType, _ ins: [[MLXArray]], _ cold: [([MLXArray], MLXArray)], _ pool: [MLXArray]?, _ sh: [[Int]], _ err: ErrorBox) throws {
+guard !ins.isEmpty else { return }
+let bf = DType.bfloat16, b2 = [bf, bf], fp: Int?
+switch w4Mode { case "force16k": fp = 2; case "force8k": fp = 4; default: fp = nil }
+if isOn(w4Mode), (2 ... 4).contains(wd), fp != nil || cold.count >= 48 {
+var best = w.project, tag: String?
+let cx = fp == nil ? rnd([1, wd, 8192], UInt64(0x4843_5000 + wd)) : nil; if let cx { eval(cx) }
+for p in (fp != nil ? [fp!] : [2, 4]) {
+let c = cmpProjK.prepare(template: [("T", bf), ("TOKENS", wd), ("PASSES", p)], grid: (256, 132, 1), threadGroup: (256, 1, 1), outputShapes: sh, outputDTypes: b2)
+try err.check(); let tg = "w\(wd)_p\(p)_\((wd * 8) / p)k"; var ok = true
+for x in ins where ok { let u = [w.norm(Array(x[0...5]))[1]] + Array(x[6...11]); ok = bitsEqual(w.project(u), c(u)) }
+guard ok else { logLine("[qwen4-hc-w4] \(tg): MISMATCH\n"); continue }
+let tk = fp != nil || preferCold("hc_proj \(tg) vs \(tag ?? "stock")", count: cold.count) { ($0 ? c : best)([cx!] + cold[$1].0) }
+if tk { best = c; tag = tg }
+}
+if let tag { w.project = best; logLine("[qwen4-hc-w4] rows=\(wd) selected \(tag)\n") }
+}
+func runNorm(_ p8: Bool, _ cur: MLXFast.MLXFastKernel.Launch) throws -> MLXFast.MLXFastKernel.Launch? {
+guard normOptOn, wt == bf || wt == .float32, normOptNS != nil || (pool != nil && !cold.isEmpty) else { return nil }
+let xs = [1, wd, 8192], ep = ins[0][4], iv = ins[0][5], kd = p8 ? "pair8" : "w=\(wd)"; var best = cur, tag: String?
+for ns in (normOptNS != nil ? [normOptNS!] : [8, 4, 16]) {
+let c = (p8 ? pNormV4K : normV4K).prepare(template: [("T", bf), ("WT", wt), ("H", 2048), ("NS", ns)], grid: (ns * 32, 4, p8 ? 8 : wd), threadGroup: (ns * 32, 1, 1), outputShapes: p8 ? [xs, xs, xs, xs] : [xs, xs], outputDTypes: p8 ? b2 + b2 : b2)
+try err.check(); let tg = "vec4_ns\(ns)"; var ok = true
+for (k, a) in ins.enumerated() where ok { let b = ins[(k + 1) % ins.count], u = p8 ? Array(a[0...5]) + Array(b[0...2]) : Array(a[0...5]); ok = bitsEqual(cur(u), c(u)) }
+guard ok else { logLine("[qwen4-hc-norm] \(kd) \(tg): MISMATCH\n"); continue }
+let tk = normOptNS != nil || preferCold("hc_norm \(kd) \(tg) vs \(tag ?? "stock")", count: p8 ? 128 : 256) { alt, i in
+let p = pool!, w0 = cold[i % cold.count].1, fn = alt ? c : best
+if p8 { return fn([p[0][2*i], p[1][2*i], p[2][2*i], w0, ep, iv, p[0][2*i+1], p[1][2*i+1], p[2][2*i+1]]) }
+let s: (MLXArray) -> MLXArray = { wd == 4 ? $0[i] : $0[i][0..., 0 ..< wd, 0...] }
+return fn([s(p[0]), s(p[1]), s(p[2]), w0, ep, iv])
+}
+if tk { best = c; tag = tg }
+}
+if let tag { logLine("[qwen4-hc-norm] \(kd) selected \(tag)\n"); return best }; return nil
+}
+if let n = try runNorm(false, w.norm) { w.norm = n }
+if wd == 4, var p = w.pair, let n = try runNorm(true, p.norm) { p.norm = n; w.pair = p }
+}
+}
+
 // Both copied windows' up-mix in one launch with true 8-row weight reuse:
 // 513 threadgroups (half the old 1026-TG grid), loading `lo[4], hi[4],
 // scale[4], bias[4]` (2.23 MB) ONCE per column SIMD group, then computing
@@ -3665,10 +3776,17 @@ extension Qwen4ExpHCFused {
     }()
 
     nonisolated(unsafe) private static var pairUpmix8: MLXFast.MLXFastKernel.Launch?
+    nonisolated(unsafe) private static var pairUpmixSums8: MLXFast.MLXFastKernel.Launch?
 
     static func pairUpmixLaunch() -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { pairUpmix8 }
     }
+
+    static func pairUpmixSumsLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { pairUpmixSums8 }
+    }
+
+    private static let fusedInputSumsMode = Qwen4ExpHCWindow.envMode("DARKBLOOM_QWEN4_FUSED_INPUT_SUMS")
 
     private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
         ? "const T up = T(qwen4_lane_sum<16>(v, lane));"
@@ -3771,14 +3889,30 @@ extension Qwen4ExpHCFused {
             ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
         ensureRowContiguous: true)
 
+    private static let pairUpmixReuseSumsSource: String? = {
+        let s = pairUpmixReuseSource, r1 = "if (tg == 512u)", r2 = "const uint column = tg * 4u + sg;", r3 = "mixed_p[lt * 2048u + column] = total * T(0.25f);"
+        guard s.components(separatedBy: r1).count == 2, s.components(separatedBy: r2).count == 2, s.components(separatedBy: r3).count == 2 else { return nil }
+        return s.replacingOccurrences(of: r1, with: "if (tg == 256u)")
+            .replacingOccurrences(of: r2, with: "const uint column = tg * 8u + sg;\nthreadgroup float col_vals[8][8];")
+            .replacingOccurrences(of: r3, with: "const T out_val = total * T(0.25f);\nmixed_p[lt * 2048u + column] = out_val;\ncol_vals[uint(half_idx * 4) + lt][sg] = float(out_val);")
+            + "\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < 8u) { float s8 = 0.0f; _Pragma(\"clang loop unroll(full)\") for (int j = 0; j < 8; ++j) s8 += col_vals[lane][j]; in_sums[lane * 256u + tg] = s8; }\n"
+    }()
+
+    private static let pairUpmixSumsKernel: MLXFast.MLXFastKernel? = pairUpmixReuseSumsSource.map {
+        MLXFast.metalKernel(name: "qwen4_hc_upmix_act_quad_pair8_reuse_sums", inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2", "normed2", "act2"], outputNames: ["mixed", "injection", "mixed2", "injection2", "in_sums"], source: $0, header: (Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader) + "\n", ensureRowContiguous: true)
+    }
+
     /// After `preCheckQuadUpmix`. The pair launch beside two width-4 quad
     /// launches on each real up bank (A and B: fresh inputs on the same
     /// bank), kept only if all four outputs match bit for bit on every bank
     /// and it is faster (`preferAlternative`). Its own error scope: a compile
     /// or check failure leaves the two quad launches.
-    static func preCheckPairUpmix8(_ mixers: [Qwen4ExpGatedResidual]) {
-        launchCacheLock.withLock { pairUpmix8 = nil }
+    static func preCheckPairUpmix8(
+        _ mixers: [Qwen4ExpGatedResidual], coldMixers: [Qwen4ExpGatedResidual] = []
+    ) {
+        launchCacheLock.withLock { pairUpmix8 = nil; pairUpmixSums8 = nil }
         var chosen: MLXFast.MLXFastKernel.Launch? = nil
+        var savedSamples = [([MLXArray], [MLXArray])]()
         defer {
             FileHandle.standardError.write(
                 Data("[qwen4-hc-pair] upmix pair8 \(chosen != nil ? "on" : "off")\n".utf8))
@@ -3842,9 +3976,44 @@ extension Qwen4ExpHCFused {
                 return out
             }
             try error.check()
+            savedSamples = samples
             return faster ? candidate : nil
         }
         chosen = selected ?? nil
-        if let chosen { launchCacheLock.withLock { pairUpmix8 = chosen } }
+        if let chosen {
+            launchCacheLock.withLock { pairUpmix8 = chosen }
+            qualifyPairUpmixSums(base: chosen, samples: savedSamples, coldMixers: coldMixers)
+        }
+    }
+
+    private static func qualifyPairUpmixSums(base: MLXFast.MLXFastKernel.Launch, samples: [([MLXArray], [MLXArray])], coldMixers: [Qwen4ExpGatedResidual]) {
+        typealias HC = Qwen4ExpHCWindow
+        guard HC.isOn(fusedInputSumsMode), let k = pairUpmixSumsKernel, !samples.isEmpty else { return }
+        let fc = ["force", "always"].contains(fusedInputSumsMode)
+        let won: MLXFast.MLXFastKernel.Launch? = (try? withError { err -> MLXFast.MLXFastKernel.Launch? in
+            let cand = k.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 257, 1), threadGroup: (32, 8, 1), outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4], [2048]], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32])
+            let ref = Qwen4ExpVerifyTile8.referenceInputLaneSumsLaunch(); try err.check()
+            for (a, b) in samples {
+                let inp = a + [b[0], b[4], b[5]], r = base(inp), g = cand(inp); try err.check()
+                guard r.count == 4, g.count == 5 else { return nil }
+                let rs = ref([r[0], r[2]]); try err.check()
+                guard rs.count == 1, HC.bitsEqual(r + rs, g) else { HC.logLine("[qwen4-fused-input-sums] MISMATCH\n"); return nil }
+            }
+            let ws = samples[0].0[1].shape; var cold = [[MLXArray]]()
+            for m in coldMixers where cold.count < 40 {
+                if let u = m.inputMixWeightUp as? QuantizedLinear, u.bits == 8, u.groupSize == 64, u.weight.shape == ws, let bi = u.biases { cold.append([u.weight, u.scales, bi]) }
+            }
+            guard fc || cold.count >= 24 else { return nil }
+            let s0 = samples[0].0, s1 = samples[0].1
+            let tk = fc || HC.preferCold("hc_upmix_sums vs upmix+sums", count: cold.count, cutoff: 0.995) { alt, i in
+                let inp = [s0[0], cold[i][0], cold[i][1], cold[i][2], s0[4], s0[5], s1[0], s1[4], s1[5]]
+                if alt { let o = cand(inp); return o.count == 5 ? [o[0], o[4]] : [] }
+                let o = base(inp); guard o.count == 4 else { return [] }
+                let s = ref([o[0], o[2]]); return s.count == 1 ? [o[0], s[0]] : []
+            }
+            try err.check(); return tk ? cand : nil
+        }) ?? nil
+        if let won { launchCacheLock.withLock { pairUpmixSums8 = won } }
+        HC.logLine("[qwen4-fused-input-sums] \(won != nil ? "on" : "off")\n")
     }
 }
