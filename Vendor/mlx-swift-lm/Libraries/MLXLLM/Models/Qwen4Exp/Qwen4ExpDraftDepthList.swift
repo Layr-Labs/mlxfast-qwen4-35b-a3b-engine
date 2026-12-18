@@ -32,7 +32,7 @@ enum Qwen4ExpDraftDepthList {
     nonisolated(unsafe) static var rescoreKOverride: Int? = {
         guard let raw = env("DARKBLOOM_QWEN4_MTP_RESCORE_K")?.lowercased() else { return nil }
         if raw == "block" { return blockMode }
-        return Int(raw).map { max(0, min($0, 64)) } ?? 0
+        return Int(raw).map { max(0, min($0, 1536)) } ?? 0
     }()
     static let blockMode = -1
 
