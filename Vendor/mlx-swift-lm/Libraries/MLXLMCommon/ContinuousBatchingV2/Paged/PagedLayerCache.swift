@@ -130,6 +130,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         package var failed = false
         /// The raw index keys and positions the owner appends on adoption.
         package var indexWindow: (rawKeys: MLXArray, positions: MLXArray)?
+        /// Non-retaining owner bank identity when fused `pair8` already wrote this window's index rows.
+        package weak var indexWrittenKeys: MLXArray?
+        package weak var indexWrittenPos: MLXArray?
 
         fileprivate init(
             owner: PagedLayerCache, serial: UInt64, frontier: Int, width: Int, fence: MLXArray
@@ -3750,14 +3753,32 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    public static var qwen4Pair8FusedIndexEnabled: Bool {
+        PagedDirectVectorSDPA.pair8FusedIndexEnabled
+    }
+
+    /// The real row's cursor already moved past window A: a plain nil would let
+    /// the per-window fallback write at the wrong slots, so record a write fault.
+    /// (A lead window's view instead marks its ahead window failed.)
+    private func refusePair8AfterReservation(_ dtype: DType) {
+        guard aheadWindow == nil else { return }
+        _ = pool.writeValidation.refuse(
+            "paired QSA attention declined after its row reservation", expected: dtype,
+            layerIndex: layerIndex)
+    }
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
     /// slots in one Metal launch (`PagedDirectVectorSDPA.writeAndAttendGatedPair8`).
     /// Returns `nil` before any state mutation when ineligible.
     public func qwen4AttendDenseGatedPair8(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        indexWrite: (rawKeys: MLXArray, destKeys: MLXArray, destPos: MLXArray)? = nil
+    ) -> (
+        first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray,
+        viewB: PagedLayerCache, wroteIndex: Bool
+    )? {
         guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.shape == [1, 16, 8, PagedDirectVectorSDPA.headDim],
@@ -3810,13 +3831,24 @@ extension PagedLayerCache {
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
             ownerRow.canReserveAhead(at: frontier + 4, count: 4),
+            // Each 4-row half must be a window the per-window causal verify serves
+            // (one 8-row call, 8 x 8 = 64 query simdgroups, is past its bound of 32).
             PagedCausalVectorVerify.applies(
-                enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
+                keysStart: 0, keys: frontier + 4,
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 1 + $0) }),
+            PagedCausalVectorVerify.applies(
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
                 keysStart: 0, keys: frontier + 8,
-                columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 5 + $0) })
         else { return nil }
         let probePlan = rowA.cachedSelectedGatherPlan()
+        // Positions frontier ..< frontier + 8 need at most one page the owner has
+        // not allocated yet; it must come from the group's one segment, so the
+        // reservations below cannot grow a segment once the row cursor moved.
+        let newPages = (frontier + 7) / PagedDirectVectorSDPA.pageSize + 1 - ownerRow.table.count
         guard probePlan.segmentIDs.count == 1,
+            newPages <= 0 || (newPages == 1 && group.hasFreePage),
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
@@ -3857,6 +3889,7 @@ extension PagedLayerCache {
             !pool.writeValidation.isFaulted, aheadB.absoluteOffset == frontier + 8
         else {
             aheadWindow?.failed = true
+            refusePair8AfterReservation(queries.dtype)
             return nil
         }
         let plan = aheadB.cachedSelectedGatherPlan()
@@ -3868,9 +3901,10 @@ extension PagedLayerCache {
                 group: group, segment: segment, plan: plan,
                 pages: aheadB.table, offsets: cachedPositionOffsets,
                 writeSlotsA: writeSlotsA, writeSlotsB: writeSlotsB,
-                frontier: frontier, scale: scale)
+                frontier: frontier, scale: scale, indexWrite: indexWrite)
         else {
             aheadWindow?.failed = true
+            refusePair8AfterReservation(queries.dtype)
             return nil
         }
         PagedCausalVectorVerify.record()
@@ -3901,7 +3935,7 @@ extension PagedLayerCache {
         Qwen4DenseDecodeReadInvocation.record(width: 4)
 
         let out = finishAttentionCall(direct.output)
-        return (out[0..., 0 ..< 4, 0...], out[0..., 4 ..< 8, 0...], out, direct.sums, viewB)
+        return (out[0..., 0 ..< 4, 0...], out[0..., 4 ..< 8, 0...], out, direct.sums, viewB, direct.wroteIndex)
     }
 
     private func qwen4AttendDenseGatedWindow(

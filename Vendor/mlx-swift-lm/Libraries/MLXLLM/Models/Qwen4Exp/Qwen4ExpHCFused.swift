@@ -3433,6 +3433,180 @@ private let windowPairNormSource: String? = {
             """)
 }()
 
+/// `windowPairNormSource` that also writes `lsums[tok8][c]`: the sum of the
+/// eight normed values `8c ..< 8c + 8` of that token, as the projection reads
+/// them (BF16 to float) and in its order. Two threads hold eight values; the
+/// right one continues the left one's sum. nil if the text changed shape.
+private let windowPairNormSumsSource: String? = windowPairNormSource.flatMap { text in
+    let tail = """
+        for (int i = 0; i < 4; ++i) {
+            float scaled = xs[i] * r;
+            float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed_p[base + i] = static_cast<T>(out);
+        }
+        """
+    guard text.components(separatedBy: tail).count == 2 else { return nil }
+    return text.replacingOccurrences(
+        of: tail,
+        with: """
+            float rounded[4];
+            for (int i = 0; i < 4; ++i) {
+                float scaled = xs[i] * r;
+                float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+                float out = scaled * factor;
+                const T stored = static_cast<T>(out);
+                normed_p[base + i] = stored;
+                rounded[i] = static_cast<float>(stored);
+            }
+            {
+                float sum = 0.0f;
+                for (int i = 0; i < 4; ++i) sum += rounded[i];
+                const float left = simd_shuffle_xor(sum, ushort(1));
+                if ((lid & 1u) != 0u) {
+                    float total = left;
+                    for (int i = 0; i < 4; ++i) total += rounded[i];
+                    lsums[tok8 * (4u * H / 8u) + (stream * H + lid * 4u) / 8u] = total;
+                }
+            }
+            """)
+}
+
+// `hc_window_project_pair` with NSG SIMD groups and PB blocks a pass, one
+// 16-byte activation load a token where `x` and `x2` are 16-byte aligned (WIDE), and
+// each token's eight-value sums read from `xs` (`windowPairNormSumsSource`) on
+// the down rows. Every lane still adds its blocks' terms in block order, pass
+// by pass, before the one simd_sum: the same bits.
+private let windowPairSumsProjectionHeader = """
+    template <typename T, int N, int R, bool HOIST, int NSG, int PB, bool WIDE>
+    inline void hc_window_project_sums(
+        const device T* x, const device T* x2, const device float* xs, const device uint* w,
+        const device T* scales, const device T* biases, device T* combined,
+        device T* combined2, device T* act, device T* act2,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int PBLOCKS = PB;
+        constexpr int PASSES = blocks / PBLOCKS;
+        constexpr int STEP = PBLOCKS / NSG;
+        constexpr int OUTS = 8 * R;
+        constexpr int OWN = OUTS / NSG;
+        static_assert(STEP >= 1 && OWN >= 1 && PASSES * PBLOCKS == blocks && OWN * NSG == OUTS,
+                      "HC pair sums geometry");
+        static_assert(OUTS * PBLOCKS <= 128, "HC pair 16 KiB staging");
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        float acc[OWN];
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (int p = 0; p < PASSES; ++p) {
+            if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uchar4 qa[HOIST ? STEP : 1][R][N / 4];
+            float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
+            if (HOIST) {
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < STEP; ++u) {
+                    const uint b = uint(p * PBLOCKS) + sg * uint(STEP) + uint(u);
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, (b * 32u + lane) * uint(N),
+                                          qa[u], sa[u], ba[u]);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < STEP; ++u) {
+                const uint local_b = sg * uint(STEP) + uint(u);
+                const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+                uchar4 q[R][N / 4];
+                float s[R], bias[R];
+                if (HOIST) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                        s[r] = sa[u][r];
+                        bias[r] = ba[u][r];
+                    }
+                } else {
+                    hc_pair_load<T, N, R>(w, scales, biases, row0, col, q, s, bias);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < 8; ++t) {
+                    const device T* xt = t < 4 ? x + uint(t) * 8192u : x2 + uint(t - 4) * 8192u;
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    if (N == 8) {
+                        if (WIDE) {
+                            const uint4 q4 = *(const device uint4*)(xt + col);
+                            xv[0] = float4(as_type<vec<T, 4>>(q4.xy));
+                            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(q4.zw));
+                        } else {
+                            const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                            xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(ushort4(a[N / 4 - 1])));
+                        }
+                        sum = xs[uint(t) * 1024u + col / 8u];
+                    } else {
+                        const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+                        xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                        for (int k = 0; k < 4; ++k) sum += xv[0][k];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < N / 4; ++j) {
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                        }
+                        const float value = s[r] * dot + sum * bias[r];
+                        partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int o = 0; o < OWN; ++o) {
+                const uint out_idx = uint(o * NSG) + sg;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < PBLOCKS; ++i) {
+                    acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int o = 0; o < OWN; ++o) {
+            const float reduced = simd_sum(acc[o]);
+            if (lane == 0u) {
+                const uint out_idx = uint(o * NSG) + sg;
+                const uint token = out_idx / uint(R);
+                const uint row = row0 + out_idx % uint(R);
+                const T value = T(reduced);
+                device T* c = token < 4u ? combined : combined2;
+                device T* act_p = token < 4u ? act : act2;
+                const uint tk = token & 3u;
+                c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
+                if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+            }
+        }
+    }
+    """
+
+// 4 SIMD groups (128 threads) a threadgroup, the same 132 threadgroups and
+// 16 KiB staging: inject PB=16 (4 passes), down R=2 rows PB=8 (4 passes).
+private let windowPairSumsProjectionSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[16 * 8 * 32];
+    if (tg < 4u) {
+        hc_window_project_sums<T, 4, 1, HOIST, 4, 16, false>(x, x2, xs, inject_w, inject_s,
+            inject_b, combined, combined2, act, act2, partial, tg, sg, lane);
+    } else if (((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(x2)) & 15ul) == 0) {
+        hc_window_project_sums<T, 8, 2, HOIST, 4, 8, true>(x, x2, xs, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
+    } else {
+        hc_window_project_sums<T, 8, 2, HOIST, 4, 8, false>(x, x2, xs, down_w, down_s, down_b,
+            combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane);
+    }
+    """
+
 extension Qwen4ExpHCWindow {
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC=0`.
     static let pairEnabled: Bool = {
@@ -3503,9 +3677,47 @@ extension Qwen4ExpHCWindow {
     struct Pair: Sendable {
         let norm: MLXFast.MLXFastKernel.Launch
         let project: MLXFast.MLXFastKernel.Launch
+        /// The norm also writing the eight-value sums, and the projection
+        /// reading them (`qualifySums`); nil keeps `norm` and `project`.
+        var sums: (
+            norm: MLXFast.MLXFastKernel.Launch,
+            normP2: MLXFast.MLXFastKernel.Launch?,
+            project: MLXFast.MLXFastKernel.Launch,
+            projectFactors: MLXFast.MLXFastKernel.Launch?
+        )? = nil
 
         /// A's and B's twelve window inputs (same bank) -> each window's four.
         func callAsFunction(_ a: [MLXArray], _ b: [MLXArray]) -> ([MLXArray], [MLXArray])? {
+            if let sums {
+                let h0: MLXArray
+                let n0: MLXArray
+                let h1: MLXArray
+                let n1: MLXArray
+                let ls: MLXArray
+                if let normP2 = sums.normP2 {
+                    let p1 = sums.norm([a[0], a[1], a[2], b[0], b[1], b[2]])
+                    guard p1.count == 3 else { return nil }
+                    let p2 = normP2([p1[0], p1[1], a[3], a[4], a[5], p1[2]])
+                    guard p2.count == 3 else { return nil }
+                    (h0, h1, n0, n1, ls) = (p1[0], p1[1], p2[0], p2[1], p2[2])
+                } else {
+                    let n = sums.norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
+                    guard n.count == 5 else { return nil }
+                    (h0, n0, h1, n1, ls) = (n[0], n[1], n[2], n[3], n[4])
+                }
+                let p: [MLXArray]
+                if let projF = sums.projectFactors {
+                    let downF = Qwen4ExpHCWindow.cachedProjFactors(
+                        for: a[6], scales: a[7], biases: a[8])
+                    let injF = Qwen4ExpHCWindow.cachedProjFactors(
+                        for: a[9], scales: a[10], biases: a[11])
+                    p = projF([n0, n1, ls, a[6], downF, a[9], injF])
+                } else {
+                    p = sums.project([n0, n1, ls, a[6], a[7], a[8], a[9], a[10], a[11]])
+                }
+                guard p.count == 4 else { return nil }
+                return ([h0, n0, p[0], p[1]], [h1, n1, p[2], p[3]])
+            }
             let n = norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
             guard n.count == 4 else { return nil }
             let p = project([n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]])
@@ -3553,14 +3765,20 @@ extension Qwen4ExpHCWindow {
         }
         guard !slot.upSpent, let a = slot.firstOut, let b = slot.second, a.count == 4,
             b.count == 4, x[0] === a[2], x[4] === a[1], x[5] === a[3],
-            let launch = Qwen4ExpHCFused.pairUpmixLaunch()
+            let plan = Qwen4ExpHCFused.pairUpmixPlan()
         else { return nil }
         slot.upSpent = true
         let shapes = [[1, 4, 260], [1, 4, 8192], [1, 4, 256]]
         for (j, k) in [0, 4, 5].enumerated() {
             guard x[k].shape == shapes[j], x[k].dtype == .bfloat16 else { return nil }
         }
-        let out = launch(x + [b[2], b[1], b[3]])
+        let out: [MLXArray]
+        if plan.factors {
+            let f = cachedUpmixFactors(for: x[1], scales: x[2], biases: x[3])
+            out = plan.launch([x[0], x[1], f, x[4], x[5], b[2], b[1], b[3]])
+        } else {
+            out = plan.launch(x + [b[2], b[1], b[3]])
+        }
         guard out.count == 4 else { return nil }
         slot.up = ([b[2], x[1], x[2], x[3], b[1], b[3]], [out[2], out[3]])
         return [out[0], out[1]]
@@ -3647,7 +3865,699 @@ extension Qwen4ExpHCWindow {
             return result
         }
         try error.check()
-        return faster ? pair : nil
+        let forcePairChild = pairNormFastMode == .forceVec512 || pairNormFastMode == .forceSplit64
+            || pairProjFactorsMode == .force
+        return (faster || forcePairChild) ? qualifySums(pair, inputs) : nil
+    }
+
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_HC_SUMS=0` keeps the pair projection
+    /// adding each token's eight activations in every threadgroup.
+    static let pairSumsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_HC_NORM_FAST=0|race|force|vec512|split64`.
+    private enum PairNormFastMode { case off, race, forceVec512, forceSplit64 }
+    private static let pairNormFastMode: PairNormFastMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_NORM_FAST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "vec512" { return .forceVec512 }
+        if raw == "force" || raw == "split64" { return .forceSplit64 }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_HC_PROJ_FACTORS=0|race|force`.
+    private enum PairProjFactorsMode { case off, race, force }
+    private static let pairProjFactorsMode: PairProjFactorsMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_PROJ_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return .force }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+
+    private final class HCFactorCopy: @unchecked Sendable {
+        weak var weight: MLXArray?
+        let words: MLXArray
+        init(weight: MLXArray, words: MLXArray) {
+            self.weight = weight
+            self.words = words
+        }
+    }
+    private static let hcFactorLock = NSLock()
+    nonisolated(unsafe) private static var projFactorWords = [ObjectIdentifier: HCFactorCopy]()
+    nonisolated(unsafe) private static var upmixFactorWords = [ObjectIdentifier: HCFactorCopy]()
+
+    static func interleaveFactors(_ scales: MLXArray, _ biases: MLXArray) -> MLXArray {
+        let high = biases.view(dtype: .uint16).asType(.uint32) * MLXArray(UInt32(65_536))
+        return contiguous(high + scales.view(dtype: .uint16).asType(.uint32))
+    }
+
+    static func cachedProjFactors(
+        for weight: MLXArray, scales: MLXArray, biases: MLXArray
+    ) -> MLXArray {
+        let key = ObjectIdentifier(weight)
+        if let found = hcFactorLock.withLock({ projFactorWords[key] }), found.weight === weight {
+            return found.words
+        }
+        let words = interleaveFactors(scales, biases)
+        return hcFactorLock.withLock {
+            if let existing = projFactorWords[key], existing.weight === weight {
+                return existing.words
+            }
+            projFactorWords[key] = HCFactorCopy(weight: weight, words: words)
+            return words
+        }
+    }
+
+    static func cachedUpmixFactors(
+        for weight: MLXArray, scales: MLXArray, biases: MLXArray
+    ) -> MLXArray {
+        let key = ObjectIdentifier(weight)
+        if let found = hcFactorLock.withLock({ upmixFactorWords[key] }), found.weight === weight {
+            return found.words
+        }
+        let words = interleaveFactors(scales, biases)
+        return hcFactorLock.withLock {
+            if let existing = upmixFactorWords[key], existing.weight === weight {
+                return existing.words
+            }
+            upmixFactorWords[key] = HCFactorCopy(weight: weight, words: words)
+            return words
+        }
+    }
+
+    static func clearUpmixFactorCache() {
+        hcFactorLock.withLock { upmixFactorWords.removeAll() }
+    }
+
+    private static let pairNormSumsKernel: MLXFast.MLXFastKernel? = windowPairNormSumsSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_hc_norm_pair8_sums",
+            inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2",
+                "inject2"],
+            outputNames: ["hidden", "normed", "hidden2", "normed2", "lsums"], source: $0,
+            header: "", ensureRowContiguous: true)
+    }
+
+    private static let pairNormFastHeader = """
+using namespace metal;
+template <typename W>
+inline float4 hc_norm_load_w4(const device W* p) {
+  return float4(static_cast<float>(p[0]), static_cast<float>(p[1]),
+                static_cast<float>(p[2]), static_cast<float>(p[3]));
+}
+template <>
+inline float4 hc_norm_load_w4<bfloat16_t>(const device bfloat16_t* p) {
+  return float4(as_type<vec<bfloat16_t, 4>>(ushort4(*(const device packed_ushort4*)p)));
+}
+template <>
+inline float4 hc_norm_load_w4<float>(const device float* p) {
+  return float4(*(const device packed_float4*)p);
+}
+
+"""
+
+    /// Vectorized `packed_ushort4` single-launch `pairNormSums` (`32 TGs x 512t`, `17/20 GPR`, `68 B` TGP, `0 B` spill).
+    private static let pairNormSumsVec512Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_pair8_sums_vec512",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2", "inject2"],
+        outputNames: ["hidden", "normed", "hidden2", "normed2", "lsums"],
+        source: """
+static_assert(alignof(packed_ushort4) == 2 && alignof(packed_float4) == 4, "packed align");
+const uint lid = thread_position_in_threadgroup.x, stream = threadgroup_position_in_grid.y;
+const uint tok8 = threadgroup_position_in_grid.z, tok = tok8 & 3u;
+const bool second = tok8 >= 4u;
+const uint simd_gid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const auto hyper_p = second ? hyper2 : hyper, branch_p = second ? branch2 : branch, inject_p = second ? inject2 : inject;
+device T* hidden_p = second ? hidden2 : hidden;
+device T* normed_p = second ? normed2 : normed;
+const T g = inject_p[tok * 4u + stream];
+const uint off = lid * 4u;
+const size_t h_off = (size_t(tok) * 4u + stream) * size_t(H) + off, b_off = size_t(tok) * size_t(H) + off;
+const vec<T, 4> hv = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(hyper_p + h_off)));
+const vec<T, 4> bv = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(branch_p + b_off)));
+vec<T, 4> out_h; float xs[4]; float total = 0.0f;
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i) {
+  const T weighted = bv[i] * g, h = hv[i] + weighted;
+  out_h[i] = h;
+  const float y = static_cast<float>(h), sq = y * y;
+  xs[i] = y; total = sq + total;
+}
+*(device packed_ushort4*)(hidden_p + h_off) = as_type<ushort4>(out_h);
+threadgroup float shared[16]; threadgroup float row_sum[1];
+const float partial = simd_sum(total);
+if (lane == 0u) shared[simd_gid] = partial;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float sum = simd_sum((lid < 16u) ? shared[lid] : 0.0f);
+if (lid == 0u) row_sum[0] = sum;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float r = metal::precise::rsqrt(row_sum[0] * inv[0] + eps[0]);
+const float4 wv = hc_norm_load_w4<WT>(weight + size_t(stream) * size_t(H) + off);
+vec<T, 4> out_n; float rounded[4];
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i) {
+  const T stored = static_cast<T>((xs[i] * r) * (1.0f + wv[i]));
+  out_n[i] = stored; rounded[i] = static_cast<float>(stored);
+}
+*(device packed_ushort4*)(normed_p + h_off) = as_type<ushort4>(out_n);
+float s = 0.0f; for (int i = 0; i < 4; ++i) s += rounded[i];
+const float left = simd_shuffle_xor(s, ushort(1));
+if ((lid & 1u) != 0u) {
+  float tot = left; for (int i = 0; i < 4; ++i) tot += rounded[i];
+  lsums[tok8 * (4u * uint(H) / 8u) + (stream * uint(H) + off) / 8u] = tot;
+}
+""",
+        header: pairNormFastHeader, ensureRowContiguous: true)
+
+    /// 64-TG (`256` threads/TG, saturates all 40 M5 Max cores!) Pass 1 (`17 GPR`, `0 B` TGP, `0 B` spill).
+    private static let pairNormSums64P1Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_pair8_64tg_p1",
+        inputNames: ["hyper", "branch", "inject", "hyper2", "branch2", "inject2"],
+        outputNames: ["hidden", "hidden2", "sg_partials"],
+        source: """
+static_assert(alignof(packed_ushort4) == 2, "packed align");
+const uint lid = thread_position_in_threadgroup.x;
+const uint half_id = threadgroup_position_in_grid.y & 1u, stream = threadgroup_position_in_grid.y >> 1u;
+const uint tok8 = threadgroup_position_in_grid.z, tok = tok8 & 3u;
+const bool second = tok8 >= 4u;
+const uint simd_gid = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const auto hyper_p = second ? hyper2 : hyper, branch_p = second ? branch2 : branch, inject_p = second ? inject2 : inject;
+const auto hidden_p = second ? hidden2 : hidden;
+const T g = inject_p[tok * 4u + stream];
+const uint off = (half_id * 256u + lid) * 4u;
+const size_t h_off = (size_t(tok) * 4u + stream) * size_t(H) + off, b_off = size_t(tok) * size_t(H) + off;
+const vec<T, 4> hv = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(hyper_p + h_off)));
+const vec<T, 4> bv = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(branch_p + b_off)));
+vec<T, 4> out_h; float total = 0.0f;
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i) {
+  const T weighted = bv[i] * g, h = hv[i] + weighted;
+  out_h[i] = h;
+  const float y = static_cast<float>(h), sq = y * y;
+  total = sq + total;
+}
+*(device packed_ushort4*)(hidden_p + h_off) = as_type<ushort4>(out_h);
+const float partial = simd_sum(total);
+if (lane == 0u) sg_partials[(tok8 * 4u + stream) * 16u + half_id * 8u + simd_gid] = partial;
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    /// 64-TG (`256` threads/TG, ZERO TG barriers!) Pass 2 (`18 GPR`, `0 B` TGP, `0 B` spill).
+    private static let pairNormSums64P2Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_pair8_64tg_p2",
+        inputNames: ["hidden", "hidden2", "weight", "eps", "inv", "sg_partials"],
+        outputNames: ["normed", "normed2", "lsums"],
+        source: """
+static_assert(alignof(packed_ushort4) == 2 && alignof(packed_float4) == 4, "packed align");
+const uint lid = thread_position_in_threadgroup.x;
+const uint half_id = threadgroup_position_in_grid.y & 1u, stream = threadgroup_position_in_grid.y >> 1u;
+const uint tok8 = threadgroup_position_in_grid.z, tok = tok8 & 3u;
+const bool second = tok8 >= 4u;
+const uint lane = thread_index_in_simdgroup;
+const device T* hidden_p = second ? hidden2 : hidden;
+device T* normed_p = second ? normed2 : normed;
+const uint pbase = (tok8 * 4u + stream) * 16u;
+const float row_sum = simd_sum(lane < 16u ? sg_partials[pbase + lane] : 0.0f);
+const float r = metal::precise::rsqrt(row_sum * inv[0] + eps[0]);
+const uint off = (half_id * 256u + lid) * 4u;
+const size_t h_off = (size_t(tok) * 4u + stream) * size_t(H) + off;
+const vec<T, 4> hv = as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(hidden_p + h_off)));
+const float4 wv = hc_norm_load_w4<WT>(weight + size_t(stream) * size_t(H) + off);
+vec<T, 4> out_n; float rounded[4];
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 4; ++i) {
+  const T stored = static_cast<T>((static_cast<float>(hv[i]) * r) * (1.0f + wv[i]));
+  out_n[i] = stored; rounded[i] = static_cast<float>(stored);
+}
+*(device packed_ushort4*)(normed_p + h_off) = as_type<ushort4>(out_n);
+float s = 0.0f; for (int i = 0; i < 4; ++i) s += rounded[i];
+const float left = simd_shuffle_xor(s, ushort(1));
+if ((lid & 1u) != 0u) {
+  float tot = left; for (int i = 0; i < 4; ++i) tot += rounded[i];
+  lsums[tok8 * (4u * uint(H) / 8u) + (stream * uint(H) + off) / 8u] = tot;
+}
+""",
+        header: pairNormFastHeader, ensureRowContiguous: true)
+
+    /// Interleaved uint32 factors + double-buffered prefetch (`51 GPR` vs `110 GPR`, `16 KiB` TGP, `0 B` spill).
+    private static let pairProjectSumsFactorsHeader = """
+using namespace metal;
+template <typename T, int N, int R, int NSG, int PB>
+inline void hc_window_project_sums_factors(
+    const device T* x, const device T* x2, const device float* xs,
+    const device uint* w, const device uint* factors,
+    device T* combined, device T* combined2, device T* act, device T* act2,
+    threadgroup float* partial, uint row0, uint sg, uint lane, bool wide) {
+  constexpr int blocks = 8192 / (32 * N), PBLOCKS = PB, PASSES = blocks / PBLOCKS;
+  constexpr int STEP = PBLOCKS / NSG, OUTS = 8 * R, OWN = OUTS / NSG;
+  static_assert(STEP >= 1 && OWN >= 1 && PASSES * PBLOCKS == blocks && OWN * NSG == OUTS && OUTS * PBLOCKS <= 128, "HC geom");
+  static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "packed align");
+  float acc[OWN];
+  _Pragma("clang loop unroll(full)")
+  for (int o = 0; o < OWN; ++o) acc[o] = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int p = 0; p < PASSES; ++p) {
+    if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 next_w[R]; uint next_f[R];
+    {
+      const uint col0 = ((uint(p * PBLOCKS) + sg * uint(STEP)) * 32u + lane) * uint(N);
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        const uint pos = (row0 + uint(r)) * 8192u + col0;
+        if (N == 8) next_w[r] = uint2(*(const device packed_uint2*)(w + (pos >> 2u)));
+        else next_w[r].x = w[pos >> 2u];
+        next_f[r] = factors[pos >> 6u];
+      }
+    }
+    #pragma clang loop unroll(disable)
+    for (int u = 0; u < STEP; ++u) {
+      const uint local_b = sg * uint(STEP) + uint(u);
+      const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
+      uchar4 q[R][N / 4]; float s[R], bias[R];
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < R; ++r) {
+        q[r][0] = as_type<uchar4>(next_w[r].x);
+        if (N == 8) q[r][N / 4 - 1] = as_type<uchar4>(next_w[r].y);
+        s[r] = float(as_type<T>(ushort(next_f[r] & 0xffffu)));
+        bias[r] = float(as_type<T>(ushort(next_f[r] >> 16u)));
+      }
+      if (u + 1 < STEP) {
+        const uint ncol = col + 32u * uint(N);
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < R; ++r) {
+          const uint pos = (row0 + uint(r)) * 8192u + ncol;
+          if (N == 8) next_w[r] = uint2(*(const device packed_uint2*)(w + (pos >> 2u)));
+          else next_w[r].x = w[pos >> 2u];
+          next_f[r] = factors[pos >> 6u];
+        }
+      }
+      _Pragma("clang loop unroll(full)")
+      for (int t = 0; t < 8; ++t) {
+        const device T* xt = (t < 4 ? x : x2) + uint(t & 3) * 8192u;
+        float4 xv[N / 4]; float sum = 0.0f;
+        if (N == 8) {
+          if (wide) {
+            const uint4 q4 = *(const device uint4*)(xt + col);
+            xv[0] = float4(as_type<vec<T, 4>>(q4.xy));
+            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(q4.zw));
+          } else {
+            const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+            xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            xv[N / 4 - 1] = float4(as_type<vec<T, 4>>(ushort4(a[N / 4 - 1])));
+          }
+          sum = xs[uint(t) * 1024u + (col >> 3u)];
+        } else {
+          const device packed_ushort4* a = (const device packed_ushort4*)(xt + col);
+          xv[0] = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+          for (int k = 0; k < 4; ++k) sum += xv[0][k];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < R; ++r) {
+          float dot = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < N / 4; ++j)
+            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+          partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = s[r] * dot + sum * bias[r];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int o = 0; o < OWN; ++o) {
+      const uint out_idx = uint(o * NSG) + sg;
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < PBLOCKS; ++i)
+        acc[o] += partial[(out_idx * uint(PBLOCKS) + uint(i)) * 32u + lane];
+    }
+  }
+  _Pragma("clang loop unroll(full)")
+  for (int o = 0; o < OWN; ++o) {
+    const float reduced = simd_sum(acc[o]);
+    if (lane == 0u) {
+      const uint out_idx = uint(o * NSG) + sg, token = out_idx / uint(R), row = row0 + out_idx % uint(R);
+      const T value = T(reduced);
+      device T* c = token < 4u ? combined : combined2;
+      device T* act_p = token < 4u ? act : act2;
+      const uint tk = token & 3u;
+      c[tk * 260u + (N == 8 ? 0u : 256u) + row] = value;
+      if (N == 8) act_p[tk * 256u + row] = hca_activate(value);
+    }
+  }
+}
+
+"""
+
+    private static let pairProjectSumsFactorsKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8_sums_factors",
+        inputNames: ["x", "x2", "xs", "down_w", "down_f", "inject_w", "inject_f"],
+        outputNames: ["combined", "act", "combined2", "act2"],
+        source: """
+const uint tg = threadgroup_position_in_grid.y, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+threadgroup float partial[16 * 8 * 32];
+if (tg < 4u) {
+  hc_window_project_sums_factors<T, 4, 1, 4, 16>(x, x2, xs, inject_w, inject_f,
+      combined, combined2, act, act2, partial, tg, sg, lane, false);
+} else {
+  const bool wide = ((reinterpret_cast<ulong>(x) | reinterpret_cast<ulong>(x2)) & 15ul) == 0ul;
+  hc_window_project_sums_factors<T, 8, 2, 4, 8>(x, x2, xs, down_w, down_f,
+      combined, combined2, act, act2, partial, 2u * (tg - 4u), sg, lane, wide);
+}
+""",
+        header: qwen4HCActHeader + "\n" + pairProjectSumsFactorsHeader,
+        ensureRowContiguous: true)
+
+    private static let pairProjectSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_pair8_sums",
+        inputNames: [
+            "x", "x2", "xs", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
+        ],
+        outputNames: ["combined", "act", "combined2", "act2"],
+        source: windowPairSumsProjectionSource,
+        header: qwen4HCActHeader + windowPairProjectionHeader + windowPairSumsProjectionHeader,
+        ensureRowContiguous: true)
+
+    /// `pair` with the sums launches where all eight outputs equal `pair`'s
+    /// bit for bit on every sample at three input scales; else `pair`.
+    /// Also qualifies & cold-races 40-core/vectorized `pairNormSums` and
+    /// interleaved-factor `pairProjectSums` (`51 GPR`, `176 MB >> 48 MB` SLC).
+    private static func qualifySums(_ pair: Pair, _ inputs: [([MLXArray], [MLXArray])]) -> Pair {
+        hcFactorLock.withLock { projFactorWords.removeAll() }
+        guard pairSumsEnabled, let normKernel = pairNormSumsKernel, !inputs.isEmpty,
+            let first = inputs.first?.0, first.count == 12
+        else { return pair }
+        let x = [1, 4, 8192]
+        let wt = first[3].dtype
+        let qualified = try? withError { fault -> Pair? in
+            var candidate = pair
+            let baseNorm = normKernel.prepare(
+                template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
+                grid: (512, 4, 8), threadGroup: (512, 1, 1),
+                outputShapes: [x, x, x, x, [8 * 1024]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32])
+            let baseProj = pairProjectSumsKernel.prepare(
+                template: [("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled)],
+                grid: (128, 132, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+            candidate.sums = (norm: baseNorm, normP2: nil, project: baseProj, projectFactors: nil)
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (a, b) in inputs {
+                for scale in [Float(1), 30, 0.01] {
+                    func scaled(_ v: [MLXArray]) -> [MLXArray] {
+                        [(v[0] * scale).asType(.bfloat16), (v[1] * scale).asType(.bfloat16)]
+                            + Array(v[2...])
+                    }
+                    let (sa, sb) = scale == 1 ? (a, b) : (scaled(a), scaled(b))
+                    guard let want = pair(sa, sb), let got = candidate(sa, sb) else { return nil }
+                    let ref = want.0 + want.1
+                    let out = got.0 + got.1
+                    try fault.check()
+                    guard ref.count == 8, out.count == 8 else { return nil }
+                    var same: [MLXArray] = []
+                    for (r, o) in zip(ref, out) {
+                        if r.shape == o.shape && r.dtype == o.dtype {
+                            same.append(arrayEqual(r.view(dtype: .uint16), o.view(dtype: .uint16)))
+                        } else {
+                            same.append(MLXArray(false))
+                        }
+                    }
+                    try checkedEval(same)
+                    try fault.check()
+                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+
+            // (C)(i) Vectorized 512t (32 TGs, 15 GPR) & 64-TG 40-core saturation (256t, 0 B TGP)
+            if pairNormFastMode != .off {
+                var normNote = "off"
+                let pickedNorm = (try? withError { nf -> (MLXFast.MLXFastKernel.Launch, MLXFast.MLXFastKernel.Launch?)? in
+                    let vec512 = pairNormSumsVec512Kernel.prepare(
+                        template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048)],
+                        grid: (512, 4, 8), threadGroup: (512, 1, 1),
+                        outputShapes: [x, x, x, x, [8 * 1024]],
+                        outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16, .float32])
+                    let p1 = pairNormSums64P1Kernel.prepare(
+                        template: [("T", DType.bfloat16), ("H", 2048)],
+                        grid: (256, 8, 8), threadGroup: (256, 1, 1),
+                        outputShapes: [x, x, [32 * 16]],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32])
+                    let p2 = pairNormSums64P2Kernel.prepare(
+                        template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048)],
+                        grid: (256, 8, 8), threadGroup: (256, 1, 1),
+                        outputShapes: [x, x, [8 * 1024]],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32])
+                    try nf.check()
+
+                    func checkNorm(_ got: [MLXArray], _ want: [MLXArray]) throws -> Bool {
+                        guard got.count == 5, want.count == 5 else { return false }
+                        var checks: [MLXArray] = []
+                        for j in 0 ..< 5 {
+                            let bits: DType = want[j].dtype.size == 2 ? .uint16 : .uint32
+                            checks.append(
+                                arrayEqual(got[j].view(dtype: bits), want[j].view(dtype: bits)))
+                        }
+                        try checkedEval(checks)
+                        try nf.check()
+                        return checks.allSatisfy { $0.item(Bool.self) }
+                    }
+
+                    var okVec = true
+                    var ok64 = true
+                    for (a, b) in inputs {
+                        for scale in [Float(1), 30, 0.01] {
+                            let hA = scale == 1 ? a[0] : (a[0] * scale).asType(.bfloat16)
+                            let bA = scale == 1 ? a[1] : (a[1] * scale).asType(.bfloat16)
+                            let hB = scale == 1 ? b[0] : (b[0] * scale).asType(.bfloat16)
+                            let bB = scale == 1 ? b[1] : (b[1] * scale).asType(.bfloat16)
+                            let want = baseNorm([hA, bA, a[2], a[3], a[4], a[5], hB, bB, b[2]])
+                            try nf.check()
+                            if okVec {
+                                let g = vec512([hA, bA, a[2], a[3], a[4], a[5], hB, bB, b[2]])
+                                try nf.check()
+                                if !(try checkNorm(g, want)) { okVec = false }
+                            }
+                            if ok64 {
+                                let r1 = p1([hA, bA, a[2], hB, bB, b[2]])
+                                try nf.check()
+                                if r1.count == 3 {
+                                    let r2 = p2([r1[0], r1[1], a[3], a[4], a[5], r1[2]])
+                                    try nf.check()
+                                    if r2.count == 3 {
+                                        let g = [r1[0], r2[0], r1[1], r2[1], r2[2]]
+                                        if !(try checkNorm(g, want)) { ok64 = false }
+                                    } else { ok64 = false }
+                                } else { ok64 = false }
+                            }
+                        }
+                    }
+                    guard okVec || ok64 else { normNote = "mismatch"; return nil }
+                    switch pairNormFastMode {
+                    case .off: return nil
+                    case .forceVec512:
+                        guard okVec else { normNote = "vec512 mismatch"; return nil }
+                        normNote = "bit-exact, forced=vec512"
+                        return (vec512, nil)
+                    case .forceSplit64:
+                        guard ok64 else { normNote = "split64 mismatch"; return nil }
+                        normNote = "bit-exact, forced=split64"
+                        return (p1, p2)
+                    case .race:
+                        // 80-block ring = full 40-layer decode cycle working set.
+                        let ringCount = 80
+                        var rHA: [MLXArray] = []
+                        var rBA: [MLXArray] = []
+                        var rIA: [MLXArray] = []
+                        var rHB: [MLXArray] = []
+                        var rBB: [MLXArray] = []
+                        var rIB: [MLXArray] = []
+                        var rW: [MLXArray] = []
+                        let zeroW = MLXArray(Float(0)).asType(wt)
+                        try checkedEval(zeroW)
+                        for idx in 0 ..< ringCount {
+                            let src = inputs[idx % inputs.count]
+                            let sc: Float = idx % 2 == 0 ? 1.0 : 3.0
+                            let s0 = UInt64(9750 + idx * 6)
+                            let h0 = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(s0)) * sc).asType(.bfloat16)
+                            let b0 = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(s0 + 1)) * sc).asType(.bfloat16)
+                            let i0 = (sigmoid(MLXRandom.normal([1, 4, 4], key: MLXRandom.key(s0 + 2))) * 2).asType(.bfloat16)
+                            let h1 = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(s0 + 3)) * sc).asType(.bfloat16)
+                            let b1 = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(s0 + 4)) * sc).asType(.bfloat16)
+                            let i1 = (sigmoid(MLXRandom.normal([1, 4, 4], key: MLXRandom.key(s0 + 5))) * 2).asType(.bfloat16)
+                            let wc = src.0[3] + zeroW
+                            try checkedEval(h0, b0, i0, h1, b1, i1, wc)
+                            rHA.append(h0); rBA.append(b0); rIA.append(i0)
+                            rHB.append(h1); rBB.append(b1); rIB.append(i1)
+                            rW.append(wc)
+                        }
+                        let epsA = first[4]
+                        let invA = first[5]
+                        func runNormRing(_ mode: Int) -> [MLXArray] {
+                            var outs: [MLXArray] = []
+                            outs.reserveCapacity(ringCount * 5)
+                            for idx in 0 ..< ringCount {
+                                if mode == 1 {
+                                    outs.append(contentsOf: vec512([rHA[idx], rBA[idx], rIA[idx], rW[idx], epsA, invA, rHB[idx], rBB[idx], rIB[idx]]))
+                                } else if mode == 2 {
+                                    let q1 = p1([rHA[idx], rBA[idx], rIA[idx], rHB[idx], rBB[idx], rIB[idx]])
+                                    if q1.count == 3 {
+                                        let q2 = p2([q1[0], q1[1], rW[idx], epsA, invA, q1[2]])
+                                        outs.append(contentsOf: q2)
+                                    }
+                                } else {
+                                    outs.append(contentsOf: baseNorm([rHA[idx], rBA[idx], rIA[idx], rW[idx], epsA, invA, rHB[idx], rBB[idx], rIB[idx]]))
+                                }
+                            }
+                            return outs
+                        }
+                        var best = 0
+                        var stats: [String] = []
+                        if okVec {
+                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                                runNormRing(alt ? 1 : best)
+                            }
+                            stats.append(String(format: "vec512=%.4f", r.ratio))
+                            if r.won { best = 1 }
+                        }
+                        if ok64 {
+                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                                runNormRing(alt ? 2 : best)
+                            }
+                            stats.append(String(format: "split64=%.4f", r.ratio))
+                            if r.won { best = 2 }
+                        }
+                        try nf.check()
+                        let lbl = best == 1 ? "selected vec512" : (best == 2 ? "selected split64" : "kept base")
+                        normNote = "bit-exact, \(lbl) (cold80: \(stats.joined(separator: ", ")))"
+                        if best == 1 { return (vec512, nil) }
+                        if best == 2 { return (p1, p2) }
+                        return nil
+                    }
+                }) ?? nil
+                if let pickedNorm, var s = candidate.sums {
+                    s.norm = pickedNorm.0
+                    s.normP2 = pickedNorm.1
+                    candidate.sums = s
+                }
+                FileHandle.standardError.write(
+                    Data("[qwen4-hc-pair-norm-fast] \(normNote)\n".utf8))
+            }
+
+            // (C)(ii) Interleaved uint32 factors + prefetch for pairProjectSums (51 GPR vs 110 GPR!)
+            if pairProjFactorsMode != .off {
+                var projNote = "off"
+                let pickedProj = (try? withError { pf -> MLXFast.MLXFastKernel.Launch? in
+                    let projF = pairProjectSumsFactorsKernel.prepare(
+                        template: [("T", DType.bfloat16)],
+                        grid: (128, 132, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [[1, 4, 260], [1, 4, 256], [1, 4, 260], [1, 4, 256]],
+                        outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                    try pf.check()
+                    var okProj = true
+                    for (a, b) in inputs {
+                        let dF = interleaveFactors(a[7], a[8])
+                        let iF = interleaveFactors(a[10], a[11])
+                        try checkedEval(dF, iF)
+                        for scale in [Float(1), 30, 0.01] {
+                            let hA = scale == 1 ? a[0] : (a[0] * scale).asType(.bfloat16)
+                            let bA = scale == 1 ? a[1] : (a[1] * scale).asType(.bfloat16)
+                            let hB = scale == 1 ? b[0] : (b[0] * scale).asType(.bfloat16)
+                            let bB = scale == 1 ? b[1] : (b[1] * scale).asType(.bfloat16)
+                            let nOut = baseNorm([hA, bA, a[2], a[3], a[4], a[5], hB, bB, b[2]])
+                            guard nOut.count == 5 else { return nil }
+                            let want = baseProj([nOut[1], nOut[3], nOut[4], a[6], a[7], a[8], a[9], a[10], a[11]])
+                            let got = projF([nOut[1], nOut[3], nOut[4], a[6], dF, a[9], iF])
+                            try pf.check()
+                            guard want.count == 4, got.count == 4 else { okProj = false; break }
+                            var checks: [MLXArray] = []
+                            for j in 0 ..< 4 {
+                                checks.append(arrayEqual(got[j].view(dtype: .uint16), want[j].view(dtype: .uint16)))
+                            }
+                            try checkedEval(checks)
+                            try pf.check()
+                            if !checks.allSatisfy({ $0.item(Bool.self) }) { okProj = false; break }
+                        }
+                        if !okProj { break }
+                    }
+                    guard okProj else { projNote = "mismatch"; return nil }
+                    if pairProjFactorsMode == .force {
+                        projNote = "bit-exact, forced"
+                        return projF
+                    }
+                    // 80 cloned HC proj blocks = 176 MB >> 48 MB M5 Max SLC.
+                    let ringCount = 80
+                    let zeroU = MLXArray(UInt32(0))
+                    let zeroB = MLXArray(Float(0)).asType(.bfloat16)
+                    try checkedEval(zeroU, zeroB)
+                    var rX0: [MLXArray] = []
+                    var rX1: [MLXArray] = []
+                    var rXS: [MLXArray] = []
+                    var rDW: [MLXArray] = []
+                    var rDS: [MLXArray] = []
+                    var rDB: [MLXArray] = []
+                    var rDF: [MLXArray] = []
+                    var rIW: [MLXArray] = []
+                    var rIS: [MLXArray] = []
+                    var rIB: [MLXArray] = []
+                    var rIF: [MLXArray] = []
+                    for idx in 0 ..< ringCount {
+                        let src = inputs[idx % inputs.count].0
+                        let (dw, ds, db) = try Qwen4ExpHCPrefillNax.cloneBank(
+                            src[6], src[7], src[8], zeroU: zeroU, zeroB: zeroB)
+                        let (iw, isc, ib) = try Qwen4ExpHCPrefillNax.cloneBank(
+                            src[9], src[10], src[11], zeroU: zeroU, zeroB: zeroB)
+                        let df = interleaveFactors(ds, db)
+                        let ifc = interleaveFactors(isc, ib)
+                        let sc: Float = idx % 2 == 0 ? 1.0 : 3.0
+                        let s0 = UInt64(9800 + idx * 3)
+                        let x0 = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(s0)) * sc).asType(.bfloat16)
+                        let x1 = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(s0 + 1)) * sc).asType(.bfloat16)
+                        let xs = (MLXRandom.normal([8 * 1024], key: MLXRandom.key(s0 + 2)) * sc).asType(.float32)
+                        try checkedEval(df, ifc, x0, x1, xs)
+                        rX0.append(x0); rX1.append(x1); rXS.append(xs)
+                        rDW.append(dw); rDS.append(ds); rDB.append(db); rDF.append(df)
+                        rIW.append(iw); rIS.append(isc); rIB.append(ib); rIF.append(ifc)
+                    }
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs: [MLXArray] = []
+                        outs.reserveCapacity(ringCount * 4)
+                        for idx in 0 ..< ringCount {
+                            if alt {
+                                outs.append(contentsOf: projF([rX0[idx], rX1[idx], rXS[idx], rDW[idx], rDF[idx], rIW[idx], rIF[idx]]))
+                            } else {
+                                outs.append(contentsOf: baseProj([rX0[idx], rX1[idx], rXS[idx], rDW[idx], rDS[idx], rDB[idx], rIW[idx], rIS[idx], rIB[idx]]))
+                            }
+                        }
+                        return outs
+                    }
+                    try pf.check()
+                    projNote = String(
+                        format: "bit-exact, %@ (cold80: factors=%.4f)",
+                        r.won ? "selected" : "kept base", r.ratio)
+                    return r.won ? projF : nil
+                }) ?? nil
+                if let pickedProj, var s = candidate.sums {
+                    s.projectFactors = pickedProj
+                    candidate.sums = s
+                } else {
+                    hcFactorLock.withLock { projFactorWords.removeAll() }
+                }
+                FileHandle.standardError.write(
+                    Data("[qwen4-hc-pair-proj-factors] \(projNote)\n".utf8))
+            }
+
+            return candidate
+        }
+        let chosen = qualified ?? nil
+        if chosen == nil { hcFactorLock.withLock { projFactorWords.removeAll() } }
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-pair] window pair sums \(chosen != nil ? "bit-exact, used" : "off")\n".utf8))
+        return chosen ?? pair
     }
 }
 
@@ -3664,9 +4574,24 @@ extension Qwen4ExpHCFused {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    nonisolated(unsafe) private static var pairUpmix8: MLXFast.MLXFastKernel.Launch?
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_HC_UPMIX_FACTORS=0|race|force`.
+    private enum PairUpmixFactorsMode { case off, race, force }
+    private static let pairUpmixFactorsMode: PairUpmixFactorsMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_HC_UPMIX_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return .force }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+
+    nonisolated(unsafe) private static var pairUpmix8:
+        (launch: MLXFast.MLXFastKernel.Launch, factors: Bool)?
 
     static func pairUpmixLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        launchCacheLock.withLock { pairUpmix8?.launch }
+    }
+
+    static func pairUpmixPlan() -> (launch: MLXFast.MLXFastKernel.Launch, factors: Bool)? {
         launchCacheLock.withLock { pairUpmix8 }
     }
 
@@ -3771,14 +4696,38 @@ extension Qwen4ExpHCFused {
             ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
         ensureRowContiguous: true)
 
+    /// Interleaved uint32 factors packed in `fp[4]` (`79 GPR <= 80, 0 B spill, 0 B TGP`),
+    /// derived directly from `pairUpmixReuseSource` so every op stays 0-ULP bit-exact.
+    private static let pairUpmixFactorsSource: String = pairUpmixReuseSource
+        .replacingOccurrences(of: "float scale[4], bias[4];", with: "uint fp[4];")
+        .replacingOccurrences(
+            of: "scale[s] = float(scales[row * 4u + lane / 8u]);",
+            with: "fp[s] = factors[row * 4u + (lane >> 3u)];")
+        .replacingOccurrences(
+            of: "bias[s] = float(biases[row * 4u + lane / 8u]);",
+            with: "")
+        .replacingOccurrences(
+            of: "v[t * 4 + s] = scale[s] * accum + sum * bias[s];",
+            with: "v[t * 4 + s] = float(as_type<T>(ushort(fp[s] & 0xffffu))) * accum + sum * float(as_type<T>(ushort(fp[s] >> 16u)));")
+
+    private static let pairUpmixFactorsKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_act_quad_pair8_factors",
+        inputNames: ["combined", "w", "factors", "normed", "act", "combined2", "normed2", "act2"],
+        outputNames: ["mixed", "injection", "mixed2", "injection2"],
+        source: pairUpmixFactorsSource,
+        header: (Qwen4ExpLaneSums.on("quad")
+            ? upmixHeader + "\n" + Qwen4ExpLaneSums.header : upmixHeader) + "\n",
+        ensureRowContiguous: true)
+
     /// After `preCheckQuadUpmix`. The pair launch beside two width-4 quad
     /// launches on each real up bank (A and B: fresh inputs on the same
     /// bank), kept only if all four outputs match bit for bit on every bank
-    /// and it is faster (`preferAlternative`). Its own error scope: a compile
-    /// or check failure leaves the two quad launches.
+    /// and it is faster (`preferAlternative`). Also qualifies & cold-races
+    /// interleaved-factor `pairUpmixFactors` across 80 cloned blocks (`178 MB >> SLC`).
     static func preCheckPairUpmix8(_ mixers: [Qwen4ExpGatedResidual]) {
         launchCacheLock.withLock { pairUpmix8 = nil }
-        var chosen: MLXFast.MLXFastKernel.Launch? = nil
+        Qwen4ExpHCWindow.clearUpmixFactorCache()
+        var chosen: (launch: MLXFast.MLXFastKernel.Launch, factors: Bool)? = nil
         defer {
             FileHandle.standardError.write(
                 Data("[qwen4-hc-pair] upmix pair8 \(chosen != nil ? "on" : "off")\n".utf8))
@@ -3787,7 +4736,7 @@ extension Qwen4ExpHCFused {
             Device.defaultDevice().deviceType == .gpu, !mixers.isEmpty,
             let quad = quadUpmixLaunch(tokens: 4)
         else { return }
-        let selected = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
+        let selected = try? withError { error -> (launch: MLXFast.MLXFastKernel.Launch, factors: Bool)? in
             let candidate = pairUpmixKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
@@ -3842,7 +4791,99 @@ extension Qwen4ExpHCFused {
                 return out
             }
             try error.check()
-            return faster ? candidate : nil
+            guard faster || pairUpmixFactorsMode == .force else { return nil }
+            var best: (launch: MLXFast.MLXFastKernel.Launch, factors: Bool) = (candidate, false)
+            if pairUpmixFactorsMode != .off {
+                var upNote = "off"
+                let pickedF = (try? withError { uf -> MLXFast.MLXFastKernel.Launch? in
+                    let candF = pairUpmixFactorsKernel.prepare(
+                        template: [("T", DType.bfloat16)],
+                        grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, 4, 2048], [1, 4, 4], [1, 4, 2048], [1, 4, 4]],
+                        outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+                    try uf.check()
+                    var okF = true
+                    for (a, b) in samples {
+                        let fw = Qwen4ExpHCWindow.interleaveFactors(a[2], a[3])
+                        try checkedEval(fw)
+                        for scale in [Float(1), 30, 0.01] {
+                            let c0 = scale == 1 ? a[0] : (a[0] * scale).asType(.bfloat16)
+                            let n0 = scale == 1 ? a[4] : (a[4] * scale).asType(.bfloat16)
+                            let t0 = scale == 1 ? a[5] : (a[5] * scale).asType(.bfloat16)
+                            let c1 = scale == 1 ? b[0] : (b[0] * scale).asType(.bfloat16)
+                            let n1 = scale == 1 ? b[4] : (b[4] * scale).asType(.bfloat16)
+                            let t1 = scale == 1 ? b[5] : (b[5] * scale).asType(.bfloat16)
+                            let want = candidate([c0, a[1], a[2], a[3], n0, t0, c1, n1, t1])
+                            let got = candF([c0, a[1], fw, n0, t0, c1, n1, t1])
+                            try uf.check()
+                            guard want.count == 4, got.count == 4 else { okF = false; break }
+                            var checks: [MLXArray] = []
+                            for j in 0 ..< 4 {
+                                checks.append(arrayEqual(got[j].view(dtype: .uint16), want[j].view(dtype: .uint16)))
+                            }
+                            try checkedEval(checks)
+                            try uf.check()
+                            if !checks.allSatisfy({ $0.item(Bool.self) }) { okF = false; break }
+                        }
+                        if !okF { break }
+                    }
+                    guard okF else { upNote = "mismatch"; return nil }
+                    if pairUpmixFactorsMode == .force {
+                        upNote = "bit-exact, forced"
+                        return candF
+                    }
+                    // 80 cloned upmix banks = 178 MB >> 48 MB M5 Max SLC.
+                    let ringCount = 80
+                    let zeroU = MLXArray(UInt32(0))
+                    let zeroB = MLXArray(Float(0)).asType(.bfloat16)
+                    try checkedEval(zeroU, zeroB)
+                    var rW: [MLXArray] = []
+                    var rS: [MLXArray] = []
+                    var rB: [MLXArray] = []
+                    var rF: [MLXArray] = []
+                    var rC0: [MLXArray] = []
+                    var rN0: [MLXArray] = []
+                    var rT0: [MLXArray] = []
+                    var rC1: [MLXArray] = []
+                    var rN1: [MLXArray] = []
+                    var rT1: [MLXArray] = []
+                    for idx in 0 ..< ringCount {
+                        let (sa, sb) = samples[idx % samples.count]
+                        let (wc, sc, bc) = try Qwen4ExpHCPrefillNax.cloneBank(
+                            sa[1], sa[2], sa[3], zeroU: zeroU, zeroB: zeroB)
+                        let fc = Qwen4ExpHCWindow.interleaveFactors(sc, bc)
+                        try checkedEval(fc)
+                        rW.append(wc); rS.append(sc); rB.append(bc); rF.append(fc)
+                        rC0.append(sa[0]); rN0.append(sa[4]); rT0.append(sa[5])
+                        rC1.append(sb[0]); rN1.append(sb[4]); rT1.append(sb[5])
+                    }
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        var outs: [MLXArray] = []
+                        outs.reserveCapacity(ringCount * 4)
+                        for idx in 0 ..< ringCount {
+                            if alt {
+                                outs.append(contentsOf: candF([rC0[idx], rW[idx], rF[idx], rN0[idx], rT0[idx], rC1[idx], rN1[idx], rT1[idx]]))
+                            } else {
+                                outs.append(contentsOf: candidate([rC0[idx], rW[idx], rS[idx], rB[idx], rN0[idx], rT0[idx], rC1[idx], rN1[idx], rT1[idx]]))
+                            }
+                        }
+                        return outs
+                    }
+                    try uf.check()
+                    upNote = String(
+                        format: "bit-exact, %@ (cold80: factors=%.4f)",
+                        r.won ? "selected" : "kept base", r.ratio)
+                    return r.won ? candF : nil
+                }) ?? nil
+                if let pickedF {
+                    best = (pickedF, true)
+                } else {
+                    Qwen4ExpHCWindow.clearUpmixFactorCache()
+                }
+                FileHandle.standardError.write(
+                    Data("[qwen4-hc-pair-upmix-factors] \(upNote)\n".utf8))
+            }
+            return best
         }
         chosen = selected ?? nil
         if let chosen { launchCacheLock.withLock { pairUpmix8 = chosen } }

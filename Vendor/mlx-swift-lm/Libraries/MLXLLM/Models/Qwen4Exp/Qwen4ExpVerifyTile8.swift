@@ -171,12 +171,21 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         return Self.$window.withValue(window, operation: body)
     }
 
-    func prepare(_ config: Qwen4ExpTextConfiguration, _ original: () -> Void) {
+    /// `outputBanks`: the model's `K 4096, N 2048` output projections, for
+    /// `qualifyOutputFactors`.
+    func prepare(
+        _ config: Qwen4ExpTextConfiguration, outputBanks: [Linear] = [],
+        _ original: () -> Void
+    ) {
         // A later prepare, even one that disables the route, supersedes this one.
         let current = lock.withLock {
             plan = nil
             generation &+= 1
             return generation
+        }
+        Self.factorLock.withLock {
+            Self.factorWords.removeAll()
+            Self.inputFactorWords.removeAll()
         }
         guard Self.enabled, Qwen4ExpTileQMV.applies(modelType: config.modelType),
             Qwen4ExpAffineQMM.isEnabled(), Qwen4ExpAffineQMV.isEnabled(),
@@ -257,6 +266,9 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                         ?? Self.qualifySums(
                             inputs, joined: joined, split: four.pairedInputSplit,
                             k: 2048, n: 12_352)
+                    if let sums = four.inputSums {
+                        four.inputSums = Self.qualifyInputFactors(sums, probes: inputs)
+                    }
                 }
                 if let joined = four.pairedOutput {
                     let outputs = probes.matching(k: 4096, n: 2048)
@@ -268,6 +280,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                         ?? Self.qualifySums(
                             outputs, joined: joined, split: four.pairedOutputSplit,
                             k: 4096, n: 2048)
+                }
+                if let sums = four.outputSums {
+                    four.outputSums = Self.qualifyOutputFactors(
+                        sums, probes: probes.matching(k: 4096, n: 2048), banks: outputBanks)
                 }
                 let msg = "[qwen4-pair-q8-sums] eight-row q8 launches read lane sums from one launch: input=\(four.inputSums != nil) output=\(four.outputSums != nil) split=\(four.inputSums?.mainSplit != nil),\(four.outputSums?.mainSplit != nil)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
@@ -1030,12 +1046,29 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         let main: MLXFast.MLXFastKernel.Launch
         let sumsSplit: MLXFast.MLXFastKernel.Launch?
         let mainSplit: MLXFast.MLXFastKernel.Launch?
+        /// `main` and `mainSplit` reading each (scale, bias) pair as one word of
+        /// `outputFactors(for:)` or lazy `inputFactors(for:scales:biases:)`.
+        var factorMain: MLXFast.MLXFastKernel.Launch? = nil
+        var factorSplit: MLXFast.MLXFastKernel.Launch? = nil
+        var factorLazy: Bool = false
+
+        private func factors(
+            for w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
+        ) -> MLXArray? {
+            if factorLazy {
+                return Qwen4ExpVerifyTile8.inputFactors(for: w, scales: scales, biases: biases)
+            }
+            return Qwen4ExpVerifyTile8.outputFactors(for: w)
+        }
 
         func callAsFunction(
             _ x: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
         ) -> [MLXArray] {
             let s = sums([x])
             guard s.count == 1 else { return [] }
+            if let factorMain, let words = factors(for: w, scales, biases) {
+                return factorMain([x, s[0], w, words])
+            }
             return main([x, s[0], w, scales, biases])
         }
 
@@ -1043,7 +1076,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             _ x: MLXArray, precomputedSums: MLXArray,
             _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
         ) -> [MLXArray] {
-            main([x, precomputedSums, w, scales, biases])
+            if let factorMain, let words = factors(for: w, scales, biases) {
+                return factorMain([x, precomputedSums, w, words])
+            }
+            return main([x, precomputedSums, w, scales, biases])
         }
 
         /// Rows `0 ..< 4` from `a`, the others from `b`; nil without split launches.
@@ -1053,9 +1089,427 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             guard let sumsSplit, let mainSplit else { return nil }
             let s = sumsSplit([a, b])
             guard s.count == 1 else { return [] }
+            if let factorSplit, let words = factors(for: w, scales, biases) {
+                return factorSplit([a, b, s[0], w, words])
+            }
             return mainSplit([a, b, s[0], w, scales, biases])
         }
     }
+
+    // MARK: Output projection factor words
+
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_OUT_FACTORS=0` keeps the summed eight-row
+    /// `K 4096, N 2048` launches reading the dense scales and biases.
+    private static let outputFactorsEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_MTP_PAIR_OUT_FACTORS")
+
+    /// A bank's copy; the weight is held weakly, only to confirm the identity.
+    private final class FactorCopy: @unchecked Sendable {
+        weak var weight: MLXArray?
+        let words: MLXArray
+        init(weight: MLXArray, words: MLXArray) {
+            self.weight = weight
+            self.words = words
+        }
+    }
+
+    private static let factorLock = NSLock()
+    nonisolated(unsafe) private static var factorWords = [ObjectIdentifier: FactorCopy]()
+    nonisolated(unsafe) private static var inputFactorWords = [ObjectIdentifier: FactorCopy]()
+
+    /// Env: `DARKBLOOM_QWEN4_MTP_PAIR_IN_FACTORS=0|race|force`.
+    private enum InputFactorsMode { case off, race, force }
+
+    private static let inputFactorsMode: InputFactorsMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_IN_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" || raw == "u2x4" { return .force }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+
+    /// Lazy `[N, K / 64]` uint32 interleaved (scale, bias) bank for GDN `in_proj`.
+    /// Never populated unless `qualifyInputFactors` selects a factor-word kernel.
+    static func inputFactors(
+        for weight: MLXArray, scales: MLXArray, biases: MLXArray
+    ) -> MLXArray {
+        let key = ObjectIdentifier(weight)
+        if let found = factorLock.withLock({ inputFactorWords[key] }), found.weight === weight {
+            return found.words
+        }
+        let words = interleave(scales, biases)
+        return factorLock.withLock {
+            if let existing = inputFactorWords[key], existing.weight === weight {
+                return existing.words
+            }
+            inputFactorWords[key] = FactorCopy(weight: weight, words: words)
+            return words
+        }
+    }
+
+    /// The `[N, K / 64]` uint32 copy of this bank's (scale, bias) pairs, or nil.
+    static func outputFactors(for weight: MLXArray) -> MLXArray? {
+        let found = factorLock.withLock { factorWords[ObjectIdentifier(weight)] }
+        guard let found, found.weight === weight else { return nil }
+        return found.words
+    }
+
+    /// Bias bits high, scale bits low: the same BF16 words, one load.
+    private static func interleave(_ scales: MLXArray, _ biases: MLXArray) -> MLXArray {
+        let high = biases.view(dtype: .uint16).asType(.uint32) * MLXArray(UInt32(65_536))
+        return contiguous(high + scales.view(dtype: .uint16).asType(.uint32))
+    }
+
+    /// `sums` with the factor-word launches, where every model bank has a copy
+    /// and both launches give the bits of `sums.joined` on every probe bank.
+    /// Any failure frees the copies and returns `sums` unchanged.
+    private static func qualifyOutputFactors(
+        _ sums: PairSums, probes: [QuantizedLinear], banks: [Linear]
+    ) -> PairSums {
+        factorLock.withLock { factorWords.removeAll() }
+        guard outputFactorsEnabled, !probes.isEmpty, !banks.isEmpty,
+            let mainKernel = outputFactorsKernel
+        else { return sums }
+        let (k, n) = (4096, 2048)
+        let qualified = try? withError { fault -> PairSums? in
+            var words = [ObjectIdentifier: FactorCopy]()
+            for linear in banks {
+                // Another shape or type keeps the dense launch (no copy, `main`).
+                guard let q = linear as? QuantizedLinear,
+                    ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+                    q.bias == nil, q.mode == .affine,
+                    let (w, scales, biases) = packed(q, k: k, n: n)
+                else { continue }
+                let copy = interleave(scales, biases)
+                eval(copy)
+                try fault.check()
+                words[ObjectIdentifier(w)] = FactorCopy(weight: w, words: copy)
+            }
+            guard !words.isEmpty else { return nil }
+            factorLock.withLock { factorWords = words }
+            func prepare(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                kernel.prepare(
+                    template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
+                    grid: (32, 4, n / 8), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+            }
+            var plan = sums
+            plan.factorMain = prepare(mainKernel)
+            if sums.mainSplit != nil {
+                guard let splitKernel = outputFactorsSplitKernel else { return nil }
+                plan.factorSplit = prepare(splitKernel)
+            }
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            for (i, factor) in [Float(0.5), 4, 0.01, 60].enumerated() {
+                func probe(_ window: Int) -> MLXArray {
+                    let key: MLXArray = MLXRandom.key(UInt64(0x5144_0E00 + i * 2 + window))
+                    let noise: MLXArray = MLXRandom.normal([1, 4, k], key: key)
+                    return (noise * factor).asType(.bfloat16)
+                }
+                let a = probe(0)
+                let b = probe(1)
+                let both = concatenated([a, b], axis: 1)
+                try checkedEval([a, b, both])
+                for q in probes {
+                    guard let (w, scales, biases) = packed(q, k: k, n: n),
+                        outputFactors(for: w) != nil
+                    else { return nil }
+                    let want = sums.joined([both, w, scales, biases])
+                    var got = plan(both, w, scales, biases)
+                    if plan.factorSplit != nil {
+                        guard let y = plan.split(a, b, w, scales, biases) else { return nil }
+                        got += y
+                    }
+                    try fault.check()
+                    guard want.count == 1, got.count == (plan.factorSplit == nil ? 1 : 2)
+                    else { return nil }
+                    let bits: MLXArray = want[0].view(dtype: .uint16)
+                    let same = got.map { all($0.view(dtype: .uint16) .== bits) }
+                    try checkedEval(same)
+                    try fault.check()
+                    guard same.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                }
+            }
+            return plan
+        }
+        let plan = qualified
+        if plan == nil { factorLock.withLock { factorWords.removeAll() } }
+        let count = factorLock.withLock { factorWords.count }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-pair-out-factors] K=\(k) N=\(n): "
+                    + (plan == nil ? "off" : "bit-exact, used (\(count) banks)") + "\n").utf8))
+        return plan ?? sums
+    }
+
+    /// The summed eight-row launch (two rows a SIMD group) with four SIMD
+    /// groups a threadgroup, each (scale, bias) pair read as one word, and the
+    /// next 256 columns' weights and factors loaded before the current ones are
+    /// used. Every product, term, running sum and closing sum is `source`'s, in
+    /// its order.
+    private static func outputFactorsSource(token: String) -> String {
+        """
+        static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
+                      "packed loads need only scalar alignment");
+        static_assert(K_SIZE % 256 == 0 && N_SIZE % 8 == 0 && TC == 8, "whole tiles, eight tokens");
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.z * 8 + simdgroup_index_in_threadgroup * 2;
+        float result[TC][2] = {};
+        uint2 next_w[2];
+        uint next_f[2];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 2; ++r) {
+          next_w[r] = uint2(*(const device packed_uint2*)(w + (row + r) * (K_SIZE / 4) + lane * 2));
+          next_f[r] = factors[(row + r) * (K_SIZE / 64) + lane / 8];
+        }
+        for (uint k = 0; k < K_SIZE; k += 256) {
+          const uint col = k + lane * 8;
+          half4 lo[2], hi[2];
+          float s[2], b[2];
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 2; ++r) {
+            lo[r] = half4(as_type<uchar4>(next_w[r].x));
+            hi[r] = half4(as_type<uchar4>(next_w[r].y));
+            s[r] = float(as_type<T>(ushort(next_f[r] & 0xffffu)));
+            b[r] = float(as_type<T>(ushort(next_f[r] >> 16)));
+          }
+          if (k + 256 < K_SIZE) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              next_w[r] = uint2(*(const device packed_uint2*)(w + (row + r) * (K_SIZE / 4) + (col + 256) / 4));
+              next_f[r] = factors[(row + r) * (K_SIZE / 64) + (col + 256) / 64];
+            }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            const device packed_ushort4* a = (const device packed_ushort4*)(\(token) + col);
+            const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+            const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+            const float sum = sums[t * (K_SIZE / 8) + col / 8];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              float dot8 = 0.0f;
+              for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+              for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+              const float term = s[r] * dot8 + sum * b[r];
+              result[t][r] += term;
+            }
+          }
+        }
+        {
+          float flat[16];
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 16; ++i) flat[i] = result[i / 2][i % 2];
+          const float value = qwen4_lane_sum<16>(flat, lane);
+          if (lane < 16u) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+        }
+        """
+    }
+
+    private static let outputFactorsKernel: MLXFast.MLXFastKernel? =
+        Qwen4ExpLaneSums.on("v8")
+        ? MLXFast.metalKernel(
+            name: "qwen4_verify_q8_out_factors_summed",
+            inputNames: ["x", "sums", "w", "factors"], outputNames: ["y"],
+            source: outputFactorsSource(token: "x + t * K_SIZE"),
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true) : nil
+    private static let outputFactorsSplitKernel: MLXFast.MLXFastKernel? =
+        Qwen4ExpLaneSums.on("v8")
+        ? MLXFast.metalKernel(
+            name: "qwen4_verify_q8_out_factors_split_summed",
+            inputNames: ["x", "x2", "sums", "w", "factors"], outputNames: ["y"],
+            source: outputFactorsSource(token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE"),
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true) : nil
+
+    // MARK: GDN in_proj (K=2048, N=12352) interleaved factor-word launches (4 SGs/TG)
+
+    /// 0-ULP bit-check across 4 scales, then cold-DRAM race across 10 cloned
+    /// banks (`253 MB >> 48 MB` M5 Max SLC). Retains `0 B` if unselected.
+    private static func qualifyInputFactors(
+        _ sums: PairSums, probes: [QuantizedLinear]
+    ) -> PairSums {
+        factorLock.withLock { inputFactorWords.removeAll() }
+        guard inputFactorsMode != .off, !probes.isEmpty,
+            let fstripMainK = inputFactorsFStripKernel
+        else { return sums }
+        let (k, n) = (2048, 12_352)
+        var note = "off"
+        let qualified = try? withError { fault -> PairSums? in
+            func prep(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
+                kernel.prepare(
+                    template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
+                    grid: (32, 4, n / 8), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
+            }
+            let hasSplit = sums.mainSplit != nil && sums.sumsSplit != nil
+            let cMain = prep(fstripMainK)
+            let cSplit: MLXFast.MLXFastKernel.Launch?
+            if hasSplit {
+                guard let fs = inputFactorsFStripSplitKernel else { return nil }
+                cSplit = prep(fs)
+            } else {
+                cSplit = nil
+            }
+            try fault.check()
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var pBanks: [(w: MLXArray, s: MLXArray, b: MLXArray, f: MLXArray)] = []
+            for q in probes {
+                guard let (w, scales, biases) = packed(q, k: k, n: n) else { return nil }
+                let f = interleave(scales, biases)
+                try checkedEval(f)
+                pBanks.append((w, scales, biases, f))
+            }
+            guard !pBanks.isEmpty else { return nil }
+            for (i, factor) in [Float(0.5), 4, 0.01, 60].enumerated() {
+                let a = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_0F00 + i * 2))) * factor).asType(.bfloat16)
+                let b = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_0F01 + i * 2))) * factor).asType(.bfloat16)
+                let both = concatenated([a, b], axis: 1)
+                try checkedEval([a, b, both])
+                let sJ = sums.sums([both])
+                guard sJ.count == 1 else { return nil }
+                let sS: MLXArray? = sums.sumsSplit.flatMap { let o = $0([a, b]); return o.count == 1 ? o[0] : nil }
+                for bk in pBanks {
+                    let want = sums.joined([both, bk.w, bk.s, bk.b])
+                    var got = cMain([both, sJ[0], bk.w, bk.f])
+                    if let cSplit, let sS { got.append(contentsOf: cSplit([a, b, sS, bk.w, bk.f])) }
+                    try fault.check()
+                    guard want.count == 1, got.count == (hasSplit ? 2 : 1) else { note = "mismatch"; return nil }
+                    let bits: MLXArray = want[0].view(dtype: .uint16)
+                    var checks: [MLXArray] = []
+                    for y in got { checks.append(all(y.view(dtype: .uint16) .== bits)) }
+                    try checkedEval(checks)
+                    try fault.check()
+                    guard checks.allSatisfy({ $0.item(Bool.self) }) else { note = "mismatch"; return nil }
+                }
+            }
+            var plan = sums
+            plan.factorLazy = true
+            plan.factorMain = cMain
+            plan.factorSplit = cSplit
+            if inputFactorsMode == .force { note = "bit-exact, forced"; return plan }
+            // 10 distinct cloned banks = 253 MB >> 48 MB M5 Max SLC.
+            let ringCount = 10
+            let zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(zU, zB)
+            var ring: [(w: MLXArray, s: MLXArray, b: MLXArray, f: MLXArray, a: MLXArray, bx: MLXArray, both: MLXArray)] = []
+            for idx in 0 ..< ringCount {
+                let src = pBanks[idx % pBanks.count]
+                let (wc, sc, bc) = try Qwen4ExpHCPrefillNax.cloneBank(src.w, src.s, src.b, zeroU: zU, zeroB: zB)
+                let fc = interleave(sc, bc)
+                let scf: Float = idx % 2 == 0 ? 0.5 : 3.0
+                let xa = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_1F00 + idx * 2))) * scf).asType(.bfloat16)
+                let xb = (MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(0x5144_1F01 + idx * 2))) * scf).asType(.bfloat16)
+                let xboth = concatenated([xa, xb], axis: 1)
+                try checkedEval(fc, xa, xb, xboth)
+                ring.append((wc, sc, bc, fc, xa, xb, xboth))
+            }
+            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                var outs: [MLXArray] = []
+                outs.reserveCapacity(ringCount)
+                for e in ring {
+                    if hasSplit, let ssK = sums.sumsSplit, let mS = sums.mainSplit, let cSplit {
+                        let ss = ssK([e.a, e.bx])
+                        guard ss.count == 1 else { continue }
+                        outs.append(contentsOf: alt ? cSplit([e.a, e.bx, ss[0], e.w, e.f]) : mS([e.a, e.bx, ss[0], e.w, e.s, e.b]))
+                    } else {
+                        let sj = sums.sums([e.both])
+                        guard sj.count == 1 else { continue }
+                        outs.append(contentsOf: alt ? cMain([e.both, sj[0], e.w, e.f]) : sums.main([e.both, sj[0], e.w, e.s, e.b]))
+                    }
+                }
+                return outs
+            }
+            try fault.check()
+            note = String(format: "bit-exact, %@ (cold10: fstrip=%.4f)", r.won ? "selected" : "kept incumbent", r.ratio)
+            return r.won ? plan : nil
+        }
+        if qualified == nil { factorLock.withLock { inputFactorWords.removeAll() } }
+        FileHandle.standardError.write(Data("[qwen4-pair-in-factors] K=\(k) N=\(n): \(note)\n".utf8))
+        return qualified ?? sums
+    }
+
+    /// 4 SGs/TG `K=2048` 1-shot 32-lane interleaved uint32 `f_strip[2]` + 256-col
+    /// `next_w[2]` prefetch + 2x4 half-loop (`87-88 GPR, 0 B spill, 0 B TGP` on g17s).
+    private static func inputFactorsFStripSource(split: Bool) -> String {
+        let xpExpr = split ? "(h == 0 ? x : x2) + col" : "x + uint(h) * 8192u + col"
+        return """
+static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "packed align");
+static_assert(K_SIZE == 2048 && N_SIZE % 8 == 0 && TC == 8, "K=2048 strip, eight tokens");
+const uint lane = thread_index_in_simdgroup;
+const uint row = threadgroup_position_in_grid.z * 8u + simdgroup_index_in_threadgroup * 2u;
+float result[TC][2] = {};
+uint f_strip[2];
+uint2 next_w[2];
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < 2; ++r) {
+  f_strip[r] = factors[(row + uint(r)) * 32u + lane];
+  next_w[r] = uint2(*(const device packed_uint2*)(w + (row + uint(r)) * 512u + lane * 2u));
+}
+#pragma clang loop unroll(disable)
+for (uint step = 0u; step < 8u; ++step) {
+  const uint col = step * 256u + lane * 8u;
+  const ushort owner = ushort(step * 4u + (lane >> 3u));
+  half4 lo[2], hi[2];
+  float s[2], b[2];
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 2; ++r) {
+    lo[r] = half4(as_type<uchar4>(next_w[r].x));
+    hi[r] = half4(as_type<uchar4>(next_w[r].y));
+    const ushort2 sb = as_type<ushort2>(simd_shuffle(f_strip[r], owner));
+    s[r] = float(as_type<T>(sb.x));
+    b[r] = float(as_type<T>(sb.y));
+  }
+  if (step < 7u) {
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 2; ++r)
+      next_w[r] = uint2(*(const device packed_uint2*)(w + (row + uint(r)) * 512u + ((col + 256u) >> 2u)));
+  }
+  #pragma clang loop unroll(disable)
+  for (int h = 0; h < 2; ++h) {
+    const device T* xp = \(xpExpr);
+    const device float* sp = sums + uint(h) * 1024u + (col >> 3u);
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < 4; ++t) {
+      const device packed_ushort4* a = (const device packed_ushort4*)(xp + uint(t) * 2048u);
+      const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+      const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+      const float sum = sp[uint(t) * 256u];
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < 2; ++r) {
+        float dot8 = 0.0f;
+        for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+        for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+        const float term = s[r] * dot8 + sum * b[r];
+        result[h * 4 + t][r] += term;
+      }
+    }
+  }
+}
+{
+  float flat[16];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 16; ++i) flat[i] = result[i / 2][i % 2];
+  const float value = qwen4_lane_sum<16>(flat, lane);
+  if (lane < 16u) y[(lane / 2u) * N_SIZE + row + lane % 2u] = T(value);
+}
+"""
+    }
+
+    private static let inputFactorsFStripKernel: MLXFast.MLXFastKernel? =
+        Qwen4ExpLaneSums.on("v8")
+        ? MLXFast.metalKernel(
+            name: "qwen4_verify_q8_in_fstrip_summed",
+            inputNames: ["x", "sums", "w", "factors"], outputNames: ["y"],
+            source: inputFactorsFStripSource(split: false),
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true) : nil
+    private static let inputFactorsFStripSplitKernel: MLXFast.MLXFastKernel? =
+        Qwen4ExpLaneSums.on("v8")
+        ? MLXFast.metalKernel(
+            name: "qwen4_verify_q8_in_fstrip_split_summed",
+            inputNames: ["x", "x2", "sums", "w", "factors"], outputNames: ["y"],
+            source: inputFactorsFStripSource(split: true),
+            header: Qwen4ExpLaneSums.header, ensureRowContiguous: true) : nil
 
     private static func laneSumsSource(token: String) -> String {
         """

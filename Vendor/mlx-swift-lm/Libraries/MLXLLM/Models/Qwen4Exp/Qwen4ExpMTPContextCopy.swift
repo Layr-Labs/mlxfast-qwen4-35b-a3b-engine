@@ -150,8 +150,7 @@ final class Qwen4ExpMTPContextCopy {
     /// immediate `confirm = 0` long realignment: when `since > 0 && bestBack == 0`,
     /// `tokens[tail]` disagrees with `tokens[q - 1]`, so a disconnected `fits`
     /// token `since + 1` earlier is not contiguous evidence. Kill: `=0`.
-    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = !off(
-        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS")
+    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = false
     /// Minimum verbatim match before a break for `realignLongEnabled` to grant
     /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default `resumeMinimum = 28`).
     nonisolated(unsafe) static var realignLongMinMatch: Int = {

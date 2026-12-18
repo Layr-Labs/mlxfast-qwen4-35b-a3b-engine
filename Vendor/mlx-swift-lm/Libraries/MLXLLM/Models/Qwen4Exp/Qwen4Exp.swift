@@ -2332,6 +2332,24 @@ final class Qwen4ExpAttention: Module {
             return nil
         }
         let frontier = cache.offset
+        let owner = cache.aheadWindow?.owner ?? cache
+        if owner.qwen4IndexKeys == nil, owner.rows.count == 1 {
+            _ = CBv2Qwen4IndexerBind.restore(owner, from: owner.rows[0])
+        }
+        var indexWrite: (rawKeys: MLXArray, destKeys: MLXArray, destPos: MLXArray)? = nil
+        if PagedLayerCache.qwen4Pair8FusedIndexEnabled, Qwen4ExpIndexCapacity.isEnabled(),
+            !Qwen4ExpCopyPrefix.checkEnabled, !Qwen4ExpCopyPrefix.leadCheckEnabled,
+            owner.rows.count == 1, !owner.qwen4HasWriteFault,
+            let ik = owner.qwen4IndexKeys, let ip = owner.qwen4IndexPositionIds,
+            ik.ndim == 3, ik.dim(0) == 1, ik.dim(1) >= frontier + 8, ik.dim(2) == 128,
+            ik.dtype == qsaType, ip.ndim == 2, ip.dim(0) == 1, ip.dim(1) >= frontier + 8,
+            ip.dtype == .int32, joined[3].shape == [1, 8, 128], joined[3].dtype == qsaType
+        {
+            let ok = cache.aheadWindow == nil
+                ? CBv2Qwen4IndexerFrontier.covers(frontier, count: owner.qwen4IndexTokenCount, keys: ik, positions: ip)
+                : owner.qwen4IndexTokenCount != nil
+            if ok { indexWrite = (joined[3], ik, ip) }
+        }
         let qg = joined[0].reshaped(1, 8, attentionHeads, -1).split(parts: 2, axis: -1)
         let qRaw = qg[0]
         let gate = qg[1]
@@ -2343,19 +2361,36 @@ final class Qwen4ExpAttention: Module {
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
             cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
+                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale,
+                indexWrite: indexWrite)
         else { return nil }
-        _ = updateIndexer(
-            hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
-            length: 4, rawIndexKeys: leftRawIndex, needsQueries: false)
-        if !cache.qwen4HasWriteFault, cache.rows.count == 1 {
-            CBv2Qwen4IndexerBind.harvest(cache, into: cache.rows[0])
-        }
-        _ = updateIndexer(
-            hidden: right, cache: res.viewB, offset: frontier + 4, positionIds: nil,
-            textPositions: nil, length: 4, rawIndexKeys: rightRawIndex, needsQueries: false)
-        if !res.viewB.qwen4HasWriteFault, res.viewB.rows.count == 1 {
-            CBv2Qwen4IndexerBind.harvest(res.viewB, into: res.viewB.rows[0])
+        if res.wroteIndex, let iw = indexWrite {
+            if let awA = cache.aheadWindow {
+                let pA = Qwen4ExpTextPositions.indexerPositions(positionIds: nil, textPositions: nil, offset: frontier, length: 4)
+                awA.indexWindow = (leftRawIndex, pA); awA.indexWrittenKeys = iw.destKeys; awA.indexWrittenPos = iw.destPos
+            } else {
+                if asyncIndexerRelease { cache.qwen4AsyncIndexerRelease = true }
+                Qwen4ExpPooledIndex.reconcileCommittedFrontier(cache: cache, committedTokens: frontier, compressRatio: indexer.compressRatio)
+                cache.qwen4IndexTokenCount = frontier + 4
+                if !cache.qwen4HasWriteFault, cache.rows.count == 1 { CBv2Qwen4IndexerBind.harvest(cache, into: cache.rows[0]) }
+            }
+            if let awB = res.viewB.aheadWindow {
+                let pB = Qwen4ExpTextPositions.indexerPositions(positionIds: nil, textPositions: nil, offset: frontier + 4, length: 4)
+                awB.indexWindow = (rightRawIndex, pB); awB.indexWrittenKeys = iw.destKeys; awB.indexWrittenPos = iw.destPos
+            }
+        } else {
+            _ = updateIndexer(
+                hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
+                length: 4, rawIndexKeys: leftRawIndex, needsQueries: false)
+            if !cache.qwen4HasWriteFault, cache.rows.count == 1 {
+                CBv2Qwen4IndexerBind.harvest(cache, into: cache.rows[0])
+            }
+            _ = updateIndexer(
+                hidden: right, cache: res.viewB, offset: frontier + 4, positionIds: nil,
+                textPositions: nil, length: 4, rawIndexKeys: rightRawIndex, needsQueries: false)
+            if !res.viewB.qwen4HasWriteFault, res.viewB.rows.count == 1 {
+                CBv2Qwen4IndexerBind.harvest(res.viewB, into: res.viewB.rows[0])
+            }
         }
         Qwen4ExpQSAInvocation.recordDense()
         Qwen4ExpQSAInvocation.recordDense()
@@ -2585,10 +2620,22 @@ final class Qwen4ExpAttention: Module {
         guard let window = view.aheadWindow, let index = window.indexWindow else {
             preconditionFailure("Qwen4 early attention window without its index rows")
         }
-        _ = updateIndexer(
-            hidden: index.rawKeys, cache: cache, offset: window.frontier, positionIds: nil,
-            textPositions: nil, length: window.width, needsQueries: false,
-            prepared: { (nil, index.rawKeys, index.positions) })
+        if cache.qwen4IndexKeys == nil, cache.rows.count == 1 { _ = CBv2Qwen4IndexerBind.restore(cache, from: cache.rows[0]) }
+        let end = window.frontier + window.width
+        if let wk = window.indexWrittenKeys, let wp = window.indexWrittenPos,
+            cache.qwen4IndexKeys === wk, cache.qwen4IndexPositionIds === wp,
+            CBv2Qwen4IndexerFrontier.covers(window.frontier, count: cache.qwen4IndexTokenCount, keys: wk, positions: wp),
+            wk.dim(1) >= end, wp.dim(-1) >= end
+        {
+            if asyncIndexerRelease { cache.qwen4AsyncIndexerRelease = true }
+            Qwen4ExpPooledIndex.reconcileCommittedFrontier(cache: cache, committedTokens: window.frontier, compressRatio: indexer.compressRatio)
+            cache.qwen4IndexTokenCount = end
+        } else {
+            _ = updateIndexer(
+                hidden: index.rawKeys, cache: cache, offset: window.frontier, positionIds: nil,
+                textPositions: nil, length: window.width, needsQueries: false,
+                prepared: { (nil, index.rawKeys, index.positions) })
+        }
         cache.adoptAhead(view)
         if !cache.qwen4HasWriteFault {
             CBv2Qwen4IndexerBind.harvest(cache, into: cache.rows[0])
@@ -2694,10 +2741,11 @@ final class Qwen4ExpAttention: Module {
                 }
                 let aligned = Qwen4ExpIndexCapacity.alignPositionRanks(
                     stored: storedPos, rows: positions)
-                cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
-                    buffer: stored, offset: offset, rows: rawKeys)
-                cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
-                    buffer: aligned.stored, offset: offset, rows: aligned.rows)
+                let appended = Qwen4ExpIndexCapacity.appendInPlaceOrCopy(
+                    keysBuffer: stored, posBuffer: aligned.stored, offset: offset,
+                    keysRows: rawKeys, posRows: aligned.rows)
+                cache.qwen4IndexKeys = appended.keys
+                cache.qwen4IndexPositionIds = appended.positions
             } else if offset == 0 {
                 cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
                     buffer: nil, offset: 0, rows: rawKeys)
@@ -5698,6 +5746,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             Qwen4ExpDecodePV.preCheck(gqa: gqa, dtype: dtype)
             Qwen4ExpDecodeSelector.preCheck(dtype: dtype)
         }
+        Qwen4ExpIndexCapacity.preCheckInPlace()
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4PagedVerifySDPA.preCheck(dtypes: [dtype])
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -5808,7 +5857,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         let start = DispatchTime.now().uptimeNanoseconds
         var checked = 0
         var failed = 0
-        verifyTile8.prepare(configuration) {
+        verifyTile8.prepare(
+            configuration,
+            outputBanks: model.layers.compactMap { $0.linearAttn?.outProj ?? $0.selfAttn?.oProj }
+        ) {
             if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
                 let result = gdn.qwen4PreCheckTiles()
                 checked += result.checked

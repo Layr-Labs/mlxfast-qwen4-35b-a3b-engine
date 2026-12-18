@@ -49,12 +49,15 @@ enum Qwen4ExpGDNDeferred {
         let packed: [Int: Set<Int>]
         /// Two four-row windows may take one step launch (`pairStep`).
         let pair: Bool
+        /// Two four-row windows may fuse a pending prefix replay (`pairStepWithPrevReplay`).
+        let pairReplay: Bool
     }
 
     nonisolated(unsafe) private static var selection: Selection?
     static var verified: Bool { lock.withLock { selection != nil } }
     static var fusedReplayVerified: Bool { lock.withLock { selection?.replay == true } }
     static var pairVerified: Bool { lock.withLock { selection?.pair == true } }
+    static var pairReplayVerified: Bool { lock.withLock { selection?.pairReplay == true } }
     static var packedCount: Int {
         lock.withLock { selection?.packed.values.reduce(0) { $0 + $1.count } ?? 0 }
     }
@@ -103,8 +106,29 @@ enum Qwen4ExpGDNDeferred {
         var deferFinalSSM: Bool = false
         /// Paired 8-step window B folds strict prefixes directly from step-0 `base + tape8`.
         var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
+        /// Trimmed paired conv history: `convStack` holds only `[1, 3, C]` final state;
+        /// strict prefixes reconstruct exact `[1, 3, C]` conv state from `(convIn, qkv, offset)`.
+        var convHistory: (convIn: MLXArray, qkv: MLXArray, offset: Int)? = nil
+        /// True when a paired 8-step launch already replayed Window A's `pendingReplay`.
+        var replayedPending: Bool = false
+        /// Extra retained roots for CBv2 accounting when `pairBase.base` is a lazy fold graph.
+        var pairExtraRoots: [MLXArray] = []
 
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
+
+        func finalConv(steps: Int, channels: Int) -> MLXArray {
+            if convHistory != nil { return convStack }
+            return convStack.reshaped(steps, 3, channels)[(steps - 1) ..< steps]
+        }
+
+        func convAt(keep: Int, steps: Int, channels: Int) -> MLXArray {
+            if let h = convHistory {
+                let pos = h.offset + keep
+                if pos >= 3 { return h.qkv[0..., (pos - 3) ..< pos] }
+                return concatenated([h.convIn[0..., pos ..< 3], h.qkv[0..., 0 ..< pos]], axis: 1)
+            }
+            return convStack.reshaped(steps, 3, channels)[(keep - 1) ..< keep]
+        }
     }
 
     static func deferredSource(vec: Bool) -> String? {
@@ -612,6 +636,10 @@ enum Qwen4ExpGDNDeferred {
 
     /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_STEP=0` keeps one step launch a window.
     static let pairEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_STEP")
+    /// Kill: `DARKBLOOM_QWEN4_MTP_PAIR_REPLAY=0` keeps separate single-window replay on partial-accept rounds.
+    static let pairReplayEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_REPLAY")
+    /// Kill: `DARKBLOOM_QWEN4_GDN_PAIR_TRIM_CONV=0` keeps full 24-tap `conv_stack` writes on paired steps.
+    static let pairTrimConvEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_TRIM_CONV")
 
     struct PairStep {
         /// [1, 8, HV, 128]: both windows' gated outputs, contiguous.
@@ -623,7 +651,9 @@ enum Qwen4ExpGDNDeferred {
     }
 
     private static let pairKernel: MLXFast.MLXFastKernel? = {
-        guard let source = Qwen4ExpGDNPackedWindow.pairSource() else { return nil }
+        guard let source = Qwen4ExpGDNPackedWindow.pairSource(
+            replay: false, trimConv: pairTrimConvEnabled)
+        else { return nil }
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred_pair",
             inputNames: [
@@ -635,20 +665,52 @@ enum Qwen4ExpGDNDeferred {
             ensureRowContiguous: false)
     }()
 
-    /// Eight rows as two four-row windows: only `state_final` (after step 8)
-    /// is written to DRAM; `first.stateFinal` is a lazy `fold(keep: 4)` graph
-    /// skipped from eager roots (`deferFinalSSM = true`).
+    private static let pairReplayKernel: MLXFast.MLXFastKernel? = {
+        guard let source = Qwen4ExpGDNPackedWindow.pairSource(
+            replay: true, trimConv: pairTrimConvEnabled)
+        else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_gdn_window_step_deferred_pair_replay",
+            inputNames: [
+                "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+                "nw", "eps", "prev_tape", "prev_gb", "PREV_KEEP",
+            ],
+            outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"],
+            source: source, header: Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    /// Eight rows as two four-row windows, optionally fusing a pending previous-round
+    /// prefix replay directly in registers (`pending != nil`). Only `state_final`
+    /// (after step 8) and (when `pairTrimConvEnabled`) the final 3-row `conv_final`
+    /// are written to DRAM (`-60 MiB` SSM + `-10.08 MiB` conv writes per 8-tok cycle).
     static func pairStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray
+        convState: MLXArray, ssm: MLXArray,
+        pending: CBv2RecurrentLayerState.PendingReplay? = nil
     ) -> PairStep? {
         let hk = gdn.numKHeads
         let hv = gdn.numVHeads
         let channels = gdn.convDim
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        guard pairEnabled, let kernel = pairKernel,
-            Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
+        let kernel: MLXFast.MLXFastKernel
+        if let p = pending {
+            guard pairEnabled, pairReplayEnabled, let rk = pairReplayKernel,
+                p.keep >= 1, p.keep <= maxFusedReplayKeep,
+                p.base.shape == [1, hv, 128, 128], p.base.dtype == .float32,
+                p.tape.ndim == 5, p.tape.dim(0) == 1, p.tape.dim(1) >= p.keep,
+                p.tape.dim(2) == 3, p.tape.dim(3) == hv, p.tape.dim(4) == 128,
+                p.tape.dtype == .bfloat16,
+                p.tapeGB.ndim == 4, p.tapeGB.dim(0) == 1, p.tapeGB.dim(1) >= p.keep,
+                p.tapeGB.dim(2) == hv, p.tapeGB.dim(3) == 2, p.tapeGB.dtype == .float32
+            else { return nil }
+            kernel = rk
+        } else {
+            guard pairEnabled, let pk = pairKernel else { return nil }
+            kernel = pk
+        }
+        guard Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
             qkv.shape == [1, 8, channels],
             convState.shape == [1, 3, channels], convState.dtype == .bfloat16,
             ssm.shape == [1, hv, 128, 128], ssm.dtype == .float32,
@@ -657,6 +719,7 @@ enum Qwen4ExpGDNDeferred {
                 dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
                 keyHeads: hk, valueHeads: hv)
         else { return nil }
+        let convOutShape = pairTrimConvEnabled ? [1, 3, channels] : [1, 8, 3, channels]
         let launch = cachedStepLaunch(
             for: StepLaunchKey(
                 kernel: ObjectIdentifier(kernel), keyHeads: hk, valueHeads: hv,
@@ -669,33 +732,53 @@ enum Qwen4ExpGDNDeferred {
                 ],
                 grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
                 outputShapes: [
-                    [1, 8, hv, 128], [1, 8, 3, channels], [1, hv, 128, 128],
+                    [1, 8, hv, 128], convOutShape, [1, hv, 128, 128],
                     [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16],
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
         }
-        let o = launch([
-            qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+        let ssmInput = pending?.base ?? ssm
+        var inputs: [MLXArray] = [
+            qkv, z, a, b, convState, gdn.conv1d.weight, ssmInput, gdn.aLog, gdn.dtBias,
             qScale.reshaped([1]), gdn.norm.weight,
             ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
-        ])
+        ]
+        if let p = pending {
+            inputs.append(contiguous(p.tape))
+            inputs.append(contiguous(p.tapeGB))
+            inputs.append(keepScalars[p.keep - 1])
+        }
+        let o = launch(inputs)
         guard o.count == 6 else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
         let lazyMid = fold(base: ssm, tape: tapeA, tapeGB: tapeGBA, keep: 4, valueHeads: hv)
+        let convA = pairTrimConvEnabled ? qkv[0..., 1 ..< 4] : o[1][0..., 0 ..< 4]
+        let convB = pairTrimConvEnabled ? o[1] : o[1][0..., 4 ..< 8]
+        let histA: (convIn: MLXArray, qkv: MLXArray, offset: Int)? =
+            pairTrimConvEnabled ? (convState, qkv, 0) : nil
+        let histB: (convIn: MLXArray, qkv: MLXArray, offset: Int)? =
+            pairTrimConvEnabled ? (convState, qkv, 4) : nil
+        let extraRoots: [MLXArray]
+        if let p = pending {
+            extraRoots = [p.base, p.tape, p.tapeGB]
+        } else {
+            extraRoots = []
+        }
         let first = Step(
-            normed: o[0][0..., 0 ..< 4], convStack: o[1][0..., 0 ..< 4], stateFinal: lazyMid,
-            tape: tapeA, tapeGB: tapeGBA, deferFinalSSM: true)
+            normed: o[0][0..., 0 ..< 4], convStack: convA, stateFinal: lazyMid,
+            tape: tapeA, tapeGB: tapeGBA, deferFinalSSM: true,
+            convHistory: histA, replayedPending: pending != nil)
         let second = Step(
-            normed: o[0][0..., 4 ..< 8], convStack: o[1][0..., 4 ..< 8], stateFinal: o[2],
+            normed: o[0][0..., 4 ..< 8], convStack: convB, stateFinal: o[2],
             tape: o[3][0..., 4 ..< 8], tapeGB: o[4][0..., 4 ..< 8],
-            pairBase: (ssm, o[3], o[4]))
+            pairBase: (ssm, o[3], o[4]), convHistory: histB,
+            pairExtraRoots: extraRoots)
         return PairStep(normed: o[0], normedSums: o[5], first: first, second: second)
     }
 
-    /// Every output of `pairStep`, bit for bit, against two ordinary four-row
-    /// launches on this model's own parameters: the projection laid out as
-    /// `projectInputs` returns it, three input and state scales.
+    /// Every output of `pairStep` (and all 8 `convAt` prefixes), bit for bit, against
+    /// two ordinary four-row launches on this model's own parameters.
     private static func pairSelfCheck(_ gdn: Qwen35GatedDeltaNet) -> Bool {
         let hv = gdn.numVHeads
         let channels = gdn.convDim
@@ -733,8 +816,24 @@ enum Qwen4ExpGDNDeferred {
                         gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
                 else { return false }
                 try error.check()
-                var expected = first.outputs + second.outputs
-                var actual = pair.first.outputs + pair.second.outputs
+                var expected: [MLXArray] = [
+                    first.normed, first.stateFinal, first.tape, first.tapeGB,
+                    second.normed, second.stateFinal, second.tape, second.tapeGB,
+                ]
+                var actual: [MLXArray] = [
+                    pair.first.normed, pair.first.stateFinal, pair.first.tape, pair.first.tapeGB,
+                    pair.second.normed, pair.second.stateFinal, pair.second.tape, pair.second.tapeGB,
+                ]
+                for keep in 1 ... 4 {
+                    expected.append(first.convAt(keep: keep, steps: 4, channels: channels))
+                    actual.append(pair.first.convAt(keep: keep, steps: 4, channels: channels))
+                    expected.append(second.convAt(keep: keep, steps: 4, channels: channels))
+                    actual.append(pair.second.convAt(keep: keep, steps: 4, channels: channels))
+                }
+                expected.append(first.finalConv(steps: 4, channels: channels))
+                actual.append(pair.first.finalConv(steps: 4, channels: channels))
+                expected.append(second.finalConv(steps: 4, channels: channels))
+                actual.append(pair.second.finalConv(steps: 4, channels: channels))
                 if let refSums = Qwen4ExpVerifyTile8.referenceLaneSums(
                     pair.normed.reshaped(1, 8, -1))
                 {
@@ -751,6 +850,97 @@ enum Qwen4ExpGDNDeferred {
                         actual.append(
                             fold(base: pb.base, tape: pb.tape8,
                                 tapeGB: pb.tapeGB8, keep: 4 + keep, valueHeads: hv))
+                    }
+                }
+                guard bitEqual(expected, actual) else { return false }
+            }
+            return true
+        }) ?? false
+    }
+
+    /// Bit-exact load-time verification of `pairStep(..., pending:)` across every
+    /// `prevKeep in 1...maxFusedReplayKeep` against `fold(prevKeep) + 2x step(4)`.
+    private static func pairReplaySelfCheck(_ gdn: Qwen35GatedDeltaNet) -> Bool {
+        guard pairReplayEnabled else { return false }
+        let hv = gdn.numVHeads
+        let hk = gdn.numKHeads
+        let channels = gdn.convDim
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+        return (try? withError { error -> Bool in
+            func rnd(_ shape: [Int], _ seed: UInt64, _ factor: Float = 1) -> MLXArray {
+                let noise: MLXArray = MLXRandom.normal(shape, key: MLXRandom.key(seed))
+                return noise * factor
+            }
+            let qkvP = rnd([1, 6, channels], 0x5070_0001).asType(.bfloat16)
+            let zP = rnd([1, 6, hv, 128], 0x5070_0002).asType(.bfloat16)
+            let aP = rnd([1, 6, hv], 0x5070_0003).asType(.bfloat16)
+            let bP = rnd([1, 6, hv], 0x5070_0004).asType(.bfloat16)
+            let convP = rnd([1, 3, channels], 0x5070_0005).asType(.bfloat16)
+            let baseP = rnd([1, hv, 128, 128], 0x5070_0006, 0.1).asType(.float32)
+            let end = channels + hv * 128
+            let proj = rnd([1, 8, end + 2 * hv], 0x5070_0007).asType(.bfloat16)
+            try checkedEval([qkvP, zP, aP, bP, convP, baseP, proj])
+            guard let prev = step(
+                qkv: qkvP, z: zP, a: aP, b: bP, convState: convP,
+                convWeight: gdn.conv1d.weight, ssm: baseP, aLog: gdn.aLog,
+                dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true)
+            else { return false }
+            try checkedEval([prev.convStack, prev.tape, prev.tapeGB])
+            let qkv = proj[0..., 0..., 0 ..< channels]
+            let z = proj[0..., 0..., channels ..< end].reshaped(1, 8, hv, 128)
+            let b = proj[0..., 0..., end ..< (end + hv)]
+            let a = proj[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+            for prevKeep in 1 ... maxFusedReplayKeep {
+                let convIn = prev.convStack[0..., (prevKeep - 1) ..< prevKeep].reshaped(1, 3, channels)
+                let foldedBase = fold(
+                    base: baseP, tape: prev.tape, tapeGB: prev.tapeGB, keep: prevKeep,
+                    valueHeads: hv)
+                let pending = CBv2RecurrentLayerState.PendingReplay(
+                    base: baseP, tape: prev.tape, tapeGB: prev.tapeGB, keep: prevKeep)
+                guard let refA = step(
+                    qkv: qkv[0..., 0 ..< 4], z: z[0..., 0 ..< 4], a: a[0..., 0 ..< 4],
+                    b: b[0..., 0 ..< 4], convState: convIn, convWeight: gdn.conv1d.weight,
+                    ssm: foldedBase, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                    normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: hk,
+                    valueHeads: hv, vec: true),
+                    let refB = step(
+                        qkv: qkv[0..., 4 ..< 8], z: z[0..., 4 ..< 8], a: a[0..., 4 ..< 8],
+                        b: b[0..., 4 ..< 8],
+                        convState: refA.convStack.reshaped(4, 3, channels)[3 ..< 4],
+                        convWeight: gdn.conv1d.weight, ssm: refA.stateFinal, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true),
+                    let pair = pairStep(
+                        gdn, qkv: qkv, z: z, a: a, b: b, convState: convIn,
+                        ssm: foldedBase, pending: pending),
+                    let refSums = Qwen4ExpVerifyTile8.referenceLaneSums(
+                        pair.normed.reshaped(1, 8, -1))
+                else { return false }
+                try error.check()
+                var expected: [MLXArray] = [
+                    refA.normed, refA.stateFinal, refA.tape, refA.tapeGB,
+                    refB.normed, refB.stateFinal, refB.tape, refB.tapeGB, refSums,
+                ]
+                var actual: [MLXArray] = [
+                    pair.first.normed, pair.first.stateFinal, pair.first.tape, pair.first.tapeGB,
+                    pair.second.normed, pair.second.stateFinal, pair.second.tape, pair.second.tapeGB,
+                    pair.normedSums,
+                ]
+                for keep in 1 ... 4 {
+                    expected.append(refA.convAt(keep: keep, steps: 4, channels: channels))
+                    actual.append(pair.first.convAt(keep: keep, steps: 4, channels: channels))
+                    expected.append(refB.convAt(keep: keep, steps: 4, channels: channels))
+                    actual.append(pair.second.convAt(keep: keep, steps: 4, channels: channels))
+                }
+                if let pb = pair.second.pairBase {
+                    for keep in 1 ... 3 {
+                        expected.append(
+                            fold(base: refA.stateFinal, tape: refB.tape, tapeGB: refB.tapeGB,
+                                keep: keep, valueHeads: hv))
+                        actual.append(
+                            fold(base: pb.base, tape: pb.tape8, tapeGB: pb.tapeGB8,
+                                keep: 4 + keep, valueHeads: hv))
                     }
                 }
                 guard bitEqual(expected, actual) else { return false }
@@ -1041,9 +1231,13 @@ enum Qwen4ExpGDNDeferred {
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
         let pairOK = ordinaryOK && probePacked && pairEnabled
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
+        let pairReplayOK = pairOK && replayOK && pairReplayEnabled && pairReplaySelfCheck(gdn)
         lock.withLock {
             selection = ordinaryOK
-                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
+                ? Selection(
+                    key: key, replay: replayOK, packed: packed, pair: pairOK,
+                    pairReplay: pairReplayOK)
+                : nil
         }
         return (checked, failed)
     }
@@ -1060,14 +1254,16 @@ extension Qwen4ExpTextModel {
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4ExpGDNDeferred.selfCheck(gdn, vectorState: layer.vecGDNState)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        let message =
-            "[qwen4-gdn-deferred] load-time self-check: \(result.checked) probes, "
-            + "\(result.checked - result.failed) ok, \(result.failed) mismatched "
-            + "replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified), "
-            + "packed=\(Qwen4ExpGDNDeferred.packedCount), "
-            + "pair=\(Qwen4ExpGDNDeferred.pairVerified), "
-            + "(any ordinary mismatch keeps the stacked path), active=\(Qwen4ExpGDNDeferred.verified), "
-            + "\(String(format: "%.0f", ms)) ms\n"
+        let msText = String(format: "%.0f", ms)
+        let okCount = result.checked - result.failed
+        let parts = [
+            "[qwen4-gdn-deferred] load-time self-check: \(result.checked) probes, \(okCount) ok,",
+            "\(result.failed) mismatched replay=\(Qwen4ExpGDNDeferred.fusedReplayVerified),",
+            "packed=\(Qwen4ExpGDNDeferred.packedCount), pair=\(Qwen4ExpGDNDeferred.pairVerified),",
+            "pairReplay=\(Qwen4ExpGDNDeferred.pairReplayVerified), trimConv=\(Qwen4ExpGDNDeferred.pairTrimConvEnabled),",
+            "active=\(Qwen4ExpGDNDeferred.verified), \(msText) ms\n",
+        ]
+        let message = parts.joined(separator: " ")
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
@@ -1115,8 +1311,8 @@ extension Qwen35GatedDeltaNet {
     }
 
     /// Both windows' recurrent steps in one launch, from the state the first
-    /// window starts with; nil where that state still has a replay pending or
-    /// the launch was not verified at load.
+    /// window starts with (including register-fused prefix replay when a prior
+    /// round committed a strict prefix); nil where not verified at load.
     func qwen4PairStep(
         _ projected: PairedProjection, modelLayerIndex: Int,
         recurrentState: CBv2RecurrentStateEvaluation
@@ -1124,8 +1320,14 @@ extension Qwen35GatedDeltaNet {
         guard Qwen4ExpGDNDeferred.pairVerified, Qwen4ExpGDNVecState.scope,
             qkNormalization == .qwen4L2,
             let state = recurrentState.inputState(modelLayerIndex: modelLayerIndex),
-            state.pendingReplay == nil, let conv = state.conv, let ssm = state.ssm
+            let conv = state.conv, let ssm = state.ssm
         else { return nil }
+        if let pending = state.pendingReplay {
+            guard Qwen4ExpGDNDeferred.pairReplayVerified else { return nil }
+            return Qwen4ExpGDNDeferred.pairStep(
+                self, qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                convState: conv, ssm: ssm, pending: pending)
+        }
         return Qwen4ExpGDNDeferred.pairStep(
             self, qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
             convState: conv, ssm: ssm)
@@ -1178,8 +1380,9 @@ extension Qwen35GatedDeltaNet {
             : (replay: false, packed: Set<Int>())
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
-        // `computed` (`qwen4PairStep`) started from this very state.
-        var fused = state?.pendingReplay == nil ? computed : nil
+        // `computed` (`qwen4PairStep`) started from this very state (including pending replay when flagged).
+        let pairUsedPending = computed?.replayedPending == true && candidate != nil
+        var fused = (state?.pendingReplay == nil || pairUsedPending) ? computed : nil
         if fused == nil, let pending = candidate {
             func replay(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.stepWithPrevReplay(
@@ -1207,37 +1410,63 @@ extension Qwen35GatedDeltaNet {
             if fused == nil { fused = ordinary(false) }
         }
         guard let fused else { return nil }
-        let convStack = fused.convStack.reshaped(S, convKernelSize - 1, convDim)
+        let finalConv = fused.finalConv(steps: S, channels: convDim)
+        let convStackOpt: MLXArray? = fused.convHistory == nil
+            ? fused.convStack.reshaped(S, convKernelSize - 1, convDim) : nil
         let tape = fused.tape
         let tapeGB = fused.tapeGB
         let carried = pending != nil && tape.dim(1) > S
         let valueHeads = numVHeads
+        let channels = convDim
         let pairBase = fused.pairBase
         let deferSSM = fused.deferFinalSSM
-        let kept = pairBase.map { [convStack, $0.tape8, $0.tapeGB8] } ?? [convStack, tape, tapeGB]
+        let kept: [MLXArray]
+        if let convStack = convStackOpt {
+            kept = pairBase.map { [convStack, $0.tape8, $0.tapeGB8] } ?? [convStack, tape, tapeGB]
+        } else if let pairBase {
+            kept = [finalConv, pairBase.tape8, pairBase.tapeGB8]
+        } else {
+            kept = [tape, tapeGB]
+        }
         let materialized = (deferSSM ? kept : [fused.stateFinal] + kept).reduce(0) {
             $0 + $1.nbytes
         }
-        let strictRoots: [MLXArray] =
-            if let pending {
-                kept + [pending.base, pending.tape, pending.tapeGB, ssmState]
-            } else if let pairBase {
-                kept + [pairBase.base]
-            } else {
-                kept + [ssmState]
-            }
+        var strictRoots: [MLXArray]
+        if let pending {
+            strictRoots = kept + [pending.base, pending.tape, pending.tapeGB, ssmState]
+        } else if let pairBase {
+            strictRoots = kept + [pairBase.base] + fused.pairExtraRoots
+        } else {
+            strictRoots = kept + [ssmState]
+        }
+        if let h = fused.convHistory {
+            strictRoots.append(h.qkv)
+            if h.offset == 0 { strictRoots.append(h.convIn) }
+        }
         // A prepended prefix is already charged in the materialized tape.
         let prefixBytes = pending.map {
             !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
                 ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
         } ?? 0
         let strictBytes = strictRoots.reduce(prefixBytes) { $0 + $1.nbytes }
-        let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
-        let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
+        let fullRetainedRoots: [MLXArray]
+        if deferSSM {
+            fullRetainedRoots = strictRoots
+        } else if let convStack = convStackOpt {
+            fullRetainedRoots = [convStack]
+        } else {
+            fullRetainedRoots = [finalConv]
+        }
+        let fullRetainedBytes: Int
+        if deferSSM {
+            fullRetainedBytes = strictBytes
+        } else {
+            fullRetainedBytes = fullRetainedRoots.reduce(0) { $0 + $1.nbytes }
+        }
         do {
             try recurrentState[0].stagePrefixReplay(
                 modelLayerIndex: modelLayerIndex, positions: S,
-                finalConv: convStack[(S - 1) ..< S], finalSSM: fused.stateFinal,
+                finalConv: finalConv, finalSSM: fused.stateFinal,
                 materializedByteCount: materialized, evaluationRoots: kept,
                 strictReplayRetainedByteCount: strictBytes,
                 strictReplayRetainedRoots: strictRoots,
@@ -1280,7 +1509,7 @@ extension Qwen35GatedDeltaNet {
                         }
                     }
                     return CBv2RecurrentLayerState(
-                        conv: convStack[(keep - 1) ..< keep],
+                        conv: fused.convAt(keep: keep, steps: S, channels: channels),
                         ssm: nextSSM, pendingReplay: nextReplay)
                 })
         } catch {

@@ -65,6 +65,18 @@ enum Qwen4ExpPairAttention {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
+
+    /// Interleaved uint32 (scale, bias) factors + 4 SGs/TG (`8x2x4`) + 256-col prefetch.
+    /// Env: `DARKBLOOM_QWEN4_PAIR_QSA_FACTORS=0|race|force|u4x2|u2x4`.
+    private enum FactorsMode { case off, race, forceU4x2, forceU2x4 }
+    private static let factorsMode: FactorsMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_QSA_FACTORS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "u2x4" { return .forceU2x4 }
+        if raw == "force" || raw == "u4x2" { return .forceU4x2 }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
     static func report(_ what: String, _ result: String) {
         FileHandle.standardError.write(Data("[qwen4-pair-attention] \(what): \(result)\n".utf8))
     }
@@ -224,10 +236,61 @@ enum Qwen4ExpPairAttention {
 
     private static let attentionSizes = [8192, 512, 512, 128]
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var attentionPlan: (sums: Launch?, main: Launch)?
+    nonisolated(unsafe) private static var attentionPlan:
+        (sums: Launch?, main: Launch, factors: Bool)?
+
+    private final class FactorCopy: @unchecked Sendable {
+        weak var weight: MLXArray?
+        let words: MLXArray
+        init(weight: MLXArray, words: MLXArray) {
+            self.weight = weight
+            self.words = words
+        }
+    }
+    private static let factorLock = NSLock()
+    nonisolated(unsafe) private static var factorWords = [ObjectIdentifier: FactorCopy]()
+
+    private static func interleave(_ scales: MLXArray, _ biases: MLXArray) -> MLXArray {
+        let high = biases.view(dtype: .uint16).asType(.uint32) * MLXArray(UInt32(65_536))
+        return contiguous(high + scales.view(dtype: .uint16).asType(.uint32))
+    }
+
+    private static func cachedFactors(
+        for weight: MLXArray, scales: MLXArray, biases: MLXArray
+    ) -> MLXArray {
+        let key = ObjectIdentifier(weight)
+        if let found = factorLock.withLock({ factorWords[key] }), found.weight === weight {
+            return found.words
+        }
+        let words = interleave(scales, biases)
+        return factorLock.withLock {
+            if let existing = factorWords[key], existing.weight === weight {
+                return existing.words
+            }
+            factorWords[key] = FactorCopy(weight: weight, words: words)
+            return words
+        }
+    }
 
     private static func inputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
-        banks.flatMap { [$0.weight, $0.scales, $0.biases] }
+        var out: [MLXArray] = []
+        out.reserveCapacity(banks.count * 3)
+        for bank in banks {
+            out.append(bank.weight)
+            out.append(bank.scales)
+            out.append(bank.biases)
+        }
+        return out
+    }
+
+    private static func factorInputs(_ banks: [Qwen4ExpTileProjection]) -> [MLXArray] {
+        var out: [MLXArray] = []
+        out.reserveCapacity(banks.count * 2)
+        for bank in banks {
+            out.append(bank.weight)
+            out.append(cachedFactors(for: bank.weight, scales: bank.scales, biases: bank.biases))
+        }
+        return out
     }
 
     private static func run(
@@ -253,7 +316,8 @@ enum Qwen4ExpPairAttention {
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
             let plan = lock.withLock({ attentionPlan }), valid(banks)
         else { return nil }
-        return run(plan, pair.0, pair.1, inputs(banks))
+        let bInputs = plan.factors ? factorInputs(banks) : inputs(banks)
+        return run((sums: plan.sums, main: plan.main), pair.0, pair.1, bInputs)
     }
 
     private static func valid(_ banks: [Qwen4ExpTileProjection]) -> Bool {
@@ -351,10 +415,121 @@ enum Qwen4ExpPairAttention {
             }) ?? false
             if preferWide { chosen = (wideShape, wide.plan, wide.summed) }
         }
-        lock.withLock { attentionPlan = chosen.plan }
-        report(
-            "attention inputs \(chosen.shape.name), two inputs\(chosen.summed ? " + pair sums" : "")",
-            "bit-exact, used")
+        var finalPlan = (sums: chosen.plan.sums, main: chosen.plan.main, factors: false)
+        var finalLabel = "attention inputs \(chosen.shape.name), two inputs\(chosen.summed ? " + pair sums" : "")"
+        var finalVerdict = "bit-exact, used"
+        let tryFactors =
+            factorsMode != .off && (!explicitShapeOverride || factorsMode != .race)
+        if tryFactors, let sharedSums {
+            factorLock.withLock { factorWords.removeAll() }
+            let outShapes = attentionSizes.map { [1, 8, $0] }
+            let outTypes = Array(repeating: DType.bfloat16, count: 4)
+            let factorResult: (main: Launch, tag: String, detail: String)? =
+                (try? withError { fault -> (main: Launch, tag: String, detail: String)? in
+                    let u4x2Main = attentionFactorsKernel.prepare(
+                        template: [("T", DType.bfloat16), ("NT", 2)],
+                        grid: (32, 4, 1168), threadGroup: (32, 4, 1),
+                        outputShapes: outShapes, outputDTypes: outTypes)
+                    let u2x4Main = attentionFactorsKernel.prepare(
+                        template: [("T", DType.bfloat16), ("NT", 4)],
+                        grid: (32, 4, 1168), threadGroup: (32, 4, 1),
+                        outputShapes: outShapes, outputDTypes: outTypes)
+                    try fault.check()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    var fBankInputs: [MLXArray] = []
+                    for bank in banks {
+                        let fw = interleave(bank.scales, bank.biases)
+                        try checkedEval(fw)
+                        fBankInputs.append(bank.weight); fBankInputs.append(fw)
+                    }
+                    var extraProbes = probeSet
+                    let pa60 = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(0x3858_0360)) * Float(60)).asType(.bfloat16)
+                    let pb60 = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(0x3858_0361)) * Float(60)).asType(.bfloat16)
+                    let both60 = concatenated([pa60, pb60], axis: 1)
+                    try checkedEval([pa60, pb60, both60])
+                    extraProbes.append((pa60, pb60, both60))
+                    var okU4x2 = true, okU2x4 = true
+                    let plan4 = (sums: Optional(sharedSums), main: u4x2Main)
+                    let plan2 = (sums: Optional(sharedSums), main: u2x4Main)
+                    for p in extraProbes {
+                        guard let want = today(p.both) else { return nil }
+                        if okU4x2 {
+                            if let got = run(plan4, p.a, p.b, fBankInputs), try same(got, want) {} else { okU4x2 = false }
+                        }
+                        if okU2x4 {
+                            if let got = run(plan2, p.a, p.b, fBankInputs), try same(got, want) {} else { okU2x4 = false }
+                        }
+                    }
+                    try fault.check()
+                    guard okU4x2 || okU2x4 else {
+                        report("attention inputs 8x2x4 factors", "DIFFERENT, kept \(chosen.shape.name)")
+                        return nil
+                    }
+                    switch factorsMode {
+                    case .off: return nil
+                    case .forceU4x2:
+                        return okU4x2 ? (u4x2Main, "8x2x4 factors u4x2", "bit-exact, forced") : nil
+                    case .forceU2x4:
+                        return okU2x4 ? (u2x4Main, "8x2x4 factors u2x4", "bit-exact, forced") : nil
+                    case .race:
+                        // 10 cloned QSA layers = 203 MB >> 48 MB M5 Max SLC.
+                        let ringCount = 10
+                        let zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+                        try checkedEval(zU, zB)
+                        var ring: [(d: [MLXArray], f: [MLXArray], a: MLXArray, b: MLXArray)] = []
+                        for idx in 0 ..< ringCount {
+                            var dIn: [MLXArray] = [], fIn: [MLXArray] = []
+                            for bank in banks {
+                                let (wc, sc, bc) = try Qwen4ExpHCPrefillNax.cloneBank(bank.weight, bank.scales, bank.biases, zeroU: zU, zeroB: zB)
+                                let fc = interleave(sc, bc)
+                                try checkedEval(fc)
+                                dIn.append(wc); dIn.append(sc); dIn.append(bc)
+                                fIn.append(wc); fIn.append(fc)
+                            }
+                            let scf: Float = idx % 2 == 0 ? 0.5 : 3.0
+                            let xa = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(UInt64(0x3858_2000 + idx * 2))) * scf).asType(.bfloat16)
+                            let xb = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(UInt64(0x3858_2001 + idx * 2))) * scf).asType(.bfloat16)
+                            try checkedEval(xa, xb)
+                            ring.append((dIn, fIn, xa, xb))
+                        }
+                        func runRing(_ mode: Int) -> [MLXArray] {
+                            var outs: [MLXArray] = []
+                            outs.reserveCapacity(ringCount * 4)
+                            for e in ring {
+                                let out = mode == 1 ? run(plan4, e.a, e.b, e.f)
+                                    : (mode == 2 ? run(plan2, e.a, e.b, e.f) : run(chosen.plan, e.a, e.b, e.d))
+                                if let out { outs.append(contentsOf: out) }
+                            }
+                            return outs
+                        }
+                        var best = 0
+                        var notes: [String] = []
+                        if okU4x2 {
+                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in runRing(alt ? 1 : best) }
+                            notes.append(String(format: "u4x2=%.4f", r.ratio))
+                            if r.won { best = 1 }
+                        }
+                        if okU2x4 {
+                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in runRing(alt ? 2 : best) }
+                            notes.append(String(format: "u2x4=%.4f", r.ratio))
+                            if r.won { best = 2 }
+                        }
+                        try fault.check()
+                        let summary = "cold10: \(notes.joined(separator: ", "))"
+                        if best == 1 { return (u4x2Main, "8x2x4 factors u4x2", "bit-exact, selected (\(summary))") }
+                        if best == 2 { return (u2x4Main, "8x2x4 factors u2x4", "bit-exact, selected (\(summary))") }
+                        report("attention inputs 8x2x4 factors", "bit-exact, kept \(chosen.shape.name) (\(summary))")
+                        return nil
+                    }
+                }) ?? nil
+            if let factorResult {
+                finalPlan = (sums: Optional(sharedSums), main: factorResult.main, factors: true)
+                finalLabel = "attention inputs \(factorResult.tag) + pair sums"
+                finalVerdict = factorResult.detail
+            }
+        }
+        lock.withLock { attentionPlan = finalPlan }
+        report(finalLabel, finalVerdict)
     }
 
     private static let laneSumsKernel = MLXFast.metalKernel(
@@ -418,4 +593,79 @@ enum Qwen4ExpPairAttention {
         outputNames: ["y0", "y1", "y2", "y3"],
         source: attentionSource(hasSums: true),
         header: header, ensureRowContiguous: true)
+
+    private static let factorsHeader = Qwen4ExpLaneSums.header + "\nusing namespace metal;\n"
+
+    /// Single-callsite `8x2x4` (`4 SGs/TG`, `1168` TGs) with 1-shot 32-lane interleaved
+    /// uint32 `f_strip[2]` + 256-col prefetch. `NT=2`: `82 GPR`; `NT=4`: `92 GPR`, `0 B` spill.
+    private static let attentionFactorsSource = """
+static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "packed align");
+constexpr uint T1 = 1024u, T2 = 1088u, T3 = 1152u;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, z = threadgroup_position_in_grid.z;
+const device uint* w; const device uint* factors; device T* y; uint n_size; uint row;
+if (z < T1) { w = w0; factors = f0; y = y0; n_size = 8192u; row = z * 8u + sg * 2u; }
+else if (z < T2) { w = w1; factors = f1; y = y1; n_size = 512u; row = (z - T1) * 8u + sg * 2u; }
+else if (z < T3) { w = w2; factors = f2; y = y2; n_size = 512u; row = (z - T2) * 8u + sg * 2u; }
+else { w = w3; factors = f3; y = y3; n_size = 128u; row = (z - T3) * 8u + sg * 2u; }
+float result[8][2] = {};
+uint f_strip[2]; uint2 next_w[2];
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < 2; ++r) {
+  f_strip[r] = factors[(row + uint(r)) * 32u + lane];
+  next_w[r] = uint2(*(const device packed_uint2*)(w + (row + uint(r)) * 512u + lane * 2u));
+}
+#pragma clang loop unroll(disable)
+for (uint step = 0u; step < 8u; ++step) {
+  const uint col = step * 256u + lane * 8u;
+  const ushort owner = ushort(step * 4u + (lane >> 3u));
+  half4 lo[2], hi[2]; float s[2], b[2];
+  _Pragma("clang loop unroll(full)")
+  for (int r = 0; r < 2; ++r) {
+    lo[r] = half4(as_type<uchar4>(next_w[r].x));
+    hi[r] = half4(as_type<uchar4>(next_w[r].y));
+    const ushort2 sb = as_type<ushort2>(simd_shuffle(f_strip[r], owner));
+    s[r] = float(as_type<T>(sb.x)); b[r] = float(as_type<T>(sb.y));
+  }
+  if (step < 7u) {
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 2; ++r)
+      next_w[r] = uint2(*(const device packed_uint2*)(w + (row + uint(r)) * 512u + ((col + 256u) >> 2u)));
+  }
+  #pragma clang loop unroll(disable)
+  for (int p = 0; p < 8 / NT; ++p) {
+    const uint t0 = uint(p * NT);
+    const device T* xp = (t0 < 4u ? x : x2) + (t0 & 3u) * 2048u + col;
+    const device float* sp = sums + t0 * 256u + (col >> 3u);
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < NT; ++t) {
+      const device packed_ushort4* a = (const device packed_ushort4*)(xp + uint(t) * 2048u);
+      const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+      const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+      const float sum = sp[uint(t) * 256u];
+      _Pragma("clang loop unroll(full)")
+      for (int r = 0; r < 2; ++r) {
+        float dot8 = 0.0f;
+        for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
+        for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
+        const float term = s[r] * dot8 + sum * b[r];
+        result[p * NT + t][r] += term;
+      }
+    }
+  }
+}
+{
+  float flat[16];
+  _Pragma("clang loop unroll(full)")
+  for (int i = 0; i < 16; ++i) flat[i] = result[i / 2][i % 2];
+  const float value = qwen4_lane_sum<16>(flat, lane);
+  if (lane < 16u) y[(lane / 2u) * n_size + row + lane % 2u] = T(value);
+}
+"""
+
+    private static let attentionFactorsKernel = MLXFast.metalKernel(
+        name: "qwen4_pair_attention_8x2x4_factors",
+        inputNames: ["x", "x2", "sums", "w0", "f0", "w1", "f1", "w2", "f2", "w3", "f3"],
+        outputNames: ["y0", "y1", "y2", "y3"],
+        source: attentionFactorsSource,
+        header: factorsHeader, ensureRowContiguous: true)
 }
