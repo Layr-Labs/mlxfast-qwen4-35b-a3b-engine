@@ -70,30 +70,54 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     // If a non-fused or generic path runs instead, its outputs are discarded.
     final class PairTicket: @unchecked Sendable {
         let input: MLXArray
-        let launch: MLXFast.MLXFastKernel.Launch
+        let launch: MLXFast.MLXFastKernel.Launch?
         /// The same launch reading the two windows where they are.
         let split: MLXFast.MLXFastKernel.Launch?
         let parts: (MLXArray, MLXArray)?
+        let precomputedSums: MLXArray?
+        let multiTokens: Int
         var used = false
         init(
             _ input: MLXArray, _ launch: MLXFast.MLXFastKernel.Launch,
-            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil
+            split: MLXFast.MLXFastKernel.Launch? = nil, parts: (MLXArray, MLXArray)? = nil,
+            precomputedSums: MLXArray? = nil
         ) {
             self.input = input
             self.launch = launch
             self.split = split
             self.parts = parts
+            self.precomputedSums = precomputedSums
+            self.multiTokens = 0
+        }
+        init(multi input: MLXArray, tokens: Int, precomputedSums: MLXArray? = nil) {
+            self.input = input
+            self.launch = nil
+            self.split = nil
+            self.parts = nil
+            self.precomputedSums = precomputedSums
+            self.multiTokens = tokens
         }
 
         func apply(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray? {
+            if multiTokens > 0 {
+                guard !used, x === input, x.dtype == .bfloat16, x.shape == [1, multiTokens, 2048],
+                    let y = Qwen4ExpMultiLane16.applyDenseQ8(
+                        x, linear: q, tokens: multiTokens, precomputedSums: precomputedSums)
+                else { return nil }
+                used = true
+                return y
+            }
             guard !used, x === input, x.dtype == .bfloat16, x.shape == [1, 8, 2048],
-                let (w, scales, biases) = packed(q, k: 2048, n: 12_352)
+                let launch, let (w, scales, biases) = packed(q, k: 2048, n: 12_352)
             else { return nil }
             let outputs: [MLXArray]
             let sums = Qwen4ExpVerifyTile8.window?.inputSums.flatMap { $0.joined === launch ? $0 : nil }
+            let ps: MLXArray? = (precomputedSums?.shape == [2048] && precomputedSums?.dtype == .float32) ? precomputedSums : nil
             if let split, let parts {
-                outputs = sums?.split(parts.0, parts.1, w, scales, biases)
+                outputs = sums?.split(parts.0, parts.1, w, scales, biases, precomputedSums: ps)
                     ?? split([parts.0, parts.1, w, scales, biases])
+            } else if let sums, let ps {
+                outputs = sums(x, precomputedSums: ps, w, scales, biases)
             } else {
                 outputs = sums.map { $0(x, w, scales, biases) } ?? launch([x, w, scales, biases])
             }
@@ -1048,9 +1072,13 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
 
         /// Rows `0 ..< 4` from `a`, the others from `b`; nil without split launches.
         func split(
-            _ a: MLXArray, _ b: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray
+            _ a: MLXArray, _ b: MLXArray, _ w: MLXArray, _ scales: MLXArray, _ biases: MLXArray,
+            precomputedSums: MLXArray? = nil
         ) -> [MLXArray]? {
             guard let sumsSplit, let mainSplit else { return nil }
+            if let precomputedSums {
+                return mainSplit([a, b, precomputedSums, w, scales, biases])
+            }
             let s = sumsSplit([a, b])
             guard s.count == 1 else { return [] }
             return mainSplit([a, b, s[0], w, scales, biases])

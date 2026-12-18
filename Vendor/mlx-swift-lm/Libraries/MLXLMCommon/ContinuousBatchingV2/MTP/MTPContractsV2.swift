@@ -1245,6 +1245,10 @@ extension CBv2MTPSpeculativeVerifyPrefix {
         get { nil }
         set {}
     }
+    package var nextAdjacent: (any CBv2MTPSpeculativeVerifyPrefix)? {
+        get { nil }
+        set {}
+    }
 }
 
 package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
@@ -1262,6 +1266,9 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
+    /// On a multi-lane adjacent prefix (`W=12/16`): the next pre-computed 4-row
+    /// adjacent window in the chain, promoted only if this window is adopted.
+    var nextAdjacent: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
     var requestID: CBv2RequestID { get }
     var expectedTokens: [Int] { get }
     var expectedPosition: Int { get }
@@ -1417,17 +1424,48 @@ package enum CBv2MTPCopyPrefixScope {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    package static let multiLaneMode: String = {
+        (ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_MULTILANE"] ?? "auto")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }()
+
+    package static let multiLaneTargetLanes: Int = {
+        switch multiLaneMode {
+        case "0", "false", "no", "off", "8": return 2
+        case "12": return 3
+        case "16", "auto", "": return 4
+        default: return 2
+        }
+    }()
+
     package final class Adjacent: @unchecked Sendable {
         package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        /// Additional predicted 4-row windows beyond `prediction` for `W=12` (1) / `W=16` (2).
+        package var extraPredictions: [(id: CBv2RequestID, tokens: [Int], position: Int)] = []
+        /// Desired lanes (2 = W8, 3 = W12, 4 = W16).
+        package var targetLanes: Int = CBv2MTPCopyPrefixScope.multiLaneTargetLanes
         /// The two copied windows after the paired one (the pair lead's), when
         /// the lead may be woven into this round (`pairLeadWeave`).
-        package var leadWindows: (first: [Int], second: [Int])?
+        package var leadWindows: (first: [Int], second: [Int])? {
+            didSet {
+                guard let lw = leadWindows, let pred = prediction, targetLanes > 2 else { return }
+                var extras: [(id: CBv2RequestID, tokens: [Int], position: Int)] = [
+                    (pred.id, lw.first, pred.position + 4)
+                ]
+                if targetLanes >= 4 {
+                    extras.append((pred.id, lw.second, pred.position + 8))
+                }
+                extraPredictions = extras
+            }
+        }
         package var started = false
         package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
         package var views: [PagedLayerCache] = []
         package var extraRoots: [MLXArray] = []
         /// The pair lead behind the paired window this round adopted.
         package var adoptedLead: (any CBv2MTPSpeculativeVerifyPrefix)?
+        /// Active adoption record for promoting `prefix.nextAdjacent` on exact adoption.
+        package var adoption: Adoption?
         /// The paired window's last layer, when it is left for the time in which
         /// the host reads this round back. Called once, after the round was
         /// submitted, with an output the layer has to wait for. Returns the
@@ -1452,6 +1490,7 @@ package enum CBv2MTPCopyPrefixScope {
             self.prefix = prefix
             self.actualTokens = actualTokens
             self.actualPosition = actualPosition
+            CBv2MTPCopyPrefixScope.adjacent?.adoption = self
         }
     }
 

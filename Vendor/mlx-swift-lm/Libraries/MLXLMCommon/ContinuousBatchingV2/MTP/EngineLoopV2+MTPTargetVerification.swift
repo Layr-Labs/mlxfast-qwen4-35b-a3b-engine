@@ -502,10 +502,9 @@ extension EngineLoopV2 {
                     let kv = kvStates[rows[0].rec.id]
                 {
                     adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
-                    // The lead's windows, for a lead woven into this round: the
-                    // same predictions and limits the lead takes after the round.
-                    if CBv2MTPCopyPrefixScope.pairLeadWeave,
-                        rows[0].rec.generatedTokenCount + 16 <= rows[0].rec.request.maxTokens,
+                    // The lead's windows, for a lead woven into this round or
+                    // multi-lane W=12/16 speculative verification.
+                    if rows[0].rec.generatedTokenCount + 16 <= rows[0].rec.request.maxTokens,
                         let first = predictor.predictCopyVerifyWindow(
                             requestState: state, depth: 3, ahead: 2),
                         let second = predictor.predictCopyVerifyWindow(
@@ -515,7 +514,30 @@ extension EngineLoopV2 {
                             rows[0].rec.request.stopTokens.contains($0)
                         })
                     {
-                        adjacent.leadWindows = (first, second)
+                        if CBv2MTPCopyPrefixScope.pairLeadWeave {
+                            adjacent.leadWindows = (first, second)
+                        } else if CBv2MTPCopyPrefixScope.multiLaneTargetLanes > 2 {
+                            let pos = Self.positionOffset(kv)
+                            var extras: [(id: CBv2RequestID, tokens: [Int], position: Int)] = [
+                                (rows[0].rec.id, first, pos + 8)
+                            ]
+                            if CBv2MTPCopyPrefixScope.multiLaneTargetLanes >= 4 {
+                                extras.append((rows[0].rec.id, second, pos + 12))
+                            }
+                            adjacent.extraPredictions = extras
+                        }
+                    } else if CBv2MTPCopyPrefixScope.multiLaneTargetLanes >= 3,
+                        rows[0].rec.generatedTokenCount + 12 <= rows[0].rec.request.maxTokens,
+                        let first = predictor.predictCopyVerifyWindow(
+                            requestState: state, depth: 3, ahead: 2),
+                        first.count == 4,
+                        !(next + first).contains(where: {
+                            rows[0].rec.request.stopTokens.contains($0)
+                        })
+                    {
+                        adjacent.extraPredictions = [
+                            (rows[0].rec.id, first, Self.positionOffset(kv) + 8)
+                        ]
                     }
                 }
                 let activeCopyPrefixAdoption = copyPrefixAdoption

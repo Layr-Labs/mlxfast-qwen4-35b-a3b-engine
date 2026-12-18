@@ -1668,4 +1668,134 @@ enum Qwen4ExpIndexCapacity: Sendable {
         }
         return bank
     }
+
+    static let inPlaceEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_INDEX_INPLACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return ["1", "true", "yes", "on"].contains(raw)
+    }()
+
+    private struct InPlaceKey: Hashable {
+        let d: Int; let length: Int
+    }
+    private static let inPlaceLock = NSLock()
+    nonisolated(unsafe) private static var inPlaceChecked = false
+    nonisolated(unsafe) private static var inPlaceActive = false
+    nonisolated(unsafe) private static var inPlaceLaunches: [InPlaceKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static let inPlaceKernel = MLXFast.metalKernel(
+        name: "qwen4_index_append_inplace",
+        inputNames: ["keys_bank", "pos_bank", "rows", "pos_rows", "meta"],
+        outputNames: ["fence"],
+        source: """
+const int offset = meta[0], length = meta[1], D = meta[2];
+const int d = int(thread_position_in_grid.x), t = int(thread_position_in_grid.y);
+if (t >= length) return;
+if (d < D) {
+  keys_bank[int64_t(offset + t) * keys_bank_strides[1] + int64_t(d) * keys_bank_strides[2]] =
+      rows[int64_t(t) * rows_strides[1] + int64_t(d) * rows_strides[2]];
+}
+if (d == 0) {
+  pos_bank[int64_t(offset + t) * pos_bank_strides[1]] =
+      pos_rows[int64_t(t) * pos_rows_strides[1]];
+  if (t == 0) fence[0] = offset + length;
+}
+""",
+        ensureRowContiguous: false,
+        mutableInputs: ["keys_bank", "pos_bank"])
+
+    private static func runInPlaceUnchecked(
+        keysBuffer: MLXArray, posBuffer: MLXArray, offset: Int,
+        keysRows: MLXArray, posRows: MLXArray
+    ) -> (keys: MLXArray, positions: MLXArray) {
+        let length = keysRows.dim(1), d = keysRows.dim(2)
+        let key = InPlaceKey(d: d, length: length)
+        let launch: MLXFast.MLXFastKernel.Launch = inPlaceLock.withLock {
+            if let hit = inPlaceLaunches[key] { return hit }
+            let cols = ((d + 127) / 128) * 128
+            let built = inPlaceKernel.prepare(
+                grid: (cols, length, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.int32])
+            if inPlaceLaunches.count < 64 { inPlaceLaunches[key] = built }
+            return built
+        }
+        let meta = MLXArray([Int32(offset), Int32(length), Int32(d)])
+        let fence = launch([keysBuffer, posBuffer, keysRows, posRows, meta])[0]
+        let dep = depends(inputs: [keysBuffer, posBuffer], dependencies: [fence])
+        return (dep[0], dep[1])
+    }
+
+    @discardableResult
+    static func preCheckInPlace() -> Bool {
+        guard inPlaceEnabled, Device.defaultDevice().deviceType == .gpu else { return false }
+        let status: (checked: Bool, active: Bool) = inPlaceLock.withLock { (inPlaceChecked, inPlaceActive) }
+        if status.checked { return status.active }
+        let d = 128
+        let initK = (MLXRandom.normal([1, 5, d], key: MLXRandom.key(0x4944_5801)) * 0.5).asType(.bfloat16)
+        let initP = MLXArray([Int32(0), 1, 2, 3, 4], [1, 5])
+        let r1K = (MLXRandom.normal([1, 4, d], key: MLXRandom.key(0x4944_5802)) * 0.7).asType(.bfloat16)
+        let r1P = MLXArray([Int32(5), 6, 7, 8], [1, 4])
+        let full2 = (MLXRandom.normal([1, 3, 4, d], key: MLXRandom.key(0x4944_5803)) * 0.9).asType(.bfloat16)
+        // Non-contiguous strided slice matching `indexProjection[0..., 0..., nHeads..., 0...].squeezed(axis: 2)`.
+        let r2K = full2[0..., 0..., 3..., 0...].squeezed(axis: 2)
+        let r2P = MLXArray([Int32(9), 10, 11], [1, 3])
+        var refK = appendTokens(buffer: nil, offset: 0, rows: initK)
+        var refP = appendPositions(buffer: nil, offset: 0, rows: initP)
+        var altK = appendTokens(buffer: nil, offset: 0, rows: initK)
+        var altP = appendPositions(buffer: nil, offset: 0, rows: initP)
+        eval(refK, refP, altK, altP, r1K, r1P, r2K, r2P)
+        refK = appendTokens(buffer: refK, offset: 5, rows: r1K)
+        refP = appendPositions(buffer: refP, offset: 5, rows: r1P)
+        refK = appendTokens(buffer: refK, offset: 9, rows: r2K)
+        refP = appendPositions(buffer: refP, offset: 9, rows: r2P)
+        // Chain two lazy in-place appends back-to-back via `depends` before any eval.
+        let s1 = runInPlaceUnchecked(keysBuffer: altK, posBuffer: altP, offset: 5, keysRows: r1K, posRows: r1P)
+        let s2 = runInPlaceUnchecked(keysBuffer: s1.keys, posBuffer: s1.positions, offset: 9, keysRows: r2K, posRows: r2P)
+        altK = s2.keys; altP = s2.positions
+        let kSame = all(refK.view(dtype: .uint16) .== altK.view(dtype: .uint16))
+        let pSame = all(refP .== altP)
+        eval(kSame, pSame)
+        let ok = kSame.item(Bool.self) && pSame.item(Bool.self)
+        inPlaceLock.withLock {
+            if ok {
+                for length in [1, 2, 3, 4, 8] {
+                    let key = InPlaceKey(d: d, length: length)
+                    if inPlaceLaunches[key] == nil {
+                        inPlaceLaunches[key] = inPlaceKernel.prepare(
+                            grid: (d, length, 1), threadGroup: (128, 1, 1),
+                            outputShapes: [[1]], outputDTypes: [.int32])
+                    }
+                }
+            }
+            inPlaceChecked = true
+            inPlaceActive = ok
+        }
+        FileHandle.standardError.write(Data("[qwen4-qsa-index-inplace] load-time self-check: \(ok ? "ok (active=true)" : "mismatched (off)")\n".utf8))
+        return ok
+    }
+
+    static func appendInPlaceOrCopy(
+        keysBuffer: MLXArray, posBuffer: MLXArray, offset: Int,
+        keysRows: MLXArray, posRows: MLXArray
+    ) -> (keys: MLXArray, positions: MLXArray) {
+        let length = keysRows.dim(1), end = offset + length
+        if inPlaceEnabled, offset > 0, length > 0,
+            keysBuffer.ndim == 3, keysRows.ndim == 3, posBuffer.ndim == 2, posRows.ndim == 2,
+            keysBuffer.dim(0) == 1, keysRows.dim(0) == 1, posBuffer.dim(0) == 1, posRows.dim(0) == 1,
+            posRows.dim(1) == length, keysBuffer.dim(2) == keysRows.dim(2),
+            keysBuffer.dim(1) >= end, posBuffer.dim(1) >= end,
+            keysBuffer.dtype == keysRows.dtype, posBuffer.dtype == posRows.dtype,
+            [.bfloat16, .float16, .float32].contains(keysBuffer.dtype),
+            [.int32, .int64].contains(posBuffer.dtype),
+            preCheckInPlace()
+        {
+            return runInPlaceUnchecked(
+                keysBuffer: keysBuffer, posBuffer: posBuffer, offset: offset,
+                keysRows: keysRows, posRows: posRows)
+        }
+        return (
+            appendTokens(buffer: keysBuffer, offset: offset, rows: keysRows),
+            appendPositions(buffer: posBuffer, offset: offset, rows: posRows)
+        )
+    }
 }

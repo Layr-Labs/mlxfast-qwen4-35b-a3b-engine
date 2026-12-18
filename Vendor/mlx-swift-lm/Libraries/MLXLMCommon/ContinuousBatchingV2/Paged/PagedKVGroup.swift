@@ -44,6 +44,7 @@ final class PagedKVGroup {
     /// Free pages and the choice of the next one (`PagedKVFreePages`).
     private var freePages: PagedKVFreePages
     var hasFreePage: Bool { freePages.count > 0 }
+    func nextFreePage(after hint: Int32?) -> Int32? { freePages.next(after: hint) }
     var freeList: [Int32] { freePages.elements }
     /// Per-page active-owner count. A cached page may have count zero (in the
     /// free queue) or positive (shared by one or more request tables).

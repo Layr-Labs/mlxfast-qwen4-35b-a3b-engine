@@ -3750,6 +3750,191 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    public static func qwen4MultiSDPAActive(_ dtype: DType, width: Int) -> Bool {
+        PagedDirectVectorSDPA.multiActive(dtype, qL: width)
+    }
+
+    private static func sameSegmentCapacity(
+        group: PagedKVGroup, row: PagedSequenceKV, frontier: Int, qL: Int
+    ) -> Bool {
+        guard let layout = group.segmentLayout else { return false }
+        let probePlan = row.cachedSelectedGatherPlan()
+        guard probePlan.segmentIDs.count == 1 else { return false }
+        let segID = Int(probePlan.segmentIDs[0])
+        let newPages = (frontier + qL - 1) / PagedDirectVectorSDPA.pageSize + 1 - row.table.count
+        if newPages <= 0 { return true }
+        guard newPages == 1,
+            let nextP = group.nextFreePage(after: row.table.last),
+            layout.range(segID).contains(Int(nextP))
+        else { return false }
+        return true
+    }
+
+    /// Pure preflight for `qwen4AttendDenseGatedMulti` with zero cache mutation.
+    public func qwen4CanAttendMulti(width qL: Int) -> Bool {
+        guard (qL == 12 || qL == 16), pagedRows.count == 1, aheadWindow == nil,
+            kind.qwen4IndexerCompressRatio != nil, attentionSoftcap == nil,
+            !kind.isBidirectional, kind.attention == .full,
+            kind.headDim == PagedDirectVectorSDPA.headDim, kind.headDim == kind.valueHeadDim,
+            kind.sharesKVWithLayer == nil, boundSpanContext == nil,
+            attentionMetadata == nil, attentionPacket == nil, !retainsChunkForBorrowers,
+            hostPositionOffsets.count == 1, !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted, usesGatheredNativeDecode, mtpSerializesRectangularAttention
+        else { return false }
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard groupKey.quantization == nil, !groupKey.isAsymmetric else { return false }
+        let group = pool.group(groupKey)
+        let rowA = pagedRows[0]
+        let frontier = rowA.absoluteOffset
+        guard group.pageSize == PagedDirectVectorSDPA.pageSize, group.segmentLayout != nil,
+            !rowA.isReleased, rowA.supportsRangeCovering,
+            rowA.groupKey == groupKey, rowA.pool === pool, rowA.windowSize == nil,
+            rowA.ringPages == nil, rowA.baseOffset == 0, rowA.frozenHighWater == 0,
+            frontier > 0, frontier + qL <= rowA.maxLength,
+            frontier + qL <= PagedDirectVectorSDPA.maximumKeys,
+            hostPositionOffsets[0] == Int32(frontier),
+            rowA.canReserveAhead(at: frontier + 4, count: qL - 4),
+            Self.sameSegmentCapacity(group: group, row: rowA, frontier: frontier, qL: qL)
+        else { return false }
+        return true
+    }
+
+    /// Multi-lane (`qL = 12` = 3×4, `qL = 16` = 4×4) direct paged causal gated SDPA,
+    /// returning `lanes - 1` chained ahead views (`W=8` `qwen4AttendDenseGatedPair8` untouched).
+    public func qwen4AttendDenseGatedMulti(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+    ) -> (windows: [MLXArray], joined: MLXArray, sums: MLXArray, aheadViews: [PagedLayerCache])? {
+        let qL = queries.ndim == 4 ? queries.dim(2) : 0
+        guard (qL == 12 || qL == 16), PagedDirectVectorSDPA.multiActive(queries.dtype, qL: qL)
+        else { return nil }
+        let lanes = qL / 4
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard pagedRows.count == 1, aheadWindow == nil,
+            queries.shape == [1, 16, qL, PagedDirectVectorSDPA.headDim],
+            keys.shape == [1, 2, qL, PagedDirectVectorSDPA.headDim],
+            values.shape == keys.shape,
+            gate.shape == [1, qL, 16, PagedDirectVectorSDPA.headDim],
+            queries.dtype == .bfloat16 || queries.dtype == .float16,
+            keys.dtype == queries.dtype, values.dtype == queries.dtype, gate.dtype == queries.dtype,
+            kind.qwen4IndexerCompressRatio != nil, attentionSoftcap == nil,
+            !kind.isBidirectional, kind.attention == .full,
+            kind.headDim == PagedDirectVectorSDPA.headDim, kind.headDim == kind.valueHeadDim,
+            kind.sharesKVWithLayer == nil, boundSpanContext == nil,
+            attentionMetadata == nil, attentionPacket == nil, !retainsChunkForBorrowers,
+            hostPositionOffsets.count == 1, !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted, groupKey.quantization == nil, !groupKey.isAsymmetric,
+            usesGatheredNativeDecode, mtpSerializesRectangularAttention
+        else { return nil }
+        let group = pool.group(groupKey)
+        guard group.dtype == queries.dtype, group.pageSize == PagedDirectVectorSDPA.pageSize,
+            group.segmentLayout != nil
+        else { return nil }
+        let rowA = pagedRows[0]
+        let frontier = rowA.absoluteOffset
+        guard !rowA.isReleased, rowA.supportsRangeCovering,
+            rowA.groupKey == groupKey, rowA.pool === pool,
+            rowA.windowSize == nil, rowA.ringPages == nil,
+            rowA.baseOffset == 0, rowA.frozenHighWater == 0,
+            frontier > 0, frontier + qL <= rowA.maxLength,
+            frontier + qL <= PagedDirectVectorSDPA.maximumKeys,
+            hostPositionOffsets[0] == Int32(frontier),
+            rowA.canReserveAhead(at: frontier + 4, count: qL - 4)
+        else { return nil }
+        for w in 0 ..< lanes {
+            var cols: [(start: Int, length: Int)] = []
+            for j in 0 ..< 4 { cols.append((start: 0, length: frontier + w * 4 + 1 + j)) }
+            guard PagedCausalVectorVerify.applies(
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
+                keysStart: 0, keys: frontier + (w + 1) * 4, columnLengths: cols)
+            else { return nil }
+        }
+        guard Self.sameSegmentCapacity(group: group, row: rowA, frontier: frontier, qL: qL),
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return nil }
+
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
+                tokens: qL, layerIndex: layerIndex),
+            validateGatheredCall(queries: queries, rows: pagedRows, writing: true, sinks: nil),
+            beginAttentionWork(queries: queries, rows: pagedRows)
+        else { return nil }
+        defer { if pool.usesStepOwnedAttention { pool.activeAttentionLayer = nil } }
+
+        retainedPrefillKV = []
+        dropPrefillMirrorsForDecodeCall()
+        guard let slots0 = rowA.reserveNativeWriteSlots(count: 4),
+            !pool.writeValidation.isFaulted, rowA.absoluteOffset == frontier + 4
+        else { return nil }
+        var allSlots: [[Int32]] = [slots0]
+        var aheadSeqs: [PagedSequenceKV] = []
+        for w in 1 ..< lanes {
+            let start = frontier + w * 4
+            let seqOpt: PagedSequenceKV? = w == 1
+                ? rowA.reserveAhead(count: 4) : rowA.reserveAhead(at: start, count: 4)
+            guard let seq = seqOpt, let ws = seq.reserveNativeWriteSlots(count: 4),
+                !pool.writeValidation.isFaulted, seq.absoluteOffset == start + 4
+            else {
+                _ = pool.writeValidation.refuse(
+                    "qwen4 multi-lane SDPA failed after partial reservation",
+                    expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+                return nil
+            }
+            allSlots.append(ws)
+            aheadSeqs.append(seq)
+        }
+        let lastSeq = aheadSeqs[aheadSeqs.count - 1]
+        let plan = lastSeq.cachedSelectedGatherPlan()
+        guard plan.segmentIDs.count == 1, let segment = group.segments[plan.segmentIDs[0]],
+            pool.authorizeAttentionRead(row: lastSeq, start: 0, count: frontier + qL),
+            let direct = PagedDirectVectorSDPA.writeAndAttendGatedMulti(
+                queries: queries, keys: keys, values: values, gate: gate,
+                group: group, segment: segment, plan: plan,
+                pages: lastSeq.table, offsets: cachedPositionOffsets,
+                writeSlots: allSlots, frontier: frontier, scale: scale),
+            direct.nextOffsets.count == lanes
+        else {
+            _ = pool.writeValidation.refuse(
+                "qwen4 multi-lane SDPA dispatch failed after reservation",
+                expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+            return nil
+        }
+        let fence = group.writeFence
+        lastDirectWrite = (rowA.serial, frontier + 4, rowA.mutationGeneration, fence)
+        advancePositionOffsets(by: 4, fused: direct.nextOffsets[0])
+        PagedCausalVectorVerify.record()
+        Qwen4DenseDecodeReadInvocation.record(width: 4)
+
+        var views: [PagedLayerCache] = []
+        views.reserveCapacity(lanes - 1)
+        for w in 1 ..< lanes {
+            let seq = aheadSeqs[w - 1], end = frontier + (w + 1) * 4
+            let vw = PagedLayerCache(
+                layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
+            vw.setRetainsChunkForBorrowers(false)
+            vw.mtpSerializesRectangularAttention = true
+            vw.pagedRows = [seq]
+            vw.cachedPositionOffsets = direct.nextOffsets[w]
+            vw.hostPositionOffsets = [Int32(end)]
+            vw.lastDirectWrite = (seq.serial, end, seq.mutationGeneration, fence)
+            let aw = AheadWindow(
+                owner: self, serial: rowA.serial, frontier: frontier + w * 4, width: 4, fence: fence)
+            aw.slots = allSlots[w]; aw.isComplete = true
+            vw.aheadWindow = aw
+            views.append(vw)
+            PagedCausalVectorVerify.record()
+            Qwen4DenseDecodeReadInvocation.record(width: 4)
+        }
+        let out = finishAttentionCall(direct.output)
+        var wins: [MLXArray] = []
+        wins.reserveCapacity(lanes)
+        for w in 0 ..< lanes { wins.append(out[0..., (w * 4) ..< ((w + 1) * 4), 0...]) }
+        return (wins, out, direct.sums, views)
+    }
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
@@ -3962,7 +4147,7 @@ extension PagedLayerCache {
         CBv2LayerSubmission.layerBoundary(
             layer: layerIndex,
             prework.flatMap {
-                PagedDirectVectorSDPA.preworkActive(queries.dtype)
+                PagedDirectVectorSDPA.preworkActive(queries.dtype, width: l)
                     ? [$0.rawQueries, $0.rawKeys, values] : nil
             } ?? [queries, keys, values])
         guard

@@ -152,6 +152,127 @@ enum Qwen4ExpGDNPackedWindow {
         return laneSummed(withSums)
     }
 
+    /// Multi-window packed GDN recurrence (`S in {12, 16}`) in one launch: only
+    /// `state_final` (after step `S`) and trimmed `[1, 3, C]` `conv_stack` are
+    /// written to DRAM; loops `3 * S` conv/norm/tape jobs across `32` SGs,
+    /// loads `z`/`nw` lazily in the epilogue (`<= 50 GPR`), emits exact 8-element
+    /// `y_sums`, and optionally fuses `PREV_KEEP` register-resident replay.
+    static func multiSource(replay: Bool = false) -> String? {
+        var text = source(carry: false)
+        let oldS = "S >= 2 && S <= 4"
+        let oldProdHead = """
+            if (sg < 3 * uint(S)) {
+              const int s = int(sg / 3);
+              const uint which = sg % 3;
+            """
+        let newProdHead = """
+            for (uint job = sg; job < 3u * uint(S); job += NSG) {
+              const int s = int(job / 3u);
+              const uint which = job % 3u;
+            """
+        let oldTapeStore = "*(device V*)(tape + (sg * HV + hv) * D + 4 * lane) = x;"
+        let newTapeStore = "*(device V*)(tape + (job * HV + hv) * D + 4 * lane) = x;"
+        let earlyZ = """
+            // Separate SIMD groups for the conv, gates and norm inputs. The last
+            // S groups before the decay group can compute z's sigmoid up front.
+            const uint norm_s = sg - (NSG - 1 - S);
+            V w_pre;
+            float gate[4];
+            if (norm_s < uint(S)) {
+              const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2]
+                  + 4 * lane * zg_strides[3], zg_strides[3]);
+              w_pre = qwen4_gdn_read4(nw + 4 * lane * nw_strides[0], nw_strides[0]);
+              for (int i = 0; i < 4; ++i) {
+                gate[i] = Qwen4StepSigmoid()(static_cast<float>(z[i]));
+              }
+            }
+            """
+        let oldConvCond = "const bool write_conv = which == 2 || (hv % uint(HV / HK)) == 0;"
+        let oldConvStore = "*(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];"
+        let oldEpilogue = """
+            if (norm_s < uint(S)) {
+              const V vals = ty[norm_s * NSG + lane];
+              float thread_x[4];
+              float acc = 0;
+              for (int i = 0; i < 4; ++i) {
+                thread_x[i] = vals[i];
+                acc += thread_x[i] * thread_x[i];
+              }
+              acc = simd_sum(acc);
+              acc = simd_sum(lane == 0 ? acc : 0.0f);
+              const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+              V result;
+              for (int i = 0; i < 4; ++i) {
+                const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+                result[i] = static_cast<T>(gate[i] * static_cast<float>(normed));
+              }
+              *(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;
+            }
+            """
+        let newEpilogue = """
+            const uint norm_s = sg;
+            if (norm_s < uint(S)) {
+              const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2]
+                  + 4 * lane * zg_strides[3], zg_strides[3]);
+              const V w_pre = qwen4_gdn_read4(nw + 4 * lane * nw_strides[0], nw_strides[0]);
+              const V vals = ty[norm_s * NSG + lane];
+              float thread_x[4];
+              float acc = 0;
+              for (int i = 0; i < 4; ++i) {
+                thread_x[i] = vals[i];
+                acc += thread_x[i] * thread_x[i];
+              }
+              acc = simd_sum(acc);
+              acc = simd_sum(lane == 0 ? acc : 0.0f);
+              const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+              V result;
+              for (int i = 0; i < 4; ++i) {
+                const float g = Qwen4StepSigmoid()(static_cast<float>(z[i]));
+                const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+                result[i] = static_cast<T>(g * static_cast<float>(normed));
+              }
+              *(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;
+              float s0 = 0.0f;
+              for (int i = 0; i < 4; ++i) s0 += static_cast<float>(result[i]);
+              const float v0 = simd_shuffle_down(static_cast<float>(result[0]), 1);
+              const float v1 = simd_shuffle_down(static_cast<float>(result[1]), 1);
+              const float v2 = simd_shuffle_down(static_cast<float>(result[2]), 1);
+              const float v3 = simd_shuffle_down(static_cast<float>(result[3]), 1);
+              if ((lane & 1u) == 0u) {
+                s0 = (((s0 + v0) + v1) + v2) + v3;
+                y_sums[(norm_s * HV + hv) * (D / 8) + (lane >> 1u)] = s0;
+              }
+            }
+            """
+        guard text.components(separatedBy: oldS).count == 2,
+            text.components(separatedBy: oldProdHead).count == 2,
+            text.components(separatedBy: oldTapeStore).count == 2,
+            text.components(separatedBy: earlyZ).count == 2,
+            text.components(separatedBy: oldEpilogue).count == 2,
+            text.components(separatedBy: oldConvCond).count == 2,
+            text.components(separatedBy: oldConvStore).count == 2
+        else { return nil }
+        text = text
+            .replacingOccurrences(of: oldS, with: "(S == 12 || S == 16)")
+            .replacingOccurrences(of: oldProdHead, with: newProdHead)
+            .replacingOccurrences(of: oldTapeStore, with: newTapeStore)
+            .replacingOccurrences(of: earlyZ, with: "")
+            .replacingOccurrences(of: oldEpilogue, with: newEpilogue)
+            .replacingOccurrences(
+                of: oldConvCond,
+                with: "const bool write_conv = (s == S - 1) && (which == 2 || (hv % uint(HV / HK)) == 0);")
+            .replacingOccurrences(
+                of: oldConvStore,
+                with: "*(device V*)(conv_stack + (tap - 1) * C + channel) = rows[tap];")
+        if replay {
+            guard let withReplay = Qwen4ExpGDNDeferred.deferredReplaySource(text, packed: true) else {
+                return nil
+            }
+            text = withReplay
+        }
+        return laneSummed(text)
+    }
+
     static func source(carry: Bool) -> String {
         """
         static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == 4 && S >= 2 && S <= 4, "packed window");

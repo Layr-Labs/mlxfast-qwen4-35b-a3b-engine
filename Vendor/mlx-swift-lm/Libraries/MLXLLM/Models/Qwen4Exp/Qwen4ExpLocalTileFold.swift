@@ -78,7 +78,8 @@ enum Qwen4ExpLocalTileFold {
     /// `pair`: the two four-row windows `x` joins. Where the two-input launch
     /// was checked it reads them in place and `x` is never evaluated.
     static func project(
-        _ x: MLXArray, _ linears: [Linear], tile: Bool, pair: (MLXArray, MLXArray)? = nil
+        _ x: MLXArray, _ linears: [Linear], tile: Bool, pair: (MLXArray, MLXArray)? = nil,
+        pairSums: MLXArray? = nil
     ) -> [MLXArray]? {
         guard isEnabled, tile,
             Device.defaultDevice().deviceType == .gpu,
@@ -97,7 +98,9 @@ enum Qwen4ExpLocalTileFold {
         }
         let outputDims = packed.map { $0.weight.dim(0) }
         // Both windows read in place (`Qwen4ExpPairAttention`).
-        if rows == 8, let pair, let other = Qwen4ExpPairAttention.attention(pair, packed) {
+        if rows == 8, let pair,
+            let other = Qwen4ExpPairAttention.attention(pair, packed, precomputedSums: pairSums)
+        {
             return other
         }
         if ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),

@@ -345,7 +345,7 @@ enum Qwen4ExpAffineQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
-        if tokens == 8, inputDim == 2048, tile == true, quantized.bits == 8,
+        if (tokens == 8 || tokens == 12 || tokens == 16), inputDim == 2048, tile == true, quantized.bits == 8,
             packedHead == nil, multiToken == nil, multiTokenRows == nil,
             let ticket = Qwen4ExpVerifyTile8.pair,
             let y = ticket.apply(quantized, x)

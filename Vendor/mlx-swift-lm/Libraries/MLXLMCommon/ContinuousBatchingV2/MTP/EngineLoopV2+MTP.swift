@@ -145,8 +145,11 @@ extension EngineLoopV2 {
             if adjacent.started {
                 owners.append(adjacent)
                 evaluationTargets.append(contentsOf: adjacent.extraRoots)
-                if let prefix = adjacent.prefix {
+                var cur = adjacent.prefix
+                while let prefix = cur {
+                    owners.append(prefix)
                     evaluationTargets.append(contentsOf: prefix.evaluationRoots)
+                    cur = prefix.nextAdjacent
                 }
             }
             retainNativeWork(
@@ -185,10 +188,19 @@ extension EngineLoopV2 {
             {
                 pendingMTPCopyPrefix = prefix
             }
-            // The round that adopted a paired window hands on the lead behind it.
-            if let lead = adjacent.adoptedLead, graph.verify != nil, pendingMTPCopyPrefix == nil {
+            // Promote the next chained adjacent window if this round adopted one;
+            // otherwise hand on the pair lead behind an adopted paired window.
+            if let adoption = adjacent.adoption, adoption.adopted,
+                let next = adoption.prefix.nextAdjacent,
+                graph.verify != nil, pendingMTPCopyPrefix == nil
+            {
+                pendingMTPCopyPrefix = next
+            } else if let lead = adjacent.adoptedLead, graph.verify != nil,
+                pendingMTPCopyPrefix == nil
+            {
                 pendingMTPCopyPrefix = lead
             }
+            adjacent.adoption = nil
             adjacent.adoptedLead = nil
             // After the round's own submission and root set: the next round's
             // head fold runs on the GPU behind this verification while the
@@ -254,7 +266,10 @@ extension EngineLoopV2 {
                 built.prefix.expectedTokens == prediction.tokens,
                 built.prefix.expectedPosition == prediction.position
             {
-                if let handle = retainNativeWork(built.roots, owners: [built.prefix]) {
+                var tailOwners: [AnyObject] = []
+                var cur: (any CBv2MTPSpeculativeVerifyPrefix)? = built.prefix
+                while let p = cur { tailOwners.append(p); cur = p.nextAdjacent }
+                if let handle = retainNativeWork(built.roots, owners: tailOwners) {
                     step.nativeRootIDs.append(handle)
                 }
                 do {
@@ -308,7 +323,7 @@ extension EngineLoopV2 {
             let pairLeadLayers =
                 (mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0
             if pairLeadLayers > 0, adjacent.started, let source = pendingMTPCopyPrefix,
-                source.isAdjacent, let leadAfter,
+                source.isAdjacent, source.nextAdjacent == nil, let leadAfter,
                 let prediction = adjacent.prediction, source.requestID == prediction.id,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                 verify.rows[0].id == prediction.id,
@@ -353,7 +368,8 @@ extension EngineLoopV2 {
             let pairFill: Int? = {
                 // The pair lead takes the filler's place.
                 guard pairLeadLayers == 0,
-                    !adjacent.started, CBv2MTPCopyPrefixScope.pairFillLayers > 0,
+                    !adjacent.started, pendingMTPCopyPrefix == nil,
+                    CBv2MTPCopyPrefixScope.pairFillLayers > 0,
                     let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                     let state = verify.rows[0].assistantState,
                     let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
@@ -373,7 +389,7 @@ extension EngineLoopV2 {
             // flight, through views that leave every row cursor where it is.
             // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
-                !adjacent.started, pairFill != nil || !consumingPair,
+                !adjacent.started, pendingMTPCopyPrefix == nil, pairFill != nil || !consumingPair,
                 verify.constraintLogits == nil, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,

@@ -232,13 +232,19 @@ enum Qwen4ExpPairAttention {
 
     private static func run(
         _ plan: (sums: Launch?, main: Launch), _ a: MLXArray, _ b: MLXArray,
-        _ bankInputs: [MLXArray]
+        _ bankInputs: [MLXArray], precomputedSums: MLXArray? = nil
     ) -> [MLXArray]? {
         let out: [MLXArray]
         if let sums = plan.sums {
-            let s = sums([a, b])
-            guard s.count == 1 else { return nil }
-            out = plan.main([a, b, s[0]] + bankInputs)
+            let sArr: MLXArray
+            if let precomputedSums, precomputedSums.shape == [2048], precomputedSums.dtype == .float32 {
+                sArr = precomputedSums
+            } else {
+                let s = sums([a, b])
+                guard s.count == 1 else { return nil }
+                sArr = s[0]
+            }
+            out = plan.main([a, b, sArr] + bankInputs)
         } else {
             out = plan.main([a, b] + bankInputs)
         }
@@ -246,14 +252,15 @@ enum Qwen4ExpPairAttention {
     }
 
     /// The four projections of two windows `[1, 4, 2048]`, or nil: today's launch.
-    static func attention(_ pair: (MLXArray, MLXArray), _ banks: [Qwen4ExpTileProjection])
-        -> [MLXArray]?
-    {
+    static func attention(
+        _ pair: (MLXArray, MLXArray), _ banks: [Qwen4ExpTileProjection],
+        precomputedSums: MLXArray? = nil
+    ) -> [MLXArray]? {
         guard attentionShape != nil, pair.0.shape == [1, 4, 2048], pair.1.shape == pair.0.shape,
             pair.0.dtype == .bfloat16, pair.1.dtype == .bfloat16,
             let plan = lock.withLock({ attentionPlan }), valid(banks)
         else { return nil }
-        return run(plan, pair.0, pair.1, inputs(banks))
+        return run(plan, pair.0, pair.1, inputs(banks), precomputedSums: precomputedSums)
     }
 
     private static func valid(_ banks: [Qwen4ExpTileProjection]) -> Bool {
