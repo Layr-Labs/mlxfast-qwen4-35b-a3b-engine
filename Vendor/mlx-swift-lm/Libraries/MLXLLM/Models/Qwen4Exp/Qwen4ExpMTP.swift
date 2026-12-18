@@ -2776,7 +2776,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             if let logits = leadingRowLogits(hidden: hidden, rows: rows) {
                 let row = logits[0..., -1, 0...]
-                let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+                let k = Qwen4ExpDraftDepthList.rescores(
+                    depth: depth, modelType: target.configuration.modelType)
                 let token =
                     k != 0
                     ? rescoredDraft(hidden: hidden, row: row, columns: nil, k: k, leading: rows)
@@ -2801,7 +2802,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             if let logits = leadingRowLogits(hidden: hidden, rows: highRows) {
                 let row = logits[0..., -1, 0...]
-                let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+                let k = Qwen4ExpDraftDepthList.rescores(
+                    depth: depth, modelType: target.configuration.modelType)
                 let token =
                     k != 0
                     ? rescoredDraft(hidden: hidden, row: row, columns: nil, k: k, leading: highRows)
@@ -3146,7 +3148,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard !list.exceededCap else { return nil }
         let padded = list.rows?.weight.dim(0) ?? 0
         guard leading + padded < prefixRows else { return nil }
-        let k = Qwen4ExpDraftDepthList.rescores(depth: depth)
+        let k = Qwen4ExpDraftDepthList.rescores(
+            depth: depth, modelType: target.configuration.modelType)
         // The three lazy gathers above are needed only on the stock path.
         if k == 0, leading == 49_152, padded == 0 || padded == 64,
             let result = low.listQMV?.apply(
