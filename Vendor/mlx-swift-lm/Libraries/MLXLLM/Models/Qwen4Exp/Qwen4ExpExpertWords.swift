@@ -33,19 +33,22 @@ extension Qwen4ExpExpertFront {
         return (out[0], out[1], out[2], route.ids, route.scores)
     }
 
+    static let wordsCompactEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MOE_FRONT_WORDS_COMPACT")
+
     private static func project(
         _ x: MLXArray, _ gate: Packed, _ up: Packed, _ gateLogit: Packed, _ routed: Packed,
         ids: MLXArray, shuffle: Bool
     ) -> [MLXArray] {
         let rows = x.dim(1)
-        return wordKernel(
+        let compact = wordsCompactEnabled
+        return (compact ? compactWordKernel : wordKernel)(
             [
                 x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
                 routed.weight, routed.scales, routed.biases, ids,
             ],
             template: [("T", DType.bfloat16), ("W", rows), ("SHUFFLE", shuffle)],
-            grid: (32, 2, 128 + 1 + 64 * 8 * rows), threadGroup: (32, 2, 1),
+            grid: (32, 2, 128 + 1 + (compact ? 256 : 64) * 8 * rows), threadGroup: (32, 2, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1], [rows * 8, 512]],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
     }
@@ -93,8 +96,63 @@ extension Qwen4ExpExpertFront {
             "w_r", "s_r", "b_r", "idx",
         ],
         outputNames: ["y", "yl", "yr"], source: wordSource,
-        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + wordHeader,
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + wordHeader + "\n",
         ensureRowContiguous: true)
+
+    private static let compactWordKernel = MLXFast.metalKernel(
+        name: "qwen4_front_words_compact",
+        inputNames: [
+            "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+            "w_r", "s_r", "b_r", "idx",
+        ],
+        outputNames: ["y", "yl", "yr"],
+        source: wordSource
+            .replacingOccurrences(of: "const uint n = (task - 129) / (8 * W) * 8 + sg * 4;",
+                with: "const uint n = (task - 129) / (8 * W) * 2 + sg;")
+            .replacingOccurrences(of: "front_words<T, 4, 4, 1, SHUFFLE>(",
+                with: "front_words<T, 4, 1, 1, SHUFFLE>("),
+        header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + compactWordHeader + "\n",
+        ensureRowContiguous: true)
+
+    /// Zero-spill `51-60 GPR` header derived from `wordHeader` (`col`/`t` unroll(disable),
+    /// streaming per `r` instead of hoisting `words[2*P]`+`scales`+`biases`).
+    private static let compactWordHeader: String = {
+        let lo = "  for (uint col = 0; col < 2048; col += 32 * VPT) {"
+        let hi = "  #pragma unroll\n  for (uint t = 0; t < ROWS; ++t) {"
+        guard let a = wordHeader.range(of: lo), let b = wordHeader.range(of: hi) else { return wordHeader }
+        return String(wordHeader[..<a.lowerBound]) + """
+  #pragma clang loop unroll(disable)
+  for (uint col = 0; col < 2048; col += 32 * VPT) {
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < P; ++r) {
+      const uint w = (n + r) * WORDS + col * BITS / 32 + lane * 2;
+      const uint2 wg_w = uint2(*(const device packed_uint2*)(wg + w));
+      const uint2 wu_w = uint2(*(const device packed_uint2*)(wu + w));
+      const uint g = r * GROUPS + (col + lane * VPT) / GS;
+      float scg, bsg, scu, bsu;
+      if (SHUFFLE) {
+        const uint j = r * GROUPS / 32;
+        const auto gval = as_type<vec<T, 2>>(simd_shuffle(pairs[0][j], ushort(g % 32)));
+        scg = float(gval.x); bsg = float(gval.y);
+        const auto uval = as_type<vec<T, 2>>(simd_shuffle(pairs[1][j], ushort(g % 32)));
+        scu = float(uval.x); bsu = float(uval.y);
+      } else {
+        const uint i = n * GROUPS + g;
+        scg = float(sg[i]); bsg = float(bg[i]); scu = float(su[i]); bsu = float(bu[i]);
+      }
+      #pragma clang loop unroll(disable)
+      for (uint t = 0; t < ROWS; ++t) {
+        float xv[VPT];
+        const device T* xp = x + t * 2048 + col + lane * VPT;
+        const float sum = BITS == 4 ? dedup_stock_load_vector_4<T, VPT>(xp, xv)
+                                    : dedup_qmv_load_vector<T, VPT, 8>(xp, xv);
+        acc[t][r] += dedup_qmv_qdot_bytes<VPT, BITS>((const thread uint8_t*)&wg_w, xv, scg, bsg, sum);
+        acc[t][P + r] += dedup_qmv_qdot_bytes<VPT, BITS>((const thread uint8_t*)&wu_w, xv, scu, bsu, sum);
+      }
+    }
+  }
+""" + String(wordHeader[b.lowerBound...])
+    }()
 
     private static let wordHeader = """
         static_assert(alignof(packed_uint2) == 4, "scalar-aligned weight pairs");

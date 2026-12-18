@@ -602,17 +602,6 @@ public final class CBv2RecurrentRequestState {
             var retainedBytes = 0
             var retainedRoots: [MLXArray] = []
             let replayIndices = Self.staticLayoutEnabled ? sortedLayerIndices : replay.keys.sorted()
-            if Self.staticLayoutEnabled {
-                var rootCapacity = 0
-                for index in replayIndices {
-                    guard let stage = replay[index] else { continue }
-                    rootCapacity +=
-                        fullAcceptance
-                        ? stage.fullAcceptanceRetainedRoots.count
-                        : stage.strictReplayRetainedRoots.count
-                }
-                retainedRoots.reserveCapacity(rootCapacity)
-            }
             for index in replayIndices {
                 guard let stage = replay[index] else { continue }
                 let stageBytes =
@@ -621,10 +610,16 @@ public final class CBv2RecurrentRequestState {
                     : stage.strictReplayRetainedByteCount
                 let (sum, overflow) = retainedBytes.addingReportingOverflow(stageBytes)
                 retainedBytes = overflow ? Int.max : sum
-                retainedRoots.append(
-                    contentsOf: fullAcceptance
-                        ? stage.fullAcceptanceRetainedRoots
-                        : stage.strictReplayRetainedRoots)
+                let stageRoots =
+                    fullAcceptance
+                    ? stage.fullAcceptanceRetainedRoots
+                    : stage.strictReplayRetainedRoots
+                if !stageRoots.isEmpty {
+                    if retainedRoots.isEmpty {
+                        retainedRoots.reserveCapacity(replayIndices.count * stageRoots.count)
+                    }
+                    retainedRoots.append(contentsOf: stageRoots)
+                }
             }
             if retainedBytes > 0 || !retainedRoots.isEmpty {
                 committedTransitionGeneration = generation
@@ -763,10 +758,18 @@ public final class CBv2RecurrentStateEvaluation {
     /// A sibling of makeDetachedFullAcceptPrefixEvaluation for an interleaved
     /// forward. Each input is bound once, immediately after its source layer.
     package func makeAdjacentEvaluation(_ indices: [Int]) -> CBv2RecurrentStateEvaluation? {
-        guard !isDetached, !evaluated, !finalized, !indices.isEmpty,
-            Set(indices).isSubset(of: requiredLayers)
-        else { return nil }
-        return CBv2RecurrentStateEvaluation(detachedInput: [:], requiredLayers: Set(indices))
+        guard !isDetached, !evaluated, !finalized, !indices.isEmpty else { return nil }
+        let req: Set<Int>
+        if let sorted = sortedLayerIndices, indices == sorted {
+            req = requiredLayers
+        } else {
+            let built = Set(indices)
+            guard built.isSubset(of: requiredLayers) else { return nil }
+            req = built
+        }
+        var detachedInput: [Int: CBv2RecurrentLayerState] = [:]
+        detachedInput.reserveCapacity(req.count)
+        return CBv2RecurrentStateEvaluation(detachedInput: detachedInput, requiredLayers: req)
     }
 
     package func seedAdjacent(_ index: Int, from first: CBv2RecurrentStateEvaluation) -> Bool {
@@ -784,7 +787,10 @@ public final class CBv2RecurrentStateEvaluation {
     /// `seedFromDetached` (windows two and three ahead of the one in flight).
     package static func detachedChain(_ indices: [Int]) -> CBv2RecurrentStateEvaluation? {
         guard !indices.isEmpty else { return nil }
-        return CBv2RecurrentStateEvaluation(detachedInput: [:], requiredLayers: Set(indices))
+        let req = Set(indices)
+        var detachedInput: [Int: CBv2RecurrentLayerState] = [:]
+        detachedInput.reserveCapacity(req.count)
+        return CBv2RecurrentStateEvaluation(detachedInput: detachedInput, requiredLayers: req)
     }
 
     /// `seedAdjacent` from a detached window's own staged full-acceptance
@@ -898,6 +904,7 @@ public final class CBv2RecurrentStateEvaluation {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "duplicate recurrent stage for layer \(modelLayerIndex)")
         }
+        if staged.isEmpty { staged.reserveCapacity(requiredLayers.count) }
         staged[modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
     }
 
@@ -967,6 +974,7 @@ public final class CBv2RecurrentStateEvaluation {
                 "compact replay position count changed mid-transaction "
                     + "(\(width) -> \(positions))")
         }
+        if stagedPrefixReplay.isEmpty { stagedPrefixReplay.reserveCapacity(requiredLayers.count) }
         stagedPrefixReplay[modelLayerIndex] = try CBv2RecurrentPrefixReplayStage(
             positions: positions,
             finalConv: finalConv,
@@ -1005,26 +1013,30 @@ public final class CBv2RecurrentStateEvaluation {
                 capturedPositions: stagedCapturedPositions,
                 prefixReplay: replayMode ? stagedPrefixReplay : nil)
             evaluated = true
-            var capacity = ordered.count * 2
-            if replayMode {
-                for index in ordered {
-                    capacity += stagedPrefixReplay[index]!.evaluationRoots.count
-                }
-            }
             var roots: [MLXArray] = []
-            roots.reserveCapacity(capacity)
-            for index in ordered {
-                let layer = stagedLayers[index]!
-                if let conv = layer.conv { roots.append(conv) }
-                if !(replayMode && stagedPrefixReplay[index]?.deferFinalSSM == true),
-                    let ssm = layer.ssm
-                {
-                    roots.append(ssm)
-                }
-            }
             if replayMode {
+                var stages: [CBv2RecurrentPrefixReplayStage] = []
+                stages.reserveCapacity(ordered.count)
+                var capacity = ordered.count * 2
                 for index in ordered {
-                    roots.append(contentsOf: stagedPrefixReplay[index]!.evaluationRoots)
+                    let stage = stagedPrefixReplay[index]!
+                    stages.append(stage)
+                    capacity += stage.evaluationRoots.count
+                }
+                roots.reserveCapacity(capacity)
+                for stage in stages {
+                    if let conv = stage.finalState.conv { roots.append(conv) }
+                    if !stage.deferFinalSSM, let ssm = stage.finalState.ssm { roots.append(ssm) }
+                }
+                for stage in stages {
+                    roots.append(contentsOf: stage.evaluationRoots)
+                }
+            } else {
+                roots.reserveCapacity(ordered.count * 2)
+                for index in ordered {
+                    let layer = stagedLayers[index]!
+                    if let conv = layer.conv { roots.append(conv) }
+                    if let ssm = layer.ssm { roots.append(ssm) }
                 }
             }
             return roots
