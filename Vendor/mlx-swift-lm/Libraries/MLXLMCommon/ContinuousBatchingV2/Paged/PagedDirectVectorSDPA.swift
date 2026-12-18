@@ -94,6 +94,25 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
+    /// The paired-8 launch with one query head per threadgroup (`HPT = 1`, 64
+    /// threadgroups) instead of two (32). The kernel text is unchanged; each
+    /// query's scores, softmax state, merge and stores are computed exactly as
+    /// before, only by twice as many threadgroups, each with half the per-key
+    /// arithmetic. On an M4 at an M5-scaled grid (ctx 600) 64 -> 42 us, 0-ULP
+    /// equal on random banks. Checked at load against the same two 4-row
+    /// launches as the two-head form (`preCheckPair8`); a mismatch keeps it.
+    /// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA_SPLIT=0`.
+    static let pair8SplitEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_PAIR8_SDPA_SPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8SplitVerdicts: [DType: Bool] = [:]
+
+    static func pair8SplitActive(_ dtype: DType) -> Bool {
+        pair8SplitEnabled && cacheLock.withLock { pair8SplitVerdicts[dtype] == true }
+    }
+
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -142,6 +161,8 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        /// 1: the paired-8 launch with one query head per threadgroup.
+        var variant = 0
     }
 
     private static let launchCacheLimit = 64
@@ -396,7 +417,7 @@ enum PagedDirectVectorSDPA {
         let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
         let scaleArray = cachedScale(scale)
-        let pairLaunch = pair8Launch(dtype: queries.dtype)
+        let pairLaunch = pair8Launch(dtype: queries.dtype, split: pair8SplitActive(queries.dtype))
         guard let outputs = try? withError({
             pairLaunch([
                 queries, keys, values, gate, segment.storage,
@@ -409,16 +430,18 @@ enum PagedDirectVectorSDPA {
         return (outputs[0], outputs[2], outputs[3], outputs[4])
     }
 
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
+    private static func pair8Launch(dtype: DType, split: Bool = false) -> MLXFast.MLXFastKernel.Launch {
+        let hpt = split ? 1 : 2
+        return cachedLaunch(
             for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0,
+                variant: split ? 1 : 0)
         ) {
             pair8VerifyKernel.prepare(
                 template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", hpt),
                 ],
-                grid: (1024 * 8, 4, 1),
+                grid: (1024 * (16 / hpt), 4, 1),
                 threadGroup: (1024, 1, 1),
                 outputShapes: [
                     [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
@@ -1927,7 +1950,7 @@ enum PagedDirectVectorSDPA {
     /// segment copies), verifying 0-ULP bit equality across all 8 output rows,
     /// both next offsets, and the entire written KV segment buffer.
     private static func checkPair8(
-        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float, split: Bool = false
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -1976,7 +1999,7 @@ enum PagedDirectVectorSDPA {
             segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
         ])
         guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
+        let cand = pair8Launch(dtype: dtype, split: split)([
             queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
         ])
         guard cand.count == 5 else { return false }
@@ -2019,6 +2042,20 @@ enum PagedDirectVectorSDPA {
             FileHandle.standardError.write(Data(
                 "[qwen4-sdpa-pair8] \(dtype): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
                     .utf8))
+            if same && pair8SplitEnabled {
+                var split = true
+                for (index, frontier) in frontiers.enumerated() where split {
+                    for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where split {
+                        split = checkPair8(
+                            dtype: dtype, frontier: frontier,
+                            seed: seed + UInt64(16 * index), magnitude: magnitude, split: true)
+                    }
+                }
+                cacheLock.withLock { pair8SplitVerdicts[dtype] = split }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-sdpa-pair8-split] \(dtype): \(split ? "bit-exact, one head a threadgroup" : "MISMATCH, two heads kept")\n"
+                        .utf8))
+            }
             checked += 1
             if !same { failed += 1 }
         }
