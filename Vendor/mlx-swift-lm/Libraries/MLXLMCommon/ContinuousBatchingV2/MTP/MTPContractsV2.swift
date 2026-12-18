@@ -560,6 +560,10 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// round's outcome does not train the policy's acceptance estimates.
     /// Default 0.
     func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int
+    /// A wide copied round's `depth` drafts (`CBv2CopiedWide`): the full long
+    /// copy the round's first draft step will propose, or nil. Pure, like
+    /// `copiedDraftCount`. Default nil.
+    func wideCopySpan(requestState: any CBv2MTPRequestState, depth: Int) -> [Int]?
     /// True between a round's first draft step and its finalize/discard when
     /// the round's drafts were copied from the context. Default false.
     func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
@@ -657,6 +661,9 @@ extension CBv2MTPRequestStatefulDrafter {
         requestState: any CBv2MTPRequestState
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
+    public func wideCopySpan(requestState: any CBv2MTPRequestState, depth: Int) -> [Int]? {
+        nil
+    }
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,

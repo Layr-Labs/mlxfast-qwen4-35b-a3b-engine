@@ -1027,6 +1027,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copiesFullLongWindow: Bool {
             guard let depth = singleRequestCopyDepth, depth > 0,
                 depth <= Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens
+                    || CBv2CopiedWide.widths.contains(depth + 1)
             else { return false }
             return !roundCopyShort && roundCopy.count >= depth
         }
@@ -1045,6 +1046,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyWindowsHeld = 0
         var copyWindowsBroken = 0
         var copyBreakCounted = false
+        /// Copied drafts verified in this request's full-depth long-copy
+        /// rounds, and the rounds that broke (`wideWidthPays`).
+        var copiedTokensHeld = 0
+        var copySpansBroken = 0
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
         /// to 39 layers when they do not; with the estimated costs it beats
@@ -1241,6 +1246,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             copyWindowsHeld = 0
             copyWindowsBroken = 0
             copyBreakCounted = false
+            copiedTokensHeld = 0
+            copySpansBroken = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
             draftListIDs.removeAll(keepingCapacity: false)
@@ -2038,7 +2045,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
     public var requestStateTokenGranularity: Int { Self.cacheAllocationStep }
     public var requestStateTokenAllocationPadding: Int {
-        Self.maximumChainedDraftTokens
+        max(Self.maximumChainedDraftTokens, CBv2CopiedWide.depth)
     }
 
     static func cacheBytesPerToken(
@@ -2498,6 +2505,40 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return state.roundInFlight && !state.roundCopy.isEmpty
     }
 
+    /// The copy limit of a round's first step: the wide depth when the engine
+    /// planned a wide copied round (`CBv2CopiedWide`), else the head's maximum.
+    private func copyLimit(_ state: RequestState) -> Int {
+        if let wide = state.singleRequestCopyDepth, CBv2CopiedWide.widths.contains(wide + 1) {
+            return wide
+        }
+        return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
+    }
+
+    /// The width gate of a wide copied round, from this request's copied
+    /// drafts that held (C) and the copy spans that broke (B): 32 rows when
+    /// 67 B <= C, 16 rows when 25 B <= C. Narrower rounds keep `pairPays` only.
+    static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
+        guard let state = state as? RequestState else { return false }
+        let ratio = width >= 32 ? 67 : width >= 16 ? 25 : 0
+        return ratio * state.copySpansBroken <= state.copiedTokensHeld
+    }
+
+    /// A wide copied round (`CBv2CopiedWide`): the `depth` drafts of a full
+    /// long copy, the proposal the round's first step will see. nil unless the
+    /// copy is long, unpaused, out of a miss cooldown and expected to hold.
+    public func wideCopySpan(requestState: any CBv2MTPRequestState, depth: Int) -> [Int]? {
+        guard depth > Self.qwen4MoEMaximumDraftTokens, CBv2CopiedWide.widths.contains(depth + 1),
+            Self.wideWidthPays(state: requestState, width: depth + 1),
+            !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight,
+            let copy = state.contextCopy, !copy.isPaused,
+            state.copyPrefixMissCooldown == 0, state.pairPays()
+        else { return nil }
+        let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
+        guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        return proposal.drafts
+    }
+
     /// `DARKBLOOM_QWEN4_MTP_COPY_STEP_DIRECT`: in a round copied to its full
     /// depth, a step that ran no head row has no GPU work to overlap, so the
     /// engine does not submit it on its own ahead of the target window.
@@ -2568,8 +2609,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.roundCopy = []
                 state.roundCopyShort = false
             } else {
-                let proposal = gatedCopyProposal(
-                    state, copy: copy, limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens)
+                let proposal = gatedCopyProposal(state, copy: copy, limit: copyLimit(state))
                 state.roundCopy = proposal.drafts
                 state.roundCopyShort = proposal.short
                 state.roundCopyTiny = proposal.tiny
@@ -2593,8 +2633,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         } else if !isFirstStep, state.roundDraftSteps < state.roundCopy.count {
             // A copied draft: the head's chain is not needed this round.
             precondition(
-                state.roundDraftSteps < Self.maximumChainedDraftTokens,
-                "Lightning MTP exceeded its five-step draft chain")
+                state.roundDraftSteps < max(Self.maximumChainedDraftTokens, CBv2CopiedWide.depth),
+                "Lightning MTP exceeded its copied draft chain")
             let draft = MLXArray([Int32(state.roundCopy[state.roundDraftSteps])])
             state.roundRoots.append(draft)
             state.roundStepCopied = true
@@ -3600,10 +3640,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.copyBreakCounted = false
         if fullLongCopy {
             state.copyWindowsHeld += 1
+            state.copiedTokensHeld += committedDraftCount
         } else if state.copiesFullLongWindow, state.roundDraftSteps > 0,
             state.singleRequestCopyDepth == state.roundDraftSteps
         {
             state.copyWindowsBroken += 1
+            state.copiedTokensHeld += committedDraftCount
+            state.copySpansBroken += 1
             state.copyBreakCounted = true
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
@@ -3794,7 +3837,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             draftTokens.ndim == 2, draftTokens.dim(0) == 1,
             draftTokens.dim(1) == targetTokens.dim(1) - 1,
             draftTokens.dim(1) == state.roundDraftSteps,
-            targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
+            targetHidden.dim(1) <= max(Self.maximumChainedDraftTokens, CBv2CopiedWide.depth) + 1,
             state.cacheOffset >= state.roundValidHistoryOffset
         else { return nil }
         let width = targetHidden.dim(1)
@@ -3970,6 +4013,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
+        // A wide round whose copy came up short stops where the copy ends, at
+        // a served width (else at the head's maximum).
+        if CBv2CopiedWide.widths.contains(planned + 1), let state = requestState as? RequestState,
+            !state.isReleased, state.roundInFlight, state.singleRequestCopyDepth == planned,
+            state.roundCopy.count < planned, drafted >= max(1, state.roundCopy.count)
+        {
+            return CBv2CopiedWide.widths.first { $0 - 1 <= drafted }.map { $0 - 1 }
+                ?? min(drafted, Self.qwen4MoEMaximumDraftTokens)
+        }
         guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
             state.roundCopy.isEmpty, state.roundDraftSteps == drafted
@@ -4049,6 +4101,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let state = requestState as? RequestState,
             !state.isReleased, state.roundInFlight,
             state.copiesFullLongWindow,
+            // Wide rounds stage no prefix or pair: they verify their whole span.
+            depth <= Self.qwen4MoEMaximumDraftTokens,
             state.singleRequestCopyDepth == depth,
             state.roundDraftSteps == depth,
             let copy = state.contextCopy,
@@ -4083,6 +4137,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             // the target's: that window did not hold either.
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
+            state.copySpansBroken += 1
             state.copyBreakCounted = true
         }
     }

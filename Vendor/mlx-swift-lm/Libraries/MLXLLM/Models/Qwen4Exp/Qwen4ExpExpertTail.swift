@@ -755,6 +755,45 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
+    /// The paired tail's text over `rows` rows (4N for N copy windows) with one
+    /// output [rows, 2048]. Each threadgroup owns one row, as in the paired form.
+    static func wideWindowsLaunch(
+        rows: Int, interleavedSB: Bool = false, compactSB: Bool = false
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        guard allowed, rows % 4 == 0, (8 ... 32).contains(rows),
+            let method = lock.withLock({ selected[4]?.method }),
+            method == .parallelR2 || method == .balanced4
+                || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
+        else { return nil }
+        let laneSum = Qwen4ExpLaneSums.on("tail")
+        guard !interleavedSB || (downSBMode.enabled && laneSum) else { return nil }
+        let balancedForm = method == .balanced4 || pairBalanced
+        var src =
+            balancedForm
+            ? (laneSum ? balancedLaneSource : balancedSource)
+            : (laneSum ? parallelLaneSource : parallelSource)
+        var inputs = names + ["scores", "gate"]
+        var hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader
+            + (laneSum ? "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader : "\n" + downHeader)
+        var suffix = ""
+        if interleavedSB {
+            guard let rewritten = sbTailSource(src) else { return nil }
+            src = rewritten; inputs = sbNames; hdr = downLaneSBHeader; suffix = compactSB ? "_sb_c" : "_sb"
+        }
+        let kernel = MLXFast.metalKernel(
+            name: (balancedForm ? "qwen4_tail_wide_balanced4" : "qwen4_tail_wide_windows") + suffix,
+            inputNames: inputs, outputNames: ["y"], source: src, header: hdr, ensureRowContiguous: true)
+        var tpl: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("N", 2048), ("R", balancedForm ? 4 : 2),
+        ]
+        if interleavedSB { tpl.append(("COMPACT", balancedForm && compactSB ? 1 : 0)) }
+        return kernel.prepare(
+            template: tpl,
+            grid: balancedForm ? (32, 10 * rows, 512) : (32, 9 * rows, 1024),
+            threadGroup: balancedForm ? (32, 10, 1) : (32, 9, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+    }
+
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
 
     private static let packDownSBKernel = MLXFast.metalKernel(

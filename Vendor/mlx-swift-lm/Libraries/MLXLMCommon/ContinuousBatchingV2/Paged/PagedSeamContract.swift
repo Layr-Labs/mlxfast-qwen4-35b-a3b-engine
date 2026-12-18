@@ -60,7 +60,9 @@ public enum CBv2PagedSpeculation {
 
     /// The frozen literal. Consumers read `maxSpeculativeSpan`, never this —
     /// that is the property carrying the validation.
-    static let declaredSpan = 8
+    /// A wide copied round (`CBv2CopiedWide`, off by default; Qwen4 full rows
+    /// only, which have no ring) writes its whole window.
+    static let declaredSpan = max(8, CBv2CopiedWide.depth + 1)
 
     /// Worst-case positions written beyond the confirmed frontier in one
     /// round.

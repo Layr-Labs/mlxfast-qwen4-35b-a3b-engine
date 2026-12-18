@@ -63,6 +63,43 @@ package enum CBv2CopiedVerify {
     }
 }
 
+/// `DARKBLOOM_QWEN4_MTP_WIDE_COPY_WINDOWS` = 0 (off) | 2 | 4 | 8 (default):
+/// a single greedy request whose next drafts are a full long context copy
+/// verifies one causal window of up to `4 * windows` rows (carry and copied
+/// drafts) and commits up to that many tokens in one finalize. The window is
+/// capped at `maximumWidth` rows. Read once.
+package enum CBv2CopiedWide {
+    package static let defaultWindows = 8
+    package static let windows: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_COPY_WINDOWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return defaultWindows }
+        guard let value = Int(raw), [2, 4, 8].contains(value) else { return 0 }
+        return value
+    }()
+    /// Widest window served.
+    package static let maximumWidth = 32
+    /// The draft depth of the widest round (`W - 1`), 0 when off.
+    package static let depth: Int = windows == 0 ? 0 : min(4 * windows, maximumWidth) - 1
+    /// Round widths, widest first. A round takes the widest one the request's
+    /// copy record and the target both allow.
+    package static let widths: [Int] =
+        depth == 0 ? [] : [32, 16, 8].filter { $0 <= depth + 1 && ($0 == depth + 1 || $0 >= 16) }
+    /// Expert sort floor of a one-row verify window wider than four rows: a
+    /// sorted SwitchGLU reduction does not reproduce a one-token decode's bits.
+    package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
+        depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
+    }
+}
+
+/// A target that verifies a wide copied window value-exactly (every row the
+/// bits of a one-token decode) opts in per round. Without it no round is wide.
+package protocol CBv2MTPWideVerifyServing {
+    /// Whether one `width`-row verify window whose carry sits at KV `position`
+    /// is served exactly. Pure; read at plan time.
+    func cbv2ServesWideVerify(width: Int, position: Int) -> Bool
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
