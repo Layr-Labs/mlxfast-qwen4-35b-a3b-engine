@@ -42,6 +42,7 @@ enum Qwen4ExpKernelChoice {
         "8-bit verify K=2048 N=12352 rows=2 shuffle vs stock": false,
         "8-bit verify K=2048 N=12352 rows=3": false,
         "8-bit verify K=2048 N=12352 rows=3 shuffle vs stock": false,
+        "8-bit verify K=2048 N=12352 rows=3 vec_r2": false,
         "8-bit verify K=2048 N=12352 rows=4": false,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs stock": true,
         "8-bit verify K=2048 N=12352 rows=4 shuffle vs W8": true,
@@ -152,10 +153,11 @@ enum Qwen4ExpKernelChoice {
         "expert tail balanced4 vs parallelR2 rows=4": false,
         // One launch for both windows' routers; its bits are still compared.
         "pair router two inputs": true,
-        // The joint mixers of a pair: 2 and 4 of 21 loads on an M5 Max picked
-        // them by chance; their median time was above the separate launches'.
-        "HC window pair rows=8": false,
-        "HC upmix pair rows=8": false,
+        // Fixed 16 KiB-TGP 8-row paired HC mixers and 513-TG 0 B-TGP upmix
+        // (714897e4, eigen-m5-2 DC 3.7844, P2 -25.6 us, P3 -30.7 us); always
+        // 0-ULP bit-checked at load. Kill: DARKBLOOM_QWEN4_HC_PAIR_FIXED=0.
+        "HC window pair rows=8": true,
+        "HC upmix pair rows=8": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
@@ -165,10 +167,10 @@ enum Qwen4ExpKernelChoice {
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
-        trials customTrials: Int? = nil, cutoff: Double = 0.98,
+        trials customTrials: Int? = nil, cutoff: Double = 0.98, force: Bool = false,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
-        if let pinned = pins[label] {
+        if !force, let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
@@ -201,7 +203,7 @@ enum Qwen4ExpKernelChoice {
             ratios.append(alternativeFirst ? first / second : second / first)
         }
         let ratio = ratios.sorted()[pairCount / 2]
-        let chosen = ratio < cutoff
+        let chosen = force || ratio < cutoff
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))

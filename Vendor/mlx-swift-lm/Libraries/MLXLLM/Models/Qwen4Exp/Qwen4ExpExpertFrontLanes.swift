@@ -97,9 +97,18 @@ extension Qwen4ExpExpertFront {
     static let frontVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC")
 
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
-    /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
-    /// raced per width at load. Kill: `DARKBLOOM_QWEN4_ONE_GROUP_R4=0`.
-    static let oneGroupR4Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ONE_GROUP_R4")
+    /// opt-in only (`DARKBLOOM_QWEN4_ONE_GROUP_R4=1`). Disabled by default
+    /// because M5 Max `1334fecf`/`2f548115` vs `59c8f7dd`/`62775daa` showed
+    /// `+14..19 us/tok` Prompt 1 regression when `QR = 4` won the load race.
+    static let oneGroupR4Enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ONE_GROUP_R4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+
+    /// Vectorized reads-first `pair_rows_sums` for `folded-lanes-sums`.
+    /// Kill: `DARKBLOOM_QWEN4_FRONT_VEC_SUMS=0`.
+    static let frontVecSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC_SUMS")
     private static let oneGroupR4Lock = NSLock()
     nonisolated(unsafe) private static var oneGroupR4Widths = Set<Int>()
 
@@ -115,6 +124,17 @@ extension Qwen4ExpExpertFront {
         if raw == "force" { return (true, true) }
         return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
     }()
+
+    // V2 defaults to a timed trial. Disable either routed change independently
+    // with _HEAVY=0 or _SINGLETON=0. Force still times both checked launches.
+    static let pairDedupV2: (enabled: Bool, force: Bool, heavy: Bool, singleton: Bool) = {
+        let key = "DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_V2"
+        let raw = Qwen4ExpEnvironment.snapshot[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), raw == "force",
+            Qwen4ExpPrefillMoE.flag(key + "_HEAVY"), Qwen4ExpPrefillMoE.flag(key + "_SINGLETON"))
+    }()
+
     static var pairDedupEnabled: Bool { pairDedupMode.enabled }
 
     /// `select`: the ids `[rows, 8]`, or the router logits `[rows, 256]`.
@@ -307,10 +327,12 @@ extension Qwen4ExpExpertFront {
             outputNames: routeFirst ? ["y", "yl", "yr"] : ["y", "yl", "yr", "ids_out", "scores_out"],
             source: tall ? text4 : text,
             header: packed ? packedHeader : oneGroupKernelSpec.header, ensureRowContiguous: true)
-        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
-        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
-            template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
+            template: [
+                ("T", DType.bfloat16), ("BAND", pairBand),
+                ("PPT", Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)),
+                ("PPT2", Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)),
+            ],
             grid: (32, 8, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
                 ? [[1, 8, 512], [1, 8, 1], [64, 512]]
@@ -368,15 +390,15 @@ extension Qwen4ExpExpertFront {
     /// `ids_out [8, 8]`, `scores_out [8, 8]`, `u_info [64]` (low 8b expert id,
     /// bits 8..15 active token mask), `u_ranks [64]` (nibble t = rank of token t),
     /// `u_count [1]` (unique expert count in 8..64).
-    static func pairedDedupRouteLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedDedupRouteLaunch(heavy: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
         guard pairDedupEnabled, lanesEnabled, bandFolded, oneGroup, pairScalarRoute else {
             return nil
         }
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup_route",
+            name: "qwen4_moe_front_paired_dedup_route" + (heavy ? "_heavy" : ""),
             inputNames: ["logits", "logits2"],
             outputNames: ["ids_out", "scores_out", "u_info", "u_ranks", "u_count"],
-            source: pairedDedupRouteSource,
+            source: pairedDedupRouteSource(heavy: heavy),
             header: "using namespace metal;\n",
             ensureRowContiguous: true)
         return kernel.prepare(
@@ -387,24 +409,27 @@ extension Qwen4ExpExpertFront {
     }
 
     /// Deduplicated 8-row paired front consuming `(u_info, u_ranks, u_count)`:
-    /// - 512 TGs shared gate+up (2 rows x 4 tokens per TG -> 4x weight reuse)
+    /// - 512 TGs shared gate+up (2 rows x 4 tokens, or 1 x 8 for V2)
     /// - 1 TG shared gateLogit (all 8 tokens -> 8x weight reuse)
     /// - up to 64 * 128 TGs routed gate+up (4 rows per SG, expert-major,
     ///   returning early past `u_count[0]`, reusing weights across pairs of
     ///   active tokens with L1 hit on any subsequent pass, zero routing work).
-    static func pairedDedupFrontLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedDedupFrontLaunch(v2: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         guard pairDedupEnabled, lanesEnabled, bandFolded, oneGroup,
             Qwen4ExpLaneSums.on("front"), packs == 2, logitPacks == 1
         else { return nil }
         let names = ["x", "x2"] + Array(lanesInputs.dropFirst()) + ["u_info", "u_ranks", "u_count"]
-        let header = lanesHeader + "\n" + pairHeader + "\n" + Qwen4ExpLaneSums.header
+        let singleton: Bool = v2 && pairDedupV2.singleton
+        let rows: String = singleton && !frontVecEnabled ? makePairHeader(vector: true) : pairHeader
+        let header = lanesHeader + "\n" + rows + "\n" + Qwen4ExpLaneSums.header
+        let suffix: String = singleton ? "_v2_single" : (v2 ? "_v2" : "")
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup",
+            name: "qwen4_moe_front_paired_dedup" + suffix,
             inputNames: names,
             outputNames: ["y", "yl", "yr"],
-            source: pairedDedupFrontSource,
+            source: pairedDedupFrontSource(v2: v2, singleton: singleton),
             header: header,
             ensureRowContiguous: true)
         return kernel.prepare(
@@ -1034,7 +1059,9 @@ extension Qwen4ExpExpertFront {
     // With `frontVecEnabled`: vectorized `packed_ushort4` activation loads,
     // reads-first `packed_uint2` weight loads across all RR gate+up rows, and
     // `half4` 8-bit decode. Bit-exact with the scalar path.
-    private static let pairHeader: String = {
+    private static let pairHeader: String = makePairHeader(vector: frontVecEnabled)
+
+    private static func makePairHeader(vector: Bool) -> String {
         let helpers = """
             static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                           "packed loads need scalar alignment");
@@ -1196,7 +1223,7 @@ extension Qwen4ExpExpertFront {
               }
             }
             """
-        return helpers + (frontVecEnabled ? vecPairRows : stockPairRows) + """
+        return helpers + (vector ? vecPairRows : stockPairRows) + """
 
         template <typename T, int BITS, int GS, int PPT, int K, int RR>
         inline void pair_rows_sums(
@@ -1214,6 +1241,39 @@ extension Qwen4ExpExpertFront {
           const device uint8_t* u8 = (const device uint8_t*)wu + out_row * WB + int(lane) * PPT * BP;
           const int gi = out_row * WG + int(lane) / STEP;
           const device T* xp = x_row + int(lane) * VPT;
+          \(frontVecSumsEnabled ? """
+          if constexpr (PPT == 2 && BITS == 4) {
+            for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
+              uint2 gw[RR], uw[RR];
+              T gs_r[RR], gb_r[RR], us_r[RR], ub_r[RR];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RR; ++r) {
+                const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+                gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+                uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+                gs_r[r] = sg_[q]; gb_r[r] = bg_[q];
+                us_r[r] = su_[q]; ub_r[r] = bu_[q];
+              }
+              const float sum = sums_row[kb * 32 + int(lane)];
+              float xv[16];
+              const device packed_ushort4* xa = (const device packed_ushort4*)(xp + k);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+                xv[4 * j] = vx[0];
+                xv[4 * j + 1] = vx[1] / 16.0f;
+                xv[4 * j + 2] = vx[2] / 256.0f;
+                xv[4 * j + 3] = vx[3] / 4096.0f;
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < RR; ++r) {
+                gate[r] += pair_qdot4(gw[r], xv, float(gs_r[r]), float(gb_r[r]), sum);
+                up[r] += pair_qdot4(uw[r], xv, float(us_r[r]), float(ub_r[r]), sum);
+              }
+            }
+            return;
+          }
+          """ : "")
           for (int k = 0, kb = 0; k < K; k += BLOCK, ++kb) {
             float xv[VPT];
             const float sum = sums_row[kb * 32 + int(lane)];
@@ -1265,9 +1325,24 @@ extension Qwen4ExpExpertFront {
         }
 
         """
-    }()
+    }
 
-    private static let pairedDedupRouteSource = """
+    // At most 64 hits. Pack heavy and singleton counts in the low and high
+    // halves of the same scan, then bias singleton offsets by the heavy total.
+    private static func pairedDedupRouteSource(heavy: Bool) -> String {
+        let totals: String = heavy ? """
+            const uint total = simd_shuffle(sg_base + sg_c, ushort(7));
+            if (lane < 8u) { sg_totals[lane] = sg_base + (total << 16u); }
+            if (lane == 7u) { u_count[0] = (total & 0xffffu) + (total >> 16u); }
+            """ : """
+            if (lane < 8u) { sg_totals[lane] = sg_base; }
+            if (lane == 7u) { u_count[0] = sg_base + sg_c; }
+            """
+        let index: String = heavy ? """
+            const uint off = sg_totals[b_idx] + local_off;
+            const uint out_idx = hit == 1u ? (off & 0xffffu) : (off >> 16u);
+            """ : "const uint out_idx = sg_totals[b_idx] + local_off;"
+        return """
         const uint b_idx = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         const uint tid = b_idx * 32u + lane;
@@ -1351,7 +1426,7 @@ extension Qwen4ExpExpertFront {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint m = atomic_load_explicit(&tg_mask[tid], memory_order_relaxed);
-        const uint hit = m != 0u ? 1u : 0u;
+        const uint hit = m != 0u ? \(heavy ? "((m & (m - 1u)) != 0u ? 1u : 65536u)" : "1u") : 0u;
         const uint local_off = simd_prefix_exclusive_sum(hit);
         if (lane == 31u) {
           sg_totals[b_idx] = local_off + hit;
@@ -1360,21 +1435,57 @@ extension Qwen4ExpExpertFront {
         if (b_idx == 0u) {
           const uint sg_c = lane < 8u ? sg_totals[lane] : 0u;
           const uint sg_base = simd_prefix_exclusive_sum(sg_c);
-          if (lane < 8u) { sg_totals[lane] = sg_base; }
-          if (lane == 7u) { u_count[0] = sg_base + sg_c; }
+          \(totals)
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (hit != 0u) {
-          const uint out_idx = sg_totals[b_idx] + local_off;
+          \(index)
           u_info[out_idx] = tid | (m << 8u);
           u_ranks[out_idx] = atomic_load_explicit(&tg_ranks[tid], memory_order_relaxed);
         }
         """
+    }
 
-    private static let pairedDedupFrontSource = """
-        const uint n_tile = threadgroup_position_in_grid.z;
-        const uint lane = thread_index_in_simdgroup;
+    private static let sharedEightSource: String = """
+        if (n_tile < 512u) {
+          const uint out_row = n_tile;
+          const size_t offset = size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + offset;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + offset;
+          const int gi = int(out_row) * 16 + int(lane >> 4);
+          float flat[16] = {};
+          for (int k = 0; k < 2048; k += 256) {
+            const int q = gi + (k >> 7);
+            const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
+            const uint2 uw = uint2(*(const device packed_uint2*)(u8 + k));
+            const T gs = s_g[q], gb = b_g[q], us = s_u[q], ub = b_u[q];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 8; ++t) {
+              const device T* xp = (t < 4 ? x : x2) + size_t(t & 3) * 2048u
+                  + size_t(k) + size_t(lane) * 8u;
+              float xv[8];
+              const float sum = pair_load_vector8<T>(xp, xv);
+              // Lane bit 0 now selects the window, bit 1 still selects up.
+              const int i = (t & 3) * 4 + (t >> 2);
+              flat[i] += pair_qdot8(gw, xv, float(gs), float(gb), sum);
+              flat[i + 2] += pair_qdot8(uw, xv, float(us), float(ub), sum);
+            }
+          }
+          const float s16 = qwen4_lane_sum<16>(flat, lane);
+          const float u16 = simd_shuffle_down(s16, ushort(2));
+          if (lane < 16u && (lane & 2u) == 0u) {
+            const uint tok = (lane & 1u) * 4u + (lane >> 2);
+            const T gv = T(s16);
+            const T uv = T(u16);
+            const T sv = Qwen4SharedSigmoid()(gv);
+            const T v = gv * sv;
+            y[size_t(tok) * 512u + out_row] = v * uv;
+          }
+          return;
+        }
+        """
 
+    private static let sharedFourSource: String = """
         if (n_tile < 512u) {
           // Shared expert gate + up: 2 rows x 4 tokens per SIMD group (4x weight reuse).
           const uint out_row = (n_tile >> 1) * 2u;
@@ -1429,6 +1540,41 @@ extension Qwen4ExpExpertFront {
           }
           return;
         }
+        """
+
+    // Also handles the last token of an odd-sized expert. Use the vector
+    // pair_rows specialization so its 4-bit loads and dots match the pair.
+    private static let singleTokenSource: String = """
+        if ((rem & (rem - 1u)) == 0u) {
+          const uint tok = ctz(rem);
+          const device T* xp = (tok < 4u ? x : x2) + size_t(tok & 3u) * 2048u;
+          const device uint32_t* we = w_r + base * 256u;
+          const device T* se = s_r + base * 32u;
+          const device T* be = b_r + base * 32u;
+          float gate[4] = {}; float up[4] = {};
+          pair_rows<T, 4, 64, 2, 2048, 4>(xp, we, se, be,
+              we + 512u * 256u, se + 512u * 32u, be + 512u * 32u,
+              int(out_row), lane, gate, up);
+          float flat[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};
+          const float s8 = qwen4_lane_sum<8>(flat, lane);
+          const float u8v = simd_shuffle_down(s8, ushort(4));
+          if (lane < 4u) {
+            const uint slot = tok * 8u + ((ranks >> (4u * tok)) & 0xFu);
+            const T gv = T(s8); const T uv = T(u8v);
+            const T sv = Qwen4SharedSigmoid()(gv);
+            const T v = gv * sv;
+            yr[size_t(slot) * 512u + out_row + lane] = v * uv;
+          }
+          return;
+        }
+        """
+
+    private static func pairedDedupFrontSource(v2: Bool, singleton: Bool) -> String {
+        """
+        const uint n_tile = threadgroup_position_in_grid.z;
+        const uint lane = thread_index_in_simdgroup;
+
+        \(v2 ? sharedEightSource : sharedFourSource)
 
         if (n_tile == 512u) {
           // Shared expert gate logit (N=1, BITS=8, GS=64, PPT=1): read once for all 8 tokens.
@@ -1479,9 +1625,9 @@ extension Qwen4ExpExpertFront {
         const device T* bu_ = bg_ + size_t(512) * 32u;
 
         while (rem != 0u) {
-          const uint t0 = ctz(rem);
+          \(singleton ? singleTokenSource + "\n  " : "")const uint t0 = ctz(rem);
           rem &= rem - 1u;
-          const bool has1 = rem != 0u;
+          const bool has1 = \(singleton ? "true" : "rem != 0u");
           const uint t1 = has1 ? ctz(rem) : t0;
           if (has1) { rem &= rem - 1u; }
           const device T* x0 = (t0 < 4u ? x : x2) + size_t(t0 & 3u) * 2048u + size_t(lane) * 16u;
@@ -1549,6 +1695,7 @@ extension Qwen4ExpExpertFront {
           }
         }
         """
+    }
 
     private static let lanesSource = """
         constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64, BITS_R = 4, GS_R = 64;

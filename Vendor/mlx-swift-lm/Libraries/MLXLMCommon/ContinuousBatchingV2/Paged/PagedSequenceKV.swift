@@ -195,6 +195,20 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
     }
 
+    /// Pure preflight check matching `reserveAhead(at:count:)` after pages up to
+    /// `start - 1` have been written, so callers can avoid partial mutations.
+    func canReserveAhead(at start: Int, count n: Int) -> Bool {
+        let size = pool.config.pageSize
+        return start >= absoluteOffset && n > 0 && !released && !isAheadView
+            && !pool.usesStepOwnedAttention
+            && groupKey.quantization == nil && !groupKey.isAsymmetric
+            && windowSize == nil && ringPages == nil && baseOffset == 0 && frozenHighWater == 0
+            && immutableCopyScratch == nil && !pool.writeValidation.isFaulted
+            && absoluteOffset > 0 && start + n <= maxLength
+            && (start + n - 1) / size < reservedPages
+            && start + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+    }
+
     /// `reserveAhead` for a window that follows windows computed ahead
     /// themselves (a pair lead past its first attention layer): the pages for
     /// `[start, start + n)`, where `[absoluteOffset, start)` belongs to those
