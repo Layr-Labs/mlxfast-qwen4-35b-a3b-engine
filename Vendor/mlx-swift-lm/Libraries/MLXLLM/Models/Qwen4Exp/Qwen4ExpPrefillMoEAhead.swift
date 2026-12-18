@@ -182,12 +182,13 @@ enum Qwen4ExpPrefillMoEAhead {
         inputNames: ["x", "w", "scales", "biases", "tiles", "tile_count", "row_map"],
         outputNames: ["y"],
         source: source,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
         ensureRowContiguous: true)
 
     private static let source = """
+const uint32_t tc = tile_count[0];
 qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, AHEAD, EARLY, GX>(
-  x, w, scales, biases, tiles, tile_count, row_map, y,
+  x, w, scales, biases, tiles, tc, row_map, y,
   threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
@@ -365,11 +366,11 @@ METAL_FUNC void ahead_loop(
 template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int AHEAD, bool EARLY, int GX>
 METAL_FUNC void run_tile(
     const device T* x, const device uint32_t* w, const device T* scales,
-    const device T* biases, const device uint32_t* tiles, const device uint32_t* tile_count,
+    const device T* biases, const device uint32_t* tiles, const uint32_t tc,
     const device uint32_t* row_map, device T* y, uint3 tg, uint sgid, uint lane) {
   constexpr int col_blocks = N_C / kBN;
   const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
-  if (tile >= int(tile_count[0])) return;
+  if (tile >= int(tc)) return;
   const int col_block = int(tg.y % uint(col_blocks));
   const uint4 desc = *((const device uint4*)tiles + tile);
   const int row_start = int(desc.x), rows = min(int(kSM), int(desc.z));
