@@ -137,6 +137,43 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// `realignLongEnabled` only when the realignment rests on at least two
+    /// tokens: the token before the resume point is the one the target put at
+    /// the break (a deletion or skip), or tokens since the break already follow
+    /// the source. A realignment on the head's first draft alone (a substitution,
+    /// an insertion, or a chance match after a copy ends) keeps its `confirm`.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE=0/off`: every tight
+    /// realignment counts as long, as without it. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongNeedsEvidence: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE")
+    /// A realignment counted long at once (`realignLongEnabled`) still settles
+    /// only after the `confirm` it would have had without it: until that many
+    /// of its tokens are verified it does not start the `resumeSpacing` wait
+    /// (`lastConfirmedResumeStart`), so the next edit of a cluster may resume
+    /// as without `realignLongEnabled`.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE=0/off`: such a realignment
+    /// settles at once, as without it. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongSettles: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE")
+    /// With `realignLongSettles`: a long realignment that held at least its
+    /// first token and broke again before it settled marks an edit cluster; a
+    /// later realignment within `resumeSpacing` of it keeps its own `confirm`
+    /// (one long realignment per cluster). One that missed its first token
+    /// (a wrong alignment) does not count.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE_CLUSTER=0/off`: off.
+    /// Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongClusterOnce: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_SETTLE_CLUSTER")
+    /// `realignLongEnabled` only while, in this request, the realignments it
+    /// would apply to have held at least as often as they broke: each one is
+    /// judged at the next realignment, held when its first `confirm` tokens
+    /// (the count it would have had without `realignLongEnabled`) followed the
+    /// source. Text whose copied stretches keep breaking right after a
+    /// realignment returns to that count; a copy that resumes for good keeps
+    /// the immediate long copy. `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_RATE=0/off`:
+    /// no such limit. Drafts only. Read once.
+    nonisolated(unsafe) static var realignLongRate: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_RATE")
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
@@ -165,8 +202,19 @@ final class Qwen4ExpMTPContextCopy {
         let delta: Int
         let confirm: Int
         let carry: Int
+        /// Verified tokens before it starts the `resumeSpacing` wait
+        /// (`realignLongSettles`; 0: as soon as the carry applies).
+        var settle: Int = 0
     }
     private var resume: Resume?
+    /// The newest realignment counted long at once (`realignLongSettles`).
+    /// `start` its run start, `first` the target position of its first draft.
+    private var lastLongRealign: (start: Int, first: Int, delta: Int)?
+    /// The newest realignment `realignLongRate` judges: target position `start`
+    /// holds when its `need` tokens follow the source at `delta`.
+    private var pendingRealign: (start: Int, delta: Int, need: Int)?
+    private var realignsHeld = 0
+    private var realignsBroken = 0
     private var lastResumeStart = Int.min / 2
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
@@ -197,7 +245,7 @@ final class Qwen4ExpMTPContextCopy {
         }
         let run = tail + 1 - r.start
         guard run >= r.confirm, length >= run else { return length }
-        if Self.generalResumeEnabled, r.start > lastConfirmedResumeStart {
+        if Self.generalResumeEnabled, r.start > lastConfirmedResumeStart, run >= r.settle {
             lastConfirmedResumeStart = r.start
         }
         return min(Self.maximumMatch, length + r.carry)
@@ -260,10 +308,11 @@ final class Qwen4ExpMTPContextCopy {
     /// Note a realigned proposal (`realignedProposal`): `start` the target
     /// position of its first draft, `source` the source position of it,
     /// `drafts` its length, `before` the match that ended at the break,
-    /// `single` whether the break was a one-token edit.
+    /// `single` whether the break was a one-token edit; `evidence` whether
+    /// more than the head's first draft matched the source there.
     private func noteRealigned(
         start: Int, source: Int, drafts: Int, before: Int, single: Bool,
-        prefixEnd: Int, hitEnd: Int, back: Int
+        prefixEnd: Int, hitEnd: Int, back: Int, evidence: Bool
     ) {
         guard Self.resumeEnabled else { return }
         if !Self.generalResumeEnabled {
@@ -305,8 +354,49 @@ final class Qwen4ExpMTPContextCopy {
                 confirm = 6
             }
         }
-        if Self.realignLongEnabled, tight { confirm = 0 }
-        resume = Resume(start: runStart, delta: delta, confirm: confirm, carry: before)
+        var settle = 0
+        if Self.realignLongEnabled, tight, evidence || !Self.realignLongNeedsEvidence {
+            var long = true
+            if Self.realignLongRate {
+                judgePendingRealign()
+                pendingRealign = (runStart, delta, confirm)
+                long = realignsHeld >= realignsBroken
+            }
+            if !long {
+                // Keeps `confirm` (`realignLongRate`).
+            } else if !Self.realignLongSettles {
+                confirm = 0
+            } else if !inRealignCluster(runStart: runStart) {
+                settle = confirm
+                confirm = 0
+                lastLongRealign = (runStart, start, delta)
+            }
+        }
+        resume = Resume(
+            start: runStart, delta: delta, confirm: confirm, carry: before, settle: settle)
+    }
+    /// Count the pending realignment (`realignLongRate`) as held or broken.
+    private func judgePendingRealign() {
+        guard let p = pendingRealign else { return }
+        pendingRealign = nil
+        guard p.start >= p.delta else { return }
+        var run = 0
+        while run < p.need, p.start + run < tokens.count,
+            tokens[p.start + run] == tokens[p.start + run - p.delta]
+        {
+            run += 1
+        }
+        if run >= p.need { realignsHeld += 1 } else { realignsBroken += 1 }
+    }
+    /// The newest long realignment held its first draft, has not settled, and
+    /// is less than `resumeSpacing` before `runStart` (`realignLongClusterOnce`).
+    private func inRealignCluster(runStart: Int) -> Bool {
+        guard Self.realignLongClusterOnce, let last = lastLongRealign,
+            last.start > lastConfirmedResumeStart,
+            runStart - last.start < Self.resumeSpacing,
+            last.first < tokens.count, last.first >= last.delta
+        else { return false }
+        return tokens[last.first] == tokens[last.first - last.delta]
     }
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
@@ -512,7 +602,8 @@ final class Qwen4ExpMTPContextCopy {
             start: tokens.count, source: bestStart, drafts: last - bestStart,
             before: hit.length,
             single: abs(bestStart - nominal) <= 1 && bestBack == hit.since,
-            prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack)
+            prefixEnd: tail - hit.since - 1, hitEnd: hit.end, back: bestBack,
+            evidence: bestKey.1 == 0 || bestBack >= 1)
         return tokens[bestStart ..< last].map(Int.init)
     }
 
