@@ -33,6 +33,7 @@
 // `DARKBLOOM_QWEN4_MTP_COPY_REALIGN` (on by default; `=0` turns it off).
 
 import Foundation
+import MLXLMCommon
 
 final class Qwen4ExpMTPContextCopy {
     static let maximumMatch = 64
@@ -93,6 +94,9 @@ final class Qwen4ExpMTPContextCopy {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["0", "off", "false", "no"].contains(raw ?? "")
     }
+    static var copyRound0Enabled: Bool {
+        !["0", "off", "false", "no"].contains((Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_COPY_ROUND0"] ?? "").lowercased())
+    }
     /// Realigned copy after a break (`realignedProposal`), on by default.
     /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN=0/off` keeps the proposals of the
     /// tree without it. Read once.
@@ -149,9 +153,15 @@ final class Qwen4ExpMTPContextCopy {
     /// Require contiguous 2-token evidence (`[tail, head] == [q-1, q]`) for
     /// immediate `confirm = 0` long realignment: when `since > 0 && bestBack == 0`,
     /// `tokens[tail]` disagrees with `tokens[q - 1]`, so a disconnected `fits`
-    /// token `since + 1` earlier is not contiguous evidence. Default off restores
-    /// the pre-19bcd1ef evidence test (`bestKey.1 == 0 || bestBack >= 1`).
-    nonisolated(unsafe) static var realignLongContiguousEvidence: Bool = false
+    /// token `since + 1` earlier is not contiguous evidence. Kill: `=0`.
+    static var realignLongContiguousEvidence: Bool {
+        if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        {
+            return !["0", "off", "false", "no"].contains(raw)
+        }
+        return !copyRound0Enabled
+    }
     /// Minimum verbatim match before a break for `realignLongEnabled` to grant
     /// `confirm = 0` (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN`, default `resumeMinimum = 28`).
     nonisolated(unsafe) static var realignLongMinMatch: Int = {
@@ -191,6 +201,10 @@ final class Qwen4ExpMTPContextCopy {
     }
     private var resume: Resume?
     private var lastResumeStart = Int.min / 2
+    private var round0TokenCount: Int?
+    private var roundsFinalized = 0
+    private var promotedColdMatch: (tail: Int, end: Int, length: Int)?
+    private(set) var lastProposalColdPromoted = false
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
     /// (needs `resumeEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR=0/off`:
@@ -385,6 +399,14 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        if length == 0 {
+            round0TokenCount = nil
+            roundsFinalized = 0
+        } else if let r0 = round0TokenCount, length < r0 {
+            round0TokenCount = nil
+        }
+        promotedColdMatch = nil
+        lastProposalColdPromoted = false
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -436,27 +458,43 @@ final class Qwen4ExpMTPContextCopy {
         return (drafts, true, true)
     }
 
+    func noteRoundFinalized() {
+        roundsFinalized += 1
+    }
+
     private func proposeBase(
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
     ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+        if round0TokenCount == nil { round0TokenCount = tokens.count }
+        let isRound0 = roundsFinalized == 0 && tokens.count == round0TokenCount
+        if head != nil { lastProposalColdPromoted = false }
         guard quiet == 0 else { return ([], false, false) }
         let long = proposal(limit: limit, enter: Self.enterMatch)
         if !long.isEmpty { return (long, false, false) }
         guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
         let tinyEnter = Self.tinyEnterMatch
         let tinyOn = head != nil && tinyEnter >= 3 && tinyEnter < Self.shortEnterMatch
-        let (drafts, length) = proposalWithLength(
+        let det = proposalDetails(
             limit: limit, enter: tinyOn ? tinyEnter : Self.shortEnterMatch)
-        guard let first = drafts.first else { return ([], false, false) }
-        if length >= Self.shortEnterMatch {
-            if Self.shortNeedsAgreement, let known = head?(), known.token != first {
-                return ([], false, false)
+        guard let first = det.drafts.first else { return ([], false, false) }
+        if det.length >= Self.shortEnterMatch {
+            let known = head?()
+            if Self.shortNeedsAgreement, let known, known.token != first { return ([], false, false) }
+            if isRound0, Self.copyRound0Enabled, det.drafts.count >= limit, shortMisses == 0, misses == 0, known?.token == first {
+                promotedColdMatch = (tokens.count - 1, det.end, det.length); lastProposalColdPromoted = true
+                return (det.drafts, false, false)
             }
-            return (drafts, true, false)
+            return (det.drafts, true, false)
         }
         guard let known = head?(), known.token == first, known.probability >= Self.tinyConfidence
         else { return ([], false, false) }
-        return (drafts, true, true)
+        if isRound0, Self.copyRound0Enabled, det.length >= 4, det.unique, det.drafts.count >= limit,
+            shortMisses == 0, misses == 0, known.probability >= 0.60
+        {
+            promotedColdMatch = (tokens.count - 1, det.end, det.length); lastProposalColdPromoted = true
+            return (det.drafts, false, false)
+        }
+        return (det.drafts, true, true)
     }
 
     /// Copy after a break. A long match (`enterMatch` tokens) that ended up to
@@ -559,26 +597,37 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     private func proposalWithLength(limit: Int, enter: Int) -> (drafts: [Int], length: Int) {
+        let d = proposalDetails(limit: limit, enter: enter)
+        return (d.drafts, d.length)
+    }
+
+    private func proposalDetails(
+        limit: Int, enter: Int
+    ) -> (drafts: [Int], length: Int, end: Int, unique: Bool) {
         guard limit >= Self.minimumCopy, tokens.count > enter else {
-            return ([], 0)
+            return ([], 0, -1, false)
         }
         let tail = tokens.count - 1
         guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return ([], 0) }
+        else { return ([], 0, -1, false) }
         var bestEnd = -1
         var bestLength = 0
         var bestAnchor: (resume: Resume, rank: (Int, Int, Int), end: Int, raw: Int)?
         var examined = 0
+        var validHits = 0
+        var fourPlusHits = 0
         for rawEnd in ends.reversed() {
             let end = Int(rawEnd)
             if end >= tail { continue }
             examined += 1
             if examined > Self.candidates { break }
+            validHits += 1
             var raw = 3
             let cap = min(Self.maximumMatch, end + 1)
             while raw < cap && tokens[end - raw] == tokens[tail - raw] {
                 raw += 1
             }
+            if raw >= 4 { fourPlusHits += 1 }
             if raw >= Self.resumeMinimum {
                 updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
             } else if let cand = anchorResumeCandidate(rawLength: raw, end: end, tail: tail) {
@@ -601,11 +650,11 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
             }
         }
-        guard bestLength >= enter else { return ([], 0) }
+        guard bestLength >= enter else { return ([], 0, -1, false) }
         let first = bestEnd + 1
         let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return ([], 0) }
-        return (tokens[first ..< last].map(Int.init), bestLength)
+        guard last - first >= Self.minimumCopy else { return ([], 0, -1, false) }
+        return (tokens[first ..< last].map(Int.init), bestLength, bestEnd, validHits == 1 && fourPlusHits == 1)
     }
 
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
@@ -662,7 +711,13 @@ final class Qwen4ExpMTPContextCopy {
             bestEnd = tail - r.delta
             bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
         }
-        guard bestLength >= minimumMatch else { return nil }
+        var effectiveMin = minimumMatch
+        if bestLength < minimumMatch, Self.copyRound0Enabled, ahead == 1,
+            let p = promotedColdMatch, p.tail == tail, p.end == bestEnd, bestLength >= 4
+        {
+            effectiveMin = 4
+        }
+        guard bestLength >= effectiveMin else { return nil }
         let currentFirst = bestEnd + 1
         let nextFirst = currentFirst + depth + (ahead - 1) * (1 + depth)
         let nextLast = nextFirst + 1 + depth

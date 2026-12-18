@@ -2,6 +2,7 @@
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
+import Foundation
 import MLX
 
 extension EngineLoopV2 {
@@ -504,7 +505,8 @@ extension EngineLoopV2 {
                     adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
                     // The lead's windows, for a lead woven into this round: the
                     // same predictions and limits the lead takes after the round.
-                    if CBv2MTPCopyPrefixScope.pairLeadWeave,
+                    if (CBv2MTPCopyPrefixScope.pairLeadWeave
+                        || (getenv("DARKBLOOM_QWEN4_QUAD16").map { String(cString: $0) != "0" } ?? true)),
                         rows[0].rec.generatedTokenCount + 16 <= rows[0].rec.request.maxTokens,
                         let first = predictor.predictCopyVerifyWindow(
                             requestState: state, depth: 3, ahead: 2),

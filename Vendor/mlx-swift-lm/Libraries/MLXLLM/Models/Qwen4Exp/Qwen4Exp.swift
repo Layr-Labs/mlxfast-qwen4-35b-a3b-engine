@@ -2252,12 +2252,23 @@ final class Qwen4ExpAttention: Module {
                             false
                         )
                     }
-                    let attended =
+                    let gateBox =
+                        (L > 8 && Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled
+                            && queries.dtype == fusedGate.dtype && fusedGate.dtype == x.dtype)
+                        ? PagedLayerCache.Qwen4PrefillGateBox(fusedGate) : nil
+                    let attended = PagedLayerCache.$qwen4PrefillGate.withValue(gateBox) {
                         paged.qwen4AttendDense(
                             queries: queries, keys: keys, values: values, scale: scale)
-                        ?? cache.updateAndAttend(
-                            queries: queries, keys: keys, values: values,
-                            scale: scale, sinks: nil)
+                            ?? cache.updateAndAttend(
+                                queries: queries, keys: keys, values: values,
+                                scale: scale, sinks: nil)
+                    }
+                    if gateBox?.applied == true {
+                        let out =
+                            (attended.ndim == 4 && attended.dim(1) != L)
+                            ? attended.transposed(0, 2, 1, 3) : attended
+                        return (out.reshaped(B, L, -1).asType(x.dtype), true)
+                    }
                     if L > 1, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
                         attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
                     {
@@ -3669,6 +3680,7 @@ final class Qwen4ExpTextModelInner: Module {
             residual = .hidden(embedded)
         }
         let adjacent: AdjacentLane?
+        let quad: Qwen4ExpQuadLane?
         // A short adopted prefix (recurrent layers only) leaves room for a pair.
         let mayPair =
             CBv2MTPCopyPrefixScope.current.map {
@@ -3684,17 +3696,32 @@ final class Qwen4ExpTextModelInner: Module {
             inputs.shape == [1, 4], inputs.dtype == .int32,
             let scope = CBv2MTPCopyPrefixScope.adjacent, let prediction = scope.prediction
         {
-            let resumed = adoptedLead.flatMap {
-                startLayer == $0.completed && prediction.tokens == $0.tokens
-                    && prediction.position == $0.position
-                    ? resumeAdjacentLane(scope, lead: $0, caches: caches) : nil
+            if startLayer == 0, adoptedAttentionLayers == 0, adoptedLead == nil,
+                let lead = scope.leadWindows,
+                let madeQuad = Qwen4ExpQuadLane.make(
+                    owner: self, scope: scope, tokensB: prediction.tokens,
+                    tokensC: lead.first, tokensD: lead.second,
+                    positionB: prediction.position, first: recurrentState[0], caches: caches)
+            {
+                quad = madeQuad
+                adjacent = nil
+            } else {
+                Qwen4ExpQuadLane.clearLeadMatch()
+                quad = nil
+                let resumed = adoptedLead.flatMap {
+                    startLayer == $0.completed && prediction.tokens == $0.tokens
+                        && prediction.position == $0.position
+                        ? resumeAdjacentLane(scope, lead: $0, caches: caches) : nil
+                }
+                adjacent =
+                    resumed
+                    ?? makeAdjacentLane(
+                        scope, tokens: prediction.tokens, position: prediction.position,
+                        first: recurrentState[0], caches: caches)
             }
-            adjacent =
-                resumed
-                ?? makeAdjacentLane(
-                    scope, tokens: prediction.tokens, position: prediction.position,
-                    first: recurrentState[0], caches: caches)
         } else {
+            Qwen4ExpQuadLane.clearLeadMatch()
+            quad = nil
             adjacent = nil
         }
         let verifyLayers =
@@ -3721,7 +3748,7 @@ final class Qwen4ExpTextModelInner: Module {
         // The pair lead's early layers, woven between this round's own
         // (`CBv2MTPCopyPrefixScope.pairLeadWeave`).
         var woven: Qwen4ExpPairLeadBuild?
-        if adjacent != nil { Qwen4ExpCopyPrefix.wovenLead = nil }
+        if adjacent != nil || quad != nil { Qwen4ExpCopyPrefix.wovenLead = nil }
         if CBv2MTPCopyPrefixScope.pairLeadWeave, let lane = adjacent, lane.alive,
             layerSubmission != nil, let scope = CBv2MTPCopyPrefixScope.adjacent,
             let windows = scope.leadWindows, let prediction = scope.prediction,
@@ -3798,6 +3825,14 @@ final class Qwen4ExpTextModelInner: Module {
                 attentionIndex += 1
             }
             if deferInjection {
+                if let quad, quad.alive {
+                    residual = quad.stepLayer(
+                        layer, at: modelLayerIndex, currentA: residual, idsA: inputs,
+                        stateA: recurrentState[0], attentionCache: attentionCache,
+                        submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
+                        layerSubmission: layerSubmission)
+                    continue
+                }
                 let active = adjacent.flatMap { $0.alive && modelLayerIndex < $0.stop ? $0 : nil }
                 var prepared = active.flatMap { layer.pairedInput(residual, $0.residual) }
                 var branches: (MLXArray, MLXArray?)?
@@ -3983,6 +4018,7 @@ final class Qwen4ExpTextModelInner: Module {
                     build, to: build.beside, parent: { $0 < views.count ? views[$0] : nil })
             }
         }
+        quad?.finish(owner: self)
         adjacent?.finish(owner: self, first: recurrentState[0])
         if let build = woven {
             joinWovenLead(build)
@@ -5275,8 +5311,8 @@ public class Qwen4ExpTextModel:
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
     private let planeHead = Qwen4ExpPlaneHead()
-    private let verifyTile8 = Qwen4ExpVerifyTile8()
-    private let hcWindow = Qwen4ExpHCWindow()
+    let verifyTile8 = Qwen4ExpVerifyTile8()
+    let hcWindow = Qwen4ExpHCWindow()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -5669,6 +5705,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             CBv2Qwen4CausalSoftmax.preCheck(
                 heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+            if configuration.modelType.hasPrefix("qwen4_moe") {
+                Qwen4ExpQSAPrefillNax.prepare(model.layers)
+            }
         }
         if configuration.modelType.hasPrefix("qwen4_moe") {
             Qwen4ExpWeightWarm.prepareAttnMixerUp(model.layers)
@@ -5680,8 +5719,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            Qwen4ExpQuadExperts.prepare(model)
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
+            Qwen4ExpQuadLane.prepare(textModel: self)
         }
     }
 
@@ -6420,32 +6461,47 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                 adj.isAdjacent, adj.layerCount == model.layers.count,
                 !Qwen4ExpCopyPrefix.checkEnabled,
                 !(Qwen4ExpCopyPrefix.leadCheckEnabled && adj.lead != nil),
-                planeHead.admitPair8(limit: validLimit),
                 let last = model.layers.last
             {
-                let residualB = last.materialize(adj.residual)
-                let mixedB = model.hyperConnectionMixer.mix(residualB)
-                let seed8: MLXArray? =
-                    tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == 4
-                    && adj.expectedTokens.count == 4
-                    ? concatenated([
-                        tokens[0, 1...].asType(.int32),
-                        MLXArray(adj.expectedTokens.map { Int32($0) }),
-                        MLXArray([Int32(-1)]),
-                    ], axis: 0)
-                    : nil
-                if let pickedPair = planeHead.pickPair8(
-                    lmHead, a: mixed, b: mixedB, limit: validLimit, seedTokens: seed8)
+                if let adjC = adj.pairLead as? Qwen4ExpSpeculativeVerifyPrefix,
+                    adjC.isAdjacent, adjC.layerCount == model.layers.count,
+                    let adjD = adjC.pairLead as? Qwen4ExpSpeculativeVerifyPrefix,
+                    adjD.isAdjacent, adjD.layerCount == model.layers.count,
+                    let pickedA = Qwen4ExpQuadLane.pickHeads(
+                        planeHead: planeHead, lmHead: lmHead,
+                        mixer: model.hyperConnectionMixer, last: last,
+                        tokensA: tokens, mixedA: mixed,
+                        adjB: adj, adjC: adjC, adjD: adjD,
+                        limit: validLimit, scope: adjacent)
                 {
-                    adj.materializedResidual = residualB
-                    adj.pickedHead = (
-                        tokens: pickedPair.b.tokens, nonFinite: pickedPair.b.nonFinite,
-                        limit: validLimit)
-                    adjacent.extraRoots.append(contentsOf: [
-                        residualB, pickedPair.b.tokens, pickedPair.b.nonFinite,
-                    ])
-                    deferredMask.picked = pickedPair.a
+                    deferredMask.picked = pickedA
                     return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+                }
+                if adj.pairLead == nil, planeHead.admitPair8(limit: validLimit) {
+                    let residualB = last.materialize(adj.residual)
+                    let mixedB = model.hyperConnectionMixer.mix(residualB)
+                    let seed8: MLXArray? =
+                        tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == 4
+                        && adj.expectedTokens.count == 4
+                        ? concatenated([
+                            tokens[0, 1...].asType(.int32),
+                            MLXArray(adj.expectedTokens.map { Int32($0) }),
+                            MLXArray([Int32(-1)]),
+                        ], axis: 0)
+                        : nil
+                    if let pickedPair = planeHead.pickPair8(
+                        lmHead, a: mixed, b: mixedB, limit: validLimit, seedTokens: seed8)
+                    {
+                        adj.materializedResidual = residualB
+                        adj.pickedHead = (
+                            tokens: pickedPair.b.tokens, nonFinite: pickedPair.b.nonFinite,
+                            limit: validLimit)
+                        adjacent.extraRoots.append(contentsOf: [
+                            residualB, pickedPair.b.tokens, pickedPair.b.nonFinite,
+                        ])
+                        deferredMask.picked = pickedPair.a
+                        return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+                    }
                 }
             }
             let draftSeeds: MLXArray? =
@@ -6890,6 +6946,7 @@ enum Qwen4ExpCopyPrefix {
     /// Called by the copy matcher when it predicts a window two or more
     /// windows ahead (the pair lead's): the match length behind that copy.
     static func noteLeadMatch(_ length: Int) {
+        Qwen4ExpQuadLane.noteLeadMatch(length)
         guard pairLeadMatch > 0 else { return }
         leadMatch = (nil, length)
     }

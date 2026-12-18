@@ -708,16 +708,22 @@ struct Qwen4ExpExpertTail {
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     /// `packed`: the routed down bank from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
-    static func pairedWindowsLaunch(
-        packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false
+    static func quadWindowsLaunch(
+        interleavedSB: Bool = false, compactSB: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, let method = lock.withLock({ selected[4]?.method }),
-            method == .parallelR2 || method == .balanced4
+        pairedWindowsLaunch(packed: false, interleavedSB: interleavedSB, compactSB: compactSB, quad: true)
+    }
+
+    static func pairedWindowsLaunch(
+        packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false, quad: Bool = false
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        guard allowed, !(quad && packed), let method = lock.withLock({ selected[4]?.method }),
+            quad || method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }
         let laneSum = Qwen4ExpLaneSums.on("tail")
         guard !interleavedSB || (downSBMode.enabled && laneSum && !packed) else { return nil }
-        let balancedForm = method == .balanced4 || pairBalanced
+        let balancedForm = quad || method == .balanced4 || pairBalanced
         let store = balancedForm ? "y[t * N + n + channel] = " : "y[t * N + n + lane] = "
         var src =
             balancedForm
@@ -735,24 +741,29 @@ struct Qwen4ExpExpertTail {
             src = rewritten; inputs = sbNames; hdr = downLaneSBHeader; suffix = compactSB ? "_sb_c" : "_sb"
         }
         guard src.components(separatedBy: store).count == 2 else { return nil }
+        let dst = quad ? "(t < 4u ? y : (t < 8u ? y2 : (t < 12u ? y3 : y4)))" : "(t < 4u ? y : y2)"
+        let stem = quad ? "qwen4_tail_quad_balanced4" : (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows")
+        let rows = quad ? 16 : 8
         let kernel = MLXFast.metalKernel(
-            name: (balancedForm ? "qwen4_tail_paired_balanced4" : "qwen4_tail_paired_windows") + suffix,
-            inputNames: inputs, outputNames: ["y", "y2"],
+            name: stem + suffix,
+            inputNames: inputs, outputNames: quad ? ["y", "y2", "y3", "y4"] : ["y", "y2"],
             source: src.replacingOccurrences(
                 of: store,
                 with: balancedForm
-                    ? "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = "
-                    : "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = "),
+                    ? "\(dst)[(t % 4u) * N + n + channel] = "
+                    : "\(dst)[(t % 4u) * N + n + lane] = "),
             header: hdr, ensureRowContiguous: true)
         var tpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("N", 2048), ("R", balancedForm ? 4 : 2),
         ]
         if interleavedSB { tpl.append(("COMPACT", balancedForm && compactSB ? 1 : 0)) }
+        let wc = quad ? 4 : 2
         return kernel.prepare(
             template: tpl,
-            grid: balancedForm ? (32, 10 * 8, 512) : (32, 9 * 8, 1024),
+            grid: balancedForm ? (32, 10 * rows, 512) : (32, 9 * rows, 1024),
             threadGroup: balancedForm ? (32, 10, 1) : (32, 9, 1),
-            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+            outputShapes: Array(repeating: [1, 4, 2048], count: wc),
+            outputDTypes: Array(repeating: .bfloat16, count: wc))
     }
 
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]

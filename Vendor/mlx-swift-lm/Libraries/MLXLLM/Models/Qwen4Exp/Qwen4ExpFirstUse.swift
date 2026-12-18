@@ -26,7 +26,9 @@ enum Qwen4ExpFirstUse {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE")
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
-        guard enabled, !layers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
+        guard !layers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
+        Qwen4ExpInlineMTPAssistant.prepareFullSeqSDPA()
+        guard enabled else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         var count = 0
         var failed: [String] = []

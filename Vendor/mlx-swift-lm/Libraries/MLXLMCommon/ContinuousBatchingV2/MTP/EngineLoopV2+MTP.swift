@@ -308,7 +308,7 @@ extension EngineLoopV2 {
             let pairLeadLayers =
                 (mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0
             if pairLeadLayers > 0, adjacent.started, let source = pendingMTPCopyPrefix,
-                source.isAdjacent, let leadAfter,
+                source.isAdjacent, source.pairLead == nil, let leadAfter,
                 let prediction = adjacent.prediction, source.requestID == prediction.id,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
                 verify.rows[0].id == prediction.id,

@@ -657,6 +657,7 @@ extension EngineLoopV2 {
                     requestState: state)
             }
             if rejected > 0 {
+                if pendingMTPCopyPrefix?.requestID == id { pendingMTPCopyPrefix = nil }
                 scheduler.discardPendingSamples(id: id, count: rejected)
                 scheduler.rollbackComputed(id: id, tokens: rejected)
             }

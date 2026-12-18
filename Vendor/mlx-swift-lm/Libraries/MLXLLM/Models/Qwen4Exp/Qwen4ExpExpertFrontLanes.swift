@@ -364,28 +364,35 @@ extension Qwen4ExpExpertFront {
     /// `packed`: the routed bank is read from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`); its inputs then are `p_r, n_r, t_r, q_r`
     /// in place of `s_r, b_r`.
-    static func pairedWindowsLaunch(packed: Bool = false, routeFirst: Bool = false)
+    static func quadWindowsLaunch(routeFirst: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
+        pairedWindowsLaunch(packed: false, routeFirst: routeFirst, quad: true)
+    }
+
+    static func pairedWindowsLaunch(
+        packed: Bool = false, routeFirst: Bool = false, quad: Bool = false
+    )
         -> MLXFast.MLXFastKernel.Launch?
     {
         let row = "const device T* x_row = x + int(b_idx) * K_SIZE;"
         let select = "const device T* in = logits + size_t(b_idx) * 256;"
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
-        guard lanesEnabled, bandFolded, oneGroup,
+        guard lanesEnabled, bandFolded, oneGroup, !(quad && packed),
             baseSrc.components(separatedBy: row).count == 2,
             routeSource.components(separatedBy: select).count == 2
         else { return nil }
-        // `routeFirst`: the expert ids come from `pairedRouteLaunch` (input `ids`, [8, 8]),
-        // not from a route in every routed group.
+        let lgExpr = quad
+            ? "(b_idx < 4u ? logits : (b_idx < 8u ? logits2 : (b_idx < 12u ? logits3 : logits4))) + size_t(b_idx & 3u) * 256"
+            : "(b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256"
+        let xExpr = quad
+            ? "(b_idx < 4u ? x : (b_idx < 8u ? x2 : (b_idx < 12u ? x3 : x4))) + int(b_idx & 3u) * K_SIZE"
+            : "(b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE"
         let route =
             routeFirst
             ? "const uint expert = ids[slot];"
-            : routeSource.replacingOccurrences(
-                of: select,
-                with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
+            : routeSource.replacingOccurrences(of: select, with: "const device T* in = \(lgExpr);")
         var text = baseSrc
-            .replacingOccurrences(
-                of: row, with: "const device T* x_row = (b_idx < 4u ? x : x2) + int(b_idx % 4u) * K_SIZE;")
+            .replacingOccurrences(of: row, with: "const device T* x_row = \(xExpr);")
             .replacingOccurrences(of: "/*EXPERT*/", with: route)
         var routedNames = Array(lanesInputs.dropFirst())
         if packed {
@@ -405,9 +412,13 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
-        let names = ["x", "x2"] + routedNames + (routeFirst ? ["ids"] : ["logits", "logits2"])
+        let rows = quad ? 16 : 8
+        let xNames = quad ? ["x", "x2", "x3", "x4"] : ["x", "x2"]
+        let lNames = quad ? ["logits", "logits2", "logits3", "logits4"] : ["logits", "logits2"]
+        let names = xNames + routedNames + (routeFirst ? ["ids"] : lNames)
+        let stem = quad ? "quad_windows" : "paired_windows"
         let kernel = MLXFast.metalKernel(
-            name: (tall ? "qwen4_moe_front_paired_windows_r4" : "qwen4_moe_front_paired_windows")
+            name: (tall ? "qwen4_moe_front_\(stem)_r4" : "qwen4_moe_front_\(stem)")
                 + (packed ? "_sb20" : "") + (routeFirst ? "_rf" : ""),
             inputNames: names,
             outputNames: routeFirst ? ["y", "yl", "yr"] : ["y", "yl", "yr", "ids_out", "scores_out"],
@@ -417,10 +428,10 @@ extension Qwen4ExpExpertFront {
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, 8, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
-                ? [[1, 8, 512], [1, 8, 1], [64, 512]]
-                : [[1, 8, 512], [1, 8, 1], [64, 512], [8, 8], [8, 8]],
+                ? [[1, rows, 512], [1, rows, 1], [rows * 8, 512]]
+                : [[1, rows, 512], [1, rows, 1], [rows * 8, 512], [rows, 8], [rows, 8]],
             outputDTypes: routeFirst
                 ? [.bfloat16, .bfloat16, .bfloat16]
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
@@ -441,13 +452,18 @@ extension Qwen4ExpExpertFront {
     /// The route launch of the split form: inputs `logits, logits2` ([4, 256]
     /// each), outputs `ids_out` [8, 8] (uint32) and `scores_out` [8, 8]: what
     /// `scalarLaneRoute` writes in the fused front, once per row.
-    static func pairedRouteLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    static func quadRouteLaunch() -> MLXFast.MLXFastKernel.Launch? {
+        pairedRouteLaunch(quad: true)
+    }
+
+    static func pairedRouteLaunch(quad: Bool = false) -> MLXFast.MLXFastKernel.Launch? {
         let select = "const device T* in = logits + size_t(b_idx) * 256;"
         guard pairScalarRoute, scalarLaneRoute.components(separatedBy: select).count == 2
         else { return nil }
-        let route = scalarLaneRoute.replacingOccurrences(
-            of: select,
-            with: "const device T* in = (b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256;")
+        let lgExpr = quad
+            ? "(b_idx < 4u ? logits : (b_idx < 8u ? logits2 : (b_idx < 12u ? logits3 : logits4))) + size_t(b_idx & 3u) * 256"
+            : "(b_idx < 4u ? logits : logits2) + size_t(b_idx % 4u) * 256"
+        let route = scalarLaneRoute.replacingOccurrences(of: select, with: "const device T* in = \(lgExpr);")
         let source = """
             constexpr bool EARLY_RANKS = true;
             const uint b_idx = threadgroup_position_in_grid.y;
@@ -459,14 +475,16 @@ extension Qwen4ExpExpertFront {
             (void)expert;
             """
         guard !source.contains("/*") else { return nil }
+        let rows = quad ? 16 : 8
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_route_only", inputNames: ["logits", "logits2"],
+            name: quad ? "qwen4_moe_front_quad_route_only" : "qwen4_moe_front_paired_route_only",
+            inputNames: quad ? ["logits", "logits2", "logits3", "logits4"] : ["logits", "logits2"],
             outputNames: ["ids_out", "scores_out"], source: source,
             header: "using namespace metal;", ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16)],
-            grid: (32, 8, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[8, 8], [8, 8]], outputDTypes: [.uint32, .bfloat16])
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16])
     }
 
     /// One-threadgroup (8 SIMD groups = 256 threads) exact softmax + top-8 +
@@ -726,19 +744,27 @@ extension Qwen4ExpExpertFront {
 
     /// `lanesContractionMatches` for the launch over two windows: its eight
     /// rows against two four-row launches of the one-group front.
-    static func pairedContractionMatches(
-        _ launch: MLXFast.MLXFastKernel.Launch, packed: Bool = false
+    static func quadContractionMatches(
+        _ launch: MLXFast.MLXFastKernel.Launch, routeOnly: MLXFast.MLXFastKernel.Launch?
     ) throws -> Bool {
-        var values = [Float](repeating: 0, count: 8 * 2048)
-        var scores = [Float](repeating: 0, count: 8 * 256)
-        for t in 0 ..< 8 {
-            let i = t * 2048 + (t % 2) * 2
+        try pairedContractionMatches(launch, packed: false, quad: true, routeOnly: routeOnly)
+    }
+
+    static func pairedContractionMatches(
+        _ launch: MLXFast.MLXFastKernel.Launch, packed: Bool = false,
+        quad: Bool = false, routeOnly: MLXFast.MLXFastKernel.Launch? = nil
+    ) throws -> Bool {
+        let wc = quad ? 4 : 2, rows = wc * 4
+        var values = [Float](repeating: 0, count: rows * 2048)
+        var scores = [Float](repeating: 0, count: rows * 256)
+        for t in 0 ..< rows {
+            let i = t * 2048 + (t % wc) * 2
             values[i] = 1
             values[i + 1] = 0x1p-23
             for k in 0 ..< 8 { scores[t * 256 + k] = 4 + Float(k) * 0.5 }
         }
-        let x = MLXArray(values).reshaped(2, 4, 2048).asType(.bfloat16)
-        let logits = MLXArray(scores).reshaped(2, 4, 256).asType(.bfloat16)
+        let x = MLXArray(values).reshaped(wc, 4, 2048).asType(.bfloat16)
+        let logits = MLXArray(scores).reshaped(wc, 4, 256).asType(.bfloat16)
         func bank(_ shape: [Int], _ pattern: MLXArray, _ bits: Int, _ gs: Int) -> Packed {
             let groups = Array(shape.dropLast()) + [2048 / gs]
             return (
@@ -754,13 +780,13 @@ extension Qwen4ExpExpertFront {
         let r = bank([8, 1024, 256], MLXArray(pattern).reshaped(1, 1024, 1), 4, 64)
         let window = { (a: MLXArray, i: Int) in contiguous(a[i ..< i + 1]) }
         var reference = [[MLXArray]]()
-        for i in 0 ..< 2 {
+        for i in 0 ..< wc {
             let select = window(logits, i).reshaped(4, 256)
             let one = lanes(window(x, i), g, u, l, r, select: select, routes: true)
             guard one.count == 5 else { return false }
             reference.append(one)
         }
-        var inputs = [window(x, 0), window(x, 1)]
+        var inputs = (0 ..< wc).map { window(x, $0) }
         for q in [g, u, l] { inputs += [q.weight, q.scales, q.biases] }
         if packed {
             guard let bank = Qwen4ExpPackedScales.pack(
@@ -770,12 +796,19 @@ extension Qwen4ExpExpertFront {
         } else {
             inputs += [r.weight, r.scales, r.biases]
         }
-        inputs += [window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)]
-        let got = launch(inputs)
-        guard got.count == 5 else { return false }
+        let lArgs = (0 ..< wc).map { window(logits, $0).reshaped(4, 256) }
+        let got: [MLXArray]
+        if let routeOnly {
+            let p = routeOnly(lArgs); guard p.count == 2 else { return false }
+            let o = launch(inputs + [p[0]]); guard o.count == 3 else { return false }
+            got = [o[0], o[1], o[2], p[0], p[1]]
+        } else {
+            got = launch(inputs + lArgs)
+            guard got.count == 5 else { return false }
+        }
         let axes = [1, 1, 0, 0, 0]
         let joined = axes.enumerated().map { i, axis in
-            concatenated([reference[0][i], reference[1][i]], axis: axis)
+            concatenated((0 ..< wc).map { reference[$0][i] }, axis: axis)
         }
         return try matches(joined, got)
     }
@@ -2388,4 +2421,3 @@ extension Qwen4ExpExpertFront {
         }
         """
 }
-// Archive revision marker for paired-runner re-measurement; no compiled logic change.

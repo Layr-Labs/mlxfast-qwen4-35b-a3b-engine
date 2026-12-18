@@ -2255,6 +2255,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 queries: queries, keys: k, values: v, scale: scale, mask: .causal, sinks: sinks)
         }
 
+        if kind.qwen4IndexerCompressRatio != nil, kind.attention == .full, !kind.isBidirectional,
+            boundSpanContext == nil, attentionSoftcap == nil, sinks == nil, let fn = Self.qwen4PrefillD256Override,
+            let f = fn(queries, k, v, scale, startOffset, CBv2AttentionV1.shouldBlockQueries(l) ? CBv2AttentionV1.queryBlockSize : 0, historyCount, Self.qwen4PrefillGate?.gate)
+        {
+            if f.gated { Self.qwen4PrefillGate?.applied = true }
+            return f.output
+        }
+
         // Absolute positions: the queries are the trailing `l` key columns.
         // Built ONCE and sliced per block — because they are absolute, a
         // block's mask is exactly the corresponding slice of the whole
@@ -3750,6 +3758,15 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    public final class Qwen4PrefillGateBox: @unchecked Sendable {
+        public let gate: MLXArray
+        public var applied = false
+        public init(_ gate: MLXArray) { self.gate = gate }
+    }
+    @TaskLocal public static var qwen4PrefillGate: Qwen4PrefillGateBox?
+    package nonisolated(unsafe) static var qwen4PrefillD256Override:
+        ((MLXArray, MLXArray, MLXArray, Float, Int, Int, Int, MLXArray?) -> (output: MLXArray, gated: Bool)?)?
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
@@ -3810,10 +3827,11 @@ extension PagedLayerCache {
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
             ownerRow.canReserveAhead(at: frontier + 4, count: 4),
-            PagedCausalVectorVerify.applies(
-                enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
-                keysStart: 0, keys: frontier + 8,
-                columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
+            !["0", "false", "off", "no"].contains(
+                Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SDPA_PAIR8_FIX"]?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""),
+            PagedCausalVectorVerify.enabled,
+            frontier + 8 <= PagedCausalVectorVerify.maximumKeys
         else { return nil }
         let probePlan = rowA.cachedSelectedGatherPlan()
         guard probePlan.segmentIDs.count == 1,
