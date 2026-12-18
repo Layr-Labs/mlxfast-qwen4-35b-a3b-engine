@@ -1417,6 +1417,15 @@ package enum CBv2MTPCopyPrefixScope {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `DARKBLOOM_QWEN4_MTP_COPY_UNADOPTED_PAIR=0/off`: keep an un-adopted
+    /// staged second window (`isAdjacent`) from allowing the next round to pair
+    /// and weave a pair lead. Default on.
+    package static let unadoptedPairEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_UNADOPTED_PAIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     package final class Adjacent: @unchecked Sendable {
         package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
         /// The two copied windows after the paired one (the pair lead's), when

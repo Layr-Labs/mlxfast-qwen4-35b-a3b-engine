@@ -6706,18 +6706,28 @@ enum Qwen4ExpCopyPrefix {
         return held >= pairLeadHeldPairs ? pairLeadLayers : recurrentOnlyLayers
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH_16=1/on`: default `pairLeadMatch` to
+    /// 16 instead of 28 (unless `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH` is set
+    /// explicitly). Off by default: the record keeps 28. Read once.
+    static let pairLeadMatch16: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH_16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "on", "true", "yes"].contains(raw ?? "")
+    }()
+
     /// Deep lead by the copy's backward match instead of held pairs
-    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH=M`, default 0: off, then
-    /// `pairLeadHeldPairs` decides): a lead is deep when the newest committed
-    /// tokens match the copy source over at least M tokens (the matcher's
-    /// `enterMatch` is 12, its cap 64). A copy enters at 12 to 15 and gains a
-    /// token per token it holds, so M = 16 says "past its first window"
-    /// without waiting for a whole pair. Replay on the 18 recorded texts
-    /// (research note in the hand-over): M = 16 ahead of HELD = 1 and 2.
+    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH=M`, default 28, or 16 when
+    /// `pairLeadMatch16` is on; 0: off, then `pairLeadHeldPairs`
+    /// decides): a lead is deep when the newest committed tokens match the
+    /// copy source over at least M tokens (the matcher's `enterMatch` is 12,
+    /// its cap 64). A copy enters at 12 to 15 and gains a token per token it
+    /// holds, so M = 16 says "past its first window" without waiting for a
+    /// whole pair. Replay on the 18 recorded texts (research note in the
+    /// hand-over): M = 16 ahead of HELD = 1 and 2.
     static let pairLeadMatch: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw)
-        else { return 28 }
+        else { return pairLeadMatch16 ? 16 : 28 }
         return max(0, value)
     }()
 

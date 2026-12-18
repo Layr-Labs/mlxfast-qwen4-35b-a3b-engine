@@ -137,6 +137,16 @@ final class Qwen4ExpMTPContextCopy {
     /// `generalResumeEnabled`. Drafts only. Read once.
     nonisolated(unsafe) static var realignLongEnabled: Bool = !off(
         "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG")
+    /// `DARKBLOOM_QWEN4_MTP_COPY_AGREED_LONG=0/off`: keep `agreedLongMatch ..< enterMatch`
+    /// head-agreed copies as `short: true` instead of promoting full windows with
+    /// head agreement (`>= tinyConfidence`) to long-copy pairing. Drafts/pairing only.
+    static let agreedLongMatch = 8
+    nonisolated(unsafe) static var agreedLongEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_AGREED_LONG")
+    /// `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CARRIED=0/off`: keep raw pre-break match
+    /// length in `realignedProposal` instead of applying `carried(...)`. Drafts only.
+    nonisolated(unsafe) static var realignCarriedEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CARRIED")
     /// `realignLongEnabled` only when the realignment rests on at least two
     /// tokens: the token before the resume point is the one the target put at
     /// the break (a deletion or skip), or tokens since the break already follow
@@ -323,6 +333,7 @@ final class Qwen4ExpMTPContextCopy {
     /// Whether a round's proposal must know the head's first draft.
     static var gatesOnHead: Bool {
         shortNeedsAgreement || (tinyEnterMatch >= 3 && tinyEnterMatch < shortEnterMatch)
+            || (agreedLongEnabled && agreedLongMatch < enterMatch)
     }
 
     var count: Int { tokens.count }
@@ -405,7 +416,7 @@ final class Qwen4ExpMTPContextCopy {
     func proposeRound(
         limit: Int, head: (() -> (token: Int, probability: Float)?)?,
         consult: (() -> (token: Int, probability: Float)?)? = nil
-    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+    ) -> (drafts: [Int], short: Bool, tiny: Bool, agreedLong: Bool) {
         let base = proposeBase(limit: limit, head: head)
         if !base.drafts.isEmpty || quiet > 0 { return base }
         guard Self.realignEnabled, let consult else { return base }
@@ -415,32 +426,41 @@ final class Qwen4ExpMTPContextCopy {
         if Self.realignLongEnabled, Self.generalResumeEnabled, drafts.count >= limit,
             let r = resume, r.confirm == 0, r.start <= tokens.count
         {
-            return (drafts, false, false)
+            return (drafts, false, false, false)
         }
-        return (drafts, true, true)
+        return (drafts, true, true, false)
     }
 
     private func proposeBase(
         limit: Int, head: (() -> (token: Int, probability: Float)?)?
-    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
-        guard quiet == 0 else { return ([], false, false) }
+    ) -> (drafts: [Int], short: Bool, tiny: Bool, agreedLong: Bool) {
+        guard quiet == 0 else { return ([], false, false, false) }
         let long = proposal(limit: limit, enter: Self.enterMatch)
-        if !long.isEmpty { return (long, false, false) }
-        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false) }
+        if !long.isEmpty { return (long, false, false, false) }
+        guard Self.shortEnterMatch > 0, shortQuiet == 0 else { return ([], false, false, false) }
         let tinyEnter = Self.tinyEnterMatch
         let tinyOn = head != nil && tinyEnter >= 3 && tinyEnter < Self.shortEnterMatch
         let (drafts, length) = proposalWithLength(
             limit: limit, enter: tinyOn ? tinyEnter : Self.shortEnterMatch)
-        guard let first = drafts.first else { return ([], false, false) }
+        guard let first = drafts.first else { return ([], false, false, false) }
         if length >= Self.shortEnterMatch {
-            if Self.shortNeedsAgreement, let known = head?(), known.token != first {
-                return ([], false, false)
+            let needsHead: Bool =
+                Self.shortNeedsAgreement
+                || (Self.agreedLongEnabled && length >= Self.agreedLongMatch)
+            let known: (token: Int, probability: Float)? = needsHead ? head?() : nil
+            if Self.shortNeedsAgreement, let known, known.token != first {
+                return ([], false, false, false)
             }
-            return (drafts, true, false)
+            if Self.agreedLongEnabled, length >= Self.agreedLongMatch, drafts.count >= limit,
+                let known, known.token == first, known.probability >= Self.tinyConfidence
+            {
+                return (drafts, false, false, true)
+            }
+            return (drafts, true, false, false)
         }
         guard let known = head?(), known.token == first, known.probability >= Self.tinyConfidence
-        else { return ([], false, false) }
-        return (drafts, true, true)
+        else { return ([], false, false, false) }
+        return (drafts, true, true, false)
     }
 
     /// Copy after a break. A long match (`enterMatch` tokens) that ended up to
@@ -476,12 +496,16 @@ final class Qwen4ExpMTPContextCopy {
                 if end >= prefixEnd { continue }
                 examined += 1
                 if examined > Self.candidates { break }
-                var length = 3
+                if tokens[end + 1] == replaced { continue }
+                var raw = 3
                 let cap = min(Self.maximumMatch, end + 1)
-                while length < cap && tokens[end - length] == tokens[prefixEnd - length] {
-                    length += 1
+                while raw < cap && tokens[end - raw] == tokens[prefixEnd - raw] {
+                    raw += 1
                 }
-                if length >= Self.enterMatch, tokens[end + 1] != replaced, length > bestLength {
+                let length: Int =
+                    Self.realignCarriedEnabled && resume.map({ prefixEnd >= $0.start }) == true
+                    ? carried(length: raw, end: end, tail: prefixEnd) : raw
+                if length >= Self.enterMatch, length > bestLength {
                     bestEnd = end
                     bestLength = length
                 }

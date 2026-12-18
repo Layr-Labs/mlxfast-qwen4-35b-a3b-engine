@@ -885,6 +885,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var roundCopyShort = false
         /// `roundCopy` came from a tiny (3..5-token) match: no source pauses on it.
         var roundCopyTiny = false
+        /// `roundCopy` was promoted to a long copy from an `agreedLongMatch..<(enterMatch)`
+        /// head-agreed match, so next-window prediction uses `agreedLongMatch`.
+        var roundCopyAgreedLong = false
         /// The head's first draft and probability as the copy gates read them
         /// for the round whose newest committed token is at `count - 1`.
         var copyHead: (count: Int, head: (token: Int, probability: Float)?)?
@@ -1077,6 +1080,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopy.removeAll(keepingCapacity: true)
             roundCopyShort = false
             roundCopyTiny = false
+            roundCopyAgreedLong = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
@@ -1097,6 +1101,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopy.removeAll(keepingCapacity: false)
             roundCopyShort = false
             roundCopyTiny = false
+            roundCopyAgreedLong = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
             copyPrefixMissCooldown = 0
@@ -2284,10 +2289,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// see the same answer.
     private func gatedCopyProposal(
         _ state: RequestState, copy: Qwen4ExpMTPContextCopy, limit: Int
-    ) -> (drafts: [Int], short: Bool, tiny: Bool) {
+    ) -> (drafts: [Int], short: Bool, tiny: Bool, agreedLong: Bool) {
         guard Qwen4ExpMTPContextCopy.gatesOnHead else {
             let p = copy.proposeRound(limit: limit)
-            return (p.drafts, p.short, false)
+            return (p.drafts, p.short, false, false)
         }
         return copy.proposeRound(
             limit: limit,
@@ -2418,12 +2423,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 copy.notePausedProposal()
                 state.roundCopy = []
                 state.roundCopyShort = false
+                state.roundCopyTiny = false
+                state.roundCopyAgreedLong = false
             } else {
                 let proposal = gatedCopyProposal(
                     state, copy: copy, limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens)
                 state.roundCopy = proposal.drafts
                 state.roundCopyShort = proposal.short
                 state.roundCopyTiny = proposal.tiny
+                state.roundCopyAgreedLong = proposal.agreedLong
                 if proposal.tiny { Self.copyTinyOpened += 1 }
                 if Qwen4ExpMTPContextCopy.shortNeedsAgreement, proposal.drafts.isEmpty,
                     let known = state.copyHead?.head, state.copyHead?.count == copy.count,
@@ -2438,6 +2446,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     state.roundCopy = []
                     state.roundCopyShort = false
                     state.roundCopyTiny = false
+                    state.roundCopyAgreedLong = false
                 }
                 if proposal.drafts.isEmpty { copy.noteRoundWithoutCopy() }
             }
@@ -3813,8 +3822,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
+        let minimumMatch: Int =
+            state.roundCopyAgreedLong
+            ? Qwen4ExpMTPContextCopy.agreedLongMatch : Qwen4ExpMTPContextCopy.enterMatch
         return copy.predictNextLongCopyWindow(
-            currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
+            currentDrafts: state.roundCopy, depth: depth, ahead: ahead,
+            minimumMatch: minimumMatch)
     }
 
     package func roundCopiedHostDrafts(

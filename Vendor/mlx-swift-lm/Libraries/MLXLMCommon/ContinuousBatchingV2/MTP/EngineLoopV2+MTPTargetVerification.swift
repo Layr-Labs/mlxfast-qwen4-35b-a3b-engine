@@ -70,7 +70,13 @@ extension EngineLoopV2 {
                 predictor.recordCopyPrefixOutcome(requestState: state, hit: adopted)
                 // A dropped filler cost two layers, a dropped pair lead at most
                 // six: it counts as a break but does not hold back the next pair.
-                if !adopted, stagedCopyPrefix?.isFiller == true {
+                // Likewise, if this round already started a fresh pair after an
+                // un-adopted staged prefix, do not hold back its own pair lead.
+                if !adopted,
+                    stagedCopyPrefix?.isFiller == true
+                        || (CBv2MTPCopyPrefixScope.unadoptedPairEnabled
+                            && CBv2MTPCopyPrefixScope.adjacent?.started == true)
+                {
                     predictor.releaseCopyPrefixHold(requestState: state)
                 }
                 if stagedCopyPrefix?.isAdjacent == true {
@@ -477,7 +483,11 @@ extension EngineLoopV2 {
                         || (copyPrefixAdoption != nil && stagedCopyPrefix?.opensPair == true)
                         // A pair lead that does not fit leaves this round free to pair.
                         || (stagedCopyPrefix?.carriesPairLead == true
-                            && stagedCopyPrefix?.isFiller == true),
+                            && stagedCopyPrefix?.isFiller == true)
+                        // Any un-adopted staged prefix (including W_{k+1} after a W_k break)
+                        // leaves this round free to pair and take a deep lead.
+                        || (CBv2MTPCopyPrefixScope.unadoptedPairEnabled
+                            && copyPrefixAdoption == nil),
                     rows.count == 1, columns.count == 4,
                     hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
                     !useTargetPrefix, !hasConstraints, spanSampler == nil,
