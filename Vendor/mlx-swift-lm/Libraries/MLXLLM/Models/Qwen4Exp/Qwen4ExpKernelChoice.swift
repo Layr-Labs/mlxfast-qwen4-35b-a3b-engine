@@ -156,6 +156,12 @@ enum Qwen4ExpKernelChoice {
         // them by chance; their median time was above the separate launches'.
         "HC window pair rows=8": false,
         "HC upmix pair rows=8": false,
+        // Prompt choices from the single-load, 120-pair calibration in #296.
+        "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=256 lanes=16 vs 8": false,
+        "GDN prompt XOR T=512 lanes=8 vs incumbent": true,
+        "GDN prompt XOR T=512 lanes=16 vs 8": false,
+        "pfmoe router sg vs 64t rows=512": true,
         // Over 45 M5 Max loads the four-row form of the first won its trial in
         // about four of ten loads, and those loads decoded fully copied text
         // about 2 % slower.
@@ -165,10 +171,10 @@ enum Qwen4ExpKernelChoice {
 
     static func preferAlternative(
         _ label: String, outputs: Int, timeGraphConstruction: Bool = true,
-        trials customTrials: Int? = nil, cutoff: Double = 0.98,
+        trials customTrials: Int? = nil, cutoff: Double = 0.98, force: Bool = false,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
-        if let pinned = pins[label] {
+        if !force, let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
@@ -201,7 +207,7 @@ enum Qwen4ExpKernelChoice {
             ratios.append(alternativeFirst ? first / second : second / first)
         }
         let ratio = ratios.sorted()[pairCount / 2]
-        let chosen = ratio < cutoff
+        let chosen = force || ratio < cutoff
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))

@@ -428,6 +428,70 @@ struct Qwen4ExpExpertTail {
     private static let pairBalanced =
         Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED")
 
+    /// Deduplicated 8-row paired tail reusing `(u_info, u_ranks, u_count)` from
+    /// `pairedDedupRoute`: reads shared down once across all 8 tokens and each
+    /// unique routed expert's down weights once across all of its active tokens,
+    /// then performs a vectorized 8-slot sequential BF16 combine. Bit-checked
+    /// and timed against `pairedWindowsLaunch` at load.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_TAIL=0` disables; `=force` selects
+    /// whenever the bit check passes (still logging the timing trial).
+    static let pairDedupMode: (enabled: Bool, force: Bool) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force" { return (true, true) }
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+    }()
+    static var pairDedupEnabled: Bool { pairDedupMode.enabled }
+
+    private static let pairedDedupDownNames: [String] = [
+        "xs", "w_s", "s_s", "b_s", "gate",
+        "xr", "u_info", "u_ranks", "u_count",
+        "w_r", "s_r", "b_r", "scores",
+    ]
+
+    /// Two-launch deduplicated paired tail:
+    /// 1. `down`: 256 shared TGs (4 SGs x 2 rows x 8 tokens, `qwen4_lane_sum<16>`,
+    ///    pre-multiplied by `DedupSharedSigmoid()(gate[t])`) + 64 * 128 routed TGs
+    ///    (4 SGs x 4 rows, expert-major, holding weights in registers across all
+    ///    active tokens of each unique expert and pre-multiplying `scores[slot]`).
+    /// 2. `combine`: vectorized `vec<T, 4>` sequential `k = 0..7` BF16 sum +
+    ///    weighted shared output split into `(y [1, 4, 2048], y2 [1, 4, 2048])`.
+    static func pairedDedupTailLaunches() -> (
+        down: MLXFast.MLXFastKernel.Launch, combine: MLXFast.MLXFastKernel.Launch
+    )? {
+        guard allowed, pairDedupEnabled, tailVecEnabled, Qwen4ExpLaneSums.on("tail")
+        else { return nil }
+        let header = Qwen4ExpMoEFrontDedup.frontDedupHeader
+            + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader
+        let downKernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_dedup_down",
+            inputNames: pairedDedupDownNames,
+            outputNames: ["ys", "yr"],
+            source: pairedDedupDownSource,
+            header: header,
+            ensureRowContiguous: true)
+        let combineKernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_dedup_combine",
+            inputNames: ["ys", "yr"],
+            outputNames: ["y", "y2"],
+            source: pairedDedupCombineSource,
+            header: "using namespace metal;\n",
+            ensureRowContiguous: true)
+        let down = downKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 4, 256 + 64 * 128),
+            threadGroup: (32, 4, 1),
+            outputShapes: [[8, 2048], [64, 2048]],
+            outputDTypes: [.bfloat16, .bfloat16])
+        let combine = combineKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (512, 8, 1),
+            threadGroup: (64, 1, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]],
+            outputDTypes: [.bfloat16, .bfloat16])
+        return (down, combine)
+    }
+
     /// `.parallelR2` or `.balanced4` over the eight rows of two windows, one output a window.
     /// `packed`: the routed down bank from the packed copy
     /// (`DARKBLOOM_QWEN4_PACKED_SCALES_JOINT`), the same schedule.
@@ -988,5 +1052,155 @@ struct Qwen4ExpExpertTail {
           }
           if (lane == 0) *(device vec<T, R>*)(yr + slot * N + n) = out;
         }
+        """
+
+    private static let pairedDedupDownSource = """
+        const uint n_tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        if (n_tile < 256u) {
+          // Shared expert down: 2 rows x 8 tokens per SG (8 rows per TG), reading w_s once.
+          const uint out_row = n_tile * 8u + sg * 2u;
+          uint2 w0[2], w1[2];
+          T s0[2], b0[2], s1[2], b1[2];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0u; r < 2u; ++r) {
+            const uint p0 = (out_row + r) * 128u + lane * 2u;
+            const uint g0 = (out_row + r) * 4u + (lane >> 4);
+            w0[r] = uint2(*(const device packed_uint2*)(w_s + p0));
+            s0[r] = s_s[g0];
+            b0[r] = b_s[g0];
+            w1[r] = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+            s1[r] = s_s[g0 + 2u];
+            b1[r] = b_s[g0 + 2u];
+          }
+          float flat[16] = {};
+          _Pragma("clang loop unroll(full)")
+          for (uint t = 0u; t < 8u; ++t) {
+            float xv[8];
+            const float sum0 = tail_load_vector<T, 8, 8>(xs + size_t(t) * 512u + lane * 8u, xv);
+            flat[t * 2u] += tail_qdot8(w0[0], xv, float(s0[0]), float(b0[0]), sum0);
+            flat[t * 2u + 1u] += tail_qdot8(w0[1], xv, float(s0[1]), float(b0[1]), sum0);
+            const float sum1 = tail_load_vector<T, 8, 8>(
+                xs + size_t(t) * 512u + 256u + lane * 8u, xv);
+            flat[t * 2u] += tail_qdot8(w1[0], xv, float(s1[0]), float(b1[0]), sum1);
+            flat[t * 2u + 1u] += tail_qdot8(w1[1], xv, float(s1[1]), float(b1[1]), sum1);
+          }
+          const float val = qwen4_lane_sum<16>(flat, lane);
+          if (lane < 16u) {
+            const uint tok = lane >> 1;
+            const uint r = lane & 1u;
+            const T s = DedupSharedSigmoid()(gate[tok]);
+            const T weighted = s * T(val);
+            ys[size_t(tok) * 2048u + out_row + r] = weighted;
+          }
+          return;
+        }
+
+        // Routed expert down: expert-major unique experts, 4 rows per SG (16 rows per TG).
+        // K=512 fits in one 32*16 lane tile, so weights stay in registers across all active tokens.
+        const uint t_idx = n_tile - 256u;
+        const uint u = t_idx >> 7;
+        if (u >= u_count[0]) { return; }
+        const uint out_row = (t_idx & 127u) * 16u + sg * 4u;
+        const uint info = u_info[u];
+        const uint expert = info & 0xFFu;
+        uint rem = (info >> 8u) & 0xFFu;
+        const uint ranks = u_ranks[u];
+
+        const uint first = expert * 2048u + out_row;
+        uint2 words[4];
+        T sc[4], bs[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 4u; ++r) {
+          const size_t p = size_t(first + r) * 64u + lane * 2u;
+          const size_t g = size_t(first + r) * 8u + (lane >> 2);
+          words[r] = uint2(*(const device packed_uint2*)(w_r + p));
+          sc[r] = s_r[g];
+          bs[r] = b_r[g];
+        }
+
+        while (rem != 0u) {
+          const uint t0 = ctz(rem);
+          rem &= rem - 1u;
+          const uint slot0 = t0 * 8u + ((ranks >> (4u * t0)) & 0xFu);
+          const bool has1 = rem != 0u;
+          uint slot1 = slot0;
+          if (has1) {
+            const uint t1 = ctz(rem);
+            rem &= rem - 1u;
+            slot1 = t1 * 8u + ((ranks >> (4u * t1)) & 0xFu);
+          }
+          float xv[16];
+          const float sum0 = tail_load_vector<T, 16, 4>(
+              xr + size_t(slot0) * 512u + lane * 16u, xv);
+          float acc0[4] = {};
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0u; r < 4u; ++r) {
+        #if QWEN4_MAGIC_DECODE
+            acc0[r] += tail_qdot4(words[r], xv, float(sc[r]), float(bs[r]), sum0);
+        #else
+            acc0[r] += dedup_qmv_qdot_bytes<16, 4>(
+                (const thread uint8_t*)&words[r], xv, float(sc[r]), float(bs[r]), sum0);
+        #endif
+          }
+          if (has1) {
+            const float sum1 = tail_load_vector<T, 16, 4>(
+                xr + size_t(slot1) * 512u + lane * 16u, xv);
+            float acc1[4] = {};
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < 4u; ++r) {
+        #if QWEN4_MAGIC_DECODE
+              acc1[r] += tail_qdot4(words[r], xv, float(sc[r]), float(bs[r]), sum1);
+        #else
+              acc1[r] += dedup_qmv_qdot_bytes<16, 4>(
+                  (const thread uint8_t*)&words[r], xv, float(sc[r]), float(bs[r]), sum1);
+        #endif
+            }
+            float flat[8] = {
+              acc0[0], acc0[1], acc0[2], acc0[3],
+              acc1[0], acc1[1], acc1[2], acc1[3]
+            };
+            const float val = qwen4_lane_sum<8>(flat, lane);
+            if (lane < 8u) {
+              const uint s = lane < 4u ? slot0 : slot1;
+              const uint c = lane & 3u;
+              yr[size_t(s) * 2048u + out_row + c] = T(float(T(val)) * float(scores[s]));
+            }
+          } else {
+            const float val = qwen4_lane_sum<4>(acc0, lane);
+            if (lane < 4u) {
+              yr[size_t(slot0) * 2048u + out_row + lane] = T(float(T(val)) * float(scores[slot0]));
+            }
+          }
+        }
+        """
+
+    private static let pairedDedupCombineSource = """
+        const uint q = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const uint col = q * 4u;
+        const device T* yr_base = yr + size_t(t) * 8u * 2048u + col;
+        T a0 = T(0.0f);
+        T a1 = T(0.0f);
+        T a2 = T(0.0f);
+        T a3 = T(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0u; k < 8u; ++k) {
+          const vec<T, 4> p = *(const device vec<T, 4>*)(yr_base + size_t(k) * 2048u);
+          a0 = T(float(a0) + float(p[0]));
+          a1 = T(float(a1) + float(p[1]));
+          a2 = T(float(a2) + float(p[2]));
+          a3 = T(float(a3) + float(p[3]));
+        }
+        const vec<T, 4> ws = *(const device vec<T, 4>*)(ys + size_t(t) * 2048u + col);
+        vec<T, 4> out;
+        out[0] = a0 + ws[0];
+        out[1] = a1 + ws[1];
+        out[2] = a2 + ws[2];
+        out[3] = a3 + ws[3];
+        device T* dst = (t < 4u ? y : y2) + size_t(t & 3u) * 2048u + col;
+        *(device vec<T, 4>*)dst = out;
         """
 }
