@@ -675,24 +675,23 @@ struct Qwen4ExpDraftListQMV {
             }
             return true
         }
+        func partialPlan(tiles: Int, usePanel: Bool) throws -> FusedPlan? {
+            if tiles == 8 && !usePanel { return cand8 }
+            let built = makeFusedPlan(listed: listed, confidence: confidence, maxRow: maxRow, tiles: tiles, panel: usePanel)
+            for (probe, stock) in zip(edgeProbes, edgeStocks) {
+                guard let alt = built.run(probe.x, bank: bank, prefixWeight: prefix.weight, factors: factors, panelArr: panelArr, entries: probe.entries),
+                    try probe.checkFused(stock, alt: alt, confidence: confidence)
+                else {
+                    FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] base self-check failed tail=\(listed) confidence=\(confidence) tiles=\(tiles) panel=\(usePanel)\n".utf8))
+                    return nil
+                }
+            }
+            return built
+        }
         var best: FusedPlan? = nil
         var rescoreLaunches = [Int: MLXFast.MLXFastKernel.Launch]()
         for (tiles, usePanel) in candidates {
-            var baseCand = cand8
-            if tiles != 8 || usePanel {
-                let built = makeFusedPlan(listed: listed, confidence: confidence, maxRow: maxRow, tiles: tiles, panel: usePanel)
-                var baseOk = true
-                for (probe, stock) in zip(edgeProbes, edgeStocks) where baseOk {
-                    guard let alt = built.run(probe.x, bank: bank, prefixWeight: prefix.weight, factors: factors, panelArr: panelArr, entries: probe.entries),
-                        try probe.checkFused(stock, alt: alt, confidence: confidence)
-                    else { baseOk = false; break }
-                }
-                guard baseOk else {
-                    FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] base self-check failed tail=\(listed) confidence=\(confidence) tiles=\(tiles) panel=\(usePanel)\n".utf8))
-                    continue
-                }
-                baseCand = built
-            }
+            guard let baseCand = try partialPlan(tiles: tiles, usePanel: usePanel) else { continue }
             let launch = rescoreLaunches[tiles] ?? {
                 let b = makeRescoreLaunch(listed: listed, confidence: confidence, vocab: head.vocab, k: k, tiles: tiles, confMode: confMode, fast: false)
                 rescoreLaunches[tiles] = b; return b
@@ -717,26 +716,39 @@ struct Qwen4ExpDraftListQMV {
             if won { best = trial }
         }
         if let cur = best, rescoreFastMode != .off, k <= 16 {
-            var fastTrial = cur
-            fastTrial.rescore = makeRescoreLaunch(
-                listed: listed, confidence: confidence, vocab: head.vocab,
-                k: k, tiles: cur.tiles, confMode: confMode, fast: true)
-            fastTrial.fastRescore = true
-            if try checkRescore(fastTrial, base: cur) {
-                let fLabel = "draft Q4 rescore v2 \(cur.panel ? "panel_t" : "t")\(cur.tiles) tail=\(listed) confidence=\(confidence) k=\(k)"
-                let fWon = try (rescoreFastMode == .force) || Qwen4ExpKernelChoice.preferAlternative(
+            let fastCandidates: [(Int, Bool)]
+            if rescoreTilesOverride > 0 || rescorePanelMode == .force {
+                fastCandidates = candidates
+            } else {
+                fastCandidates = [(8, false), (1, false), (2, false)]
+                    + (rescorePanelMode != .off && panelArr != nil ? [(1, true)] : [])
+            }
+            var fastBest: FusedPlan? = nil
+            for (tiles, usePanel) in fastCandidates {
+                guard let baseCand = try partialPlan(tiles: tiles, usePanel: usePanel) else { continue }
+                var fastTrial = baseCand
+                fastTrial.rescore = makeRescoreLaunch(
+                    listed: listed, confidence: confidence, vocab: head.vocab,
+                    k: k, tiles: tiles, confMode: confMode, fast: true)
+                fastTrial.fastRescore = true
+                guard try checkRescore(fastTrial, base: baseCand) else {
+                    FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] v2 self-check failed tail=\(listed) confidence=\(confidence) k=\(k) tiles=\(tiles) panel=\(usePanel)\n".utf8))
+                    continue
+                }
+                let inc = fastBest ?? cur
+                let fLabel = "draft Q4 rescore v2 \(usePanel ? "panel_t" : "t")\(tiles)\(fastBest != nil ? " vs \(inc.panel ? "panel_t" : "t")\(inc.tiles)" : "") tail=\(listed) confidence=\(confidence) k=\(k)"
+                let fWon = try (rescoreFastMode == .force && fastBest == nil) || Qwen4ExpKernelChoice.preferAlternative(
                     fLabel, outputs: confidence ? 2 : 1, trials: 16, cutoff: 0.99) { alt, i in
                     let p = probes[i]
-                    let pick = (alt ? fastTrial : cur).runRescored(
+                    let pick = (alt ? fastTrial : inc).runRescored(
                         p.x, bank: bank, prefixWeight: prefix.weight, factors: factors,
                         panelArr: panelArr, entries: p.entries, head: head)
                     guard let pick else { return [] }
                     return pick.confidence != nil ? [pick.token, pick.confidence!] : [pick.token]
                 }
-                if fWon { best = fastTrial }
-            } else {
-                FileHandle.standardError.write(Data("[qwen4-draft-rescore-fused] v2 self-check failed tail=\(listed) confidence=\(confidence) k=\(k) tiles=\(cur.tiles)\n".utf8))
+                if fWon { fastBest = fastTrial }
             }
+            if let fb = fastBest { best = fb }
         }
         if let w = best {
             FileHandle.standardError.write(
