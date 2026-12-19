@@ -397,14 +397,15 @@ enum Qwen4ExpPairExperts {
         }
         served = 0
         let ok = lock.withLock { selected != nil }
-        if ok && frontSB20Selected { Qwen4ExpSB20Interleaved.decodeKeepGateUp = true }
         let wideUses = prepareWide(
             model, tailLabel: tailSBSelected, tailSB20: tailSB20Selected != nil)
+        let keepGateUp = ok && (frontSB20Selected || wideUses.frontSB20i)
+        if keepGateUp { Qwen4ExpSB20Interleaved.decodeKeepGateUp = true }
         if ok && (tailSB20Selected != nil || wideUses.sb20i) {
             Qwen4ExpSB20Interleaved.decodeKeepDown = true
         }
         Qwen4ExpExpertTail.releaseDownSBIfUnused(ok && (tailSBSelected != nil || wideUses.sb))
-        Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(ok && frontSB20Selected)
+        Qwen4ExpSB20Interleaved.releaseGateUpIfUnused(keepGateUp)
         Qwen4ExpSB20Interleaved.releaseDownIfUnused(ok && (tailSB20Selected != nil || wideUses.sb20i))
         let routerOn = ok && lock.withLock { routerJoint }
         let splitOn = ok && lock.withLock { selected?.route.map { _ in true } ?? false }
@@ -958,7 +959,17 @@ extension Qwen4ExpPairExperts {
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
         inputs += [routed.weight, routed.scales, routed.biases, logits]
-        let f = sel.front(inputs)
+        let f: [MLXArray]
+        let preRouted: (MLXArray, MLXArray, MLXArray)?
+        if let gf = Qwen4ExpWideGroupFront.served(rows: 32) {
+            let sb = gf.form == 2
+                ? Qwen4ExpSB20Interleaved.bank(forWeight: routed.weight, scales: routed.scales, biases: routed.biases).map { ($0.pkts, $0.meta) }
+                : nil
+            guard let g = Qwen4ExpWideGroupFront.run(gf, inputs, sb20: sb) else { return nil }
+            f = g.front; preRouted = (g.jobs, g.slots, g.jobCount)
+        } else {
+            f = sel.front(inputs); preRouted = nil
+        }
         guard f.count == 5 else { return nil }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
@@ -978,25 +989,31 @@ extension Qwen4ExpPairExperts {
         }
         tailInputs += [f[4], f[1]]
         let out = Qwen4ExpWideGroupTail.served(rows: 32)
-            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs) }.map { [$0] } ?? sel.tail(tailInputs)
+            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs, preRouted: preRouted) }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
         return [out[0].reshaped(1, 32, 2048)]
     }
 
-    fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
+    fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool, frontSB20i: Bool) {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
-        guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
+        guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
-        var report = [String](), anySB = false, anySB20i = false
+        var report = [String](), anySB = false, anySB20i = false, anyFrontSB20i = false
         for n in [8] where n <= wideWindows {
             guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(4 * n) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: 4 * n, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
+            Qwen4ExpWideGroupFront.prepare(
+                model.layers.map(\.mlp), rows: 4 * n, stock: front, allowSB20: Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled)
             wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            if !ok, Qwen4ExpWideGroupFront.drop(rows: 4 * n) {
+                for l in model.layers { l.wideExperts.reset() }
+                ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            }
             if !ok, Qwen4ExpWideGroupTail.drop(rows: 4 * n) {
                 for l in model.layers { l.wideExperts.reset() }
                 ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
@@ -1004,11 +1021,12 @@ extension Qwen4ExpPairExperts {
             if ok {
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
+                if Qwen4ExpWideGroupFront.usesSB20i(rows: 4 * n) { anyFrontSB20i = true }
             } else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
             report.append("\(4 * n) \(ok ? "bit-exact" : "off")")
         }
-        FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
-        return (anySB, anySB20i)
+        FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), fsb20i=\(anyFrontSB20i), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
+        return (anySB, anySB20i, anyFrontSB20i)
     }
     private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
         for (i, l) in layers.enumerated() {

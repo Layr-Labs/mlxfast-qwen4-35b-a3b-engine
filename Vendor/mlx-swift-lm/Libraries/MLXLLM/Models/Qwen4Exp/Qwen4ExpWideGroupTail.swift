@@ -97,11 +97,12 @@ enum Qwen4ExpWideGroupTail {
 
     /// The stock wide tail's inputs, in its order:
     /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
-    static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+    static func run(_ l: Launches, _ a: [MLXArray], preRouted: (MLXArray, MLXArray, MLXArray)? = nil) -> MLXArray? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
-        let r = l.route([a[5]])
-        guard r.count == 3 else { return nil }
+        let r: [MLXArray]
+        if let pre = preRouted { r = [pre.0, pre.1, pre.2] }
+        else { r = l.route([a[5]]); guard r.count == 3 else { return nil } }
         let p = l.proj(
             [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
                 + [a[7 + routedCount], r[0], r[1], r[2]])

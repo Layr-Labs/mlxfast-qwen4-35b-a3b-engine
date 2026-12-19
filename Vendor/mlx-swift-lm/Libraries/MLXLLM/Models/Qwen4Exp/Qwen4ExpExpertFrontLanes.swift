@@ -1656,7 +1656,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         """
     }()
 
-    private static func dedupRouteSoftmax(inExpr: String) -> String {
+    static func dedupRouteSoftmax(inExpr: String) -> String {
         """
           float v0[4];
           float v1[4];
