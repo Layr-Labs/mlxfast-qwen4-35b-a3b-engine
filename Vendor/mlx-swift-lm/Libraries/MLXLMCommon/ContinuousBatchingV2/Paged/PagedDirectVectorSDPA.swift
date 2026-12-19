@@ -44,472 +44,499 @@
 // threadgroup per kv head writes that head's window keys. Checked at load
 // against `qwen4_qsa_qk_norm_rope` + `verifyKernel`. Kill switch:
 // `DARKBLOOM_QWEN4_QSA_QK_PREWORK=0`.
-
 import Foundation
 import MLX
 import MLXFast
 import MLXRandom
-
 enum PagedDirectVectorSDPA {
-    static let environmentKey = "DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA"
-    static let headDim = 256
-    static let pageSize = 16
-    static let maximumKeys = PagedCausalVectorVerify.maximumKeys
-
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment[environmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabled }
-
-    static let fastEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SDPA_FAST"
-    static let fastEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment[fastEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    /// The self-check's verdict per dtype (nil: not checked in this process,
-    /// and serving never checks on first use).
-    nonisolated(unsafe) private static var fastVerdicts: [DType: Bool] = [:]
-
-    static func fastActive(_ dtype: DType) -> Bool {
-        fastEnabled && cacheLock.withLock { fastVerdicts[dtype] == true }
-    }
-
-    static let fastMaximumPages: Int32 = 1 << 18
-
-    static let pair8EnvironmentKey = "DARKBLOOM_QWEN4_QSA_PAIR8_SDPA"
-    static let pair8Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment[pair8EnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) private static var pair8Verdicts: [DType: Bool] = [:]
-
-    package static func pair8Active(_ dtype: DType) -> Bool {
-        isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
-    }
-
-    static let preworkEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "on", "yes"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
-
-    static func preworkActive(_ dtype: DType) -> Bool {
-        preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
-    }
-
-    /// Whether `prework` describes this window's q/k projections in the
-    /// layout the fused launch reads.
-    static func preworkFits(
-        _ prework: Qwen4QKPrework, queries: MLXArray, keys: MLXArray
-    ) -> Bool {
-        let q = prework.rawQueries
-        let k = prework.rawKeys
-        return prework.rotaryDim == 64 && q.ndim == 4 && k.ndim == 4
-            && q.dim(0) == 1 && q.dim(1) == queries.dim(2) && q.dim(2) == queries.dim(1)
-            && q.dim(3) == headDim && q.dtype == queries.dtype
-            && k.dim(0) == 1 && k.dim(1) == keys.dim(2) && k.dim(2) == keys.dim(1)
-            && k.dim(3) == headDim && k.dtype == queries.dtype
-            && prework.queryNorm.ndim == 1 && prework.queryNorm.dim(0) == headDim
-            && prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
-    }
-
-    /// Query heads per threadgroup and keys per load batch of the fast launch.
-    static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
-        width >= 3 ? (2, 2) : (1, 1)
-    }
-
-    /// Direct verify can use the current table for both reads and reserved
-    /// writes, and publish the next RoPE offset alongside the write fence.
-    private static let verifyPlanEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGED_VERIFY_PLAN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    private struct LaunchKey: Hashable {
-        let dtype: DType
-        let kvH: Int
-        let qH: Int
-        let qL: Int
-        let verifyPlan: Bool
-        let fast: Bool
-        let rotaryDim: Int
-        var variant: Int = 0
-    }
-
-    private static let launchCacheLimit = 64
-    private static let scalarCacheLimit = 32
-    private static let cacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-    nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
-    nonisolated(unsafe) private static var vbaseCache: [Int: MLXArray] = [:]
-    // The allocator can alternate segments between layers. Keep the latest
-    // immutable four integers per segment base, never a row, table or fence.
-    nonisolated(unsafe) private static var windows:
-        [Int32: (frontier: Int, width: Int, meta: MLXArray)] = [:]
-
-    private static func windowMeta(frontier: Int, width: Int, bound: Int32) -> MLXArray {
-        cacheLock.withLock {
-            let last = windows[bound]
-            if let last, last.frontier == frontier, last.width == width {
-                return last.meta
-            }
-            let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), bound])
-            if last != nil || windows.count < scalarCacheLimit {
-                windows[bound] = (frontier, width, meta)
-            }
-            return meta
-        }
-    }
-
-    private static func cachedLaunch(
-        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
-    ) -> MLXFast.MLXFastKernel.Launch {
-        cacheLock.withLock {
-            if let cached = launchCache[key] { return cached }
-            let launch = build()
-            if launchCache.count < launchCacheLimit {
-                launchCache[key] = launch
-            }
-            return launch
-        }
-    }
-
-    private static func cachedScale(_ scale: Float) -> MLXArray {
-        let key = scale.bitPattern
-        return cacheLock.withLock {
-            if let cached = scaleCache[key] { return cached }
-            let array = MLXArray([scale])
-            if scaleCache.count < scalarCacheLimit {
-                scaleCache[key] = array
-            }
-            return array
-        }
-    }
-
-    private static func cachedVBase(_ valueOffset: Int) -> MLXArray {
-        cacheLock.withLock {
-            if let cached = vbaseCache[valueOffset] { return cached }
-            let array = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-            if vbaseCache.count < scalarCacheLimit {
-                vbaseCache[valueOffset] = array
-            }
-            return array
-        }
-    }
-
-    /// Fused write + direct paged exact-vector SDPA + sigmoid output gate for
-    /// a single-segment, unquantized, windowless, `baseOffset == 0` row.
-    ///
-    /// - Parameters:
-    ///   - queries: `[1, HQ, L, 256]` rotated queries (`bfloat16` or `float16`).
-    ///   - keys: `[1, KVH, L, 256]` rotated new keys (same dtype).
-    ///   - values: `[1, KVH, L, 256]` new values (may be non-contiguous, same dtype).
-    ///   - gate: `[1, L, HQ, 256]` output gate view (may be non-contiguous, same dtype).
-    ///   - group: Owning segmented native `PagedKVGroup`.
-    ///   - segment: The single `PagedKVSegment` holding every page in `plan.table`.
-    ///   - plan: Cached page-table plan for `row` (already covering `0 ..< frontier + L`).
-    ///   - pages: Host table of that same row after the reservation.
-    ///   - offsets: The layer's pre-write device position snapshot.
-    ///   - writeSlots: Physical slot indices `page * 16 + slot` reserved for `frontier ..< frontier + L`.
-    ///   - frontier: Logical token count BEFORE writing these `L` tokens.
-    ///   - scale: Attention scale (`headDim^-0.5`).
-    /// - Returns: Gated output and, when fused, the advanced position. Nil
-    ///   (without touching `group.writeFence`) if not eligible.
-    static func writeAndAttendGated(
-        queries: MLXArray,
-        keys: MLXArray,
-        values: MLXArray,
-        gate: MLXArray,
-        group: PagedKVGroup,
-        segment: PagedKVSegment,
-        plan: PagedSelectedGather.Plan,
-        pages: [Int32],
-        offsets: MLXArray,
-        writeSlots: [Int32],
-        frontier: Int,
-        scale: Float,
-        prework: Qwen4QKPrework? = nil
-    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
-        guard isEnabled,
-            Device.defaultDevice().deviceType == .gpu,
-            group.key.quantization == nil,
-            !group.key.isAsymmetric,
-            group.pageSize == pageSize,
-            group.key.headDim == headDim,
-            group.key.valueHeadDim == headDim,
-            queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
-            queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1,
-            gate.dim(0) == 1,
-            queries.dtype == .bfloat16 || queries.dtype == .float16,
-            keys.dtype == queries.dtype, values.dtype == queries.dtype,
-            gate.dtype == queries.dtype, group.dtype == queries.dtype
-        else { return nil }
-
-        let qH = queries.dim(1)
-        let qL = queries.dim(2)
-        let kvH = keys.dim(1)
-        let totalKeys = frontier + qL
-        guard (1 ... 8).contains(qL),
-            writeSlots.count == qL,
-            queries.dim(3) == headDim, keys.dim(2) == qL, keys.dim(3) == headDim,
-            values.dim(1) == kvH, values.dim(2) == qL, values.dim(3) == headDim,
-            gate.dim(1) == qL, gate.dim(2) == qH, gate.dim(3) == headDim,
-            kvH > 0, qH % kvH == 0,
-            frontier >= 0, totalKeys >= qL, totalKeys <= maximumKeys,
-            plan.table.size * pageSize >= totalKeys
-        else { return nil }
-
-        let bound0 = Int32(segment.pages.lowerBound)
-        let segPageCount = Int32(segment.pages.count)
-        let verifyPlan = verifyPlanEnabled && (2 ... 4).contains(qL) && qH == 16 && kvH == 2
-            && offsets.dtype == .int32 && offsets.ndim == 1 && offsets.dim(0) == 1
-            && pages.count == plan.table.size
-        var packedWriteSlots = [Int32](repeating: 0, count: verifyPlan ? 0 : max(8, qL * 2))
-        for t in 0 ..< qL {
-            let physical = writeSlots[t]
-            let physPage = physical / Int32(pageSize)
-            let localPage = physPage - bound0
-            let slot = physical % Int32(pageSize)
-            guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize)
-            else { return nil }
-            if verifyPlan {
-                // The plan is keyed by this row's tableVersion. Check every
-                // address against the slot granted by reserveNativeWriteSlots,
-                // including a window crossing discontiguous physical pages.
-                let position = frontier + t
-                guard pages[position / pageSize] == physPage, position % pageSize == Int(slot)
-                else { return nil }
-            } else {
-                packedWriteSlots[t * 2] = localPage
-                packedWriteSlots[t * 2 + 1] = slot
-            }
-        }
-
-        // The fast launch addresses a page's rows with 32-bit offsets.
-        let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
-        let fused = fast ? prework.flatMap {
-            preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
-        } : nil
-
-        let meta = verifyPlan
-            ? windowMeta(frontier: frontier, width: qL, bound: bound0)
-            : MLXArray([Int32(totalKeys), Int32(frontier), Int32(qL), bound0, 0, 0, 0, 0])
-        let vbase = cachedVBase(segment.valueOffset)
-        let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
-        let scaleArray = cachedScale(scale)
-
-        let launch = launch(
-            dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-            rotaryDim: fused?.rotaryDim ?? 0)
-        // This only builds a lazy node. Decline before publishing the fence
-        // if construction fails. Never retry a write after evaluation starts.
-        guard let outputs = try? withError({
-            launch(
-                fused.map {
-                    [
-                        $0.rawQueries, $0.rawKeys, values, gate, segment.storage,
-                        plan.table, positionsOrSlots, meta, vbase,
-                        group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
-                        cachedScale($0.eps), cachedScale($0.logBase),
-                    ]
-                } ?? [
-                    queries, keys, values, gate, segment.storage,
-                    plan.table, positionsOrSlots, meta, vbase,
-                    group.writeFence, scaleArray,
-                ])
-        }), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
-
-        group.writeFence = outputs[1]
-        record(width: qL)
-        return (outputs[0], verifyPlan ? outputs[2] : nil)
-    }
-
-    /// Paired 8-row (`qL = 8`) fused write + direct paged exact-vector causal SDPA +
-    /// sigmoid output gate for two lockstep 4-token verify windows (Window A `t=0..3`
-    /// attending `0..frontier+t` and writing `frontier..<frontier+4`; Window B `t=4..7`
-    /// attending `0..frontier+t` and writing reserved-ahead `frontier+4..<frontier+8`).
-    /// Preserves Window A rollback safety (B's slots are strictly ahead of A's frontier),
-    /// cuts QSA SDPA launches & historical KV scans in half, and uses 13.4 KiB TGP (<16 KiB)
-    /// with 0 B register spill on `applegpu_g17s`. Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA=0`.
-    package static func writeAndAttendGatedPair8(
-        queries: MLXArray,
-        keys: MLXArray,
-        values: MLXArray,
-        gate: MLXArray,
-        group: PagedKVGroup,
-        segment: PagedKVSegment,
-        plan: PagedSelectedGather.Plan,
-        pages: [Int32],
-        offsets: MLXArray,
-        writeSlotsA: [Int32],
-        writeSlotsB: [Int32],
-        frontier: Int,
-        scale: Float
-    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray)? {
-        guard pair8Active(queries.dtype),
-            Device.defaultDevice().deviceType == .gpu,
-            group.key.quantization == nil,
-            !group.key.isAsymmetric,
-            group.pageSize == pageSize,
-            group.key.headDim == headDim,
-            group.key.valueHeadDim == headDim,
-            queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
-            queries.shape == [1, 16, 8, headDim],
-            keys.shape == [1, 2, 8, headDim],
-            values.shape == [1, 2, 8, headDim],
-            gate.shape == [1, 8, 16, headDim],
-            queries.dtype == .bfloat16 || queries.dtype == .float16,
-            keys.dtype == queries.dtype, values.dtype == queries.dtype,
-            gate.dtype == queries.dtype, group.dtype == queries.dtype,
-            offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
-            writeSlotsA.count == 4, writeSlotsB.count == 4,
-            frontier >= 0, frontier + 8 <= maximumKeys,
-            plan.table.size * pageSize >= frontier + 8,
-            pages.count == plan.table.size
-        else { return nil }
-
-        let bound0 = Int32(segment.pages.lowerBound)
-        let segPageCount = Int32(segment.pages.count)
-        guard segPageCount <= fastMaximumPages else { return nil }
-        for t in 0 ..< 8 {
-            let physical = t < 4 ? writeSlotsA[t] : writeSlotsB[t - 4]
-            let physPage = physical / Int32(pageSize)
-            let localPage = physPage - bound0
-            let slot = physical % Int32(pageSize)
-            let position = frontier + t
-            guard localPage > 0, localPage < segPageCount,
-                slot >= 0, slot < Int32(pageSize),
-                pages[position / pageSize] == physPage,
-                position % pageSize == Int(slot)
-            else { return nil }
-        }
-
-        let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
-        let vbase = cachedVBase(segment.valueOffset)
-        let scaleArray = cachedScale(scale)
-        let pairLaunch = pair8Launch(dtype: queries.dtype)
-        guard let outputs = try? withError({
-            pairLaunch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
-            ])
-        }), outputs.count == 5 else { return nil }
-
-        group.writeFence = outputs[1]
-        record(width: 8)
-        return (outputs[0], outputs[2], outputs[3], outputs[4])
-    }
-
-    static func writeAndAttendGatedWide(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray,
-        group: PagedKVGroup, segment: PagedKVSegment, plan: PagedSelectedGather.Plan,
-        pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float
-    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
-        let width = queries.ndim == 4 ? queries.dim(2) : 0
-        guard wideActive(queries.dtype, width: width),
-            Device.defaultDevice().deviceType == .gpu,
-            group.key.quantization == nil, !group.key.isAsymmetric,
-            group.pageSize == pageSize,
-            group.key.headDim == headDim, group.key.valueHeadDim == headDim,
-            keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
-            queries.shape == [1, 16, width, headDim],
-            keys.shape == [1, 2, width, headDim], values.shape == [1, 2, width, headDim],
-            gate.shape == [1, width, 16, headDim],
-            keys.dtype == queries.dtype, values.dtype == queries.dtype,
-            gate.dtype == queries.dtype, group.dtype == queries.dtype,
-            offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
-            writeSlots.count == width, frontier >= 0, frontier + width <= maximumKeys,
-            plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size,
-            let launch = wideLaunch(dtype: queries.dtype, width: width)
-        else { return nil }
-        let bound0 = Int32(segment.pages.lowerBound)
-        let segPageCount = Int32(segment.pages.count)
-        guard segPageCount <= fastMaximumPages else { return nil }
-        for t in 0 ..< width {
-            let physical = writeSlots[t]
-            let physPage = physical / Int32(pageSize)
-            let localPage = physPage - bound0
-            let slot = physical % Int32(pageSize)
-            let pos = frontier + t
-            guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize),
-                pages[pos / pageSize] == physPage, pos % pageSize == Int(slot)
-            else { return nil }
-        }
-        let meta = windowMeta(frontier: frontier, width: width, bound: bound0)
-        let vbase = cachedVBase(segment.valueOffset)
-        guard let outputs = try? withError({
-            launch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
-            ])
-        }), outputs.count == 5 else { return nil }
-        group.writeFence = outputs[1]
-        record(width: width)
-        return (outputs[0], outputs[3])
-    }
-
-    private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
-            for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
-        ) {
-            pair8VerifyKernel.prepare(
-                template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
-                ],
-                grid: (1024 * 8, 4, 1),
-                threadGroup: (1024, 1, 1),
-                outputShapes: [
-                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
-                ],
-                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
-        }
-    }
-
-    private static func launch(
-        dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
-        rotaryDim: Int = 0
-    ) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
-            for: LaunchKey(
-                dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-                rotaryDim: rotaryDim)
-        ) {
-            let gqa = qH / kvH
-            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
-            let outputShape = [1, qL, qH * headDim]
-            var template: [(String, any KernelTemplateArg)] = [
-                ("T", dtype),
-                ("KVH", kvH),
-                ("HQ", qH),
-                ("GQA", gqa),
-                ("HPT", shape.hpt),
-                ("DO_CAUSAL", qL > 1),
-            ]
-            if fast { template.append(("UNR", shape.unr)) }
-            if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
-            let verifying =
-                (tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
-            let fastKernel = rotaryDim > 0 ? preworkKernel : fastVerifyKernel
-            return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
-                template: template,
-                grid: (1024 * (qH / shape.hpt), qL, 1),
-                threadGroup: (1024, 1, 1),
-                outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
-                outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
-        }
-    }
-
+static let environmentKey = "DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA"
+static let headDim = 256
+static let pageSize = 16
+static let maximumKeys = PagedCausalVectorVerify.maximumKeys
+static let enabled: Bool = {
+let raw = ProcessInfo.processInfo.environment[environmentKey]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabled }
+static let fastEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SDPA_FAST"
+static let fastEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment[fastEnvironmentKey]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+/// The self-check's verdict per dtype (nil: not checked in this process,
+/// and serving never checks on first use).
+nonisolated(unsafe) private static var fastVerdicts: [DType: Bool] = [:]
+static func fastActive(_ dtype: DType) -> Bool {
+fastEnabled && cacheLock.withLock { fastVerdicts[dtype] == true }
+}
+static let fastMaximumPages: Int32 = 1 << 18
+static let pair8EnvironmentKey = "DARKBLOOM_QWEN4_QSA_PAIR8_SDPA"
+static let pair8Enabled: Bool = {
+let raw = ProcessInfo.processInfo.environment[pair8EnvironmentKey]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+nonisolated(unsafe) private static var pair8Verdicts: [DType: Bool] = [:]
+package static func pair8Active(_ dtype: DType) -> Bool {
+isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
+}
+static let pair8QKEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_QK_FOLD"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+nonisolated(unsafe) private static var pair8QKVerdicts: [DType: Bool] = [:]
+static func pair8QKActive(_ dtype: DType) -> Bool {
+pair8Active(dtype) && pair8QKEnabled && cacheLock.withLock { pair8QKVerdicts[dtype] == true }
+}
+static func pair8QKFits(_ prework: Qwen4QKPrework, dtype: DType, width: Int = 8) -> Bool {
+prework.rotaryDim == 64
+&& prework.rawQueries.shape == [1, width, 16, headDim] && prework.rawQueries.dtype == dtype
+&& prework.rawKeys.shape == [1, width, 2, headDim] && prework.rawKeys.dtype == dtype
+&& prework.queryNorm.shape == [headDim] && prework.keyNorm.shape == [headDim]
+&& prework.queryNorm.dtype == dtype && prework.keyNorm.dtype == dtype
+}
+static let wideQKEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_QK_FOLD"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+nonisolated(unsafe) private static var wideQKVerdicts: [WideKey: Bool] = [:]
+nonisolated(unsafe) private static var wideQKServed = Set<Int>()
+static func wideQKActive(_ dtype: DType, width: Int) -> Bool {
+wideActive(dtype, width: width) && wideQKEnabled && wideQKKernels[width] != nil
+&& cacheLock.withLock { wideQKVerdicts[WideKey(dtype: dtype, width: width)] == true }
+}
+static let preworkEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return ["1", "true", "on", "yes"].contains(raw ?? "")
+}()
+nonisolated(unsafe) private static var preworkVerdicts: [DType: Bool] = [:]
+static func preworkActive(_ dtype: DType) -> Bool {
+preworkEnabled && cacheLock.withLock { preworkVerdicts[dtype] == true }
+}
+/// Whether `prework` describes this window's q/k projections in the
+/// layout the fused launch reads.
+static func preworkFits(
+_ prework: Qwen4QKPrework, queries: MLXArray, keys: MLXArray
+) -> Bool {
+let q = prework.rawQueries
+let k = prework.rawKeys
+return prework.rotaryDim == 64 && q.ndim == 4 && k.ndim == 4
+&& q.dim(0) == 1 && q.dim(1) == queries.dim(2) && q.dim(2) == queries.dim(1)
+&& q.dim(3) == headDim && q.dtype == queries.dtype
+&& k.dim(0) == 1 && k.dim(1) == keys.dim(2) && k.dim(2) == keys.dim(1)
+&& k.dim(3) == headDim && k.dtype == queries.dtype
+&& prework.queryNorm.ndim == 1 && prework.queryNorm.dim(0) == headDim
+&& prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
+}
+/// Query heads per threadgroup and keys per load batch of the fast launch.
+static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
+width >= 3 ? (2, 2) : (1, 1)
+}
+/// Direct verify can use the current table for both reads and reserved
+/// writes, and publish the next RoPE offset alongside the write fence.
+private static let verifyPlanEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGED_VERIFY_PLAN"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+private struct LaunchKey: Hashable {
+let dtype: DType
+let kvH: Int
+let qH: Int
+let qL: Int
+let verifyPlan: Bool
+let fast: Bool
+let rotaryDim: Int
+var variant: Int = 0
+}
+private static let launchCacheLimit = 64
+private static let scalarCacheLimit = 32
+private static let cacheLock = NSLock()
+nonisolated(unsafe) private static var launchCache:
+[LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+nonisolated(unsafe) private static var scaleCache: [UInt32: MLXArray] = [:]
+nonisolated(unsafe) private static var vbaseCache: [Int: MLXArray] = [:]
+// The allocator can alternate segments between layers. Keep the latest
+// immutable four integers per segment base, never a row, table or fence.
+nonisolated(unsafe) private static var windows:
+[Int32: (frontier: Int, width: Int, meta: MLXArray)] = [:]
+private static func windowMeta(frontier: Int, width: Int, bound: Int32) -> MLXArray {
+cacheLock.withLock {
+let last = windows[bound]
+if let last, last.frontier == frontier, last.width == width {
+return last.meta
+}
+let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), bound])
+if last != nil || windows.count < scalarCacheLimit {
+windows[bound] = (frontier, width, meta)
+}
+return meta
+}
+}
+private static func cachedLaunch(
+for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+) -> MLXFast.MLXFastKernel.Launch {
+cacheLock.withLock {
+if let cached = launchCache[key] { return cached }
+let launch = build()
+if launchCache.count < launchCacheLimit {
+launchCache[key] = launch
+}
+return launch
+}
+}
+private static func cachedScale(_ scale: Float) -> MLXArray {
+let key = scale.bitPattern
+return cacheLock.withLock {
+if let cached = scaleCache[key] { return cached }
+let array = MLXArray([scale])
+if scaleCache.count < scalarCacheLimit {
+scaleCache[key] = array
+}
+return array
+}
+}
+private static func cachedVBase(_ valueOffset: Int) -> MLXArray {
+cacheLock.withLock {
+if let cached = vbaseCache[valueOffset] { return cached }
+let array = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+if vbaseCache.count < scalarCacheLimit {
+vbaseCache[valueOffset] = array
+}
+return array
+}
+}
+/// Fused write + direct paged exact-vector SDPA + sigmoid output gate for
+/// a single-segment, unquantized, windowless, `baseOffset == 0` row.
+///
+/// - Parameters:
+///   - queries: `[1, HQ, L, 256]` rotated queries (`bfloat16` or `float16`).
+///   - keys: `[1, KVH, L, 256]` rotated new keys (same dtype).
+///   - values: `[1, KVH, L, 256]` new values (may be non-contiguous, same dtype).
+///   - gate: `[1, L, HQ, 256]` output gate view (may be non-contiguous, same dtype).
+///   - group: Owning segmented native `PagedKVGroup`.
+///   - segment: The single `PagedKVSegment` holding every page in `plan.table`.
+///   - plan: Cached page-table plan for `row` (already covering `0 ..< frontier + L`).
+///   - pages: Host table of that same row after the reservation.
+///   - offsets: The layer's pre-write device position snapshot.
+///   - writeSlots: Physical slot indices `page * 16 + slot` reserved for `frontier ..< frontier + L`.
+///   - frontier: Logical token count BEFORE writing these `L` tokens.
+///   - scale: Attention scale (`headDim^-0.5`).
+/// - Returns: Gated output and, when fused, the advanced position. Nil
+///   (without touching `group.writeFence`) if not eligible.
+static func writeAndAttendGated(
+queries: MLXArray,
+keys: MLXArray,
+values: MLXArray,
+gate: MLXArray,
+group: PagedKVGroup,
+segment: PagedKVSegment,
+plan: PagedSelectedGather.Plan,
+pages: [Int32],
+offsets: MLXArray,
+writeSlots: [Int32],
+frontier: Int,
+scale: Float,
+prework: Qwen4QKPrework? = nil
+) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+guard isEnabled,
+Device.defaultDevice().deviceType == .gpu,
+group.key.quantization == nil,
+!group.key.isAsymmetric,
+group.pageSize == pageSize,
+group.key.headDim == headDim,
+group.key.valueHeadDim == headDim,
+queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
+queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1,
+gate.dim(0) == 1,
+queries.dtype == .bfloat16 || queries.dtype == .float16,
+keys.dtype == queries.dtype, values.dtype == queries.dtype,
+gate.dtype == queries.dtype, group.dtype == queries.dtype
+else { return nil }
+let qH = queries.dim(1)
+let qL = queries.dim(2)
+let kvH = keys.dim(1)
+let totalKeys = frontier + qL
+guard (1 ... 8).contains(qL),
+writeSlots.count == qL,
+queries.dim(3) == headDim, keys.dim(2) == qL, keys.dim(3) == headDim,
+values.dim(1) == kvH, values.dim(2) == qL, values.dim(3) == headDim,
+gate.dim(1) == qL, gate.dim(2) == qH, gate.dim(3) == headDim,
+kvH > 0, qH % kvH == 0,
+frontier >= 0, totalKeys >= qL, totalKeys <= maximumKeys,
+plan.table.size * pageSize >= totalKeys
+else { return nil }
+let bound0 = Int32(segment.pages.lowerBound)
+let segPageCount = Int32(segment.pages.count)
+let verifyPlan = verifyPlanEnabled && (2 ... 4).contains(qL) && qH == 16 && kvH == 2
+&& offsets.dtype == .int32 && offsets.ndim == 1 && offsets.dim(0) == 1
+&& pages.count == plan.table.size
+var packedWriteSlots = [Int32](repeating: 0, count: verifyPlan ? 0 : max(8, qL * 2))
+for t in 0 ..< qL {
+let physical = writeSlots[t]
+let physPage = physical / Int32(pageSize)
+let localPage = physPage - bound0
+let slot = physical % Int32(pageSize)
+guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize)
+else { return nil }
+if verifyPlan {
+// The plan is keyed by this row's tableVersion. Check every
+// address against the slot granted by reserveNativeWriteSlots,
+// including a window crossing discontiguous physical pages.
+let position = frontier + t
+guard pages[position / pageSize] == physPage, position % pageSize == Int(slot)
+else { return nil }
+} else {
+packedWriteSlots[t * 2] = localPage
+packedWriteSlots[t * 2 + 1] = slot
+}
+}
+// The fast launch addresses a page's rows with 32-bit offsets.
+let fast = verifyPlan && fastActive(queries.dtype) && segPageCount <= fastMaximumPages
+let fused = fast ? prework.flatMap {
+preworkActive(queries.dtype) && preworkFits($0, queries: queries, keys: keys) ? $0 : nil
+} : nil
+let meta = verifyPlan
+? windowMeta(frontier: frontier, width: qL, bound: bound0)
+: MLXArray([Int32(totalKeys), Int32(frontier), Int32(qL), bound0, 0, 0, 0, 0])
+let vbase = cachedVBase(segment.valueOffset)
+let positionsOrSlots = verifyPlan ? offsets : MLXArray(packedWriteSlots)
+let scaleArray = cachedScale(scale)
+let launch = launch(
+dtype: queries.dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+rotaryDim: fused?.rotaryDim ?? 0)
+// This only builds a lazy node. Decline before publishing the fence
+// if construction fails. Never retry a write after evaluation starts.
+guard let outputs = try? withError({
+launch(
+fused.map {
+[
+$0.rawQueries, $0.rawKeys, values, gate, segment.storage,
+plan.table, positionsOrSlots, meta, vbase,
+group.writeFence, scaleArray, $0.queryNorm, $0.keyNorm,
+cachedScale($0.eps), cachedScale($0.logBase),
+]
+} ?? [
+queries, keys, values, gate, segment.storage,
+plan.table, positionsOrSlots, meta, vbase,
+group.writeFence, scaleArray,
+])
+}), outputs.count == (verifyPlan ? 3 : 2) else { return nil }
+group.writeFence = outputs[1]
+record(width: qL)
+return (outputs[0], verifyPlan ? outputs[2] : nil)
+}
+/// Paired 8-row (`qL = 8`) fused write + direct paged exact-vector causal SDPA +
+/// sigmoid output gate for two lockstep 4-token verify windows (Window A `t=0..3`
+/// attending `0..frontier+t` and writing `frontier..<frontier+4`; Window B `t=4..7`
+/// attending `0..frontier+t` and writing reserved-ahead `frontier+4..<frontier+8`).
+/// Preserves Window A rollback safety (B's slots are strictly ahead of A's frontier),
+/// cuts QSA SDPA launches & historical KV scans in half, and uses 13.4 KiB TGP (<16 KiB)
+/// with 0 B register spill on `applegpu_g17s`. Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA=0`.
+package static func writeAndAttendGatedPair8(
+queries: MLXArray,
+keys: MLXArray,
+values: MLXArray,
+gate: MLXArray,
+group: PagedKVGroup,
+segment: PagedKVSegment,
+plan: PagedSelectedGather.Plan,
+pages: [Int32],
+offsets: MLXArray,
+writeSlotsA: [Int32],
+writeSlotsB: [Int32],
+frontier: Int,
+scale: Float,
+prework: Qwen4QKPrework? = nil
+) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray, foldedQK: Bool)? {
+guard pair8Active(queries.dtype),
+Device.defaultDevice().deviceType == .gpu,
+group.key.quantization == nil,
+!group.key.isAsymmetric,
+group.pageSize == pageSize,
+group.key.headDim == headDim,
+group.key.valueHeadDim == headDim,
+queries.ndim == 4, keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
+queries.shape == [1, 16, 8, headDim],
+keys.shape == [1, 2, 8, headDim],
+values.shape == [1, 2, 8, headDim],
+gate.shape == [1, 8, 16, headDim],
+queries.dtype == .bfloat16 || queries.dtype == .float16,
+keys.dtype == queries.dtype, values.dtype == queries.dtype,
+gate.dtype == queries.dtype, group.dtype == queries.dtype,
+offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
+writeSlotsA.count == 4, writeSlotsB.count == 4,
+frontier >= 0, frontier + 8 <= maximumKeys,
+plan.table.size * pageSize >= frontier + 8,
+pages.count == plan.table.size
+else { return nil }
+let bound0 = Int32(segment.pages.lowerBound)
+let segPageCount = Int32(segment.pages.count)
+guard segPageCount <= fastMaximumPages else { return nil }
+for t in 0 ..< 8 {
+let physical = t < 4 ? writeSlotsA[t] : writeSlotsB[t - 4]
+let physPage = physical / Int32(pageSize)
+let localPage = physPage - bound0
+let slot = physical % Int32(pageSize)
+let position = frontier + t
+guard localPage > 0, localPage < segPageCount,
+slot >= 0, slot < Int32(pageSize),
+pages[position / pageSize] == physPage,
+position % pageSize == Int(slot)
+else { return nil }
+}
+let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
+let vbase = cachedVBase(segment.valueOffset)
+let scaleArray = cachedScale(scale)
+let folded = prework.flatMap {
+pair8QKActive(queries.dtype) && pair8QKFits($0, dtype: queries.dtype) ? $0 : nil
+}
+guard let outputs = try? withError({ () -> [MLXArray] in
+if let folded {
+return pair8QKLaunch(dtype: queries.dtype)([
+folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
+plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+folded.queryNorm, folded.keyNorm, cachedScale(folded.eps),
+cachedScale(folded.logBase),
+])
+}
+return pair8Launch(dtype: queries.dtype)([
+queries, keys, values, gate, segment.storage,
+plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+])
+}), outputs.count == 5 else { return nil }
+group.writeFence = outputs[1]
+record(width: 8)
+return (outputs[0], outputs[2], outputs[3], outputs[4], folded != nil)
+}
+private static func pair8QKLaunch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
+cachedLaunch(
+for: LaunchKey(
+dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 64)
+) {
+pair8QKKernel.prepare(
+template: [
+("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2), ("ROT", 64),
+],
+grid: (1024 * 8, 4, 1),
+threadGroup: (1024, 1, 1),
+outputShapes: [
+[1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
+],
+outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+}
+}
+static func writeAndAttendGatedWide(
+queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray,
+group: PagedKVGroup, segment: PagedKVSegment, plan: PagedSelectedGather.Plan,
+pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float,
+prework: Qwen4QKPrework? = nil
+) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+let width = queries.ndim == 4 ? queries.dim(2) : 0
+guard wideActive(queries.dtype, width: width),
+Device.defaultDevice().deviceType == .gpu,
+group.key.quantization == nil, !group.key.isAsymmetric,
+group.pageSize == pageSize,
+group.key.headDim == headDim, group.key.valueHeadDim == headDim,
+keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
+queries.shape == [1, 16, width, headDim],
+keys.shape == [1, 2, width, headDim], values.shape == [1, 2, width, headDim],
+gate.shape == [1, width, 16, headDim],
+keys.dtype == queries.dtype, values.dtype == queries.dtype,
+gate.dtype == queries.dtype, group.dtype == queries.dtype,
+offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
+writeSlots.count == width, frontier >= 0, frontier + width <= maximumKeys,
+plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size
+else { return nil }
+let useQK = prework.map { wideQKActive(queries.dtype, width: width) && pair8QKFits($0, dtype: queries.dtype, width: width) } ?? false
+guard prework == nil || useQK else { return nil }
+guard let launch = useQK ? wideQKLaunch(dtype: queries.dtype, width: width) : wideLaunch(dtype: queries.dtype, width: width)
+else { return nil }
+let bound0 = Int32(segment.pages.lowerBound)
+let segPageCount = Int32(segment.pages.count)
+guard segPageCount <= fastMaximumPages else { return nil }
+for t in 0 ..< width {
+let physical = writeSlots[t]
+let physPage = physical / Int32(pageSize)
+let localPage = physPage - bound0
+let slot = physical % Int32(pageSize)
+let pos = frontier + t
+guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize),
+pages[pos / pageSize] == physPage, pos % pageSize == Int(slot)
+else { return nil }
+}
+let meta = windowMeta(frontier: frontier, width: width, bound: bound0)
+let vbase = cachedVBase(segment.valueOffset)
+let inputs: [MLXArray] = useQK
+? [prework!.rawQueries, prework!.rawKeys, values, gate, segment.storage,
+plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
+prework!.queryNorm, prework!.keyNorm, cachedScale(prework!.eps), cachedScale(prework!.logBase)]
+: [queries, keys, values, gate, segment.storage,
+plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale)]
+guard let outputs = try? withError({ launch(inputs) }), outputs.count == 5 else { return nil }
+if useQK && cacheLock.withLock({ wideQKServed.insert(width).inserted }) {
+FileHandle.standardError.write(Data("[qwen4-sdpa-wide-qk] W=\(width) served (first use)\n".utf8))
+}
+group.writeFence = outputs[1]
+record(width: width)
+return (outputs[0], outputs[3])
+}
+private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
+cachedLaunch(
+for: LaunchKey(
+dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 0)
+) {
+pair8VerifyKernel.prepare(
+template: [
+("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2),
+],
+grid: (1024 * 8, 4, 1),
+threadGroup: (1024, 1, 1),
+outputShapes: [
+[1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
+],
+outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+}
+}
+private static func launch(
+dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
+rotaryDim: Int = 0
+) -> MLXFast.MLXFastKernel.Launch {
+cachedLaunch(
+for: LaunchKey(
+dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
+rotaryDim: rotaryDim)
+) {
+let gqa = qH / kvH
+let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+let outputShape = [1, qL, qH * headDim]
+var template: [(String, any KernelTemplateArg)] = [
+("T", dtype),
+("KVH", kvH),
+("HQ", qH),
+("GQA", gqa),
+("HPT", shape.hpt),
+("DO_CAUSAL", qL > 1),
+]
+if fast { template.append(("UNR", shape.unr)) }
+if fast && rotaryDim > 0 { template.append(("ROT", rotaryDim)) }
+let verifying =
+(tailVerified ? tailKernel : nil) ?? (lanesVerified ? lanesKernel : nil) ?? verifyKernel
+let fastKernel = rotaryDim > 0 ? preworkKernel : fastVerifyKernel
+return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
+template: template,
+grid: (1024 * (qH / shape.hpt), qL, 1),
+threadGroup: (1024, 1, 1),
+outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
+outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
+}
+}
     private static let kernelHeader = """
         struct PagedDirectSigmoid {
           template <typename U>
@@ -624,80 +651,75 @@ enum PagedDirectVectorSDPA {
           *((device uint4*)(dst)) = packed;
         }
         """
-
-    /// Whether MLX tracks the page buffer as an output of these launches. It is
-    /// ONE buffer for every attention layer, so tracked, any later launch that
-    /// touches a page waits for the LAST layer written before it, whichever
-    /// layer it needs: a window computed beside the pass in flight then runs
-    /// behind that pass. The real order is the `previous` -> `fence` chain, which
-    /// every reader and writer of the pages consumes (`PagedKVGroup.writeFence`)
-    /// and MLX tracks like any array.
-    static let tracksPages: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGES_TRACKED"] == "1"
-
-    private static func pageKernel(
-        name: String, inputNames: [String], outputNames: [String], source: String, header: String
-    ) -> MLXFast.MLXFastKernel {
-        guard !tracksPages else {
-            return MLXFast.metalKernel(
-                name: name, inputNames: inputNames, outputNames: outputNames, source: source,
-                header: header, ensureRowContiguous: false, mutableInputs: ["segment"])
-        }
-        return MLXFast.metalKernel(
-            name: name + "_chained",
-            inputNames: inputNames.map { $0 == "segment" ? "pages_in" : $0 },
-            outputNames: outputNames,
-            source: "device T* segment = (device T*)(pages_in);\n" + source, header: header,
-            ensureRowContiguous: false)
-    }
-
-    private static let kernel = pageKernel(
-        name: "cbv2_paged_direct_sdpa_vector_gated",
-        inputNames: [
-            "q", "k", "v", "gate", "segment",
-            "table", "write_slots", "meta", "vbase",
-            "previous", "scale",
-        ],
-        outputNames: ["out", "fence"],
-        source: kernelSource,
-        header: kernelHeader)
-
-    private static let verifyKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_vector_gated",
-        inputNames: [
-            "q", "k", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale",
-        ],
-        outputNames: ["out", "fence", "next_offsets"],
-        source: kernelSource,
-        header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
-
-    /// `verifyKernel` with the end of every output tile spread over lanes: lane
-    /// j < 8 divides, gates and writes value j, where lane 0 took all eight in
-    /// turn. The same operations on the same values. Compared with
-    /// `verifyKernel` at load (`preCheckLanes`); a difference or a failed
-    /// launch keeps it. Kill: `DARKBLOOM_QWEN4_SDPA_GATE_LANES=0`.
-    nonisolated(unsafe) private static var lanesVerified = false
-    private static let lanesKernel: MLXFast.MLXFastKernel? = {
-        func replacing(_ text: String, _ old: String, _ new: String) -> String? {
-            text.components(separatedBy: old).count == 2
-                ? text.replacingOccurrences(of: old, with: new) : nil
-        }
-        let quotient = "total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);"
-        guard let first = replacing(kernelSource, "out_vals[j] = " + quotient, "out_vals[j] = acc;"),
-            let both = replacing(first, "out_vals[4 + j] = " + quotient, "out_vals[4 + j] = acc;"),
-            let end = both.range(of: "if (simd_lid == 0) {\n    const int qh"),
-            both.components(separatedBy: "if (simd_lid == 0) {\n    const int qh").count == 2
-        else { return nil }
-        return pageKernel(
-            name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
-            inputNames: [
-                "q", "k", "v", "gate", "segment",
-                "table", "offsets", "meta", "vbase",
-                "previous", "scale",
-            ],
-            outputNames: ["out", "fence", "next_offsets"],
+/// Whether MLX tracks the page buffer as an output of these launches. It is
+/// ONE buffer for every attention layer, so tracked, any later launch that
+/// touches a page waits for the LAST layer written before it, whichever
+/// layer it needs: a window computed beside the pass in flight then runs
+/// behind that pass. The real order is the `previous` -> `fence` chain, which
+/// every reader and writer of the pages consumes (`PagedKVGroup.writeFence`)
+/// and MLX tracks like any array.
+static let tracksPages: Bool =
+ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAGES_TRACKED"] == "1"
+private static func pageKernel(
+name: String, inputNames: [String], outputNames: [String], source: String, header: String
+) -> MLXFast.MLXFastKernel {
+guard !tracksPages else {
+return MLXFast.metalKernel(
+name: name, inputNames: inputNames, outputNames: outputNames, source: source,
+header: header, ensureRowContiguous: false, mutableInputs: ["segment"])
+}
+return MLXFast.metalKernel(
+name: name + "_chained",
+inputNames: inputNames.map { $0 == "segment" ? "pages_in" : $0 },
+outputNames: outputNames,
+source: "device T* segment = (device T*)(pages_in);\n" + source, header: header,
+ensureRowContiguous: false)
+}
+private static let kernel = pageKernel(
+name: "cbv2_paged_direct_sdpa_vector_gated",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "write_slots", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence"],
+source: kernelSource,
+header: kernelHeader)
+private static let verifyKernel = pageKernel(
+name: "cbv2_paged_verify_sdpa_vector_gated",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence", "next_offsets"],
+source: kernelSource,
+header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
+/// `verifyKernel` with the end of every output tile spread over lanes: lane
+/// j < 8 divides, gates and writes value j, where lane 0 took all eight in
+/// turn. The same operations on the same values. Compared with
+/// `verifyKernel` at load (`preCheckLanes`); a difference or a failed
+/// launch keeps it. Kill: `DARKBLOOM_QWEN4_SDPA_GATE_LANES=0`.
+nonisolated(unsafe) private static var lanesVerified = false
+private static let lanesKernel: MLXFast.MLXFastKernel? = {
+func replacing(_ text: String, _ old: String, _ new: String) -> String? {
+text.components(separatedBy: old).count == 2
+? text.replacingOccurrences(of: old, with: new) : nil
+}
+let quotient = "total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);"
+guard let first = replacing(kernelSource, "out_vals[j] = " + quotient, "out_vals[j] = acc;"),
+let both = replacing(first, "out_vals[4 + j] = " + quotient, "out_vals[4 + j] = acc;"),
+let end = both.range(of: "if (simd_lid == 0) {\n    const int qh"),
+both.components(separatedBy: "if (simd_lid == 0) {\n    const int qh").count == 2
+else { return nil }
+return pageKernel(
+name: "cbv2_paged_verify_sdpa_vector_gated_lanes",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence", "next_offsets"],
             source: both[..<end.lowerBound] + """
                 float mine = out_vals[0];
                   _Pragma("clang loop unroll(full)")
@@ -716,30 +738,29 @@ enum PagedDirectVectorSDPA {
                   }
                 }
                 """,
-            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
-    }()
-
-    /// `verifyKernel` with a shorter end. The page index of a SIMD group's next
-    /// key is read one key ahead. The cross-SIMD-group reduction moves up to
-    /// six value chunks through threadgroup memory per barrier (the four-bank
-    /// buffer took one barrier per four; two heads: five barriers, not seven),
-    /// and lane 8h + j finishes value j of head h (division, gate, product),
-    /// so both heads' tails run at once. Every value's operations and order
-    /// are unchanged. Bench (us a launch, 580 / 790 keys): 2 rows 14.18 ->
-    /// 13.90 / 17.41 -> 17.13; 3 rows 18.34 -> 17.50 / 21.67 -> 20.75; 4 rows
-    /// 18.35 -> 17.58 / 21.77 -> 20.86, all bits equal. Compared with
-    /// `verifyKernel` at load (`preCheckTail`); a difference or a failed launch
-    /// keeps the lanes or stock kernel. Kill: `DARKBLOOM_QWEN4_SDPA_TAIL=0`.
-    nonisolated(unsafe) private static var tailVerified = false
-    private static let tailKernel: MLXFast.MLXFastKernel? = {
-        func replacing(_ text: String, _ old: String, _ new: String) -> String? {
-            text.components(separatedBy: old).count == 2
-                ? text.replacingOccurrences(of: old, with: new) : nil
-        }
-        let marker = "// Cross-simdgroup"
-        guard
-            let declared = replacing(
-                kernelSource,
+header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
+}()
+/// `verifyKernel` with a shorter end. The page index of a SIMD group's next
+/// key is read one key ahead. The cross-SIMD-group reduction moves up to
+/// six value chunks through threadgroup memory per barrier (the four-bank
+/// buffer took one barrier per four; two heads: five barriers, not seven),
+/// and lane 8h + j finishes value j of head h (division, gate, product),
+/// so both heads' tails run at once. Every value's operations and order
+/// are unchanged. Bench (us a launch, 580 / 790 keys): 2 rows 14.18 ->
+/// 13.90 / 17.41 -> 17.13; 3 rows 18.34 -> 17.50 / 21.67 -> 20.75; 4 rows
+/// 18.35 -> 17.58 / 21.77 -> 20.86, all bits equal. Compared with
+/// `verifyKernel` at load (`preCheckTail`); a difference or a failed launch
+/// keeps the lanes or stock kernel. Kill: `DARKBLOOM_QWEN4_SDPA_TAIL=0`.
+nonisolated(unsafe) private static var tailVerified = false
+private static let tailKernel: MLXFast.MLXFastKernel? = {
+func replacing(_ text: String, _ old: String, _ new: String) -> String? {
+text.components(separatedBy: old).count == 2
+? text.replacingOccurrences(of: old, with: new) : nil
+}
+let marker = "// Cross-simdgroup"
+guard
+let declared = replacing(
+kernelSource,
                 """
                 threadgroup float outputs[4][BN * BD];
                 threadgroup float max_scores[BN];
@@ -750,8 +771,8 @@ enum PagedDirectVectorSDPA {
                 threadgroup float xch[CAP * BN * BD];
                 threadgroup float xms[2 * HPT * BN];
                 """),
-            let paged = replacing(
-                declared,
+let paged = replacing(
+declared,
                 """
                 int i = int(simd_gid);
                 for (; i < hist_limit; i += BN) {
@@ -764,16 +785,16 @@ enum PagedDirectVectorSDPA {
                   const int page = page_next;
                   if (i + BN < hist_limit) page_next = table[(i + BN) >> 4];
                 """),
-            let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
-        else { return nil }
-        return pageKernel(
-            name: "cbv2_paged_verify_sdpa_vector_gated_tail",
-            inputNames: [
-                "q", "k", "v", "gate", "segment",
-                "table", "offsets", "meta", "vbase",
-                "previous", "scale",
-            ],
-            outputNames: ["out", "fence", "next_offsets"],
+let end = paged.range(of: marker), paged.components(separatedBy: marker).count == 2
+else { return nil }
+return pageKernel(
+name: "cbv2_paged_verify_sdpa_vector_gated_tail",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence", "next_offsets"],
             source: paged[..<end.lowerBound] + """
                 // Cross-simdgroup reduction: every head's eight value chunks go through
                 // threadgroup memory CAP chunks at a time (sdpa_vector's order per value).
@@ -850,70 +871,66 @@ enum PagedDirectVectorSDPA {
                 }
 
                 """,
-            header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
-    }()
-
-    /// The tail kernel against `verifyKernel` (`preCheckLanes`' windows).
-    static func preCheckTail() throws -> Int? {
-        tailVerified = false
-        guard let tail = tailKernel else { return nil }
-        let differing = try differingFromVerify(tail)
-        tailVerified = differing == 0
-        return differing
-    }
-
-    /// Both kernels on random windows of two to four tokens at two history
-    /// lengths, every output word. Returns the differing values; nil: not run.
-    static func preCheckLanes() throws -> Int? {
-        lanesVerified = false
-        guard let lanes = lanesKernel else { return nil }
-        let differing = try differingFromVerify(lanes)
-        lanesVerified = differing == 0
-        return differing
-    }
-
-    /// `candidate` against `verifyKernel`: differing output values.
-    private static func differingFromVerify(_ lanes: MLXFast.MLXFastKernel) throws -> Int {
-        let (heads, kvHeads, pages) = (16, 2, 48)
-        let half = pages * kvHeads * pageSize * headDim
-        func random(_ shape: [Int], _ seed: Int, _ scale: Float) -> MLXArray {
-            (MLXRandom.normal(shape, key: MLXRandom.key(UInt64(seed))) * scale).asType(.bfloat16)
-        }
-        var differing = 0
-        for width in 2 ... 4 {
-            for frontier in [509, 630] {
-                let seed = 8_000 + width * 100 + frontier
-                let queries = random([1, heads, width, headDim], seed, 1)
-                let keys = random([1, kvHeads, width, headDim], seed + 1, 1)
-                let values = random([1, kvHeads, width, headDim], seed + 2, 1)
-                let gate = random([1, width, heads, headDim], seed + 3, 3)
-                let table = MLXArray((0 ..< 41).map { Int32(1 + ($0 * 7) % 41) })
-                let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), 0])
-                let perTile = width >= 3 ? 2 : 1
-                let shape = [1, width, heads * headDim]
-                func run(_ kernel: MLXFast.MLXFastKernel) -> MLXArray {
-                    let storage = random([2 * half], seed + 4, 1)
-                    return kernel(
-                        [
-                            queries, keys, values, gate, storage, table, MLXArray([Int32(frontier)]),
-                            meta, cachedVBase(half), MLXArray([Int32(0)]), cachedScale(0.0625),
-                        ],
-                        template: [
-                            ("T", DType.bfloat16), ("KVH", kvHeads), ("HQ", heads),
-                            ("GQA", heads / kvHeads), ("HPT", perTile), ("DO_CAUSAL", true),
-                        ],
-                        grid: (1024 * heads / perTile, width, 1), threadGroup: (1024, 1, 1),
-                        outputShapes: [shape, [1], [1]], outputDTypes: [.bfloat16, .int32, .int32])[0]
-                }
-                let (stock, spread) = (run(verifyKernel), run(lanes))
-                eval(stock, spread)
-                differing += notEqual(stock.view(dtype: .uint16), spread.view(dtype: .uint16))
-                    .asType(.int32).sum().item(Int.self)
-            }
-        }
-        return differing
-    }
-
+header: kernelHeader + "\n#define CBV2_PAGED_VERIFY_PLAN 1\n")
+}()
+/// The tail kernel against `verifyKernel` (`preCheckLanes`' windows).
+static func preCheckTail() throws -> Int? {
+tailVerified = false
+guard let tail = tailKernel else { return nil }
+let differing = try differingFromVerify(tail)
+tailVerified = differing == 0
+return differing
+}
+/// Both kernels on random windows of two to four tokens at two history
+/// lengths, every output word. Returns the differing values; nil: not run.
+static func preCheckLanes() throws -> Int? {
+lanesVerified = false
+guard let lanes = lanesKernel else { return nil }
+let differing = try differingFromVerify(lanes)
+lanesVerified = differing == 0
+return differing
+}
+/// `candidate` against `verifyKernel`: differing output values.
+private static func differingFromVerify(_ lanes: MLXFast.MLXFastKernel) throws -> Int {
+let (heads, kvHeads, pages) = (16, 2, 48)
+let half = pages * kvHeads * pageSize * headDim
+func random(_ shape: [Int], _ seed: Int, _ scale: Float) -> MLXArray {
+(MLXRandom.normal(shape, key: MLXRandom.key(UInt64(seed))) * scale).asType(.bfloat16)
+}
+var differing = 0
+for width in 2 ... 4 {
+for frontier in [509, 630] {
+let seed = 8_000 + width * 100 + frontier
+let queries = random([1, heads, width, headDim], seed, 1)
+let keys = random([1, kvHeads, width, headDim], seed + 1, 1)
+let values = random([1, kvHeads, width, headDim], seed + 2, 1)
+let gate = random([1, width, heads, headDim], seed + 3, 3)
+let table = MLXArray((0 ..< 41).map { Int32(1 + ($0 * 7) % 41) })
+let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), 0])
+let perTile = width >= 3 ? 2 : 1
+let shape = [1, width, heads * headDim]
+func run(_ kernel: MLXFast.MLXFastKernel) -> MLXArray {
+let storage = random([2 * half], seed + 4, 1)
+return kernel(
+[
+queries, keys, values, gate, storage, table, MLXArray([Int32(frontier)]),
+meta, cachedVBase(half), MLXArray([Int32(0)]), cachedScale(0.0625),
+],
+template: [
+("T", DType.bfloat16), ("KVH", kvHeads), ("HQ", heads),
+("GQA", heads / kvHeads), ("HPT", perTile), ("DO_CAUSAL", true),
+],
+grid: (1024 * heads / perTile, width, 1), threadGroup: (1024, 1, 1),
+outputShapes: [shape, [1], [1]], outputDTypes: [.bfloat16, .int32, .int32])[0]
+}
+let (stock, spread) = (run(verifyKernel), run(lanes))
+eval(stock, spread)
+differing += notEqual(stock.view(dtype: .uint16), spread.view(dtype: .uint16))
+.asType(.int32).sum().item(Int.self)
+}
+}
+return differing
+}
     private static let fastHeader = kernelHeader + """
 
         template <typename T>
@@ -944,110 +961,146 @@ enum PagedDirectVectorSDPA {
           for (int j = 0; j < 8; ++j) acc[j] = acc[j] * fac + es * vv[j];
         }
         """
-
-    private static let fastVerifyKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_vector_gated_fast",
-        inputNames: [
-            "q", "k", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale",
-        ],
-        outputNames: ["out", "fence", "next_offsets"],
-        source: fastKernelSource,
-        header: fastHeader)
-
-    private static let preworkKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_vector_gated_qk",
-        inputNames: [
-            "xq", "xk", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale", "wq", "wk", "eps", "log_base",
-        ],
-        outputNames: ["out", "fence", "next_offsets"],
-        source: fastKernelSource,
-        header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
-
-    private static let pair8VerifyKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_pair8_pipe",
-        inputNames: [
-            "q", "k", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale",
-        ],
-        outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
-        source: pair8PipeKernelSource,
-        header: fastHeader)
-
-    static let wideWidths: [Int] = [32]
-    static let wideEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    private struct WideKey: Hashable { let dtype: DType; let width: Int }
-    nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
-    static func wideActive(_ dtype: DType, width: Int) -> Bool {
-        isEnabled && wideEnabled && wideKernels[width] != nil
-            && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
-    }
-
-    static func wideSource(width: Int) -> String? {
-        guard wideWidths.contains(width) else { return nil }
-        var source = pair8PipeKernelSource
-        let half = width / 2
-        let edits: [(String, String, Int)] = [
-            (
-                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;",
-                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / \(width), wt = row_t % \(width);",
-                1
-            ),
-            ("KVH * 8 * 32", "KVH * \(width) * 32", 1),
-            ("next_offsets_a[0] = off0 + 4;", "next_offsets_a[0] = off0 + \(half);", 1),
-            ("next_offsets_b[0] = off0 + 8;", "next_offsets_b[0] = off0 + \(width);", 1),
-            (
-                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;",
-                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + \(half + 1);",
-                1
-            ),
-            ("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 3),
-        ]
-        for (from, to, count) in edits {
-            guard source.components(separatedBy: from).count == count + 1 else { return nil }
-            source = source.replacingOccurrences(of: from, with: to)
-        }
-        return source
-    }
-
-    private static let wideInputNames = [
-        "q", "k", "v", "gate", "segment", "table", "offsets", "meta", "vbase", "previous", "scale",
-    ]
-    private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
-        var kernels: [Int: MLXFast.MLXFastKernel] = [:]
-        for width in wideWidths {
-            guard let source = wideSource(width: width) else { continue }
-            kernels[width] = pageKernel(
-                name: "cbv2_paged_verify_sdpa_wide\(width)", inputNames: wideInputNames,
-                outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
-                source: source, header: fastHeader)
-        }
-        return kernels
-    }()
-
-    private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
-        guard let kernel = wideKernels[width] else { return nil }
-        return cachedLaunch(
-            for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
-                rotaryDim: 0, variant: 2)
-        ) {
-            kernel.prepare(
-                template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
-                grid: (1024 * 8, width / 2, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
-                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
-        }
-    }
-
+private static let fastVerifyKernel = pageKernel(
+name: "cbv2_paged_verify_sdpa_vector_gated_fast",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence", "next_offsets"],
+source: fastKernelSource,
+header: fastHeader)
+private static let preworkKernel = pageKernel(
+name: "cbv2_paged_verify_sdpa_vector_gated_qk",
+inputNames: [
+"xq", "xk", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale", "wq", "wk", "eps", "log_base",
+],
+outputNames: ["out", "fence", "next_offsets"],
+source: fastKernelSource,
+header: fastHeader + "\n#define CBV2_QK_PREWORK 1\n")
+private static let pair8VerifyKernel = pageKernel(
+name: "cbv2_paged_verify_sdpa_pair8_pipe",
+inputNames: [
+"q", "k", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale",
+],
+outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+source: pair8PipeKernelSource,
+header: fastHeader)
+static let wideWidths: [Int] = [32, 64]
+static let wideEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+private struct WideKey: Hashable { let dtype: DType; let width: Int }
+nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
+static func wideActive(_ dtype: DType, width: Int) -> Bool {
+isEnabled && wideEnabled && wideKernels[width] != nil
+&& cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
+}
+static func wideSource(width: Int) -> String? {
+guard wideWidths.contains(width) else { return nil }
+var source = pair8PipeKernelSource
+let half = width / 2
+let stepEnd = "      paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);\n}"
+var edits: [(String, String, Int)] = [
+(
+"const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;",
+"const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / \(width), wt = row_t % \(width);",
+1
+),
+("KVH * 8 * 32", "KVH * \(width) * 32", 1),
+("next_offsets_a[0] = off0 + 4;", "next_offsets_a[0] = off0 + \(half);", 1),
+("next_offsets_b[0] = off0 + 8;", "next_offsets_b[0] = off0 + \(width);", 1),
+(
+"const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;",
+"const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + \(half + 1);",
+1
+),
+("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 3),
+]
+if width == 64 {
+edits.append(("if (i < limit_b) {", "#pragma clang loop unroll(disable)\nfor (int _p2 = 0; _p2 < 2; ++_p2) {\n  if (i < limit_b) {", 1))
+edits.append((stepEnd, stepEnd + "\n  i += BN;\n}", 1))
+}
+for (from, to, count) in edits {
+guard source.components(separatedBy: from).count == count + 1 else { return nil }
+source = source.replacingOccurrences(of: from, with: to)
+}
+return source
+}
+private static let wideInputNames = [
+"q", "k", "v", "gate", "segment", "table", "offsets", "meta", "vbase", "previous", "scale",
+]
+private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
+var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+for width in wideWidths {
+guard let source = wideSource(width: width) else { continue }
+kernels[width] = pageKernel(
+name: "cbv2_paged_verify_sdpa_wide\(width)", inputNames: wideInputNames,
+outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+source: source, header: fastHeader)
+}
+return kernels
+}()
+private static let wideQKKernels: [Int: MLXFast.MLXFastKernel] = {
+var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+for width in wideWidths {
+let source = wideQKKernelSource(width: width)
+guard !source.isEmpty else { continue }
+kernels[width] = pageKernel(
+name: "cbv2_paged_verify_sdpa_wide\(width)_qk",
+inputNames: ["xq", "xk", "v", "gate", "segment", "table", "offsets", "meta", "vbase",
+"previous", "scale", "wq", "wk", "eps", "log_base"],
+outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+source: source,
+header: fastHeader + "\n" + wideQKHeader + "\n")
+}
+return kernels
+}()
+private static func wideQKLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
+guard let kernel = wideQKKernels[width] else { return nil }
+return cachedLaunch(
+for: LaunchKey(
+dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+rotaryDim: 64, variant: 3)
+) {
+kernel.prepare(
+template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
+grid: (1024 * 8, width / 2, 1), threadGroup: (1024, 1, 1),
+outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
+outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+}
+}
+private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
+guard let kernel = wideKernels[width] else { return nil }
+return cachedLaunch(
+for: LaunchKey(
+dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+rotaryDim: 0, variant: 2)
+) {
+kernel.prepare(
+template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
+grid: (1024 * 8, width / 2, 1), threadGroup: (1024, 1, 1),
+outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
+outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+}
+}
+private static let pair8QKKernel = pageKernel(
+name: "cbv2_paged_verify_sdpa_pair8_qk_tg",
+inputNames: [
+"xq", "xk", "v", "gate", "segment",
+"table", "offsets", "meta", "vbase",
+"previous", "scale", "wq", "wk", "eps", "log_base",
+],
+outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+source: pair8QKKernelSource,
+header: fastHeader)
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
         threadgroup float outputs[RB][BN * BDP];
@@ -1205,12 +1258,11 @@ enum PagedDirectVectorSDPA {
           }
         }
         """
-
-    /// Software-pipelined depth-1 KV prefetch (+8 regs, 0 spill) + 128-bit unit-stride
-    /// `q` loads + hoisted `g_pre[4]` gate loads + XOR-swizzled 4-bank `16.00 KiB` TGP
-    /// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
-    /// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
-    /// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
+/// Software-pipelined depth-1 KV prefetch (+8 regs, 0 spill) + 128-bit unit-stride
+/// `q` loads + hoisted `g_pre[4]` gate loads + XOR-swizzled 4-bank `16.00 KiB` TGP
+/// (`outputs[4][32 * 32]`, aliasing `max_scores`/`sum_exp_scores` in `outputs[0]`
+/// to cut `24 -> 17` 1024-thread barriers with 0 bank conflicts and 0 ULP diff).
+/// Kill: `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE=0`.
     private static let pair8PipeKernelSource = """
         constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
         threadgroup float outputs[4][BN * BD];
@@ -1406,7 +1458,6 @@ enum PagedDirectVectorSDPA {
           }
         }
         """
-
     private static let fastKernelSource = """
             constexpr int BN = 32;
             constexpr int BD = 32;
@@ -1849,7 +1900,6 @@ enum PagedDirectVectorSDPA {
               }
             }
             """
-
     private static let kernelSource = """
             constexpr int BN = 32;
             constexpr int BD = 32;
@@ -2087,499 +2137,631 @@ enum PagedDirectVectorSDPA {
               }
             }
             """
-
-    /// One verify window of the self-check: `fastVerifyKernel` against
-    /// `verifyKernel` on the same inputs (separate segment copies), bit for
-    /// bit: output, fence, next offsets and the written segment.
-    private static func checkFast(
-        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float
-    ) -> Bool {
-        let kvH = 2
-        let qH = 16
-        let frontier = n - qL
-        let rowPages = (n + pageSize - 1) / pageSize
-        let segmentPages = rowPages + 3
-        let bound0 = 5
-        let pageElements = kvH * pageSize * headDim
-        let valueOffset = segmentPages * pageElements
-        // Local page 0 stays unused; the row's pages are a permutation of the rest.
-        let order = MLXRandom.randInt(
-            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
-        ).asArray(Int32.self)
-        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
-        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
-        func segment() -> MLXArray {
-            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
-        }
-        let segmentA = segment()
-        let segmentB = segment()
-        let queries =
-            (MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
-            .asType(dtype)
-        let keys = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 3))
-            .asType(dtype)
-        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
-            .asType(dtype)
-        // The model's gate is a strided view; this one is too.
-        let gate =
-            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let offsets = MLXArray([Int32(frontier)])
-        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
-        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-        let previous = MLXArray([Int32(3)])
-        let scale = MLXArray([Float(1.0 / 16.0)])
-        eval(segmentA, segmentB, table, queries, keys, values, gate)
-        func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
-            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
-                queries, keys, values, gate, storage, table, offsets, meta, vbase,
-                previous, scale,
-            ])
-        }
-        let reference = run(false, segmentA)
-        let candidate = run(true, segmentB)
-        guard reference.count == 3, candidate.count == 3 else { return false }
-        eval(reference + candidate)
-        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
-        return bits(reference[0]) == bits(candidate[0])
-            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
-            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
-            && bits(segmentA) == bits(segmentB)
-    }
-
-    /// One window of the fused q/k self-check: `prepare` (the q/k norm and
-    /// rope launch) + `verifyKernel` against the fused launch on the raw
-    /// projections (separate segment copies), bit for bit.
-    private static func checkPrework(
-        dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
-        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool {
-        let kvH = 2
-        let qH = 16
-        let frontier = n - qL
-        let rowPages = (n + pageSize - 1) / pageSize
-        let segmentPages = rowPages + 3
-        let bound0 = 5
-        let valueOffset = segmentPages * kvH * pageSize * headDim
-        let order = MLXRandom.randInt(
-            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
-        ).asArray(Int32.self)
-        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
-        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
-        func segment() -> MLXArray {
-            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
-        }
-        let segmentA = segment()
-        let segmentB = segment()
-        // The model's q projection is the first half of each head's row.
-        let rawQueries =
-            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let rawKeys =
-            (MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
-            .asType(dtype)
-        let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
-            .asType(dtype)
-        let gate =
-            (MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let offsets = MLXArray([Int32(frontier)])
-        let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
-        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-        let previous = MLXArray([Int32(3)])
-        let scale = MLXArray([Float(1.0 / 16.0)])
-        eval(segmentA, segmentB, table, rawQueries, rawKeys, values, gate)
-        guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
-        let reference = launch(
-            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: false)([
-                prepared.queries, prepared.keys, values, gate, segmentA, table, offsets, meta,
-                vbase, previous, scale,
-            ])
-        let candidate = launch(
-            dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
-            rotaryDim: rotaryDim)([
-                rawQueries, rawKeys, values, gate, segmentB, table, offsets, meta, vbase,
-                previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
-            ])
-        guard reference.count == 3, candidate.count == 3 else { return false }
-        eval(reference + candidate)
-        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
-        return bits(reference[0]) == bits(candidate[0])
-            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
-            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
-            && bits(segmentA) == bits(segmentB)
-    }
-
-    /// Load-time self-check of the fused q/k launch (after `preCheckFast`
-    /// passed for `dtype`): the widths and row lengths of `preCheckFast`, two
-    /// magnitudes, the model's own norm weights. Returns whether it matched;
-    /// a mismatch keeps the separate q/k launch.
-    static func preCheckPrework(
-        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
-        rotaryDim: Int,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool? {
-        guard preworkEnabled, fastActive(dtype), rotaryDim == 64,
-            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
-            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
-        else { return nil }
-        let cases: [(width: Int, keys: Int)] = [
-            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
-            (3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
-        ]
-        var same = true
-        for (index, c) in cases.enumerated() where same {
-            for (seed, magnitude) in [(UInt64(71), Float(1)), (UInt64(73), Float(6))] where same {
-                same = checkPrework(
-                    dtype: dtype, width: c.width, keys: c.keys,
-                    seed: seed + UInt64(16 * index), magnitude: magnitude,
-                    queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
-                    rotaryDim: rotaryDim, prepare: prepare)
-            }
-        }
-        cacheLock.withLock { preworkVerdicts[dtype] = same }
-        return same
-    }
-
-    /// One paired-8 self-check case: ONE `pair8VerifyKernel` launch against TWO
-    /// sequential 4-row `verifyKernel` launches on identical inputs (separate
-    /// segment copies), verifying 0-ULP bit equality across all 8 output rows,
-    /// both next offsets, and the entire written KV segment buffer.
-    private static func checkPair8(
-        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
-    ) -> Bool {
-        let kvH = 2
-        let qH = 16
-        let totalKeys = frontier + 8
-        let rowPages = (totalKeys + pageSize - 1) / pageSize
-        let segmentPages = rowPages + 3
-        let bound0 = 5
-        let valueOffset = segmentPages * kvH * pageSize * headDim
-        let order = MLXRandom.randInt(
-            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
-        ).asArray(Int32.self)
-        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
-        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
-        func makeSegment() -> MLXArray {
-            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
-        }
-        let segmentRef = makeSegment()
-        let segmentCand = makeSegment()
-        let queries =
-            (MLXRandom.normal([1, qH, 8, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
-            .asType(dtype)
-        let keys = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
-        let values = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
-        let gate =
-            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let offsetsA = MLXArray([Int32(frontier)])
-        let metaA = MLXArray([Int32(frontier + 4), Int32(frontier), Int32(4), Int32(bound0)])
-        let metaB = MLXArray([Int32(frontier + 8), Int32(frontier + 4), Int32(4), Int32(bound0)])
-        let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
-        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-        let prev = MLXArray([Int32(3)])
-        let scale = MLXArray([Float(1.0 / 16.0)])
-        eval(segmentRef, segmentCand, table, queries, keys, values, gate)
-
-        let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
-        let refA = refLaunch([
-            queries[0..., 0..., 0 ..< 4, 0...], keys[0..., 0..., 0 ..< 4, 0...],
-            values[0..., 0..., 0 ..< 4, 0...], gate[0..., 0 ..< 4, 0..., 0...],
-            segmentRef, table, offsetsA, metaA, vbase, prev, scale,
-        ])
-        guard refA.count == 3 else { return false }
-        let refB = refLaunch([
-            queries[0..., 0..., 4 ..< 8, 0...], keys[0..., 0..., 4 ..< 8, 0...],
-            values[0..., 0..., 4 ..< 8, 0...], gate[0..., 4 ..< 8, 0..., 0...],
-            segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
-        ])
-        guard refB.count == 3 else { return false }
-        let cand = pair8Launch(dtype: dtype)([
-            queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
-        ])
-        guard cand.count == 5 else { return false }
-        let refOut = concatenated([refA[0], refB[0]], axis: 1)
-        let refFloat = refOut.asType(.float32)
-        eval(refOut, refFloat, refA[1], refA[2], refB[1], refB[2], cand[0], cand[1], cand[2], cand[3], cand[4])
-        let refVals = refFloat.asArray(Float.self)
-        let gotSums = cand[4].asArray(Float.self)
-        guard refVals.count == gotSums.count * 8 else { return false }
-        for idx in 0 ..< gotSums.count {
-            var s: Float = 0.0
-            let base = idx * 8
-            for j in 0 ..< 8 { s += refVals[base + j] }
-            if s.bitPattern != gotSums[idx].bitPattern { return false }
-        }
-        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
-        return bits(refOut) == bits(cand[0])
-            && refA[2].asArray(Int32.self) == cand[2].asArray(Int32.self)
-            && refB[2].asArray(Int32.self) == cand[3].asArray(Int32.self)
-            && bits(segmentRef) == bits(segmentCand)
-    }
-
-    /// Load-time 0-ULP bit self-check of the paired 8-row QSA SDPA launch against
-    /// two sequential 4-row `verifyKernel` launches. Independent of `fastVerdicts`.
-    static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
-        guard isEnabled, pair8Enabled, Device.defaultDevice().deviceType == .gpu else { return (0, 0) }
-        let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
-        var checked = 0
-        var failed = 0
-        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
-            var same = true
-            for (index, frontier) in frontiers.enumerated() where same {
-                for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
-                    same = checkPair8(
-                        dtype: dtype, frontier: frontier,
-                        seed: seed + UInt64(16 * index), magnitude: magnitude)
-                }
-            }
-            cacheLock.withLock { pair8Verdicts[dtype] = same }
-            FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-pair8] \(dtype) (pipe=true): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
-                    .utf8))
-            checked += 1
-            if !same { failed += 1 }
-        }
-        return (checked, failed)
-    }
-
-    /// Load-time self-check of the fast verify launch at every width it
-    /// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
-    /// that cross a page, the longest row, two input magnitudes. Returns
-    /// (dtypes checked, failed); a failed dtype keeps `verifyKernel`.
-    static func preCheckFast(dtypes: [DType]) -> (checked: Int, failed: Int) {
-        guard isEnabled, fastEnabled, Device.defaultDevice().deviceType == .gpu else { return (0, 0) }
-        let cases: [(width: Int, keys: Int)] = [
-            (4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
-            (3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
-        ]
-        var checked = 0
-        var failed = 0
-        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
-            var same = true
-            for (index, c) in cases.enumerated() where same {
-                for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same {
-                    same = checkFast(
-                        dtype: dtype, width: c.width, keys: c.keys,
-                        seed: seed + UInt64(16 * index), magnitude: magnitude)
-                }
-            }
-            cacheLock.withLock { fastVerdicts[dtype] = same }
-            checked += 1
-            if !same { failed += 1 }
-        }
-        if pair8Enabled { _ = preCheckPair8(dtypes: dtypes) }
-        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
-            preCheckWide(dtype: dtype)
-        }
-        return (checked, failed)
-    }
-
-    private static func checkWide(
-        dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float
-    ) -> Bool {
-        let kvH = 2, qH = 16
-        let rowPages = (frontier + width + pageSize - 1) / pageSize
-        let segmentPages = rowPages + 3
-        let bound0 = 5
-        let valueOffset = segmentPages * kvH * pageSize * headDim
-        let order = MLXRandom.randInt(
-            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
-        ).asArray(Int32.self)
-        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
-        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
-        func makeSeg() -> MLXArray {
-            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
-        }
-        let segRef = makeSeg(), segCand = makeSeg()
-        let q = (MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(seed + 2)) * magnitude).asType(dtype)
-        let k = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
-        let v = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
-        let gate = (MLXRandom.normal([1, width, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-        let prev = MLXArray([Int32(3)])
-        let scale = MLXArray([Float(1.0 / 16.0)])
-        return (try? withError { error -> Bool in
-            try checkedEval(segRef, segCand, table, q, k, v, gate)
-            guard let wide = wideLaunch(dtype: dtype, width: width) else { return false }
-            let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
-            var refOuts: [MLXArray] = []
-            var fence = prev, offsets = MLXArray([Int32(frontier)])
-            for w in 0 ..< width / 4 {
-                let rows = (4 * w) ..< (4 * w + 4), start = frontier + 4 * w
-                let meta = MLXArray([Int32(start + 4), Int32(start), Int32(4), Int32(bound0)])
-                let ref = refLaunch([
-                    q[0..., 0..., rows, 0...], k[0..., 0..., rows, 0...],
-                    v[0..., 0..., rows, 0...], gate[0..., rows, 0..., 0...],
-                    segRef, table, offsets, meta, vbase, fence, scale,
-                ])
-                guard ref.count == 3 else { return false }
-                refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
-            }
-            let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
-            let cand = wide([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
-            guard cand.count == 5 else { return false }
-            let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
-            try error.check()
-            try checkedEval([refOut, refFloat, offsets] + cand)
-            let vals = refFloat.asArray(Float.self), sums = cand[4].asArray(Float.self)
-            guard vals.count == sums.count * 8 else { return false }
-            for idx in 0 ..< sums.count {
-                var tot: Float = 0
-                for j in 0 ..< 8 { tot += vals[idx * 8 + j] }
-                if tot.bitPattern != sums[idx].bitPattern { return false }
-            }
-            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
-            return bits(refOut) == bits(cand[0])
-                && offsets.asArray(Int32.self) == cand[3].asArray(Int32.self)
-                && bits(segRef) == bits(segCand)
-        }) ?? false
-    }
-
-    private static func preCheckWide(dtype: DType) {
-        guard wideEnabled else { return }
-        for width in wideWidths {
-            guard wideKernels[width] != nil else {
-                FileHandle.standardError.write(Data("[qwen4-sdpa-wide] W=\(width): anchors missing\n".utf8))
-                continue
-            }
-            let frontiers = [1, 13, 31, 33, 509, 512, 600, 640, maximumKeys - width]
-            var same = true
-            for (i, f) in frontiers.enumerated() where same {
-                for (m, mag) in [Float(0.05), 1, 6].enumerated() where same {
-                    same = checkWide(dtype: dtype, width: width, frontier: f,
-                                     seed: 701 + UInt64(64 * width + 8 * i + m), magnitude: mag)
-                }
-            }
-            cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = same }
-            FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH, off")\n".utf8))
-        }
-    }
-
-    static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
-        guard let wide = wideLaunch(dtype: .bfloat16, width: width) else { return nil }
-        let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
-        let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
-        let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
-        let qs = (0 ..< segs).map { MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(UInt64(0x5344_0000 + $0))).asType(.bfloat16) }
-        let ks = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_1000 + $0))).asType(.bfloat16) }
-        let vs = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_2000 + $0))).asType(.bfloat16) }
-        let gs = (0 ..< segs).map { MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(UInt64(0x5344_3000 + $0))).asType(.bfloat16) }
-        let ss = (0 ..< segs).map { MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(0x5344_4000 + $0))).asType(.bfloat16) }
-        let vb = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0]), prev = MLXArray([Int32(3)]), sc = MLXArray([Float(1.0 / 16.0)])
-        let wM = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(b0)]), wO = MLXArray([Int32(frontier)])
-        let pM = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0 + 8), Int32(frontier + 8 * $0), Int32(8), Int32(b0)]) }
-        let pO = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0)]) }
-        let pS = (0 ..< segs).map { i in (0 ..< width / 8).map { c -> [MLXArray] in
-            let r = (8 * c) ..< (8 * c + 8)
-            return [contiguous(qs[i][0..., 0..., r, 0...]), contiguous(ks[i][0..., 0..., r, 0...]),
-                    contiguous(vs[i][0..., 0..., r, 0...]), contiguous(gs[i][0..., r, 0..., 0...])]
-        }}
-        eval(qs + ks + vs + gs + ss + pS.flatMap { $0.flatMap { $0 } } + [tab, vb, prev, sc, wM, wO] + pM + pO)
-        func run(_ isW: Bool) -> Double {
-            var outs = [MLXArray]()
-            let t0 = DispatchTime.now().uptimeNanoseconds
-            for i in 0 ..< segs {
-                if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
-                else {
-                    var f = prev
-                    for c in 0 ..< width / 8 {
-                        let o = p8(pS[i][c] + [ss[i], tab, pO[c], pM[c], vb, f, sc])
-                        if o.count > 1 { f = o[1] }; outs.append(o[0])
-                    }
-                }
-            }
-            eval(outs)
-            return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
-        }
-        _ = run(true); _ = run(false)
-        var wt = 0.0, pt = 0.0
-        for it in 0 ..< 2 { if it % 2 == 0 { wt += run(true); pt += run(false) } else { pt += run(false); wt += run(true) } }
-        return (wt * 0.5, pt * 0.5)
-    }
-
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)
-    static func record(width: Int) {
-        lock.withLock { if width == 1 { counts.decode += 1 } else { counts.verify += 1 } }
-    }
-    static func snapshot() -> (decode: Int, verify: Int) { lock.withLock { counts } }
+/// One verify window of the self-check: `fastVerifyKernel` against
+/// `verifyKernel` on the same inputs (separate segment copies), bit for
+/// bit: output, fence, next offsets and the written segment.
+private static func checkFast(
+dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float
+) -> Bool {
+let kvH = 2
+let qH = 16
+let frontier = n - qL
+let rowPages = (n + pageSize - 1) / pageSize
+let segmentPages = rowPages + 3
+let bound0 = 5
+let pageElements = kvH * pageSize * headDim
+let valueOffset = segmentPages * pageElements
+// Local page 0 stays unused; the row's pages are a permutation of the rest.
+let order = MLXRandom.randInt(
+Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+).asArray(Int32.self)
+let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+func segment() -> MLXArray {
+MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
 }
-
+let segmentA = segment()
+let segmentB = segment()
+let queries =
+(MLXRandom.normal([1, qH, qL, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+.asType(dtype)
+let keys = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 3))
+.asType(dtype)
+let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+.asType(dtype)
+// The model's gate is a strided view; this one is too.
+let gate =
+(MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let offsets = MLXArray([Int32(frontier)])
+let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+let previous = MLXArray([Int32(3)])
+let scale = MLXArray([Float(1.0 / 16.0)])
+eval(segmentA, segmentB, table, queries, keys, values, gate)
+func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
+launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast)([
+queries, keys, values, gate, storage, table, offsets, meta, vbase,
+previous, scale,
+])
+}
+let reference = run(false, segmentA)
+let candidate = run(true, segmentB)
+guard reference.count == 3, candidate.count == 3 else { return false }
+eval(reference + candidate)
+func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+return bits(reference[0]) == bits(candidate[0])
+&& reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+&& reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+&& bits(segmentA) == bits(segmentB)
+}
+/// One window of the fused q/k self-check: `prepare` (the q/k norm and
+/// rope launch) + `verifyKernel` against the fused launch on the raw
+/// projections (separate segment copies), bit for bit.
+private static func checkPrework(
+dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
+queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float, rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool {
+let kvH = 2
+let qH = 16
+let frontier = n - qL
+let rowPages = (n + pageSize - 1) / pageSize
+let segmentPages = rowPages + 3
+let bound0 = 5
+let valueOffset = segmentPages * kvH * pageSize * headDim
+let order = MLXRandom.randInt(
+Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+).asArray(Int32.self)
+let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+func segment() -> MLXArray {
+MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+}
+let segmentA = segment()
+let segmentB = segment()
+// The model's q projection is the first half of each head's row.
+let rawQueries =
+(MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let rawKeys =
+(MLXRandom.normal([1, qL, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
+.asType(dtype)
+let values = MLXRandom.normal([1, kvH, qL, headDim], key: MLXRandom.key(seed + 4))
+.asType(dtype)
+let gate =
+(MLXRandom.normal([1, qL, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let offsets = MLXArray([Int32(frontier)])
+let meta = MLXArray([Int32(n), Int32(frontier), Int32(qL), Int32(bound0)])
+let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+let previous = MLXArray([Int32(3)])
+let scale = MLXArray([Float(1.0 / 16.0)])
+eval(segmentA, segmentB, table, rawQueries, rawKeys, values, gate)
+guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
+let reference = launch(
+dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: false)([
+prepared.queries, prepared.keys, values, gate, segmentA, table, offsets, meta,
+vbase, previous, scale,
+])
+let candidate = launch(
+dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true,
+rotaryDim: rotaryDim)([
+rawQueries, rawKeys, values, gate, segmentB, table, offsets, meta, vbase,
+previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
+])
+guard reference.count == 3, candidate.count == 3 else { return false }
+eval(reference + candidate)
+func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+return bits(reference[0]) == bits(candidate[0])
+&& reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+&& reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+&& bits(segmentA) == bits(segmentB)
+}
+/// Load-time self-check of the fused q/k launch (after `preCheckFast`
+/// passed for `dtype`): the widths and row lengths of `preCheckFast`, two
+/// magnitudes, the model's own norm weights. Returns whether it matched;
+/// a mismatch keeps the separate q/k launch.
+static func preCheckPrework(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool? {
+guard preworkEnabled, fastActive(dtype), rotaryDim == 64,
+queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+else { return nil }
+let cases: [(width: Int, keys: Int)] = [
+(4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+(3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
+]
+var same = true
+for (index, c) in cases.enumerated() where same {
+for (seed, magnitude) in [(UInt64(71), Float(1)), (UInt64(73), Float(6))] where same {
+same = checkPrework(
+dtype: dtype, width: c.width, keys: c.keys,
+seed: seed + UInt64(16 * index), magnitude: magnitude,
+queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+rotaryDim: rotaryDim, prepare: prepare)
+}
+}
+cacheLock.withLock { preworkVerdicts[dtype] = same }
+return same
+}
+/// One paired-8 self-check case: ONE `pair8VerifyKernel` launch against TWO
+/// sequential 4-row `verifyKernel` launches on identical inputs (separate
+/// segment copies), verifying 0-ULP bit equality across all 8 output rows,
+/// both next offsets, and the entire written KV segment buffer.
+private static func checkPair8(
+dtype: DType, frontier: Int, seed: UInt64, magnitude: Float
+) -> Bool {
+let kvH = 2
+let qH = 16
+let totalKeys = frontier + 8
+let rowPages = (totalKeys + pageSize - 1) / pageSize
+let segmentPages = rowPages + 3
+let bound0 = 5
+let valueOffset = segmentPages * kvH * pageSize * headDim
+let order = MLXRandom.randInt(
+Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+).asArray(Int32.self)
+let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+func makeSegment() -> MLXArray {
+MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+}
+let segmentRef = makeSegment()
+let segmentCand = makeSegment()
+let queries =
+(MLXRandom.normal([1, qH, 8, headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+.asType(dtype)
+let keys = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+let values = MLXRandom.normal([1, kvH, 8, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+let gate =
+(MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let offsetsA = MLXArray([Int32(frontier)])
+let metaA = MLXArray([Int32(frontier + 4), Int32(frontier), Int32(4), Int32(bound0)])
+let metaB = MLXArray([Int32(frontier + 8), Int32(frontier + 4), Int32(4), Int32(bound0)])
+let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
+let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+let prev = MLXArray([Int32(3)])
+let scale = MLXArray([Float(1.0 / 16.0)])
+eval(segmentRef, segmentCand, table, queries, keys, values, gate)
+let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
+let refA = refLaunch([
+queries[0..., 0..., 0 ..< 4, 0...], keys[0..., 0..., 0 ..< 4, 0...],
+values[0..., 0..., 0 ..< 4, 0...], gate[0..., 0 ..< 4, 0..., 0...],
+segmentRef, table, offsetsA, metaA, vbase, prev, scale,
+])
+guard refA.count == 3 else { return false }
+let refB = refLaunch([
+queries[0..., 0..., 4 ..< 8, 0...], keys[0..., 0..., 4 ..< 8, 0...],
+values[0..., 0..., 4 ..< 8, 0...], gate[0..., 4 ..< 8, 0..., 0...],
+segmentRef, table, refA[2], metaB, vbase, refA[1], scale,
+])
+guard refB.count == 3 else { return false }
+let cand = pair8Launch(dtype: dtype)([
+queries, keys, values, gate, segmentCand, table, offsetsA, meta8, vbase, prev, scale,
+])
+guard cand.count == 5 else { return false }
+let refOut = concatenated([refA[0], refB[0]], axis: 1)
+let refFloat = refOut.asType(.float32)
+eval(refOut, refFloat, refA[1], refA[2], refB[1], refB[2], cand[0], cand[1], cand[2], cand[3], cand[4])
+let refVals = refFloat.asArray(Float.self)
+let gotSums = cand[4].asArray(Float.self)
+guard refVals.count == gotSums.count * 8 else { return false }
+for idx in 0 ..< gotSums.count {
+var s: Float = 0.0
+let base = idx * 8
+for j in 0 ..< 8 { s += refVals[base + j] }
+if s.bitPattern != gotSums[idx].bitPattern { return false }
+}
+func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+return bits(refOut) == bits(cand[0])
+&& refA[2].asArray(Int32.self) == cand[2].asArray(Int32.self)
+&& refB[2].asArray(Int32.self) == cand[3].asArray(Int32.self)
+&& bits(segmentRef) == bits(segmentCand)
+}
+/// Load-time 0-ULP bit self-check of the paired 8-row QSA SDPA launch against
+/// two sequential 4-row `verifyKernel` launches. Independent of `fastVerdicts`.
+static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
+guard isEnabled, pair8Enabled, Device.defaultDevice().deviceType == .gpu else { return (0, 0) }
+let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
+var checked = 0
+var failed = 0
+for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+var same = true
+for (index, frontier) in frontiers.enumerated() where same {
+for (seed, magnitude) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
+same = checkPair8(
+dtype: dtype, frontier: frontier,
+seed: seed + UInt64(16 * index), magnitude: magnitude)
+}
+}
+cacheLock.withLock { pair8Verdicts[dtype] = same }
+FileHandle.standardError.write(Data(
+"[qwen4-sdpa-pair8] \(dtype) (pipe=true): \(same ? "bit-exact, enabled" : "MISMATCH, disabled")\n"
+.utf8))
+checked += 1
+if !same { failed += 1 }
+}
+return (checked, failed)
+}
+private static func checkPair8QK(
+dtype: DType, frontier: Int, seed: UInt64, magnitude: Float,
+queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool {
+let kvH = 2, qH = 16, totalKeys = frontier + 8
+let rowPages = (totalKeys + pageSize - 1) / pageSize
+let segmentPages = rowPages + 3, bound0 = 5
+let valueOffset = segmentPages * kvH * pageSize * headDim
+let order = MLXRandom.randInt(
+Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+).asArray(Int32.self)
+let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+func makeSegment() -> MLXArray {
+MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+}
+let segmentRef = makeSegment(), segmentCand = makeSegment()
+let rawQueries =
+(MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let rawKeys =
+(MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
+.asType(dtype)
+let values = MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 4))
+.asType(dtype).transposed(0, 2, 1, 3)
+let gate =
+(MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let offsets = MLXArray([Int32(frontier)])
+let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
+let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+let previous = MLXArray([Int32(3)]), scale = MLXArray([Float(1.0 / 16.0)])
+eval(segmentRef, segmentCand, table, rawQueries, rawKeys, values, gate)
+guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
+let reference = pair8Launch(dtype: dtype)([
+prepared.queries, prepared.keys, values, gate, segmentRef, table, offsets, meta8,
+vbase, previous, scale,
+])
+let candidate = pair8QKLaunch(dtype: dtype)([
+rawQueries, rawKeys, values, gate, segmentCand, table, offsets, meta8, vbase,
+previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
+])
+guard reference.count == 5, candidate.count == 5 else { return false }
+eval(reference + candidate)
+func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+func words(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+return bits(reference[0]) == bits(candidate[0])
+&& reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+&& reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+&& reference[3].asArray(Int32.self) == candidate[3].asArray(Int32.self)
+&& words(reference[4]) == words(candidate[4])
+&& bits(segmentRef) == bits(segmentCand)
+}
+static func preCheckWideQK(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) {
+guard wideQKEnabled, rotaryDim == 64,
+queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+else { return }
+for width in wideWidths where wideActive(dtype, width: width) && wideQKKernels[width] != nil {
+guard let refL = wideLaunch(dtype: dtype, width: width),
+let candL = wideQKLaunch(dtype: dtype, width: width)
+else { continue }
+let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - width]
+var same = true, failNote = ""
+for (idx, frontier) in frontiers.enumerated() where same {
+for (seed, mag) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
+do {
+let ok = try withError { error -> Bool in
+let sd = seed + UInt64(32 * width + 16 * idx)
+let rowPages = (frontier + width + pageSize - 1) / pageSize
+let segPages = rowPages + 3, bound0 = 5
+let vOff = segPages * 2 * pageSize * headDim
+let order = MLXRandom.randInt(Int32(0) ..< Int32(1 << 30), [segPages - 1], key: MLXRandom.key(sd + 7)).asArray(Int32.self)
+let loc = (1 ..< segPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(loc.prefix(rowPages).map { Int32($0 + bound0) })
+let segRef = MLXRandom.normal([2 * vOff], key: MLXRandom.key(sd + 1)).asType(dtype)
+let segCand = MLXRandom.normal([2 * vOff], key: MLXRandom.key(sd + 1)).asType(dtype)
+let rq = (MLXRandom.normal([1, width, 16, headDim], key: MLXRandom.key(sd + 2)) * mag).asType(dtype)
+let rk = (MLXRandom.normal([1, width, 2, headDim], key: MLXRandom.key(sd + 3)) * mag).asType(dtype)
+let val = MLXRandom.normal([1, 2, width, headDim], key: MLXRandom.key(sd + 4)).asType(dtype)
+let gate = (MLXRandom.normal([1, width, 16, 2 * headDim], key: MLXRandom.key(sd + 5)) * 2).asType(dtype)[0..., 0..., 0..., ..<headDim]
+let offs = MLXArray([Int32(frontier)]), meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
+let vb = cachedVBase(vOff), prev = MLXArray([Int32(3)]), sc = cachedScale(1.0 / 16.0)
+try checkedEval(segRef, segCand, table, rq, rk, val, gate, offs, meta, vb, prev)
+guard let qk = prepare(rq, rk, offs) else { failNote = "prepare"; return false }
+let r = refL([qk.queries, qk.keys, val, gate, segRef, table, offs, meta, vb, prev, sc])
+let c = candL([rq, rk, val, gate, segCand, table, offs, meta, vb, prev, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase)])
+guard r.count == 5, c.count == 5 else { failNote = "count"; return false }
+try checkedEval(r + c + [segRef, segCand])
+try error.check()
+func b(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+func wd(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+let eq = b(r[0]) == b(c[0]) && r[1].asArray(Int32.self) == c[1].asArray(Int32.self)
+&& r[2].asArray(Int32.self) == c[2].asArray(Int32.self) && r[3].asArray(Int32.self) == c[3].asArray(Int32.self)
+&& wd(r[4]) == wd(c[4]) && b(segRef) == b(segCand)
+if !eq { failNote = "f=\(frontier) diff" }
+return eq
+}
+if !ok { same = false }
+} catch { failNote = "f=\(frontier) err=\(error)"; same = false }
+}
+}
+cacheLock.withLock { wideQKVerdicts[WideKey(dtype: dtype, width: width)] = same }
+FileHandle.standardError.write(Data("[qwen4-sdpa-wide-qk] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH (\(failNote)), off")\n".utf8))
+}
+}
+static func preCheckPair8QK(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool? {
+guard pair8QKEnabled, pair8Active(dtype), rotaryDim == 64,
+queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+else { return nil }
+let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
+var same = true
+for (index, frontier) in frontiers.enumerated() where same {
+for (seed, magnitude) in [(UInt64(61), Float(1)), (UInt64(63), Float(6))] where same {
+same = checkPair8QK(
+dtype: dtype, frontier: frontier, seed: seed + UInt64(16 * index),
+magnitude: magnitude, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps,
+logBase: logBase, prepare: prepare)
+}
+}
+cacheLock.withLock { pair8QKVerdicts[dtype] = same }
+return same
+}
+/// Load-time self-check of the fast verify launch at every width it
+/// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
+/// that cross a page, the longest row, two input magnitudes. Returns
+/// (dtypes checked, failed); a failed dtype keeps `verifyKernel`.
+static func preCheckFast(dtypes: [DType]) -> (checked: Int, failed: Int) {
+guard isEnabled, fastEnabled, Device.defaultDevice().deviceType == .gpu else { return (0, 0) }
+let cases: [(width: Int, keys: Int)] = [
+(4, 600), (4, 642), (4, maximumKeys), (4, 37), (4, 5),
+(3, 515), (3, 649), (3, 34), (2, 640), (2, 529), (2, 3),
+]
+var checked = 0
+var failed = 0
+for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+var same = true
+for (index, c) in cases.enumerated() where same {
+for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same {
+same = checkFast(
+dtype: dtype, width: c.width, keys: c.keys,
+seed: seed + UInt64(16 * index), magnitude: magnitude)
+}
+}
+cacheLock.withLock { fastVerdicts[dtype] = same }
+checked += 1
+if !same { failed += 1 }
+}
+if pair8Enabled { _ = preCheckPair8(dtypes: dtypes) }
+for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+preCheckWide(dtype: dtype)
+}
+return (checked, failed)
+}
+private static func checkWide(
+dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float
+) -> Bool {
+let kvH = 2, qH = 16
+let rowPages = (frontier + width + pageSize - 1) / pageSize
+let segmentPages = rowPages + 3
+let bound0 = 5
+let valueOffset = segmentPages * kvH * pageSize * headDim
+let order = MLXRandom.randInt(
+Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+).asArray(Int32.self)
+let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+func makeSeg() -> MLXArray {
+MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+}
+let segRef = makeSeg(), segCand = makeSeg()
+let q = (MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(seed + 2)) * magnitude).asType(dtype)
+let k = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+let v = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+let gate = (MLXRandom.normal([1, width, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+.asType(dtype)[0..., 0..., 0..., ..<headDim]
+let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+let prev = MLXArray([Int32(3)])
+let scale = MLXArray([Float(1.0 / 16.0)])
+return (try? withError { error -> Bool in
+try checkedEval(segRef, segCand, table, q, k, v, gate)
+guard let wide = wideLaunch(dtype: dtype, width: width) else { return false }
+let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
+var refOuts: [MLXArray] = []
+var fence = prev, offsets = MLXArray([Int32(frontier)])
+for w in 0 ..< width / 4 {
+let rows = (4 * w) ..< (4 * w + 4), start = frontier + 4 * w
+let meta = MLXArray([Int32(start + 4), Int32(start), Int32(4), Int32(bound0)])
+let ref = refLaunch([
+q[0..., 0..., rows, 0...], k[0..., 0..., rows, 0...],
+v[0..., 0..., rows, 0...], gate[0..., rows, 0..., 0...],
+segRef, table, offsets, meta, vbase, fence, scale,
+])
+guard ref.count == 3 else { return false }
+refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
+}
+let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
+let cand = wide([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+guard cand.count == 5 else { return false }
+let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
+try error.check()
+try checkedEval([refOut, refFloat, offsets] + cand)
+let vals = refFloat.asArray(Float.self), sums = cand[4].asArray(Float.self)
+guard vals.count == sums.count * 8 else { return false }
+for idx in 0 ..< sums.count {
+var tot: Float = 0
+for j in 0 ..< 8 { tot += vals[idx * 8 + j] }
+if tot.bitPattern != sums[idx].bitPattern { return false }
+}
+func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+return bits(refOut) == bits(cand[0])
+&& offsets.asArray(Int32.self) == cand[3].asArray(Int32.self)
+&& bits(segRef) == bits(segCand)
+}) ?? false
+}
+private static func preCheckWide(dtype: DType) {
+guard wideEnabled else { return }
+for width in wideWidths {
+guard wideKernels[width] != nil else {
+FileHandle.standardError.write(Data("[qwen4-sdpa-wide] W=\(width): anchors missing\n".utf8))
+continue
+}
+let frontiers = [1, 13, 31, 33, 509, 512, 600, 640, maximumKeys - width]
+var same = true
+for (i, f) in frontiers.enumerated() where same {
+for (m, mag) in [Float(0.05), 1, 6].enumerated() where same {
+same = checkWide(dtype: dtype, width: width, frontier: f,
+seed: 701 + UInt64(64 * width + 8 * i + m), magnitude: mag)
+}
+}
+cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = same }
+FileHandle.standardError.write(Data(
+"[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH, off")\n".utf8))
+}
+}
+static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
+guard let wide = wideLaunch(dtype: .bfloat16, width: width) else { return nil }
+let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
+let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
+let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
+let qs = (0 ..< segs).map { MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(UInt64(0x5344_0000 + $0))).asType(.bfloat16) }
+let ks = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_1000 + $0))).asType(.bfloat16) }
+let vs = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_2000 + $0))).asType(.bfloat16) }
+let gs = (0 ..< segs).map { MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(UInt64(0x5344_3000 + $0))).asType(.bfloat16) }
+let ss = (0 ..< segs).map { MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(0x5344_4000 + $0))).asType(.bfloat16) }
+let vb = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0]), prev = MLXArray([Int32(3)]), sc = MLXArray([Float(1.0 / 16.0)])
+let wM = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(b0)]), wO = MLXArray([Int32(frontier)])
+let pM = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0 + 8), Int32(frontier + 8 * $0), Int32(8), Int32(b0)]) }
+let pO = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0)]) }
+let pS = (0 ..< segs).map { i in (0 ..< width / 8).map { c -> [MLXArray] in
+let r = (8 * c) ..< (8 * c + 8)
+return [contiguous(qs[i][0..., 0..., r, 0...]), contiguous(ks[i][0..., 0..., r, 0...]),
+contiguous(vs[i][0..., 0..., r, 0...]), contiguous(gs[i][0..., r, 0..., 0...])]
+}}
+eval(qs + ks + vs + gs + ss + pS.flatMap { $0.flatMap { $0 } } + [tab, vb, prev, sc, wM, wO] + pM + pO)
+func run(_ isW: Bool) -> Double {
+var outs = [MLXArray]()
+let t0 = DispatchTime.now().uptimeNanoseconds
+for i in 0 ..< segs {
+if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
+else {
+var f = prev
+for c in 0 ..< width / 8 {
+let o = p8(pS[i][c] + [ss[i], tab, pO[c], pM[c], vb, f, sc])
+if o.count > 1 { f = o[1] }; outs.append(o[0])
+}
+}
+}
+eval(outs)
+return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+}
+_ = run(true); _ = run(false)
+var wt = 0.0, pt = 0.0
+for it in 0 ..< 2 { if it % 2 == 0 { wt += run(true); pt += run(false) } else { pt += run(false); wt += run(true) } }
+return (wt * 0.5, pt * 0.5)
+}
+private static let lock = NSLock()
+nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)
+static func record(width: Int) {
+lock.withLock { if width == 1 { counts.decode += 1 } else { counts.verify += 1 } }
+}
+static func snapshot() -> (decode: Int, verify: Int) { lock.withLock { counts } }
+}
 /// Load-time entry of the gate lanes (`PagedDirectVectorSDPA.preCheckLanes`).
 public enum CBv2SDPAGateLanes {
-    public static let isEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_GATE_LANES"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-    public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckLanes() }
+public static let isEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_GATE_LANES"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "no", "off"].contains(raw ?? "")
+}()
+public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckLanes() }
 }
-
 /// Load-time entry of the shorter verify tail (`PagedDirectVectorSDPA.preCheckTail`).
 public enum CBv2SDPATail {
-    public static let isEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_TAIL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-    public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckTail() }
+public static let isEnabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_TAIL"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "no", "off"].contains(raw ?? "")
+}()
+public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckTail() }
 }
-
 /// The fast verify launch's load-time self-check (`PagedDirectVectorSDPA`).
 public enum Qwen4PagedVerifySDPA {
-    public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
-        PagedDirectVectorSDPA.preCheckFast(dtypes: dtypes)
-    }
-
-    public static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
-        PagedDirectVectorSDPA.preCheckPair8(dtypes: dtypes)
-    }
-
-    public static func benchWidePair8(width: Int = 32) -> (Double, Double)? {
-        PagedDirectVectorSDPA.benchWidePair8(width: width)
-    }
-
-    /// The fused q/k launch's self-check; nil when it does not apply.
-    /// `prepare(rawQueries, rawKeys, ropeOffsets)` is the separate q/k launch.
-    public static func preCheckPrework(
-        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
-        rotaryDim: Int,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool? {
-        PagedDirectVectorSDPA.preCheckPrework(
-            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
-            rotaryDim: rotaryDim, prepare: prepare)
-    }
+public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+PagedDirectVectorSDPA.preCheckFast(dtypes: dtypes)
 }
-
+public static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
+PagedDirectVectorSDPA.preCheckPair8(dtypes: dtypes)
+}
+public static func benchWidePair8(width: Int = 32) -> (Double, Double)? {
+PagedDirectVectorSDPA.benchWidePair8(width: width)
+}
+/// The fused q/k launch's self-check; nil when it does not apply.
+/// `prepare(rawQueries, rawKeys, ropeOffsets)` is the separate q/k launch.
+public static func preCheckPrework(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool? {
+PagedDirectVectorSDPA.preCheckPrework(
+dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+rotaryDim: rotaryDim, prepare: prepare)
+}
+public static func preCheckPair8QK(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) -> Bool? {
+PagedDirectVectorSDPA.preCheckPair8QK(
+dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+rotaryDim: rotaryDim, prepare: prepare)
+}
+public static func preCheckWideQK(
+dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+rotaryDim: Int,
+prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+) {
+PagedDirectVectorSDPA.preCheckWideQK(
+dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+rotaryDim: rotaryDim, prepare: prepare)
+}
+}
 /// The raw q/k projections of a verify window, for a launch that does their
 /// norm and rope itself (`PagedDirectVectorSDPA`): `rawQueries [1, L, HQ, D]`
 /// and `rawKeys [1, L, KVH, D]` (projection views), the norm weights and eps,
 /// `logBase = log2(rope base)` and the rotary width.
 public struct Qwen4QKPrework {
-    public let rawQueries: MLXArray
-    public let rawKeys: MLXArray
-    public let queryNorm: MLXArray
-    public let keyNorm: MLXArray
-    public let eps: Float
-    public let logBase: Float
-    public let rotaryDim: Int
-
-    public init(
-        rawQueries: MLXArray, rawKeys: MLXArray, queryNorm: MLXArray, keyNorm: MLXArray,
-        eps: Float, logBase: Float, rotaryDim: Int
-    ) {
-        self.rawQueries = rawQueries
-        self.rawKeys = rawKeys
-        self.queryNorm = queryNorm
-        self.keyNorm = keyNorm
-        self.eps = eps
-        self.logBase = logBase
-        self.rotaryDim = rotaryDim
-    }
+public let rawQueries: MLXArray
+public let rawKeys: MLXArray
+public let queryNorm: MLXArray
+public let keyNorm: MLXArray
+public let eps: Float
+public let logBase: Float
+public let rotaryDim: Int
+public init(
+rawQueries: MLXArray, rawKeys: MLXArray, queryNorm: MLXArray, keyNorm: MLXArray,
+eps: Float, logBase: Float, rotaryDim: Int
+) {
+self.rawQueries = rawQueries
+self.rawKeys = rawKeys
+self.queryNorm = queryNorm
+self.keyNorm = keyNorm
+self.eps = eps
+self.logBase = logBase
+self.rotaryDim = rotaryDim
+}
 }

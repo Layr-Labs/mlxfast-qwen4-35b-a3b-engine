@@ -1,13 +1,11 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
 // Qwen4 (`qwen4_moe` / `qwen4_exp`, `qwen4L2`) Gated DeltaNet prompt windows.
-
 import Foundation
 import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
-
 /// The prompt-window chain of a Qwen4 Gated DeltaNet layer, owned by Qwen4
 /// and dispatched from `Qwen4ExpDecoderLayer` for one-request prompt chunks
 /// (more than the 16 rows of any MTP verification window). It reads the
@@ -21,355 +19,470 @@ import MLXNN
 /// verification windows and multirow rows keep `Qwen35GatedDeltaNet`.
 /// Kill: DARKBLOOM_QWEN4_GDN_PREFILL_MODULE=0.
 enum Qwen4ExpGDNPrefill {
-    static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_MODULE"
-    /// Wider than any MTP verification window (at most 16 rows).
-    static let minimumTokens = 17
-
-    static let enabledByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
-
-    /// A prompt window's staged recurrent states are computed with their
-    /// layer: the layer's output `depends` on them (`tie`). Staged, they stay
-    /// lazy until the chunk's transaction evaluates them at its end, and until
-    /// then the conv state (`contiguous(qkv[.., S-3..., ..])`) keeps the
-    /// layer's whole qkv: 32 MiB a GDN layer for A3B at a 2,048-token chunk,
-    /// about 0.94 GiB by the last of its 30 GDN layers (PROVIDER's census:
-    /// +0.15 GiB per QSA interval, freed at the next chunk). The same kernels
-    /// in another order: the same output and state bits, and no sync. The
-    /// PLE layer's staged state is tied the same way
-    /// (`Qwen4ExpPLELayer.cbv2Forward(tieState:)`). `qwen4_moe` by default;
-    /// an on word extends it to Flash-Next.
-    /// Kill: DARKBLOOM_QWEN4_PREFILL_STATE_TIE=0.
-    static let stateTieEnvFlag = "DARKBLOOM_QWEN4_PREFILL_STATE_TIE"
-
-    /// An off word: never; an on word: every Qwen4 family; unset: `qwen4_moe`.
-    static func stateTieApplies(
-        modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> Bool {
-        let raw = environment[stateTieEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
-        if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
-        return modelType?.hasPrefix("qwen4_moe") ?? false
-    }
-
-    /// `output`, evaluated only with `states` (see `stateTieEnvFlag`): the
-    /// same buffer.
-    static func tie(_ output: MLXArray, to states: [MLXArray]) -> MLXArray {
-        states.isEmpty ? output : depends(input: output, dependencies: states)
-    }
-
-    /// Evaluate bit comparisons together. Rounded y alone can hide a state error.
-    static func sameBits(_ values: [MLXArray], _ reference: [MLXArray]) throws -> Bool {
-        guard !values.isEmpty, values.count == reference.count else { return false }
-        var flags = [MLXArray]()
-        for (a, b) in zip(values, reference) {
-            guard a.shape == b.shape, a.dtype == b.dtype,
-                a.dtype == .bfloat16 || a.dtype == .float32
-            else { return false }
-            let bits: DType = a.dtype == .bfloat16 ? .uint16 : .uint32
-            let flag = arrayEqual(a.view(dtype: bits), b.view(dtype: bits))
-            guard flag.size == 1, flag.dtype == .bool else { return false }
-            flags.append(flag)
-        }
-        try checkedEval(flags)
-        return flags.allSatisfy { $0.item(Bool.self) }
-    }
-
-    static func applies(_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray) -> Bool {
-        isEnabled && gdn.qkNormalization == .qwen4L2 && inputs.ndim == 3
-            && inputs.dim(0) == 1 && inputs.dim(1) >= minimumTokens
-            && !(gdn.inProjQKV is HadamardQuantizedLinear)
-    }
-
-    /// `gdn.cbv2Recurrent(inputs, states:)` for a one-request prompt window;
-    /// nil where `applies` does not hold.
-    static func recurrent(
-        _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
-        tieStates: Bool = false
-    ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
-        guard applies(gdn, inputs), states.count == 1 else { return nil }
-        typealias P = Qwen4ExpDecodeProfile
-        let S = inputs.dim(1)
-        let keep = { (x: MLXArray) in Qwen4ExpActivation.keep(x) }
-        if splitOverride ?? (splitRows && splitVerified),
-            let split = splitRecurrent(gdn, inputs, states: states, tieStates: tieStates)
-        {
-            return split
-        }
-
-        let (qkv, z, b, a) = P.substage(
-            "gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
-            arrays: { [$0.0, $0.1, $0.2, $0.3] })
-        // GDNPromptPlan (918cc1fa-7de2-4204-9525-f7de9d1df4ed): shared zeros on cold windows.
-        let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
-        let convState =
-            states[0]?.conv
-            ?? coldStates?.conv
-            ?? MLXArray.zeros([1, gdn.convKernelSize - 1, gdn.convDim], dtype: inputs.dtype)
-        let ssmState =
-            states[0]?.ssm
-            ?? coldStates?.ssm
-            ?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
-
-        let nKeep = gdn.convKernelSize - 1
-        let q: MLXArray
-        let k: MLXArray
-        let v: MLXArray
-        let newConvState: MLXArray
-        if let prework = P.substage(
-            "gdn.qk",
-            {
-                Qwen4ExpGDNPrefillPrework.applyWithConvState(
-                    convState: convState, qkv: qkv, weight: gdn.conv1d.weight,
-                    bias: gdn.conv1d.bias, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads,
-                    keyDim: gdn.headKDim, valueDim: gdn.headVDim)
-            },
-            arrays: { p in
-                guard let p else { return [] }
-                return p.convState.map { [p.q, p.k, p.v, $0] } ?? [p.q, p.k, p.v]
-            })
-        {
-            (q, k, v) = (prework.q, prework.k, prework.v)
-            // The last K-1 rows of [conv state; window]: the window's own.
-            newConvState = prework.convState ?? contiguous(qkv[0..., (S - nKeep)..., 0...])
-        } else {
-            // Causal depthwise conv over [conv state; window], then SiLU.
-            let convInput = concatenated([keep(convState), keep(qkv)], axis: 1)
-            newConvState = keep(convInput[0..., (convInput.dim(1) - nKeep)...])
-            let conv = gdn.conv1d(convInput)
-            let convOut = keep(
-                Qwen4ExpFusions.isEnabled ? Qwen4ExpFusions.silu(conv) : silu(conv))
-            let convSplit = MLX.split(convOut, indices: [gdn.keyDim, 2 * gdn.keyDim], axis: -1)
-            v = keep(convSplit[2].reshaped(1, S, gdn.numVHeads, gdn.headVDim))
-            (q, k) = P.substage(
-                "gdn.qk",
-                {
-                    l2QK(
-                        q: convSplit[0].reshaped(1, S, gdn.numKHeads, gdn.headKDim),
-                        k: convSplit[1].reshaped(1, S, gdn.numKHeads, gdn.headKDim),
-                        headDim: gdn.headKDim)
-                }, arrays: { [$0.0, $0.1, v] })
-        }
-
-        let (out, newSsmState) = P.substage(
-            "gdn.recur",
-            {
-                PromptDelta(q: q, k: k, v: v, a: a, b: b, state: ssmState).update(gdn)
-            }, arrays: { [$0.0, $0.1] })
-        // As the shared prompt path: a one-request window drops the last
-        // multirow step's batched states (they would stay resident).
-        gdn.qwen4ClearRowBatch()
-
-        let normedOut = P.substage("gdn.norm") { () -> MLXArray in
-            if case .sigmoid = gdn.norm.gateActivation,
-                let fused = Qwen4ExpGDNGatedNorm.applyPrompt(
-                    out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
-            {
-                return fused
-            }
-            return gdn.gatedOutputNorm(out, gate: z)
-        }
-        let output = P.substage("gdn.out_proj") {
-            Qwen4ExpAffineQMM.apply(gdn.outProj, normedOut.reshaped(1, S, -1))
-        }
-        return (
-            tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
-            [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
-        )
-    }
-
-    /// SPLIT_ROWS: rows 0 ..< S/2 (A) and S/2 ..< S (B) of one prompt window.
-    /// in(A); prework(A); rec(A) with in(B) encoded right after it (no buffer
-    /// shared, so MLX puts them in one barrier epoch); prework(B) with A's last
-    /// three qkv rows as its conv history; rec(B) from A's state; the gated norm
-    /// per half (row-wise), one concatenation, the whole-window out-projection.
-    /// Same arithmetic per row and per step, checked at load
-    /// (`preCheckSplit`). `DARKBLOOM_QWEN4_GDN_SPLIT_ROWS` -> `splitRows`, read
-    /// per window.
-    nonisolated(unsafe) static var splitRows: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_ROWS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) static var splitVerified = false
-    @TaskLocal static var splitOverride: Bool?
-    /// Full form: out(A) on `Qwen4ExpGDNHalfOut` beside rec(B), norm(A) beside
-    /// prework(B). `DARKBLOOM_QWEN4_GDN_SPLIT_FULL` -> `splitFull`, read per
-    /// window; needs `Qwen4ExpGDNHalfOut.verified`.
-    nonisolated(unsafe) static var splitFull: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_FULL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    @TaskLocal static var splitFullOverride: Bool?
-
-    private static func splitRecurrent(
-        _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
-        tieStates: Bool
-    ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
-        let S = inputs.dim(1)
-        let h = S / 2
-        let nKeep = gdn.convKernelSize - 1
-        guard S >= 256, S % 8 == 0, h >= Qwen4ExpGDNPrefillSeq.minT, h > nKeep else { return nil }
-        let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
-        let convState =
-            states[0]?.conv
-            ?? coldStates?.conv
-            ?? MLXArray.zeros([1, nKeep, gdn.convDim], dtype: inputs.dtype)
-        let ssmState =
-            states[0]?.ssm
-            ?? coldStates?.ssm
-            ?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
-        func prework(_ conv: MLXArray, _ qkv: MLXArray)
-            -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)?
-        {
-            Qwen4ExpGDNPrefillPrework.applyWithConvState(
-                convState: conv, qkv: qkv, weight: gdn.conv1d.weight, bias: gdn.conv1d.bias,
-                keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
-                valueDim: gdn.headVDim)
-        }
-        func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
-            state: MLXArray
-        ) -> (MLXArray, MLXArray)? {
-            PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
-        }
-        // The whole-window path's own choice, per half (row-wise).
-        func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
-            if case .sigmoid = gdn.norm.gateActivation,
-                let fused = Qwen4ExpGDNGatedNorm.applyPrompt(
-                    out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
-            {
-                return fused
-            }
-            return gdn.gatedOutputNorm(out, gate: z)
-        }
-        let a0 = gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
-        guard let preA = prework(convState, a0.qkv),
-            let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
-        else { return nil }
-        // Encode in(B) after rec(A): an order-only dependency, no shared buffer.
-        // Full form: A's gate rows are made contiguous here (the copy the gated
-        // norm makes anyway), so norm(A) needs no barrier of its own later.
-        let fullForm =
-            (splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
-            && Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
-        // With the strided-gate norm (dadon's 2df37386) there is no copy to place.
-        let zCopy = fullForm && !Qwen4ExpGDNGatedNorm.promptZStridedEnabled
-        let zA = zCopy ? contiguous(a0.z) : a0.z
-        let b0 = gdn.projectInputs(
-            depends(
-                input: inputs[0..., h..., 0...], dependencies: zCopy ? [recA.0, zA] : [recA.0]),
-            B: 1, S: h)
-        let convB =
-            Qwen4ExpGDNPrefillPrework.reuseConvEnabled
-            ? (preA.convState ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...]))
-            : contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
-        guard let preB = prework(convB, b0.qkv)
-        else { return nil }
-        let output: MLXArray
-        let recB: (MLXArray, MLXArray)
-        if fullForm, let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj) {
-            // [prework(B), norm(A)] then [rec(B), out(A)]: order-only dependencies.
-            guard let normA = norm(depends(input: recA.0, dependencies: [preB.q]), zA),
-                let rB = recur(
-                    (depends(input: preB.q, dependencies: [normA]), preB.k, preB.v), a: b0.a,
-                    b: b0.b, state: recA.1),
-                case let outA = Qwen4ExpGDNHalfOut.launch(
-                    depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half),
-                let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
-            else { return nil }
-            recB = rB
-            let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
-            output = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
-        } else {
-            guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
-                let normA = norm(recA.0, a0.z), let normB = norm(rB.0, b0.z)
-            else { return nil }
-            recB = rB
-            let normed = concatenated([normA, normB], axis: 1)
-            output = Qwen4ExpAffineQMM.apply(gdn.outProj, normed.reshaped(1, S, -1))
-        }
-        gdn.qwen4ClearRowBatch()
-        let newConvState = preB.convState ?? contiguous(b0.qkv[0..., (h - nKeep)..., 0...])
-        let newSsmState = recB.1
-        return (
-            tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
-            [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
-        )
-    }
-
-    /// Load check of SPLIT_ROWS on the first GDN layer: output and both
-    /// states, split against whole, bit for bit, cold and warm states.
-    static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
-        guard let gdn else { return }
-        PromptDelta.reset()
-        let start = DispatchTime.now().uptimeNanoseconds
-        Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
-        var lines = [String]()
-        let ok = (try? withError { error -> Bool in
-            for (i, warm) in [false, true].enumerated() {
-                let x = (MLXRandom.normal([1, 512, gdn.hiddenSize], key: MLXRandom.key(UInt64(6100 + i))) * 0.5)
-                    .asType(.bfloat16)
-                var states: [CBv2RecurrentLayerState?] = [nil]
-                if warm {
-                    let conv = (MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim], key: MLXRandom.key(6200)) * 0.5).asType(.bfloat16)
-                    let ssm = MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], key: MLXRandom.key(6201)) * 0.1
-                    states = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
-                }
-                guard let whole = $splitOverride.withValue(false, operation: { recurrent(gdn, x, states: states) }),
-                    let wc = whole.states.first?.conv, let ws = whole.states.first?.ssm
-                else { lines.append("warm=\(warm): unavailable"); return false }
-                // In-only form, and the full form where its out kernel passed.
-                for full in Qwen4ExpGDNHalfOut.verified ? [false, true] : [false] {
-                    guard
-                        let split = $splitFullOverride.withValue(full, operation: {
-                            splitRecurrent(gdn, x, states: states, tieStates: false)
-                        }),
-                        let sc = split.states.first?.conv, let ss = split.states.first?.ssm
-                    else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
-                    try error.check()
-                    let same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
-                    lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
-                    if !same {
-                        if full { Qwen4ExpGDNHalfOut.verified = false; continue }
-                        return false
-                    }
-                }
-            }
-            return true
-        }) ?? false
-        splitVerified = ok
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        FileHandle.standardError.write(
-            Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
-                + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
-                + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
-                + String(format: "; %.0f ms", ms)
-                + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
-        if ok { PromptDelta.prepare(gdn) }
-    }
-
-    /// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.
-    private static func l2QK(q: MLXArray, k: MLXArray, headDim: Int) -> (MLXArray, MLXArray) {
-        let dtype = q.dtype
-        let scale = MLXArray(pow(Float(headDim), -0.5)).asType(dtype)
-        if Qwen4ExpFusions.isEnabled {
-            let (qNormed, kNormed) = Qwen4ExpFusions.l2QK(q: q, k: k, scale: scale)
-            return (Qwen4ExpActivation.keep(qNormed), Qwen4ExpActivation.keep(kNormed))
-        }
-        let qNormed = q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale
-        let kNormed = k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6)
-        return (Qwen4ExpActivation.keep(qNormed), Qwen4ExpActivation.keep(kNormed))
-    }
+static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_MODULE"
+/// Wider than any MTP verification window (at most 16 rows).
+static let minimumTokens = 17
+static let enabledByEnvironment: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+/// A prompt window's staged recurrent states are computed with their
+/// layer: the layer's output `depends` on them (`tie`). Staged, they stay
+/// lazy until the chunk's transaction evaluates them at its end, and until
+/// then the conv state (`contiguous(qkv[.., S-3..., ..])`) keeps the
+/// layer's whole qkv: 32 MiB a GDN layer for A3B at a 2,048-token chunk,
+/// about 0.94 GiB by the last of its 30 GDN layers (PROVIDER's census:
+/// +0.15 GiB per QSA interval, freed at the next chunk). The same kernels
+/// in another order: the same output and state bits, and no sync. The
+/// PLE layer's staged state is tied the same way
+/// (`Qwen4ExpPLELayer.cbv2Forward(tieState:)`). `qwen4_moe` by default;
+/// an on word extends it to Flash-Next.
+/// Kill: DARKBLOOM_QWEN4_PREFILL_STATE_TIE=0.
+static let stateTieEnvFlag = "DARKBLOOM_QWEN4_PREFILL_STATE_TIE"
+/// An off word: never; an on word: every Qwen4 family; unset: `qwen4_moe`.
+static func stateTieApplies(
+modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+) -> Bool {
+let raw = environment[stateTieEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+.lowercased()
+if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
+if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
+return modelType?.hasPrefix("qwen4_moe") ?? false
 }
-
+/// `output`, evaluated only with `states` (see `stateTieEnvFlag`): the
+/// same buffer.
+static func tie(_ output: MLXArray, to states: [MLXArray]) -> MLXArray {
+states.isEmpty ? output : depends(input: output, dependencies: states)
+}
+/// Evaluate bit comparisons together. Rounded y alone can hide a state error.
+static func sameBits(_ values: [MLXArray], _ reference: [MLXArray]) throws -> Bool {
+guard !values.isEmpty, values.count == reference.count else { return false }
+var flags = [MLXArray]()
+for (a, b) in zip(values, reference) {
+guard a.shape == b.shape, a.dtype == b.dtype,
+a.dtype == .bfloat16 || a.dtype == .float32
+else { return false }
+let bits: DType = a.dtype == .bfloat16 ? .uint16 : .uint32
+let flag = arrayEqual(a.view(dtype: bits), b.view(dtype: bits))
+guard flag.size == 1, flag.dtype == .bool else { return false }
+flags.append(flag)
+}
+try checkedEval(flags)
+return flags.allSatisfy { $0.item(Bool.self) }
+}
+static func applies(_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray) -> Bool {
+isEnabled && gdn.qkNormalization == .qwen4L2 && inputs.ndim == 3
+&& inputs.dim(0) == 1 && inputs.dim(1) >= minimumTokens
+&& !(gdn.inProjQKV is HadamardQuantizedLinear)
+}
+/// `gdn.cbv2Recurrent(inputs, states:)` for a one-request prompt window;
+/// nil where `applies` does not hold.
+static func recurrent(
+_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
+tieStates: Bool = false
+) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
+guard applies(gdn, inputs), states.count == 1 else { return nil }
+typealias P = Qwen4ExpDecodeProfile
+let S = inputs.dim(1)
+let keep = { (x: MLXArray) in Qwen4ExpActivation.keep(x) }
+if splitOverride ?? (splitRows && splitVerified),
+let split = splitRecurrent(gdn, inputs, states: states, tieStates: tieStates)
+{
+return split
+}
+let (qkv, z, b, a) = P.substage(
+"gdn.proj", { gdn.projectInputs(inputs, B: 1, S: S) },
+arrays: { [$0.0, $0.1, $0.2, $0.3] })
+// GDNPromptPlan (918cc1fa-7de2-4204-9525-f7de9d1df4ed): shared zeros on cold windows.
+let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
+let convState =
+states[0]?.conv
+?? coldStates?.conv
+?? MLXArray.zeros([1, gdn.convKernelSize - 1, gdn.convDim], dtype: inputs.dtype)
+let ssmState =
+states[0]?.ssm
+?? coldStates?.ssm
+?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
+let nKeep = gdn.convKernelSize - 1
+let q: MLXArray
+let k: MLXArray
+let v: MLXArray
+let newConvState: MLXArray
+if let prework = P.substage(
+"gdn.qk",
+{
+Qwen4ExpGDNPrefillPrework.applyWithConvState(
+convState: convState, qkv: qkv, weight: gdn.conv1d.weight,
+bias: gdn.conv1d.bias, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads,
+keyDim: gdn.headKDim, valueDim: gdn.headVDim)
+},
+arrays: { p in
+guard let p else { return [] }
+return p.convState.map { [p.q, p.k, p.v, $0] } ?? [p.q, p.k, p.v]
+})
+{
+(q, k, v) = (prework.q, prework.k, prework.v)
+// The last K-1 rows of [conv state; window]: the window's own.
+newConvState = prework.convState ?? contiguous(qkv[0..., (S - nKeep)..., 0...])
+} else {
+// Causal depthwise conv over [conv state; window], then SiLU.
+let convInput = concatenated([keep(convState), keep(qkv)], axis: 1)
+newConvState = keep(convInput[0..., (convInput.dim(1) - nKeep)...])
+let conv = gdn.conv1d(convInput)
+let convOut = keep(
+Qwen4ExpFusions.isEnabled ? Qwen4ExpFusions.silu(conv) : silu(conv))
+let convSplit = MLX.split(convOut, indices: [gdn.keyDim, 2 * gdn.keyDim], axis: -1)
+v = keep(convSplit[2].reshaped(1, S, gdn.numVHeads, gdn.headVDim))
+(q, k) = P.substage(
+"gdn.qk",
+{
+l2QK(
+q: convSplit[0].reshaped(1, S, gdn.numKHeads, gdn.headKDim),
+k: convSplit[1].reshaped(1, S, gdn.numKHeads, gdn.headKDim),
+headDim: gdn.headKDim)
+}, arrays: { [$0.0, $0.1, v] })
+}
+let (out, newSsmState) = P.substage(
+"gdn.recur",
+{
+PromptDelta(q: q, k: k, v: v, a: a, b: b, state: ssmState).update(gdn)
+}, arrays: { [$0.0, $0.1] })
+// As the shared prompt path: a one-request window drops the last
+// multirow step's batched states (they would stay resident).
+gdn.qwen4ClearRowBatch()
+let normedOut = P.substage("gdn.norm") { () -> MLXArray in
+if case .sigmoid = gdn.norm.gateActivation,
+let fused = Qwen4ExpGDNPrefill.promptNorm(
+out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
+{
+return fused
+}
+return gdn.gatedOutputNorm(out, gate: z)
+}
+let output = P.substage("gdn.out_proj") {
+Qwen4ExpAffineQMM.apply(gdn.outProj, normedOut.reshaped(1, S, -1))
+}
+return (
+tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
+[CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
+)
+}
+/// SPLIT_ROWS: rows 0 ..< S/2 (A) and S/2 ..< S (B) of one prompt window.
+/// in(A); prework(A); rec(A) with in(B) encoded right after it (no buffer
+/// shared, so MLX puts them in one barrier epoch); prework(B) with A's last
+/// three qkv rows as its conv history; rec(B) from A's state; the gated norm
+/// per half (row-wise), one concatenation, the whole-window out-projection.
+/// Same arithmetic per row and per step, checked at load
+/// (`preCheckSplit`). `DARKBLOOM_QWEN4_GDN_SPLIT_ROWS` -> `splitRows`, read
+/// per window.
+nonisolated(unsafe) static var splitRows: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_ROWS"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+nonisolated(unsafe) static var splitVerified = false
+@TaskLocal static var splitOverride: Bool?
+/// Full form: out(A) on `Qwen4ExpGDNHalfOut` beside rec(B), norm(A) beside
+/// prework(B). `DARKBLOOM_QWEN4_GDN_SPLIT_FULL` -> `splitFull`, read per
+/// window; needs `Qwen4ExpGDNHalfOut.verified`.
+nonisolated(unsafe) static var splitFull: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_SPLIT_FULL"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+@TaskLocal static var splitFullOverride: Bool?
+private static func splitRecurrent(
+_ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
+tieStates: Bool
+) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
+let S = inputs.dim(1)
+let h = S / 2
+let nKeep = gdn.convKernelSize - 1
+guard S >= 256, S % 8 == 0, h >= Qwen4ExpGDNPrefillSeq.minT, h > nKeep else { return nil }
+let coldStates = Qwen4ExpGDNPromptPlan.coldStates(for: gdn, dtype: inputs.dtype)
+let convState =
+states[0]?.conv
+?? coldStates?.conv
+?? MLXArray.zeros([1, nKeep, gdn.convDim], dtype: inputs.dtype)
+let ssmState =
+states[0]?.ssm
+?? coldStates?.ssm
+?? MLXArray.zeros([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], dtype: .float32)
+func prework(_ conv: MLXArray, _ qkv: MLXArray)
+-> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)?
+{
+Qwen4ExpGDNPrefillPrework.applyWithConvState(
+convState: conv, qkv: qkv, weight: gdn.conv1d.weight, bias: gdn.conv1d.bias,
+keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
+valueDim: gdn.headVDim)
+}
+func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
+state: MLXArray
+) -> (MLXArray, MLXArray)? {
+PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
+}
+// The whole-window path's own choice, per half (row-wise).
+func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
+if case .sigmoid = gdn.norm.gateActivation,
+let fused = Qwen4ExpGDNPrefill.promptNorm(
+out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
+{
+return fused
+}
+return gdn.gatedOutputNorm(out, gate: z)
+}
+let a0 = gdn.projectInputs(inputs[0..., ..<h, 0...], B: 1, S: h)
+guard let preA = prework(convState, a0.qkv),
+let recA = recur((preA.q, preA.k, preA.v), a: a0.a, b: a0.b, state: ssmState)
+else { return nil }
+// Encode in(B) after rec(A): an order-only dependency, no shared buffer.
+// Full form: A's gate rows are made contiguous here (the copy the gated
+// norm makes anyway), so norm(A) needs no barrier of its own later.
+let fullForm =
+(splitFullOverride ?? (splitFull && Qwen4ExpGDNHalfOut.verified))
+&& Qwen4ExpGDNHalfOut.supports(gdn.outProj) != nil
+// With the strided-gate norm (dadon's 2df37386) there is no copy to place.
+let zCopy = fullForm && !Qwen4ExpGDNGatedNorm.promptZStridedEnabled
+let zA = zCopy ? contiguous(a0.z) : a0.z
+let b0 = gdn.projectInputs(
+depends(
+input: inputs[0..., h..., 0...], dependencies: zCopy ? [recA.0, zA] : [recA.0]),
+B: 1, S: h)
+let convB =
+Qwen4ExpGDNPrefillPrework.reuseConvEnabled
+? (preA.convState ?? contiguous(a0.qkv[0..., (h - nKeep)..., 0...]))
+: contiguous(a0.qkv[0..., (h - nKeep)..., 0...])
+guard let preB = prework(convB, b0.qkv)
+else { return nil }
+let output: MLXArray
+let recB: (MLXArray, MLXArray)
+if fullForm, let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj) {
+// [prework(B), norm(A)] then [rec(B), out(A)]: order-only dependencies.
+guard let normA = norm(depends(input: recA.0, dependencies: [preB.q]), zA),
+let rB = recur(
+(depends(input: preB.q, dependencies: [normA]), preB.k, preB.v), a: b0.a,
+b: b0.b, state: recA.1),
+case let outA = Qwen4ExpGDNHalfOut.launch(
+depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half),
+let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
+else { return nil }
+recB = rB
+let inputB = normB.reshaped([h, -1])
+let joined =
+Qwen4ExpGDNHalfOut.launchJoined(first: outA, inputB, half)
+?? concatenated([outA, Qwen4ExpGDNHalfOut.launch(inputB, half)], axis: 0)
+output = joined.reshaped(1, S, -1)
+} else {
+guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
+let normA = norm(recA.0, a0.z), let normB = norm(rB.0, b0.z)
+else { return nil }
+recB = rB
+let normed = concatenated([normA, normB], axis: 1)
+output = Qwen4ExpAffineQMM.apply(gdn.outProj, normed.reshaped(1, S, -1))
+}
+gdn.qwen4ClearRowBatch()
+let newConvState = preB.convState ?? contiguous(b0.qkv[0..., (h - nKeep)..., 0...])
+let newSsmState = recB.1
+return (
+tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
+[CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
+)
+}
+/// Load check of SPLIT_ROWS on the first GDN layer: output and both
+/// states, split against whole, bit for bit, cold and warm states.
+static func preCheckSplit(_ gdn: Qwen35GatedDeltaNet?) {
+guard let gdn else { return }
+PromptDelta.reset()
+let start = DispatchTime.now().uptimeNanoseconds
+Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
+Qwen4ExpGDNHalfOut.preCheckJoin(gdn.outProj)
+var lines = [String]()
+let ok = (try? withError { error -> Bool in
+for (i, warm) in [false, true].enumerated() {
+let x = (MLXRandom.normal([1, 512, gdn.hiddenSize], key: MLXRandom.key(UInt64(6100 + i))) * 0.5)
+.asType(.bfloat16)
+var states: [CBv2RecurrentLayerState?] = [nil]
+if warm {
+let conv = (MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim], key: MLXRandom.key(6200)) * 0.5).asType(.bfloat16)
+let ssm = MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], key: MLXRandom.key(6201)) * 0.1
+states = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
+}
+guard let whole = $splitOverride.withValue(false, operation: { recurrent(gdn, x, states: states) }),
+let wc = whole.states.first?.conv, let ws = whole.states.first?.ssm
+else { lines.append("warm=\(warm): unavailable"); return false }
+// In-only form, and the full form where its out kernel passed.
+for full in Qwen4ExpGDNHalfOut.verified ? [false, true] : [false] {
+guard
+let split = $splitFullOverride.withValue(full, operation: {
+splitRecurrent(gdn, x, states: states, tieStates: false)
+}),
+let sc = split.states.first?.conv, let ss = split.states.first?.ssm
+else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
+try error.check()
+var same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+if !same, full, Qwen4ExpGDNHalfOut.joinVerified {
+Qwen4ExpGDNHalfOut.joinVerified = false
+lines.append("warm=\(warm) full=true join: DIFFERENT, join off")
+if let again = $splitFullOverride.withValue(true, operation: {
+splitRecurrent(gdn, x, states: states, tieStates: false)
+}),
+let ac = again.states.first?.conv, let as_ = again.states.first?.ssm
+{
+try error.check()
+same = try sameBits([again.output, ac, as_], [whole.output, wc, ws])
+}
+}
+lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
+if !same {
+if full { Qwen4ExpGDNHalfOut.verified = false; continue }
+return false
+}
+}
+}
+return true
+}) ?? false
+splitVerified = ok
+let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+FileHandle.standardError.write(
+Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
++ (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
++ "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
++ String(format: "; %.0f ms", ms)
++ "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
+if ok {
+preparePromptNorm(gdn)
+PromptDelta.prepare(gdn)
+}
+}
+private static let normVec4Mode: String = {
+let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_NORM_VEC4"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+return ["0", "false", "off", "no"].contains(r) ? "off" : (r == "force" ? "force" : "race")
+}()
+private static let normVec4Lock = NSLock()
+nonisolated(unsafe) private static var normVec4Selected = false
+static func promptNorm(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
+if normVec4Mode != "off", normVec4Lock.withLock({ normVec4Selected }),
+Qwen4ExpGDNGatedNorm.promptEnabled, Qwen4ExpGDNGatedNorm.promptZStridedEnabled,
+out.ndim == 4, out.dim(1) > 16, out.dim(-1) == 128, out.dtype == .bfloat16,
+gate.shape == out.shape, gate.dtype == .bfloat16,
+weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16,
+let v = launchPromptNormVec4(out: out, gate: gate, weight: weight, eps: eps)
+{
+return v
+}
+return Qwen4ExpGDNGatedNorm.applyPrompt(out: out, gate: gate, weight: weight, eps: eps)
+}
+private static func launchPromptNormVec4(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
+let rows = out.size / 128, tgs = (rows + 15) / 16
+guard tgs > 0 else { return nil }
+let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+let res = promptNormVec4Kernel(
+[contiguous(out), gate, contiguous(weight), epsilon],
+template: [("T", out.dtype)],
+grid: (32, tgs * 4, 1), threadGroup: (32, 4, 1),
+outputShapes: [out.shape], outputDTypes: [out.dtype])
+return res.count == 1 ? res[0] : nil
+}
+private static func preparePromptNorm(_ gdn: Qwen35GatedDeltaNet) {
+normVec4Lock.withLock { normVec4Selected = false }
+guard normVec4Mode != "off", Qwen4ExpGDNGatedNorm.promptEnabled,
+Qwen4ExpGDNGatedNorm.promptZStridedEnabled, Device.defaultDevice().deviceType == .gpu
+else { return }
+let t0 = DispatchTime.now().uptimeNanoseconds
+var note = "mismatch"
+let won = (try? withError { fault -> Bool in
+let w = gdn.norm.weight, eps = gdn.norm.eps, hv = gdn.numVHeads, zDim = hv * 128
+for (i, width) in [17, 77, 256, 512].enumerated() {
+let key = MLXRandom.split(key: MLXRandom.key(UInt64(0x4E56_0000 + i)), into: 2)
+let o = (MLXRandom.normal([1, width, hv, 128], key: key[0]) * Float(i == 2 ? 20 : 1)).asType(.bfloat16)
+let fused = (MLXRandom.normal([1, width, max(12_352, 8192 + zDim)], key: key[1]) * 3).asType(.bfloat16)
+let g = i % 2 == 1 ? fused[0..., 0..., 8192 ..< (8192 + zDim)].reshaped(1, width, hv, 128)
+: (MLXRandom.normal([1, width, hv, 128], key: key[1]) * 3).asType(.bfloat16)
+guard let got = launchPromptNormVec4(out: o, gate: g, weight: w, eps: eps) else { return false }
+let ref = Qwen4ExpGDNGatedNorm.launchPrompt(out: o, gate: g, weight: w, eps: eps)
+try fault.check()
+guard try sameBits([got], [ref]) else { return false }
+}
+if normVec4Mode == "force" { note = "forced"; return true }
+// 8 distinct fused [1, 256, 12352] buffers (~64 MB >> 48 MB SLC, cutoff=0.985)
+let bufs: [(MLXArray, MLXArray)] = (0 ..< 8).map { i in
+let key = MLXRandom.split(key: MLXRandom.key(UInt64(0x4E56_1000 + i)), into: 2)
+let o = MLXRandom.normal([1, 256, hv, 128], key: key[0]).asType(.bfloat16)
+let f = MLXRandom.normal([1, 256, max(12_352, 8192 + zDim)], key: key[1]).asType(.bfloat16)
+return (o, f[0..., 0..., 8192 ..< (8192 + zDim)].reshaped(1, 256, hv, 128))
+}
+try checkedEval(bufs.flatMap { [$0.0, $0.1] })
+let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+bufs.map { (o, g) in
+alt ? launchPromptNormVec4(out: o, gate: g, weight: w, eps: eps)!
+: Qwen4ExpGDNGatedNorm.launchPrompt(out: o, gate: g, weight: w, eps: eps)
+}
+}
+note = String(format: "%@ ratio=%.4f", r.won ? "selected" : "kept scalar", r.ratio)
+return r.won
+}) ?? false
+normVec4Lock.withLock { normVec4Selected = won }
+let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+FileHandle.standardError.write(Data(String(format: "[qwen4-gdn-prompt-norm-v4] %@, %.0f ms\n", note, ms).utf8))
+}
+private static let promptNormVec4Kernel = MLXFast.metalKernel(
+name: "qwen4_gdn_prompt_gated_norm_vec4_r4",
+inputNames: ["x", "gate", "w", "eps"], outputNames: ["y"],
+        source: """
+            constexpr int D = 128;
+            const uint l4 = thread_index_in_simdgroup * 4u;
+            const uint hv = uint(gate_shape[2]), s_len = uint(gate_shape[1]);
+            const uint total = uint(gate_shape[0]) * s_len * hv;
+            const int64_t gs0 = gate_strides[0], gs1 = gate_strides[1], gs2 = gate_strides[2], gs3 = gate_strides[3];
+            const bool fast = (gs3 == 1 && (gs2 & 3) == 0 && (gs1 & 3) == 0 && (gs0 & 3) == 0
+                && (reinterpret_cast<ulong>(gate) & 7ul) == 0 && (reinterpret_cast<ulong>(w) & 7ul) == 0);
+            const vec<T, 4> wv = fast ? *(const device vec<T, 4>*)(w + l4)
+                : vec<T, 4>(w[l4], w[l4+1], w[l4+2], w[l4+3]);
+            const float ev = eps[0];
+            const uint base_row = (threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup) * 4u;
+            #pragma clang loop unroll(disable)
+            for (uint k = 0u; k < 4u; ++k) {
+              const uint row = base_row + k;
+              if (row >= total) break;
+              const uint b_idx = row / (s_len * hv), rem = row % (s_len * hv), t_idx = rem / hv, h_idx = rem % hv;
+              const size_t gb = size_t(b_idx) * size_t(gs0) + size_t(t_idx) * size_t(gs1) + size_t(h_idx) * size_t(gs2);
+              const vec<T, 4> xv = *(const device vec<T, 4>*)(x + size_t(row) * D + l4);
+              const vec<T, 4> gv = fast ? *(const device vec<T, 4>*)(gate + gb + l4)
+                  : vec<T, 4>(gate[gb + l4*gs3], gate[gb + (l4+1)*gs3], gate[gb + (l4+2)*gs3], gate[gb + (l4+3)*gs3]);
+              float acc = 0.0f;
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) { const float fx = float(xv[i]); acc += fx * fx; }
+              acc = simd_sum(acc);
+              const float inv = metal::precise::rsqrt(acc * (1.0f / float(D)) + ev);
+              vec<T, 4> yv;
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) {
+                const T normed = wv[i] * static_cast<T>(float(xv[i]) * inv);
+                const float g = Qwen4NormSigmoid()(static_cast<float>(gv[i]));
+                yv[i] = static_cast<T>(g * static_cast<float>(normed));
+              }
+              *(device vec<T, 4>*)(y + size_t(row) * D + l4) = yv;
+            }
+            """,
+header: Qwen4ExpGDNGatedNorm.header, ensureRowContiguous: false)
+/// The `qwen4L2` q/k normalization of `Qwen35GatedDeltaNet.normalizedQK`.
+private static func l2QK(q: MLXArray, k: MLXArray, headDim: Int) -> (MLXArray, MLXArray) {
+let dtype = q.dtype
+let scale = MLXArray(pow(Float(headDim), -0.5)).asType(dtype)
+if Qwen4ExpFusions.isEnabled {
+let (qNormed, kNormed) = Qwen4ExpFusions.l2QK(q: q, k: k, scale: scale)
+return (Qwen4ExpActivation.keep(qNormed), Qwen4ExpActivation.keep(kNormed))
+}
+let qNormed = q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale
+let kNormed = k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6)
+return (Qwen4ExpActivation.keep(qNormed), Qwen4ExpActivation.keep(kNormed))
+}
+}
 /// The prompt-window prework of a Qwen4 GDN layer in one launch: the causal
 /// depthwise conv over [conv state; window], SiLU, the L2 norm of every q and
 /// k head and the q scale, writing contiguous q, k and v. One simdgroup per
@@ -384,244 +497,264 @@ enum Qwen4ExpGDNPrefill {
 /// proved bit-identical at prompt widths, here in one launch with no conv
 /// input or conv output materialized. Kill: DARKBLOOM_QWEN4_GDN_PREFILL_PREWORK=0.
 enum Qwen4ExpGDNPrefillPrework {
-    static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_PREWORK"
-    static let enabledByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
-
-    /// Emit `newConvState` `[1, 3, C]` in the same prework launch, eliminating
-    /// 30 separate copy kernels per prefill. Kill: `DARKBLOOM_QWEN4_GDN_PREFILL_CS=0`.
-    static let fuseConvStateEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_CS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    private struct LaunchKey: Hashable {
-        let steps: Int
-        let keyHeads: Int
-        let valueHeads: Int
-        let channels: Int
-        let sliding: Bool
-        let stream: Bool
-    }
-    private static let launchLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-    nonisolated(unsafe) private static var scale128Cached: MLXArray?
-
-    private static func scale128() -> MLXArray {
-        launchLock.withLock {
-            if let s = scale128Cached { return s }
-            let s = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
-            eval(s)
-            scale128Cached = s
-            return s
-        }
-    }
-
-    /// Reuse `preA.convState` instead of slicing/copying `a0.qkv`.
-    /// Kill: `DARKBLOOM_QWEN4_GDN_REUSE_CONV=0`.
-    static let reuseConvEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_REUSE_CONV")
-
-    /// `(q, k, v, convState?)` `[1, S, H, 128]` + optional `[1, 3, C]`.
-    static func applyWithConvState(
-        convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
-        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
-    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)? {
-        if fuseConvStateEnabled, qkv.ndim == 3, qkv.dim(1) >= 3 {
-            let channels = 2 * keyHeads * keyDim + valueHeads * valueDim
-            guard isEnabled, Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
-                GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
-                ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-                bias == nil, keyDim == 128, valueDim == 128,
-                qkv.dim(0) == 1, qkv.dim(2) == channels, qkv.dtype == .bfloat16,
-                convState.ndim == 3, convState.dim(0) == 1, convState.dim(1) == 3,
-                convState.dim(2) == channels, convState.dtype == .bfloat16,
-                weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4,
-                weight.dim(2) == 1, weight.dtype == .bfloat16
-            else { return nil }
-            let outputs = csOutputs(
-                [convState, qkv, weight, scale128()], keyHeads: keyHeads, valueHeads: valueHeads)
-            guard outputs.count == 4 else { return nil }
-            return (outputs[0], outputs[1], outputs[2], outputs[3])
-        }
-        guard let base = apply(
-            convState: convState, qkv: qkv, weight: weight, bias: bias,
-            keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
-        else { return nil }
-        return (base.q, base.k, base.v, nil)
-    }
-
-    /// DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE=0 keeps one output row per SIMD group.
-    private static let slideEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) private static var useSliding = false
-    /// Streaming 4-row sliding prework (`55 GPR <= 64, 0 B spill, 0 B TGP, -39% text`
-    /// vs `slide4_vec`'s `108 GPR`). Env: `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM=0|race|force`.
-    private static let slideStreamMode: String = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
-        if ["0", "false", "off", "no"].contains(raw) { return "off" }
-        return raw == "force" ? "force" : "race"
-    }()
-    nonisolated(unsafe) private static var useSlidingStream = false
-
-    /// Check all four outputs, including raw conv history, on strided fused
-    /// projection views. The timing samples use distinct, evaluated inputs.
-    static func prepareSliding(_ gdn: Qwen35GatedDeltaNet) {
-        guard slideEnabled, isEnabled, fuseConvStateEnabled, Qwen4ExpGDNPrefill.isEnabled,
-            Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
-            GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
-            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            gdn.numKHeads == 16, gdn.numVHeads == 32, gdn.headKDim == 128, gdn.headVDim == 128,
-            gdn.conv1d.bias == nil, gdn.conv1d.weight.shape == [8192, 4, 1],
-            gdn.conv1d.weight.dtype == .bfloat16
-        else { return }
-        let passed = (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
-            var inputs = [[MLXArray]]()
-            for (i, t) in [512, 512, 512, 68].enumerated() {
-                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9320 + i)), into: 2)
-                let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
-                let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                    : MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
-                let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
-                try error.check()
-                try checkedEval(args)
-                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false)
-                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true)
-                try error.check()
-                guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
-                    return false
-                }
-                if t == 512 { inputs.append(args) }
-            }
-            try error.check()
-            let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                "GDN sliding prework", outputs: 4
-            ) { sliding, i in
-                let result = csOutputs(inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding)
-                try error.check()
-                return result
-            }
-            try error.check()
-            return faster
-        }) ?? false
-        launchLock.withLock { useSliding = passed }
-        guard slideStreamMode != "off" else { return }
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        var ratioNote = ""
-        let streamWon = (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
-            for (i, t) in [512, 512, 512, 68].enumerated() {
-                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9420 + i)), into: 2)
-                let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
-                let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                    : MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
-                let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
-                try error.check(); try checkedEval(args)
-                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false, streamProbe: false)
-                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true, streamProbe: true)
-                try error.check()
-                guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
-                    ratioNote = "DIFF"; return false
-                }
-            }
-            if slideStreamMode == "force" { ratioNote = "forced"; return true }
-            // 8 distinct fused [1, 512, 12352] buffers (~96 MiB >> 48 MB SLC, cutoff=0.985)
-            let count = 8
-            var raceArgs = [[MLXArray]]()
-            for i in 0 ..< count {
-                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9500 + i)), into: 2)
-                let fused = MLXRandom.normal([1, 512, 12_352], key: key[0]).asType(.bfloat16)
-                let st = MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
-                raceArgs.append([st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale])
-            }
-            eval(raceArgs.flatMap { $0 }); try error.check()
-            func bench(_ alt: Bool) -> Double {
-                var best = Double.greatestFiniteMagnitude
-                for r in 0 ..< 3 {
-                    let s0 = DispatchTime.now().uptimeNanoseconds
-                    var outs = [MLXArray]()
-                    for a in raceArgs {
-                        outs += csOutputs(
-                            a, keyHeads: 16, valueHeads: 32,
-                            probe: alt ? true : passed, streamProbe: alt)
-                    }
-                    eval(outs)
-                    let dt = Double(DispatchTime.now().uptimeNanoseconds - s0)
-                    if r > 0 && dt < best { best = dt }
-                }
-                return best
-            }
-            let baseNs = bench(false), altNs = bench(true), ratio = altNs / baseNs
-            ratioNote = String(format: "ratio=%.4f", ratio)
-            return ratio < 0.985
-        }) ?? false
-        launchLock.withLock {
-            useSlidingStream = streamWon
-            if streamWon { useSliding = true }
-        }
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
-        FileHandle.standardError.write(
-            Data(String(format: "[qwen4-gdn-slide-stream] %@ (%@), %.0f ms\n", streamWon ? "selected" : "kept", ratioNote, ms).utf8))
-    }
-
-    private static func csOutputs(
-        _ args: [MLXArray], keyHeads: Int, valueHeads: Int,
-        probe: Bool? = nil, streamProbe: Bool? = nil
-    ) -> [MLXArray] {
-        let steps = args[1].dim(1)
-        let channels = args[1].dim(2)
-        let eligible = keyHeads == 16 && valueHeads == 32 && steps >= 64 && steps.isMultiple(of: 4)
-        guard probe != true || eligible else { return [] }
-        let (launch, sliding, _) = launchLock.withLock {
-            () -> (MLXFast.MLXFastKernel.Launch, Bool, Bool) in
-            let sliding = eligible && (probe ?? useSliding)
-            let stream = sliding && (streamProbe ?? useSlidingStream)
-            let key = LaunchKey(
-                steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
-                sliding: sliding, stream: stream)
-            if let cached = launchCache[key] { return (cached, sliding, stream) }
-            let kObj = stream ? slidingStreamKernel : (sliding ? slidingKernel : csKernel)
-            let built = kObj.prepare(
-                template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
-                grid: (32, sliding ? steps / 4 : steps, 2 * keyHeads + valueHeads),
-                threadGroup: (32, 1, 1),
-                outputShapes: [
-                    [1, steps, keyHeads, 128], [1, steps, keyHeads, 128],
-                    [1, steps, valueHeads, 128], [1, 3, channels],
-                ],
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
-            if launchCache.count < 64 { launchCache[key] = built }
-            return (built, sliding, stream)
-        }
-        let outputs = launch(args)
-        guard outputs.count == 4, outputs.allSatisfy({ $0.dtype == .bfloat16 }),
-            outputs[0].shape == [1, steps, keyHeads, 128], outputs[1].shape == outputs[0].shape,
-            outputs[2].shape == [1, steps, valueHeads, 128], outputs[3].shape == [1, 3, channels]
-        else {
-            guard probe == nil, sliding else { return [] }
-            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false, streamProbe: false)
-        }
-        return outputs
-    }
-
-    private static let csKernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_gdn_prefill_prework_cs",
-        inputNames: ["st", "xin", "w", "qs"],
-        outputNames: ["qn", "kn", "vn", "cs"],
+static let envFlag = "DARKBLOOM_QWEN4_GDN_PREFILL_PREWORK"
+static let enabledByEnvironment: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot[envFlag]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+/// Emit `newConvState` `[1, 3, C]` in the same prework launch, eliminating
+/// 30 separate copy kernels per prefill. Kill: `DARKBLOOM_QWEN4_GDN_PREFILL_CS=0`.
+static let fuseConvStateEnabled: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_CS"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+private struct LaunchKey: Hashable {
+let steps: Int
+let keyHeads: Int
+let valueHeads: Int
+let channels: Int
+let sliding: Bool
+let streamMode: Int
+}
+private static let launchLock = NSLock()
+nonisolated(unsafe) private static var launchCache:
+[LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+nonisolated(unsafe) private static var scale128Cached: MLXArray?
+private static func scale128() -> MLXArray {
+launchLock.withLock {
+if let s = scale128Cached { return s }
+let s = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+eval(s)
+scale128Cached = s
+return s
+}
+}
+/// Reuse `preA.convState` instead of slicing/copying `a0.qkv`.
+/// Kill: `DARKBLOOM_QWEN4_GDN_REUSE_CONV=0`.
+static let reuseConvEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_REUSE_CONV")
+/// `(q, k, v, convState?)` `[1, S, H, 128]` + optional `[1, 3, C]`.
+static func applyWithConvState(
+convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
+keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
+) -> (q: MLXArray, k: MLXArray, v: MLXArray, convState: MLXArray?)? {
+if fuseConvStateEnabled, qkv.ndim == 3, qkv.dim(1) >= 3 {
+let channels = 2 * keyHeads * keyDim + valueHeads * valueDim
+guard isEnabled, Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
+GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
+ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+bias == nil, keyDim == 128, valueDim == 128,
+qkv.dim(0) == 1, qkv.dim(2) == channels, qkv.dtype == .bfloat16,
+convState.ndim == 3, convState.dim(0) == 1, convState.dim(1) == 3,
+convState.dim(2) == channels, convState.dtype == .bfloat16,
+weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4,
+weight.dim(2) == 1, weight.dtype == .bfloat16
+else { return nil }
+let outputs = csOutputs(
+[convState, qkv, weight, scale128()], keyHeads: keyHeads, valueHeads: valueHeads)
+guard outputs.count == 4 else { return nil }
+return (outputs[0], outputs[1], outputs[2], outputs[3])
+}
+guard let base = apply(
+convState: convState, qkv: qkv, weight: weight, bias: bias,
+keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+else { return nil }
+return (base.q, base.k, base.v, nil)
+}
+/// DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE=0 keeps one output row per SIMD group.
+private static let slideEnabled: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+nonisolated(unsafe) private static var useSliding = false
+/// Streaming 4-row sliding prework (`57 GPR <= 64, 0 B spill, 0 B TGP`).
+/// Env: `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM=0|race|force`.
+private static let slideStreamMode: String = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_STREAM"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+if ["0", "false", "off", "no"].contains(raw) { return "off" }
+return raw == "force" ? "force" : "race"
+}()
+/// Wide streaming prework (`s8`: 8 rows/SG × 4 SG/TG; `s16`: 16 rows/SG × 2 SG/TG;
+/// both `57 GPR, 0 B spill, 0 B TGP, 0 allocas`, 8×–16× fewer TGs, -21%/-32% row reads).
+/// Env: `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_WIDE=0|race|force8|force16`.
+private static let slideWideMode: String = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_WIDE"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+if ["0", "false", "off", "no"].contains(raw) { return "off" }
+if raw == "force8" || raw == "force" { return "force8" }
+return raw == "force16" ? "force16" : "race"
+}()
+nonisolated(unsafe) private static var useSlidingStream = false
+nonisolated(unsafe) private static var selectedStreamMode = 0
+/// Check all four outputs, including raw conv history, on strided fused
+/// projection views. The timing samples use distinct, evaluated inputs.
+static func prepareSliding(_ gdn: Qwen35GatedDeltaNet) {
+guard slideEnabled, isEnabled, fuseConvStateEnabled, Qwen4ExpGDNPrefill.isEnabled,
+Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
+GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
+ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+gdn.numKHeads == 16, gdn.numVHeads == 32, gdn.headKDim == 128, gdn.headVDim == 128,
+gdn.conv1d.bias == nil, gdn.conv1d.weight.shape == [8192, 4, 1],
+gdn.conv1d.weight.dtype == .bfloat16
+else { return }
+let passed = (try? withError { error -> Bool in
+CBv2DeferredHostFill.resolveBeforeEvaluation()
+let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+var inputs = [[MLXArray]]()
+for (i, t) in [512, 512, 512, 68].enumerated() {
+let key = MLXRandom.split(key: MLXRandom.key(UInt64(9320 + i)), into: 2)
+let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
+let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+: MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
+try error.check()
+try checkedEval(args)
+let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false)
+let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true)
+try error.check()
+guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
+return false
+}
+if t == 512 { inputs.append(args) }
+}
+try error.check()
+let faster = try Qwen4ExpKernelChoice.preferAlternative(
+"GDN sliding prework", outputs: 4
+) { sliding, i in
+let result = csOutputs(inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding)
+try error.check()
+return result
+}
+try error.check()
+return faster
+}) ?? false
+launchLock.withLock { useSliding = passed }
+guard slideStreamMode != "off" || slideWideMode != "off" else { return }
+let t0 = DispatchTime.now().uptimeNanoseconds
+var ratioNote = ""
+var bestMode = 0
+let streamWon = (try? withError { error -> Bool in
+CBv2DeferredHostFill.resolveBeforeEvaluation()
+let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+var ok = [false, false, false, false]
+for m in 1 ... 3 {
+if m == 1 && slideStreamMode == "off" { continue }
+if m >= 2 && slideWideMode == "off" { continue }
+var matched = true
+for (i, t) in [512, 256, 256, 64].enumerated() {
+let key = MLXRandom.split(key: MLXRandom.key(UInt64(9420 + i)), into: 2)
+let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
+let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+: MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
+try error.check(); try checkedEval(args)
+let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false, streamModeProbe: 0)
+let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true, streamModeProbe: m)
+try error.check()
+guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
+matched = false; break
+}
+}
+ok[m] = matched
+}
+if slideWideMode == "force16", ok[3] { bestMode = 3; ratioNote = "forced=s16"; return true }
+if slideWideMode == "force8", ok[2] { bestMode = 2; ratioNote = "forced=s8"; return true }
+if slideStreamMode == "force", ok[1] { bestMode = 1; ratioNote = "forced=s4"; return true }
+// 16 distinct [1, 256, 12352] fused buffers (~96 MiB >> 48 MB SLC, matches SPLIT_ROWS h=256).
+var raceArgs = [[MLXArray]]()
+for i in 0 ..< 16 {
+let key = MLXRandom.split(key: MLXRandom.key(UInt64(9500 + i)), into: 2)
+let fused = MLXRandom.normal([1, 256, 12_352], key: key[0]).asType(.bfloat16)
+let st = MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+raceArgs.append([st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale])
+}
+eval(raceArgs.flatMap { $0 }); try error.check()
+let labels = ["base", "s4", "s8", "s16"]
+var notes = [String]()
+for m in 1 ... 3 where ok[m] {
+let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+let pick = alt ? m : bestMode
+return raceArgs.flatMap {
+csOutputs($0, keyHeads: 16, valueHeads: 32, probe: pick > 0 ? true : passed, streamModeProbe: pick)
+}
+}
+notes.append(String(format: "%@=%.4f", labels[m], r.ratio))
+if r.won { bestMode = m }
+}
+ratioNote = notes.isEmpty ? "DIFF" : notes.joined(separator: " ")
+return bestMode > 0
+}) ?? false
+launchLock.withLock {
+useSlidingStream = streamWon
+selectedStreamMode = streamWon ? bestMode : 0
+if streamWon { useSliding = true }
+}
+let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+let picked = ["base", "s4", "s8", "s16"][streamWon ? bestMode : 0]
+FileHandle.standardError.write(
+Data(String(format: "[qwen4-gdn-slide-stream] %@ (%@; %@), %.0f ms\n", streamWon ? "selected" : "kept", picked, ratioNote, ms).utf8))
+}
+private static func streamSpec(_ mode: Int) -> (rows: Int, sgs: Int) {
+mode == 3 ? (16, 2) : (mode == 2 ? (8, 4) : (4, 1))
+}
+private static func csOutputs(
+_ args: [MLXArray], keyHeads: Int, valueHeads: Int,
+probe: Bool? = nil, streamModeProbe: Int? = nil
+) -> [MLXArray] {
+let steps = args[1].dim(1)
+let channels = args[1].dim(2)
+let eligible4 = keyHeads == 16 && valueHeads == 32 && steps >= 64 && steps.isMultiple(of: 4)
+guard probe != true || eligible4 else { return [] }
+let (launch, sliding) = launchLock.withLock {
+() -> (MLXFast.MLXFastKernel.Launch, Bool) in
+let sliding = eligible4 && (probe ?? useSliding)
+var mode = sliding ? (streamModeProbe ?? selectedStreamMode) : 0
+if mode >= 2 && !steps.isMultiple(of: streamSpec(mode).rows) {
+mode = slideStreamMode != "off" ? 1 : 0
+}
+let key = LaunchKey(
+steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
+sliding: sliding, streamMode: mode)
+if let cached = launchCache[key] { return (cached, sliding) }
+let spec = mode > 0 ? streamSpec(mode) : (sliding ? 4 : 1, 1)
+let yGroups = mode > 0 ? ((steps / spec.0) + spec.1 - 1) / spec.1 : (steps / spec.0)
+let kObj = mode > 0 ? slidingStreamKernel : (sliding ? slidingKernel : csKernel)
+var tpl: [(String, any KernelTemplateArg)] = [
+("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+]
+if mode > 0 { tpl += [("ROWS", spec.0), ("SGS", spec.1)] }
+let built = kObj.prepare(
+template: tpl,
+grid: (32, yGroups * spec.1, 2 * keyHeads + valueHeads),
+threadGroup: (32, spec.1, 1),
+outputShapes: [
+[1, steps, keyHeads, 128], [1, steps, keyHeads, 128],
+[1, steps, valueHeads, 128], [1, 3, channels],
+],
+outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16])
+if launchCache.count < 64 { launchCache[key] = built }
+return (built, sliding)
+}
+let outputs = launch(args)
+guard outputs.count == 4, outputs.allSatisfy({ $0.dtype == .bfloat16 }),
+outputs[0].shape == [1, steps, keyHeads, 128], outputs[1].shape == outputs[0].shape,
+outputs[2].shape == [1, steps, valueHeads, 128], outputs[3].shape == [1, 3, channels]
+else {
+guard probe == nil, sliding else { return [] }
+return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false, streamModeProbe: 0)
+}
+return outputs
+}
+private static let csKernel = MLXFast.metalKernel(
+name: "darkbloom_qwen4_gdn_prefill_prework_cs",
+inputNames: ["st", "xin", "w", "qs"],
+outputNames: ["qn", "kn", "vn", "cs"],
         source: """
             constexpr int D = 128;
             constexpr int KEPT = 3;
@@ -660,21 +793,18 @@ enum Qwen4ExpGDNPrefillPrework {
             }
             \(qkStore)
             """,
-        header: csHeader, ensureRowContiguous: false)
-
-    // Four consecutive outputs share seven input rows and four weights.
-    // The final tile saves raw QKV rows 4, 5 and 6 of its seven-row window.
-    // `slidingVecEnabled` swaps in `slidingVecKernel`.
-    private static let slidingKernel =
-        (slidingVecEnabled ? slidingVecKernel : nil) ?? slidingScalarKernel
-
-    private static let slidingScalarKernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_gdn_prefill_slide4",
-        inputNames: ["st", "xin", "w", "qs"],
-        outputNames: ["qn", "kn", "vn", "cs"],
-        source: slidingSource,
-        header: csHeader, ensureRowContiguous: false)
-
+header: csHeader, ensureRowContiguous: false)
+// Four consecutive outputs share seven input rows and four weights.
+// The final tile saves raw QKV rows 4, 5 and 6 of its seven-row window.
+// `slidingVecEnabled` swaps in `slidingVecKernel`.
+private static let slidingKernel =
+(slidingVecEnabled ? slidingVecKernel : nil) ?? slidingScalarKernel
+private static let slidingScalarKernel = MLXFast.metalKernel(
+name: "darkbloom_qwen4_gdn_prefill_slide4",
+inputNames: ["st", "xin", "w", "qs"],
+outputNames: ["qn", "kn", "vn", "cs"],
+source: slidingSource,
+header: csHeader, ensureRowContiguous: false)
     private static let slidingSource = """
             constexpr int D = 128;
             const uint lane = thread_index_in_simdgroup;
@@ -722,22 +852,20 @@ enum Qwen4ExpGDNPrefillPrework {
                 \(qkStore)
             }
             """
-
-    /// VEC: tiles past the first (the only one that reads the conv state)
-    /// load each window row's four channels and each channel's four taps as
-    /// one vector where the views are unit-stride, instead of 28 + 16 scalar
-    /// loads; the stride test runs once per tile, not per load. The same
-    /// values reach the same fp32 conv sums, so the bits are the scalar
-    /// kernel's (`prepareSliding` checks them against the unfused prework).
-    /// M5 Max bench, 512 rows: 42.6 -> 30.1 us.
-    /// `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC=0` keeps the scalar loads.
-    private static let slidingVecEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    private static let slidingVecKernel: MLXFast.MLXFastKernel? = {
+/// VEC: tiles past the first (the only one that reads the conv state)
+/// load each window row's four channels and each channel's four taps as
+/// one vector where the views are unit-stride, instead of 28 + 16 scalar
+/// loads; the stride test runs once per tile, not per load. The same
+/// values reach the same fp32 conv sums, so the bits are the scalar
+/// kernel's (`prepareSliding` checks them against the unfused prework).
+/// M5 Max bench, 512 rows: 42.6 -> 30.1 us.
+/// `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC=0` keeps the scalar loads.
+private static let slidingVecEnabled: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+private static let slidingVecKernel: MLXFast.MLXFastKernel? = {
         let loads = """
             T tile[4][4];
             #pragma clang loop unroll(full)
@@ -794,37 +922,37 @@ enum Qwen4ExpGDNPrefillPrework {
                 thread const T* rows = rows4[i];
                 thread const T* taps = taps4[i];
             """
-        guard slidingSource.components(separatedBy: loads).count == 2 else { return nil }
-        return MLXFast.metalKernel(
-            name: "darkbloom_qwen4_gdn_prefill_slide4_vec",
-            inputNames: ["st", "xin", "w", "qs"],
-            outputNames: ["qn", "kn", "vn", "cs"],
-            source: slidingSource.replacingOccurrences(of: loads, with: vecLoads),
-            header: csHeader, ensureRowContiguous: false)
-    }()
-
-    private static let slidingStreamKernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_gdn_prefill_slide4_stream",
-        inputNames: ["st", "xin", "w", "qs"],
-        outputNames: ["qn", "kn", "vn", "cs"],
+guard slidingSource.components(separatedBy: loads).count == 2 else { return nil }
+return MLXFast.metalKernel(
+name: "darkbloom_qwen4_gdn_prefill_slide4_vec",
+inputNames: ["st", "xin", "w", "qs"],
+outputNames: ["qn", "kn", "vn", "cs"],
+source: slidingSource.replacingOccurrences(of: loads, with: vecLoads),
+header: csHeader, ensureRowContiguous: false)
+}()
+private static let slidingStreamKernel = MLXFast.metalKernel(
+name: "darkbloom_qwen4_gdn_prefill_slide4_stream",
+inputNames: ["st", "xin", "w", "qs"],
+outputNames: ["qn", "kn", "vn", "cs"],
         source: """
             constexpr int D = 128;
             const uint lane = thread_index_in_simdgroup;
-            const uint t0 = 4 * threadgroup_position_in_grid.y;
-            const uint head = threadgroup_position_in_grid.z;
             const uint S = uint(xin_shape[1]);
+            const uint t0 = uint(ROWS) * (threadgroup_position_in_grid.y * uint(SGS) + simdgroup_index_in_threadgroup);
+            if (t0 >= S) return;
+            const uint head = threadgroup_position_in_grid.z;
             const uint C = uint(2 * HK + HV) * D;
             const uint c0 = head * D + lane * 4;
             const int64_t ss1 = int64_t(st_strides[1]), ss2 = int64_t(st_strides[2]);
             const int64_t xs1 = int64_t(xin_strides[1]), xs2 = int64_t(xin_strides[2]);
             const int64_t ws0 = int64_t(w_strides[0]), ws1 = int64_t(w_strides[1]);
-            const bool fast = (t0 != 0 && xs2 == 1 && ws1 == 1 && (xs1 & 3) == 0 && (ws0 & 3) == 0
+            const bool fast = (xs2 == 1 && ws1 == 1 && (xs1 & 3) == 0 && (ws0 & 3) == 0
                 && (reinterpret_cast<ulong>(xin) & 7ul) == 0 && (reinterpret_cast<ulong>(w) & 7ul) == 0);
             vec<T, 4> r0 = q4_load_row<T>(fast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
             vec<T, 4> r1 = q4_load_row<T>(fast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
             vec<T, 4> r2 = q4_load_row<T>(fast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
             #pragma clang loop unroll(disable)
-            for (int u = 0; u < 4; ++u) {
+            for (int u = 0; u < ROWS; ++u) {
               const vec<T, 4> r3 = q4_load_row<T>(fast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
               T x[4];
               #pragma clang loop unroll(full)
@@ -850,7 +978,7 @@ enum Qwen4ExpGDNPrefillPrework {
               }
               \(qkStore)
             }
-            if (t0 + 4 == S) {
+            if (t0 + uint(ROWS) == S) {
               if (fast) {
                 *(device vec<T, 4>*)(cs + 0 * C + c0) = r0;
                 *(device vec<T, 4>*)(cs + 1 * C + c0) = r1;
@@ -869,7 +997,7 @@ enum Qwen4ExpGDNPrefillPrework {
                 bool fast, uint r, uint c0,
                 const device U* st, int64_t ss1, int64_t ss2,
                 const device U* xin, int64_t xs1, int64_t xs2) {
-              if (fast) return *(const device vec<U, 4>*)(xin + (r - 3) * xs1 + c0);
+              if (fast && r >= 3u) return *(const device vec<U, 4>*)(xin + (r - 3) * xs1 + c0);
               vec<U, 4> v;
               #pragma clang loop unroll(full)
               for (int i = 0; i < 4; ++i) {
@@ -879,8 +1007,7 @@ enum Qwen4ExpGDNPrefillPrework {
               return v;
             }
             """,
-        ensureRowContiguous: false, mathMode: .safe)
-
+ensureRowContiguous: false, mathMode: .safe)
     private static let csHeader = """
         struct Qwen4PreworkSigmoid {
           template <typename U>
@@ -890,7 +1017,6 @@ enum Qwen4ExpGDNPrefillPrework {
           }
         };
         """
-
     private static let qkStore = """
         T total = static_cast<T>(0);
         for (int i = 0; i < 4; i++) {
@@ -910,42 +1036,40 @@ enum Qwen4ExpGDNPrefillPrework {
             dst[i] = y;
         }
         """
-
-    /// `(q, k, v)` `[1, S, H, 128]` from `qkv` `[1, S, 2·Hk·128 + Hv·128]`
-    /// and the conv state `[1, K-1, C]`; nil where not covered.
-    static func apply(
-        convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
-        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
-    ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
-        let channels = 2 * keyHeads * keyDim + valueHeads * valueDim
-        guard isEnabled, Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
-            GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
-            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            bias == nil, keyDim == 128, valueDim == 128,
-            qkv.ndim == 3, qkv.dim(0) == 1, qkv.dim(2) == channels, qkv.dtype == .bfloat16,
-            convState.ndim == 3, convState.dim(0) == 1, convState.dim(1) == 3,
-            convState.dim(2) == channels, convState.dtype == .bfloat16,
-            weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4, weight.dim(2) == 1,
-            weight.dtype == .bfloat16
-        else { return nil }
-        let steps = qkv.dim(1)
-        let scale = MLXArray(pow(Float(keyDim), -0.5)).asType(.bfloat16).reshaped([1])
-        let outputs = kernel(
-            [convState, qkv, weight, scale],
-            template: [("T", qkv.dtype), ("HK", keyHeads), ("HV", valueHeads)],
-            grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
-            outputShapes: [
-                [1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
-                [1, steps, valueHeads, valueDim],
-            ],
-            outputDTypes: [qkv.dtype, qkv.dtype, qkv.dtype])
-        return (outputs[0], outputs[1], outputs[2])
-    }
-
-    private static let kernel = MLXFast.metalKernel(
-        name: "darkbloom_qwen4_gdn_prefill_prework",
-        inputNames: ["st", "xin", "w", "qs"],
-        outputNames: ["qn", "kn", "vn"],
+/// `(q, k, v)` `[1, S, H, 128]` from `qkv` `[1, S, 2·Hk·128 + Hv·128]`
+/// and the conv state `[1, K-1, C]`; nil where not covered.
+static func apply(
+convState: MLXArray, qkv: MLXArray, weight: MLXArray, bias: MLXArray?,
+keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
+) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
+let channels = 2 * keyHeads * keyDim + valueHeads * valueDim
+guard isEnabled, Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
+GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
+ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+bias == nil, keyDim == 128, valueDim == 128,
+qkv.ndim == 3, qkv.dim(0) == 1, qkv.dim(2) == channels, qkv.dtype == .bfloat16,
+convState.ndim == 3, convState.dim(0) == 1, convState.dim(1) == 3,
+convState.dim(2) == channels, convState.dtype == .bfloat16,
+weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4, weight.dim(2) == 1,
+weight.dtype == .bfloat16
+else { return nil }
+let steps = qkv.dim(1)
+let scale = MLXArray(pow(Float(keyDim), -0.5)).asType(.bfloat16).reshaped([1])
+let outputs = kernel(
+[convState, qkv, weight, scale],
+template: [("T", qkv.dtype), ("HK", keyHeads), ("HV", valueHeads)],
+grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
+outputShapes: [
+[1, steps, keyHeads, keyDim], [1, steps, keyHeads, keyDim],
+[1, steps, valueHeads, valueDim],
+],
+outputDTypes: [qkv.dtype, qkv.dtype, qkv.dtype])
+return (outputs[0], outputs[1], outputs[2])
+}
+private static let kernel = MLXFast.metalKernel(
+name: "darkbloom_qwen4_gdn_prefill_prework",
+inputNames: ["st", "xin", "w", "qs"],
+outputNames: ["qn", "kn", "vn"],
         source: """
             constexpr int D = 128;
             constexpr int KEPT = 3;
@@ -1008,181 +1132,169 @@ enum Qwen4ExpGDNPrefillPrework {
               }
             };
             """,
-        ensureRowContiguous: false)
+ensureRowContiguous: false)
 }
-
 // A prompt recurrence only. The existing sequence selector (including its
 // shared fallback) is the opponent and remains the default on any failure.
 private struct PromptDelta {
-    let q, k, v, a, b, state: MLXArray
-
-    private typealias Launch = MLXFast.MLXFastKernel.Launch
-    private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
-
-    static func reset() {
-        lock.withLock { prepared = nil }
-    }
-
-    private func incumbent(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
-        Qwen4ExpGDNPrefillSeq.update(
-            q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias, state: state)
-            ?? gatedDeltaUpdate(
-                q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias,
-                state: state, mask: nil, useBlockedSeq: true)
-    }
-
-    private func matches(_ t: Int) -> Bool {
-        q.shape == [1, t, 16, 128] && k.shape == q.shape && v.shape == [1, t, 32, 128]
-            && a.shape == [1, t, 32] && b.shape == a.shape
-            && q.dtype == .bfloat16 && k.dtype == .bfloat16 && v.dtype == .bfloat16
-            && a.dtype == .bfloat16 && b.dtype == .bfloat16
-            && state.shape == [1, 32, 128, 128] && state.dtype == .float32
-    }
-
-    private func run(_ layer: Qwen35GatedDeltaNet, _ launch: Launch) -> [MLXArray] {
-        let gates = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias)
-        guard gates.g.dtype == .float32, gates.beta.dtype == .float32,
-            gates.g.shape == a.shape, gates.beta.shape == b.shape
-        else { return [] }
-        return launch([q, k, v, gates.g, gates.beta, state])
-    }
-
-    func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
-        let t = q.dim(1)
-        if Self.enabled, t == 256 || t == 512,
-            let (device, winners) = Self.lock.withLock({ Self.prepared }),
-            let launch = winners[t], device == Device.defaultDevice(), matches(t)
-        {
-            let out = run(layer, launch)
-            if out.count == 2 { return (out[0], out[1]) }
-        }
-        return incumbent(layer)
-    }
-
-    // Run after the ordinary split/whole parity check, never while building
-    // a request. Each token length must qualify on its own device.
-    static func prepare(_ layer: Qwen35GatedDeltaNet) {
-        let device = Device.defaultDevice()
-        guard enabled, device.deviceType == .gpu, Qwen4ExpGDNPrefill.isEnabled,
-            Qwen4ExpGDNPrefillSeq.enabledInProcess, Qwen4ExpFusions.isEnabled,
-            Qwen4ExpGDNBlockedSeq.isEnabled(), Qwen4ExpGDNPacked.isEnabled(),
-            !Qwen4ExpGDNPipelined.isEnabled(), layer.hasFusedInputProjection,
-            layer.numKHeads == 16, layer.numVHeads == 32, layer.headKDim == 128,
-            layer.headVDim == 128, layer.convDim == 8192, layer.convKernelSize == 4,
-            layer.hiddenSize == 2048
-        else { return }
-        CBv2DeferredHostFill.resolveBeforeEvaluation()
-        var winners = [Int: Launch]()
-        for t in [256, 512] {
-            guard let probes = try? withError({ error in
-                try samples(layer, t, error)
-            }), probes.count == 3 else { continue }
-            var prior = "incumbent"
-            for lanes in [8, 16] {
-                do {
-                    let winner = try withError { error -> Launch? in
-                        let launch = kernel.prepare(
-                            template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", lanes)],
-                            grid: (32, 4 * lanes, 32), threadGroup: (32, 4, 1),
-                            outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
-                            outputDTypes: [.bfloat16, .float32])
-                        try error.check()
-                        for (i, probe) in probes.enumerated() {
-                            let got = probe.input.run(layer, launch)
-                            try error.check()
-                            guard got.count == 2 else { return nil }
-                            try checkedEval(got)
-                            // Always compare to the unmodified recurrence, even for the second trial.
-                            guard try Qwen4ExpGDNPrefill.sameBits(got, probe.reference) else {
-                                let msg = "T=\(t) lanes=\(lanes) probe=\(i) mismatch, off"
-                                FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
-                                return nil
-                            }
-                        }
-                        let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                            "GDN prompt XOR T=\(t) lanes=\(lanes) vs \(prior)",
-                            outputs: 2, timeGraphConstruction: false
-                        ) { alternative, i in
-                            let w = probes[i].input
-                            let result: [MLXArray]
-                            if let selected = alternative ? launch : winners[t] {
-                                result = w.run(layer, selected)
-                            } else {
-                                let ref = w.incumbent(layer)
-                                result = [ref.0, ref.1]
-                            }
-                            try error.check()
-                            return result
-                        }
-                        try error.check()
-                        return faster ? launch : nil
-                    }
-                    if let winner {
-                        winners[t] = winner
-                        prior = "\(lanes)"
-                    }
-                } catch {
-                    let msg = "T=\(t) lanes=\(lanes) load check failed, off"
-                    FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
-                }
-            }
-        }
-        lock.withLock { prepared = (device, winners) }
-    }
-
-    private typealias Probe = (input: PromptDelta, reference: [MLXArray])
-
-    // Real projection and convolution, then cold, warm and continuation states.
-    private static func samples(_ layer: Qwen35GatedDeltaNet, _ t: Int, _ error: ErrorBox) throws
-        -> [Probe]
-    {
-        var probes = [Probe]()
-        var continuation: (conv: MLXArray, state: MLXArray)?
-        for i in 0 ..< 3 {
-            let seed = UInt64(27100 + t * 10 + i * 3)
-            let x = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed))
-                * Float(i + 1) * 0.5).asType(.bfloat16)
-            let conv = continuation?.conv ?? (i == 0
-                ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                : MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(seed + 1)).asType(.bfloat16))
-            let state = continuation?.state ?? (i == 0
-                ? MLXArray.zeros([1, 32, 128, 128], dtype: .float32)
-                : MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1)
-            let p = layer.projectInputs(x, B: 1, S: t)
-            guard let z = Qwen4ExpGDNPrefillPrework.applyWithConvState(
-                convState: conv, qkv: p.qkv, weight: layer.conv1d.weight,
-                bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32,
-                keyDim: 128, valueDim: 128)
-            else { return [] }
-            let w = PromptDelta(q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state)
-            try error.check()
-            guard w.matches(t) else { return [] }
-            try checkedEval(w.q, w.k, w.v, w.a, w.b, w.state)
-            let ref = w.incumbent(layer)
-            try error.check()
-            try checkedEval(ref.0, ref.1)
-            if i == 1 {
-                let history = z.convState ?? contiguous(p.qkv[0..., (t - 3)..., 0...])
-                try checkedEval(history)
-                continuation = (history, ref.1)
-            }
-            probes.append((w, [ref.0, ref.1]))
-        }
-        return probes
-    }
-
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_gdn_prompt_xor",
-        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
-        outputNames: ["y", "state_out"], source: source,
-        header: "#include <metal_stdlib>\nusing namespace metal;\n",
-        ensureRowContiguous: true, mathMode: .safe)
-
-    // Two or four contiguous four-element Kahan chains per lane.
-    // Carry only the prior local output dot. Its shuffle levels can issue
-    // beside the current memory dot, outside the state feedback chain.
+let q, k, v, a, b, state: MLXArray
+private typealias Launch = MLXFast.MLXFastKernel.Launch
+private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
+private static let lock = NSLock()
+nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
+static func reset() {
+lock.withLock { prepared = nil }
+}
+private func incumbent(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
+Qwen4ExpGDNPrefillSeq.update(
+q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias, state: state)
+?? gatedDeltaUpdate(
+q: q, k: k, v: v, a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias,
+state: state, mask: nil, useBlockedSeq: true)
+}
+private func matches(_ t: Int) -> Bool {
+q.shape == [1, t, 16, 128] && k.shape == q.shape && v.shape == [1, t, 32, 128]
+&& a.shape == [1, t, 32] && b.shape == a.shape
+&& q.dtype == .bfloat16 && k.dtype == .bfloat16 && v.dtype == .bfloat16
+&& a.dtype == .bfloat16 && b.dtype == .bfloat16
+&& state.shape == [1, 32, 128, 128] && state.dtype == .float32
+}
+private func run(_ layer: Qwen35GatedDeltaNet, _ launch: Launch) -> [MLXArray] {
+let gates = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: layer.aLog, dtBias: layer.dtBias)
+guard gates.g.dtype == .float32, gates.beta.dtype == .float32,
+gates.g.shape == a.shape, gates.beta.shape == b.shape
+else { return [] }
+return launch([q, k, v, gates.g, gates.beta, state])
+}
+func update(_ layer: Qwen35GatedDeltaNet) -> (MLXArray, MLXArray) {
+let t = q.dim(1)
+if Self.enabled, t == 256 || t == 512,
+let (device, winners) = Self.lock.withLock({ Self.prepared }),
+let launch = winners[t], device == Device.defaultDevice(), matches(t)
+{
+let out = run(layer, launch)
+if out.count == 2 { return (out[0], out[1]) }
+}
+return incumbent(layer)
+}
+// Run after the ordinary split/whole parity check, never while building
+// a request. Each token length must qualify on its own device.
+static func prepare(_ layer: Qwen35GatedDeltaNet) {
+let device = Device.defaultDevice()
+guard enabled, device.deviceType == .gpu, Qwen4ExpGDNPrefill.isEnabled,
+Qwen4ExpGDNPrefillSeq.enabledInProcess, Qwen4ExpFusions.isEnabled,
+Qwen4ExpGDNBlockedSeq.isEnabled(), Qwen4ExpGDNPacked.isEnabled(),
+!Qwen4ExpGDNPipelined.isEnabled(), layer.hasFusedInputProjection,
+layer.numKHeads == 16, layer.numVHeads == 32, layer.headKDim == 128,
+layer.headVDim == 128, layer.convDim == 8192, layer.convKernelSize == 4,
+layer.hiddenSize == 2048
+else { return }
+CBv2DeferredHostFill.resolveBeforeEvaluation()
+var winners = [Int: Launch]()
+for t in [256, 512] {
+guard let probes = try? withError({ error in
+try samples(layer, t, error)
+}), probes.count == 3 else { continue }
+var prior = "incumbent"
+for lanes in [8, 16] {
+do {
+let winner = try withError { error -> Launch? in
+let launch = kernel.prepare(
+template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", lanes)],
+grid: (32, 4 * lanes, 32), threadGroup: (32, 4, 1),
+outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+outputDTypes: [.bfloat16, .float32])
+try error.check()
+for (i, probe) in probes.enumerated() {
+let got = probe.input.run(layer, launch)
+try error.check()
+guard got.count == 2 else { return nil }
+try checkedEval(got)
+// Always compare to the unmodified recurrence, even for the second trial.
+guard try Qwen4ExpGDNPrefill.sameBits(got, probe.reference) else {
+let msg = "T=\(t) lanes=\(lanes) probe=\(i) mismatch, off"
+FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
+return nil
+}
+}
+let faster = try Qwen4ExpKernelChoice.preferAlternative(
+"GDN prompt XOR T=\(t) lanes=\(lanes) vs \(prior)",
+outputs: 2, timeGraphConstruction: false
+) { alternative, i in
+let w = probes[i].input
+let result: [MLXArray]
+if let selected = alternative ? launch : winners[t] {
+result = w.run(layer, selected)
+} else {
+let ref = w.incumbent(layer)
+result = [ref.0, ref.1]
+}
+try error.check()
+return result
+}
+try error.check()
+return faster ? launch : nil
+}
+if let winner {
+winners[t] = winner
+prior = "\(lanes)"
+}
+} catch {
+let msg = "T=\(t) lanes=\(lanes) load check failed, off"
+FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
+}
+}
+}
+lock.withLock { prepared = (device, winners) }
+}
+private typealias Probe = (input: PromptDelta, reference: [MLXArray])
+// Real projection and convolution, then cold, warm and continuation states.
+private static func samples(_ layer: Qwen35GatedDeltaNet, _ t: Int, _ error: ErrorBox) throws
+-> [Probe]
+{
+var probes = [Probe]()
+var continuation: (conv: MLXArray, state: MLXArray)?
+for i in 0 ..< 3 {
+let seed = UInt64(27100 + t * 10 + i * 3)
+let x = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed))
+* Float(i + 1) * 0.5).asType(.bfloat16)
+let conv = continuation?.conv ?? (i == 0
+? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+: MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(seed + 1)).asType(.bfloat16))
+let state = continuation?.state ?? (i == 0
+? MLXArray.zeros([1, 32, 128, 128], dtype: .float32)
+: MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1)
+let p = layer.projectInputs(x, B: 1, S: t)
+guard let z = Qwen4ExpGDNPrefillPrework.applyWithConvState(
+convState: conv, qkv: p.qkv, weight: layer.conv1d.weight,
+bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32,
+keyDim: 128, valueDim: 128)
+else { return [] }
+let w = PromptDelta(q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state)
+try error.check()
+guard w.matches(t) else { return [] }
+try checkedEval(w.q, w.k, w.v, w.a, w.b, w.state)
+let ref = w.incumbent(layer)
+try error.check()
+try checkedEval(ref.0, ref.1)
+if i == 1 {
+let history = z.convState ?? contiguous(p.qkv[0..., (t - 3)..., 0...])
+try checkedEval(history)
+continuation = (history, ref.1)
+}
+probes.append((w, [ref.0, ref.1]))
+}
+return probes
+}
+private static let kernel = MLXFast.metalKernel(
+name: "qwen4_gdn_prompt_xor",
+inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+outputNames: ["y", "state_out"], source: source,
+header: "#include <metal_stdlib>\nusing namespace metal;\n",
+ensureRowContiguous: true, mathMode: .safe)
+// Two or four contiguous four-element Kahan chains per lane.
+// Carry only the prior local output dot. Its shuffle levels can issue
+// beside the current memory dot, outside the state feedback chain.
     private static let source = """
         static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
         static_assert(alignof(packed_ushort4) == 2, "unaligned BF16 views");
