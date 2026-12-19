@@ -105,8 +105,8 @@ enum Qwen4ExpWideWindow {
     private static let wideQ8Kernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
-constexpr int TPG=W/8;
+static_assert((W==32||W==48||W==64)&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
+constexpr int TPG=4;
 uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
 float acc[TPG][4]={};
 #pragma clang loop unroll(disable)
@@ -133,7 +133,7 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
-        guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
+        guard plain, CBv2CopiedWide.widths.contains(w), x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) else { return nil }
         let out = fn([x, q.weight, q.scales, qb])
         return out.count == 1 ? out[0] : nil
@@ -170,8 +170,9 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
             let (k, n) = (shape[0], shape[1])
             let banks = all.count > 24 ? (0 ..< 24).map { all[$0 * (all.count - 1) / 23] } : all
             for w in CBv2CopiedWide.widths {
+                let nsg = w / 4
                 let fn = wideQ8Kernel.prepare(template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
-                    grid: (32, 8 * (n / 4), 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+                    grid: (32, nsg * (n / 4), 1), threadGroup: (32, nsg, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
                 var ok = true
                 for i in 0 ..< min(3, banks.count) where ok {
                     let (q, qb) = banks[i]
@@ -263,7 +264,7 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
                             r.append(Qwen4ExpAffineQMM.apply(g.outProj, o))
                             if let w = Qwen4ExpGDNDeferred.wideStep(g, qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: s.0, ssm: s.1) { r.append(w.step.normed) }
                         } else if let a = l.selfAttn { r += [Qwen4ExpAffineQMM.apply(a.qProj, x), Qwen4ExpAffineQMM.apply(a.oProj, o)] }
-                        if let out = l.wideExperts.run(l.mlp, ws) { r += out }
+                        if let out = l.wideExperts.runFlat(l.mlp, x) { r.append(out) } else if let out = l.wideExperts.run(l.mlp, ws) { r += out }
                     } else {
                         let (x0, x1) = (ws[0], ws[1]), (h0, h1) = (h[0..., 0 ..< 4, 0...], h[0..., 4 ..< 8, 0...])
                         let (i0, i1) = (ij[0..., 0 ..< 4, 0...], ij[0..., 4 ..< 8, 0...]), (o0, o1) = (o[0..., 0 ..< 4, 0...], o[0..., 4 ..< 8, 0...])
@@ -315,8 +316,8 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
         for w in eligible {
             if let (wm, pm) = Qwen4PagedVerifySDPA.benchWidePair8(width: w), nAttn > 0 {
                 sdpaAdd[w] = (wm / 12.0) * nAttn
-                sdpaAdd[8] = (pm / (12.0 * Double(w / 8))) * nAttn
-                FileHandle.standardError.write(Data(String(format: "[qwen4-sdpa-race] W=%d: %.3f vs 4xp8 %.3f ms\n", w, wm, pm).utf8))
+                if sdpaAdd[8] == nil { sdpaAdd[8] = (pm / (12.0 * Double(w / 8))) * nAttn }
+                FileHandle.standardError.write(Data(String(format: "[qwen4-sdpa-race] W=%d: %.3f vs %dxp8 %.3f ms\n", w, wm, w / 8, pm).utf8))
             }
         }
         for w in [8] + eligible { _ = timeWidth(w) }
@@ -338,7 +339,7 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
     }
 
     static func serves(width: Int, position: Int, tokenBudget: Int) -> Bool {
-        guard width == 32, CBv2CopiedWide.widths.contains(width), position >= 0,
+        guard CBv2CopiedWide.widths.contains(width), position >= 0,
             stateLock.withLock({ racedOK.contains(width) }),
             Qwen4ExpGDNDeferred.active(positions: width),
             Qwen4ExpPairExperts.wideIsServed(windows: width / 4),
@@ -349,17 +350,19 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
     }
 
     static func width(of tokens: MLXArray) -> Int {
-        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) == 32,
-            CBv2CopiedWide.widths.contains(32) else { return 0 }
-        if logServed && stateLock.withLock({ loggedWidths.insert(32).inserted }) {
-            FileHandle.standardError.write(Data("[qwen4-wide] served W=32\n".utf8))
+        guard tokens.ndim == 2, tokens.dim(0) == 1 else { return 0 }
+        let w = tokens.dim(1)
+        guard CBv2CopiedWide.widths.contains(w) else { return 0 }
+        if logServed && stateLock.withLock({ loggedWidths.insert(w).inserted }) {
+            FileHandle.standardError.write(Data("[qwen4-wide] served W=\(w)\n".utf8))
         }
-        return 32
+        return w
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
         let r = x.ndim == 3 ? x.dim(1) : 0
         guard rows > 8, r == rows, x.dim(0) == 1, r % 4 == 0 else { return nil }
+        if let flat = layer.wideExperts.runFlat(layer.mlp, x) { return flat }
         let ws = (0 ..< r / 4).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
         guard let out = layer.wideExperts.run(layer.mlp, ws) else { return nil }
         return concatenated(out, axis: 1)

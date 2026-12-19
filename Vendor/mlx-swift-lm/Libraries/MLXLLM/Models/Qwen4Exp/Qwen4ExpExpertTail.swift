@@ -806,7 +806,7 @@ struct Qwen4ExpExpertTail {
     static func wideWindowsLaunch(
         rows: Int, interleavedSB: Bool = false, compactSB: Bool = false, sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, rows % 4 == 0, (16 ... 32).contains(rows),
+        guard allowed, rows % 4 == 0, (16 ... 64).contains(rows),
             let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
@@ -1730,4 +1730,282 @@ const uint total_items = u_cnt[0] + 1u;
         inputNames: names + ["scores", "gate"], outputNames: ["y"],
         source: singleTgpDedupSource,
         header: tgpDedupHeader, ensureRowContiguous: true)
+
+
+    static let pairDedupTailMode = tgpEnvMode("DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_TAIL")
+    static let wideDedupTailMode = tgpEnvMode("DARKBLOOM_QWEN4_MTP_WIDE_DEDUP_TAIL")
+
+    private static let splitDedupTailHeader: String =
+        Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n"
+        + Qwen4ExpMagicDecode.define + """
+template <typename T>
+inline T tail_routed4_dot_r2(
+    const device T* xp,
+    uint2 pw0, uint2 pw1,
+    float sc0, float sc1, float bs0, float bs1, uint lane) {
+  const device ushort4* xa = (const device ushort4*)xp;
+  float sum = 0.0f, a0 = 0.0f, a1 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int j = 0; j < 4; ++j) {
+    const vec<T, 4> vx = as_type<vec<T, 4>>(xa[j]);
+    sum += float(((vx[0] + vx[1]) + vx[2]) + vx[3]);
+    const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+    const uint sh = uint(j & 1) * 16u;
+    const uint w0 = ((j < 2) ? pw0.x : pw0.y) >> sh;
+    const uint w1 = ((j < 2) ? pw1.x : pw1.y) >> sh;
+#if QWEN4_MAGIC_DECODE
+    a0 += x0 * qwen4_magic_u(w0 & 0xfu) + x1 * qwen4_magic_u(w0 & 0xf0u) + x2 * qwen4_magic_u(w0 & 0xf00u) + x3 * qwen4_magic_u(w0 & 0xf000u);
+    a1 += x0 * qwen4_magic_u(w1 & 0xfu) + x1 * qwen4_magic_u(w1 & 0xf0u) + x2 * qwen4_magic_u(w1 & 0xf00u) + x3 * qwen4_magic_u(w1 & 0xf000u);
+#else
+    a0 += x0 * float(w0 & 0xfu) + x1 * float(w0 & 0xf0u) + x2 * float(w0 & 0xf00u) + x3 * float(w0 & 0xf000u);
+    a1 += x0 * float(w1 & 0xfu) + x1 * float(w1 & 0xf0u) + x2 * float(w1 & 0xf00u) + x3 * float(w1 & 0xf000u);
+#endif
+  }
+  float acc[2] = {sc0 * a0 + sum * bs0, sc1 * a1 + sum * bs1};
+  return T(qwen4_lane_sum<2>(acc, lane));
+}
+
+template <typename T>
+inline T tail_routed4_dot_r4(
+    const device T* xp,
+    uint2 pw0, uint2 pw1, uint2 pw2, uint2 pw3,
+    float sc0, float sc1, float sc2, float sc3,
+    float bs0, float bs1, float bs2, float bs3, uint lane) {
+  const device ushort4* xa = (const device ushort4*)xp;
+  float sum = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int j = 0; j < 4; ++j) {
+    const vec<T, 4> vx = as_type<vec<T, 4>>(xa[j]);
+    sum += float(((vx[0] + vx[1]) + vx[2]) + vx[3]);
+    const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+    const uint sh = uint(j & 1) * 16u;
+    const uint w0 = ((j < 2) ? pw0.x : pw0.y) >> sh;
+    const uint w1 = ((j < 2) ? pw1.x : pw1.y) >> sh;
+    const uint w2 = ((j < 2) ? pw2.x : pw2.y) >> sh;
+    const uint w3 = ((j < 2) ? pw3.x : pw3.y) >> sh;
+#if QWEN4_MAGIC_DECODE
+    a0 += x0 * qwen4_magic_u(w0 & 0xfu) + x1 * qwen4_magic_u(w0 & 0xf0u) + x2 * qwen4_magic_u(w0 & 0xf00u) + x3 * qwen4_magic_u(w0 & 0xf000u);
+    a1 += x0 * qwen4_magic_u(w1 & 0xfu) + x1 * qwen4_magic_u(w1 & 0xf0u) + x2 * qwen4_magic_u(w1 & 0xf00u) + x3 * qwen4_magic_u(w1 & 0xf000u);
+    a2 += x0 * qwen4_magic_u(w2 & 0xfu) + x1 * qwen4_magic_u(w2 & 0xf0u) + x2 * qwen4_magic_u(w2 & 0xf00u) + x3 * qwen4_magic_u(w2 & 0xf000u);
+    a3 += x0 * qwen4_magic_u(w3 & 0xfu) + x1 * qwen4_magic_u(w3 & 0xf0u) + x2 * qwen4_magic_u(w3 & 0xf00u) + x3 * qwen4_magic_u(w3 & 0xf000u);
+#else
+    a0 += x0 * float(w0 & 0xfu) + x1 * float(w0 & 0xf0u) + x2 * float(w0 & 0xf00u) + x3 * float(w0 & 0xf000u);
+    a1 += x0 * float(w1 & 0xfu) + x1 * float(w1 & 0xf0u) + x2 * float(w1 & 0xf00u) + x3 * float(w1 & 0xf000u);
+    a2 += x0 * float(w2 & 0xfu) + x1 * float(w2 & 0xf0u) + x2 * float(w2 & 0xf00u) + x3 * float(w2 & 0xf000u);
+    a3 += x0 * float(w3 & 0xfu) + x1 * float(w3 & 0xf0u) + x2 * float(w3 & 0xf00u) + x3 * float(w3 & 0xf000u);
+#endif
+  }
+  float acc[4] = {sc0 * a0 + sum * bs0, sc1 * a1 + sum * bs1, sc2 * a2 + sum * bs2, sc3 * a3 + sum * bs3};
+  return T(qwen4_lane_sum<4>(acc, lane));
+}
+"""
+
+    /// High-occupancy `split_v2` Pass-1 source (`PSO Max Threads/TG = 896`, `24 B` alloca):
+    /// splits the shared branch into 2-row sub-passes and scalarizes routed `pw/sc/bs`
+    /// so zero private register-array allocas inflate the kernel's register count.
+    private static func splitDedupProjSource(
+        r: Int, w: String, maxU: String, uLoad: String, loopHead: String, slotDecode: String, sbMode: Int
+    ) -> String {
+        let lutDecl = sbMode == 2 ? "const uint lut = mt_r[lane];" : ""
+        let pwDecl = sbMode == 2
+            ? "const uint pwk = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;"
+            : ""
+        func loadRow(_ idx: Int) -> String {
+            let p = "const uint wp\(idx) = (first + \(idx)u) * 64u + lane * 2u; const uint2 pw\(idx) = *(const device uint2*)(w_r + wp\(idx));"
+            if sbMode == 2 {
+                return "\(p) const float2 sb\(idx) = sb20i_row(pwk, \(idx)u, lane >> 2, lut, mt_r); const float sc\(idx) = sb\(idx).x, bs\(idx) = sb\(idx).y;"
+            } else if sbMode == 1 {
+                return "\(p) const ushort2 u\(idx) = as_type<ushort2>(sb_r[(first + \(idx)u) * 8u + (lane >> 2)]); const float sc\(idx) = float(as_type<T>(u\(idx).x)), bs\(idx) = float(as_type<T>(u\(idx).y));"
+            } else {
+                return "\(p) const uint g\(idx) = (first + \(idx)u) * 8u + (lane >> 2); const float sc\(idx) = float(s_r[g\(idx)]), bs\(idx) = float(b_r[g\(idx)]);"
+            }
+        }
+        let routedLoads = (0 ..< r).map(loadRow).joined(separator: "\n  ")
+        let dotCall = r == 4
+            ? "tail_routed4_dot_r4<T>(xr + slot * 512u + lane * 16u, pw0, pw1, pw2, pw3, sc0, sc1, sc2, sc3, bs0, bs1, bs2, bs3, lane)"
+            : "tail_routed4_dot_r2<T>(xr + slot * 512u + lane * 16u, pw0, pw1, sc0, sc1, bs0, bs1, lane)"
+        return """
+constexpr uint N = 2048u;
+constexpr uint NTILES = N / (4u * uint(R));
+const uint tile = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+if (tile < NTILES) {
+  const uint n = (tile * 4u + sg) * uint(R);
+  #pragma clang loop unroll(disable)
+  for (uint sub = 0u; sub < uint(R); sub += 2u) {
+    const uint row0 = n + sub, row1 = row0 + 1u;
+    const uint p0_0 = row0 * 128u + lane * 2u, g0_0 = row0 * 4u + (lane >> 4);
+    const uint p0_1 = row1 * 128u + lane * 2u, g0_1 = row1 * 4u + (lane >> 4);
+    const uint2 a0 = *(const device uint2*)(w_s + p0_0), a1 = *(const device uint2*)(w_s + p0_0 + 64u);
+    const uint2 b0w = *(const device uint2*)(w_s + p0_1), b1w = *(const device uint2*)(w_s + p0_1 + 64u);
+    const half4 lo0_0 = half4(as_type<uchar4>(a0.x)), hi0_0 = half4(as_type<uchar4>(a0.y));
+    const half4 lo1_0 = half4(as_type<uchar4>(a1.x)), hi1_0 = half4(as_type<uchar4>(a1.y));
+    const half4 lo0_1 = half4(as_type<uchar4>(b0w.x)), hi0_1 = half4(as_type<uchar4>(b0w.y));
+    const half4 lo1_1 = half4(as_type<uchar4>(b1w.x)), hi1_1 = half4(as_type<uchar4>(b1w.y));
+    const float s0_0 = float(s_s[g0_0]), b0_0 = float(b_s[g0_0]), s1_0 = float(s_s[g0_0 + 2u]), b1_0 = float(b_s[g0_0 + 2u]);
+    const float s0_1 = float(s_s[g0_1]), b0_1 = float(b_s[g0_1]), s1_1 = float(s_s[g0_1 + 2u]), b1_1 = float(b_s[g0_1 + 2u]);
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < \(w); ++t) {
+      float acc0 = 0.0f, acc1 = 0.0f;
+      const device T* xt = xs + uint(t) * 512u + lane * 8u;
+      _Pragma("clang loop unroll(full)")
+      for (int blk = 0; blk < 2; ++blk) {
+        const device ushort4* xa = (const device ushort4*)(xt + uint(blk) * 256u);
+        const float4 v0 = float4(as_type<vec<T, 4>>(xa[0])), v1 = float4(as_type<vec<T, 4>>(xa[1]));
+        float sum = 0.0f;
+        sum += v0[0]; sum += v0[1]; sum += v0[2]; sum += v0[3];
+        sum += v1[0]; sum += v1[1]; sum += v1[2]; sum += v1[3];
+        const half4 l0 = blk == 0 ? lo0_0 : lo1_0, h0 = blk == 0 ? hi0_0 : hi1_0;
+        const half4 l1 = blk == 0 ? lo0_1 : lo1_1, h1 = blk == 0 ? hi0_1 : hi1_1;
+        float d0 = 0.0f, d1 = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) { d0 += v0[i] * float(l0[i]); d1 += v0[i] * float(l1[i]); }
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) { d0 += v1[i] * float(h0[i]); d1 += v1[i] * float(h1[i]); }
+        acc0 += (blk == 0 ? s0_0 : s1_0) * d0 + sum * (blk == 0 ? b0_0 : b1_0);
+        acc1 += (blk == 0 ? s0_1 : s1_1) * d1 + sum * (blk == 0 ? b0_1 : b1_1);
+      }
+      float acc[2] = {acc0, acc1};
+      const T sval = T(qwen4_lane_sum<2>(acc, lane));
+      if (lane < 2u) shared_out[uint(t) * N + row0 + lane] = DedupSharedSigmoid()(gate[t]) * sval;
+    }
+  }
+  return;
+}
+\(lutDecl)
+const uint n_items = min(u_count[0], \(maxU)) * NTILES;
+constexpr uint STRIDE = uint(STRIDE_E) * NTILES;
+for (uint item = tile - NTILES; item < n_items; item += STRIDE) {
+  const uint u = item / NTILES;
+  const uint nt = item % NTILES;
+  const uint n = (nt * 4u + sg) * uint(R);
+  \(uLoad)
+  const uint first = eid * N + n;
+  \(pwDecl)
+  \(routedLoads)
+  \(loopHead) {
+    \(slotDecode)
+    const T val = \(dotCall);
+    if (lane < uint(R)) slot_out[slot * N + n + lane] = T(float(val) * float(scores[slot]));
+  }
+}
+"""
+    }
+
+    private static let splitReducePairedKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_split_reduce_paired",
+        inputNames: ["shared_out", "slot_out"], outputNames: ["y", "y2"],
+        source: """
+const uint t = threadgroup_position_in_grid.y;
+const uint col4 = (threadgroup_position_in_grid.z * 32u + thread_index_in_simdgroup) * 4u;
+const vec<T, 4> sh = as_type<vec<T, 4>>(*(const device ushort4*)(shared_out + t * 2048u + col4));
+vec<T, 4> acc = vec<T, 4>(T(0.0f));
+_Pragma("clang loop unroll(full)")
+for (uint k = 0u; k < 8u; ++k) {
+  const vec<T, 4> v = as_type<vec<T, 4>>(*(const device ushort4*)(slot_out + (t * 8u + k) * 2048u + col4));
+  acc[0] = T(float(acc[0]) + float(v[0])); acc[1] = T(float(acc[1]) + float(v[1]));
+  acc[2] = T(float(acc[2]) + float(v[2])); acc[3] = T(float(acc[3]) + float(v[3]));
+}
+const vec<T, 4> res = vec<T, 4>(acc[0] + sh[0], acc[1] + sh[1], acc[2] + sh[2], acc[3] + sh[3]);
+*(device ushort4*)((t < 4u ? y : y2) + (t & 3u) * 2048u + col4) = as_type<ushort4>(res);
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let splitReduceWideKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_split_reduce_wide",
+        inputNames: ["shared_out", "slot_out"], outputNames: ["y"],
+        source: """
+const uint t = threadgroup_position_in_grid.y;
+const uint col4 = (threadgroup_position_in_grid.z * 32u + thread_index_in_simdgroup) * 4u;
+const vec<T, 4> sh = as_type<vec<T, 4>>(*(const device ushort4*)(shared_out + t * 2048u + col4));
+vec<T, 4> acc = vec<T, 4>(T(0.0f));
+_Pragma("clang loop unroll(full)")
+for (uint k = 0u; k < 8u; ++k) {
+  const vec<T, 4> v = as_type<vec<T, 4>>(*(const device ushort4*)(slot_out + (t * 8u + k) * 2048u + col4));
+  acc[0] = T(float(acc[0]) + float(v[0])); acc[1] = T(float(acc[1]) + float(v[1]));
+  acc[2] = T(float(acc[2]) + float(v[2])); acc[3] = T(float(acc[3]) + float(v[3]));
+}
+const vec<T, 4> res = vec<T, 4>(acc[0] + sh[0], acc[1] + sh[1], acc[2] + sh[2], acc[3] + sh[3]);
+*(device ushort4*)(y + t * 2048u + col4) = as_type<ushort4>(res);
+""",
+        header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    /// High-occupancy 2-pass `split_v2` deduplicated `W=8` paired MoE tail (`0 B` TGP, `0` barriers,
+    /// `PSO Max Threads/TG = 896`, `24 B` alloca, grid-strided over unique experts from `pairedDedupRoute`).
+    static func pairedSplitDedupLaunches(
+        r: Int, strideExperts: Int = 40, interleavedSB: Bool = false, sb20i: Bool = false
+    ) -> (proj: MLXFast.MLXFastKernel.Launch, reduce: MLXFast.MLXFastKernel.Launch)? {
+        guard allowed, pairDedupTailMode.enabled, Qwen4ExpLaneSums.on("tail"), [2, 4].contains(r)
+        else { return nil }
+        guard !interleavedSB || (downSBMode.enabled && !sb20i) else { return nil }
+        guard !sb20i || Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled else { return nil }
+        let sbMode = sb20i ? 2 : (interleavedSB ? 1 : 0)
+        var inputs = ["xs", "w_s", "s_s", "b_s", "xr", "u_info", "u_ranks", "u_count", "w_r"]
+        if sbMode == 2 { inputs += ["pk_r", "mt_r"] }
+        else if sbMode == 1 { inputs += ["sb_r"] }
+        else { inputs += ["s_r", "b_r"] }
+        inputs += ["scores", "gate"]
+        let sfx = sbMode == 2 ? "_sb20i" : (sbMode == 1 ? "_sb" : "")
+        let hdr = splitDedupTailHeader + (sbMode == 2 ? "\n" + Qwen4ExpSB20Interleaved.decodeHeader : "")
+        let src = splitDedupProjSource(
+            r: r, w: "8", maxU: "64u",
+            uLoad: "const uint info = u_info[u], eid = info & 0xFFu; uint rem = (info >> 8u) & 0xFFu; const uint ranks = u_ranks[u];",
+            loopHead: "#pragma clang loop unroll(disable)\n  while (rem != 0u)",
+            slotDecode: "const uint t = ctz(rem); rem &= rem - 1u; const uint k = (ranks >> (4u * t)) & 0xFu; const uint slot = t * 8u + k;",
+            sbMode: sbMode)
+        let nTiles = 2048 / (4 * r)
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_split_v2_r\(r)" + sfx,
+            inputNames: inputs, outputNames: ["shared_out", "slot_out"],
+            source: src, header: hdr, ensureRowContiguous: true)
+        let proj = kernel.prepare(
+            template: [("T", DType.bfloat16), ("R", r), ("STRIDE_E", strideExperts)],
+            grid: (32, 4, nTiles * (1 + strideExperts)), threadGroup: (32, 4, 1),
+            outputShapes: [[8, 2048], [64, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        let red = splitReducePairedKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 8, 16), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        return (proj, red)
+    }
+
+    /// High-occupancy 2-pass `split_v2` deduplicated `W=32/64` wide MoE tail (`0 B` TGP, `0` barriers,
+    /// `PSO Max Threads/TG = 896`, `24 B` alloca, grid-strided over unique experts from `wideDedupRoute` CSR).
+    static func wideSplitDedupLaunches(
+        rows: Int, r: Int, strideExperts: Int = 64, interleavedSB: Bool = false, sb20i: Bool = false
+    ) -> (proj: MLXFast.MLXFastKernel.Launch, reduce: MLXFast.MLXFastKernel.Launch)? {
+        guard allowed, wideDedupTailMode.enabled, Qwen4ExpLaneSums.on("tail"),
+            [32, 48, 64].contains(rows), [2, 4].contains(r)
+        else { return nil }
+        guard !interleavedSB || (downSBMode.enabled && !sb20i) else { return nil }
+        guard !sb20i || Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled else { return nil }
+        let sbMode = sb20i ? 2 : (interleavedSB ? 1 : 0)
+        var inputs = ["xs", "w_s", "s_s", "b_s", "xr", "u_count", "u_eid", "u_off", "u_slots", "w_r"]
+        if sbMode == 2 { inputs += ["pk_r", "mt_r"] }
+        else if sbMode == 1 { inputs += ["sb_r"] }
+        else { inputs += ["s_r", "b_r"] }
+        inputs += ["scores", "gate"]
+        let sfx = sbMode == 2 ? "_sb20i" : (sbMode == 1 ? "_sb" : "")
+        let hdr = splitDedupTailHeader + (sbMode == 2 ? "\n" + Qwen4ExpSB20Interleaved.decodeHeader : "")
+        let src = splitDedupProjSource(
+            r: r, w: "W", maxU: "256u",
+            uLoad: "const uint eid = u_eid[u], p0 = u_off[u], p1 = u_off[u + 1u];",
+            loopHead: "#pragma clang loop unroll(disable)\n  for (uint pi = p0; pi < p1; ++pi)",
+            slotDecode: "const uint slot = u_slots[pi];",
+            sbMode: sbMode)
+        let nTiles = 2048 / (4 * r)
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_wide_split_v2_r\(r)" + sfx,
+            inputNames: inputs, outputNames: ["shared_out", "slot_out"],
+            source: src, header: hdr, ensureRowContiguous: true)
+        let proj = kernel.prepare(
+            template: [("T", DType.bfloat16), ("W", rows), ("R", r), ("STRIDE_E", strideExperts)],
+            grid: (32, 4, nTiles * (1 + strideExperts)), threadGroup: (32, 4, 1),
+            outputShapes: [[rows, 2048], [rows * 8, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+        let red = splitReduceWideKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, rows, 16), threadGroup: (32, 1, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        return (proj, red)
+    }
 }

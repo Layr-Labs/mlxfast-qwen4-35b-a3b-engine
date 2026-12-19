@@ -510,6 +510,57 @@ enum Qwen4ExpRouterGEMV {
         return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
     }
 
+    private static func wideRouterKernel(width w: Int) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(name: "qwen4_router_w\(w)_exact", inputNames: ["x", "w"], outputNames: ["y"], source: """
+constexpr int K=2048,N=256,BN=128;uint n=threadgroup_position_in_grid.y*2u+simdgroup_index_in_threadgroup,l=thread_index_in_simdgroup;if(n>=256u)return;
+const device T*m=w+size_t(n)*K;for(uint c=0u;c<\(w)u;c+=8u){float r0=0,r1=0,r2=0,r3=0,r4=0,r5=0,r6=0,r7=0;
+#pragma clang loop unroll(disable)
+for(int b=int(l)*4;b<K;b+=BN){vec<T,4>wv=*(const device vec<T,4>*)(m+b);const device T*xb=x+size_t(c)*K+b;
+#pragma clang loop unroll(full)
+for(int t=0;t<8;++t){vec<T,4>xv=*(const device vec<T,4>*)(xb+size_t(t)*K);float a=t==0?r0:t==1?r1:t==2?r2:t==3?r3:t==4?r4:t==5?r5:t==6?r6:r7;
+a+=wv[0]*float(xv[0]);a+=wv[1]*float(xv[1]);a+=wv[2]*float(xv[2]);a+=wv[3]*float(xv[3]);
+if(t==0)r0=a;else if(t==1)r1=a;else if(t==2)r2=a;else if(t==3)r3=a;else if(t==4)r4=a;else if(t==5)r5=a;else if(t==6)r6=a;else r7=a;}}
+#pragma clang loop unroll(full)
+for(int t=0;t<8;++t){float a=t==0?r0:t==1?r1:t==2?r2:t==3?r3:t==4?r4:t==5?r5:t==6?r6:r7;for(ushort s=16;s>=1;s>>=1)a+=simd_shuffle_down(a,s);if(l==0u)y[size_t(c+uint(t))*N+n]=T(a);}}
+""", ensureRowContiguous: true)
+    }
+    private static let wideRouterKernels: [Int: MLXFast.MLXFastKernel] = [
+        32: wideRouterKernel(width: 32), 48: wideRouterKernel(width: 48), 64: wideRouterKernel(width: 64)
+    ]
+    nonisolated(unsafe) private static var wideLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var wideOK = Set<Int>()
+    static let wide32Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE32_ROUTER")
+    static func applyWide(_ lin: Linear, _ x: MLXArray) -> MLXArray? {
+        let w = x.ndim == 3 ? x.dim(1) : 0
+        guard isEnabled, wide32Enabled, [32, 48, 64].contains(w), multiTokenLock.withLock({ wideOK.contains(w) }),
+            ObjectIdentifier(type(of: lin)) == ObjectIdentifier(Linear.self), lin.bias == nil,
+            lin.weight.dtype == .bfloat16, lin.weight.shape == [256, 2048], x.dtype == .bfloat16,
+            x.shape == [1, w, 2048], Device.defaultDevice().deviceType == .gpu, let kern = wideRouterKernels[w]
+        else { return nil }
+        let fn = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+            if let c = wideLaunches[w] { return c }
+            let b = kern.prepare(template: [("T", DType.bfloat16)], grid: (32, 256, 1), threadGroup: (32, 2, 1), outputShapes: [[w, 256]], outputDTypes: [.bfloat16])
+            wideLaunches[w] = b; return b
+        }
+        return fn([x, lin.weight]).first
+    }
+    static func checkWide(_ layers: [Qwen4ExpDecoderLayer], width w: Int) -> Bool {
+        _ = multiTokenLock.withLock { wideOK.remove(w) }
+        guard isEnabled, wide32Enabled, [32, 48, 64].contains(w), Device.defaultDevice().deviceType == .gpu else { return false }
+        var ok = true
+        for (i, l) in layers.enumerated() where ok {
+            let x = MLXRandom.normal([1, w, 2048], key: MLXRandom.key(UInt64(0x5752_0000 + w * 256 + i))).asType(.bfloat16)
+            var ps = [MLXArray]()
+            for p in 0 ..< w / 4 { guard let r = apply(l.mlp.gate, x[0..., (4*p)..<(4*p+4), 0...]) else { ok = false; break }; ps.append(r.reshaped(4, 256)) }
+            guard ok else { break }; let ref = concatenated(ps, axis: 0)
+            _ = multiTokenLock.withLock { wideOK.insert(w) }
+            guard let got = applyWide(l.mlp.gate, x) else { ok = false; break }
+            let eq = arrayEqual(got.view(dtype: .uint16), ref.view(dtype: .uint16)); eval(eq); ok = eq.item(Bool.self)
+        }
+        multiTokenLock.withLock { if ok { wideOK.insert(w) } else { wideOK.remove(w) } }
+        FileHandle.standardError.write(Data("[qwen4-wide-router] W=\(w) \(ok ? "on" : "off")\n".utf8)); return ok
+    }
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_router_gemv_sg",
         inputNames: ["x", "w"],

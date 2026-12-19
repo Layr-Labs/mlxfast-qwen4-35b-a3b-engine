@@ -3974,7 +3974,7 @@ for (int h = 0; h < W / 4; ++h) {
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
-        guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        guard CBv2CopiedWide.widths.contains(w), hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,

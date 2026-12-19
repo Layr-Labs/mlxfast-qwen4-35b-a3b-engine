@@ -1,7 +1,7 @@
 // Qwen4ExpWideWindows.swift — Wide GDN deferred step (W=32, 24 KiB TGP) & helpers.
 import Foundation; import MLX; import MLXLMCommon; import MLXNN
 enum Qwen4ExpWideWindows {
-    static let widths = [32]
+    static let widths = [32, 48, 64]
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
     static func edited(_ text: String, _ edits: [(String, String)]) -> String? {
@@ -92,7 +92,7 @@ extension Qwen4ExpGDNDeferred {
 
     private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
         var out: [Int: MLXFast.MLXFastKernel] = [:]
-        for rows in Qwen4ExpWideWindows.widths {
+        for rows in [16, 32] {
             guard let source = wideSource(normLoop: rows > 31) else { continue }
             out[rows] = MLXFast.metalKernel(
                 name: "qwen4_gdn_window_step_deferred_wide\(rows)",
@@ -129,7 +129,25 @@ extension Qwen4ExpGDNDeferred {
         let rows = qkv.ndim == 3 ? qkv.dim(1) : 0, hk = gdn.numKHeads, hv = gdn.numVHeads
         let ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        guard Qwen4ExpWideWindows.widths.contains(rows), checking || wideVerifiedRows.contains(rows),
+        if rows == 48 || rows == 64 {
+            guard Qwen4ExpWideWindows.widths.contains(rows), checking || wideVerifiedRows.contains(rows),
+                let first = wideStep(
+                    gdn, qkv: qkv[0..., 0 ..< 32], z: z[0..., 0 ..< 32], a: a[0..., 0 ..< 32], b: b[0..., 0 ..< 32],
+                    convState: convState, ssm: ssm, checking: checking),
+                let second = wideStep(
+                    gdn, qkv: qkv[0..., 32 ..< rows], z: z[0..., 32 ..< rows], a: a[0..., 32 ..< rows], b: b[0..., 32 ..< rows],
+                    convState: first.step.convStack.reshaped(32, 3, ch)[31 ..< 32], ssm: first.step.stateFinal, checking: true)
+            else { return nil }
+            return (
+                Step(
+                    normed: concatenated([first.step.normed, second.step.normed], axis: 1),
+                    convStack: concatenated([first.step.convStack, second.step.convStack], axis: 1),
+                    stateFinal: second.step.stateFinal,
+                    tape: concatenated([first.step.tape, second.step.tape], axis: 1),
+                    tapeGB: concatenated([first.step.tapeGB, second.step.tapeGB], axis: 1)),
+                concatenated([first.normedSums, second.normedSums], axis: 0))
+        }
+        guard (rows == 16 && checking) || (Qwen4ExpWideWindows.widths.contains(rows) && (checking || wideVerifiedRows.contains(rows))),
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps), qkv.shape == [1, rows, ch],
             convState.shape == [1, 3, ch], convState.dtype == .bfloat16, ssm.shape == [1, hv, 128, 128],
             ssm.dtype == .float32, z.ndim == 4, z.dim(1) == rows, a.ndim == 3, a.dim(1) == rows, b.ndim == 3, b.dim(1) == rows,

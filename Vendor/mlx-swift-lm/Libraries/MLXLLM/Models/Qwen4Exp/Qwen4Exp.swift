@@ -3850,6 +3850,12 @@ final class Qwen4ExpTextModelInner: Module {
                 && inputs.dim(1) >= Qwen4ExpGDNPrefill.minimumTokens
                 && inputEmbeddings == nil && positionIds == nil && !captureRecurrentWindow
             ? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
+        let unscopedPrompt =
+            startLayer == 0 && adjacent == nil
+            && Qwen4ExpPrefillLayerSubmit.unscopedApplies(
+                inputs: inputs, hasLayerPlan: layerSubmission != nil,
+                hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
+                captureRecurrentWindow: captureRecurrentWindow)
         var submitFirstMixer: ((MLXArray) -> Void)?
         if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
             (2 ... 4).contains(plan.sequenceWidth), plan.every == 1, recurrentState.count == 1,
@@ -4017,6 +4023,11 @@ final class Qwen4ExpTextModelInner: Module {
                     // only arrives with the first attention layer, so the GPU
                     // would idle until the host had built four layers.
                     CBv2LayerSubmission.modelBoundary([branch])
+                    if unscopedPrompt {
+                        Qwen4ExpPrefillLayerSubmit.unscopedBoundary(branch, layer: modelLayerIndex)
+                    }
+                } else if unscopedPrompt, case .pending(let branch, _, _) = residual {
+                    Qwen4ExpPrefillLayerSubmit.unscopedBoundary(branch, layer: modelLayerIndex)
                 }
             } else {
                 let hiddenStates = layer.cbv2Forward(
@@ -6442,8 +6453,12 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
-        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            model.hyperConnectionMixer.mix(residual)
+        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { () -> MLXArray in
+            if let rows = Qwen4ExpPrefillLayerSubmit.mtpPrefillMixRows(residual) {
+                return model.hyperConnectionMixer.mix(
+                    residual[0..., (residual.dim(1) - rows)..., 0...])
+            }
+            return model.hyperConnectionMixer.mix(residual)
         }
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         switch requirement {

@@ -73,7 +73,7 @@ final class Qwen4ExpMTPContextCopy {
     /// when the head's first draft equals the copy's first token (unknown
     /// head: as before). `DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE=0` disables.
     nonisolated(unsafe) static var shortNeedsAgreement = !off("DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE")
-    /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 0 = off): also copy after a
+    /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 3, 0 = off): also copy after a
     /// match this long and shorter than `shortEnterMatch`, when the head's first
     /// draft equals the copy's first token and its probability is at least
     /// `tinyConfidence` (`DARKBLOOM_QWEN4_MTP_COPY_TINY_CONFIDENCE`, default
@@ -676,7 +676,7 @@ final class Qwen4ExpMTPContextCopy {
     }
 
     /// Look ahead along an uninterrupted source without advancing the index,
-    /// realignment anchor, or a pause counter. From the current carry we need
+    /// realignment anchor, or pause counter. From the current carry we need
     /// seven further pair inputs and a whole 32-row verification window.
     func hasWideContinuation(after drafts: [Int], stopTokens: Set<Int>) -> Bool {
         let tail = tokens.count - 1
