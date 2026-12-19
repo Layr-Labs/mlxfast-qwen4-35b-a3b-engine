@@ -21,7 +21,11 @@ import MLXLMCommon
 import MLXNN
 
 enum Qwen4ExpPairExperts {
-    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_EXPERTS")
+    static let enabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_EXPERTS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
     /// What serving takes now, always within what passed at load. A lab process
     /// may change it between requests.
     nonisolated(unsafe) static var live = enabled
