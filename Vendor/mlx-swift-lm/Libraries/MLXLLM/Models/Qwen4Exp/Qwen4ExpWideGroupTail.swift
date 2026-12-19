@@ -97,16 +97,37 @@ enum Qwen4ExpWideGroupTail {
 
     /// The stock wide tail's inputs, in its order:
     /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
-    static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+    static func runProj(_ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil) -> [MLXArray]? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
-        let r = l.route([a[5]])
-        guard r.count == 3 else { return nil }
+        let r: [MLXArray]
+        if let packets, packets.count == 3 {
+            r = packets
+        } else {
+            let computed = l.route([a[5]])
+            guard computed.count == 3 else { return nil }
+            r = computed
+        }
         let p = l.proj(
             [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
                 + [a[7 + routedCount], r[0], r[1], r[2]])
         guard p.count == 2 else { return nil }
-        return l.reduce([p[0], p[1], a[8 + routedCount]]).first
+        return [p[0], p[1], a[8 + routedCount]]
+    }
+
+    static func runPreRouted(_ l: Launches, _ a: [MLXArray], packets: [MLXArray]) -> MLXArray? {
+        guard let parts = runProj(l, a, packets: packets) else { return nil }
+        return l.reduce(parts).first
+    }
+
+    static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+        guard let parts = runProj(l, a, packets: nil) else { return nil }
+        return l.reduce(parts).first
+    }
+
+    static func reduceOnly(yp: MLXArray, ys: MLXArray, gate: MLXArray, rows: Int) -> MLXArray? {
+        guard let l = served(rows: rows), let y = l.reduce([yp, ys, gate]).first else { return nil }
+        return y.reshaped(1, rows, 2048)
     }
 
     // MARK: - Load-time selection
@@ -259,8 +280,8 @@ enum Qwen4ExpWideGroupTail {
             const uint w = packed[h];
             const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
-            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+            const half2 d = half2(as_type<ushort2>(w & 0xF000F000u));
             wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
             wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
             wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);

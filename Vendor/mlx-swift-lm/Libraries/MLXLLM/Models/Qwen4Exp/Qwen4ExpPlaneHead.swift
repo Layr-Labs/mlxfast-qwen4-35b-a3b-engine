@@ -327,7 +327,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     func supportsWide(width: Int, limit: Int) -> Bool {
         lock.withLock {
             guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
-            return bank.wide[width] != nil
+            return bank.wide[width] != nil || (bank.split?.supports(width: width) == true)
         }
     }
 
@@ -338,9 +338,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
-            let wide = bank.wide[width], bank.stream == .default,
+            bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
+        if let split = bank.split, split.supports(width: width) {
+            let out = split.runWide32(
+                mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width))
+            guard out.count == 3 else { return nil }
+            return (out[0], out[1])
+        }
+        guard let wide = bank.wide[width] else { return nil }
         guard let screen = wide.screen(mixed) else { return nil }
         let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
         guard out.count == 3 else { return nil }
@@ -602,10 +609,24 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             var splitHead: Qwen4ExpSplitHead? = nil
             if let pair8, Qwen4ExpSplitHead.enabled {
                 if let basis = splitBasis() {
+                    let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
                     splitHead = Qwen4ExpSplitHead.prepare(
                         sources: sources, basis: basis, limit: limit,
-                        probes: Self.probes(rows: 8, limit: limit, sources: sources), full: full
+                        probes: probes8, full: full
                     ) { a, b in pair8.run(a, b, sources) }
+                    if let sh = splitHead, CBv2CopiedWide.widths.contains(32) {
+                        var probes32 = [MLXArray]()
+                        for i in stride(from: 0, to: probes8.count - 3, by: 4) {
+                            probes32.append(contiguous(concatenated(Array(probes8[i ..< i + 4]), axis: 1)))
+                        }
+                        let cand = sh.withExtra(
+                            sources: sources, limit: limit, widths: [32],
+                            probesFor: { _ in probes32 },
+                            full: full)
+                        if cand.supports(width: 32) {
+                            splitHead = cand
+                        }
+                    }
                 } else {
                     FileHandle.standardError.write(
                         Data("[qwen4-plane-head-split] unavailable: no basis\n".utf8))

@@ -1558,11 +1558,22 @@ final class Qwen4ExpAttention: Module {
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
+        let wideQKSkip = B == 1 && positionIds == nil && qsaType == x.dtype && rope is RoPE && !queryFree
+            && denseDecodeRead && Qwen4ExpFusions.isEnabled && qSplit[1].dtype == x.dtype
+            && !trims.query && qNorm.eps == kNorm.eps && !(deferCopyQuery && assistantRow != nil)
+            && ropeDims == 64 && qSplit[0].shape == [1, L, 16, headDim] && keyProjection.shape == [1, L, 2, headDim]
+            && qNorm.weight.shape == [headDim] && qNorm.weight.dtype == qsaType
+            && kNorm.weight.shape == [headDim] && kNorm.weight.dtype == qsaType
+            && denseIndexKeyOnly && offsetForDense + L <= indexer.tokenBudget
+            && PagedLayerCache.qwen4WideQKActive(qsaType, width: L)
+            && ((cache as? PagedLayerCache)?.qwen4CanDirectWide(width: L, dtype: qsaType) == true)
         let prepared: (queries: MLXArray, keys: MLXArray)?
         if let preparedQK, localDenseFold != nil, B == 1, positionIds == nil, qsaType == x.dtype,
             rope is RoPE, !queryFree
         {
             prepared = preparedQK
+        } else if wideQKSkip {
+            prepared = (qSplit[0].transposed(0, 2, 1, 3), keyProjection.transposed(0, 2, 1, 3))
         } else {
             prepared =
                 (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
@@ -1629,7 +1640,7 @@ final class Qwen4ExpAttention: Module {
                 fusedGate: fusedGate,
                 // A verify window's own attention launch can do the q/k norm
                 // and rope `prepared` would (the same values; checked at load).
-                prework: prepared != nil && copied == nil && (2 ... 4).contains(L)
+                prework: prepared != nil && copied == nil && ((2 ... 4).contains(L) || wideQKSkip)
                     ? Qwen4QKPrework(
                         rawQueries: qSplit[0], rawKeys: keyProjection, queryNorm: qNorm.weight,
                         keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
@@ -2319,9 +2330,17 @@ final class Qwen4ExpAttention: Module {
             let result = Qwen4ExpDecodeProfile.substage(
                 "qsa.dense",
                 { () -> (output: MLXArray, gated: Bool) in
+                    let prepQK: ((MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?)? =
+                        prework != nil && L > 8 && roped && positionIds == nil
+                        ? { [qNorm, kNorm, ropeDims, ropeBase] rq, rk, off in
+                            Qwen4ExpQSAQKKernel.apply(
+                                q: rq, k: rk, qWeight: qNorm.weight, kWeight: kNorm.weight,
+                                eps: qNorm.eps, offsets: off, rotaryDim: ropeDims, base: ropeBase)
+                        } : nil
                     if let res = paged.qwen4AttendDenseGated(
                         queries: queries, keys: keys, values: values, gate: fusedGate, scale: scale,
-                        prework: roped && positionIds == nil ? prework : nil)
+                        prework: roped && positionIds == nil ? prework : nil,
+                        prepareQK: prepQK)
                     {
                         if res.gated {
                             return (res.output.asType(x.dtype), true)
@@ -2331,11 +2350,20 @@ final class Qwen4ExpAttention: Module {
                             false
                         )
                     }
+                    let (fbQ, fbK): (MLXArray, MLXArray)
+                    if let prework, let prepQK {
+                        guard let fixed = prepQK(prework.rawQueries, prework.rawKeys, cache.positionOffsets) else {
+                            return (MLXArray.zeros([B, L, attentionHeads * headDim], dtype: x.dtype), true)
+                        }
+                        (fbQ, fbK) = (fixed.queries, fixed.keys)
+                    } else {
+                        (fbQ, fbK) = (queries, keys)
+                    }
                     let attended =
                         paged.qwen4AttendDense(
-                            queries: queries, keys: keys, values: values, scale: scale)
+                            queries: fbQ, keys: fbK, values: values, scale: scale)
                         ?? cache.updateAndAttend(
-                            queries: queries, keys: keys, values: values,
+                            queries: fbQ, keys: fbK, values: values,
                             scale: scale, sinks: nil)
                     if L > 1, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
                         attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
@@ -2416,13 +2444,32 @@ final class Qwen4ExpAttention: Module {
         let gate = qg[1]
         let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
         let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
-        guard
-            let qk = Qwen4ExpQSAQKKernel.apply(
+        let prework = Qwen4QKPrework(
+            rawQueries: qRaw, rawKeys: kRaw, queryNorm: qNorm.weight,
+            keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
+            rotaryDim: ropeDims)
+        let queries: MLXArray
+        let keys: MLXArray
+        if PagedLayerCache.qwen4Pair8QKActive(qsaType), ropeDims == 64,
+            qRaw.shape == [1, 8, 16, headDim], qRaw.dtype == qsaType,
+            kRaw.shape == [1, 8, 2, headDim], kRaw.dtype == qsaType,
+            qNorm.weight.shape == [headDim], qNorm.weight.dtype == qsaType,
+            kNorm.weight.shape == [headDim], kNorm.weight.dtype == qsaType
+        {
+            queries = qRaw.transposed(0, 2, 1, 3)
+            keys = kRaw.transposed(0, 2, 1, 3)
+        } else {
+            guard let qk = Qwen4ExpQSAQKKernel.apply(
                 q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
-                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
-            cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase)
+            else { return nil }
+            queries = qk.queries
+            keys = qk.keys
+        }
+        guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
+                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
+                prework: prework)
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -2976,11 +3023,18 @@ final class Qwen4ExpDecoderLayer: Module {
     enum Residual {
         case hidden(MLXArray)
         case pending(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+        case pendingWideTail(yp: MLXArray, ys: MLXArray, gate: MLXArray, hyper: MLXArray, injection: MLXArray)
 
         /// The same pending injection with another branch.
         func replacingBranch(_ branch: MLXArray) -> Residual {
-            guard case .pending(_, let hyper, let injection) = self else { return self }
-            return .pending(branch: branch, hyper: hyper, injection: injection)
+            switch self {
+            case .pending(_, let hyper, let injection):
+                return .pending(branch: branch, hyper: hyper, injection: injection)
+            case .pendingWideTail(_, _, _, let hyper, let injection):
+                return .pending(branch: branch, hyper: hyper, injection: injection)
+            case .hidden:
+                return self
+            }
         }
     }
 
@@ -2991,6 +3045,11 @@ final class Qwen4ExpDecoderLayer: Module {
         case .pending(let branch, let hyper, let injection):
             return Qwen4ExpDecodeProfile.stage("mlp_residual") {
                 applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
+            }
+        case .pendingWideTail(let yp, let ys, let gate, let hyper, let injection):
+            return Qwen4ExpDecodeProfile.stage("mlp_residual") {
+                let branch = Qwen4ExpWideGroupTail.reduceOnly(yp: yp, ys: ys, gate: gate, rows: hyper.dim(1))!
+                return applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
             }
         }
     }
@@ -3232,6 +3291,13 @@ final class Qwen4ExpDecoderLayer: Module {
         if let preparedInput {
             (attnHyper, attnMixed, attnInject) = preparedInput.mixer
             hiddenStates = attnHyper
+        } else if ple == nil, case .pendingWideTail(let yp, let ys, let gate, let hyper, let injection) = input,
+            let fused = Qwen4ExpHCFused.applyWideTailReduce(
+                attnHyperConnection, hyper: hyper, yp: yp, ys: ys, gate: gate, inject: injection)
+        {
+            (attnHyper, attnMixed, attnInject) = fused
+            hiddenStates = attnHyper
+            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
         } else if ple == nil, case .pending(let branch, let hyper, let injection) = input,
             attnHyperConnection.canInjectThenProject(
                 branch: branch, hyper: hyper, injection: injection)
@@ -3285,7 +3351,11 @@ final class Qwen4ExpDecoderLayer: Module {
         P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
         // The next projection's first weights, read beside the HC launch.
         let attnAnchor: MLXArray
-        if case .pending(let branch, _, _) = input { attnAnchor = branch } else { attnAnchor = attnHyper }
+        switch input {
+        case .pending(let branch, _, _): attnAnchor = branch
+        case .pendingWideTail(let yp, _, _, _, _): attnAnchor = yp
+        case .hidden: attnAnchor = attnHyper
+        }
         // A lazy copy needs only K/V and the raw index. Do not fetch
         // query weights that the next copy may leave entirely unused.
         let attnInput = (deferCopyQuery || preparedInput != nil) ? attnMixed : Qwen4ExpWeightWarm.beforeAttnIn(
@@ -3471,6 +3541,7 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
+        var deferredWideTail: [MLXArray]? = nil
         let mlpBranch = P.stage("moe") {
             if moeTailRows > 0 {
                 let oneRow: Bool = Qwen4ExpLastLayerTail.oneRowMoEVerified
@@ -3490,6 +3561,14 @@ final class Qwen4ExpDecoderLayer: Module {
                 expertsInput.rows = mlpInput
                 return mlpInput
             }
+            if Qwen4ExpWideWindow.rows == 32, !hasPLE, modelLayerIndex < 39,
+                P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
+                Qwen4ExpHCFused.wideTailReduceActive(rows: 32),
+                let parts = Qwen4ExpWideWindow.expertsParts(self, mlpInput), parts.count == 3
+            {
+                deferredWideTail = parts
+                return parts[1]
+            }
             if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
                 let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
             {
@@ -3503,6 +3582,10 @@ final class Qwen4ExpDecoderLayer: Module {
                     }, axis: 1)
             }
             return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) })
+        }
+        if let parts = deferredWideTail {
+            return .pendingWideTail(
+                yp: parts[0], ys: parts[1], gate: parts[2], hyper: mlpHyper, injection: mlpInject)
         }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
@@ -4004,7 +4087,11 @@ final class Qwen4ExpTextModelInner: Module {
                         active.alive = false
                     }
                 }
-                if let layerSubmission, case .pending(let branch, _, _) = residual {
+                if let layerSubmission, case .pendingWideTail(let yp, let ys, _, _, _) = residual {
+                    Qwen4ExpDecodeProfile.timed("submit") {
+                        layerSubmission.submit(yp, paired: ys)
+                    }
+                } else if let layerSubmission, case .pending(let branch, _, _) = residual {
                     var pairedBranch: MLXArray?
                     if let active, active.alive, case .pending(let next, _, _) = active.residual {
                         pairedBranch = next
@@ -4278,6 +4365,7 @@ final class Qwen4ExpTextModelInner: Module {
             let roots: [MLXArray] = switch residual {
             case .hidden(let hidden): [hidden]
             case .pending(let branch, let hyper, let inject): [branch, hyper, inject]
+            case .pendingWideTail(let yp, let ys, let gate, let hyper, let inject): [yp, ys, gate, hyper, inject]
             }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
                 let msg = "[qwen4-pair] completed=\(completed) shared=\(shared) depth=\(depth) stop=\(stop)\n"
@@ -4689,6 +4777,7 @@ final class Qwen4ExpTextModelInner: Module {
         switch residual {
         case .hidden(let hidden): [hidden]
         case .pending(let branch, let hyper, let injection): [branch, hyper, injection]
+            case .pendingWideTail(let yp, let ys, let gate, let hyper, let injection): [yp, ys, gate, hyper, injection]
         }
     }
 
@@ -5301,6 +5390,7 @@ final class Qwen4ExpTextModelInner: Module {
             switch residual {
             case .hidden(let h): [h]
             case .pending(let branch, let hyper, let injection): [branch, hyper, injection]
+            case .pendingWideTail(let yp, let ys, let gate, let hyper, let injection): [yp, ys, gate, hyper, injection]
             }
         Qwen4ExpCopyPrefix.recordBuilt(
             layers: layerIndices.count, attentionLayers: attentionViews.count)
@@ -5872,6 +5962,35 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
+        }
+        let pairQKStart = DispatchTime.now().uptimeNanoseconds
+        let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
+        }
+        if let pairQK {
+            let pairQKMs = Double(DispatchTime.now().uptimeNanoseconds - pairQKStart) / 1e6
+            let line =
+                "[qwen4-sdpa-pair8-qk] load-time self-check: "
+                + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
+                + ", \(String(format: "%.0f", pairQKMs)) ms\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        Qwen4PagedVerifySDPA.preCheckWideQK(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
         }
     }
 
@@ -7629,6 +7748,7 @@ final class Qwen4ExpCopyPrefixCheck {
         switch residual {
         case .hidden(let hidden): return [hidden]
         case .pending(let branch, let hyper, let injection): return [branch, hyper, injection]
+        case .pendingWideTail(let yp, let ys, let gate, let hyper, let injection): return [yp, ys, gate, hyper, injection]
         }
     }
 
