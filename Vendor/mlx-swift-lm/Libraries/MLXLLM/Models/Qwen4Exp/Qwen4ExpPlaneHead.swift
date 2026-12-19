@@ -259,7 +259,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             Self.identities([head.weight, head.scales, biases]) == bank.identities,
             admitted()
         else { return nil }
-        let out = route.run(x, bank.planes, bank.sources, seedTokens: seedTokens)
+        let out: [MLXArray]
+        if let split = bank.split, split.singleWidths.contains(x.dim(1)) {
+            out = split.runSingle(
+                x, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: x.dim(1)))
+        } else {
+            out = route.run(x, bank.planes, bank.sources, seedTokens: seedTokens)
+        }
         guard out.count == 3 else { return nil }
         lock.withLock { last = (out[2], x.dim(1)) }
         return (out[0], out[1])
@@ -343,7 +349,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         else { return nil }
         let windows = (0 ..< width / 4).map { mixed[0..., (4 * $0) ..< (4 * $0 + 4), 0...] }
         let n = windows.count
-        let out = wide.run(windows, bank.sources, seedTokens: seedTokens)
+        let out: [MLXArray]
+        if width == 32, let split = bank.split, split.wideEnabled32 {
+            out = split.runWide(windows, bank.sources, seedTokens: seedTokens)
+        } else {
+            out = wide.run(windows, bank.sources, seedTokens: seedTokens)
+        }
         guard out.count == 2 * n + n / 2 else { return nil }
         lock.withLock { lastPair8 = out[2 * n] }
         return (

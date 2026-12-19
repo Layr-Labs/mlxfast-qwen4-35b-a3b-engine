@@ -135,7 +135,7 @@ enum Qwen4ExpFinalHCFused {
             let up = mixer.inputMixWeightUp as? QuantizedLinear,
             ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedLinear.self),
             ObjectIdentifier(type(of: up)) == ObjectIdentifier(QuantizedLinear.self),
-            down.mode == .affine, down.bias == nil, down.bits == 8, down.groupSize == 64,
+            down.mode == .affine, down.bias == nil, (down.bits == 8 || down.bits == 6), down.groupSize == 64,
             down.scales.dtype == .bfloat16
         else { return false }
         let width = mixer.hcCount * mixer.hiddenSize

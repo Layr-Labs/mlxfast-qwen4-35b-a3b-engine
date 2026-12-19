@@ -30,6 +30,15 @@ import MLXNN
 struct Qwen4ExpSplitHead {
     private typealias Launch = MLXFast.MLXFastKernel.Launch
 
+    private struct SingleLaunches {
+        let rotate: Launch
+        let terms: Launch
+        let seeds: Launch
+        let list: Launch
+        let refine: Launch
+        let merge: Launch
+    }
+
     private let rotation: MLXArray
     private let mean: MLXArray
     private let bank: [MLXArray]  // w4, w2, r2, sc, bounds, rs
@@ -40,6 +49,10 @@ struct Qwen4ExpSplitHead {
     private let list: Launch
     private let refine: Launch
     private let merge: Launch
+    private let single: [Int: SingleLaunches]
+    private let scanWide32: Launch?
+    private(set) var singleWidths: Set<Int> = []
+    private(set) var wideEnabled32: Bool = false
 
     /// `[tokensA, flagsA, tokensB, flagsB, state]`, or empty on error.
     /// `seedTokens`: `[8]` int32, ignored where below 0 or not below the limit.
@@ -59,12 +72,85 @@ struct Qwen4ExpSplitHead {
         return out.count == 4 ? out + [state] : []
     }
 
+    /// Single-window (`W = 1..4`) rotated split-head returning `[tokens, flags, state]`
+    /// (exact contract of `Qwen4ExpPlaneHead.Route.run`, reusing the already-resident `197 MB` bank).
+    func runSingle(
+        _ input: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray
+    ) -> [MLXArray] {
+        let rows = input.dim(1)
+        guard sources.count == 3, let s = single[rows],
+            let y = s.rotate([input, rotation]).first,
+            case let x = s.terms([input, y, mean]), x.count == 3,
+            case let scanned = scan([x[1], x[2], bank[0], bank[1], bank[3], bank[4]]),
+            scanned.count == 2,
+            let bar = s.seeds([x[0], scanned[1], seedTokens] + sources).first,
+            let listed = s.list([scanned[0], bar]).first,
+            let state = s.refine(
+                [x[0], x[1], x[2], scanned[0], bar, listed, bank[2], bank[5]] + sources).first
+        else { return [] }
+        let out = s.merge([state])
+        return out.count == 2 ? out + [state] : []
+    }
+
+    /// Wide (`W = 32`) rotated split-head: one single `M=32` NAX scan (`197 MB` instead of `259 MB`)
+    /// returning `[tokens0, flags0, ..., tokens7, flags7, state0, ..., state3]`.
+    func runWide(
+        _ windows: [MLXArray], _ sources: [MLXArray], seedTokens: MLXArray?
+    ) -> [MLXArray] {
+        guard windows.count == 8, sources.count == 3, let scan32 = scanWide32 else { return [] }
+        var prepared = [[MLXArray]]()
+        prepared.reserveCapacity(4)
+        for h in 0 ..< 4 {
+            let a = windows[2 * h], b = windows[2 * h + 1]
+            guard let y = rotate([a, b, rotation]).first else { return [] }
+            let x = terms([a, b, y, mean])
+            guard x.count == 3 else { return [] }
+            prepared.append(x)
+        }
+        let scanX = concatenated(prepared.map { $0[1] }, axis: 0)
+        let metaAll = concatenated(prepared.map { $0[2] }, axis: 0)
+        let scanned = scan32([scanX, metaAll, bank[0], bank[1], bank[3], bank[4]])
+        guard scanned.count == 2 else { return [] }
+        let seedsAll = seedTokens.flatMap {
+            $0.dtype == .int32 && $0.size == 32 ? $0.reshaped([32]) : nil
+        }
+        var picks = [MLXArray]()
+        var states = [MLXArray]()
+        for h in 0 ..< 4 {
+            let x = prepared[h]
+            let hint = seedsAll.map { $0[(8 * h) ..< (8 * h + 8)] }
+                ?? MLXArray([Int32](repeating: -1, count: 8))
+            let limH = scanned[0][h]
+            let pbH = scanned[1][h]
+            guard let bar = seeds([x[0], pbH, hint] + sources).first,
+                let listed = list([limH, bar]).first,
+                let state = refine(
+                    [x[0], x[1], x[2], limH, bar, listed, bank[2], bank[5]] + sources).first
+            else { return [] }
+            let out = merge([state])
+            guard out.count == 4 else { return [] }
+            picks += out
+            states.append(state)
+        }
+        return picks + states
+    }
+
     // MARK: - Load
 
     private static let mode: String =
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let enabled = !["0", "false", "off", "no"].contains(mode)
+    static let singleEnabled: Bool = {
+        let r = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SPLIT_HEAD_SINGLE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(r)
+    }()
+    static let wideEnabled: Bool = {
+        let r = (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SPLIT_HEAD_WIDE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(r)
+    }()
 
     private static let n = Qwen4ExpPlaneHead.n
     private static let fp4Columns = 1_024
@@ -115,7 +201,7 @@ struct Qwen4ExpSplitHead {
         let start = DispatchTime.now().uptimeNanoseconds
         var verdict = "unavailable"
         let built: Qwen4ExpSplitHead? = try? withError { error -> Qwen4ExpSplitHead? in
-            guard let head = Self(sources: sources, rotation: basis, limit: limit) else { return nil }
+            guard var head = Self(sources: sources, rotation: basis, limit: limit) else { return nil }
             try error.check()
             let none = MLXArray([Int32](repeating: -1, count: 8))
             var pairs = [(MLXArray, MLXArray)]()
@@ -152,7 +238,66 @@ struct Qwen4ExpSplitHead {
                     (alternative ? head.run(a, b, sources, seedTokens: none) : current(a, b)).prefix(4))
             }
             try error.check()
-            verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no")"
+            if faster {
+                if singleEnabled {
+                    for w in 1 ... 4 {
+                        var wOk = true
+                        let noneW = MLXArray([Int32](repeating: -1, count: w))
+                        for (i, x8) in probes.prefix(8).enumerated() where wOk {
+                            let xw = contiguous(x8[0..., 0 ..< w, 0...])
+                            guard let want = CBv2ParallelArgMax.pick(
+                                full(xw).reshaped([w, n]), validVocab: limit)
+                            else { wOk = false; break }
+                            let hints: [MLXArray] = i == 0
+                                ? [noneW, want.tokens.asType(.int32)]
+                                : [noneW]
+                            var chk = [MLXArray]()
+                            for h in hints {
+                                let got = head.runSingle(xw, sources, seedTokens: h)
+                                guard got.count == 3 else { wOk = false; break }
+                                chk += [
+                                    all(got[1] .== want.nonFinite),
+                                    all((got[0] .== want.tokens) .|| (want.nonFinite .!= 0)),
+                                ]
+                            }
+                            if !wOk { break }
+                            eval(chk)
+                            try error.check()
+                            if !chk.allSatisfy({ $0.item(Bool.self) }) { wOk = false }
+                        }
+                        if wOk { head.singleWidths.insert(w) }
+                    }
+                }
+                if wideEnabled, probes.count >= 4 {
+                    var w32Ok = true
+                    var ws = [MLXArray]()
+                    for p in probes.prefix(4) {
+                        ws += [contiguous(p[0..., 0 ..< 4, 0...]), contiguous(p[0..., 4 ..< 8, 0...])]
+                    }
+                    let wideX = concatenated(ws, axis: 1)
+                    if let want = CBv2ParallelArgMax.pick(
+                        full(wideX).reshaped([32, n]), validVocab: limit)
+                    {
+                        for hint in [nil, want.tokens.asType(.int32)] as [MLXArray?] {
+                            let got = head.runWide(ws, sources, seedTokens: hint)
+                            guard got.count == 20 else { w32Ok = false; break }
+                            let toks = concatenated((0 ..< 8).map { got[2 * $0] }, axis: 0)
+                            let flgs = concatenated((0 ..< 8).map { got[2 * $0 + 1] }, axis: 0)
+                            let chk = [
+                                all(flgs .== want.nonFinite),
+                                all((toks .== want.tokens) .|| (want.nonFinite .!= 0)),
+                            ]
+                            eval(chk)
+                            try error.check()
+                            if !chk.allSatisfy({ $0.item(Bool.self) }) { w32Ok = false; break }
+                        }
+                    } else {
+                        w32Ok = false
+                    }
+                    head.wideEnabled32 = w32Ok
+                }
+            }
+            verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no"), single=\(head.singleWidths.sorted()), wide32=\(head.wideEnabled32)"
             return faster ? head : nil
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -243,6 +388,38 @@ struct Qwen4ExpSplitHead {
         merge = Qwen4ExpPlaneHead.mergePair8Kernel.prepare(
             grid: (8, 1, 1), threadGroup: (8, 1, 1),
             outputShapes: [[4], [4], [4], [4]], outputDTypes: [.int32, .int32, .int32, .int32])
+        var singles = [Int: SingleLaunches]()
+        for w in 1 ... 4 {
+            let sShape: [(String, any KernelTemplateArg)] = shape + [("TC", w)]
+            singles[w] = SingleLaunches(
+                rotate: Self.rotateSingleKernel.prepare(
+                    template: [("T", DType.bfloat16), ("TC", w)],
+                    grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[w, 2048]], outputDTypes: [.float32]),
+                terms: Self.termsSingleKernel.prepare(
+                    template: sShape, grid: (256, 8, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[w, 8, 288], [8, 2048], [8, 24]],
+                    outputDTypes: [.float32, .float16, .float32]),
+                seeds: Self.seedKernel.prepare(
+                    template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", blocks)],
+                    grid: (1024, 1, w), threadGroup: (1024, 1, 1),
+                    outputShapes: [[w]], outputDTypes: [.uint32]),
+                list: Self.listSingleKernel.prepare(
+                    template: [("LIMIT", limit), ("TC", w)],
+                    grid: (blocks * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[Self.n + 1]], outputDTypes: [.uint32], initValue: 0),
+                refine: Self.refineSingleKernel.prepare(
+                    template: sShape + [("WORKERS", Self.workers)],
+                    grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[5 * w + 1]], outputDTypes: [.uint32], initValue: 0),
+                merge: Self.mergeSingleKernel.prepare(
+                    template: [("TC", w)], grid: (w, 1, 1), threadGroup: (w, 1, 1),
+                    outputShapes: [[w], [w]], outputDTypes: [.int32, .int32]))
+        }
+        single = singles
+        scanWide32 = Self.scanWide32Kernel.prepare(
+            template: shape, grid: (128, 1, blocks), threadGroup: (128, 1, 1),
+            outputShapes: [[4, Self.n, 8], [4, blocks, 8]], outputDTypes: [.uint16, .uint32])
     }
 
     // MARK: - Kernels
@@ -278,6 +455,236 @@ struct Qwen4ExpSplitHead {
         name: "qwen4_split_head_pack", inputNames: ["wr", "extra"],
         outputNames: ["w4", "w2", "r2", "sc", "bounds", "rs"],
         source: packSource, header: Qwen4ExpPlaneHead.headerV3 + "\n" + packHelpers, ensureRowContiguous: true)
+    private static let rotateSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_rotate_single", inputNames: ["x", "rot"], outputNames: ["y"],
+        source: """
+        const uint row = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;
+        float sums[TC] = {};
+        for (uint k = 0; k < 8; ++k) {
+          const uint at = k * 256u + lane * 8u;
+          const device half4* q = (const device half4*)(rot + row * 2048u + at);
+          const float4 q0 = float4(q[0]), q1 = float4(q[1]);
+          _Pragma("clang loop unroll(full)")
+          for (uint t = 0; t < uint(TC); ++t) {
+            const device T* v = x + t * 2048u + at;
+            sums[t] += dot(q0, float4(v[0], v[1], v[2], v[3])) + dot(q1, float4(v[4], v[5], v[6], v[7]));
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint t = 0; t < uint(TC); ++t) {
+          const float v = simd_sum(sums[t]);
+          if (lane == 0u) y[t * 2048u + row] = v;
+        }
+        """, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+    private static let termsSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_terms_single", inputNames: ["x", "y", "mean"],
+        outputNames: ["terms", "scan_x", "meta"],
+        source: """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
+        const uint at = (t * 8u + block) * 256u + lane * 8u;
+        device float* mt = meta + t * 24u;
+        if (t >= uint(TC)) {
+          ((device half4*)(scan_x + at))[0] = half4(0.0h);
+          ((device half4*)(scan_x + at))[1] = half4(0.0h);
+          if (block == 0u && lane < 24u) mt[lane] = 0.0f;
+          return;
+        }
+        threadgroup float parts[8], extra[8], tops[8], inverse[1];
+        const device T* v = x + (t * 8u + block) * 256u + lane * 8u;
+        device float* p = terms + (t * 8u + block) * 288u;
+        const float4 va = float4(v[0], v[1], v[2], v[3]), vb = float4(v[4], v[5], v[6], v[7]);
+        ((device float4*)p)[2u * lane] = va;
+        ((device float4*)p)[2u * lane + 1u] = vb;
+        p[256u + lane] = plane_lane_sum(v);
+        const device float4* m = (const device float4*)(mean + block * 256u + lane * 8u);
+        const float part = simd_sum(dot(va, va) + dot(vb, vb));
+        const float mid = simd_sum(dot(va, m[0]) + dot(vb, m[1]));
+        const float4 big = metal::max(metal::abs(va), metal::abs(vb));
+        const float top = simd_max(metal::max(metal::max(big.x, big.y), metal::max(big.z, big.w)));
+        if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u && block == 0u) {
+          float total = 0.0f, dotted = 0.0f, peak = 0.0f;
+          for (uint k = 0; k < 8; ++k) {
+            total += parts[k]; dotted += extra[k]; peak = metal::max(peak, tops[k]);
+          }
+          const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
+          const bool ok = isfinite(norm) && norm < 1.0e15f && (total >= 0x1p-80f || peak == 0.0f);
+          const float safe = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
+          inverse[0] = ok && total > 0.0f ? 1.0f / safe : 0.0f;
+          mt[8] = safe;
+          mt[9] = ok ? dotted * inverse[0] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device float4* r = (const device float4*)(y + at);
+        const float4 ra = r[0] * inverse[0], rb = r[1] * inverse[0];
+        const half4 ha = half4(ra), hb = half4(rb);
+        ((device half4*)(scan_x + at))[0] = ha;
+        ((device half4*)(scan_x + at))[1] = hb;
+        const float size = simd_sum(dot(ra, ra) + dot(rb, rb));
+        const float sum = simd_sum(dot(float4(ha), 1.0f) + dot(float4(hb), 1.0f));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+          const bool ok = inverse[0] > 0.0f || parts[block] == 0.0f;
+          mt[block] = ok ? metal::sqrt(metal::max(size, 0.0f)) * (1.0f + 0x1p-10f) + 0x1p-10f : 1.0f;
+          extra[block] = block >= uint(K4 / 256) ? sum : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u && block == 0u) {
+          float total = 0.0f;
+          for (uint k = 0; k < 8; ++k) total += extra[k];
+          mt[16] = 1.5f * total;
+        }
+        """, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+    private static let listSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_list_single", inputNames: ["limits", "seeds"], outputNames: ["list"],
+        source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.x * 32u + lane;
+        uint open = 0u;
+        if (row < uint(LIMIT)) {
+          _Pragma("clang loop unroll(full)")
+          for (uint t = 0; t < uint(TC); ++t) if (uint(limits[row * 8u + t]) >= seeds[t]) open |= 1u << t;
+        }
+        const uint hit = open != 0u ? 1u : 0u, count = simd_sum(hit);
+        if (count == 0u) return;
+        uint at = 0u;
+        if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
+        at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
+        if (hit != 0u) atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
+        """, ensureRowContiguous: true, atomicOutputs: true)
+    private static let refineSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_refine_single",
+        inputNames: [
+            "terms", "scan_x", "meta", "limits", "seeds", "list", "r2", "rs", "w", "scales", "biases",
+        ],
+        outputNames: ["state"],
+        source: """
+        const uint lane = thread_index_in_simdgroup, total = list[0];
+        constexpr int B4 = K4 / 256, B2 = K2 / 256;
+        uint scored = 0u;
+        for (uint i = threadgroup_position_in_grid.x; i < total; i += uint(WORKERS)) {
+          const uint item = list[1u + i], row = item & 0x3ffffu, open = item >> 18u;
+          const device ushort* codes = (const device ushort*)(r2 + row * uint(K2 / 4));
+          const device half2* fine = (const device half2*)rs + row * uint(B2);
+          float4 q[B2][2];
+          for (int b = 0; b < B2; ++b) {
+            const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
+            const float s = float(fine[b].x);
+            q[b][0] = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
+            q[b][1] = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+          }
+          for (uint t = 0; t < uint(TC); ++t) {
+            if ((open & (1u << t)) == 0u) continue;
+            const device float* mt = meta + t * 24u;
+            if (isfinite(mt[8])) {
+              float more = 0.0f, less = 0.0f;
+              for (int b = 0; b < B2; ++b) {
+                const device half4* x =
+                    (const device half4*)(scan_x + t * 2048u + uint(K4 + b * 256) + lane * 8u);
+                more += dot(q[b][0], float4(x[0])) + dot(q[b][1], float4(x[1]));
+                less += float(fine[b].y) * mt[B4 + b];
+              }
+              more = simd_sum(more);
+              const uint key = uint(limits[row * 8u + t]);
+              const float was = float(as_type<bfloat>(ushort(key >= 0x8000u ? key ^ 0x8000u : ~key)));
+              const float now = was + metal::abs(was) * 0x1p-8f
+                  + (more - less * (1.0f - 0x1p-10f) + 0x1p-18f) * mt[8];
+              if (isfinite(now) && plane_key(T(now)) < seeds[t]) continue;
+            }
+            ++scored;
+            const T value = T(plane_exact_row_raw<T>(w, scales, biases, terms, row, t, lane));
+            if (lane != 0u) continue;
+            if (!plane_finite(value)) {
+              atomic_store_explicit(&state[uint(TC) * 4u + t], 1u, memory_order_relaxed);
+              continue;
+            }
+            const uint key = plane_key(value);
+            if (key < seeds[t]) continue;
+            atomic_fetch_max_explicit(&state[t * 4u + (row >> 16u)],
+                (key << 16) | (65535u - (row & 65535u)), memory_order_relaxed);
+          }
+        }
+        if (lane == 0u && scored != 0u) {
+          atomic_fetch_add_explicit(&state[uint(TC) * 5u], (scored + 3u) / 4u, memory_order_relaxed);
+        }
+        """, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: true)
+    private static let mergeSingleKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_merge_single", inputNames: ["state"], outputNames: ["tokens", "flags"],
+        source: Qwen4ExpPlaneHead.mergeSource, ensureRowContiguous: true)
+    private static let scanWide32Kernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_scan_wide32",
+        inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
+        outputNames: ["limits", "part_best"],
+        source: """
+        const uint tg = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
+        const uint row0 = tg * 32u;
+        constexpr uint BLOCKS = (uint(LIMIT) + 31u) / 32u;
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+            const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, 32));
+        typedef extents<int32_t, K4, dynamic_extent> Upper;
+        typedef extents<int32_t, K2, dynamic_extent> Lower;
+        tensor<device metal_fp4_e2m1_format, Upper, tensor_inline> W4(
+            const_cast<device uchar*>(w4), Upper(N_ROWS));
+        tensor<device uint2b_format, Lower, tensor_inline> W2(
+            const_cast<device uchar*>(w2), Lower(N_ROWS));
+        constexpr auto upper = matmul2d_descriptor(
+            32, 32, K4, false, true, false, matmul2d_descriptor::mode::multiply);
+        constexpr auto lower = matmul2d_descriptor(
+            32, 32, K2, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<upper, execution_simdgroups<4>> op4;
+        matmul2d<lower, execution_simdgroups<4>> op2;
+        auto r4 = W4.slice(0, int(row0));
+        auto acc4 = op4.template get_destination_cooperative_tensor<decltype(X), decltype(r4), float>();
+        op4.run(X, r4, acc4);
+        auto x2 = X.slice(K4, 0);
+        auto r2 = W2.slice(0, int(row0));
+        auto acc2 = op2.template get_destination_cooperative_tensor<decltype(x2), decltype(r2), float>();
+        op2.run(x2, r2, acc2);
+        threadgroup ushort keys[32][32], guesses[32][32];
+        for (uint z = tid; z < 1024u; z += 128u) {
+          keys[z >> 5u][z & 31u] = 0u;
+          guesses[z >> 5u][z & 31u] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < acc4.get_capacity(); ++i) {
+          if (!acc4.is_valid_element(i)) continue;
+          const auto at = acc4.get_multidimensional_index(i);
+          const uint n = uint(at[0]), m = uint(at[1]), row = row0 + n;
+          if (m >= 32u || row >= uint(LIMIT)) continue;
+          const device float* mt = meta + m * 24u;
+          const device float4* mt4 = (const device float4*)mt;
+          const device half4* bd = (const device half4*)(bounds + row * 8u);
+          const float norm = mt[8];
+          bool paired = uint(i) < uint(acc2.get_capacity()) && acc2.is_valid_element(i);
+          if (paired) {
+            const auto at2 = acc2.get_multidimensional_index(i);
+            paired = at2[0] == at[0] && at2[1] == at[1];
+          }
+          const float low = paired ? float(acc2[i]) : 0.0f;
+          const float v = acc4[i] * float(sc[row * 2u])
+              + (low - mt[16]) * float(sc[row * 2u + 1u]) + mt[9];
+          const float err = 0x1p-19f + dot(float4(bd[0]), mt4[0]) + dot(float4(bd[1]), mt4[1]);
+          const bool ok = paired && isfinite(norm) && isfinite(v) && isfinite(err);
+          keys[m][n] = ok ? ushort(plane_key(bfloat((v + err) * norm))) : ushort(0xffffu);
+          guesses[m][n] = ok ? ushort(plane_key(bfloat(v * norm))) : ushort(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint z = tid; z < 1024u; z += 128u) {
+          const uint m = z >> 5u, n = z & 31u, h = m >> 3u, m8 = m & 7u;
+          limits[(h * uint(N_ROWS) + (row0 + n)) * 8u + m8] = keys[m][n];
+        }
+        if (tid < 32u) {
+          uint best = 0u;
+          for (uint n = 0; n < 32u; ++n) {
+            best = metal::max(best, (uint(guesses[tid][n]) << 16) | (65535u - ((row0 + n) >> 2u)));
+          }
+          const uint h = tid >> 3u, m8 = tid & 7u;
+          part_best[(h * BLOCKS + tg) * 8u + m8] = best;
+        }
+        """, header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
 
     /// One row of the rotation times the eight inputs.
     private static let rotateSource = """
