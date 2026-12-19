@@ -1059,9 +1059,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copiedTokensHeld = 0
         var copySpansBroken = 0
 
-        /// A continuous run of eight accepted four-row windows covers
-        /// one wide pass. Keep the accumulated evidence test for runs
-        /// interrupted by ordinary drafts, and the veto after a copy miss.
+        /// A continuous run of eight accepted four-row windows covers one wide pass.
         func wideCopyReady(ahead: Int = 0) -> Bool {
             guard copySpansBroken == 0 else { return false }
             return fullCopyStreak + ahead >= 8
@@ -2427,7 +2425,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
-    /// prefolded first draft; by default they read it only when it is already
+    /// prefolded first draft; by default they read it only when already
     /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
@@ -4141,10 +4139,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
-        // Keep the adjacent window. If both windows hold, their paired
-        // lead would prepare the first layers of a pair the wide verifier
-        // cannot adopt. Only suppress that lookahead on a capable target.
-        // The planner still checks the actual proposal and all constraints.
         if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
             target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
         {

@@ -56,20 +56,20 @@ enum Qwen4ExpHCFold {
     /// Down rows a threadgroup: 2 for one token, 4 for several (KI1c).
     static func foldRows(tokens: Int) -> Int { tokens == 1 ? 2 : 4 }
 
-    /// The weight prefetch before the barrier: one token only (KI1c).
-    static func prefetch(tokens: Int) -> Bool { tokens == 1 }
+    /// The weight prefetch before the barrier: one token, 8-bit down only.
+    static func prefetch(tokens: Int, downBits: Int = 8) -> Bool { tokens == 1 && downBits == 8 }
 
     /// Whether the folded launch reproduces this bank and split. It needs
-    /// 8-bit down and inject rows (two norm threads a down lane, one an
-    /// inject lane), four streams, every SIMD group's blocks in one stream,
-    /// and rows that fill the threadgroups.
+    /// 8- or 6-bit down and 8-bit inject rows, four streams, every SIMD group's
+    /// blocks in one stream, and rows that fill the threadgroups.
     static func covers(
         hidden: Int, width: Int, rows: Int, downBits: Int, injectBits: Int, split: Int,
         groupRows: Int
     ) -> Bool {
-        guard downBits == 8, injectBits == 8, width == 4 * hidden, hidden % 256 == 0,
-            hidden / 128 <= 32, split == 16 || split == 32, width % (256 * split) == 0,
-            width % (128 * split) == 0, groupRows > 0, rows % groupRows == 0
+        guard downBits == 8 || downBits == 6, injectBits == 8, width == 4 * hidden,
+            hidden % 256 == 0, hidden / 128 <= 32, split == 16 || split == 32,
+            width % (256 * split) == 0, width % (128 * split) == 0, groupRows > 0,
+            rows % groupRows == 0
         else { return false }
         let downBlocks = width / 256 / split
         let injectBlocks = width / 128 / split
@@ -219,8 +219,19 @@ let qwen4HCFoldHeader = """
 
     """
 
-func qwen4HCNormHybridFoldSource(rows: Int) -> String {
-    Qwen4ExpHCFold.useOptimized
+func qwen4HCNormHybridFoldSource(rows: Int, downBits: Int = 8) -> String {
+    if downBits == 6 {
+        var s = qwen4HCNormHybridFoldStockSource(rows: rows).replacingOccurrences(
+            of: "threadgroup float staged_q[STAGED * 32];",
+            with: "constexpr int DS = RPT*(K/256-K/(256*SPLIT)), IS = IRPT*(K/128-K/(128*SPLIT)), US = DS>IS?DS:IS;\n    static_assert(US <= STAGED, \"staged\");\n    threadgroup float staged_q[US * 32];")
+        guard let a = s.range(of: "const float qv = PFW"),
+            let b = s.range(of: ": hc_qdot<VPT, DOWN_BITS>(", range: a.lowerBound ..< s.endIndex)
+        else { preconditionFailure("HC fold b6 call anchor") }
+        s.replaceSubrange(a.lowerBound ..< b.upperBound, with: "const float qv = hc_qdot<VPT, DOWN_BITS>(")
+        precondition(!s.contains("hc_qdot_regs"), "HC fold b6 residual hc_qdot_regs")
+        return s
+    }
+    return Qwen4ExpHCFold.useOptimized
         ? qwen4HCNormHybridFoldOptSource(rows: rows)
         : qwen4HCNormHybridFoldStockSource(rows: rows)
 }
