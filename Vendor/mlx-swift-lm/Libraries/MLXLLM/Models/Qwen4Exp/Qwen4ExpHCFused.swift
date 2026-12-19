@@ -3895,7 +3895,7 @@ inline void hc_wide_project(
   _Pragma("clang loop unroll(full)")
   for (int u = 0; u < STEP; ++u)
    hc_pair_load<T, N, R>(wt, sc, bi, row0, ((uint(p * PBLOCKS) + sg * uint(STEP) + uint(u)) * 32u + lane) * uint(N), qa[u], sa[u], ba[u]);
-  #pragma clang loop unroll(disable)
+  _Pragma("clang loop unroll(full)")
   for (int ch = 0; ch < CH; ++ch) {
    if (p > 0 || ch > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
    _Pragma("clang loop unroll(full)")
@@ -3952,11 +3952,12 @@ if (tg == 512u) {
  return;
 }
 const uint column = tg * 4u + sg, lt = (lane / 4u) % 4u, ls = lane % 4u;
-uint2 words[4]; float scale[4], bias[4];
+half4 lo[4], hi[4]; float scale[4], bias[4];
 _Pragma("clang loop unroll(full)")
 for (int s = 0; s < 4; ++s) {
  const uint row = column + uint(s) * 2048u;
- words[s] = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+ const uint2 ws = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+ lo[s] = half4(as_type<uchar4>(ws.x)); hi[s] = half4(as_type<uchar4>(ws.y));
  scale[s] = float(scales[row * 4u + lane / 8u]); bias[s] = float(biases[row * 4u + lane / 8u]);
 }
 #pragma clang loop unroll(disable)
@@ -3968,16 +3969,15 @@ for (int h = 0; h < W / 4; ++h) {
  #pragma clang loop unroll(full)
  for (int t = 0; t < 4; ++t) {
   const device packed_ushort4* a = (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
-  const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0])), a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-  float xv[8], sum = 0.0f;
-  for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
-  for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+  const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0]))), a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+  float sum = 0.0f;
+  for (int i = 0; i < 4; ++i) sum += a0[i];
+  for (int i = 0; i < 4; ++i) sum += a1[i];
   _Pragma("clang loop unroll(full)")
   for (int s = 0; s < 4; ++s) {
-   uchar4 lo = as_type<uchar4>(words[s].x), hi = as_type<uchar4>(words[s].y);
    float acc = 0.0f;
-   for (int i = 0; i < 4; ++i) acc += xv[i] * lo[i];
-   for (int i = 0; i < 4; ++i) acc += xv[4 + i] * hi[i];
+   for (int i = 0; i < 4; ++i) acc += a0[i] * float(lo[s][i]);
+   for (int i = 0; i < 4; ++i) acc += a1[i] * float(hi[s][i]);
    v[t * 4 + s] = scale[s] * acc + sum * bias[s];
   }
  }
