@@ -6453,8 +6453,17 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
+        // `final_hc` is row-independent and only row `S - 1` is read below.
+        // Slicing the last 64 rows keeps the exact BM=64 NAX tile arithmetic on
+        // the final row (0-ULP bit-identical to all 512 rows) at 1/8th cost.
+        let hcInput: MLXArray
+        if Qwen4ExpPrefillDense.finalHCTailEnabled, residual.ndim == 3, residual.dim(1) > 64 {
+            hcInput = residual[0..., (residual.dim(1) - 64)..., 0...]
+        } else {
+            hcInput = residual
+        }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            model.hyperConnectionMixer.mix(residual)
+            model.hyperConnectionMixer.mix(hcInput)
         }
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         switch requirement {

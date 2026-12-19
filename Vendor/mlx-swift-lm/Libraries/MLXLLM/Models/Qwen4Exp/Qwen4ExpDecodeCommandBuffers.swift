@@ -19,6 +19,7 @@ import MLXLMCommon
 enum Qwen4ExpDecodeCommandBuffers {
     static let decodeKey = "DARKBLOOM_QWEN4_DECODE_CB_OPS"
     static let mtpKey = "DARKBLOOM_QWEN4_MTP_CB_OPS"
+    static let prefillKey = "DARKBLOOM_QWEN4_PREFILL_CB_OPS"
 
     /// Dispatches per command buffer unless overridden: Inkling2's measured
     /// value for a hybrid model whose expert banks pass MLX's input bound.
@@ -38,9 +39,11 @@ enum Qwen4ExpDecodeCommandBuffers {
     }
 
     /// Read once per process. `DARKBLOOM_QWEN4_DECODE_CB_OPS=0` restores MLX's
-    /// defaults for plain decode; `DARKBLOOM_QWEN4_MTP_CB_OPS=0` for MTP rounds.
+    /// defaults for plain decode; `DARKBLOOM_QWEN4_MTP_CB_OPS=0` for MTP rounds;
+    /// `DARKBLOOM_QWEN4_PREFILL_CB_OPS=0` for prefill chunks.
     static let decode = limits(ProcessInfo.processInfo.environment[decodeKey])
     static let mtp = limits(ProcessInfo.processInfo.environment[mtpKey])
+    static let prefill = limits(ProcessInfo.processInfo.environment[prefillKey])
 
     /// Tests only: replaces the environment's choice for both kinds of step
     /// (`.some(nil)` keeps MLX's defaults). Set it only from a serialized test
@@ -49,6 +52,7 @@ enum Qwen4ExpDecodeCommandBuffers {
 
     static var currentDecode: GPU.CommandBufferLimits? { overrideForTesting ?? decode }
     static var currentMTP: GPU.CommandBufferLimits? { overrideForTesting ?? mtp }
+    static var currentPrefill: GPU.CommandBufferLimits? { overrideForTesting ?? prefill }
 }
 
 extension Qwen4ExpTextModel: CBv2DecodeCommandBufferLimitsProviding {
@@ -59,6 +63,10 @@ extension Qwen4ExpTextModel: CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         Qwen4ExpDecodeCommandBuffers.currentMTP
     }
+
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Qwen4ExpDecodeCommandBuffers.currentPrefill
+    }
 }
 
 extension Qwen4ExpModel: CBv2DecodeCommandBufferLimitsProviding {
@@ -68,5 +76,9 @@ extension Qwen4ExpModel: CBv2DecodeCommandBufferLimitsProviding {
 
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         languageModel.speculativeCommandBufferLimits
+    }
+
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.prefillCommandBufferLimits
     }
 }

@@ -35,6 +35,10 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
         (model as? CBv2DecodeCommandBufferLimitsProviding)?.speculativeCommandBufferLimits
     }
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.prefillCommandBufferLimits
+    }
+
     public func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),

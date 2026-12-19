@@ -94,8 +94,8 @@ enum Qwen4ExpFusedRouter {
         guard rows >= 1, rows <= 16 else { return nil }
         let outputs = kernel(
             [logits],
-            grid: (rows * 64, 1, 1),
-            threadGroup: (64, 1, 1),
+            grid: (rows * 32, 1, 1),
+            threadGroup: (32, 1, 1),
             outputShapes: [[rows, 8], [rows, 8]],
             outputDTypes: [.uint32, .bfloat16])
         guard outputs.count == 2 else { return nil }
@@ -103,124 +103,105 @@ enum Qwen4ExpFusedRouter {
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
     }
 
+    // 1 SIMD group per row, 0 barriers, 0 B TGP: reproduces MLX's 2-SG
+    // block_softmax_precise reduction tree (lanes 0..31 = SG0, lanes 0..31 + 128 = SG1)
+    // and top-8 tie-break (larger expert id wins) bit-for-bit.
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_a3b_softmax_top8_bf16_exact",
         inputNames: ["logits"],
         outputNames: ["expert_ids", "route_scores"],
         source: """
             constexpr int N = 256;
-            constexpr int N_READS = 4;
             constexpr int TOPK = 8;
-            uint row = threadgroup_position_in_grid.x;
-            uint lid = thread_position_in_threadgroup.x;
-            uint simd_gid = simdgroup_index_in_threadgroup;
-            uint lane = thread_index_in_simdgroup;
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
 
-            threadgroup float local_max[32];
-            threadgroup float local_normalizer[32];
-            threadgroup float probs[N];
+            const device uint2* row_p = (const device uint2*)(logits + size_t(row) * N);
+            const bfloat4 v0 = as_type<bfloat4>(row_p[lane]);
+            const bfloat4 v1 = as_type<bfloat4>(row_p[32u + lane]);
+            float ld0[4] = { float(v0[0]), float(v0[1]), float(v0[2]), float(v0[3]) };
+            float ld1[4] = { float(v1[0]), float(v1[1]), float(v1[2]), float(v1[3]) };
 
-            // block_softmax_precise (AccT = float), axis 256, 64 threads.
-            float ld[N_READS];
-            const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
-            for (int i = 0; i < N_READS; i++) {
-              ld[i] = float(in[i]);
+            float m0 = -metal::numeric_limits<float>::max();
+            float m1 = -metal::numeric_limits<float>::max();
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              m0 = (m0 < ld0[i]) ? ld0[i] : m0;
+              m1 = (m1 < ld1[i]) ? ld1[i] : m1;
             }
-            if (simd_gid == 0) {
-              local_max[lane] = -metal::numeric_limits<float>::infinity();
-              local_normalizer[lane] = 0;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float maxval = -metal::numeric_limits<float>::max();
-            for (int i = 0; i < N_READS; i++) {
-              maxval = (maxval < ld[i]) ? ld[i] : maxval;
-            }
-            maxval = simd_max(maxval);
-            if (lane == 0) {
-              local_max[simd_gid] = maxval;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_gid == 0) {
-              maxval = simd_max(local_max[lane]);
-              if (lane == 0) {
-                local_max[0] = maxval;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            maxval = local_max[0];
-            float normalizer = 0;
-            for (int i = 0; i < N_READS; i++) {
-              float exp_x = metal::fast::exp(ld[i] - maxval);
-              ld[i] = exp_x;
-              normalizer += exp_x;
-            }
-            normalizer = simd_sum(normalizer);
-            if (lane == 0) {
-              local_normalizer[simd_gid] = normalizer;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_gid == 0) {
-              normalizer = simd_sum(local_normalizer[lane]);
-              if (lane == 0) {
-                local_normalizer[0] = normalizer;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            normalizer = 1 / local_normalizer[0];
-            for (int i = 0; i < N_READS; i++) {
-              probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            m0 = simd_max(m0);
+            m1 = simd_max(m1);
+            const float maxval = (m0 < m1) ? m1 : m0;
 
-            // Top-8 by (probability desc, expert id desc), one SIMD group.
-            if (simd_gid == 0) {
-              float cand[8];
+            float n0 = 0.0f;
+            float n1 = 0.0f;
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              ld0[i] = metal::fast::exp(ld0[i] - maxval);
+              n0 += ld0[i];
+              ld1[i] = metal::fast::exp(ld1[i] - maxval);
+              n1 += ld1[i];
+            }
+            n0 = simd_sum(n0);
+            n1 = simd_sum(n1);
+            const float inv_norm = 1.0f / (n0 + n1);
+
+            float cand[8];
+            const int idx0 = int(lane) * 4;
+            const int idx1 = 128 + int(lane) * 4;
+            _Pragma("unroll")
+            for (int i = 0; i < 4; ++i) {
+              cand[i]     = float(bfloat(ld0[i] * inv_norm));
+              cand[4 + i] = float(bfloat(ld1[i] * inv_norm));
+            }
+
+            float merged_probabilities[TOPK];
+            int merged_indices[TOPK];
+            _Pragma("unroll")
+            for (int rank = 0; rank < TOPK; ++rank) {
+              float best = -INFINITY;
+              int best_index = -1;
               _Pragma("unroll")
-              for (int j = 0; j < 8; ++j) {
-                cand[j] = probs[j * 32 + int(lane)];
+              for (int i = 0; i < 4; ++i) {
+                int index = idx0 + i;
+                if (cand[i] > best || (cand[i] == best && index > best_index)) {
+                  best = cand[i];
+                  best_index = index;
+                }
               }
-              float merged_probabilities[TOPK];
-              int merged_indices[TOPK];
               _Pragma("unroll")
-              for (int rank = 0; rank < TOPK; ++rank) {
-                float best = -INFINITY;
-                int best_index = -1;
-                _Pragma("unroll")
-                for (int j = 0; j < 8; ++j) {
-                  int index = j * 32 + int(lane);
-                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
-                    best = cand[j];
-                    best_index = index;
-                  }
-                }
-                float winner_probability = simd_max(best);
-                float winner_index_value = simd_max(
-                    best == winner_probability ? float(best_index) : -1.0f);
-                int winner_index = int(winner_index_value);
-                merged_probabilities[rank] = winner_probability;
-                merged_indices[rank] = winner_index;
-                if (best_index == winner_index) {
-                  _Pragma("unroll")
-                  for (int j = 0; j < 8; ++j) {
-                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
-                  }
+              for (int i = 0; i < 4; ++i) {
+                int index = idx1 + i;
+                if (cand[4 + i] > best || (cand[4 + i] == best && index > best_index)) {
+                  best = cand[4 + i];
+                  best_index = index;
                 }
               }
-              if (lane == 0) {
-                bfloat rounded_denominator = bfloat(0.0f);
-                _Pragma("unroll")
-                for (int output = 0; output < TOPK; ++output) {
-                  rounded_denominator = bfloat(
-                      float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
-                }
-                _Pragma("unroll")
-                for (int output = 0; output < TOPK; ++output) {
-                  int source = TOPK - 1 - output;
-                  int destination = int(row) * TOPK + output;
-                  expert_ids[destination] = uint(merged_indices[source]);
-                  route_scores[destination] = bfloat(
-                      merged_probabilities[source] / float(rounded_denominator));
-                }
+              const float winner_probability = simd_max(best);
+              const int winner_index = simd_max(best == winner_probability ? best_index : -1);
+              merged_probabilities[rank] = winner_probability;
+              merged_indices[rank] = winner_index;
+              if (best_index == winner_index) {
+                const int sub = (winner_index >= 128)
+                    ? (4 + (winner_index - idx1))
+                    : (winner_index - idx0);
+                cand[sub] = -INFINITY;
+              }
+            }
+            if (lane == 0u) {
+              bfloat rounded_denominator = bfloat(0.0f);
+              _Pragma("unroll")
+              for (int output = 0; output < TOPK; ++output) {
+                rounded_denominator = bfloat(
+                    float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+              }
+              const float rden = float(rounded_denominator);
+              _Pragma("unroll")
+              for (int output = 0; output < TOPK; ++output) {
+                int source = TOPK - 1 - output;
+                int destination = int(row) * TOPK + output;
+                expert_ids[destination] = uint(merged_indices[source]);
+                route_scores[destination] = bfloat(merged_probabilities[source] / rden);
               }
             }
             """,

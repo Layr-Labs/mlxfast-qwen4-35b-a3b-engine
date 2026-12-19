@@ -1038,6 +1038,22 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
+                // For single-request step 2 (`draftIndex == 1`), check whether
+                // the width gate narrows depth back to 1 BEFORE submitting this
+                // step's lazy graph to the GPU queue, avoiding wasted drafter
+                // execution (~120 MB) on discarded drafts.
+                var earlyNarrowed: Int? = nil
+                if batch == 1, draftIndex == 1,
+                    let narrowed = stateful.narrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth),
+                    narrowed <= draftIndex + 1
+                {
+                    if narrowed <= 1 {
+                        break
+                    }
+                    earlyNarrowed = narrowed
+                }
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -1053,7 +1069,10 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                if earlyNarrowed != nil {
+                    break
+                }
+                if batch == 1, draftIndex != 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),

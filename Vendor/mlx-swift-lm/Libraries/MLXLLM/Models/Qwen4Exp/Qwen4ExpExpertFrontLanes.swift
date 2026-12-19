@@ -1656,7 +1656,11 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         """
     }()
 
-    private static func dedupRouteSoftmax(inExpr: String) -> String {
+    static var dedupFrontHeader: String {
+        lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n" + Qwen4ExpLaneSums.header
+    }
+
+    static func dedupRouteSoftmax(inExpr: String) -> String {
         """
           float v0[4];
           float v1[4];
@@ -2423,7 +2427,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         """
 
     // The row loops of `Qwen4ExpAffineQMV`'s front for 4- and 8-bit banks.
-    private static let lanesHeader = Qwen4ExpMagicDecode.define + """
+    static let lanesHeader = Qwen4ExpMagicDecode.define + """
         using namespace metal;
 
         template <int bits>

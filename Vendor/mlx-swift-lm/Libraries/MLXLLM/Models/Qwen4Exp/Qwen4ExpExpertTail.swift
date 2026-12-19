@@ -32,6 +32,8 @@ struct Qwen4ExpExpertTail {
         var interleavedSB = false
         /// The routed down bank reads lossless 20-bit `Qwen4ExpSB20Interleaved` packets.
         var sb20i = false
+        /// The routed down bank reads unified single-stream `SB16`/`SB32` panels.
+        var downPanel: Qwen4ExpExpertPanels.FormatLaunches? = nil
     }
 
     private final class DownSBBank: @unchecked Sendable {
@@ -55,7 +57,7 @@ struct Qwen4ExpExpertTail {
     /// Vectorized `packed_ushort4` activation loads, `half4` 8-bit shared decode
     /// and hoisted 2-block shared-expert loads in `tail_down_lane`. Bit-checked
     /// against `tryMoETail` at load. Kill: `DARKBLOOM_QWEN4_TAIL_VEC=0`.
-    private static let tailVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_VEC")
+    static let tailVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_VEC")
 
     private static func tgpEnvMode(_ key: String) -> (enabled: Bool, force: String?) {
         let raw = Qwen4ExpEnvironment.snapshot[key]?
@@ -126,6 +128,84 @@ struct Qwen4ExpExpertTail {
         }
     }
 
+    /// Reuses already-packed `down_proj` unified `SB16`/`SB32` panels for single-window
+    /// decode (`rows = 2..4`, Pair 1) at zero extra RAM cost. Bit-checked 0-ULP and
+    /// cold-DRAM raced against each width's incumbent (`parallelR2`/`balanced4`/`sb20i`).
+    @discardableResult
+    static func upgradeSingleToDownPanel(
+        _ layers: [Qwen4ExpDecoderLayer], coldBlocks: [Qwen35SparseMoeBlock]
+    ) -> Bool {
+        guard allowed, Qwen4ExpExpertPanels.eligibleHost, Qwen4ExpLaneSums.on("tail"),
+            layers.count >= 3
+        else { return false }
+        let blocks = [layers[0], layers[layers.count / 2], layers[layers.count - 1]].map(\.mlp)
+        var anyWon = false
+        for rows in 2 ... 4 {
+            guard let inc = lock.withLock({ selected[rows] }), inc.stream == .default else { continue }
+            let launches = Qwen4ExpExpertPanels.flatTailBalanced4Launches(rows: rows)
+            let candPlan = Plan(
+                method: .balanced4, compact: nil, launch: launches.sb32, stream: .default,
+                downPanel: launches)
+            let won: Bool = (try? withError { err -> Bool in
+                var problems = [Self](), probes = [(bank: Int, args: [MLXArray], ref: MLXArray)]()
+                for (i, blk) in blocks.enumerated() {
+                    let args = inputs(rows: rows, common: [0, 2, 4][i])
+                    guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(blk.sharedExpert.downProj, rows: rows),
+                        let banks = blk.switchMLP.qwen4DecodeBanks(args[2]),
+                        Qwen4ExpExpertPanels.downPanel(for: banks.down) != nil
+                    else { return false }
+                    let p = Self(shared: shared, routed: banks.down, rows: rows)
+                    guard p.validBanks, let ref = p.runner(inc)(args).first else { return false }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(ref)
+                    problems.append(p)
+                    probes.append((i, args, ref))
+                }
+                let runs = problems.map { $0.runner(candPlan) }
+                for pr in probes {
+                    guard let got = runs[pr.bank](pr.args).first else { return false }
+                    try err.check()
+                    try checkedEval(got)
+                    guard Qwen4ExpPrefillMoE.sameBits(got, pr.ref) else { return false }
+                }
+                if Qwen4ExpExpertPanels.forceSelect { return true }
+                var coldCases = [(p: Self, args: [MLXArray])]()
+                for (i, blk) in coldBlocks.enumerated() {
+                    let args = inputs(rows: rows, common: [1, 2, 3][i % 3])
+                    guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(blk.sharedExpert.downProj, rows: rows),
+                        let banks = blk.switchMLP.qwen4DecodeBanks(args[2]),
+                        Qwen4ExpExpertPanels.downPanel(for: banks.down) != nil
+                    else { continue }
+                    let p = Self(shared: shared, routed: banks.down, rows: rows)
+                    if p.validBanks { coldCases.append((p, args)) }
+                }
+                guard !coldCases.isEmpty else { return false }
+                let nCold = coldCases.count, perStep = min(4, nCold)
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "expert tail cold panel vs \(inc.method.rawValue)\(inc.sb20i ? "+sb20i" : (inc.interleavedSB ? "+sb" : "")) rows=\(rows)",
+                    outputs: perStep, timeGraphConstruction: false, trials: 12, cutoff: 0.990
+                ) { alt, i in
+                    var out = [MLXArray]()
+                    for step in 0 ..< perStep {
+                        let c = coldCases[(i * perStep + step) % nCold]
+                        guard let y = c.p.runner(alt ? candPlan : inc)(c.args).first else { return [] }
+                        out.append(y)
+                    }
+                    return out
+                }
+                try err.check()
+                return faster
+            }) ?? false
+            if won {
+                lock.withLock { selected[rows] = candPlan }
+                anyWon = true
+                FileHandle.standardError.write(
+                    Data("[qwen4-expert-tail-panel] rows=\(rows) selected sb16_panel\n".utf8))
+            }
+        }
+        return anyWon
+    }
+
     /// `DARKBLOOM_QWEN4_TAIL_PICK=splitR2` or `dedup4:4` (one width only).
     private static func pick(rows: Int) -> Method? {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_TAIL_PICK"] else { return nil }
@@ -165,6 +245,13 @@ struct Qwen4ExpExpertTail {
         _ plan: Plan, _ xs: MLXArray, _ xr: MLXArray, _ ids: MLXArray,
         _ scores: MLXArray, _ gate: MLXArray
     ) -> MLXArray? {
+        if let launches = plan.downPanel {
+            guard let panelBank = Qwen4ExpExpertPanels.downPanel(for: routed) else { return nil }
+            return launches.launch(for: panelBank.format)([
+                xs, shared.weight, shared.scales, shared.biases, xr, ids,
+                panelBank.panel, panelBank.escTable, panelBank.eLo, scores, gate,
+            ]).first
+        }
         if plan.sb20i {
             guard let sb = Qwen4ExpSB20Interleaved.bank(forWeight: routed.weight, scales: routed.scales, biases: routed.biases) else { return nil }
             return plan.launch([
@@ -857,7 +944,7 @@ const ushort4 bv = ((const device ushort4*)biases)[i];
 """,
         header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    private static let downLaneSBHeader: String = {
+    static let downLaneSBHeader: String = {
         let loadFn = tailVecEnabled ? "tail_load_vector" : "dedup_qmv_load_vector"
         return Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader + """
 
