@@ -2576,12 +2576,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let raw, let value = Int(raw), value >= 2 else { return 16 }
         return value
     }()
+    /// Minimum verbatim suffix match length in committed tokens (prompt + carry)
+    /// to admit W=32 immediately when zero copy spans have broken (`0` = off).
+    /// Kill: `DARKBLOOM_QWEN4_MTP_WIDE_PROMPT_MATCH=0`.
+    static let widePromptMatch: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_PROMPT_MATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return 24 }
+        guard let value = Int(raw), value >= 12 else { return 0 }
+        return min(value, Qwen4ExpMTPContextCopy.maximumMatch)
+    }()
 
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.wideCopyReady(ahead: 2 * projectedPairs)
+        if state.wideCopyReady(ahead: 2 * projectedPairs) { return true }
+        if projectedPairs == 0, Self.widePromptMatch > 0, state.copySpansBroken == 0,
+            let copy = state.contextCopy,
+            copy.verbatimSuffixMatch(minLength: Self.widePromptMatch, depth: width - 1)
+        {
+            return true
+        }
+        return false
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2622,8 +2639,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
         // At the earlier handoff, require a full raw match, not a realignment's carried length.
         if state.copySpansBroken == 0, state.copiedTokensHeld < 48 {
+            let minLen = Self.widePromptMatch > 0
+                ? Self.widePromptMatch : Qwen4ExpMTPContextCopy.maximumMatch
             guard copy.count == state.committedHostEnd,
-                let source = copy.continuousSource(depth: depth),
+                let source = copy.continuousSource(depth: depth, minLength: minLen),
                 source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
             else { return nil }
         }

@@ -178,12 +178,36 @@ final class Qwen4ExpMTPContextCopy {
     private var lastConfirmedResumeStart = Int.min / 2
 
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
-    func continuousSource(depth: Int) -> ArraySlice<Int32>? {
+    func continuousSource(depth: Int, minLength: Int = Qwen4ExpMTPContextCopy.maximumMatch) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
-            a.length == Self.maximumMatch, depth > 0, depth <= a.targetEnd - a.sourceEnd
+            a.length >= minLength, depth > 0, depth <= a.targetEnd - a.sourceEnd
         else { return nil }
         return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
     }
+
+    /// True when the current tail ends with at least `minLength` consecutive
+    /// verbatim tokens that occurred earlier in `tokens` with at least `depth`
+    /// tokens of continuation after that earlier occurrence.
+    func verbatimSuffixMatch(minLength: Int, depth: Int) -> Bool {
+        let tail = tokens.count - 1
+        guard minLength >= 3, depth > 0, tail >= minLength - 1, !isPaused,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return false }
+        for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
+            let end = Int(rawEnd)
+            guard end >= minLength - 1, tail - end >= depth else { continue }
+            var matched = true
+            for k in 3 ..< minLength {
+                if tokens[end - k] != tokens[tail - k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
+        }
+        return false
+    }
+
 
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
