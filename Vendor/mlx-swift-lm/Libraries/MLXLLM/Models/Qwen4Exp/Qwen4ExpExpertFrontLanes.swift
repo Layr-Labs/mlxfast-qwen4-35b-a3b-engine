@@ -562,31 +562,66 @@ extension Qwen4ExpExpertFront {
     /// - up to 64 * 128 TGs (4 SGs/TG) routed gate+up (1 row/SG, ascending unique
     ///   expert order, reusing weights across up to 4 active tokens per pass,
     ///   streaming 4-at-a-time decode with 0 B register spill on `applegpu_g17s`).
-    static func pairedDedupFrontLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    /// Rewrites `pairedDedupFrontSource` (plain or SB20i) so `experts * 128`
+    /// threadgroups grid-stride over `min(u_count[0], 64) * 128` routed items,
+    /// skipping empty `(64 - u_count) * 128` early-exit threadgroups.
+    private static func stridedDedupSource(_ source: String) -> String? {
+        let head = "const uint t_idx = tile - 129u, u = t_idx >> 7;"
+        let exit = "if (u >= u_count[0]) { return; }"
+        guard source.components(separatedBy: head).count == 2,
+            source.components(separatedBy: exit).count == 2
+        else { return nil }
+        let loop = """
+            const uint n_items = min(u_count[0], 64u) * 128u;
+            for (uint t_idx = tile - 129u; t_idx < n_items; t_idx += uint(STRIDE)) {
+            const uint u = t_idx >> 7;
+            """
+        return source
+            .replacingOccurrences(of: head, with: loop)
+            .replacingOccurrences(of: exit, with: "") + "\n}\n"
+    }
+
+    static func pairedDedupFrontLaunch(strideExperts: Int? = nil) -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         guard pairDedupEnabled, lanesEnabled, bandFolded, oneGroup,
             Qwen4ExpLaneSums.on("front"), packs == 2, logitPacks == 1
         else { return nil }
+        let src: String
+        let tpl: [(String, any KernelTemplateArg)]
+        let gridZ: Int
+        if let experts = strideExperts {
+            guard (1 ... 63).contains(experts), let s = stridedDedupSource(pairedDedupFrontSource)
+            else { return nil }
+            let stride = experts * 128
+            src = s
+            tpl = [("T", DType.bfloat16), ("STRIDE", stride)]
+            gridZ = 128 + 1 + stride
+        } else {
+            src = pairedDedupFrontSource
+            tpl = [("T", DType.bfloat16)]
+            gridZ = 128 + 1 + 64 * 128
+        }
         let names = ["x", "x2"] + Array(lanesInputs.dropFirst()) + ["u_info", "u_ranks", "u_count"]
         let header =
             lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup",
+            name: strideExperts == nil
+                ? "qwen4_moe_front_paired_dedup" : "qwen4_moe_front_paired_dedup_strided",
             inputNames: names,
             outputNames: ["y", "yl", "yr"],
-            source: pairedDedupFrontSource,
+            source: src,
             header: header,
             ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)],
-            grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
+            template: tpl,
+            grid: (32, 4, gridZ), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
     }
 
-    static func pairedDedupFrontSB20Launch() -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedDedupFrontSB20Launch(strideExperts: Int? = nil) -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         guard Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled, pairDedupEnabled, lanesEnabled,
@@ -615,19 +650,48 @@ extension Qwen4ExpExpertFront {
         var src = pairedDedupFrontSource
         src.replaceSubrange(cs.lowerBound ..< ce.upperBound, with: newC)
         src = src.replacingOccurrences(of: oldQ, with: newP).replacingOccurrences(of: oldS, with: "")
+        let tpl: [(String, any KernelTemplateArg)]
+        let gridZ: Int
+        if let experts = strideExperts {
+            guard (1 ... 63).contains(experts), let s = stridedDedupSource(src) else { return nil }
+            let stride = experts * 128
+            src = s
+            tpl = [("T", DType.bfloat16), ("STRIDE", stride)]
+            gridZ = 128 + 1 + stride
+        } else {
+            tpl = [("T", DType.bfloat16)]
+            gridZ = 128 + 1 + 64 * 128
+        }
         let names = ["x", "x2", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
                      "w_r", "pk_r", "mt_r", "u_info", "u_ranks", "u_count"]
         let header = lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup_sb20i", inputNames: names,
+            name: strideExperts == nil
+                ? "qwen4_moe_front_paired_dedup_sb20i" : "qwen4_moe_front_paired_dedup_sb20i_strided",
+            inputNames: names,
             outputNames: ["y", "yl", "yr"], source: src, header: header, ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)],
-            grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
+            template: tpl,
+            grid: (32, 4, gridZ), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
-            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
-    }
+outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+}
+static let wide32DedupMode: String = {
+let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE32_DEDUP_FRONT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+}()
+static func wide32DedupLaunches() -> (route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch)? {
+let p = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+let lp = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+guard wide32DedupMode != "off", lanesEnabled, bandFolded, oneGroup, pairScalarRoute, Qwen4ExpLaneSums.on("front"), p == 2, lp == 1 else { return nil }
+let rk = MLXFast.metalKernel(name: "qwen4_moe_front_w32_dedup_route", inputNames: ["logits"], outputNames: ["ids_out", "scores_out", "u_exp", "u_mask", "u_count"], source: wide32DedupRouteSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+let fk = MLXFast.metalKernel(name: "qwen4_moe_front_w32_dedup", inputNames: lanesInputs + ["ids_out", "u_exp", "u_mask", "u_count"], outputNames: ["y", "yl", "yr"], source: wide32DedupFrontSource, header: lanesHeader + "\n" + pairHeader + "\n" + Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+return (
+rk.prepare(template: [("T", DType.bfloat16)], grid: (32, 32, 1), threadGroup: (32, 32, 1), outputShapes: [[32, 8], [32, 8], [256], [256], [1]], outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]),
+fk.prepare(template: [("T", DType.bfloat16)], grid: (32, 1, 128 + 1 + 256 * 128), threadGroup: (32, 1, 1), outputShapes: [[1, 32, 512], [1, 32, 1], [256, 512]], outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+)
+}
 
     static func pairedDedupContractionMatches(
         _ frontLaunch: MLXFast.MLXFastKernel.Launch, _ routeLaunch: MLXFast.MLXFastKernel.Launch,
@@ -1805,6 +1869,46 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         \(compact)
         """
     }()
+private static let wide32DedupRouteSource: String = """
+const uint b_idx=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup,tid=b_idx*32u+lane;
+threadgroup uint tg_ids[256],sg_cnt[40];threadgroup atomic_uint tg_mask[256];
+if(tid<256u)atomic_store_explicit(&tg_mask[tid],0u,memory_order_relaxed);
+{\(dedupRouteSoftmax(inExpr: "logits + size_t(b_idx) * 256u"))}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(tid<256u)atomic_fetch_or_explicit(&tg_mask[tg_ids[tid]],1u<<(tid>>3),memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint m=0u,cnt=0u,bk=0u,off=0u;
+if(b_idx<8u){m=atomic_load_explicit(&tg_mask[tid],memory_order_relaxed);cnt=popcount(m);bk=cnt>=5u?0u:5u-cnt;uint lm=(1u<<lane)-1u;
+_Pragma("clang loop unroll(full)") for(uint b=0u;b<5u;++b){bool ok=cnt!=0u&&bk==b;uint bt=uint(simd_vote::vote_t(simd_ballot(ok)));if(ok)off=popcount(bt&lm);if(lane==0u)sg_cnt[b*8u+b_idx]=popcount(bt);}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(b_idx==0u){uint c0=sg_cnt[lane],p0=simd_prefix_exclusive_sum(c0);sg_cnt[lane]=p0;uint s0=simd_broadcast(p0+c0,ushort(31));
+uint c1=lane<8u?sg_cnt[32u+lane]:0u,p1=simd_prefix_exclusive_sum(c1);if(lane<8u)sg_cnt[32u+lane]=s0+p1;if(lane==7u)u_count[0]=s0+p1+c1;}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(b_idx<8u&&cnt!=0u){uint o=sg_cnt[bk*8u+b_idx]+off;u_exp[o]=tid;u_mask[o]=m;}
+"""
+private static let wide32DedupFrontSource = """
+uint tile=threadgroup_position_in_grid.z,lane=thread_index_in_simdgroup;
+if(tile<128u){int r0=int(tile*4u);
+for(uint t=0u;t<32u;++t){float g[4]={},u[4]={};pair_rows<T,8,128,2,2048,4>(x+size_t(t)*2048u,w_g,s_g,b_g,w_u,s_u,b_u,r0,lane,g,u);
+float fl[8]={g[0],g[1],g[2],g[3],u[0],u[1],u[2],u[3]};float s=qwen4_lane_sum<8>(fl,lane),uvf=simd_shuffle_down(s,ushort(4));
+if(lane<4u){T gv=T(s),uv=T(uvf);y[size_t(t)*512u+uint(r0)+lane]=(gv*Qwen4SharedSigmoid()(gv))*uv;}}return;}
+if(tile==128u){for(uint ch=0u;ch<32u;ch+=4u){float a0=0,a1=0,a2=0,a3=0;
+#pragma clang loop unroll(disable)
+for(int k=0;k<2048;k+=128){uint w=w_l[(k>>2)+int(lane)];int q=(k>>6)+int(lane>>4);float sc=s_l[q],bs=b_l[q];half4 w4=half4(as_type<uchar4>(w));const device T*xb=x+size_t(ch)*2048u+uint(k)+lane*4u;
+#pragma clang loop unroll(disable)
+for(uint t=0u;t<4u;++t){float4 vx=float4(as_type<vec<T,4>>(ushort4(*(const device packed_ushort4*)(xb+t*2048u))));
+float sm=((vx[0]+vx[1])+vx[2])+vx[3],ac=(((vx[0]*float(w4[0]))+vx[1]*float(w4[1]))+vx[2]*float(w4[2]))+vx[3]*float(w4[3]),dv=sc*ac+sm*bs;
+if(t==0u)a0+=dv;else if(t==1u)a1+=dv;else if(t==2u)a2+=dv;else a3+=dv;}}
+float fl[4]={a0,a1,a2,a3};float v=qwen4_lane_sum<4>(fl,lane);if(lane<4u)yl[ch+lane]=T(v);}return;}
+uint ti0=tile-129u,u=ti0>>7;if(u>=u_count[0])return;
+uint eid=u_exp[u],r0=(ti0&127u)*4u,rem=u_mask[u];
+const device uint32_t*ew=w_r+size_t(eid)*(1024u*256u),*eu=ew+512u*256u;
+const device T*es=s_r+size_t(eid)*(1024u*32u),*eb=b_r+size_t(eid)*(1024u*32u);
+while(rem!=0u){uint b=ctz(rem);rem&=rem-1u;float g[4]={},up[4]={};
+pair_rows<T,4,64,2,2048,4>(x+size_t(b)*2048u,ew,es,eb,eu,es+512u*32u,eb+512u*32u,int(r0),lane,g,up);
+float fl[8]={g[0],g[1],g[2],g[3],up[0],up[1],up[2],up[3]};float s=qwen4_lane_sum<8>(fl,lane),uvf=simd_shuffle_down(s,ushort(4));
+if(lane<4u){uint bs=b*8u,rk=0u;_Pragma("clang loop unroll(full)") for(uint q=0u;q<8u;++q)if(ids_out[bs+q]==eid)rk=q;T gv=T(s),uv=T(uvf);yr[(bs+rk)*512u+r0+lane]=(gv*Qwen4SharedSigmoid()(gv))*uv;}}
+"""
 
     private static let dedupFrontHelpers = """
         template <typename T>
@@ -2659,4 +2763,3 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
         """
 }
-// Archive revision marker for paired-runner re-measurement; no compiled logic change.

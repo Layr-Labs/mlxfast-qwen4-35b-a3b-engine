@@ -79,7 +79,7 @@ enum Qwen4ExpGDNPrefillSeq {
     }
 
     enum FastKind: String, CaseIterable, Sendable {
-        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v
+        case p8v, p8qp, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v
         var rowsPerSG: Int { self == .p4v ? 8 : 4 }
         var tgSG: Int {
             switch self {
@@ -99,10 +99,24 @@ enum Qwen4ExpGDNPrefillSeq {
         return FastKind(rawValue: r)?.rawValue ?? "race"
     }()
 
+    enum FGKind: String, CaseIterable, Sendable {
+        case p8v, p8qp
+        var qPrefetch: Bool { self == .p8qp }
+    }
+
+    private static let fgMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREFILL_FUSE_GATES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(r) { return "off" }
+        if r == "force_v" || r == "force" { return "force_v" }
+        return r == "force_qp" ? "force_qp" : "race"
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected:
         [Geometry: (variant: Variant?, paired: Bool)] = [:]
     nonisolated(unsafe) private static var selectedFast: [Geometry: FastKind] = [:]
+    nonisolated(unsafe) private static var selectedFG: [Geometry: FGKind] = [:]
     nonisolated(unsafe) private static var fastLaunches: [String: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var fastKernels: [FastKind: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
@@ -239,6 +253,18 @@ enum Qwen4ExpGDNPrefillSeq {
             return nil
         }
         let geom = geometry(q: q, v: v)
+        let fg = lock.withLock { selectedFG[geom] }
+        if let fg, fgMode != "off", q.dim(0) == 1, q.dtype == .bfloat16,
+            (minT ... 256).contains(q.dim(1)), q.dim(3) == keyHeadDim, v.dim(3) == keyHeadDim, q.dim(2) > 0,
+            v.dim(2) % q.dim(2) == 0, a.shape == [1, q.dim(1), v.dim(2)], b.shape == a.shape,
+            a.dtype == .bfloat16, b.dtype == .bfloat16, aLog.shape == [v.dim(2)],
+            dtBias.shape == [v.dim(2)], aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        {
+            let st = state.dtype == .float32 ? state : state.asType(.float32)
+            let out = runFG(fg, q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: st)
+            if out.count == 2 { return (out[0], out[1]) }
+        }
         let fast = lock.withLock { selectedFast[geom] }
         let plan = lock.withLock { selected[geom] }
         guard fast != nil || plan != nil else { return nil }
@@ -400,7 +426,8 @@ enum Qwen4ExpGDNPrefillSeq {
 
     /// Load-time check and choice for one layer geometry (see the type).
     static func prepare(
-        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int, dtype: DType = .bfloat16
+        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int, dtype: DType = .bfloat16,
+        aLog: MLXArray? = nil, dtBias: MLXArray? = nil
     ) {
         guard enabledInProcess, sharedPathIsExactBlocked, keyDim == keyHeadDim,
             valueDim % 32 == 0, keyHeads > 0, valueHeads % keyHeads == 0
@@ -485,7 +512,13 @@ enum Qwen4ExpGDNPrefillSeq {
         lock.withLock {
             selected[geometry] = (chosen, paired)
             selectedFast[geometry] = chosenFast
+            selectedFG[geometry] = nil
         }
+        let chosenFG = chooseFG(
+            geometry: geometry, keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim,
+            valueDim: valueDim, dtype: dtype, aLog: aLog, dtBias: dtBias,
+            incumbentFast: chosenFast, incumbentBody: candidates[winner].body)
+        if let chosenFG { lock.withLock { selectedFG[geometry] = chosenFG } }
         // Bind the serving launches now: the split prompt's 256-token halves
         // (`Qwen4ExpGDNPrefill`) and whole 512-token windows.
         for t in [256, 512] {
@@ -649,6 +682,216 @@ enum Qwen4ExpGDNPrefillSeq {
                     .utf8))
         return best
     }
+
+    private static let fgKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_fg",
+        inputNames: ["q", "k", "v", "a", "b_in", "a_log", "dt_bias", "state_in"],
+        outputNames: ["y", "state_out"],
+        source: """
+            threadgroup float g_s[256], b_s[256];
+            const int T = q_shape[1];
+            const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            {
+              const float decay = -metal::precise::exp(static_cast<float>(a_log[hv]));
+              const InT dtb = dt_bias[hv];
+              const int64_t as1 = a_strides[1], as2 = a_strides[2];
+              const int64_t bs1 = b_in_strides[1], bs2 = b_in_strides[2];
+              for (uint p = sg * 32u + lane; p < uint(T); p += 128u) {
+                const InT av = a[int64_t(p) * as1 + int64_t(hv) * as2];
+                const InT bv = b_in[int64_t(p) * bs1 + int64_t(hv) * bs2];
+                const InT sp = Qwen4GatesLogAddExp()(av + dtb, static_cast<InT>(0));
+                g_s[p] = metal::precise::exp(decay * static_cast<float>(sp));
+                b_s[p] = static_cast<float>(Qwen4GatesSigmoid()(bv));
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint lr = lane & 7u, rg = lane >> 3u;
+            const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u + rg;
+            const uint dk0 = lr * 16u;
+            const size_t qk_off = (size_t(b_idx) * T * Hk + hk) * Dk + dk0;
+            const size_t vy_off = (size_t(b_idx) * T * Hv + hv) * Dv + dv;
+            const size_t sb = (size_t(n) * Dv + dv) * Dk + dk0;
+            float4 st[4];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) st[c] = *(const device float4*)(state_in + sb + c * 4);
+            for (int t = 0; t < T; ++t) {
+              const size_t tk = size_t(t) * (Hk * Dk);
+              const size_t tv = size_t(t) * (Hv * Dv);
+              const uint4 kr0 = *(const device uint4*)(k + qk_off + tk);
+              const uint4 kr1 = *(const device uint4*)(k + qk_off + tk + 8);
+              uint4 qr0, qr1;
+              if (QP) {
+                qr0 = *(const device uint4*)(q + qk_off + tk);
+                qr1 = *(const device uint4*)(q + qk_off + tk + 8);
+              }
+              const float gt = g_s[t], bt = b_s[t], vt = float(v[vy_off + tv]);
+              float kv_mem = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kc[4];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                  const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                  const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                  float cs = 0.0f, cp = 0.0f;
+                  #pragma clang loop unroll(full)
+                  for (int i = 0; i < 4; ++i) { st[c][i]*=gt; float pr=st[c][i]*kf[i],cr=pr-cp,ns=cs+cr; cp=(ns-cs)-cr; cs=ns; }
+                  kc[c] = cs;
+                }
+                kv_mem = (kc[0]+kc[1])+(kc[2]+kc[3]);
+              }
+              kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2); kv_mem += simd_shuffle_xor(kv_mem, 4);
+              const float delta = (vt - kv_mem) * bt;
+              if (!QP) {
+                qr0 = *(const device uint4*)(q + qk_off + tk);
+                qr1 = *(const device uint4*)(q + qk_off + tk + 8);
+              }
+              float oc[4];
+              #pragma clang loop unroll(full)
+              for (int c = 0; c < 4; ++c) {
+                const uint2 kw = (c==0)?kr0.xy:(c==1)?kr0.zw:(c==2)?kr1.xy:kr1.zw;
+                const uint2 qw = (c==0)?qr0.xy:(c==1)?qr0.zw:(c==2)?qr1.xy:qr1.zw;
+                const float4 kf = float4(as_type<vec<InT,4>>(kw));
+                const float4 qf = float4(as_type<vec<InT,4>>(qw));
+                float co = 0.0f;
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) { st[c][i]+=kf[i]*delta; co+=st[c][i]*qf[i]; }
+                oc[c] = co;
+              }
+              float out; {
+                #pragma clang fp reassociate(off)
+                out = (oc[0]+oc[1])+(oc[2]+oc[3]);
+              }
+              out += simd_shuffle_xor(out, 1); out += simd_shuffle_xor(out, 2); out += simd_shuffle_xor(out, 4);
+              if (lr == 0) y[vy_off + tv] = InT(out);
+            }
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
+            """,
+        header: """
+            struct Qwen4GatesSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            struct Qwen4GatesLogAddExp {
+              template <typename U>
+              U operator()(U x, U y) thread {
+                if (metal::isnan(x) || metal::isnan(y)) {
+                  return metal::numeric_limits<U>::quiet_NaN();
+                }
+                constexpr U inf = metal::numeric_limits<U>::infinity();
+                U maxval = metal::max(x, y);
+                U minval = metal::min(x, y);
+                return (minval == -inf || maxval == inf)
+                    ? maxval
+                    : (maxval + log1p(metal::exp(minval - maxval)));
+              }
+            };
+            """,
+        ensureRowContiguous: false)
+
+    private static func runFG(
+        _ kind: FGKind, q: MLXArray, k: MLXArray, v: MLXArray, a: MLXArray, b: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, state: MLXArray
+    ) -> [MLXArray] {
+        let t = q.dim(1), hk = q.dim(2), hv = v.dim(2), dk = q.dim(3), dv = v.dim(3)
+        return fgKernel(
+            [contiguous(q), contiguous(k), contiguous(v), a, b, contiguous(aLog), contiguous(dtBias), contiguous(state)],
+            template: [("InT", q.dtype), ("Dk", dk), ("Dv", dv), ("Hk", hk), ("Hv", hv), ("QP", kind.qPrefetch)],
+            grid: (32, dv / 4, hv), threadGroup: (32, 4, 1),
+            outputShapes: [[1, t, hv, dv], [1, hv, dv, dk]], outputDTypes: [q.dtype, .float32])
+    }
+
+    private static func chooseFG(
+        geometry: Geometry, keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int,
+        dtype: DType, aLog: MLXArray?, dtBias: MLXArray?, incumbentFast: FastKind?,
+        incumbentBody: (Window) -> (MLXArray, MLXArray)
+    ) -> FGKind? {
+        guard fgMode != "off", dtype == .bfloat16, keyDim == 128, valueDim == 128,
+            let aLog, let dtBias, aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
+            aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
+            Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let cands: [FGKind] = fgMode == "force_v" ? [.p8v] : (fgMode == "force_qp" ? [.p8qp] : FGKind.allCases)
+        let fusedOff = 8192 + valueHeads * valueDim
+        func makeWin(_ seed: UInt64, _ t: Int, _ sc: Float, zeroState: Bool = false) -> (Window, MLXArray, MLXArray) {
+            let k = MLXRandom.split(key: MLXRandom.key(seed), into: 5)
+            let rq = MLXRandom.normal([1, t, keyHeads, keyDim], key: k[0])
+            let rk = MLXRandom.normal([1, t, keyHeads, keyDim], key: k[1])
+            let q = (rq * rsqrt((rq * rq).sum(axis: -1, keepDims: true)) * pow(Float(keyDim), -0.5)).asType(dtype)
+            let kk = (rk * rsqrt((rk * rk).sum(axis: -1, keepDims: true))).asType(dtype)
+            let v = (MLXRandom.normal([1, t, valueHeads, valueDim], key: k[2]) * sc).asType(dtype)
+            let fused = (MLXRandom.normal([1, t, max(12_352, fusedOff + 2 * valueHeads)], key: k[3]) * sc).asType(dtype)
+            let b = fused[0..., 0..., fusedOff ..< (fusedOff + valueHeads)]
+            let a = fused[0..., 0..., (fusedOff + valueHeads) ..< (fusedOff + 2 * valueHeads)]
+            let st = zeroState ? MLXArray.zeros([1, valueHeads, valueDim, keyDim], dtype: .float32)
+                : MLXRandom.normal([1, valueHeads, valueDim, keyDim], key: k[4]) * 0.1
+            let gb = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+            eval(q, kk, v, fused, st, gb.g, gb.beta)
+            return (Window(q: q, k: kk, v: v, g: gb.g, beta: gb.beta, state: st), a, b)
+        }
+        var ok = [FGKind]()
+        let tests = [(256, Float(1), false), (256, Float(5), false), (77, Float(2), true), (160, Float(1), false)]
+        let testWins = tests.enumerated().map { makeWin(UInt64(9700 + $0.offset * 10), $0.element.0, $0.element.1, zeroState: $0.element.2) }
+        for cand in cands {
+            var pass = true
+            var failReason = ""
+            for tw in testWins where pass {
+                let w = tw.0
+                let got = runFG(cand, q: w.q, k: w.k, v: w.v, a: tw.1, b: tw.2, aLog: aLog, dtBias: dtBias, state: w.state)
+                guard got.count == 2 else { pass = false; failReason = "count=\(got.count)"; break }
+                let ref = run(q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state, valueBlock: 32, deferY: false)
+                do {
+                    pass = try Qwen4ExpGDNPrefill.sameBits(got, [ref.0, ref.1])
+                    if !pass { failReason = "bits@T\(w.q.dim(1))" }
+                } catch {
+                    pass = false; failReason = "err=\(error)"
+                }
+            }
+            if pass { ok.append(cand) }
+            else { FileHandle.standardError.write(Data("[qwen4-gdn-prefill-fg] \(cand.rawValue) fail: \(failReason)\n".utf8)) }
+        }
+        guard !ok.isEmpty else {
+            FileHandle.standardError.write(Data("[qwen4-gdn-prefill-fg] 0/\(cands.count) passed 0-ULP check\n".utf8))
+            return nil
+        }
+        if fgMode != "race" {
+            FileHandle.standardError.write(Data("[qwen4-gdn-prefill-fg] forced \(ok[0].rawValue)\n".utf8))
+            return ok[0]
+        }
+        // 16 distinct h=256 strided fused windows (~168 MB >> 48 MB SLC, cutoff=0.985).
+        let raceWins = (0 ..< 16).map { makeWin(UInt64(9800 + $0 * 10), 256, 1) }
+        var best: FGKind? = nil
+        var notes = [String]()
+        for cand in ok {
+            if let r = try? Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985, run: { alt in
+                let cur = alt ? cand : best
+                return raceWins.flatMap { tw -> [MLXArray] in
+                    let w = tw.0
+                    if let cur {
+                        return runFG(cur, q: w.q, k: w.k, v: w.v, a: tw.1, b: tw.2, aLog: aLog, dtBias: dtBias, state: w.state)
+                    }
+                    let gb = Qwen4ExpFusions.gdnGates(a: tw.1, b: tw.2, aLog: aLog, dtBias: dtBias)
+                    if let incumbentFast {
+                        return runFast(incumbentFast, q: w.q, k: w.k, v: w.v, g: gb.g, beta: gb.beta, state: w.state)
+                    }
+                    let inc = incumbentBody(Window(q: w.q, k: w.k, v: w.v, g: gb.g, beta: gb.beta, state: w.state))
+                    return [inc.0, inc.1]
+                }
+            }) {
+                notes.append(String(format: "%@=%.4f", cand.rawValue, r.ratio))
+                if r.won { best = cand }
+            }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-gdn-prefill-fg] 16 cold h=256: winner=\(best?.rawValue ?? "separate") [\(notes.joined(separator: ", "))]\n".utf8))
+        return best
+    }
 }
 
 private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> String {
@@ -711,12 +954,14 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
             for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
             """
     }
+    let qPrefetch = kind == .p8qp
     let stepBody = """
               const size_t tk = size_t(ts) * (Hk * Dk);
               const size_t tv = size_t(ts) * (Hv * Dv);
               const size_t tg = size_t(ts) * Hv;
               const uint4 kr0 = *(const device uint4*)(k + qk_off + tk);
               const uint4 kr1 = *(const device uint4*)(k + qk_off + tk + 8);
+              \(qPrefetch ? "const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);\n              const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);" : "")
               const float gt = g[gb_off + tg], bt = beta[gb_off + tg], vt = float(v[vy_off + tv]);
               float kv_mem = 0.0f;
               {
@@ -736,8 +981,7 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
               }
               kv_mem += simd_shuffle_xor(kv_mem, 1); kv_mem += simd_shuffle_xor(kv_mem, 2); kv_mem += simd_shuffle_xor(kv_mem, 4);
               const float delta = (vt - kv_mem) * bt;
-              const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);
-              const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);
+              \(qPrefetch ? "" : "const uint4 qr0 = *(const device uint4*)(q + qk_off + tk);\n              const uint4 qr1 = *(const device uint4*)(q + qk_off + tk + 8);")
               float oc[4];
               #pragma clang loop unroll(full)
               for (int c = 0; c < 4; ++c) {
@@ -830,7 +1074,7 @@ extension Qwen4ExpTextModel {
         }
         Qwen4ExpGDNPrefillSeq.prepare(
             keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
-            valueDim: gdn.headVDim)
+            valueDim: gdn.headVDim, aLog: gdn.aLog, dtBias: gdn.dtBias)
         Qwen4ExpGDNPrefillPrework.prepareSliding(gdn)
         Qwen4ExpGDNPrefill.preCheckSplit(gdn)
     }

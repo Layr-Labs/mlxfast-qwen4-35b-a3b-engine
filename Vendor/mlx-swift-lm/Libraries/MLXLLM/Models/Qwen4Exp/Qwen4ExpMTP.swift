@@ -2417,11 +2417,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             .drafts.count
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=0`: the copy gates read the
-    /// prefolded first draft only when it is already finished (else unknown);
-    /// by default they wait for it. Read per round.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
+    /// prefolded first draft; by default they read it only when already
+    /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
     /// Lab counters: head reads finished already / waited for / unknown
     /// (no prefolded draft, or not finished without waiting); copies opened
     /// from a tiny match; short copies the agreement gate closed.
@@ -3131,13 +3131,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["0", "off", "false", "no"].contains(value) { return .some(nil) }
-        guard let bits = Int(value), bits == 4 else { return nil }
+        guard let bits = Int(value), [2, 3, 4].contains(bits) else { return nil }
         return .some(bits)
     }()
 
     static func resolvedDraftHeadBits(modelType: String, override: Int??) -> Int? {
         if let override { return override }
-        return isMoETarget(modelType: modelType) ? 4 : nil
+        return isMoETarget(modelType: modelType) ? 2 : nil
     }
 
     static let draftHeadBits: Int? = draftHeadBitsOverride ?? nil
@@ -4550,7 +4550,7 @@ enum Qwen4ExpMTPCompress {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if ["0", "false", "no", "none", "off"].contains(raw) { return .off }
         if let profile = Profile(rawValue: raw) { return profile }
-        return .mixO4FCE4
+        return .mixHC4
     }()
 
     private static func bytes(of q: QuantizedLinear) -> Int {
@@ -4591,8 +4591,16 @@ enum Qwen4ExpMTPCompress {
         return (before, bytes(of: replacement))
     }
 
+    static let hcDownBitsOverride: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
+        return 6
+    }()
+
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
         guard let b = profile.bits, Device.defaultDevice().deviceType == .gpu else { return }
+        let hcDown = hcDownBitsOverride
         var swapped = 0
         var beforeTotal = 0
         var afterTotal = 0
@@ -4606,9 +4614,12 @@ enum Qwen4ExpMTPCompress {
         step(mtp, "fc_embedding", mtp.fcEmbedding, b.fcE)
         step(mtp, "fc_hidden", mtp.fcHidden, b.fcH)
         step(mtp.hyperConnectionMixer, "input_mix_weight_up", mtp.hyperConnectionMixer.inputMixWeightUp, b.hcUp)
+        step(mtp.hyperConnectionMixer, "input_mix_weight_down", mtp.hyperConnectionMixer.inputMixWeightDown, hcDown)
         for layer in mtp.layers {
             step(layer.attnHyperConnection, "input_mix_weight_up", layer.attnHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.attnHyperConnection, "input_mix_weight_down", layer.attnHyperConnection.inputMixWeightDown, hcDown)
             step(layer.mlpHyperConnection, "input_mix_weight_up", layer.mlpHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.mlpHyperConnection, "input_mix_weight_down", layer.mlpHyperConnection.inputMixWeightDown, hcDown)
             if let attn = layer.selfAttn {
                 step(attn, "q_proj", attn.qProj, b.qkvIdx)
                 step(attn, "k_proj", attn.kProj, b.qkvIdx)
@@ -4621,6 +4632,6 @@ enum Qwen4ExpMTPCompress {
             Memory.clearCache()
         }
         FileHandle.standardError.write(Data(
-            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
+            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp),hcDown=\(hcDown)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
     }
 }

@@ -2331,6 +2331,13 @@ final class Qwen4ExpAttention: Module {
                             false
                         )
                     }
+                    if offset == 0, positionIds == nil, roped,
+                        let fused = Qwen4ExpQSAPrefillGate.attendAndGate(
+                            queries: queries, keys: keys, values: values, gate: fusedGate,
+                            scale: scale, paged: paged)
+                    {
+                        return (fused.reshaped(B, L, -1), true)
+                    }
                     let attended =
                         paged.qwen4AttendDense(
                             queries: queries, keys: keys, values: values, scale: scale)
@@ -2340,9 +2347,11 @@ final class Qwen4ExpAttention: Module {
                     if L > 1, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
                         attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
                     {
-                        let gatedOut = Qwen35DecodeFusions.sigmoidGate(
-                            attended.transposed(0, 2, 1, 3), fusedGate
-                        ).reshaped(B, L, -1)
+                        let attT = attended.transposed(0, 2, 1, 3)
+                        let gatedOut =
+                            (Qwen4ExpQSAPrefillGate.apply(attT, gate: fusedGate)
+                                ?? Qwen35DecodeFusions.sigmoidGate(attT, fusedGate))
+                            .reshaped(B, L, -1)
                         return (gatedOut, true)
                     }
                     return (
@@ -2416,13 +2425,32 @@ final class Qwen4ExpAttention: Module {
         let gate = qg[1]
         let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
         let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
-        guard
-            let qk = Qwen4ExpQSAQKKernel.apply(
+        let prework = Qwen4QKPrework(
+            rawQueries: qRaw, rawKeys: kRaw, queryNorm: qNorm.weight,
+            keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
+            rotaryDim: ropeDims)
+        let queries: MLXArray
+        let keys: MLXArray
+        if PagedLayerCache.qwen4Pair8QKActive(qsaType), ropeDims == 64,
+            qRaw.shape == [1, 8, 16, headDim], qRaw.dtype == qsaType,
+            kRaw.shape == [1, 8, 2, headDim], kRaw.dtype == qsaType,
+            qNorm.weight.shape == [headDim], qNorm.weight.dtype == qsaType,
+            kNorm.weight.shape == [headDim], kNorm.weight.dtype == qsaType
+        {
+            queries = qRaw.transposed(0, 2, 1, 3)
+            keys = kRaw.transposed(0, 2, 1, 3)
+        } else {
+            guard let qk = Qwen4ExpQSAQKKernel.apply(
                 q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
-                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
-            cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase)
+            else { return nil }
+            queries = qk.queries
+            keys = qk.keys
+        }
+        guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
+                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
+                prework: prework)
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -5726,6 +5754,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
+        Qwen4ExpHCFused.prepareUpSB20(model.layers)
+        Qwen4ExpHCFused.prepareDownSB20(model.layers, hcWindow: hcWindow)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -5764,6 +5794,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             attention.headDim == 256
         {
             CBv2Qwen4CausalSoftmax.preCheck(
+                heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+            Qwen4ExpQSAPrefillGate.preCheckSDPA(
                 heads: attention.attentionHeads, kvHeads: attention.kvHeads)
         }
         if configuration.modelType.hasPrefix("qwen4_moe") {
@@ -5824,6 +5856,25 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 "[qwen4-verify-sdpa] fused q/k load-time self-check: "
                 + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        let pairQKStart = DispatchTime.now().uptimeNanoseconds
+        let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
+        }
+        if let pairQK {
+            let pairQKMs = Double(DispatchTime.now().uptimeNanoseconds - pairQKStart) / 1e6
+            let line =
+                "[qwen4-sdpa-pair8-qk] load-time self-check: "
+                + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
+                + ", \(String(format: "%.0f", pairQKMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
     }
@@ -5920,6 +5971,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 failed += result.failed
             }
         }
+        verifyTile8.prepareQ8SB(model.layers)
         if CBv2Qwen4QSATile3.enabledInProcess && Qwen4ExpDenseIndexKeyOnly.isEnabled
             && Qwen4ExpQSAProjectionFold.isEnabled && Qwen4ExpTileQMV.qsaFoldEnabledInProcess
         {
