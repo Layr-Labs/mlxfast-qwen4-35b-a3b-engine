@@ -6936,11 +6936,11 @@ enum Qwen4ExpCopyPrefix {
     static let recurrentOnlyLayers = 3
 
     /// Recurrent layers of a predicted wide window run behind the round before it
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_LEAD=1...3`; unset/0/off: none).
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_LEAD=0...3`; default 3, 0/off: none).
     static let wideLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 0 }
+        else { return 3 }
         guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 0 }
         return count
     }()
