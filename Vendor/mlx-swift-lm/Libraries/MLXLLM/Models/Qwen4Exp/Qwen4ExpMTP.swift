@@ -1066,6 +1066,36 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var postBreakCleanWindows = 0
         var postBreakWideBurst = 0
         var postBreakBurstsCompleted = 0
+        /// `wideRearmImmediate`: the first broken span ended a streak of at
+        /// least four full copy windows, so the resumed copy may take a burst
+        /// of two wide rounds at once instead of after `wideRearmWindows`
+        /// clean windows. Any non-full round or pair miss closes it (the
+        /// `wideRearmWindows` rule then applies; a burst it started counts
+        /// as completed).
+        var postBreakImmediate = false
+        /// Fully accepted short or tiny copy rounds that `wideRearmImmediateShort`
+        /// let through before the first full window after the break.
+        var postBreakShortRounds = 0
+        /// Clean windows by which the immediate burst must have started.
+        var postBreakStartWindows: Int { postBreakShortRounds > 0 ? 2 : 3 }
+        var postBreakBurstLimit: Int {
+            postBreakImmediate ? 2 : Qwen4ExpInlineMTPAssistant.wideRearmBurst
+        }
+        func closePostBreakImmediate() {
+            guard postBreakImmediate else { return }
+            postBreakImmediate = false
+            if postBreakWideBurst > 0 { postBreakBurstsCompleted += 1 }
+        }
+        func notePostBreakSpan(priorStreak: Int) {
+            postBreakImmediate =
+                Qwen4ExpInlineMTPAssistant.wideRearmImmediate
+                && Qwen4ExpInlineMTPAssistant.wideRearmWindows > 0
+                && copySpansBroken == 1 && postBreakBurstsCompleted == 0
+                && (priorStreak >= 4
+                    || (Qwen4ExpInlineMTPAssistant.wideRearmImmediateHeld && priorStreak >= 0
+                        && copyWindowsHeld >= 4))
+            postBreakShortRounds = 0
+        }
 
         /// A continuous run of eight accepted four-row windows covers
         /// one wide pass. Keep the accumulated evidence test for runs
@@ -1079,6 +1109,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             let rearm = Qwen4ExpInlineMTPAssistant.wideRearmWindows
             guard rearm > 0, copySpansBroken == 1 else { return false }
+            if postBreakImmediate, postBreakBurstsCompleted == 0 {
+                return copiedTokensHeld + 3 * ahead >= 12
+            }
             let needed =
                 postBreakBurstsCompleted == 0
                 ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
@@ -1286,6 +1319,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             postBreakCleanWindows = 0
             postBreakWideBurst = 0
             postBreakBurstsCompleted = 0
+            postBreakImmediate = false
+            postBreakShortRounds = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
             draftListIDs.removeAll(keepingCapacity: false)
@@ -2564,6 +2599,47 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 4 }
         return value
     }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE` (default on; `0/off/false/no`
+    /// restores the `wideRearmWindows` rule alone): when the first broken copy
+    /// span ended a streak of at least four full copy windows, allow a burst of
+    /// two wide rounds on the resumed copy at once. Width only. Read once.
+    static let wideRearmImmediate: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_LATE` (default on; `0/off/false/no`
+    /// closes the immediate burst on any pair miss): keep `wideRearmImmediate`
+    /// open across the pair miss of the first round after the break, so the
+    /// burst may start after one window or one pair. Width only. Read once.
+    static let wideRearmImmediateLate: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_LATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_SHORT` (default on; `0/off/false/no`
+    /// closes the immediate burst on any non-full round): keep it open across
+    /// one fully accepted short or tiny copy round right after the break.
+    /// Width only. Read once.
+    static let wideRearmImmediateShort: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_SHORT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_HELD` (default on; `0/off/false/no`
+    /// needs the four-window streak): the immediate burst also opens when the
+    /// first narrow break comes after four held copy windows in all, the
+    /// test `a182c4e3` judged (it fired on the second prompt and never on the
+    /// first). Width only. Read once.
+    static let wideRearmImmediateHeld: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE_HELD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2618,6 +2694,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let state = requestState as? RequestState,
             let copy = state.contextCopy
         else { return nil }
+        if state.postBreakImmediate, state.copySpansBroken == 1 {
+            // Settle a realignment at the narrow window's length first, as the
+            // narrow round does (`noteRealigned` keeps the first call's
+            // confirmation count); the wide copy below is then full only for
+            // a tight (`confirm == 0`) resume.
+            _ = gatedCopyProposal(
+                state, copy: copy, limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens)
+        }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
         // At the earlier handoff, require a full raw match, not a realignment's carried length.
@@ -3757,6 +3841,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copiesFullLongWindow && state.roundDraftSteps > 0
             && state.singleRequestCopyDepth == state.roundDraftSteps
             && committedDraftCount == state.roundDraftSteps
+        let priorCopyStreak = state.fullCopyStreak
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
         state.copyBreakCounted = false
         if fullLongCopy {
@@ -3765,16 +3850,38 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             if state.copySpansBroken > 0 {
                 if CBv2CopiedWide.widths.contains(state.roundDraftSteps + 1) {
                     state.postBreakWideBurst += 1
-                    if state.postBreakWideBurst >= Self.wideRearmBurst {
+                    if state.postBreakWideBurst >= state.postBreakBurstLimit {
                         state.postBreakWideBurst = 0
                         state.postBreakBurstsCompleted += 1
                         state.postBreakCleanWindows = 0
+                        state.postBreakImmediate = false
                     }
                 } else {
                     state.postBreakCleanWindows += 1
+                    // The immediate burst starts within the first three windows
+                    // (at the resume, after one window or after one pair), or not at all.
+                    if state.postBreakWideBurst == 0,
+                        state.postBreakCleanWindows >= state.postBreakStartWindows
+                    {
+                        state.closePostBreakImmediate()
+                    }
                 }
             }
         } else {
+            // A realigned copy may open with one short or tiny round; if every
+            // draft held, it is not evidence against the resumed copy
+            // (`wideRearmImmediateShort`). The burst then must start by the
+            // second full window.
+            if Self.wideRearmImmediateShort, state.postBreakImmediate,
+                state.copySpansBroken == 1, state.postBreakCleanWindows == 0,
+                state.postBreakWideBurst == 0, state.postBreakShortRounds == 0,
+                !state.roundCopy.isEmpty, state.roundDraftSteps > 0,
+                committedDraftCount == state.roundDraftSteps
+            {
+                state.postBreakShortRounds += 1
+            } else {
+                state.closePostBreakImmediate()
+            }
             state.postBreakCleanWindows = 0
             state.postBreakWideBurst = 0
             if state.copiesFullLongWindow, state.roundDraftSteps > 0,
@@ -3784,6 +3891,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.copiedTokensHeld += committedDraftCount
                 state.copySpansBroken += 1
                 state.copyBreakCounted = true
+                // Only a narrow window's break opens the immediate burst.
+                state.notePostBreakSpan(
+                    priorStreak: CBv2CopiedWide.widths.contains(state.roundDraftSteps + 1)
+                        ? -1 : priorCopyStreak)
             }
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
@@ -4280,12 +4391,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         if !hit, !state.copyBreakCounted {
             // Every draft was accepted but the predicted bonus token was not
             // the target's: that window did not hold either.
+            state.closePostBreakImmediate()
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
             state.copySpansBroken += 1
             state.postBreakCleanWindows = 0
             state.postBreakWideBurst = 0
             state.copyBreakCounted = true
+            // The window counted in the streak did not hold.
+            state.notePostBreakSpan(priorStreak: state.fullCopyStreak - 1)
         }
     }
 
@@ -4316,6 +4430,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard let state = requestState as? RequestState, !state.isReleased, !hit else { return }
         state.pairMisses += 1
         state.fullCopyStreak = 0
+        // The first window after the break carries the adjacent prefix staged
+        // before the break was known: its miss says nothing about the resumed
+        // copy (`wideRearmImmediateLate`).
+        if !(Self.wideRearmImmediateLate && state.postBreakImmediate
+            && state.postBreakCleanWindows == 0 && state.postBreakWideBurst == 0)
+        {
+            state.closePostBreakImmediate()
+        }
         state.postBreakCleanWindows = 0
         state.postBreakWideBurst = 0
     }
@@ -4341,7 +4463,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         let saved = (
             state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
             state.copyPrefixMissCooldown,
-            state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted
+            state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted,
+            state.postBreakImmediate
         )
         state.copyWindowsHeld += 1
         state.copiedTokensHeld += depth
@@ -4350,13 +4473,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         if state.copySpansBroken > 0 {
             if CBv2CopiedWide.widths.contains(depth + 1) {
                 state.postBreakWideBurst += 1
-                if state.postBreakWideBurst >= Self.wideRearmBurst {
+                if state.postBreakWideBurst >= state.postBreakBurstLimit {
                     state.postBreakWideBurst = 0
                     state.postBreakBurstsCompleted += 1
                     state.postBreakCleanWindows = 0
+                    state.postBreakImmediate = false
                 }
             } else {
                 state.postBreakCleanWindows += 1
+                if state.postBreakWideBurst == 0,
+                    state.postBreakCleanWindows >= state.postBreakStartWindows
+                {
+                    state.closePostBreakImmediate()
+                }
             }
         }
         let opens =
@@ -4368,7 +4497,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         (
             state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
             state.copyPrefixMissCooldown,
-            state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted
+            state.postBreakCleanWindows, state.postBreakWideBurst, state.postBreakBurstsCompleted,
+            state.postBreakImmediate
         ) = saved
         guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
             !next.contains(where: stopTokens.contains)
