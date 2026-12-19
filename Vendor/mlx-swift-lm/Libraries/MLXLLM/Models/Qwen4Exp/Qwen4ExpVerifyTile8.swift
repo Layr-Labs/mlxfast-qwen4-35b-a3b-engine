@@ -1434,11 +1434,11 @@ extension Qwen4ExpVerifyTile8 {
         var inter: MLXArray?; var sb20: MLXArray?; var meta: MLXArray?
     }
     /// The joined eight-row launches' packed-scale forms, raced at load:
-    /// opt-in (`DARKBLOOM_QWEN4_Q8_SB_R8=1`), the dense form serves otherwise.
+    /// on by default; `DARKBLOOM_QWEN4_Q8_SB_R8=0` keeps the dense form.
     private static let sbR8Race: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SB_R8"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
+        return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
     private static let sbLock = NSLock()
     nonisolated(unsafe) private static var sbEntries = [ObjectIdentifier: Q8SBEntry]()
