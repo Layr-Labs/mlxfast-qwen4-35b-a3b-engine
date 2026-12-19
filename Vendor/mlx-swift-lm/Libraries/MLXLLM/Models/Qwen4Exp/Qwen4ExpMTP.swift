@@ -1078,7 +1078,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     || (copyWindowsHeld + ahead >= 8 && copiedTokensHeld + 3 * ahead >= 48)
             }
             let rearm = Qwen4ExpInlineMTPAssistant.wideRearmWindows
-            guard rearm > 0, copySpansBroken == 1 else { return false }
+            guard rearm > 0, copySpansBroken >= 1 else { return false }
             let needed =
                 postBreakBurstsCompleted == 0
                 ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
