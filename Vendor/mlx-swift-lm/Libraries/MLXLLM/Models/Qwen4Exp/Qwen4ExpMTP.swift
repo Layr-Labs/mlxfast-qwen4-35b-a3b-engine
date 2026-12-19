@@ -2523,7 +2523,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
         return state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
-            && state.copiedTokensHeld >= 48
+            && (state.copiedTokensHeld >= 48
+                || (state.fullCopyStreak >= 8 && state.copiedTokensHeld >= 24))
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -2543,8 +2544,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let state = requestState as? RequestState,
             let copy = state.contextCopy
         else { return nil }
+        // Before 48 accepted drafts, require the same continuation at a full raw match.
+        let early = state.copiedTokensHeld < 48
+        let source = early ? copy.continuousSource(depth: depth) : nil
+        if early && (copy.count != state.committedHostEnd || source == nil) { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        if let source, !source.elementsEqual(proposal.drafts, by: { Int($0) == $1 }) { return nil }
         return proposal.drafts
     }
 
