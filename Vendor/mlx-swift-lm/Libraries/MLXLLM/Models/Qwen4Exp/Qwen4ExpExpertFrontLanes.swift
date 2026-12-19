@@ -534,6 +534,139 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    /// Shared gate/up + gate_logit only (129 z-slices) for split W=32 MoE front.
+    static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        let baseSrc = oneGroupKernelSpec.source
+        let marker = "} else {\n  const int t = int(n_tile) - N_TILES - 1;"
+        guard lanesEnabled, bandFolded, oneGroup, pairFrontRows == 4,
+            rows % 4 == 0, (16 ... 32).contains(rows),
+            let cut = baseSrc.range(of: marker)
+        else { return nil }
+        let sharedSrc = String(baseSrc[..<cut.lowerBound]) + "}\n"
+        let text4 = sharedSrc
+            .replacingOccurrences(of: "constexpr int QR = 2;", with: "constexpr int QR = 4;")
+            .replacingOccurrences(
+                of: "float v4[4] = {gate[0], gate[1], up[0], up[1]};",
+                with: "float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};")
+            .replacingOccurrences(of: "qwen4_lane_sum<4>(v4, lane)", with: "qwen4_lane_sum<8>(v4, lane)")
+            .replacingOccurrences(
+                of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_wide_shared_r4",
+            inputNames: Array(lanesInputs.prefix(10)),
+            outputNames: ["y", "yl"],
+            source: text4,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, rows, 129), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1]],
+            outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static let wideAltDotHelper = """
+        __attribute__((always_inline)) inline float wide_qdot4_alt(
+            uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = pw[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+            const half2 d = half2(as_type<ushort2>(w & 0xF000F000u));
+            const int i = 8 * h;
+            accum += (xt[i] * float(a.x) + xt[i+1] * float(b.x)
+                      + xt[i+2] * float(c.x) + xt[i+3] * float(d.x));
+            accum += (xt[i+4] * float(a.y) + xt[i+5] * float(b.y)
+                      + xt[i+6] * float(c.y) + xt[i+7] * float(d.y));
+          }
+          return scale * accum + sum * bias;
+        }
+        """
+
+    /// Dedicated routed-only Q4 gate/up+SiLU kernel for W=32 reading precomputed ids and sums,
+    /// with 32-lane coalesced hoisted (scale, bias) via simd_shuffle and vectorized activation loads.
+    static func wideIndexedProjectionSums(rows: Int, altDecode: Bool) -> MLXFast.MLXFastKernel.Launch? {
+        guard lanesEnabled, bandFolded, oneGroup, pairFrontRows == 4, frontVecEnabled,
+            rows % 4 == 0, (16 ... 32).contains(rows),
+            oneGroupKernelSpec.source.contains("qwen4_lane_sum<4>")
+        else { return nil }
+        if altDecode && !Qwen4ExpMagicDecode.enabled { return nil }
+        let header = oneGroupKernelSpec.header + (altDecode ? "\n" + wideAltDotHelper : "")
+        let dotCall = altDecode ? "wide_qdot4_alt" : "pair_qdot4"
+        let source = """
+            constexpr int QR = 4, K_SIZE = 2048, I_SIZE = 512, TOPK = 8, BT = BAND * 4 / QR;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const device T* x_row = x + int(b_idx) * K_SIZE;
+            const device float* sums_row = sums + size_t(b_idx) * 128u;
+            const int t = int(threadgroup_position_in_grid.z);
+            const int in_band = t % (BT * TOPK);
+            const int k_idx = in_band / BT;
+            const int out_row = (t / (BT * TOPK) * BT + in_band % BT) * QR;
+            const int slot = int(b_idx) * TOPK + k_idx;
+            const size_t base = size_t(ids[slot]) * size_t(2 * I_SIZE);
+            const device uint8_t* g8 = (const device uint8_t*)(w_r + base * 256) + out_row * 1024 + int(lane) * 8;
+            const device uint8_t* u8 = (const device uint8_t*)(w_r + (base + size_t(I_SIZE)) * 256) + out_row * 1024 + int(lane) * 8;
+            const device T* sg_ = s_r + base * 32;
+            const device T* bg_ = b_r + base * 32;
+            const device T* su_ = s_r + (base + size_t(I_SIZE)) * 32;
+            const device T* bu_ = b_r + (base + size_t(I_SIZE)) * 32;
+            const device T* xp = x_row + int(lane) * 16;
+            uint g_fac[4], u_fac[4];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const int idx = (out_row + r) * 32 + int(lane);
+              g_fac[r] = as_type<uint>(ushort2(as_type<ushort>(sg_[idx]), as_type<ushort>(bg_[idx])));
+              u_fac[r] = as_type<uint>(ushort2(as_type<ushort>(su_[idx]), as_type<ushort>(bu_[idx])));
+            }
+            float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+            float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (int blk = 0; blk < 4; ++blk) {
+              float xt[16];
+              const device packed_ushort4* xa = (const device packed_ushort4*)(xp + blk * 512);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 4; ++j) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+                xt[4 * j] = vx[0];
+                xt[4 * j + 1] = vx[1] / 16.0f;
+                xt[4 * j + 2] = vx[2] / 256.0f;
+                xt[4 * j + 3] = vx[3] / 4096.0f;
+              }
+              const float sum = sums_row[blk * 32 + int(lane)];
+              const ushort own = ushort(blk * 8 + int(lane >> 2));
+              #define QW4_DO_ROW(R, GA, UA) do { const uint2 gw = uint2(*(const device packed_uint2*)(g8 + (R) * 1024 + blk * 256)); const uint2 uw = uint2(*(const device packed_uint2*)(u8 + (R) * 1024 + blk * 256)); const ushort2 gsb = as_type<ushort2>(simd_shuffle(g_fac[R], own)); const ushort2 usb = as_type<ushort2>(simd_shuffle(u_fac[R], own)); GA += \(dotCall)(gw, xt, float(as_type<T>(gsb.x)), float(as_type<T>(gsb.y)), sum); UA += \(dotCall)(uw, xt, float(as_type<T>(usb.x)), float(as_type<T>(usb.y)), sum); } while (0)
+              QW4_DO_ROW(0, g0, u0);
+              QW4_DO_ROW(1, g1, u1);
+              QW4_DO_ROW(2, g2, u2);
+              QW4_DO_ROW(3, g3, u3);
+              #undef QW4_DO_ROW
+            }
+            float v4[8] = {g0, g1, g2, g3, u0, u1, u2, u3};
+            const float s4 = qwen4_lane_sum<8>(v4, lane);
+            const T g = T(s4);
+            const T u = T(simd_shuffle_down(s4, ushort(4)));
+            if (lane < QR) {
+              const T sv = Qwen4SharedSigmoid()(g);
+              const T v = g * sv;
+              yr[size_t(slot) * I_SIZE + out_row + int(lane)] = v * u;
+            }
+            """
+        let kernel = MLXFast.metalKernel(
+            name: altDecode ? "qwen4_wide_indexed_q4_sums_h1_alt" : "qwen4_wide_indexed_q4_sums_h1",
+            inputNames: ["x", "sums", "w_r", "s_r", "b_r", "ids"],
+            outputNames: ["yr"],
+            source: source, header: header, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand)],
+            grid: (32, rows, 1024), threadGroup: (32, 1, 1),
+            outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16])
+    }
+
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
     /// here an eight-group launch writes `ids` and `scores` first (dadon,
