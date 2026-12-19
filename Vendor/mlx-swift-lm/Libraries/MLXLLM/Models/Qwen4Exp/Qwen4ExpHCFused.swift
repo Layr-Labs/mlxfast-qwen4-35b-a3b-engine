@@ -3946,7 +3946,7 @@ for (int s = 0; s < 4; ++s) {
  words[s] = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
  scale[s] = float(scales[row * 4u + lane / 8u]); bias[s] = float(biases[row * 4u + lane / 8u]);
 }
-#pragma clang loop unroll(disable)
+#pragma clang loop unroll(full)
 for (int h = 0; h < W / 4; ++h) {
  const device T* act_p = act + uint(h * 4) * 256u;
  device T* mixed_p = mixed + uint(h * 4) * 2048u;
