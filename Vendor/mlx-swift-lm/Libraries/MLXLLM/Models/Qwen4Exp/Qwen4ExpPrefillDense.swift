@@ -41,21 +41,25 @@ enum Qwen4ExpPrefillDense {
         return !["0", "false", "off", "no"].contains(raw)
     }()
 
-    private enum BCFMode { case off, auto, force16k, force8k }
+    private enum BCFMode { case off, auto, force16k, force8k, force128, force256 }
     private static let bcfMode: BCFMode = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BCF"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if ["0", "false", "off", "no"].contains(raw) { return .off }
         if raw == "force16k" { return .force16k }
         if raw == "force8k" { return .force8k }
+        if raw == "force128" { return .force128 }
+        if raw == "force256" { return .force256 }
         return .auto
     }()
 
     /// Per-kind kernel variant: 0 = 18.4 KiB staged incumbent, 1 = 16 KiB BCF
-    /// (`DB=true`, 82 GPR), 2 = 8 KiB BCF (`DB=false`, 76 GPR).
+    /// (`DB=true`, 80 GPR), 2 = 8 KiB BCF (`DB=false`, 76 GPR),
+    /// 3 = 16 KiB BCF BM=128 (4 SGs, 2 frags/SG, 2x fewer W reloads),
+    /// 4 = 16 KiB BCF BM=256 (8 SGs, 2 frags/SG, 4x fewer W reloads).
     private enum Variant: Int {
-        case stock = 0, bcf16k = 1, bcf8k = 2
-        var label: String { ["18k", "bcf16k", "bcf8k"][rawValue] }
+        case stock = 0, bcf16k = 1, bcf8k = 2, bcf128 = 3, bcf256 = 4
+        var label: String { ["18k", "bcf16k", "bcf8k", "bcf128", "bcf256"][rawValue] }
     }
 
     enum Kind: Int, CaseIterable {
@@ -119,6 +123,18 @@ enum Qwen4ExpPrefillDense {
         _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock
     ) -> MLXArray {
         let rows = x.dim(0)
+        if variant == .bcf128 || variant == .bcf256 {
+            let bm = variant == .bcf128 ? 128 : 256
+            let thr = (bm / 16) * 32
+            return kernelBCFBM(
+                [x, bank.weight, bank.scales, bank.biases!],
+                template: [
+                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band), ("BM", bm),
+                ],
+                grid: (kind.n / 64 * thr, (rows + bm - 1) / bm, 1),
+                threadGroup: (thr, 1, 1), outputShapes: [[rows, kind.n]],
+                outputDTypes: [x.dtype])[0]
+        }
         if variant != .stock {
             return kernelBCF(
                 [x, bank.weight, bank.scales, bank.biases!],
@@ -214,7 +230,9 @@ enum Qwen4ExpPrefillDense {
         case .off: return .stock
         case .force16k: candidates = [.bcf16k]
         case .force8k: candidates = [.bcf8k]
-        case .auto: candidates = [.bcf16k, .bcf8k]
+        case .force128: candidates = [.bcf128]
+        case .force256: candidates = [.bcf256]
+        case .auto: candidates = [.bcf16k, .bcf8k, .bcf128, .bcf256]
         }
         var verifiedCands: [Variant] = []
         for cand in candidates {
@@ -223,20 +241,22 @@ enum Qwen4ExpPrefillDense {
             }
         }
         guard !verifiedCands.isEmpty else { return .stock }
-        if bcfMode == .force16k || bcfMode == .force8k {
+        if bcfMode != .auto {
             return verifiedCands[0]
         }
-        // Cold-race across distinct layers (stride over up to 4 banks so 48 MB SLC stays cold).
-        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
+        // Cold-race across distinct layers (>= 80 MB so 48 MB M5 Max SLC stays cold).
+        let bankBytes = kind.k * kind.n
+        let raceCount = min(banks.count, max(3, (84_000_000 + bankBytes - 1) / bankBytes))
         let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount].1 }
         let x512 = MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8400 + kind.rawValue)))
             .asType(.bfloat16)
         eval(x512)
+        defer { Memory.clearCache() }
         var best: Variant = .stock
         var bestRatio = 1.0
         for cand in verifiedCands {
             let outcome = try? withError { error -> (Bool, Double) in
-                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
                     let v: Variant = alt ? cand : .stock
                     return raceBanks.map { run(kind, $0, x512, variant: v) }
                 }
@@ -386,6 +406,86 @@ enum Qwen4ExpPrefillDense {
                   _Pragma("clang loop unroll(full)")
                   for (short c = 0; c < 4; c++) out[c] = static_cast<T>(C[q][r * 4 + c]);
                   *(device vec<T, 4>*)(y + size_t(outRow) * size_t(N) + col) = out;
+                }
+              }
+            }
+            """#,
+        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader,
+        ensureRowContiguous: true)
+
+    // Wide-BM BCF W8 NAX (BM=128: 8 SGs, BM=256: 16 SGs; 1 m-frag/SG, 16,384 B TGP,
+    // ~80 GPR, 0 B spill, 2x/4x fewer W reloads vs BM=64; 0-ULP identical ascending K MMA order).
+    private static let kernelBCFBM = MLXFast.metalKernel(
+        name: "qwen4_prefill_dense_bcf_bm",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: #"""
+            static_assert(sizeof(T) == 2 && (K % 64) == 0 && (N % 64) == 0 && (BM == 128 || BM == 256), "W8 dense BM");
+            constexpr int tile = 64 * 64;
+            threadgroup T Ws[2 * tile];
+            uint3 tid = threadgroup_position_in_grid;
+            const uint gx = threadgroups_per_grid.x;
+            const uint gy = threadgroups_per_grid.y;
+            const uint i = tid.y * gx + tid.x;
+            const uint first = i / (uint(BAND) * gy) * uint(BAND);
+            const uint width = min(uint(BAND), gx - first);
+            const uint j = i - first * gy;
+            tid.x = first + j % width;
+            tid.y = j / width;
+            const uint t = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+            const int lane_off = hcn_bcf_lane_off(fc);
+            const int y0 = int(tid.y) * BM, n0 = int(tid.x) * 64;
+            const int m = y0 + int(sg) * 16;
+            const int M = int(x_shape[0]);
+            const device T* xa = x + size_t(m) * size_t(K);
+            const bool do_ld = t < 128u;
+            const int bi = int(t) >> 1, bj = int(t) & 1;
+            const int row = n0 + bi, g = row * (K / 64);
+            const device uint32_t* src = w + size_t(row) * size_t(K / 4) + bj * 8;
+            const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+            threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+            HcnStage8BCF loader;
+            if (do_ld) {
+              loader.fetch(src, float(scales[g]), float(biases[g]));
+              loader.store(dst, off0, off1);
+            }
+            hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+            const bool full_m = (m + 16) <= M, active_m = m < M;
+            const int m_rem = M - m;
+            _Pragma("clang loop unroll(disable)")
+            for (int step = 0; step < K / 64; step++) {
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              const int next = step + 1;
+              const bool more = next < K / 64;
+              if (more && do_ld) loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
+              if (active_m) {
+                const threadgroup T* wcur = Ws + (step & 1) * tile + lane_off;
+                _Pragma("clang loop unroll(disable)")
+                for (short s = 0; s < 4; s++) {
+                  const vec<T, 8> av = full_m
+                      ? hcn_load_a<T, true>(xa + step * 64 + s * 16, K, fc, 16)
+                      : hcn_load_a<T, false>(xa + step * 64 + s * 16, K, fc, m_rem);
+                  const threadgroup T* ps = wcur + s * 1024;
+                  hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+                  hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
+                }
+              }
+              if (more && do_ld) loader.store(dst + (next & 1) * tile, off0, off1);
+            }
+            if (active_m) {
+              _Pragma("clang loop unroll(full)")
+              for (short q = 0; q < 4; q++) {
+                const int col = n0 + int(q) * 16 + int(fc.x);
+                _Pragma("clang loop unroll(full)")
+                for (short r = 0; r < 2; r++) {
+                  const int outRow = m + int(fc.y) + int(r) * 8;
+                  if (full_m || outRow < M) {
+                    vec<T, 4> out;
+                    _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) out[c] = static_cast<T>(C[q][r * 4 + c]);
+                    *(device vec<T, 4>*)(y + size_t(outRow) * size_t(N) + col) = out;
+                  }
                 }
               }
             }

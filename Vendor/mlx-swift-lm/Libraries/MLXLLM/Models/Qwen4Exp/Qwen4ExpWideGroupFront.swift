@@ -95,6 +95,10 @@ enum Qwen4ExpWideGroupFront {
     /// The stock front's inputs: `x, w_g, s_g, b_g, w_u, s_u, b_u, w_l, s_l,
     /// b_l, w_r, s_r, b_r, logits`. Returns `[y, yl, yr, ids, scores]`.
     static func run(_ l: Launches, _ a: [MLXArray]) -> [MLXArray]? {
+        runReturningPackets(l, a)?.outputs
+    }
+
+    static func runReturningPackets(_ l: Launches, _ a: [MLXArray]) -> (outputs: [MLXArray], packets: [MLXArray])? {
         guard a.count == 14 else { return nil }
         let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
@@ -109,7 +113,7 @@ enum Qwen4ExpWideGroupFront {
         guard packets.count == 3 else { return nil }
         let p = l.proj([x, w_r, s_r, b_r, packets[0], packets[1], packets[2]])
         guard p.count == 1 else { return nil }
-        return [shared[0], shared[1], p[0], ids, scores]
+        return ([shared[0], shared[1], p[0], ids, scores], packets)
     }
 
     // MARK: - Load-time selection
@@ -260,9 +264,9 @@ enum Qwen4ExpWideGroupFront {
     // MARK: - Kernel
 
     // Each threadgroup (one SIMD group) owns one packet of at most four slots
-    // of one expert and R output rows. It loads and decodes each gate/up weight
-    // word once and applies it to every slot of the packet, in the stock
-    // `pair_rows` lane mapping, k-block order and `pair_qdot4` terms.
+    // of one expert and R output rows. Keeps activations in exact bfloat (`T`)
+    // and streams gate/up rows one at a time for 0 B stack spill on g17s,
+    // matching `pair_load_vector4` + `pair_qdot4` bit-for-bit.
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
         const uint z = threadgroup_position_in_grid.z;
@@ -287,38 +291,73 @@ enum Qwen4ExpWideGroupFront {
         }
         #pragma clang loop unroll(disable)
         for (uint k = 0u; k < uint(K); k += 512u) {
-          float xv[4][16], sum[4];
+          vec<T, 4> xv[4][4];
+          float sum[4];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < 4u; ++j) {
             if (j < cnt) {
               const uint tok = sl[j] >> 3u;
-              const device T* xp = x + size_t(tok) * uint(K) + size_t(lane) * 16u + k;
-              sum[j] = pair_load_vector4<T>(xp, xv[j]);
+              const device packed_ushort4* xa =
+                  (const device packed_ushort4*)(x + size_t(tok) * uint(K) + size_t(lane) * 16u + k);
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int q4 = 0; q4 < 4; ++q4) {
+                const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[q4]));
+                xv[j][q4] = vx;
+                s += float(vx[0]) + float(vx[1]) + float(vx[2]) + float(vx[3]);
+              }
+              sum[j] = s;
             }
           }
-          uint2 gw[R], uw[R];
-          float gs[R], gb[R], us[R], ub[R];
           _Pragma("clang loop unroll(full)")
           for (uint r = 0; r < uint(R); ++r) {
             const uint row = out_row + r;
             const uint q = row * 32u + lane / 4u + k / 64u;
             const uint qu = (uint(N) + row) * 32u + lane / 4u + k / 64u;
-            const device uint8_t* gb8 = (const device uint8_t*)we
-                + size_t(row) * 1024u + size_t(lane) * 8u + k / 2u;
-            const device uint8_t* ub8 = (const device uint8_t*)we
-                + size_t(uint(N) + row) * 1024u + size_t(lane) * 8u + k / 2u;
-            gw[r] = uint2(*((const device packed_uint2*)gb8));
-            uw[r] = uint2(*((const device packed_uint2*)ub8));
-            gs[r] = float(se[q]); gb[r] = float(be[q]);
-            us[r] = float(se[qu]); ub[r] = float(be[qu]);
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              _Pragma("clang loop unroll(full)")
-              for (uint r = 0; r < uint(R); ++r) {
-                gate[j][r] += pair_qdot4(gw[r], xv[j], gs[r], gb[r], sum[j]);
-                up[j][r] += pair_qdot4(uw[r], xv[j], us[r], ub[r], sum[j]);
+            const uint2 gw = uint2(*((const device packed_uint2*)(
+                (const device uint8_t*)we + size_t(row) * 1024u + size_t(lane) * 8u + k / 2u)));
+            const float gs = float(se[q]), gb = float(be[q]);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              if (j < cnt) {
+                float accum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < 2; ++h) {
+                  const uint w = gw[h];
+                  const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                  const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                  const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+                  const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+                  const vec<T, 4> v0 = xv[j][2 * h], v1 = xv[j][2 * h + 1];
+                  accum += (float(v0[0]) * float(a.x) + (float(v0[1]) * 0x1p-4f) * float(b.x)
+                      + (float(v0[2]) * 0x1p-8f) * float(c.x) + (float(v0[3]) * 0x1p-12f) * float(d.x));
+                  accum += (float(v1[0]) * float(a.y) + (float(v1[1]) * 0x1p-4f) * float(b.y)
+                      + (float(v1[2]) * 0x1p-8f) * float(c.y) + (float(v1[3]) * 0x1p-12f) * float(d.y));
+                }
+                gate[j][r] += gs * accum + sum[j] * gb;
+              }
+            }
+            const uint2 uw = uint2(*((const device packed_uint2*)(
+                (const device uint8_t*)we + size_t(uint(N) + row) * 1024u + size_t(lane) * 8u + k / 2u)));
+            const float us = float(se[qu]), ub = float(be[qu]);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              if (j < cnt) {
+                float accum = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < 2; ++h) {
+                  const uint w = uw[h];
+                  const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                  const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                  const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+                  const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+                  const vec<T, 4> v0 = xv[j][2 * h], v1 = xv[j][2 * h + 1];
+                  accum += (float(v0[0]) * float(a.x) + (float(v0[1]) * 0x1p-4f) * float(b.x)
+                      + (float(v0[2]) * 0x1p-8f) * float(c.x) + (float(v0[3]) * 0x1p-12f) * float(d.x));
+                  accum += (float(v1[0]) * float(a.y) + (float(v1[1]) * 0x1p-4f) * float(b.y)
+                      + (float(v1[2]) * 0x1p-8f) * float(c.y) + (float(v1[3]) * 0x1p-12f) * float(d.y));
+                }
+                up[j][r] += us * accum + sum[j] * ub;
               }
             }
           }
