@@ -1956,7 +1956,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           const device uint8_t* u8 = (const device uint8_t*)w_u + size_t(out_row) * 2048u + size_t(lane) * 8u;
           const int gi = int(out_row) * 16 + int(lane >> 4);
           float gate[8] = {}; float up[8] = {};
-          #pragma clang loop unroll(full)
+          #pragma clang loop unroll(disable)
           for (int k = 0; k < 2048; k += 256) {
             const int q = gi + (k >> 7);
             const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
@@ -1985,7 +1985,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         if (tile == 128u) {
           if (sg != 0u) { return; }
           float acc[8] = {};
-          #pragma clang loop unroll(full)
+          #pragma clang loop unroll(disable)
           for (int k = 0; k < 2048; k += 128) {
             const uint word = w_l[(k >> 2) + int(lane)];
             const int q = (k >> 6) + int(lane >> 4);
@@ -2019,7 +2019,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             if (rem != 0u) { pack_t |= (ctz(rem) << (i * 4u)); rem &= rem - 1u; cnt += 1u; }
           }
           float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
-          #pragma clang loop unroll(full)
+          #pragma clang loop unroll(disable)
           for (int k = 0; k < 2048; k += 512) {
             const device uint8_t* g8 = (const device uint8_t*)w_r
                 + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);
