@@ -1,10 +1,8 @@
 // Copyright © 2026 Eigen Labs / Darkbloom.
-
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-
 /// Qwen4 MoE blocks at the Qwen 3.6 A3B router geometry (E256/K8, normalized,
 /// hidden 2048: the Qwen4 35B-A3B) finalize BF16 probability rows with the
 /// A3B row-owned top-8 kernel (`qwen35A3BRowOwnedRoute`) for 1...16 rows:
@@ -16,53 +14,47 @@ import MLXNN
 /// other geometries (Flash-Next E512/K10) keep the stock ops.
 /// Diagnostic only: `DARKBLOOM_QWEN4_ROW_OWNED_ROUTER=0` keeps the stock ops.
 enum Qwen4ExpRowOwnedRouter {
-    static let flag = "DARKBLOOM_QWEN4_ROW_OWNED_ROUTER"
-
-    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }
+static let flag = "DARKBLOOM_QWEN4_ROW_OWNED_ROUTER"
+static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
 }
-
+}
 func qwen4ExpRouterFinalizer(
-    hidden: Int, experts: Int, topK: Int, normalize: Bool, rowOwned: Bool? = nil
+hidden: Int, experts: Int, topK: Int, normalize: Bool, rowOwned: Bool? = nil
 ) -> Qwen35A3BRouterFinalizer {
-    let stock: Qwen35A3BRouterFinalizer = { probabilities in
-        qwen35A3BStockRoute(probabilities, topK: topK, normalize: normalize)
-    }
-    guard rowOwned ?? Qwen4ExpRowOwnedRouter.enabled(),
-        hidden == 2_048, experts == 256, topK == 8, normalize
-    else { return stock }
-    return { probabilities in
-        let rows = probabilities.size / 256
-        if rows >= 1, rows <= 16, probabilities.dtype == .bfloat16,
-            probabilities.dim(-1) == 256
-        {
-            return qwen35A3BRowOwnedRoute(probabilities, rows: rows)
-        }
-        return stock(probabilities)
-    }
+let stock: Qwen35A3BRouterFinalizer = { probabilities in
+qwen35A3BStockRoute(probabilities, topK: topK, normalize: normalize)
 }
-
+guard rowOwned ?? Qwen4ExpRowOwnedRouter.enabled(),
+hidden == 2_048, experts == 256, topK == 8, normalize
+else { return stock }
+return { probabilities in
+let rows = probabilities.size / 256
+if rows >= 1, rows <= 16, probabilities.dtype == .bfloat16,
+probabilities.dim(-1) == 256
+{
+return qwen35A3BRowOwnedRoute(probabilities, rows: rows)
+}
+return stock(probabilities)
+}
+}
 /// Qwen4 sparse MoE blocks replay one `compile` trace per decode / short
 /// verify width (`Qwen35SparseMoeBlock.qwen4CompiledDecodeEligible`).
 /// Diagnostic only: `DARKBLOOM_QWEN4_COMPILED_MOE=0` builds the graph
 /// node by node each call (the same values).
 enum Qwen4ExpCompiledMoE {
-    static let flag = "DARKBLOOM_QWEN4_COMPILED_MOE"
-
-    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
-        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }
-
-    static let enabledByEnvironment = enabled()
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+static let flag = "DARKBLOOM_QWEN4_COMPILED_MOE"
+static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
+let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
 }
-
+static let enabledByEnvironment = enabled()
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}
 /// The E256/K8 router's precise softmax and the row-owned top-8 finalizer in
 /// one launch for 1...16 BF16 logit rows. The softmax is MLX's
 /// `block_softmax_precise` for a 256-wide row (64 threads, four values a
@@ -73,40 +65,36 @@ enum Qwen4ExpCompiledMoE {
 /// `qwen35A3BRowOwnedRoute`. Two launches become one, the same ids, order
 /// and scores. Diagnostic only: `DARKBLOOM_QWEN4_FUSED_ROUTER=0`.
 enum Qwen4ExpFusedRouter {
-    static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
-
-    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }
-
-    static let enabledByEnvironment = enabled()
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
-
-    /// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
-    /// not covered.
-    static func apply(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
-        guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
-        else { return nil }
-        let rows = logits.size / 256
-        guard rows >= 1, rows <= 16 else { return nil }
-        let outputs = kernel(
-            [logits],
-            grid: (rows * 64, 1, 1),
-            threadGroup: (64, 1, 1),
-            outputShapes: [[rows, 8], [rows, 8]],
-            outputDTypes: [.uint32, .bfloat16])
-        guard outputs.count == 2 else { return nil }
-        let shape = Array(logits.shape.dropLast()) + [8]
-        return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
-    }
-
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_a3b_softmax_top8_bf16_exact",
-        inputNames: ["logits"],
-        outputNames: ["expert_ids", "route_scores"],
+static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
+static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}
+static let enabledByEnvironment = enabled()
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+/// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
+/// not covered.
+static func apply(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
+guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
+else { return nil }
+let rows = logits.size / 256
+guard rows >= 1, rows <= 16 else { return nil }
+let outputs = kernel(
+[logits],
+grid: (rows * 64, 1, 1),
+threadGroup: (64, 1, 1),
+outputShapes: [[rows, 8], [rows, 8]],
+outputDTypes: [.uint32, .bfloat16])
+guard outputs.count == 2 else { return nil }
+let shape = Array(logits.shape.dropLast()) + [8]
+return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+}
+private static let kernel = MLXFast.metalKernel(
+name: "qwen4_a3b_softmax_top8_bf16_exact",
+inputNames: ["logits"],
+outputNames: ["expert_ids", "route_scores"],
         source: """
             constexpr int N = 256;
             constexpr int N_READS = 4;
@@ -224,9 +212,8 @@ enum Qwen4ExpFusedRouter {
               }
             }
             """,
-        ensureRowContiguous: true)
+ensureRowContiguous: true)
 }
-
 /// The unquantized BF16 router projection `x @ W^T` of one request's 1...16
 /// token rows with one SIMD group per (expert, row) instead of MLX's four
 /// experts per SIMD group. Each SIMD group runs MLX's one-row `gemv` arithmetic
@@ -237,182 +224,174 @@ enum Qwen4ExpFusedRouter {
 /// rows of one expert are adjacent, so the expert's weight row is fetched
 /// once. Diagnostic only: `DARKBLOOM_QWEN4_ROUTER_GEMV=0`.
 enum Qwen4ExpRouterGEMV {
-    static let enabledByEnvironment =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_GEMV"] != "0"
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var enabledOverride: Bool?
-    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
-
-    /// Exact multirow router rows (several requests' decode rows `[B, 1, K]`
-    /// or cohort verify windows `[B, S, K]`, at most 16 vectors) take this
-    /// launch as one request's rows: every vector keeps its one-row GEMV bits
-    /// (the bits one request's decode gets here), with each expert's weight
-    /// row read once for all vectors instead of one gathered GEMV slice per
-    /// vector. `DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV=0` keeps the gathered GEMV.
-    static let multirowByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    /// Tests only (nil: the environment's choice).
-    @TaskLocal static var multirowOverride: Bool?
-
-    /// `linear(x)` for exact multirow `x [B, S, K]` as `[B, S, N]`, or nil.
-    static func applyRows(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
-        guard multirowOverride ?? multirowByEnvironment, x.ndim == 3 else { return nil }
-        let vectors = x.dim(0) * x.dim(1)
-        guard vectors <= 16 else { return nil }
-        return apply(linear, x.reshaped(1, vectors, x.dim(2)))?
-            .reshaped(x.dim(0), x.dim(1), -1)
-    }
-
-    static let multiTokenFlag = "MLXFAST_QWEN4_ROUTER_MT"
-    static let multiTokenEnabledByEnvironment: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot[multiTokenFlag]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    @TaskLocal static var multiTokenOverride: Bool?
-    /// Rows the load-time check covers; wider calls keep `kernel`.
-    static let multiTokenMaxRows = 8
-    private static let multiTokenLock = NSLock()
-    private struct MultiTokenKey: Hashable {
-        let dtype: DType
-        let inputs: Int
-        let outputs: Int
-    }
-    private struct LaunchKey: Hashable {
-        let multiToken: Bool
-        let dtype: DType
-        let inputs: Int
-        let outputs: Int
-        let rows: Int
-    }
-    /// Set by `preCheck` per `(dtype, K, N)` when every checked row count matched bit for bit.
-    nonisolated(unsafe) private static var multiTokenVerifiedShapes: [MultiTokenKey: Bool] = [:]
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-
-    private static func isMultiTokenEnabled(dtype: DType, inputs: Int, outputs: Int) -> Bool {
-        if let multiTokenOverride { return multiTokenOverride }
-        guard multiTokenEnabledByEnvironment else { return false }
-        let key = MultiTokenKey(dtype: dtype, inputs: inputs, outputs: outputs)
-        return multiTokenLock.withLock { multiTokenVerifiedShapes[key] == true }
-    }
-
-    /// `linear(x)` for `x [1, S, K]` (each row as its own one-row call), or
-    /// nil where MLX's one-row kernel is not the `bm4/tm4/tn4` gemv.
-    static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
-        guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
-            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
-        else { return nil }
-        let weight = linear.weight
-        guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype),
-            x.dtype == weight.dtype, x.ndim == 3, x.dim(0) == 1, (1 ... 16).contains(x.dim(1)),
-            x.dim(2) == weight.dim(1)
-        else { return nil }
-        let outputs = weight.dim(0)
-        let inputs = weight.dim(1)
-        // MLX's choice for M = 1: bm 4 (out < 4096), K > 64, K < 16 x out;
-        // whole 128-wide blocks and whole 16-row tiles (no tail adjustment).
-        guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
-            inputs < 16 * outputs
-        else { return nil }
-        let rows = x.dim(1)
-        let useMT =
-            rows <= multiTokenMaxRows
-            && isMultiTokenEnabled(dtype: x.dtype, inputs: inputs, outputs: outputs)
-        let lkey = LaunchKey(
-            multiToken: useMT, dtype: x.dtype, inputs: inputs, outputs: outputs, rows: rows)
-        let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
-            if let cached = launchCache[lkey] { return cached }
-            let built: MLXFast.MLXFastKernel.Launch
-            if useMT {
-                let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
-                built = mt.prepare(
-                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                    grid: (32, outputs, 1), threadGroup: (32, 2, 1),
-                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
-            } else {
-                built = kernel.prepare(
-                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                    grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
-            }
-            if launchCache.count < 64 { launchCache[lkey] = built }
-            return built
-        }
-        return launch([x, weight]).first
-    }
-
-    /// Load-time bit-exact check of `multiTokenKernel` against `kernel` for
-    /// every row count up to `multiTokenMaxRows` on `linear`. Unchecked, or
-    /// any mismatch, keeps `kernel`.
-    static func preCheck(_ linear: Linear) -> (checked: Int, failed: Int) {
-        guard isEnabled, multiTokenEnabledByEnvironment,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
-            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
-        else { return (0, 0) }
-        let weight = linear.weight
-        guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype) else {
-            return (0, 0)
-        }
-        let outputs = weight.dim(0)
-        let inputs = weight.dim(1)
-        guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
-            inputs < 16 * outputs
-        else { return (0, 0) }
-        let key = MultiTokenKey(dtype: weight.dtype, inputs: inputs, outputs: outputs)
-        if multiTokenLock.withLock({ multiTokenVerifiedShapes[key] != nil }) {
-            return (0, 0)
-        }
-        var checked = 0
-        var failed = 0
-        for rows in 1 ... multiTokenMaxRows {
-            let x = (MLXRandom.normal([1, rows, inputs], key: MLXRandom.key(UInt64(9_100 + rows)))
-                * Float(0.5)).asType(weight.dtype)
-            checked += 1
-            let ok = (try? withError { fault -> Bool in
-                let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
-                let got = mt(
-                    [x, weight],
-                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                    grid: (32, outputs, 1), threadGroup: (32, 2, 1),
-                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
-                let want = kernel(
-                    [x, weight],
-                    template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
-                    grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
-                try fault.check()
-                guard let got, let want else { return false }
-                try checkedEval(got, want)
-                let bits: DType = weight.dtype.size == 2 ? .uint16 : .uint32
-                let a = got.view(dtype: bits)
-                let b = want.view(dtype: bits)
-                try fault.check()
-                return Qwen4ExpPrefillMoE.sameBits(a, b)
-            }) ?? false
-            if !ok { failed += 1 }
-        }
-        multiTokenLock.withLock { multiTokenVerifiedShapes[key] = (failed == 0) }
-        return (checked, failed)
-    }
-
-    /// The row loop unrolled by four: the same reads and sums in the same
-    /// order. Bench (cold, us a launch at 2 / 3 / 4 rows): 4.81 / 4.31 / 4.39
-    /// to 4.90 / 3.64 / 3.70. Kill: `DARKBLOOM_QWEN4_ROUTER_MT_UNROLL=0`.
-    private static let multiTokenUnroll: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_MT_UNROLL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-
-    private static func makeMultiTokenSource(unrollCount: Int, pair: Bool = false) -> String {
-        let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
-        let xAddr = pair
-            ? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
-            : "(x + size_t(r) * K + bn)"
+static let enabledByEnvironment =
+Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_GEMV"] != "0"
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var enabledOverride: Bool?
+static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+/// Exact multirow router rows (several requests' decode rows `[B, 1, K]`
+/// or cohort verify windows `[B, S, K]`, at most 16 vectors) take this
+/// launch as one request's rows: every vector keeps its one-row GEMV bits
+/// (the bits one request's decode gets here), with each expert's weight
+/// row read once for all vectors instead of one gathered GEMV slice per
+/// vector. `DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV=0` keeps the gathered GEMV.
+static let multirowByEnvironment: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+/// Tests only (nil: the environment's choice).
+@TaskLocal static var multirowOverride: Bool?
+/// `linear(x)` for exact multirow `x [B, S, K]` as `[B, S, N]`, or nil.
+static func applyRows(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+guard multirowOverride ?? multirowByEnvironment, x.ndim == 3 else { return nil }
+let vectors = x.dim(0) * x.dim(1)
+guard vectors <= 16 else { return nil }
+return apply(linear, x.reshaped(1, vectors, x.dim(2)))?
+.reshaped(x.dim(0), x.dim(1), -1)
+}
+static let multiTokenFlag = "MLXFAST_QWEN4_ROUTER_MT"
+static let multiTokenEnabledByEnvironment: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot[multiTokenFlag]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+@TaskLocal static var multiTokenOverride: Bool?
+/// Rows the load-time check covers; wider calls keep `kernel`.
+static let multiTokenMaxRows = 8
+private static let multiTokenLock = NSLock()
+private struct MultiTokenKey: Hashable {
+let dtype: DType
+let inputs: Int
+let outputs: Int
+}
+private struct LaunchKey: Hashable {
+let multiToken: Bool
+let dtype: DType
+let inputs: Int
+let outputs: Int
+let rows: Int
+}
+/// Set by `preCheck` per `(dtype, K, N)` when every checked row count matched bit for bit.
+nonisolated(unsafe) private static var multiTokenVerifiedShapes: [MultiTokenKey: Bool] = [:]
+nonisolated(unsafe) private static var launchCache:
+[LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+private static func isMultiTokenEnabled(dtype: DType, inputs: Int, outputs: Int) -> Bool {
+if let multiTokenOverride { return multiTokenOverride }
+guard multiTokenEnabledByEnvironment else { return false }
+let key = MultiTokenKey(dtype: dtype, inputs: inputs, outputs: outputs)
+return multiTokenLock.withLock { multiTokenVerifiedShapes[key] == true }
+}
+/// `linear(x)` for `x [1, S, K]` (each row as its own one-row call), or
+/// nil where MLX's one-row kernel is not the `bm4/tm4/tn4` gemv.
+static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+linear.bias == nil, Device.defaultDevice().deviceType == .gpu
+else { return nil }
+let weight = linear.weight
+guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype),
+x.dtype == weight.dtype, x.ndim == 3, x.dim(0) == 1, (1 ... 16).contains(x.dim(1)),
+x.dim(2) == weight.dim(1)
+else { return nil }
+let outputs = weight.dim(0)
+let inputs = weight.dim(1)
+// MLX's choice for M = 1: bm 4 (out < 4096), K > 64, K < 16 x out;
+// whole 128-wide blocks and whole 16-row tiles (no tail adjustment).
+guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
+inputs < 16 * outputs
+else { return nil }
+let rows = x.dim(1)
+let useMT =
+rows <= multiTokenMaxRows
+&& isMultiTokenEnabled(dtype: x.dtype, inputs: inputs, outputs: outputs)
+let lkey = LaunchKey(
+multiToken: useMT, dtype: x.dtype, inputs: inputs, outputs: outputs, rows: rows)
+let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+if let cached = launchCache[lkey] { return cached }
+let built: MLXFast.MLXFastKernel.Launch
+if useMT {
+let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
+built = mt.prepare(
+template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+grid: (32, outputs, 1), threadGroup: (32, 2, 1),
+outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
+} else {
+built = kernel.prepare(
+template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
+}
+if launchCache.count < 64 { launchCache[lkey] = built }
+return built
+}
+return launch([x, weight]).first
+}
+/// Load-time bit-exact check of `multiTokenKernel` against `kernel` for
+/// every row count up to `multiTokenMaxRows` on `linear`. Unchecked, or
+/// any mismatch, keeps `kernel`.
+static func preCheck(_ linear: Linear) -> (checked: Int, failed: Int) {
+guard isEnabled, multiTokenEnabledByEnvironment,
+ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+linear.bias == nil, Device.defaultDevice().deviceType == .gpu
+else { return (0, 0) }
+let weight = linear.weight
+guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype) else {
+return (0, 0)
+}
+let outputs = weight.dim(0)
+let inputs = weight.dim(1)
+guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
+inputs < 16 * outputs
+else { return (0, 0) }
+let key = MultiTokenKey(dtype: weight.dtype, inputs: inputs, outputs: outputs)
+if multiTokenLock.withLock({ multiTokenVerifiedShapes[key] != nil }) {
+return (0, 0)
+}
+var checked = 0
+var failed = 0
+for rows in 1 ... multiTokenMaxRows {
+let x = (MLXRandom.normal([1, rows, inputs], key: MLXRandom.key(UInt64(9_100 + rows)))
+* Float(0.5)).asType(weight.dtype)
+checked += 1
+let ok = (try? withError { fault -> Bool in
+let mt = rows >= 4 ? multiTokenKernelU2 : multiTokenKernel
+let got = mt(
+[x, weight],
+template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+grid: (32, outputs, 1), threadGroup: (32, 2, 1),
+outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
+let want = kernel(
+[x, weight],
+template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype]).first
+try fault.check()
+guard let got, let want else { return false }
+try checkedEval(got, want)
+let bits: DType = weight.dtype.size == 2 ? .uint16 : .uint32
+let a = got.view(dtype: bits)
+let b = want.view(dtype: bits)
+try fault.check()
+return Qwen4ExpPrefillMoE.sameBits(a, b)
+}) ?? false
+if !ok { failed += 1 }
+}
+multiTokenLock.withLock { multiTokenVerifiedShapes[key] = (failed == 0) }
+return (checked, failed)
+}
+/// The row loop unrolled by four: the same reads and sums in the same
+/// order. Bench (cold, us a launch at 2 / 3 / 4 rows): 4.81 / 4.31 / 4.39
+/// to 4.90 / 3.64 / 3.70. Kill: `DARKBLOOM_QWEN4_ROUTER_MT_UNROLL=0`.
+private static let multiTokenUnroll: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_MT_UNROLL"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "off", "no"].contains(raw ?? "")
+}()
+private static func makeMultiTokenSource(unrollCount: Int, pair: Bool = false) -> String {
+let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
+let xAddr = pair
+? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
+: "(x + size_t(r) * K + bn)"
         return """
             constexpr int TN = 4;
             constexpr int BLOCK_N = 32 * TN;
@@ -452,68 +431,103 @@ enum Qwen4ExpRouterGEMV {
               }
             }
             """
-    }
-
-    private static let multiTokenKernel = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_mt",
-        inputNames: ["x", "w"],
-        outputNames: ["y"],
-        source: makeMultiTokenSource(unrollCount: 4),
-        ensureRowContiguous: true)
-
-    private static let multiTokenKernelU2 = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_mt_u2",
-        inputNames: ["x", "w"],
-        outputNames: ["y"],
-        source: makeMultiTokenSource(unrollCount: 2),
-        ensureRowContiguous: true)
-
-    /// `multiTokenKernelU2` reading rows `0 ..< R / 2` from `x` and the others
-    /// from `x2`: the paired round's two windows in one launch, each weight
-    /// row read once for both (unroll 2 keeps g17s at 62 GPR vs 98 GPR).
-    private static let pairKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_mt_pair",
-        inputNames: ["x", "x2", "w"],
-        outputNames: ["y"],
-        source: makeMultiTokenSource(unrollCount: 2, pair: true),
-        ensureRowContiguous: true)
-    nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
-
-    /// The router scores of two four-row windows `[1, 4, 2048]` from one
-    /// launch of `pairKernel`, split by window, or nil. Unchecked here:
-    /// `Qwen4ExpPairExperts` compares it with two `apply` launches and times
-    /// it at load before it serves.
-    static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
-        -> (MLXArray, MLXArray)?
-    {
-        guard isEnabled,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
-            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
-        else { return nil }
-        let weight = linear.weight
-        guard weight.dtype == .bfloat16, weight.shape == [256, 2048],
-            first.dtype == .bfloat16, second.dtype == .bfloat16,
-            first.shape == [1, 4, 2048], second.shape == first.shape
-        else { return nil }
-        let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
-            if let pairLaunch { return pairLaunch }
-            let built = pairKernel.prepare(
-                template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-                grid: (32, 256, 1), threadGroup: (32, 2, 1),
-                outputShapes: [[1, 8, 256]], outputDTypes: [.bfloat16])
-            pairLaunch = built
-            return built
-        }
-        guard let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
-            return nil
-        }
-        return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
-    }
-
-    private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_sg",
-        inputNames: ["x", "w"],
-        outputNames: ["y"],
+}
+private static let multiTokenKernel = MLXFast.metalKernel(
+name: "qwen4_router_gemv_mt",
+inputNames: ["x", "w"],
+outputNames: ["y"],
+source: makeMultiTokenSource(unrollCount: 4),
+ensureRowContiguous: true)
+private static let multiTokenKernelU2 = MLXFast.metalKernel(
+name: "qwen4_router_gemv_mt_u2",
+inputNames: ["x", "w"],
+outputNames: ["y"],
+source: makeMultiTokenSource(unrollCount: 2),
+ensureRowContiguous: true)
+/// `multiTokenKernelU2` reading rows `0 ..< R / 2` from `x` and the others
+/// from `x2`: the paired round's two windows in one launch, each weight
+/// row read once for both (unroll 2 keeps g17s at 62 GPR vs 98 GPR).
+private static let pairKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+name: "qwen4_router_gemv_mt_pair",
+inputNames: ["x", "x2", "w"],
+outputNames: ["y"],
+source: makeMultiTokenSource(unrollCount: 2, pair: true),
+ensureRowContiguous: true)
+nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
+/// The router scores of two four-row windows `[1, 4, 2048]` from one
+/// launch of `pairKernel`, split by window, or nil. Unchecked here:
+/// `Qwen4ExpPairExperts` compares it with two `apply` launches and times
+/// it at load before it serves.
+static func applyPair(_ linear: Linear, _ first: MLXArray, _ second: MLXArray)
+-> (MLXArray, MLXArray)?
+{
+guard isEnabled,
+ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+linear.bias == nil, Device.defaultDevice().deviceType == .gpu
+else { return nil }
+let weight = linear.weight
+guard weight.dtype == .bfloat16, weight.shape == [256, 2048],
+first.dtype == .bfloat16, second.dtype == .bfloat16,
+first.shape == [1, 4, 2048], second.shape == first.shape
+else { return nil }
+let launch = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+if let pairLaunch { return pairLaunch }
+let built = pairKernel.prepare(
+template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+grid: (32, 256, 1), threadGroup: (32, 2, 1),
+outputShapes: [[1, 8, 256]], outputDTypes: [.bfloat16])
+pairLaunch = built
+return built
+}
+guard let y = launch([first, second, weight]).first, y.shape == [1, 8, 256] else {
+return nil
+}
+return (y[0..., 0 ..< 4, 0...], y[0..., 4 ..< 8, 0...])
+}
+private static let wide32Kernel = MLXFast.metalKernel(name: "qwen4_router_w32_exact", inputNames: ["x", "w"], outputNames: ["y"], source: """
+constexpr int K=2048,N=256,BN=128;uint n=threadgroup_position_in_grid.y*2u+simdgroup_index_in_threadgroup,l=thread_index_in_simdgroup;if(n>=256u)return;
+const device T*m=w+size_t(n)*K;for(uint c=0u;c<32u;c+=8u){float r0=0,r1=0,r2=0,r3=0,r4=0,r5=0,r6=0,r7=0;
+#pragma clang loop unroll(disable)
+for(int b=int(l)*4;b<K;b+=BN){vec<T,4>wv=*(const device vec<T,4>*)(m+b);const device T*xb=x+size_t(c)*K+b;
+#pragma clang loop unroll(full)
+for(int t=0;t<8;++t){vec<T,4>xv=*(const device vec<T,4>*)(xb+size_t(t)*K);float a=t==0?r0:t==1?r1:t==2?r2:t==3?r3:t==4?r4:t==5?r5:t==6?r6:r7;
+a+=wv[0]*float(xv[0]);a+=wv[1]*float(xv[1]);a+=wv[2]*float(xv[2]);a+=wv[3]*float(xv[3]);
+if(t==0)r0=a;else if(t==1)r1=a;else if(t==2)r2=a;else if(t==3)r3=a;else if(t==4)r4=a;else if(t==5)r5=a;else if(t==6)r6=a;else r7=a;}}
+#pragma clang loop unroll(full)
+for(int t=0;t<8;++t){float a=t==0?r0:t==1?r1:t==2?r2:t==3?r3:t==4?r4:t==5?r5:t==6?r6:r7;for(ushort s=16;s>=1;s>>=1)a+=simd_shuffle_down(a,s);if(l==0u)y[size_t(c+uint(t))*N+n]=T(a);}}
+""", ensureRowContiguous: true)
+nonisolated(unsafe) private static var wide32Launch: MLXFast.MLXFastKernel.Launch?
+nonisolated(unsafe) private static var wide32OK = false
+static let wide32Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE32_ROUTER")
+static func applyWide32(_ lin: Linear, _ x: MLXArray) -> MLXArray? {
+guard isEnabled, wide32Enabled, multiTokenLock.withLock({ wide32OK }), ObjectIdentifier(type(of: lin)) == ObjectIdentifier(Linear.self), lin.bias == nil, lin.weight.dtype == .bfloat16, lin.weight.shape == [256, 2048], x.dtype == .bfloat16, x.shape == [1, 32, 2048], Device.defaultDevice().deviceType == .gpu else { return nil }
+let fn = multiTokenLock.withLock { () -> MLXFast.MLXFastKernel.Launch in
+if let c = wide32Launch { return c }
+let b = wide32Kernel.prepare(template: [("T", DType.bfloat16)], grid: (32, 256, 1), threadGroup: (32, 2, 1), outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
+wide32Launch = b; return b
+}
+return fn([x, lin.weight]).first
+}
+static func checkWide32(_ layers: [Qwen4ExpDecoderLayer]) -> Bool {
+multiTokenLock.withLock { wide32OK = false }
+guard isEnabled, wide32Enabled, Device.defaultDevice().deviceType == .gpu else { return false }
+var ok = true
+for (i, l) in layers.enumerated() where ok {
+let x = MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(UInt64(0x5752_3200 + i))).asType(.bfloat16)
+var ps = [MLXArray]()
+for p in 0 ..< 8 { guard let r = apply(l.mlp.gate, x[0..., (4*p)..<(4*p+4), 0...]) else { ok = false; break }; ps.append(r.reshaped(4, 256)) }
+guard ok else { break }; let ref = concatenated(ps, axis: 0)
+multiTokenLock.withLock { wide32OK = true }
+guard let got = applyWide32(l.mlp.gate, x) else { ok = false; break }
+let eq = arrayEqual(got.view(dtype: .uint16), ref.view(dtype: .uint16)); eval(eq); ok = eq.item(Bool.self)
+}
+multiTokenLock.withLock { wide32OK = ok }
+FileHandle.standardError.write(Data("[qwen4-wide32-router] \(ok ? "on" : "off")\n".utf8)); return ok
+}
+private static let kernel = MLXFast.metalKernel(
+name: "qwen4_router_gemv_sg",
+inputNames: ["x", "w"],
+outputNames: ["y"],
         source: """
             constexpr int TN = 4;
             constexpr int BLOCK_N = 32 * TN;
@@ -546,5 +560,5 @@ enum Qwen4ExpRouterGEMV {
               y[size_t(row) * N + n] = static_cast<T>(result);
             }
             """,
-        ensureRowContiguous: true)
+ensureRowContiguous: true)
 }
