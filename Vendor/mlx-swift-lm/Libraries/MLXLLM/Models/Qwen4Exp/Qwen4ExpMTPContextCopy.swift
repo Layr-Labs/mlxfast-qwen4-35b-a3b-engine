@@ -686,7 +686,9 @@ final class Qwen4ExpMTPContextCopy {
     /// Look ahead along an uninterrupted source without advancing the index,
     /// realignment anchor, or a pause counter. From the current carry we need
     /// seven further pair inputs and a whole 32-row verification window.
-    func hasWideContinuation(after drafts: [Int], stopTokens: Set<Int>) -> Bool {
+    func hasWideContinuation(
+        after drafts: [Int], stopTokens: Set<Int>, allowResumed: Bool = false
+    ) -> Bool {
         let tail = tokens.count - 1
         guard drafts.count == 3, tail >= Self.enterMatch - 1, !isPaused,
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
@@ -699,6 +701,20 @@ final class Qwen4ExpMTPContextCopy {
             else { continue }
             return stopTokens.isEmpty || !tokens[(end + 1)...(end + 39)].contains {
                 stopTokens.contains(Int($0))
+            }
+        }
+        if allowResumed, Self.resumeEnabled, let r = resume, r.delta >= 39,
+            r.start >= r.delta, tail >= r.delta
+        {
+            let run = tail + 1 - r.start
+            let end = tail - r.delta
+            if run >= max(3, r.confirm),
+                (r.start ... tail).allSatisfy({ tokens[$0] == tokens[$0 - r.delta] }),
+                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
+            {
+                return stopTokens.isEmpty || !tokens[(end + 1)...(end + 39)].contains {
+                    stopTokens.contains(Int($0))
+                }
             }
         }
         return false
