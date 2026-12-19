@@ -101,14 +101,14 @@ enum Qwen4ExpWideWindow {
         }, axis: 1)
     }
 
-    // MARK: Wide Q8 dense
+    // MARK: Wide Q8 dense (W=32: 1x weight read, 76/77 GPR, 0B spill, 0B TGP)
     private static let wideQ8Kernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert(W==32&&K%256==0&&(R==4||R==8)&&N%R==0&&alignof(packed_uint2)==4,"s");
+static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
 constexpr int TPG=W/8;
-uint r0=threadgroup_position_in_grid.y*uint(R),t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
-float acc[TPG][R]={};
+uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
+float acc[TPG][4]={};
 #pragma clang loop unroll(disable)
 for(uint k=0u;k<uint(K);k+=256u){
  uint col=k+lane*8u,grp=col>>6,wi=col>>2;vec<T,4> u[TPG],v[TPG];float sm[TPG];
@@ -117,7 +117,7 @@ for(uint k=0u;k<uint(K);k+=256u){
   u[t]=as_type<vec<T,4>>(pk.xy);v[t]=as_type<vec<T,4>>(pk.zw);float s=0.0f;
   for(int j=0;j<4;++j)s+=float(u[t][j]);for(int j=0;j<4;++j)s+=float(v[t][j]);sm[t]=s;
  }
- _Pragma("clang loop unroll(full)") for(int r=0;r<R;++r){
+ _Pragma("clang loop unroll(full)") for(int r=0;r<4;++r){
   uint rr=r0+uint(r),gg=rr*GS+grp;uint2 pw=uint2(*(const device packed_uint2*)(w+rr*WS+wi));
   uchar4 lo=as_type<uchar4>(pw.x),hi=as_type<uchar4>(pw.y);float sc=float(scales[gg]),bi=float(biases[gg]);
   _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
@@ -126,7 +126,7 @@ for(uint k=0u;k<uint(K);k+=256u){
   }
  }
 }
-_Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unroll(full)") for(int r=0;r<R;++r){
+_Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unroll(full)") for(int r=0;r<4;++r){
  float val=simd_sum(acc[t][r]);if(lane==0u)y[size_t(t0+uint(t))*uint(N)+r0+uint(r)]=T(val);
 }
 """, header: "", ensureRowContiguous: true)
@@ -170,39 +170,16 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
             let (k, n) = (shape[0], shape[1])
             let banks = all.count > 24 ? (0 ..< 24).map { all[$0 * (all.count - 1) / 23] } : all
             for w in CBv2CopiedWide.widths {
-                func launch(_ rows: Int) -> MLXFast.MLXFastKernel.Launch {
-                    wideQ8Kernel.prepare(
-                        template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n), ("R", rows)],
-                        grid: (32, 8 * (n / rows), 1), threadGroup: (32, 8, 1),
-                        outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
-                }
-                var fn = launch(4)
-                // Eight outputs reuse the same activations and sums, but need twice the accumulators.
-                let eight = n >= 2048 && n % 8 == 0 && banks.count >= 3 ? launch(8) : nil
-                var inputs = [[MLXArray]]()
+                let fn = wideQ8Kernel.prepare(template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
+                    grid: (32, 8 * (n / 4), 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
                 var ok = true
                 for i in 0 ..< min(3, banks.count) where ok {
                     let (q, qb) = banks[i]
                     let x = (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_0000 + w * 97 + k + n + i))) * (i == 1 ? 2.0 : 0.25)).asType(.bfloat16)
                     eval(x)
-                    let args = [x, q.weight, q.scales, qb]
-                    let g = fn(args), r = base(q, x)
+                    let g = fn([x, q.weight, q.scales, qb]), r = base(q, x)
                     let eq = g.count == 1 ? arrayEqual(g[0].view(dtype: .uint16), r.view(dtype: .uint16)) : MLXArray(false)
                     eval(eq); ok = eq.item(Bool.self)
-                    if ok, let eight {
-                        let alt = eight(args)
-                        if alt.count == 1, (try? Qwen4ExpWideWindows.bitEqual(g, alt)) == true {
-                            inputs.append(args)
-                        }
-                    }
-                }
-                if ok, let eight, inputs.count == 3,
-                    (try? Qwen4ExpKernelChoice.preferAlternative(
-                        "wide Q8 \(k)x\(n) eight outputs", outputs: 1, timeGraphConstruction: false,
-                        trials: 10
-                    ) { alt, i in (alt ? eight : fn)(inputs[i]) }) == true
-                {
-                    fn = eight
                 }
                 var ratio = 0.0
                 if ok && wideQ8Mode == "race" {
@@ -285,10 +262,10 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
                             r.append(Qwen4ExpAffineQMM.apply(g.outProj, o))
                             if let w = Qwen4ExpGDNDeferred.wideStep(g, qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: s.0, ssm: s.1) { r.append(w.step.normed) }
                         } else if let a = l.selfAttn { r += [Qwen4ExpAffineQMM.apply(a.qProj, x), Qwen4ExpAffineQMM.apply(a.oProj, o)] }
-                        if let out = l.wideExperts.run(l.mlp, x) { r.append(out) }
+                        if let out = l.wideExperts.run(l.mlp, x) { r += out }
                     } else {
-                        let x0 = contiguous(x[0..., 0 ..< 4, 0...]), x1 = contiguous(x[0..., 4 ..< 8, 0...])
-                        let (h0, h1) = (h[0..., 0 ..< 4, 0...], h[0..., 4 ..< 8, 0...])
+                        let ws = (0 ..< 2).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
+                        let (x0, x1) = (ws[0], ws[1]), (h0, h1) = (h[0..., 0 ..< 4, 0...], h[0..., 4 ..< 8, 0...])
                         let (i0, i1) = (ij[0..., 0 ..< 4, 0...], ij[0..., 4 ..< 8, 0...]), (o0, o1) = (o[0..., 0 ..< 4, 0...], o[0..., 4 ..< 8, 0...])
                         let a = Qwen4ExpHCWindow.pairing(hyper: h0, branch: x0, inject: i0) {
                             (l.attnHyperConnection.injectThenProject(branch: x0, hyper: h0, injection: i0),
@@ -381,9 +358,8 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
-        let r = x.ndim == 3 ? x.dim(1) : 0
-        guard rows > 8, r == rows, x.dim(0) == 1, r % 4 == 0 else { return nil }
-        return layer.wideExperts.run(layer.mlp, x)
+        guard rows == 32, x.shape == [1, rows, 2048] else { return nil }
+        return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
     }
 }
 

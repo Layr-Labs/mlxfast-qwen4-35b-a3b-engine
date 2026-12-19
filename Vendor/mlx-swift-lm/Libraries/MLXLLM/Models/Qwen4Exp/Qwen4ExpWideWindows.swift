@@ -132,11 +132,10 @@ extension Qwen4ExpGDNDeferred {
         guard Qwen4ExpWideWindows.widths.contains(rows), checking || wideVerifiedRows.contains(rows),
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps), qkv.shape == [1, rows, ch],
             convState.shape == [1, 3, ch], convState.dtype == .bfloat16, ssm.shape == [1, hv, 128, 128],
-            ssm.dtype == .float32,
-            Qwen4ExpGDNFusedStep.eligible(
-                qkv: qkv, z: z, a: a, b: b, convWeight: gdn.conv1d.weight, aLog: gdn.aLog,
-                dtBias: gdn.dtBias, qScale: qS, normWeight: gdn.norm.weight, keyHeads: hk,
-                valueHeads: hv, wide: true),
+            ssm.dtype == .float32, z.ndim == 4, z.dim(1) == rows, a.ndim == 3, a.dim(1) == rows, b.ndim == 3, b.dim(1) == rows,
+            Qwen4ExpGDNFusedStep.eligible(qkv: qkv[0..., 0 ..< 8], z: z[0..., 0 ..< 8], a: a[0..., 0 ..< 8],
+                b: b[0..., 0 ..< 8], convWeight: gdn.conv1d.weight, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                qScale: qS, normWeight: gdn.norm.weight, keyHeads: hk, valueHeads: hv),
             let launch = wideLaunch(rows: rows, hk: hk, hv: hv, channels: ch, rps: rps)
         else { return nil }
         let o = launch([qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,

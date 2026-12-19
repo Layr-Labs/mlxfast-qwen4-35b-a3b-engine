@@ -25,14 +25,4 @@ public enum CBv2MTPGapReorder {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "off", "false", "no"].contains(raw ?? "")
     }()
-
-    /// A head round commits the previous window's recurrent state right after
-    /// its second draft is submitted, while the host would otherwise spin on
-    /// the first draft's confidence, instead of after that spin.
-    /// `DARKBLOOM_MTP_EARLY_COMMIT_FLUSH=0` keeps the commit at the verify build.
-    public static let earlyCommitFlush: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_EARLY_COMMIT_FLUSH"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "off", "false", "no"].contains(raw ?? "")
-    }()
 }

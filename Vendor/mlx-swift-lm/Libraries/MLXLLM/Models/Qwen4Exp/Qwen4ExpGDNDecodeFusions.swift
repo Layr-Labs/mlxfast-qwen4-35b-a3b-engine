@@ -577,7 +577,7 @@ enum Qwen4ExpGDNFusedStep {
     static func eligible(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
-        normWeight: MLXArray, keyHeads: Int, valueHeads: Int, wide: Bool = false
+        normWeight: MLXArray, keyHeads: Int, valueHeads: Int
     ) -> Bool {
         guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
@@ -585,8 +585,7 @@ enum Qwen4ExpGDNFusedStep {
             GatedDeltaConvolution.isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            qkv.ndim == 3, wide ? qkv.dim(1) == 32 : (1 ... 16).contains(qkv.dim(1)),
-            qkv.dtype == .bfloat16,
+            qkv.ndim == 3, (1 ... 16).contains(qkv.dim(1)), qkv.dtype == .bfloat16,
             convWeight.ndim == 3, convWeight.dim(1) == 4,
             convWeight.dim(2) == 1, convWeight.dim(0) == qkv.dim(2),
             convWeight.dtype == .bfloat16,
