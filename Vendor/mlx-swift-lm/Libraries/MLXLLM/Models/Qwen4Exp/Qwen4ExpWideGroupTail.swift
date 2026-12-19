@@ -48,6 +48,8 @@ enum Qwen4ExpWideGroupTail {
     static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
 
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
+    /// Load-time diagnostics only: put back (or clear) the selection for `rows`.
+    static func set(rows: Int, _ l: Launches?) { lock.withLock { selected[rows] = l } }
 
     static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
@@ -247,9 +249,29 @@ enum Qwen4ExpWideGroupTail {
 
     // MARK: - Kernels
 
+    static let altDotEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ALTDOT")
+
     // `tail_qdot4` (magic decode) and `tail_qdot8` with the weight decode
     // hoisted out: the same decoded values, products and sums, in order.
-    static let groupHeader = """
+    static let groupHeader: String = {
+        let dec4 = altDotEnabled ? """
+        // Exact integer nibbles n, 16n, 256n, 4096n of both 16-bit words of
+        // one uint, in packed halves without multiplies (`0x7400` and `ushort2`).
+        inline void gt_decode4(const thread uint2& packed, thread float* wd) {
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = packed[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+            wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
+            wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
+            wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
+            wd[8 * h + 6] = float(c.y); wd[8 * h + 7] = float(d.y);
+          }
+        }
+        """ : """
         // Exact integer nibbles n, 16n, 256n, 4096n of both 16-bit words of
         // one uint, in packed halves (every value and step is exact), then
         // widened: the floats `qwen4_magic_u(word & mask)` gives, in its order.
@@ -267,6 +289,25 @@ enum Qwen4ExpWideGroupTail {
             wd[8 * h + 6] = float(c.y); wd[8 * h + 7] = float(d.y);
           }
         }
+        """
+        let dec8 = altDotEnabled ? """
+        inline void gt_decode8(const thread uint2& packed, thread float* wd) {
+          const half4 ev = as_type<half4>((packed & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+          const half4 od = as_type<half4>(((packed >> 8u) & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+          wd[0] = float(ev.x); wd[1] = float(od.x); wd[2] = float(ev.y); wd[3] = float(od.y);
+          wd[4] = float(ev.z); wd[5] = float(od.z); wd[6] = float(ev.w); wd[7] = float(od.w);
+        }
+        """ : """
+        inline void gt_decode8(const thread uint2& packed, thread float* wd) {
+          const half4 lo = half4(as_type<uchar4>(packed.x));
+          const half4 hi = half4(as_type<uchar4>(packed.y));
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+        }
+        """
+        return dec4 + """
         inline float gt_qdot4(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
           float accum = 0.0f;
@@ -279,14 +320,7 @@ enum Qwen4ExpWideGroupTail {
           }
           return scale * accum + sum * bias;
         }
-        inline void gt_decode8(const thread uint2& packed, thread float* wd) {
-          const half4 lo = half4(as_type<uchar4>(packed.x));
-          const half4 hi = half4(as_type<uchar4>(packed.y));
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
-        }
+        """ + dec8 + """
         inline float gt_qdot8(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
           float accum = 0.0f;
@@ -297,6 +331,7 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         """
+    }()
 
     // One threadgroup of 256 threads. Counting sort of the slots by expert
     // (the order inside a bucket is free: each slot is computed on its own),
