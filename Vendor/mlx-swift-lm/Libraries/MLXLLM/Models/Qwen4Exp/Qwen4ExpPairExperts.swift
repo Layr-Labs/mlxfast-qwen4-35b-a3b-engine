@@ -979,9 +979,20 @@ extension Qwen4ExpPairExperts {
         guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[8] }),
             let banks = ExpertBanks(block),
-            let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x),
-            let f = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits)
+            let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
+        let f: [MLXArray]
+        if let gf = Qwen4ExpWideGroupFront.served(rows: 32) {
+            var inputs = [x]
+            for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+            let routed = banks.routed.gateUp
+            inputs += [routed.weight, routed.scales, routed.biases, logits]
+            guard let grouped = Qwen4ExpWideGroupFront.run(gf, inputs) else { return nil }
+            f = grouped
+        } else {
+            guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits) else { return nil }
+            f = sf
+        }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
             banks.routed.down.weight,
@@ -1091,9 +1102,38 @@ extension Qwen4ExpPairExperts {
                         wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
                     }
                 }
+                if let sel = wideLock.withLock({ wideSelected[n] }) {
+                    let sf = sel.front, sr = sel.route, ss = sel.sums
+                    Qwen4ExpWideGroupFront.prepare(
+                        model.layers.map(\.mlp), rows: rows,
+                        stock: { a in
+                            if let route = sr {
+                                let r = route([a[13]])
+                                guard r.count == 2 else { return [] }
+                                var inputs = [a[0]] + Array(a[1 ..< 10]) + [a[10], a[11], a[12], r[0]]
+                                if let sums = ss, let s = sums([a[0]]).first { inputs.append(s) }
+                                let f = sf(inputs)
+                                guard f.count == 3 else { return [] }
+                                return [f[0], f[1], f[2], r[0], r[1]]
+                            }
+                            return sf(a)
+                        })
+                    if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
+                        let groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        if !groupedOK {
+                            _ = Qwen4ExpWideGroupFront.drop(rows: rows)
+                            for l in model.layers { l.wideExperts.reset() }
+                            _ = attempt { try wideMatches(layers, windows: n) ? true : nil }
+                        }
+                    }
+                }
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
-            } else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
+            } else {
+                _ = Qwen4ExpWideGroupFront.drop(rows: rows)
+                wideLock.withLock { wideSelected[n] = nil }
+                for l in model.layers { l.wideExperts.reset() }
+            }
             report.append("\(rows) \(ok ? "bit-exact" : "off")")
         }
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))

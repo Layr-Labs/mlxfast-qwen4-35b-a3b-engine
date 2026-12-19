@@ -534,6 +534,48 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    /// The shared-expert and router tiles of the wide front only (the routed
+    /// tiles are served by `Qwen4ExpWideGroupFront`).
+    static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        let baseSrc = oneGroupKernelSpec.source
+        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 32).contains(rows),
+            baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
+        else { return nil }
+        let text = baseSrc
+            .replacingOccurrences(of: "/*EXPERT*/", with: routeSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
+        guard !text.contains("/*") else { return nil }
+        let tall = pairFrontRows == 4
+        let text4 = text
+            .replacingOccurrences(of: "constexpr int QR = 2;", with: "constexpr int QR = 4;")
+            .replacingOccurrences(
+                of: "float v4[4] = {gate[0], gate[1], up[0], up[1]};",
+                with: "float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};")
+            .replacingOccurrences(of: "qwen4_lane_sum<4>(v4, lane)", with: "qwen4_lane_sum<8>(v4, lane)")
+            .replacingOccurrences(
+                of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
+        let tiles = tall ? 128 : 256
+        let kernel = MLXFast.metalKernel(
+            name: tall ? "qwen4_moe_front_wide_shared_r4" : "qwen4_moe_front_wide_shared",
+            inputNames: lanesInputs + ["logits"],
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+            source: tall ? text4 : text,
+            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
+            grid: (32, rows, tiles + 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+    }
+
+    /// Headers and route source the grouped wide front reuses.
+    static func wideLanesHeader() -> String? { lanesHeader }
+    static func wideGroupedHeader() -> String? { lanesHeader + "\n" + pairHeader }
+    static func wideScalarRouteSource() -> String? { pairScalarRoute ? scalarLaneRoute : nil }
+
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
     /// here an eight-group launch writes `ids` and `scores` first (dadon,
@@ -1914,7 +1956,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           const device uint8_t* u8 = (const device uint8_t*)w_u + size_t(out_row) * 2048u + size_t(lane) * 8u;
           const int gi = int(out_row) * 16 + int(lane >> 4);
           float gate[8] = {}; float up[8] = {};
-          #pragma clang loop unroll(disable)
+          #pragma clang loop unroll(full)
           for (int k = 0; k < 2048; k += 256) {
             const int q = gi + (k >> 7);
             const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
@@ -1943,7 +1985,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         if (tile == 128u) {
           if (sg != 0u) { return; }
           float acc[8] = {};
-          #pragma clang loop unroll(disable)
+          #pragma clang loop unroll(full)
           for (int k = 0; k < 2048; k += 128) {
             const uint word = w_l[(k >> 2) + int(lane)];
             const int q = (k >> 6) + int(lane >> 4);
@@ -1977,7 +2019,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             if (rem != 0u) { pack_t |= (ctz(rem) << (i * 4u)); rem &= rem - 1u; cnt += 1u; }
           }
           float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
-          #pragma clang loop unroll(disable)
+          #pragma clang loop unroll(full)
           for (int k = 0; k < 2048; k += 512) {
             const device uint8_t* g8 = (const device uint8_t*)w_r
                 + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);
