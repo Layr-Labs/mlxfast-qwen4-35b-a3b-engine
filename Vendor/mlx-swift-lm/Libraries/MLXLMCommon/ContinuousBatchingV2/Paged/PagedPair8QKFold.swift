@@ -1,0 +1,284 @@
+// The paired 8-row verify launch (`cbv2_paged_verify_sdpa_pair8_pipe`) with the q/k norm and rope
+// of its own rows before the key loop, so the separate 8-row q/k launch before it is not needed.
+// The per-row code is the fast verify launch's `CBV2_QK_PREWORK` prologue (`qwen4_qsa_qk_norm_rope`'s
+// arithmetic): simdgroup s < NQ takes query row s (token q_pair_idx + (s / HPT) * 4, head
+// q_head_base + s % HPT); NQ <= s < NQ + 8 takes the key row of token s - NQ of this kv head. The
+// query and newest-key reads of the pair launch then come from those threadgroup rows. One
+// threadgroup per kv head (q_pair_idx 0, the kv head's first head group) writes that head's eight
+// window keys and values. Checked at load bit for bit against the 8-row q/k launch followed by the
+// pair launch (`preCheckPair8QK`). Kill: `DARKBLOOM_QWEN4_PAIR8_QK_FOLD=0`.
+// Built on the pair launch of GordoAR (38ae5240-196e-4c8b-98c0-cdbfd10df18e) and its pipelined form
+// by kaankolcu (f1c5fd37-0840-4efb-a57f-182a18406f96). The q/k prologue is the fast verify launch's
+// `CBV2_QK_PREWORK` code from 4f28ca25-6960-4c8b-8be4-5bc3811945a0 (patternrecognition9-del), which
+// credits gunjoh001 (27e16b69-2d13-4cf8-bea6-d98fc6b8f6b0) and spariev (21ac208e-decc-4db9-a0f2-a4e867db7445).
+
+extension PagedDirectVectorSDPA {
+    static let pair8QKKernelSource = """
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
+        threadgroup float outputs[4][BN * BD];
+        threadgroup T qrow[NQ][D];
+        threadgroup T krow[8][D];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int q_pair_idx = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        {
+          constexpr int N_READS = 4;
+          constexpr int BLOCKS = D / (32 * N_READS);
+          constexpr int HALF = ROT / 2;
+          static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
+          const int sgp = int(simd_gid);
+          const bool is_q = sgp < NQ;
+          if (is_q || sgp < NQ + 8) {
+            const uint lane = simd_lid;
+            const int l = is_q ? (q_pair_idx + (sgp / HPT) * 4) : sgp - NQ;
+            const int64_t base = is_q
+                ? int64_t(l) * xq_strides[1] + int64_t(q_head_base + (sgp % HPT)) * xq_strides[2]
+                : int64_t(l) * xk_strides[1] + int64_t(kv_head_idx) * xk_strides[2];
+            const int64_t step = is_q ? xq_strides[3] : xk_strides[3];
+            const int offset = int(offsets[0]);
+            const float pos_l = static_cast<float>(int(l) + offset);
+            float costheta[N_READS];
+            float sintheta[N_READS];
+            for (int i2 = 0; i2 < N_READS; ++i2) {
+              const int d = int(lane) * N_READS + i2;
+              float dd = static_cast<float>(d) / static_cast<float>(HALF);
+              float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+              float L_ = 1.0f * pos_l;
+              float theta = L_ * inv_freq;
+              costheta[i2] = metal::fast::cos(theta);
+              sintheta[i2] = metal::fast::sin(theta);
+            }
+            float values[BLOCKS * N_READS];
+            float wvs[BLOCKS * N_READS];
+            for (int blk = 0; blk < BLOCKS; ++blk) {
+              for (int i2 = 0; i2 < N_READS; ++i2) {
+                const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                wvs[blk * N_READS + i2] =
+                    static_cast<float>(is_q ? wq[idx * wq_strides[0]] : wk[idx * wk_strides[0]]);
+              }
+            }
+            float total = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i2 = 0; i2 < N_READS; ++i2) {
+                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                  const float v0 = static_cast<float>(is_q ? xq[base + idx * step] : xk[base + idx * step]);
+                  values[blk * N_READS + i2] = v0;
+                  const float squared = v0 * v0;
+                  total = squared + total;
+                }
+              }
+              total = 0.0f + total;
+            }
+            total = simd_sum(total);
+            T nrm[BLOCKS * N_READS];
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const float mean = total * (1.0f / float(D));
+              const float shifted = mean + eps[0];
+              const float inv = metal::precise::rsqrt(shifted);
+              for (int e = 0; e < BLOCKS * N_READS; ++e) {
+                const float n = values[e] * inv;
+                const float wscale = 1.0f + wvs[e];
+                nrm[e] = static_cast<T>(n * wscale);
+              }
+            }
+            threadgroup T* row = is_q ? qrow[sgp] : krow[sgp - NQ];
+            T partner[N_READS];
+            for (int i2 = 0; i2 < N_READS; ++i2) {
+              partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
+            }
+            for (int blk = 0; blk < BLOCKS; ++blk) {
+              for (int i2 = 0; i2 < N_READS; ++i2) {
+                const int d = blk * 32 * N_READS + int(lane) * N_READS + i2;
+                if (d >= ROT) {
+                  row[d] = nrm[blk * N_READS + i2];
+                } else if (d < HALF) {
+                  float x1 = static_cast<float>(nrm[i2]);
+                  float x2 = static_cast<float>(partner[i2]);
+                  float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
+                  float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
+                  row[d] = static_cast<T>(rx1);
+                  row[d + HALF] = static_cast<T>(rx2);
+                }
+              }
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (q_pair_idx == 0 && q_head_base % GQA == 0) {
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          for (int vidx = int(lin); vidx < 8 * 32; vidx += 1024) {
+            const int vec_d = vidx & 31, wt = vidx >> 5;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(kv_head_idx)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            for (int e = 0; e < 8; ++e) {
+              segment[dst + size_t(e)] = krow[wt][vec_d * 8 + e];
+            }
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(kv_head_idx) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (hg_idx == 0 && lin == 0u) {
+            fence[0] = previous[0] + 1;
+            const int off0 = offsets[0];
+            next_offsets_a[0] = off0 + 4;
+            next_offsets_b[0] = off0 + 8;
+          }
+        }
+        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            qv[qi][j] = q_scale * static_cast<float>(qrow[qi][d0 + j]);
+            o[qi][j] = 0.0f;
+          }
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        uint4 kp_cur = uint4(0), vp_cur = uint4(0);
+        if (i < frontier) {
+          const int lp0 = simd_shuffle(my_page, ushort(0));
+          const size_t src0 = size_t(uint(lp0) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          kp_cur = *((const device uint4*)(kbase + src0));
+          vp_cur = *((const device uint4*)(vbase_p + src0));
+        }
+        for (; i < frontier; i += BN, ++it) {
+          const int i_next = i + BN;
+          const bool has_next = i_next < frontier;
+          uint4 kp_next = uint4(0), vp_next = uint4(0);
+          if (has_next) {
+            const int lp_next = simd_shuffle(my_page, ushort(it + 1));
+            const size_t src_next =
+                size_t(uint(lp_next) * uint(KVH * S * D)) + size_t(uint(i_next & 15) * uint(D));
+            kp_next = *((const device uint4*)(kbase + src_next));
+            vp_next = *((const device uint4*)(vbase_p + src_next));
+          }
+          paged_direct_unpack8<T>(kp_cur, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            sc[qi] = simd_sum(s);
+          }
+          paged_direct_unpack8<T>(vp_cur, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+          kp_cur = kp_next;
+          vp_cur = vp_next;
+        }
+        const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;
+        if (i < limit_b) {
+            const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const int lt = i - frontier;
+            const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(krow[lt][d0 + j]);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            if (qi >= HPT || i < limit_a) {
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              sc[qi] = simd_sum(s);
+            } else { sc[qi] = 0.0f; }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            if (qi >= HPT || i < limit_a)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
+            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = outputs[0][qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
+        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(disable)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float fac = fac_all[qi];
+          const float total_sum = sum_all[qi];
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += 4) {
+            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) {
+              const float total = simd_sum(outputs[b][xr] * fac);
+              acc = jl == (c0 + b) ? total : acc;
+            }
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+          float my_y = 0.0f;
+          if (simd_lid < 8u) {
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
+          }
+        }
+        """
+}

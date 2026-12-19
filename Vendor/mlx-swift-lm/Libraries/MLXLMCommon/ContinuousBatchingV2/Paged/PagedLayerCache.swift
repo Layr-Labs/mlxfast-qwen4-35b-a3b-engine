@@ -3750,13 +3750,25 @@ extension PagedLayerCache {
         PagedDirectVectorSDPA.pair8Active(dtype)
     }
 
+    nonisolated(unsafe) private static var pair8Served = false
+    nonisolated(unsafe) private static var pair8PostReserveNoted = false
+
+    /// A nil after this layer's slots were taken (none expected: the page and segment
+    /// checks run before any reservation). One stderr line, for the leg tags.
+    private static func notePair8PostReserveFallback() {
+        guard !pair8PostReserveNoted else { return }
+        pair8PostReserveNoted = true
+        FileHandle.standardError.write(Data("[qwen4-sdpa-pair8] post-reserve fallback\n".utf8))
+    }
+
     /// Paired 8-row direct paged write + causal gated SDPA for two consecutive
     /// 4-row verify windows (`self` = Window A, returns new ahead `viewB` = Window B).
     /// Reads historical K/V ONCE across all 8 queries and writes both windows' KV
     /// slots in one Metal launch (`PagedDirectVectorSDPA.writeAndAttendGatedPair8`).
     /// Returns `nil` before any state mutation when ineligible.
     public func qwen4AttendDenseGatedPair8(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
         guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
@@ -3782,9 +3794,11 @@ extension PagedLayerCache {
             guard !awA.failed, !awA.isComplete else { return nil }
         }
         let group = pool.group(groupKey)
+        // The pair launch reads and writes one segment: the row's (the plans below
+        // must name exactly one, as in the 4-row window launch), not the group's only.
         guard group.dtype == queries.dtype,
             group.pageSize == PagedDirectVectorSDPA.pageSize,
-            group.segmentLayout != nil, group.segments.count == 1
+            group.segmentLayout != nil, !group.segments.isEmpty
         else { return nil }
         let rowA = pagedRows[0]
         let frontier = rowA.absoluteOffset
@@ -3810,13 +3824,30 @@ extension PagedLayerCache {
             frontier + 8 <= PagedDirectVectorSDPA.maximumKeys,
             hostPositionOffsets[0] == Int32(frontier),
             ownerRow.canReserveAhead(at: frontier + 4, count: 4),
+            // Each window is the 4-row verify launch's shape (4 rows x GQA 8 = 32
+            // query simdgroups); the pair launch is checked at load bit for bit
+            // against those two launches (`preCheckPair8`). Window A ends at
+            // `frontier + 4`, window B at `frontier + 8`.
             PagedCausalVectorVerify.applies(
-                enabled: true, width: 8, queryHeads: 16, kvHeads: 2,
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
+                keysStart: 0, keys: frontier + 4,
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 1 + $0) }),
+            PagedCausalVectorVerify.applies(
+                enabled: true, width: 4, queryHeads: 16, kvHeads: 2,
                 keysStart: 0, keys: frontier + 8,
-                columnLengths: (0 ..< 8).map { (start: 0, length: frontier + 1 + $0) })
+                columnLengths: (0 ..< 4).map { (start: 0, length: frontier + 5 + $0) })
         else { return nil }
+        // Every page the pair launch reads or writes, [0, frontier + 8), is in the owner's
+        // table before any slot is taken: `reserveAhead` moves no cursor (the windows reuse
+        // these pages, a rollback frees them). One plan over them must name one segment, so
+        // the plan checks after the reservations below cannot fail on the segment.
+        let pagesReady =
+            aheadWindow == nil
+            ? rowA.reserveAhead(count: 8) != nil
+            : ownerRow.reserveAhead(at: frontier, count: 8) != nil
         let probePlan = rowA.cachedSelectedGatherPlan()
-        guard probePlan.segmentIDs.count == 1,
+        guard pagesReady, ownerRow.cachedSelectedGatherPlan().segmentIDs.count == 1,
+            probePlan.segmentIDs.count == 1,
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
@@ -3833,7 +3864,14 @@ extension PagedLayerCache {
             if let savedChain { group.writeFence = savedChain }
         }
 
-        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        // With `prework` the pair launch can norm and rope q/k itself; the submission then
+        // holds their projections, not the separate launch.
+        CBv2LayerSubmission.layerBoundary(
+            layer: layerIndex,
+            prework.flatMap {
+                PagedDirectVectorSDPA.pair8QKActive(queries.dtype)
+                    ? [$0.rawQueries, $0.rawKeys, values] : nil
+            } ?? [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
@@ -3856,6 +3894,7 @@ extension PagedLayerCache {
             let writeSlotsB = aheadB.reserveNativeWriteSlots(count: 4),
             !pool.writeValidation.isFaulted, aheadB.absoluteOffset == frontier + 8
         else {
+            Self.notePair8PostReserveFallback()
             aheadWindow?.failed = true
             return nil
         }
@@ -3868,13 +3907,18 @@ extension PagedLayerCache {
                 group: group, segment: segment, plan: plan,
                 pages: aheadB.table, offsets: cachedPositionOffsets,
                 writeSlotsA: writeSlotsA, writeSlotsB: writeSlotsB,
-                frontier: frontier, scale: scale)
+                frontier: frontier, scale: scale, prework: prework)
         else {
+            Self.notePair8PostReserveFallback()
             aheadWindow?.failed = true
             return nil
         }
         PagedCausalVectorVerify.record()
         PagedCausalVectorVerify.record()
+        if !Self.pair8Served {
+            Self.pair8Served = true
+            FileHandle.standardError.write(Data("[qwen4-sdpa-pair8] served (first use)\n".utf8))
+        }
         let fence = group.writeFence
         lastDirectWrite = (rowA.serial, frontier + 4, rowA.mutationGeneration, fence)
         if let awA = aheadWindow {

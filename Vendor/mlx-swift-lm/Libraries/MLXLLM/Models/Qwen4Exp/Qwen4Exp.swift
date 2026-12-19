@@ -2343,7 +2343,11 @@ final class Qwen4ExpAttention: Module {
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
             cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
+                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale,
+                prework: Qwen4QKPrework(
+                    rawQueries: qRaw, rawKeys: kRaw, queryNorm: qNorm.weight,
+                    keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
+                    rotaryDim: ropeDims))
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -2788,6 +2792,7 @@ final class Qwen4ExpDecoderLayer: Module {
     let tiesPrefillStates: Bool
     /// The sparse block over two verify windows (`Qwen4ExpPairExperts`).
     let pairedExperts = Qwen4ExpPairedBlock()
+    let promptPanels = Qwen4ExpPrefillMoEAhead.Panels()
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen35GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -3423,7 +3428,7 @@ final class Qwen4ExpDecoderLayer: Module {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
             if let fast = Qwen4ExpSparseMoePrefill.apply(
-                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow, panels: promptPanels)
             {
                 return fast
             }
@@ -5726,6 +5731,25 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
+        let pairQKStart = DispatchTime.now().uptimeNanoseconds
+        let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
+            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
+            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
+            rotaryDim: attention.ropeDims
+        ) { rawQueries, rawKeys, offsets in
+            Qwen4ExpQSAQKKernel.apply(
+                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
+                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
+                rotaryDim: attention.ropeDims, base: attention.ropeBase)
+        }
+        if let pairQK {
+            let pairQKMs = Double(DispatchTime.now().uptimeNanoseconds - pairQKStart) / 1e6
+            let line =
+                "[qwen4-sdpa-pair8-qk] load-time self-check: "
+                + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
+                + ", \(String(format: "%.0f", pairQKMs)) ms\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
     }
 
     func prepareRouterGEMVSelfChecks() {
@@ -7784,7 +7808,7 @@ extension Qwen4ExpTextModel {
                         }
                         let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
                         let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
-                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                            Qwen4ExpSparseMoePrefill.apply(block, x, panels: model.layers.first?.promptPanels)
                         }
                         guard let y = result else { continue }
                         try checkedEval(y)
@@ -7795,7 +7819,7 @@ extension Qwen4ExpTextModel {
         }
         var ok = run(fast: false)
         // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block, layers: model.layers), !run(fast: true) {
             Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
             ok = run(fast: false)
         }
