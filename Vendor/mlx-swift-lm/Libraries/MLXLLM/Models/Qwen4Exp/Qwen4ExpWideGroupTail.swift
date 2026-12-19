@@ -17,238 +17,225 @@
 // every cast point are the stock ones, so the output is bit-identical; it is
 // bit-checked against the stock wide tail at load and falls back on any
 // difference. Kill switch: `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL=0`.
-
 import Foundation
 import MLX
 import MLXLMCommon
-
 enum Qwen4ExpWideGroupTail {
-    typealias Launch = MLXFast.MLXFastKernel.Launch
-
-    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
-
-    /// The three launches over `rows` rows. `form`: 0 dense routed scales and
-    /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
-    struct Launches {
-        let route: Launch
-        let proj: Launch
-        let reduce: Launch
-        let form: Int
-        let rows: Int
-    }
-
-    /// Row groups raced at load: rows per step `r`, SIMD groups per
-    /// threadgroup `s`, steps per SIMD group `nr`.
-    static let shapes: [(r: Int, s: Int, nr: Int)] = [(2, 2, 16), (4, 1, 8)]
-
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var selected = [Int: Launches]()
-
-    /// The grouped launches serving `rows` rows, if selected at load.
-    static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
-
-    static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
-
-    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
-            r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
-            let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
-        else { return nil }
-        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
-        let routed: [String]
-        switch form {
-        case 0: routed = ["s_r", "b_r"]
-        case 1: routed = ["sb_r"]
-        default: routed = ["pk_r", "mt_r"]
-        }
-        let suffix = ["", "_sb", "_sb20i"][form]
-        let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_route", inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: routeSource,
-            header: "using namespace metal;\n", ensureRowContiguous: true)
-        let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_proj" + suffix,
-            inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
-                + ["scores", "jobs", "slots", "job_count"],
-            outputNames: ["yp", "ys"], source: projSource, header: header,
-            ensureRowContiguous: true)
-        let reduce = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
-            outputNames: ["y"], source: reduceSource,
-            header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
-        let tiles = 2048 / (r * s * nr), sharedJobs = rows / 4
-        return Launches(
-            route: route.prepare(
-                template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
-            proj: proj.prepare(
-                template: [
-                    ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
-                ],
-                grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
-                outputShapes: [[8 * rows, 2048], [rows, 2048]],
-                outputDTypes: [.bfloat16, .bfloat16]),
-            reduce: reduce.prepare(
-                template: [("T", DType.bfloat16), ("N", 2048)],
-                grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
-            form: form, rows: rows)
-    }
-
-    /// The stock wide tail's inputs, in its order:
-    /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
-    static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
-        let routedCount = l.form == 1 ? 1 : 2
-        guard a.count == 9 + routedCount else { return nil }
-        let r = l.route([a[5]])
-        guard r.count == 3 else { return nil }
-        let p = l.proj(
-            [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
-                + [a[7 + routedCount], r[0], r[1], r[2]])
-        guard p.count == 2 else { return nil }
-        return l.reduce([p[0], p[1], a[8 + routedCount]]).first
-    }
-
-    // MARK: - Load-time selection
-
-    /// Bit-check each shape against the stock wide tail `stock` on three
-    /// layers' real down banks (every output, edge routes included), then race
-    /// the first exact shape against it on cold banks. Selects at most one.
-    static func prepare(_ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch) {
-        _ = drop(rows: rows)
-        guard enabled, blocks.count >= 3 else { return }
-        let picks = [blocks[0], blocks[blocks.count / 2], blocks[blocks.count - 1]]
-        let banks = picks.compactMap { bankInputs($0, form: form) }
-        guard banks.count == 3 else {
-            report(rows, "off: banks unavailable"); return
-        }
-        var notes = [String]()
-        for shape in shapes {
-            let label = "r\(shape.r)s\(shape.s)n\(shape.nr)"
-            guard let l = launches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
-                notes.append("\(label) unavailable"); continue
-            }
-            let exact = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
-            guard exact else { notes.append("\(label) MISMATCH"); continue }
-            let cases = (0 ..< 3).map { i in tailInputs(banks[i], rows: rows, route: .copy, seed: 0x4754_0000 + i) }
-            let wins = (try? withError { _ in
-                try Qwen4ExpKernelChoice.preferAlternative(
-                    "wide grouped vs stock tail \(rows)", outputs: 1, timeGraphConstruction: false,
-                    trials: 10, cutoff: 0.97
-                ) { alt, i in
-                    let y = alt ? run(l, cases[i]) : stock(cases[i]).first
-                    return y.map { [$0] } ?? []
-                }
-            }) ?? false
-            notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
-            if wins { lock.withLock { selected[rows] = l }; break }
-        }
-        report(rows, notes.joined(separator: ", "))
-    }
-
-    private static func report(_ rows: Int, _ text: String) {
-        FileHandle.standardError.write(Data("[qwen4-wide-grouped-tail] \(rows) rows: \(text)\n".utf8))
-    }
-
-    /// The stock tail's weight inputs `w_s, s_s, b_s, w_r, <routed scale form>`.
-    private static func bankInputs(_ block: Qwen35SparseMoeBlock, form: Int) -> [MLXArray]? {
-        guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.downProj, rows: 4),
-            let routed = block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([4, 8], dtype: .uint32))?.down,
-            shared.weight.shape == [2048, 128], routed.weight.shape == [256, 2048, 64]
-        else { return nil }
-        let head = [shared.weight, shared.scales, shared.biases, routed.weight]
-        switch form {
-        case 0: return head + [routed.scales, routed.biases]
-        case 1: return Qwen4ExpExpertTail.downSB(for: routed).map { head + [$0] }
-        default:
-            return Qwen4ExpSB20Interleaved.bank(
-                forWeight: routed.weight, scales: routed.scales, biases: routed.biases
-            ).map { head + [$0.pkts, $0.meta] }
-        }
-    }
-
-    enum Route { case copy, random, same, singles, mixed }
-
-    /// Expert ids per row: `copy` keeps about five of the previous row's eight,
-    /// `same` gives every row one set (packets of four), `singles` gives every
-    /// slot its own expert, `mixed` gives expert loads 1...4 and more.
-    private static func routeIDs(_ route: Route, rows: Int, seed: Int) -> [UInt32] {
-        var state = UInt64(truncatingIfNeeded: seed) &* 0x9E37_79B9_7F4A_7C15 | 1
-        func next(_ n: Int) -> Int {
-            state ^= state << 13; state ^= state >> 7; state ^= state << 17
-            return Int(state % UInt64(n))
-        }
-        func sample(_ pool: [Int], _ k: Int) -> [Int] {
-            var p = pool
-            for i in 0 ..< k { p.swapAt(i, i + next(p.count - i)) }
-            return Array(p[0 ..< k])
-        }
-        var out = [Int]()
-        switch route {
-        case .random:
-            for _ in 0 ..< rows { out += sample(Array(0 ..< 256), 8) }
-        case .same:
-            let set = sample(Array(0 ..< 256), 8)
-            for _ in 0 ..< rows { out += sample(set, 8) }
-        case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
-        case .mixed:
-            let pool = sample(Array(0 ..< 256), 24)
-            for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
-        case .copy:
-            var cur = sample(Array(0 ..< 256), 8)
-            for _ in 0 ..< rows {
-                out += cur
-                let keep = sample(cur, 5)
-                cur = keep + sample((0 ..< 256).filter { !keep.contains($0) }, 3)
-            }
-        }
-        return out.map { UInt32($0) }
-    }
-
-    /// Stock-order tail inputs over one layer's banks.
-    private static func tailInputs(
-        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
-    ) -> [MLXArray] {
-        let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 6)
-        let xs = (MLXRandom.normal([1, rows, 512], key: k[0]) * scale).asType(.bfloat16)
-        var xr = (MLXRandom.normal([rows * 8, 512], key: k[1]) * scale).asType(.bfloat16)
-        if seed % 2 == 0 {
-            // Exact zeros of both signs.
-            let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows * 8, 512], key: k[2])
-            xr = which(u .< Float(0.25), MLXArray(Float(-0.0)).asType(.bfloat16), xr)
-        }
-        let ids = MLXArray(routeIDs(route, rows: rows, seed: seed)).reshaped(rows, 8)
-        var scores = (MLXRandom.uniform(low: Float(0), high: Float(0.3), [rows, 8], key: k[3])).asType(.bfloat16)
-        if seed % 3 == 0 {
-            let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows, 8], key: k[5])
-            scores = which(u .< Float(0.2), MLXArray(Float(0)).asType(.bfloat16), scores)
-        }
-        let gate = (MLXRandom.normal([1, rows, 1], key: k[4]) * 2).asType(.bfloat16)
-        return [xs] + Array(banks[0 ..< 3]) + [xr, ids] + Array(banks[3...]) + [scores, gate]
-    }
-
-    private static func matches(
-        _ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
-    ) throws -> Bool {
-        let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
-        for (i, b) in banks.enumerated() {
-            for (j, route) in routes.enumerated() {
-                for (m, scale) in [Float(1), 4, 0.05].enumerated() {
-                    let a = tailInputs(b, rows: rows, route: route, seed: 0x4754_4300 + 64 * i + 8 * j + m, scale: scale)
-                    guard let want = stock(a).first, let got = run(l, a),
-                        try Qwen4ExpExpertFront.matches([want], [got])
-                    else { return false }
-                }
-            }
-        }
-        return true
-    }
-
-    // MARK: - Kernels
-
-    // `tail_qdot4` (magic decode) and `tail_qdot8` with the weight decode
-    // hoisted out: the same decoded values, products and sums, in order.
+typealias Launch = MLXFast.MLXFastKernel.Launch
+static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
+/// The three launches over `rows` rows. `form`: 0 dense routed scales and
+/// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
+struct Launches {
+let route: Launch
+let proj: Launch
+let reduce: Launch
+let form: Int
+let rows: Int
+}
+/// Row groups raced at load: rows per step `r`, SIMD groups per
+/// threadgroup `s`, steps per SIMD group `nr`.
+static let shapes: [(r: Int, s: Int, nr: Int)] = [(2, 2, 16), (4, 1, 8)]
+private static let lock = NSLock()
+nonisolated(unsafe) private static var selected = [Int: Launches]()
+/// The grouped launches serving `rows` rows, if selected at load.
+static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
+static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
+static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
+guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
+r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
+let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
+else { return nil }
+let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+let routed: [String]
+switch form {
+case 0: routed = ["s_r", "b_r"]
+case 1: routed = ["sb_r"]
+default: routed = ["pk_r", "mt_r"]
+}
+let suffix = ["", "_sb", "_sb20i"][form]
+let route = MLXFast.metalKernel(
+name: "qwen4_wide_group_tail_route", inputNames: ["idx"],
+outputNames: ["jobs", "slots", "job_count"], source: routeSource,
+header: "using namespace metal;\n", ensureRowContiguous: true)
+let proj = MLXFast.metalKernel(
+name: "qwen4_wide_group_tail_proj" + suffix,
+inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
++ ["scores", "jobs", "slots", "job_count"],
+outputNames: ["yp", "ys"], source: projSource, header: header,
+ensureRowContiguous: true)
+let reduce = MLXFast.metalKernel(
+name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
+outputNames: ["y"], source: reduceSource,
+header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
+let tiles = 2048 / (r * s * nr), sharedJobs = rows / 4
+return Launches(
+route: route.prepare(
+template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+proj: proj.prepare(
+template: [
+("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
+],
+grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
+outputShapes: [[8 * rows, 2048], [rows, 2048]],
+outputDTypes: [.bfloat16, .bfloat16]),
+reduce: reduce.prepare(
+template: [("T", DType.bfloat16), ("N", 2048)],
+grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
+form: form, rows: rows)
+}
+/// The stock wide tail's inputs, in its order:
+/// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
+static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+let routedCount = l.form == 1 ? 1 : 2
+guard a.count == 9 + routedCount else { return nil }
+let r = l.route([a[5]])
+guard r.count == 3 else { return nil }
+return runPreRouted(l, a, routed: r)
+}
+/// Reuses pre-bucketed `[jobs, slots, job_count]` emitted by
+/// `Qwen4ExpWideGroupFront.route`, skipping the second route launch.
+static func runPreRouted(_ l: Launches, _ a: [MLXArray], routed r: [MLXArray]) -> MLXArray? {
+let routedCount = l.form == 1 ? 1 : 2
+guard a.count == 9 + routedCount, r.count == 3 else { return nil }
+let p = l.proj(
+[a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
++ [a[7 + routedCount], r[0], r[1], r[2]])
+guard p.count == 2 else { return nil }
+return l.reduce([p[0], p[1], a[8 + routedCount]]).first
+}
+// MARK: - Load-time selection
+/// Bit-check each shape against the stock wide tail `stock` on three
+/// layers' real down banks (every output, edge routes included), then race
+/// the first exact shape against it on cold banks. Selects at most one.
+static func prepare(_ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch) {
+_ = drop(rows: rows)
+guard enabled, blocks.count >= 3 else { return }
+let picks = [blocks[0], blocks[blocks.count / 2], blocks[blocks.count - 1]]
+let banks = picks.compactMap { bankInputs($0, form: form) }
+guard banks.count == 3 else {
+report(rows, "off: banks unavailable"); return
+}
+var notes = [String]()
+for shape in shapes {
+let label = "r\(shape.r)s\(shape.s)n\(shape.nr)"
+guard let l = launches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
+notes.append("\(label) unavailable"); continue
+}
+let exact = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
+guard exact else { notes.append("\(label) MISMATCH"); continue }
+let cases = (0 ..< 3).map { i in tailInputs(banks[i], rows: rows, route: .copy, seed: 0x4754_0000 + i) }
+let wins = (try? withError { _ in
+try Qwen4ExpKernelChoice.preferAlternative(
+"wide grouped vs stock tail \(rows)", outputs: 1, timeGraphConstruction: false,
+trials: 10, cutoff: 0.97
+) { alt, i in
+let y = alt ? run(l, cases[i]) : stock(cases[i]).first
+return y.map { [$0] } ?? []
+}
+}) ?? false
+notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
+if wins { lock.withLock { selected[rows] = l }; break }
+}
+report(rows, notes.joined(separator: ", "))
+}
+private static func report(_ rows: Int, _ text: String) {
+FileHandle.standardError.write(Data("[qwen4-wide-grouped-tail] \(rows) rows: \(text)\n".utf8))
+}
+/// The stock tail's weight inputs `w_s, s_s, b_s, w_r, <routed scale form>`.
+private static func bankInputs(_ block: Qwen35SparseMoeBlock, form: Int) -> [MLXArray]? {
+guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.downProj, rows: 4),
+let routed = block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([4, 8], dtype: .uint32))?.down,
+shared.weight.shape == [2048, 128], routed.weight.shape == [256, 2048, 64]
+else { return nil }
+let head = [shared.weight, shared.scales, shared.biases, routed.weight]
+switch form {
+case 0: return head + [routed.scales, routed.biases]
+case 1: return Qwen4ExpExpertTail.downSB(for: routed).map { head + [$0] }
+default:
+return Qwen4ExpSB20Interleaved.bank(
+forWeight: routed.weight, scales: routed.scales, biases: routed.biases
+).map { head + [$0.pkts, $0.meta] }
+}
+}
+enum Route { case copy, random, same, singles, mixed }
+/// Expert ids per row: `copy` keeps about five of the previous row's eight,
+/// `same` gives every row one set (packets of four), `singles` gives every
+/// slot its own expert, `mixed` gives expert loads 1...4 and more.
+private static func routeIDs(_ route: Route, rows: Int, seed: Int) -> [UInt32] {
+var state = UInt64(truncatingIfNeeded: seed) &* 0x9E37_79B9_7F4A_7C15 | 1
+func next(_ n: Int) -> Int {
+state ^= state << 13; state ^= state >> 7; state ^= state << 17
+return Int(state % UInt64(n))
+}
+func sample(_ pool: [Int], _ k: Int) -> [Int] {
+var p = pool
+for i in 0 ..< k { p.swapAt(i, i + next(p.count - i)) }
+return Array(p[0 ..< k])
+}
+var out = [Int]()
+switch route {
+case .random:
+for _ in 0 ..< rows { out += sample(Array(0 ..< 256), 8) }
+case .same:
+let set = sample(Array(0 ..< 256), 8)
+for _ in 0 ..< rows { out += sample(set, 8) }
+case .singles:
+out = sample(Array(0 ..< 256), 8 * rows)
+case .mixed:
+let pool = sample(Array(0 ..< 256), 24)
+for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
+case .copy:
+var cur = sample(Array(0 ..< 256), 8)
+for _ in 0 ..< rows {
+out += cur
+let keep = sample(cur, 5)
+cur = keep + sample((0 ..< 256).filter { !keep.contains($0) }, 3)
+}
+}
+return out.map { UInt32($0) }
+}
+/// Stock-order tail inputs over one layer's banks.
+private static func tailInputs(
+_ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
+) -> [MLXArray] {
+let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 6)
+let xs = (MLXRandom.normal([1, rows, 512], key: k[0]) * scale).asType(.bfloat16)
+var xr = (MLXRandom.normal([rows * 8, 512], key: k[1]) * scale).asType(.bfloat16)
+if seed % 2 == 0 {
+// Exact zeros of both signs.
+let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows * 8, 512], key: k[2])
+xr = which(u .< Float(0.25), MLXArray(Float(-0.0)).asType(.bfloat16), xr)
+}
+let ids = MLXArray(routeIDs(route, rows: rows, seed: seed)).reshaped(rows, 8)
+var scores = (MLXRandom.uniform(low: Float(0), high: Float(0.3), [rows, 8], key: k[3])).asType(.bfloat16)
+if seed % 3 == 0 {
+let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows, 8], key: k[5])
+scores = which(u .< Float(0.2), MLXArray(Float(0)).asType(.bfloat16), scores)
+}
+let gate = (MLXRandom.normal([1, rows, 1], key: k[4]) * 2).asType(.bfloat16)
+return [xs] + Array(banks[0 ..< 3]) + [xr, ids] + Array(banks[3...]) + [scores, gate]
+}
+private static func matches(
+_ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
+) throws -> Bool {
+let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
+for (i, b) in banks.enumerated() {
+for (j, route) in routes.enumerated() {
+for (m, scale) in [Float(1), 4, 0.05].enumerated() {
+let a = tailInputs(b, rows: rows, route: route, seed: 0x4754_4300 + 64 * i + 8 * j + m, scale: scale)
+guard let want = stock(a).first, let got = run(l, a),
+try Qwen4ExpExpertFront.matches([want], [got])
+else { return false }
+}
+}
+}
+return true
+}
+// MARK: - Kernels
+// `tail_qdot4` (magic decode) and `tail_qdot8` with the weight decode
+// hoisted out: the same decoded values, products and sums, in order.
     static let groupHeader = """
         // Exact integer nibbles n, 16n, 256n, 4096n of both 16-bit words of
         // one uint, in packed halves (every value and step is exact), then
@@ -297,10 +284,9 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         """
-
-    // One threadgroup of 256 threads. Counting sort of the slots by expert
-    // (the order inside a bucket is free: each slot is computed on its own),
-    // then packets of at most four slots, written in expert order.
+// One threadgroup of 256 threads. Counting sort of the slots by expert
+// (the order inside a bucket is free: each slot is computed on its own),
+// then packets of at most four slots, written in expert order.
     static let routeSource = """
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint tid = sg * 32u + lane;
@@ -342,10 +328,9 @@ enum Qwen4ExpWideGroupTail {
           ++dst;
         }
         """
-
-    // z < SHJ * TILES: shared packets of four tokens; then routed packets,
-    // job-major. Each SIMD group keeps its packet's activations in registers
-    // and walks `NR` steps of `R` rows; each weight word is decoded once.
+// z < SHJ * TILES: shared packets of four tokens; then routed packets,
+// job-major. Each SIMD group keeps its packet's activations in registers
+// and walks `NR` steps of `R` rows; each weight word is decoded once.
     static let projSource = """
         constexpr uint TILES = uint(N) / uint(S * R * NR);
         constexpr uint SHJ = uint(W) / 4u;
@@ -446,9 +431,8 @@ enum Qwen4ExpWideGroupTail {
           }
         }
         """
-
-    // The stock combine: eight BF16 additions in rank order, then the gated
-    // shared value.
+// The stock combine: eight BF16 additions in rank order, then the gated
+// shared value.
     static let reduceSource = """
         const uint i = thread_position_in_grid.x;
         const uint t = i / (uint(N) / 4u), c0 = (i % (uint(N) / 4u)) * 4u;

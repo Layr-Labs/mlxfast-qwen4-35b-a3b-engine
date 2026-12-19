@@ -21,221 +21,206 @@
 // Both outputs are compared bit for bit with MLX and `scaledSilu` at load
 // on the checkpoint's banks; a difference keeps the original launches.
 // Kill: DARKBLOOM_QWEN4_HC_DOWN_INJECT=0.
-
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-
 enum Qwen4ExpHCPrefillDown {
-    static let enabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_INJECT"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
-
-    /// The stock joint launch stages one weight tile instead of two (9 KiB
-    /// TGP; same loads and multiply order). Opt in: DARKBLOOM_QWEN4_HC_DOWN_SINGLE=1.
-    static let singleBuffer: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_SINGLE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw == "1"
-    }()
-
-    private enum Mode16K { case off, race, force16k, forcePref, force8k }
-
-    private static let mode16K: Mode16K = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_16K"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "forcepref" { return .forcePref }
-        if raw == "force8k" { return .force8k }
-        if raw == "force" || raw == "force16k" { return .force16k }
-        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
-        return .race
-    }()
-
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var verified = false
-    nonisolated(unsafe) private static var jointMode = 0
-    nonisolated(unsafe) private static var useVecSilu = false
-
-    private typealias Bank = (weight: MLXArray, scales: MLXArray, biases: MLXArray)
-
-    private static func bank(_ linear: Linear, outputs: Int) -> Bank? {
-        guard let q = linear as? QuantizedLinear,
-            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.bias == nil, q.mode == .affine, q.groupSize == 64, q.bits == 8,
-            q.globalScale == nil, let biases = q.biases, q.weight.dtype == .uint32,
-            q.scales.dtype == .bfloat16, biases.dtype == .bfloat16,
-            q.weight.shape == [outputs, 2048], q.scales.shape == [outputs, 128],
-            biases.shape == q.scales.shape
-        else { return nil }
-        return (q.weight, q.scales, biases)
-    }
-
-    /// `qmm_nax_k_partitions` (`quantized.cpp`) for `rows` x 256 x 8,192, g64.
-    static func partitions(rows: Int) -> Int {
-        let tiles = (256 / 64) * ((rows + 63) / 64)
-        let align = 64
-        var split = 1
-        while split < 4, tiles * split * 2 <= 256, 8192 % (split * 2 * align) == 0,
-            8192 / (split * 2) >= 256
-        {
-            split *= 2
-        }
-        return split
-    }
-
-    /// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
-    /// rows `[1, T, 4]`, or nil when the launch does not serve this window.
-    static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
-        guard enabled else { return nil }
-        let state = lock.withLock { (verified, jointMode, useVecSilu) }
-        guard state.0 else { return nil }
-        return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
-    }
-
-    private static func runJoint(
-        _ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int
-    ) -> [MLXArray] {
-        let tiles = (256 / 64) * ((rows + 63) / 64) * 4, groups = (rows + 7) / 8
-        let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
-        let baseTpl: [(String, any KernelTemplateArg)] = [
-            ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
-        ]
-        let tpl = mode == 0 ? baseTpl + [("SB", singleBuffer)] : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
-        return (mode == 0 ? joint : jointBCF)(
-            inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
-    }
-
-    private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
-        (vecSilu ? sumSiluVec4 : sumSilu)(
-            [part], template: [("T", DType.bfloat16)],
-            grid: (rows * (vecSilu ? 64 : 256), 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
-    }
-
-    private static func launch(
-        _ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
-    ) -> (MLXArray, MLXArray)? {
-        guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
-            normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
-            Qwen4ExpHCPrefillNax.available,
-            CBv2Qwen4HCInjectDirect.partitions(rows: normed.dim(1), inputs: 8192) == 32,
-            partitions(rows: normed.dim(1)) == 4,
-            let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
-        else { return nil }
-        // MLX's floor for its own affine tile would take the down bank instead.
-        if Qwen4ExpAffineQMM.isEnabled(),
-            Qwen4ExpAffineQMM.matchesGeometry(
-                tokens: normed.dim(1), inputDim: 8192, outputDim: 256, bits: 8, groupSize: 64)
-        {
-            return nil
-        }
-        let rows = normed.dim(1)
-        let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
-        guard first.count == 2 else { return nil }
-        let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
-        guard let act = second.first else { return nil }
-        return (act.reshaped([1, rows, 256]), first[1].reshaped([1, rows, 4]))
-    }
-
-    /// Load-time comparison vs MLX + cold multi-layer races (`> 200 MB >> SLC`, cutoff `0.985`).
-    static func preCheck(_ mixer: Qwen4ExpGatedResidual?) {
-        guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
-        let down = mixer.inputMixWeightDown
-        var pickMode = 0, pickVecSilu = false, raceInfo = ""
-        let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k"]
-        let ok = (try? withError { fault -> Bool in
-            var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
-            for (seed, rows) in [481, 496, 512, 512].enumerated() {
-                let x = (MLXRandom.normal([1, rows, 8192], key: MLXRandom.key(UInt64(8700 + seed)))
-                    * Float(1 + 7 * (seed % 2))).asType(.bfloat16)
-                guard let got = launch(x, down: down, inject: inject) else { return false }
-                let wa = Qwen4ExpHCPrefillNax.scaledSilu(Qwen4ExpAffineQMM.apply(down, x), hcCount: 4)
-                let wr = Qwen4ExpAffineQMM.apply(inject, x)
-                try fault.check(); try checkedEval(got.0, got.1, wa, wr)
-                guard Qwen4ExpPrefillMoE.sameBits(got.0, wa), Qwen4ExpPrefillMoE.sameBits(got.1, wr)
-                else { return false }
-                xs.append(x); wantActs.append(wa); wantRaws.append(wr)
-            }
-            if mode16K != .off, let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4) {
-                var mOK: [Bool] = [true, true, true, true], siluOK = true
-                for m in 1 ... 3 {
-                    for idx in 0 ..< xs.count {
-                        guard let g = launch(xs[idx], down: down, inject: inject, mode: m) else { mOK[m] = false; break }
-                        try fault.check(); try checkedEval(g.0, g.1)
-                        if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) || !Qwen4ExpPrefillMoE.sameBits(g.1, wantRaws[idx]) {
-                            mOK[m] = false; break
-                        }
-                    }
-                }
-                for idx in 0 ..< xs.count {
-                    guard let g = launch(xs[idx], down: down, inject: inject, vecSilu: true) else { siluOK = false; break }
-                    try fault.check(); try checkedEval(g.0)
-                    if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) { siluOK = false; break }
-                }
-                switch mode16K {
-                case .force16k: pickMode = mOK[1] ? 1 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k"
-                case .forcePref: pickMode = mOK[2] ? 2 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k_pref"
-                case .force8k: pickMode = mOK[3] ? 3 : 0; pickVecSilu = siluOK; raceInfo = "forced=8k"
-                case .off: break
-                case .race:
-                    var notes: [String] = []
-                    if mOK[1] || mOK[2] || mOK[3] {
-                        let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
-                        try checkedEval(zU, zB)
-                        var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
-                        for idx in 0 ..< n {
-                            let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
-                                * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
-                            try checkedEval(xC); cX.append(xC)
-                            cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
-                            cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
-                        }
-                        for m in 1 ... 3 where mOK[m] {
-                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
-                                var outs: [MLXArray] = []
-                                for idx in 0 ..< n {
-                                    outs.append(contentsOf: runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: alt ? m : pickMode))
-                                }
-                                return outs
-                            }
-                            notes.append(String(format: "%@=%.4f", labels[m], r.ratio))
-                            if r.won { pickMode = m }
-                        }
-                    }
-                    if siluOK {
-                        let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
-                        try checkedEval(baseP)
-                        var cP: [MLXArray] = []
-                        for idx in 0 ..< 32 {
-                            let pC = baseP + MLXArray(Float(idx) * 0.001)
-                            try checkedEval(pC); cP.append(pC)
-                        }
-                        let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
-                            var outs: [MLXArray] = []
-                            for p in cP { outs.append(contentsOf: runSumSilu(p, rows: 512, vecSilu: alt)) }
-                            return outs
-                        }
-                        notes.append(String(format: "silu4=%.4f", r.ratio))
-                        if r.won { pickVecSilu = true }
-                    }
-                    raceInfo = notes.joined(separator: ", ")
-                }
-            }
-            return true
-        }) ?? false
-        lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }
-        FileHandle.standardError.write(Data(
-            ("[qwen4-hc-down-inject] load-time comparison \(ok ? "passed" : "declined")"
-                + (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off")\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
-                + "\n").utf8))
-    }
-
-    // MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
-    // and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
+static let enabled: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_INJECT"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "false", "no", "off"].contains(raw ?? "")
+}()
+/// The stock joint launch stages one weight tile instead of two (9 KiB
+/// TGP; same loads and multiply order). Opt in: DARKBLOOM_QWEN4_HC_DOWN_SINGLE=1.
+static let singleBuffer: Bool = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_SINGLE"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return raw == "1"
+}()
+private enum Mode16K { case off, race, force16k, forcePref, force8k }
+private static let mode16K: Mode16K = {
+let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_16K"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+if raw == "forcepref" { return .forcePref }
+if raw == "force8k" { return .force8k }
+if raw == "force" || raw == "force16k" { return .force16k }
+if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+return .race
+}()
+private static let lock = NSLock()
+nonisolated(unsafe) private static var verified = false
+nonisolated(unsafe) private static var jointMode = 0
+nonisolated(unsafe) private static var useVecSilu = false
+private typealias Bank = (weight: MLXArray, scales: MLXArray, biases: MLXArray)
+private static func bank(_ linear: Linear, outputs: Int) -> Bank? {
+guard let q = linear as? QuantizedLinear,
+ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+q.bias == nil, q.mode == .affine, q.groupSize == 64, q.bits == 8,
+q.globalScale == nil, let biases = q.biases, q.weight.dtype == .uint32,
+q.scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+q.weight.shape == [outputs, 2048], q.scales.shape == [outputs, 128],
+biases.shape == q.scales.shape
+else { return nil }
+return (q.weight, q.scales, biases)
+}
+/// `qmm_nax_k_partitions` (`quantized.cpp`) for `rows` x 256 x 8,192, g64.
+static func partitions(rows: Int) -> Int {
+let tiles = (256 / 64) * ((rows + 63) / 64)
+let align = 64
+var split = 1
+while split < 4, tiles * split * 2 <= 256, 8192 % (split * 2 * align) == 0,
+8192 / (split * 2) >= 256
+{
+split *= 2
+}
+return split
+}
+/// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
+/// rows `[1, T, 4]`, or nil when the launch does not serve this window.
+static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
+guard enabled else { return nil }
+let state = lock.withLock { (verified, jointMode, useVecSilu) }
+guard state.0 else { return nil }
+return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
+}
+private static func runJoint(
+_ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int
+) -> [MLXArray] {
+let tiles = (256 / 64) * ((rows + 63) / 64) * 4, groups = (rows + 7) / 8
+let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
+let baseTpl: [(String, any KernelTemplateArg)] = [
+("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
+]
+let tpl = mode == 0 ? baseTpl + [("SB", singleBuffer)] : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
+return (mode == 0 ? joint : jointBCF)(
+inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
+}
+private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
+(vecSilu ? sumSiluVec4 : sumSilu)(
+[part], template: [("T", DType.bfloat16)],
+grid: (rows * (vecSilu ? 64 : 256), 1, 1), threadGroup: (256, 1, 1),
+outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+}
+private static func launch(
+_ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
+) -> (MLXArray, MLXArray)? {
+guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
+normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
+Qwen4ExpHCPrefillNax.available,
+CBv2Qwen4HCInjectDirect.partitions(rows: normed.dim(1), inputs: 8192) == 32,
+partitions(rows: normed.dim(1)) == 4,
+let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
+else { return nil }
+// MLX's floor for its own affine tile would take the down bank instead.
+if Qwen4ExpAffineQMM.isEnabled(),
+Qwen4ExpAffineQMM.matchesGeometry(
+tokens: normed.dim(1), inputDim: 8192, outputDim: 256, bits: 8, groupSize: 64)
+{
+return nil
+}
+let rows = normed.dim(1)
+let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
+guard first.count == 2 else { return nil }
+let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
+guard let act = second.first else { return nil }
+return (act.reshaped([1, rows, 256]), first[1].reshaped([1, rows, 4]))
+}
+/// Load-time comparison vs MLX + cold multi-layer races (`> 200 MB >> SLC`, cutoff `0.985`).
+static func preCheck(_ mixer: Qwen4ExpGatedResidual?) {
+guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
+let down = mixer.inputMixWeightDown
+var pickMode = 0, pickVecSilu = false, raceInfo = ""
+let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k"]
+let ok = (try? withError { fault -> Bool in
+var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
+for (seed, rows) in [481, 496, 512, 512].enumerated() {
+let x = (MLXRandom.normal([1, rows, 8192], key: MLXRandom.key(UInt64(8700 + seed)))
+* Float(1 + 7 * (seed % 2))).asType(.bfloat16)
+guard let got = launch(x, down: down, inject: inject) else { return false }
+let wa = Qwen4ExpHCPrefillNax.scaledSilu(Qwen4ExpAffineQMM.apply(down, x), hcCount: 4)
+let wr = Qwen4ExpAffineQMM.apply(inject, x)
+try fault.check(); try checkedEval(got.0, got.1, wa, wr)
+guard Qwen4ExpPrefillMoE.sameBits(got.0, wa), Qwen4ExpPrefillMoE.sameBits(got.1, wr)
+else { return false }
+xs.append(x); wantActs.append(wa); wantRaws.append(wr)
+}
+if mode16K != .off, let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4) {
+var mOK: [Bool] = [true, true, true, true], siluOK = true
+for m in 1 ... 3 {
+for idx in 0 ..< xs.count {
+guard let g = launch(xs[idx], down: down, inject: inject, mode: m) else { mOK[m] = false; break }
+try fault.check(); try checkedEval(g.0, g.1)
+if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) || !Qwen4ExpPrefillMoE.sameBits(g.1, wantRaws[idx]) {
+mOK[m] = false; break
+}
+}
+}
+for idx in 0 ..< xs.count {
+guard let g = launch(xs[idx], down: down, inject: inject, vecSilu: true) else { siluOK = false; break }
+try fault.check(); try checkedEval(g.0)
+if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) { siluOK = false; break }
+}
+switch mode16K {
+case .force16k: pickMode = mOK[1] ? 1 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k"
+case .forcePref: pickMode = mOK[2] ? 2 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k_pref"
+case .force8k: pickMode = mOK[3] ? 3 : 0; pickVecSilu = siluOK; raceInfo = "forced=8k"
+case .off: break
+case .race:
+var notes: [String] = []
+if mOK[1] || mOK[2] || mOK[3] {
+let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+try checkedEval(zU, zB)
+var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
+for idx in 0 ..< n {
+let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
+* Float(1 + 3 * (idx % 2))).asType(.bfloat16)
+try checkedEval(xC); cX.append(xC)
+cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
+cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
+}
+for m in 1 ... 3 where mOK[m] {
+let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+var outs: [MLXArray] = []
+for idx in 0 ..< n {
+outs.append(contentsOf: runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: alt ? m : pickMode))
+}
+return outs
+}
+notes.append(String(format: "%@=%.4f", labels[m], r.ratio))
+if r.won { pickMode = m }
+}
+}
+if siluOK {
+let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
+try checkedEval(baseP)
+var cP: [MLXArray] = []
+for idx in 0 ..< 32 {
+let pC = baseP + MLXArray(Float(idx) * 0.001)
+try checkedEval(pC); cP.append(pC)
+}
+let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+var outs: [MLXArray] = []
+for p in cP { outs.append(contentsOf: runSumSilu(p, rows: 512, vecSilu: alt)) }
+return outs
+}
+notes.append(String(format: "silu4=%.4f", r.ratio))
+if r.won { pickVecSilu = true }
+}
+raceInfo = notes.joined(separator: ", ")
+}
+}
+return true
+}) ?? false
+lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }
+FileHandle.standardError.write(Data(
+("[qwen4-hc-down-inject] load-time comparison \(ok ? "passed" : "declined")"
++ (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off")\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
++ "\n").utf8))
+}
+// MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
+// and 128 threads (Apple, MIT): 32 bytes of one weight row per thread.
     private static let loaderHeader = """
         #include <metal_simdgroup_matrix>
 
@@ -269,28 +254,25 @@ enum Qwen4ExpHCPrefillDown {
         };
 
         """
-
-    private static let joint = MLXFast.metalKernel(
-        name: "qwen4_hc_down_inject",
-        inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
-        outputNames: ["part", "raw"],
-        source: jointSource,
-        header: Qwen4ExpHCPrefillNax.header + loaderHeader,
-        ensureRowContiguous: true)
-
-    private static let jointBCF = MLXFast.metalKernel(
-        name: "qwen4_hc_down_inject_bcf",
-        inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
-        outputNames: ["part", "raw"],
-        source: jointBCFSource,
-        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader
-            + "#include <metal_simdgroup_matrix>\n",
-        ensureRowContiguous: true)
-
-    private static let sumSilu = MLXFast.metalKernel(
-        name: "qwen4_hc_down_sum_silu",
-        inputNames: ["part"],
-        outputNames: ["act"],
+private static let joint = MLXFast.metalKernel(
+name: "qwen4_hc_down_inject",
+inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+outputNames: ["part", "raw"],
+source: jointSource,
+header: Qwen4ExpHCPrefillNax.header + loaderHeader,
+ensureRowContiguous: true)
+private static let jointBCF = MLXFast.metalKernel(
+name: "qwen4_hc_down_inject_bcf",
+inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+outputNames: ["part", "raw"],
+source: jointBCFSource,
+header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader
++ "#include <metal_simdgroup_matrix>\n",
+ensureRowContiguous: true)
+private static let sumSilu = MLXFast.metalKernel(
+name: "qwen4_hc_down_sum_silu",
+inputNames: ["part"],
+outputNames: ["act"],
         source: """
             const uint i = thread_position_in_grid.x;
             const int MN = int(part_shape[1]) * int(part_shape[2]);
@@ -305,13 +287,12 @@ enum Qwen4ExpHCPrefillDown {
                 act[i] = s * g;
             }
             """,
-        header: Qwen4ExpHCPrefillNax.header,
-        ensureRowContiguous: true)
-
-    private static let sumSiluVec4 = MLXFast.metalKernel(
-        name: "qwen4_hc_down_sum_silu_vec4",
-        inputNames: ["part"],
-        outputNames: ["act"],
+header: Qwen4ExpHCPrefillNax.header,
+ensureRowContiguous: true)
+private static let sumSiluVec4 = MLXFast.metalKernel(
+name: "qwen4_hc_down_sum_silu_vec4",
+inputNames: ["part"],
+outputNames: ["act"],
         source: """
 const uint i = thread_position_in_grid.x;
 const int MN4 = (int(part_shape[1]) * int(part_shape[2])) >> 2;
@@ -326,10 +307,9 @@ if (int(i) < MN4) {
   ((device vec<T, 4>*)act)[i] = out;
 }
 """,
-        header: Qwen4ExpHCPrefillNax.header,
-        ensureRowContiguous: true)
-
-    // BCF `r4_xor` staging + tight group-streamed inject tail (0 B spill, 85-89 GPR, <=16KiB TGP).
+header: Qwen4ExpHCPrefillNax.header,
+ensureRowContiguous: true)
+// BCF `r4_xor` staging + tight group-streamed inject tail (0 B spill, 85-89 GPR, <=16KiB TGP).
     private static let jointBCFSource = """
 constexpr int TS = 64*64;
 threadgroup T Ws[(DB ? 2 : 1)*TS];
@@ -434,10 +414,9 @@ if (tg < tiles) {
   }
 }
 """
-
-    // Threadgroups [0, tiles): MLX's split-K tiles in its grid order (64-column
-    // tile, then 64-row tile, then partition). Threadgroups [tiles, ...): the
-    // inject row groups, 8 rows each, four SIMD groups of 8 partitions.
+// Threadgroups [0, tiles): MLX's split-K tiles in its grid order (64-column
+// tile, then 64-row tile, then partition). Threadgroups [tiles, ...): the
+// inject row groups, 8 rows each, four SIMD groups of 8 partitions.
     private static let jointSource = """
         constexpr int BKP = 64 + 8;
         constexpr int TS = 64 * BKP;
