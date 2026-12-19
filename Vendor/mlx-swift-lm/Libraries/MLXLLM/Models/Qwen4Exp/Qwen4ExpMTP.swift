@@ -2570,7 +2570,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// after one broken copy span, re-admit 32-row copied verification once
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
-    /// separated by `wideRearmReprobeWindows` narrow windows. Proposals/width
+    /// separated by `wideRearmReprobeWindows` narrow windows
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
+    /// wide round per burst). Proposals/width
     /// only; target verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM"]?
@@ -2596,7 +2598,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 1 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
         return value
     }()
     static let wideRearmReprobeWindows: Int = {
