@@ -251,7 +251,6 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
         func runLayer(_ i: Int, width: Int) -> [MLXArray] {
             let l = sample[i], x = iX[i][0..., 0 ..< width, 0...], h = iH[i][0..., 0 ..< width, 0...]
             let ij = iI[i][0..., 0 ..< width, 0...], o = iO[i][0..., 0 ..< width, 0...]
-            let ws = (0 ..< width / 4).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
             var r = [MLXArray]()
             $tile4.withValue(t4) { $hc4.withValue(hc4) { $rows.withValue(width > 8 ? width : 0) {
                 Qwen4ExpHCWindow.$current.withValue(hc4) { Qwen4ExpVerifyTile8.$window.withValue(t4) {
@@ -263,8 +262,9 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
                             r.append(Qwen4ExpAffineQMM.apply(g.outProj, o))
                             if let w = Qwen4ExpGDNDeferred.wideStep(g, qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: s.0, ssm: s.1) { r.append(w.step.normed) }
                         } else if let a = l.selfAttn { r += [Qwen4ExpAffineQMM.apply(a.qProj, x), Qwen4ExpAffineQMM.apply(a.oProj, o)] }
-                        if let out = l.wideExperts.run(l.mlp, ws) { r += out }
+                        if let out = l.wideExperts.run(l.mlp, x) { r += out }
                     } else {
+                        let ws = (0 ..< 2).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
                         let (x0, x1) = (ws[0], ws[1]), (h0, h1) = (h[0..., 0 ..< 4, 0...], h[0..., 4 ..< 8, 0...])
                         let (i0, i1) = (ij[0..., 0 ..< 4, 0...], ij[0..., 4 ..< 8, 0...]), (o0, o1) = (o[0..., 0 ..< 4, 0...], o[0..., 4 ..< 8, 0...])
                         let a = Qwen4ExpHCWindow.pairing(hyper: h0, branch: x0, inject: i0) {
@@ -358,11 +358,8 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
-        let r = x.ndim == 3 ? x.dim(1) : 0
-        guard rows > 8, r == rows, x.dim(0) == 1, r % 4 == 0 else { return nil }
-        let ws = (0 ..< r / 4).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
-        guard let out = layer.wideExperts.run(layer.mlp, ws) else { return nil }
-        return concatenated(out, axis: 1)
+        guard rows == 32, x.shape == [1, rows, 2048] else { return nil }
+        return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
     }
 }
 
