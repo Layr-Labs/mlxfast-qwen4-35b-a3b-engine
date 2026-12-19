@@ -129,11 +129,11 @@ package enum CBv2Qwen4SharedGateUp {
             for (short n = 0; n < 2; n++) {
               STEEL_PRAGMA_UNROLL
               for (short h = 0; h < 2; h++) {
-                const uint q = wp[n][h][g * 16 + kk * 4];
+                const uchar4 qb = as_type<uchar4>(wp[n][h][g * 16 + kk * 4]);
                 STEEL_PRAGMA_UNROLL
                 for (short c = 0; c < 4; c++) {
                   B[n][h * 4 + c] = static_cast<T>(
-                      s[n][h] * float((q >> (8 * c)) & 0xffu) + b[n][h]);
+                      s[n][h] * float(qb[c]) + b[n][h]);
                 }
               }
             }
@@ -141,12 +141,17 @@ package enum CBv2Qwen4SharedGateUp {
             for (short i = 0; i < TM; i++) {
               if (i < m_frags) {
                 frag_t A;
+                static_assert(sizeof(T) == 2 && alignof(packed_ushort4) == 2,
+                              "packed_ushort4 needs only 2-byte alignment");
                 STEEL_PRAGMA_UNROLL
                 for (short h = 0; h < 2; h++) {
-                  // A row-contiguous slice can start at any BF16 element.
+                  // A row-contiguous slice can start at any BF16 element (2-byte aligned).
+                  const ushort4 xv = ushort4(
+                      *(const device packed_ushort4*)(xp[i][h] + g * 64 + kk * 16));
+                  const vec<T, 4> av = as_type<vec<T, 4>>(xv);
                   STEEL_PRAGMA_UNROLL
                   for (short c = 0; c < 4; c++) {
-                    A[h * 4 + c] = xp[i][h][g * 64 + kk * 16 + c];
+                    A[h * 4 + c] = av[c];
                   }
                 }
                 BaseNAXFrag::mma(

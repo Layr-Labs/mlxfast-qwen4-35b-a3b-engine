@@ -201,7 +201,6 @@ enum Qwen4ExpGDNDeferred {
         let kernel: ObjectIdentifier
         let valueHeads: Int
         let rowsPerSimdgroup: Int
-        let keep: Int
     }
 
     // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
@@ -263,6 +262,7 @@ enum Qwen4ExpGDNDeferred {
                 for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
               }
               float kv_mem[RPS];
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = 0.0f;
                 {
@@ -279,9 +279,11 @@ enum Qwen4ExpGDNDeferred {
                   }
                 }
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = simd_sum(kv_mem[r]);
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 const uint dv_idx = \(row);
                 auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
@@ -437,7 +439,7 @@ enum Qwen4ExpGDNDeferred {
 
     private static let foldKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_replay_fold",
-        inputNames: ["base", "tape", "gb"],
+        inputNames: ["base", "tape", "gb", "KEEP"],
         outputNames: ["o"],
         source: """
             constexpr int D = 128;
@@ -448,6 +450,7 @@ enum Qwen4ExpGDNDeferred {
             const uint hv = threadgroup_position_in_grid.z;
             const uint dk_idx = lane;
             float state[RPS][n_per_t];
+            _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RPS; ++r) {
               const uint dv_row = sg + NSG * uint(r);
               for (int i = 0; i < n_per_t; ++i) {
@@ -460,6 +463,7 @@ enum Qwen4ExpGDNDeferred {
               const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
               const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
               float kv_mem[RPS];
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = 0.0f;
                 {
@@ -477,9 +481,11 @@ enum Qwen4ExpGDNDeferred {
                   }
                 }
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = simd_sum(kv_mem[r]);
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 const uint dv_idx = sg + NSG * uint(r);
                 auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
@@ -489,6 +495,7 @@ enum Qwen4ExpGDNDeferred {
                 }
               }
             }
+            _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RPS; ++r) {
               const uint dv_row = sg + NSG * uint(r);
               for (int i = 0; i < n_per_t; ++i) {
@@ -518,7 +525,7 @@ enum Qwen4ExpGDNDeferred {
 
     private static let foldVecKernel = MLXFast.metalKernel(
         name: "qwen4_gdn_replay_fold_vec",
-        inputNames: ["base", "tape", "gb"],
+        inputNames: ["base", "tape", "gb", "KEEP"],
         outputNames: ["o"],
         source: """
             constexpr int D = 128;
@@ -529,6 +536,7 @@ enum Qwen4ExpGDNDeferred {
             const uint hv = threadgroup_position_in_grid.z;
             const uint dk_idx = lane;
             float state[RPS][n_per_t];
+            _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RPS; ++r) {
               const uint dv_row = sg + NSG * uint(r);
               const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
@@ -553,6 +561,7 @@ enum Qwen4ExpGDNDeferred {
                 for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
               }
               float kv_mem[RPS];
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = 0.0f;
                 {
@@ -569,9 +578,11 @@ enum Qwen4ExpGDNDeferred {
                   }
                 }
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = simd_sum(kv_mem[r]);
               }
+              _Pragma("clang loop unroll(full)")
               for (int r = 0; r < RPS; ++r) {
                 const uint dv_idx = sg + NSG * uint(r);
                 auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
@@ -580,6 +591,7 @@ enum Qwen4ExpGDNDeferred {
                 }
               }
             }
+            _Pragma("clang loop unroll(full)")
             for (int r = 0; r < RPS; ++r) {
               const uint dv_row = sg + NSG * uint(r);
               device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
@@ -592,6 +604,12 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    // Runtime scalar keeps every partial-accept fold on one compiled Metal
+    // pipeline (no mid-decode JIT compile on unseen W=32 keep counts).
+    nonisolated(unsafe) private static let foldKeepScalars = (1 ... 32).map {
+        MLXArray(Int32($0))
+    }
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
@@ -602,18 +620,20 @@ enum Qwen4ExpGDNDeferred {
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(k), valueHeads: valueHeads,
-                rowsPerSimdgroup: rps, keep: keep)
+                rowsPerSimdgroup: rps)
         ) {
             k.prepare(
                 template: [
-                    ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+                    ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps),
                 ],
                 grid: (32, 128 / rps, valueHeads),
                 threadGroup: (32, 128 / rps, 1),
                 outputShapes: [[1, valueHeads, 128, 128]],
                 outputDTypes: [.float32])
         }
-        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
+        let keepArg = (1 ... foldKeepScalars.count).contains(keep)
+            ? foldKeepScalars[keep - 1] : MLXArray(Int32(keep))
+        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB, keepArg])[0]
     }
 
     // MARK: two windows in one launch

@@ -42,7 +42,7 @@ package enum CBv2CopiedVerify {
     /// Read only available backing, never evaluate a lazy view or wait on a
     /// proposal. A miss keeps the original concatenation and submission order.
     static func pack(seed: Int32, drafts: [MLXArray]) throws -> MLXArray? {
-        guard (1 ... 3).contains(drafts.count) else { return nil }
+        guard (1 ... max(3, CBv2CopiedWide.depth)).contains(drafts.count) else { return nil }
         return try withError { fault -> MLXArray? in
             var ids = [seed]
             ids.reserveCapacity(1 + drafts.count)
@@ -123,6 +123,14 @@ struct CBv2MTPGraphBuild {
 }
 
 extension EngineLoopV2 {
+
+    /// Check `narrowedDraftDepth` before submitting step 2 on single-row head
+    /// rounds so low-confidence rounds (`p < 0.6`) never launch step 2 on GPU.
+    private static let mtpNarrowBeforeSubmit: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_NARROW_BEFORE_SUBMIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "off", "false", "no"].contains(raw ?? "")
+    }()
 
     /// Record only the assignments the scheduler demoted. Known capacity
     /// reasons retain their provenance; an unclassified width mismatch means
@@ -970,6 +978,7 @@ extension EngineLoopV2 {
             }
             var currentHidden = carryHiddens
             var allDirect = singleton && batch == 1
+            var deferredDirectTargets = false
             for draftIndex in 0 ..< k {
                 var nextRows: [MLXArray] = []
                 var nextHiddens: [MLXArray] = []
@@ -1025,8 +1034,15 @@ extension EngineLoopV2 {
                     nextHiddens.append(result.hidden)
                     stepEvalTargets.append(next)
                     stepEvalTargets.append(result.hidden)
-                    stepEvalTargets.append(
-                        contentsOf: stateful.evaluationTargets(for: requestStates[index]))
+                    if batch > 1
+                        || !stateful.draftStepHasNoDeviceWork(
+                            requestStates[index], planned: plannedDepth)
+                    {
+                        stepEvalTargets.append(
+                            contentsOf: stateful.evaluationTargets(for: requestStates[index]))
+                    } else {
+                        deferredDirectTargets = true
+                    }
                 }
                 if rowsStep != nil { mtp.recordBatchedDraftStep() }
                 // Publish the first mutable head-cache generation before
@@ -1038,6 +1054,27 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
+                // For single-row head rounds, check the width gate BEFORE
+                // submitting step 2 so a low-confidence round (p < 0.6) drops
+                // the lazy step-2 graph without ever launching it on the GPU.
+                // Flush deferred recurrent commits first so CPU commit build
+                // overlaps the GPU prefold before any confidence spin.
+                var narrowedBeforeSubmit: Int? = nil
+                if batch == 1, Self.mtpNarrowBeforeSubmit {
+                    if submitsStep, draftIndex == 1 {
+                        flushDeferredRecurrentCommits()
+                    }
+                    narrowedBeforeSubmit = stateful.narrowedDraftDepth(
+                        requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth)
+                    if let narrowed = narrowedBeforeSubmit, narrowed < draftIndex + 1 {
+                        let keep = max(narrowed, 1)
+                        if draftSteps.count > keep {
+                            draftSteps.removeLast(draftSteps.count - keep)
+                        }
+                        break
+                    }
+                }
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -1056,7 +1093,12 @@ extension EngineLoopV2 {
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
                 currentHidden = nextHiddens
-                if batch == 1,
+                if let narrowed = narrowedBeforeSubmit {
+                    if narrowed <= draftIndex + 1 {
+                        draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
+                        break
+                    }
+                } else if batch == 1, !Self.mtpNarrowBeforeSubmit,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
                         planned: plannedDepth),
@@ -1065,6 +1107,9 @@ extension EngineLoopV2 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
                 }
+            }
+            if deferredDirectTargets, batch == 1, let state = rowMetadata[0].assistantState {
+                assistantEvalTargets.append(contentsOf: stateful.evaluationTargets(for: state))
             }
             if allDirect, draftSteps.count == plannedDepth, CBv2CopiedVerify.enabled,
                 let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,

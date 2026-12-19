@@ -1357,7 +1357,7 @@ if (sg == 0u && lane == 0u) {
               float xt[16];
               _Pragma("clang loop unroll(full)")
               for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
-              _Pragma("clang loop unroll(disable)")
+              _Pragma("clang loop unroll(full)")
               for (uint r = 0; r < 4; ++r) {
                 const ushort4 ws = as_type<ushort4>(uint2(*(const device packed_uint2*)(w + rows[r] * 256u + k * 64u + lane * 2u)));
                 const uint idx = rows[r] * 32u + grp;
@@ -1374,20 +1374,26 @@ const device uint4* pBase = ((const device uint4*)panel) + size_t(base >> 2) * 2
 const device uint* sBase = sb_pkts + size_t(base >> 2) * 80u;
 const uint lut = sb_meta[lane], grp = lane >> 2;
 float result[4] = {};
+uint pw0 = lane < 20u ? sBase[lane] : 0u;
+uint4 raw01 = pBase[lane], raw23 = pBase[32u + lane];
 _Pragma("clang loop unroll(disable)")
 for (uint k = 0; k < 4; ++k) {
-  const device uint4* pK = pBase + k * 64u;
-  const device uint* sK = sBase + k * 20u;
-  const uint pw0 = lane < 20u ? sK[lane] : 0u;
-  const uint4 raw01 = pK[lane], raw23 = pK[32u + lane];
+  const uint pw_cur = pw0;
+  const uint4 r01 = raw01, r23 = raw23;
+  if (k < 3u) {
+    const device uint4* pN = pBase + (k + 1u) * 64u;
+    const device uint* sN = sBase + (k + 1u) * 20u;
+    pw0 = lane < 20u ? sN[lane] : 0u;
+    raw01 = pN[lane]; raw23 = pN[32u + lane];
+  }
   const float sum = tg_x[k][16][lane]; float xt[16];
   _Pragma("clang loop unroll(full)")
   for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
-  const uint2 raws[4] = { raw01.xy, raw01.zw, raw23.xy, raw23.zw };
-  _Pragma("clang loop unroll(disable)")
+  const uint2 raws[4] = { r01.xy, r01.zw, r23.xy, r23.zw };
+  _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < 4; ++r) {
     const ushort4 ws = as_type<ushort4>(raws[r]);
-    const float2 sbv = sb20i_row(pw0, r, grp, lut, sb_meta);
+    const float2 sbv = sb20i_row(pw_cur, r, grp, lut, sb_meta);
     const float s = sbv.x, b = sbv.y;
     \(fusedDot4)
   }
@@ -1395,18 +1401,22 @@ for (uint k = 0; k < 4; ++k) {
 """ : (panel ? """
 const device uint4* pBase = ((const device uint4*)panel) + size_t(base >> 2) * 288u;
 float result[4] = {};
+uint4 sb = pBase[lane >> 2], raw01 = pBase[8u + lane], raw23 = pBase[40u + lane];
 _Pragma("clang loop unroll(disable)")
 for (uint k = 0; k < 4; ++k) {
-  const device uint4* pK = pBase + k * 72u;
-  const uint4 sb = pK[lane >> 2], raw01 = pK[8u + lane], raw23 = pK[40u + lane];
+  const uint4 sb_cur = sb, r01 = raw01, r23 = raw23;
+  if (k < 3u) {
+    const device uint4* pN = pBase + (k + 1u) * 72u;
+    sb = pN[lane >> 2]; raw01 = pN[8u + lane]; raw23 = pN[40u + lane];
+  }
   const float sum = tg_x[k][16][lane]; float xt[16];
   _Pragma("clang loop unroll(full)")
   for (int i = 0; i < 16; ++i) xt[i] = tg_x[k][i][lane];
-  const uint2 raws[4] = { raw01.xy, raw01.zw, raw23.xy, raw23.zw };
-  _Pragma("clang loop unroll(disable)")
+  const uint2 raws[4] = { r01.xy, r01.zw, r23.xy, r23.zw };
+  _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < 4; ++r) {
     const ushort4 ws = as_type<ushort4>(raws[r]);
-    const ushort2 pair = as_type<ushort2>(sb[r]);
+    const ushort2 pair = as_type<ushort2>(sb_cur[r]);
     const float s = float(as_type<T>(pair.x)), b = float(as_type<T>(pair.y));
     \(fusedDot4)
   }
@@ -1424,7 +1434,7 @@ for (uint k = 0; k < 4; ++k) {
   uint2 raw[4];
   _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < 4; ++r) raw[r] = uint2(*(const device packed_uint2*)(wTile + r * 256u + k * 64u));
-  _Pragma("clang loop unroll(disable)")
+  _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < 4; ++r) {
     const ushort4 ws = as_type<ushort4>(raw[r]);
     const ushort2 pair = as_type<ushort2>(sb[r]);
