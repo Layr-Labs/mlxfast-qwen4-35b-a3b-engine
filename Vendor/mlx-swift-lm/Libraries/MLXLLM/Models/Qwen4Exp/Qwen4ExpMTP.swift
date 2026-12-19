@@ -2544,14 +2544,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
-        guard CBv2CopiedWide.widths.contains(width),
-            Self.wideWidthPays(state: requestState, width: width),
+        guard width == 32, CBv2CopiedWide.widths.contains(width),
             !Self.forceDoubleForward,
             let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight,
             let copy = state.contextCopy, !copy.isPaused,
-            state.copyPrefixMissCooldown == 0, state.pairPays()
+            state.copySpansBroken == 0, state.copyPrefixMissCooldown == 0, state.pairPays()
         else { return false }
-        return true
+        if Self.wideWidthPays(state: state, width: width) || state.primedPrompt != nil { return true }
+        // Without a break, only a full wide copy can exceed three drafts per held window.
+        return state.fullCopyStreak > 0
+            && state.copiedTokensHeld > Self.qwen4MoEMaximumDraftTokens * state.copyWindowsHeld
     }
 
     public func wideCopySpan(requestState: any CBv2MTPRequestState, depth: Int) -> [Int]? {
@@ -2562,6 +2564,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // The first proposal discovers the prompt's raw anchor. Check it before going wide.
+        if !Self.wideWidthPays(state: state, width: depth + 1) {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
