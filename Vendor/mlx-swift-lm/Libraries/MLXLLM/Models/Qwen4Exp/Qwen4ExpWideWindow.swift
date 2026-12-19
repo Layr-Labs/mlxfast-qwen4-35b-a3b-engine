@@ -37,11 +37,18 @@ enum Qwen4ExpWideWindow {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
     }()
+    static let wideQ8GDNSumsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_GDN_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
 
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var multiTokenShapes = Set<[Int]>()
     nonisolated(unsafe) private static var racedOK = Set<Int>()
     nonisolated(unsafe) private static var wideQ8Sets = [Int: MLXFast.MLXFastKernel.Launch]()
+    nonisolated(unsafe) private static var wideQ8Sums = [Int: (prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)]()
+    nonisolated(unsafe) private static var wideQ8ExtSums = [Int: MLXFast.MLXFastKernel.Launch]()
     nonisolated(unsafe) private static var loggedWidths = Set<Int>()
     static let multiTokenCandidates = [[2048, 8192]]
     static let logServed = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"] == "1"
@@ -165,10 +172,10 @@ struct WQ8LaneHalve<1, STRIDE> {
     return x;
   }
 };
-template <typename T, int K, int N, int R, int TPG, int HOIST, int F32X>
+template <typename T, int K, int N, int R, int TPG, int HOIST, int F32X, int EXT_SUMS>
 static __attribute__((always_inline)) inline void wq8_pair_run(
     const device T* x, const device uint* w, const device T* scales, const device T* biases,
-    device T* y, uint tg_y, uint sg, uint lane) {
+    device T* y, const device float* ext_sums, uint tg_y, uint sg, uint lane) {
   static_assert(K % 256 == 0 && (HOIST == 0 || K % 2048 == 0) && (R == 4 || R == 8) && N % R == 0 && alignof(packed_uint2) == 4, "s");
   constexpr int FLAT = TPG * R;
   constexpr uint RSHIFT = (R == 4) ? 2u : 3u;
@@ -197,14 +204,12 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
           float s = 0.0f;
           if (F32X != 0) {
             uf[t] = float4(u0); vf[t] = float4(v0);
-            for (int j = 0; j < 4; ++j) s += uf[t][j];
-            for (int j = 0; j < 4; ++j) s += vf[t][j];
+            if (EXT_SUMS == 0) { for (int j = 0; j < 4; ++j) s += uf[t][j]; for (int j = 0; j < 4; ++j) s += vf[t][j]; }
           } else {
             ub[t] = u0; vb[t] = v0;
-            for (int j = 0; j < 4; ++j) s += float(u0[j]);
-            for (int j = 0; j < 4; ++j) s += float(v0[j]);
+            if (EXT_SUMS == 0) { for (int j = 0; j < 4; ++j) s += float(u0[j]); for (int j = 0; j < 4; ++j) s += float(v0[j]); }
           }
-          sm[t] = s;
+          sm[t] = EXT_SUMS ? ext_sums[size_t(t0 + uint(t)) * (uint(K) / 8u) + (col >> 3u)] : s;
         }
         _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
           const uint rr = r0 + uint(r);
@@ -241,14 +246,12 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
         float s = 0.0f;
         if (F32X != 0) {
           uf[t] = float4(u0); vf[t] = float4(v0);
-          for (int j = 0; j < 4; ++j) s += uf[t][j];
-          for (int j = 0; j < 4; ++j) s += vf[t][j];
+          if (EXT_SUMS == 0) { for (int j = 0; j < 4; ++j) s += uf[t][j]; for (int j = 0; j < 4; ++j) s += vf[t][j]; }
         } else {
           ub[t] = u0; vb[t] = v0;
-          for (int j = 0; j < 4; ++j) s += float(u0[j]);
-          for (int j = 0; j < 4; ++j) s += float(v0[j]);
+          if (EXT_SUMS == 0) { for (int j = 0; j < 4; ++j) s += float(u0[j]); for (int j = 0; j < 4; ++j) s += float(v0[j]); }
         }
-        sm[t] = s;
+        sm[t] = EXT_SUMS ? ext_sums[size_t(t0 + uint(t)) * (uint(K) / 8u) + (col >> 3u)] : s;
       }
       _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
         const uint rr = r0 + uint(r), gg = rr * GS + grp;
@@ -283,19 +286,54 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
         name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
 static_assert(W == 32, "w");
-wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+wq8_pair_run<T, K, N, R, TPG, HOIST, F32X, 0>(x, w, scales, biases, y, (const device float*)nullptr, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""", header: wideQ8PairHeader, ensureRowContiguous: true)
+    private static let wideQ8PairExtSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_pair_ext_sums", inputNames: ["x", "w", "scales", "biases", "sums"], outputNames: ["y"],
+        source: """
+static_assert(W == 32, "w");
+wq8_pair_run<T, K, N, R, TPG, HOIST, F32X, 1>(x, w, scales, biases, y, sums, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
+    static let wideQ8SumsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_LANE_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    private static let wideQ8SumsPrepass = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_lane_sums", inputNames: ["x"], outputNames: ["sums"],
+        source: """
+uint c=thread_position_in_grid.x,t=thread_position_in_grid.y;
+uint4 pk=*(const device uint4*)(x+size_t(t)*uint(K)+c*8u);
+vec<T,4> u=as_type<vec<T,4>>(pk.xy),v=as_type<vec<T,4>>(pk.zw);float s=0.0f;
+for(int j=0;j<4;++j)s+=float(u[j]);for(int j=0;j<4;++j)s+=float(v[j]);
+sums[size_t(t)*(uint(K)/8u)+c]=s;
+""", header: "", ensureRowContiguous: true)
+
+    static func applyWideQ8(
+        _ linear: Linear, _ x: MLXArray, plain: Bool, precomputedSums: MLXArray? = nil
+    ) -> MLXArray? {
         let w = x.dim(1)
         guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) else { return nil }
+        if let precomputedSums, precomputedSums.dtype == .float32, precomputedSums.size == w * (k / 8),
+            let ext = stateLock.withLock({ wideQ8ExtSums[q8Key(w, k, n)] })
+        {
+            let out = ext([x, q.weight, q.scales, qb, precomputedSums])
+            return out.count == 1 ? out[0] : nil
+        }
+        if let ls = stateLock.withLock({ wideQ8Sums[q8Key(w, k, n)] }) {
+            let sums = ls.prepass([x])
+            guard sums.count == 1 else { return nil }
+            let out = ls.main([x, q.weight, q.scales, qb, sums[0]])
+            return out.count == 1 ? out[0] : nil
+        }
         let out = fn([x, q.weight, q.scales, qb])
         return out.count == 1 ? out[0] : nil
     }
 
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
-        stateLock.withLock { wideQ8Sets.removeAll() }
+        stateLock.withLock { wideQ8Sets.removeAll(); wideQ8Sums.removeAll(); wideQ8ExtSums.removeAll() }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -321,6 +359,8 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             }
         }
         var kept = [Int: MLXFast.MLXFastKernel.Launch]()
+        var keptSums = [Int: (prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)]()
+        var keptExt = [Int: MLXFast.MLXFastKernel.Launch]()
         for (shape, all) in byShape.sorted(by: { ($0.key[1], $0.key[0]) > ($1.key[1], $1.key[0]) }) {
             let (k, n) = (shape[0], shape[1])
             let banks = all.count > 24 ? (0 ..< 24).map { all[$0 * (all.count - 1) / 23] } : all
@@ -360,15 +400,26 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
                 if wideQ8PairMode != "off", ok {
                     switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {
                     case .kernel(let pick): kept[q8Key(w, k, n)] = pick
+                    case .sums(let pick, let prepass, let main):
+                        kept[q8Key(w, k, n)] = pick; keptSums[q8Key(w, k, n)] = (prepass, main)
+                    case .extSums(let pick, let ext):
+                        kept[q8Key(w, k, n)] = pick; keptExt[q8Key(w, k, n)] = ext
+                    case .both(let pick, let prepass, let main, let ext):
+                        kept[q8Key(w, k, n)] = pick; keptSums[q8Key(w, k, n)] = (prepass, main); keptExt[q8Key(w, k, n)] = ext
                     case .chunks: kept[q8Key(w, k, n)] = nil
                     }
                 }
             }
         }
-        stateLock.withLock { wideQ8Sets = kept }
+        stateLock.withLock { wideQ8Sets = kept; wideQ8Sums = keptSums; wideQ8ExtSums = keptExt }
     }
 
-    private enum PairPick { case chunks, kernel(MLXFast.MLXFastKernel.Launch) }
+    private enum PairPick {
+        case chunks, kernel(MLXFast.MLXFastKernel.Launch)
+        case sums(MLXFast.MLXFastKernel.Launch, prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)
+        case extSums(MLXFast.MLXFastKernel.Launch, ext: MLXFast.MLXFastKernel.Launch)
+        case both(MLXFast.MLXFastKernel.Launch, prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch, ext: MLXFast.MLXFastKernel.Launch)
+    }
     private struct PairFault: Error {}
 
     /// Bit-checks the paired-unpack kernels against stock on every bank of the shape,
@@ -462,7 +513,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             }) ?? false
             if same { cands.append((sp.name, f)) } else { say("\(sp.name) bits DIFFER or failed -> off") }
         }
-        refs.removeAll()
+        // Note: refs kept alive above for lane sums bit-check, cleared after.
         // Dependent chain over the real banks: each output feeds the next input.
         var chainBanks = banks
         while chainBanks.count < 8 { chainBanks += banks }
@@ -501,8 +552,157 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
                 ratio, chosen ? "selected" : "kept"))
             if chosen { serve = f; serveName = name }
         }
+        var sums: (prepass: Launch, main: Launch)? = nil
+        let prepassEligible = w == 32 && ((k == 2048 && n >= 8192) || (k == 4096 && n == 2048))
+        let needGdnExt = wideQ8GDNSumsMode != "off" && w == 32 && k == 4096 && n == 2048 && !cands.isEmpty
+        var extPick: Launch? = nil
+        if prepassEligible && (wideQ8SumsMode != "off" || needGdnExt) && !cands.isEmpty {
+            let pre = wideQ8SumsPrepass.prepare(
+                template: [("T", DType.bfloat16), ("K", k)], grid: (k / 8, w, 1), threadGroup: (64, 1, 1),
+                outputShapes: [[w, k / 8]], outputDTypes: [.float32])
+            let refSums = try? withError { fault -> [MLXArray] in
+                var out = [MLXArray]()
+                for c in cases {
+                    let s = try one(pre, [c.x])
+                    try checkedEval(s); try fault.check()
+                    out.append(s)
+                }
+                return out
+            }
+            if let refSums, refSums.count == cases.count {
+                var extSpecs = specs.filter { $0.name == serveName || $0.name == "pair8_h0" || $0.name == "pair8_h1" || $0.name == "pair4_h0" }
+                if extSpecs.isEmpty { extSpecs = [specs[0]] }
+                var checkedExts = [(name: String, launch: Launch)]()
+                for sp in extSpecs {
+                    let sgs = w / sp.tpg
+                    let ext = wideQ8PairExtSumsKernel.prepare(
+                        template: [
+                            ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
+                            ("R", sp.r), ("TPG", sp.tpg), ("HOIST", sp.hoist), ("F32X", sp.f32x),
+                        ],
+                        grid: (32, sgs * (n / sp.r), 1), threadGroup: (32, sgs, 1),
+                        outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+                    let same = (try? withError { fault -> Bool in
+                        for (i, c) in cases.enumerated() {
+                            let eq = arrayEqual(try one(ext, args(c) + [refSums[i]]).view(dtype: .uint16), refs[i].view(dtype: .uint16))
+                            try checkedEval(eq); try fault.check()
+                            if !eq.item(Bool.self) { return false }
+                        }
+                        return true
+                    }) ?? false
+                    if same { checkedExts.append((sp.name, ext)) } else { say("ext-sums \(sp.name) bits DIFFER -> off") }
+                }
+                var longBanks = chainBanks
+                while longBanks.count < 24 { longBanks += chainBanks }
+                // 1. Prepass + wq8_pair_run(EXT_SUMS=1) for 2048x12352, 2048x8192, and QSA 4096x2048.
+                if wideQ8SumsMode != "off", !checkedExts.isEmpty {
+                    if wideQ8SumsMode == "force", let first = checkedExts.first {
+                        say("ext-sums+prepass \(first.name) bits=\(cases.count)/\(cases.count) same, forced -> selected")
+                        sums = (pre, first.launch)
+                    } else {
+                        var bestRatio = 1.0, bestPre: Launch? = nil
+                        func timedPre(_ ext: Launch?, _ fault: ErrorBox) throws -> Double {
+                            var warm = x0
+                            for b in chainBanks { warm = bridge(try one(serve, [warm, b.0.weight, b.0.scales, b.1])) }
+                            try checkedEval(warm)
+                            var x = x0
+                            for b in longBanks {
+                                if let ext {
+                                    let s = try one(pre, [x])
+                                    x = bridge(try one(ext, [x, b.0.weight, b.0.scales, b.1, s]))
+                                } else {
+                                    x = bridge(try one(serve, [x, b.0.weight, b.0.scales, b.1]))
+                                }
+                            }
+                            let t0 = DispatchTime.now().uptimeNanoseconds
+                            try checkedEval(x); try fault.check()
+                            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                        }
+                        for (name, ext) in checkedExts {
+                            let ratio = try? withError { fault -> Double in
+                                _ = try timedPre(ext, fault); _ = try timedPre(nil, fault)
+                                var rs = [Double]()
+                                for trial in 0 ..< 16 {
+                                    let ef = trial % 2 == 1
+                                    let a = try timedPre(ef ? ext : nil, fault), b = try timedPre(ef ? nil : ext, fault)
+                                    rs.append(ef ? a / max(b, 1) : b / max(a, 1))
+                                }
+                                return rs.sorted()[rs.count / 2]
+                            }
+                            if let ratio {
+                                let cut = bestPre == nil ? 0.985 : bestRatio * 0.99
+                                let chosen = ratio < cut
+                                say(String(format: "ext-sums+prepass %@ bits=%d/%d same, ratio vs %@ %.4f -> %@",
+                                    name, cases.count, cases.count, serveName, ratio, chosen ? "selected" : "kept"))
+                                if chosen { bestPre = ext; bestRatio = ratio }
+                            }
+                        }
+                        if let bestPre { sums = (pre, bestPre) }
+                    }
+                }
+                // 2. Zero-prepass GDN outProj reuse (4096x2048) with precomputed bridgeSums outside timing.
+                if needGdnExt, !checkedExts.isEmpty {
+                    let gdnExts = checkedExts.filter { $0.name == serveName || $0.name == "pair8_h1" || $0.name == "pair4_h0" }
+                    let pickFrom = gdnExts.isEmpty ? [checkedExts[0]] : gdnExts
+                    if wideQ8GDNSumsMode == "force" {
+                        say("gdn ext-sums \(pickFrom[0].name) bits=\(cases.count)/\(cases.count) same, forced -> selected")
+                        extPick = pickFrom[0].launch
+                    } else {
+                        var bridgeSums = [MLXArray]()
+                        var x = x0
+                        for b in longBanks {
+                            let s = try? one(pre, [x])
+                            guard let s, let y = try? one(serve, [x, b.0.weight, b.0.scales, b.1]) else { bridgeSums.removeAll(); break }
+                            bridgeSums.append(s); x = bridge(y)
+                        }
+                        if !bridgeSums.isEmpty { try? checkedEval(bridgeSums) }
+                        if bridgeSums.count == longBanks.count {
+                            func timedExt(_ ext: Launch?, _ fault: ErrorBox) throws -> Double {
+                                var warm = x0
+                                for b in chainBanks { warm = bridge(try one(serve, [warm, b.0.weight, b.0.scales, b.1])) }
+                                try checkedEval(warm)
+                                var x = x0
+                                for (idx, b) in longBanks.enumerated() {
+                                    let y = ext != nil
+                                        ? try one(ext!, [x, b.0.weight, b.0.scales, b.1, bridgeSums[idx]])
+                                        : try one(serve, [x, b.0.weight, b.0.scales, b.1])
+                                    x = bridge(y)
+                                }
+                                let t0 = DispatchTime.now().uptimeNanoseconds
+                                try checkedEval(x); try fault.check()
+                                return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                            }
+                            var bestRatio = 1.0
+                            for (name, ext) in pickFrom {
+                                let ratio = try? withError { fault -> Double in
+                                    _ = try timedExt(ext, fault); _ = try timedExt(nil, fault)
+                                    var rs = [Double]()
+                                    for trial in 0 ..< 16 {
+                                        let ef = trial % 2 == 1
+                                        let a = try timedExt(ef ? ext : nil, fault), b = try timedExt(ef ? nil : ext, fault)
+                                        rs.append(ef ? a / max(b, 1) : b / max(a, 1))
+                                    }
+                                    return rs.sorted()[rs.count / 2]
+                                }
+                                if let ratio {
+                                    let cut = extPick == nil ? 0.99 : bestRatio * 0.99
+                                    let chosen = ratio < cut
+                                    say(String(format: "gdn ext-sums %@ bits=%d/%d same, ratio vs %@ %.4f -> %@",
+                                        name, cases.count, cases.count, serveName, ratio, chosen ? "selected" : "kept"))
+                                    if chosen { extPick = ext; bestRatio = ratio }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        refs.removeAll()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
-        say(String(format: "serves %@ (%d banks, load %.1f ms)", serveName, all.count, ms))
+        say(String(format: "serves %@%@%@ (%d banks, load %.1f ms)", serveName, sums == nil ? "" : "+extPre", extPick == nil ? "" : "+gdnExt", all.count, ms))
+        if let extPick, let sums { return .both(serve, prepass: sums.prepass, main: sums.main, ext: extPick) }
+        if let extPick { return .extSums(serve, ext: extPick) }
+        if let sums { return .sums(serve, prepass: sums.prepass, main: sums.main) }
         return .kernel(serve)
     }
 

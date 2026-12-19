@@ -959,6 +959,20 @@ enum Qwen4ExpHCFused {
         header: "",
         ensureRowContiguous: true)
 
+    static let normReduceKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_tail_reduce",
+        inputNames: ["hyper", "yp", "ys", "tgate", "inject", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: normReduceSource,
+        header: """
+            template <typename T>
+            inline T hcr_sigmoid(T x) {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+            }
+            """,
+        ensureRowContiguous: true)
+
     private static let sharedBranchKernel = MLXFast.metalKernel(
         name: "qwen4_hc_prefill_shared_branch",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -1232,6 +1246,74 @@ private let normSource = """
         float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
+    }
+    """
+
+// Same as `normSource` with `RESIDUAL=true`, fusing `WideGroupTail.reduce`
+// (`8` rank-order BF16 additions + gated shared value) in registers once per
+// token across all 4 streams (`grid: (512, 1, w)` — 1x `yp`/`ys` read).
+private let normReduceSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint nthreads = threads_per_threadgroup.x;
+    const uint tok = threadgroup_position_in_grid.z;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint nsimd = nthreads / 32;
+    const size_t tok_base = size_t(tok) * 4 * H + lid * 4;
+    const T ss = hcr_sigmoid(tgate[tok]);
+    T b[4];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) {
+        const size_t ch = size_t(lid) * 4 + size_t(i);
+        T acc_r = T(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint kr = 0; kr < 8u; ++kr) {
+            acc_r = T(float(acc_r) + float(yp[(size_t(tok) * 8u + kr) * H + ch]));
+        }
+        const T ws_r = ss * ys[size_t(tok) * H + ch];
+        b[i] = acc_r + ws_r;
+    }
+    float xs[4][4];
+    float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        const T g = inject[tok * 4 + s];
+        const size_t base = tok_base + size_t(s) * H;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) {
+            T weighted = b[i] * g;
+            T h = hyper[base + i] + weighted;
+            hidden[base + i] = h;
+            float y = static_cast<float>(h);
+            xs[s][i] = y;
+            float sq = y * y;
+            total[s] = sq + total[s];
+        }
+    }
+    threadgroup float shared[4][32];
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        float partial = simd_sum(total[s]);
+        if (lane == 0) {
+            shared[s][simd_gid] = partial;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        float value = (lane < nsimd) ? shared[s][lane] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        float r = metal::precise::rsqrt(shifted);
+        const size_t base = tok_base + size_t(s) * H;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) {
+            float scaled = xs[s][i] * r;
+            float factor = 1.0f + static_cast<float>(weight[size_t(s) * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed[base + i] = static_cast<T>(out);
+        }
     }
     """
 
@@ -3883,6 +3965,8 @@ extension Qwen4ExpHCFused {
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
     nonisolated(unsafe) private static var wideHCSets: [Int: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)] = [:]
+    nonisolated(unsafe) private static var wideReduceEnabledWidths: Set<Int> = []
+    static var wideReduceReady: Bool { launchCacheLock.withLock { wideReduceEnabledWidths.contains(32) } }
     static let wideHCSplit: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4021,7 +4105,8 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
     }
     static func applyWide(
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
+        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil,
+        tailReduce: Qwen4ExpWideGroupTail.PendingReduce? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
         guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
@@ -4034,11 +4119,40 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
-            [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
-            template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
-            grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        let deferred: Qwen4ExpWideGroupTail.PendingReduce?
+        if let tailReduce {
+            deferred = tailReduce
+        } else if let pending, override == nil, wideReduceReady {
+            deferred = Qwen4ExpWideGroupTail.takePending(for: pending.branch)
+        } else {
+            deferred = nil
+        }
+        let n: [MLXArray]
+        if let deferred, let inject = pending?.inject {
+            let fused = normReduceKernel(
+                [hyper, deferred.yp, deferred.ys, deferred.gate, inject, mixer.hcNorm.weight, eps, inv],
+                template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048)],
+                grid: (512, 1, w), threadGroup: (512, 1, 1),
+                outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+            if fused.count == 2 {
+                n = fused
+            } else {
+                guard let resolved = deferred.reduce([deferred.yp, deferred.ys, deferred.gate]).first else {
+                    return nil
+                }
+                n = normKernel(
+                    [hyper, resolved, inject, mixer.hcNorm.weight, eps, inv],
+                    template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", true)],
+                    grid: (512, 4, w), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+            }
+        } else {
+            n = normKernel(
+                [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
+                template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
+                grid: (512, 4, w), threadGroup: (512, 1, 1),
+                outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        }
         guard n.count == 2 else { return nil }
         let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
         guard p.count == 2 else { return nil }
@@ -4047,7 +4161,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         return (res ? n[0] : hyper, u[0], u[1])
     }
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
-        launchCacheLock.withLock { wideHCSets = [:] }
+        launchCacheLock.withLock { wideHCSets = [:]; wideReduceEnabledWidths = [] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
@@ -4159,6 +4273,75 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
+            if let set = chosen?.set, Qwen4ExpWideGroupTail.reduceFusedEnabled,
+                let red = Qwen4ExpWideGroupTail.makeReduceLaunch(rows: w)
+            {
+                let rs = (0 ..< min(6, cold.count)).map { i -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) in
+                    let k = 0x5752_4400 + UInt64(w * 16 + i)
+                    let h = (MLXRandom.normal([1, w, 8192], key: MLXRandom.key(k)) * 0.25).asType(.bfloat16)
+                    let yp = (MLXRandom.normal([8 * w, 2048], key: MLXRandom.key(k + 1)) * 0.25).asType(.bfloat16)
+                    let ys = (MLXRandom.normal([w, 2048], key: MLXRandom.key(k + 2)) * 0.25).asType(.bfloat16)
+                    let tg = (MLXRandom.normal([w], key: MLXRandom.key(k + 3)) * 1.5).asType(.bfloat16)
+                    let ij = (MLXRandom.normal([1, w, 4], key: MLXRandom.key(k + 4)) * 0.25).asType(.bfloat16)
+                    eval(h, yp, ys, tg, ij)
+                    return (h, yp, ys, tg, ij)
+                }
+                var ok = !rs.isEmpty
+                for (i, s) in rs.enumerated() where ok {
+                    let pr = Qwen4ExpWideGroupTail.PendingReduce(yp: s.1, ys: s.2, gate: s.3, reduce: red)
+                    guard let yRef = red([s.1, s.2, s.3]).first,
+                        let r = applyWide(cold[i], hyper: s.0, pending: (yRef.reshaped(1, w, 2048), s.4), using: set),
+                        let g = applyWide(cold[i], hyper: s.0, pending: (s.2.reshaped(1, w, 2048), s.4), using: set, tailReduce: pr)
+                    else { ok = false; break }
+                    let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
+                              arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
+                              arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
+                    eval(eq)
+                    if !eq.allSatisfy({ $0.item(Bool.self) }) { ok = false }
+                }
+                var rMsg = ok ? "\(rs.count) checks exact" : "mismatch"
+                var rEnabled = false
+                if ok {
+                    if Qwen4ExpWideGroupTail.reduceFuseMode == "force" {
+                        rEnabled = true
+                    } else {
+                        let rxs = Array(rs.prefix(2))
+                        func rSweep(_ fused: Bool) -> Double {
+                            var ns: UInt64 = 0
+                            for (idx, m) in cold.enumerated() {
+                                let s = rxs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                                if fused {
+                                    let pr = Qwen4ExpWideGroupTail.PendingReduce(yp: s.1, ys: s.2, gate: s.3, reduce: red)
+                                    if let g = applyWide(m, hyper: s.0, pending: (s.2.reshaped(1, w, 2048), s.4), using: set, tailReduce: pr) {
+                                        eval(g.0, g.1, g.2)
+                                    }
+                                } else if let y = red([s.1, s.2, s.3]).first,
+                                    let g = applyWide(m, hyper: s.0, pending: (y.reshaped(1, w, 2048), s.4), using: set)
+                                {
+                                    eval(g.0, g.1, g.2)
+                                }
+                                ns += DispatchTime.now().uptimeNanoseconds - t0
+                            }
+                            return Double(ns) / 1e6
+                        }
+                        func rRace() -> Double {
+                            _ = rSweep(false); _ = rSweep(true)
+                            var bt = 0.0, ft = 0.0
+                            for it in 0 ..< 4 {
+                                if it % 2 == 0 { bt += rSweep(false); ft += rSweep(true) }
+                                else { ft += rSweep(true); bt += rSweep(false) }
+                            }
+                            return bt > 0 ? ft / bt : 9.9
+                        }
+                        var ratio = rRace()
+                        if ratio >= 0.99 && ratio < 1.15 { ratio = rRace(); rMsg += ", re-raced" }
+                        rMsg += String(format: ", ratio=%.4f", ratio)
+                        rEnabled = ratio < 0.99
+                    }
+                }
+                if rEnabled { launchCacheLock.withLock { _ = wideReduceEnabledWidths.insert(w) } }
+                FileHandle.standardError.write(Data("[qwen4-wide-hc-reduce] W=\(w): \(rMsg) -> \(rEnabled ? "ENABLED" : "off")\n".utf8))
+            }
         }
     }
 }
