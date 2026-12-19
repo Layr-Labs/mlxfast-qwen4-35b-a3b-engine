@@ -424,12 +424,14 @@ struct HcnStage8BCF {
   void store(threadgroup T* dst, int off0, int off1) const thread {
     _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 4; i++) {
+      const uint2 pw = uint2(words[2 * i], words[2 * i + 1]);
+      const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+      const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
       vec<T, 8> v;
-      _Pragma("clang loop unroll(full)")
-      for (short j = 0; j < 8; j++) {
-        uint32_t q = (words[2 * i + (j >> 2)] >> (8 * (j & 3))) & 0xffu;
-        v[j] = static_cast<T>(s * float(q) + b);
-      }
+      v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
+      v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
+      v[4] = static_cast<T>(s * float(ev.z) + b); v[5] = static_cast<T>(s * float(od.z) + b);
+      v[6] = static_cast<T>(s * float(ev.w) + b); v[7] = static_cast<T>(s * float(od.w) + b);
       *(threadgroup vec<T, 8>*)(dst + (i >> 1) * 1024 + ((i & 1) ? off1 : off0)) = v;
     }
   }
@@ -484,7 +486,7 @@ for (int step = 0; step < R/64; step++) {
     else threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-_Pragma("clang loop unroll(disable)")
+_Pragma("clang loop unroll(full)")
 for (short r = 0; r < 2; r++) {
   const int outRow = m + fc.y + r*8;
   const device T* xr = xn + size_t(outRow)*(4*H) + h + fc.x;
@@ -559,21 +561,27 @@ if (threadgroup_position_in_grid.x == 0) {
           if (bits == 4) {
             _Pragma("clang loop unroll(full)")
             for (int i = 0; i < NW; i++) {
+              const uint w = wv[i];
+              const half2 n0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 n1 = as_type<half2>(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 n2 = as_type<half2>(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 n3 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
               vec<T, 8> v;
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; j++) {
-                v[j] = static_cast<T>(s * float((wv[i] >> (4 * j)) & 0xfu) + b);
-              }
+              v[0] = static_cast<T>(s * float(n0.x) + b); v[1] = static_cast<T>(s * float(n1.x) + b);
+              v[2] = static_cast<T>(s * float(n2.x) + b); v[3] = static_cast<T>(s * float(n3.x) + b);
+              v[4] = static_cast<T>(s * float(n0.y) + b); v[5] = static_cast<T>(s * float(n1.y) + b);
+              v[6] = static_cast<T>(s * float(n2.y) + b); v[7] = static_cast<T>(s * float(n3.y) + b);
               *(threadgroup vec<T, 8>*)(dst + 8 * i) = v;
             }
           } else if (bits == 8) {
             _Pragma("clang loop unroll(full)")
             for (int i = 0; i < NW; i++) {
+              const uint w = wv[i];
+              const half2 ev = as_type<half2>((w & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+              const half2 od = as_type<half2>(((w >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
               vec<T, 4> v;
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 4; j++) {
-                v[j] = static_cast<T>(s * float((wv[i] >> (8 * j)) & 0xffu) + b);
-              }
+              v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
+              v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
               *(threadgroup vec<T, 4>*)(dst + 4 * i) = v;
             }
           } else if (bits == 5) {

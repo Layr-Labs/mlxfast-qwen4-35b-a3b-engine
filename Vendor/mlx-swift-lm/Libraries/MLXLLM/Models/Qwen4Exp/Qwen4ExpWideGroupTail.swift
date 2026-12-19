@@ -48,8 +48,6 @@ enum Qwen4ExpWideGroupTail {
     static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
 
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
-    /// Load-time diagnostics only: put back (or clear) the selection for `rows`.
-    static func set(rows: Int, _ l: Launches?) { lock.withLock { selected[rows] = l } }
 
     static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),

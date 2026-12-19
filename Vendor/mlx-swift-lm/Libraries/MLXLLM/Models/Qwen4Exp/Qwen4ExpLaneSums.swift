@@ -69,13 +69,14 @@ enum Qwen4ExpLaneSums {
         // 1, 2, 4, 8, 16, whose first log2(N) steps each keep half the values.
         template <int M, int STRIDE>
         struct Qwen4LaneHalve {
-          static inline float run(const thread float* v, uint lane) {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint lane) {
             const bool upper = (lane & uint(STRIDE)) != 0u;
             float next[M / 2];
             _Pragma("clang loop unroll(full)")
             for (int i = 0; i < M / 2; ++i) {
-              const float keep = upper ? v[2 * i + 1] : v[2 * i];
-              const float send = upper ? v[2 * i] : v[2 * i + 1];
+              const float va = v[2 * i], vb = v[2 * i + 1];
+              const float keep = select(va, vb, upper);
+              const float send = select(vb, va, upper);
               next[i] = keep + simd_shuffle_xor(send, ushort(STRIDE));
             }
             return Qwen4LaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
@@ -83,7 +84,7 @@ enum Qwen4ExpLaneSums {
         };
         template <int STRIDE>
         struct Qwen4LaneHalve<1, STRIDE> {
-          static inline float run(const thread float* v, uint) {
+          __attribute__((always_inline)) static inline float run(const thread float* v, uint) {
             float x = v[0];
             _Pragma("clang loop unroll(full)")
             for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
@@ -91,7 +92,7 @@ enum Qwen4ExpLaneSums {
           }
         };
         template <int N>
-        inline float qwen4_lane_sum(const thread float* v, uint lane) {
+        __attribute__((always_inline)) inline float qwen4_lane_sum(const thread float* v, uint lane) {
           static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16, "lane sums: N a power of two <= 16");
           return Qwen4LaneHalve<N, 1>::run(v, lane);
         }

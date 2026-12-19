@@ -507,8 +507,10 @@ enum Qwen4ExpVerifyFold8 {
                 float s[ROWS], b[ROWS];
                 _Pragma("clang loop unroll(full)")
                 for (int r = 0; r < ROWS; ++r) {
-                    bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
-                    bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+                    bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
                     const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
                     s[r] = float(as_type<T>(sb.x));
                     b[r] = float(as_type<T>(sb.y));

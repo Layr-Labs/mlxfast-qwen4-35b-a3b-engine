@@ -31,7 +31,7 @@ enum Qwen4ExpMagicDecode {
     static let define = """
         using namespace metal;
         #define QWEN4_MAGIC_DECODE \(enabled ? 1 : 0)
-        inline float qwen4_magic_u(uint v) { return as_type<float>(0x4B000000u | v) - 8388608.0f; }
+        __attribute__((always_inline)) inline float qwen4_magic_u(uint v) { return float(half(ushort(v))); }
 
         """
 }

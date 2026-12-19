@@ -2696,14 +2696,16 @@ private let readsFirstUpmixSource = """
     const uint lt = (lane / 4) % 4;
     const uint ls = lane % 4;
     // Every read first.
-    uchar4 lo[4], hi[4];
+    half4 lo[4], hi[4];
     float scale[4], bias[4];
     _Pragma("clang loop unroll(full)")
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
-        lo[s] = as_type<uchar4>(words.x);
-        hi[s] = as_type<uchar4>(words.y);
+        const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        lo[s] = half4(ev.x, od.x, ev.y, od.y);
+        hi[s] = half4(ev.z, od.z, ev.w, od.w);
         scale[s] = float(scales[row * 4 + lane / 8]);
         bias[s] = float(biases[row * 4 + lane / 8]);
     }
@@ -2714,19 +2716,18 @@ private let readsFirstUpmixSource = """
     _Pragma("clang loop unroll(full)")
     for (int t = 0; t < TOKENS; ++t) {
         const device packed_ushort4* a = (const device packed_ushort4*)(act + t * 256 + lane * 8);
-        const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
-        const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-        float xv[8];
+        const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+        const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
         float sum = 0.0f;
         _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+        for (int i = 0; i < 4; ++i) sum += a0[i];
         _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+        for (int i = 0; i < 4; ++i) sum += a1[i];
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 4; ++s) {
             float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
-            for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+            for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
+            for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
             v[t * 4 + s] = scale[s] * accum + sum * bias[s];
         }
     }
@@ -3295,18 +3296,23 @@ private let windowPairProjectionHeader = """
 
     using namespace metal;
     template <typename T, int N, int R>
-    inline void hc_pair_load(
+    __attribute__((always_inline)) inline void hc_pair_load(
         const device uint* w, const device T* scales, const device T* biases,
-        uint row0, uint col, thread uchar4 (&q)[R][N / 4], thread float (&s)[R], thread float (&b)[R]) {
+        uint row0, uint col, thread half4 (&q)[R][N / 4], thread float (&s)[R], thread float (&b)[R]) {
         _Pragma("clang loop unroll(full)")
         for (int r = 0; r < R; ++r) {
             const uint pos = (row0 + uint(r)) * 8192u + col;
             if (N == 8) {
                 const uint2 pw = uint2(*(const device packed_uint2*)(w + pos / 4u));
-                q[r][0] = as_type<uchar4>(pw.x);
-                q[r][1] = as_type<uchar4>(pw.y);
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                q[r][0] = half4(ev.x, od.x, ev.y, od.y);
+                q[r][1] = half4(ev.z, od.z, ev.w, od.w);
             } else {
-                q[r][0] = as_type<uchar4>(w[pos / 4u]);
+                const uint pw1 = w[pos / 4u];
+                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                q[r][0] = half4(ev.x, od.x, ev.y, od.y);
             }
             s[r] = float(scales[pos / 64u]);
             b[r] = float(biases[pos / 64u]);
@@ -3333,7 +3339,7 @@ private let windowPairProjectionHeader = """
         #pragma clang loop unroll(disable)
         for (int p = 0; p < PASSES; ++p) {
             if (p > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            uchar4 qa[HOIST ? STEP : 1][R][N / 4];
+            half4 qa[HOIST ? STEP : 1][R][N / 4];
             float sa[HOIST ? STEP : 1][R], ba[HOIST ? STEP : 1][R];
             if (HOIST) {
                 _Pragma("clang loop unroll(full)")
@@ -3347,7 +3353,7 @@ private let windowPairProjectionHeader = """
             for (int u = 0; u < STEP; ++u) {
                 const uint local_b = sg * uint(STEP) + uint(u);
                 const uint col = ((uint(p * PBLOCKS) + local_b) * 32u + lane) * uint(N);
-                uchar4 q[R][N / 4];
+                half4 q[R][N / 4];
                 float s[R], bias[R];
                 if (HOIST) {
                     _Pragma("clang loop unroll(full)")
@@ -3375,7 +3381,7 @@ private let windowPairProjectionHeader = """
                         float dot = 0.0f;
                         _Pragma("clang loop unroll(full)")
                         for (int j = 0; j < N / 4; ++j) {
-                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * q[r][j][k];
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(q[r][j][k]);
                         }
                         const float value = s[r] * dot + sum * bias[r];
                         partial[(uint(t * R + r) * uint(PBLOCKS) + local_b) * 32u + lane] = value;
@@ -3722,14 +3728,16 @@ extension Qwen4ExpHCFused {
         const uint column = tg * 4u + sg;
         const uint lt = (lane / 4u) % 4u;
         const uint ls = lane % 4u;
-        uchar4 lo[4], hi[4];
+        half4 lo[4], hi[4];
         float scale[4], bias[4];
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 4; ++s) {
             const uint row = column + uint(s) * 2048u;
             const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
-            lo[s] = as_type<uchar4>(words.x);
-            hi[s] = as_type<uchar4>(words.y);
+            const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            lo[s] = half4(ev.x, od.x, ev.y, od.y);
+            hi[s] = half4(ev.z, od.z, ev.w, od.w);
             scale[s] = float(scales[row * 4u + lane / 8u]);
             bias[s] = float(biases[row * 4u + lane / 8u]);
         }
@@ -3749,19 +3757,18 @@ extension Qwen4ExpHCFused {
             for (int t = 0; t < 4; ++t) {
                 const device packed_ushort4* a =
                     (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
-                const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0]));
-                const vec<T, 4> a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-                float xv[8];
+                const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+                const float4 a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
                 float sum = 0.0f;
                 _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
+                for (int i = 0; i < 4; ++i) sum += a0[i];
                 _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+                for (int i = 0; i < 4; ++i) sum += a1[i];
                 _Pragma("clang loop unroll(full)")
                 for (int s = 0; s < 4; ++s) {
                     float accum = 0.0f;
-                    for (int i = 0; i < 4; ++i) accum += xv[i] * lo[s][i];
-                    for (int i = 0; i < 4; ++i) accum += xv[4 + i] * hi[s][i];
+                    for (int i = 0; i < 4; ++i) accum += a0[i] * float(lo[s][i]);
+                    for (int i = 0; i < 4; ++i) accum += a1[i] * float(hi[s][i]);
                     v[t * 4 + s] = scale[s] * accum + sum * bias[s];
                 }
             }
@@ -3891,11 +3898,11 @@ inline void hc_wide_project(
  for (int ch = 0; ch < CH; ++ch) for (int o = 0; o < OWN; ++o) acc[ch][o] = 0.0f;
  #pragma clang loop unroll(disable)
  for (int p = 0; p < 4; ++p) {
-  uchar4 qa[STEP][R][N / 4]; float sa[STEP][R], ba[STEP][R];
+  half4 qa[STEP][R][N / 4]; float sa[STEP][R], ba[STEP][R];
   _Pragma("clang loop unroll(full)")
   for (int u = 0; u < STEP; ++u)
    hc_pair_load<T, N, R>(wt, sc, bi, row0, ((uint(p * PBLOCKS) + sg * uint(STEP) + uint(u)) * 32u + lane) * uint(N), qa[u], sa[u], ba[u]);
-  #pragma clang loop unroll(disable)
+  _Pragma("clang loop unroll(full)")
   for (int ch = 0; ch < CH; ++ch) {
    if (p > 0 || ch > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
    _Pragma("clang loop unroll(full)")
@@ -3911,7 +3918,7 @@ inline void hc_wide_project(
      for (int r = 0; r < R; ++r) {
       float dot = 0.0f;
       _Pragma("clang loop unroll(full)")
-      for (int j = 0; j < N / 4; ++j) for (int k = 0; k < 4; ++k) dot += xv[j][k] * qa[u][r][j][k];
+      for (int j = 0; j < N / 4; ++j) for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(qa[u][r][j][k]);
       partial[(uint(t * R + r) * uint(PBLOCKS) + lb) * 32u + lane] = sa[u][r] * dot + sum * ba[u][r];
      }
     }
@@ -3952,11 +3959,14 @@ if (tg == 512u) {
  return;
 }
 const uint column = tg * 4u + sg, lt = (lane / 4u) % 4u, ls = lane % 4u;
-uint2 words[4]; float scale[4], bias[4];
+half4 lo[4], hi[4]; float scale[4], bias[4];
 _Pragma("clang loop unroll(full)")
 for (int s = 0; s < 4; ++s) {
  const uint row = column + uint(s) * 2048u;
- words[s] = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+ const uint2 ws = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
+ const half4 ev = as_type<half4>((ws & 0x00ff00ffu) | 0x64006400u) - half(1024);
+ const half4 od = as_type<half4>(((ws >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+ lo[s] = half4(ev.x, od.x, ev.y, od.y); hi[s] = half4(ev.z, od.z, ev.w, od.w);
  scale[s] = float(scales[row * 4u + lane / 8u]); bias[s] = float(biases[row * 4u + lane / 8u]);
 }
 #pragma clang loop unroll(disable)
@@ -3968,16 +3978,15 @@ for (int h = 0; h < W / 4; ++h) {
  #pragma clang loop unroll(full)
  for (int t = 0; t < 4; ++t) {
   const device packed_ushort4* a = (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
-  const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0])), a1 = as_type<vec<T, 4>>(ushort4(a[1]));
-  float xv[8], sum = 0.0f;
-  for (int i = 0; i < 4; ++i) { sum += a0[i]; xv[i] = a0[i]; }
-  for (int i = 0; i < 4; ++i) { sum += a1[i]; xv[4 + i] = a1[i]; }
+  const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0]))), a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+  float sum = 0.0f;
+  for (int i = 0; i < 4; ++i) sum += a0[i];
+  for (int i = 0; i < 4; ++i) sum += a1[i];
   _Pragma("clang loop unroll(full)")
   for (int s = 0; s < 4; ++s) {
-   uchar4 lo = as_type<uchar4>(words[s].x), hi = as_type<uchar4>(words[s].y);
    float acc = 0.0f;
-   for (int i = 0; i < 4; ++i) acc += xv[i] * lo[i];
-   for (int i = 0; i < 4; ++i) acc += xv[4 + i] * hi[i];
+   for (int i = 0; i < 4; ++i) acc += a0[i] * float(lo[s][i]);
+   for (int i = 0; i < 4; ++i) acc += a1[i] * float(hi[s][i]);
    v[t * 4 + s] = scale[s] * acc + sum * bias[s];
   }
  }

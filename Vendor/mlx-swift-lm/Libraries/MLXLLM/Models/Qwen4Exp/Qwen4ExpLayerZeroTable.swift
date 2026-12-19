@@ -45,6 +45,8 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
     let injection: MLXArray
     let widths: Set<Int>
     let pairs: Bool
+    let canSkipMixer: Bool
+    let hiddenSize: Int
     let convDim: Int
     let valueDim: Int
     let numVHeads: Int
@@ -52,13 +54,15 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
 
     private init(
         layer: Qwen4ExpDecoderLayer, gdn: Qwen35GatedDeltaNet, projection: MLXArray,
-        injection: MLXArray, widths: Set<Int>, pairs: Bool
+        injection: MLXArray, widths: Set<Int>, pairs: Bool, canSkipMixer: Bool, hiddenSize: Int
     ) {
         self.layer = layer
         self.projection = projection
         self.injection = injection
         self.widths = widths
         self.pairs = pairs
+        self.canSkipMixer = canSkipMixer
+        self.hiddenSize = hiddenSize
         self.convDim = gdn.convDim
         self.valueDim = gdn.valueDim
         self.numVHeads = gdn.numVHeads
@@ -103,9 +107,9 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
         )
     }
 
-    /// Layer 0 of one verify window: the mixer as the plain branch makes it
-    /// (read only where the table's projection is not taken) with the
-    /// table's injection, and the table's input projection.
+    /// Layer 0 of one verify window: when `qwen4DeferredVerify` consumes
+    /// `projection` directly (so `mixed` values are unread), skip constructing
+    /// `attnHyperConnection(x)` completely (`hyper` is `keep(x)` unchanged).
     static func prepared(_ layer: Qwen4ExpDecoderLayer, _ input: Qwen4ExpDecoderLayer.Residual)
         -> Qwen4ExpDecoderLayer.PreparedInput?
     {
@@ -113,7 +117,17 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
             x.ndim == 3, x.dim(0) == 1, table.widths.contains(x.dim(1)),
             let ids = ids(of: x), ids.dim(1) == x.dim(1)
         else { return nil }
-        let (mixed, hyper, _) = layer.attnHyperConnection(Qwen4ExpActivation.keep(x))
+        let kept = Qwen4ExpActivation.keep(x)
+        let mixed: MLXArray
+        let hyper: MLXArray
+        if table.canSkipMixer, Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpGDNDeferred.active(positions: x.dim(1))
+        {
+            hyper = kept
+            mixed = kept[0..., 0..., 0 ..< table.hiddenSize]
+        } else {
+            (mixed, hyper, _) = layer.attnHyperConnection(kept)
+        }
         let rows = table.rows(ids)
         lock.withLock { servedWindows += 1 }
         return .init(mixer: (hyper, mixed, rows.inject), projection: rows.projection)
@@ -131,8 +145,21 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
         else { return nil }
         let first = Qwen4ExpActivation.keep(x)
         let second = Qwen4ExpActivation.keep(y)
-        let (mixedA, hyperA, _) = layer.attnHyperConnection(first)
-        let (mixedB, hyperB, _) = layer.attnHyperConnection(second)
+        let mixedA: MLXArray
+        let hyperA: MLXArray
+        let mixedB: MLXArray
+        let hyperB: MLXArray
+        if table.canSkipMixer, Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpGDNDeferred.active(positions: 4)
+        {
+            hyperA = first
+            mixedA = first[0..., 0..., 0 ..< table.hiddenSize]
+            hyperB = second
+            mixedB = second[0..., 0..., 0 ..< table.hiddenSize]
+        } else {
+            (mixedA, hyperA, _) = layer.attnHyperConnection(first)
+            (mixedB, hyperB, _) = layer.attnHyperConnection(second)
+        }
         let both = table.rows(concatenated([a, b], axis: 1))
         func slice(_ r: Range<Int>) -> Qwen35GatedDeltaNet.PairedProjection {
             let p = both.projection
@@ -242,9 +269,18 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
                 if aligned < vocabulary { try build([vocabulary - 4]) }
                 let buildPeak = Memory.peakMemory - peakBefore
                 let buildMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+                let skipMixer: Bool = {
+                    guard gdn.qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
+                        Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
+                        case .sigmoid = gdn.norm.gateActivation, gdn.conv1d.bias == nil,
+                        !(gdn.inProjQKV is HadamardQuantizedLinear)
+                    else { return false }
+                    return true
+                }()
+                let hiddenDim = layer.attnHyperConnection.hiddenSize
                 let table = Qwen4ExpLayerZeroTable(
                     layer: layer, gdn: gdn, projection: projection, injection: injection,
-                    widths: [], pairs: false)
+                    widths: [], pairs: false, canSkipMixer: skipMixer, hiddenSize: hiddenDim)
 
                 // Check each window shape serving uses against its own live launches.
                 var generator = SplitMix(seed: 0x4C30_5442)
@@ -358,7 +394,7 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
                 try fault.check()
                 let final = Qwen4ExpLayerZeroTable(
                     layer: layer, gdn: gdn, projection: projection, injection: injection,
-                    widths: widths, pairs: pairs)
+                    widths: widths, pairs: pairs, canSkipMixer: skipMixer, hiddenSize: hiddenDim)
                 lock.withLock { installed = final }
                 log(
                     String(

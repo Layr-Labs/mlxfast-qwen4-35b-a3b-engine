@@ -42,7 +42,7 @@ package enum CBv2CopiedVerify {
     /// Read only available backing, never evaluate a lazy view or wait on a
     /// proposal. A miss keeps the original concatenation and submission order.
     static func pack(seed: Int32, drafts: [MLXArray]) throws -> MLXArray? {
-        guard (1 ... 3).contains(drafts.count) else { return nil }
+        guard (1 ... max(3, CBv2CopiedWide.depth)).contains(drafts.count) else { return nil }
         return try withError { fault -> MLXArray? in
             var ids = [seed]
             ids.reserveCapacity(1 + drafts.count)
