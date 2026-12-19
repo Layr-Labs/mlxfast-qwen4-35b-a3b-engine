@@ -3259,6 +3259,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 rescoreK: Qwen4ExpDraftDepthList.resolvedRescoreK(
                     modelType: target.configuration.modelType))
         }
+        prepareDraftTopK(head)
+    }
+
+    private func prepareDraftTopK(_ head: QuantizedLinear) {
+        let k = Qwen4ExpDraftDepthList.resolvedRescoreK(
+            modelType: target.configuration.modelType)
+        let rows = head.weight.dim(0)
+        var sizes = Self.qwen4MoEDraftVocabularyTiers.filter { $0 < rows }
+        if Self.draftListHighEnabled, Self.qwen4ControlTokenStart < rows {
+            sizes.append(Self.qwen4ControlTokenStart)
+        }
+        if let forced = Self.draftVocabularyOverride, let prefix = forced, prefix < rows {
+            sizes.append(prefix)
+        }
+        Qwen4ExpDraftTopK.preCheck(
+            k: k, sizes: sizes, head: head,
+            logits: { x, count in self.leadingRowLogits(hidden: x, rows: count) },
+            stock: { x, row, count in
+                self.rescoredDraft(
+                    hidden: x, row: row, columns: nil, k: k, leading: count, allowFast: false)
+            })
     }
 
     private func draftHeadRows(_ head: QuantizedLinear) -> DraftHeadRows? {
@@ -3520,7 +3541,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `k == Qwen4ExpDraftDepthList.blockMode`: the best of every 1,024-row
     /// block of the `leading` rows plus every later column.
     private func rescoredDraft(
-        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int
+        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int,
+        allowFast: Bool = true
     ) -> MLXArray? {
         guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             !target.configuration.tieWordEmbeddings, k != 0
@@ -3539,7 +3561,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 : winners
         } else {
             let count = min(k, flat.dim(0))
-            positions = argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
+            if allowFast, columns == nil,
+                let token = Qwen4ExpDraftTopK.rescored(
+                    hidden: hidden, flat: flat, k: count, head: head)
+            {
+                return token
+            }
+            positions =
+                (allowFast ? Qwen4ExpDraftTopK.select(flat, k: count) : nil)
+                ?? argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
         }
         let ids = (columns.map { take($0, positions) } ?? positions).asType(.int32)
         let exact = quantizedMM(
@@ -4141,15 +4171,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
-        // Keep the adjacent window. If both windows hold, their paired
-        // lead would prepare the first layers of a pair the wide verifier
-        // cannot adopt. Only suppress that lookahead on a capable target.
-        // The planner still checks the actual proposal and all constraints.
-        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
-            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
-        {
-            return nil
-        }
         return copy.predictNextLongCopyWindow(
             currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }
@@ -4625,16 +4646,9 @@ enum Qwen4ExpMTPCompress {
         return (before, bytes(of: replacement))
     }
 
-    static let hcDownBitsOverride: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
-        return 6
-    }()
 
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
         guard let b = profile.bits, Device.defaultDevice().deviceType == .gpu else { return }
-        let hcDown = hcDownBitsOverride
         var swapped = 0
         var beforeTotal = 0
         var afterTotal = 0
@@ -4648,12 +4662,9 @@ enum Qwen4ExpMTPCompress {
         step(mtp, "fc_embedding", mtp.fcEmbedding, b.fcE)
         step(mtp, "fc_hidden", mtp.fcHidden, b.fcH)
         step(mtp.hyperConnectionMixer, "input_mix_weight_up", mtp.hyperConnectionMixer.inputMixWeightUp, b.hcUp)
-        step(mtp.hyperConnectionMixer, "input_mix_weight_down", mtp.hyperConnectionMixer.inputMixWeightDown, hcDown)
         for layer in mtp.layers {
             step(layer.attnHyperConnection, "input_mix_weight_up", layer.attnHyperConnection.inputMixWeightUp, b.hcUp)
-            step(layer.attnHyperConnection, "input_mix_weight_down", layer.attnHyperConnection.inputMixWeightDown, hcDown)
             step(layer.mlpHyperConnection, "input_mix_weight_up", layer.mlpHyperConnection.inputMixWeightUp, b.hcUp)
-            step(layer.mlpHyperConnection, "input_mix_weight_down", layer.mlpHyperConnection.inputMixWeightDown, hcDown)
             if let attn = layer.selfAttn {
                 step(attn, "q_proj", attn.qProj, b.qkvIdx)
                 step(attn, "k_proj", attn.kProj, b.qkvIdx)
@@ -4666,6 +4677,6 @@ enum Qwen4ExpMTPCompress {
             Memory.clearCache()
         }
         FileHandle.standardError.write(Data(
-            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp),hcDown=\(hcDown)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
+            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
     }
 }
