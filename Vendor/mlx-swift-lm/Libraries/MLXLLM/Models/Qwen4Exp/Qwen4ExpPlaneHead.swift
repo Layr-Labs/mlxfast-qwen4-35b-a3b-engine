@@ -81,15 +81,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
-    /// Column equalization of the pair8 FP4 screen: one load-time factor
-    /// `s_k >= 1` per input channel (column RMS^0.75 of the head, from a fixed
-    /// 1-in-61 row sample of the weights, normalised to min 1). The FP4 codes
-    /// approximate `w / s` with one scale per row; the scan reads `s * x`
-    /// (the same matmul, the same bytes), and every row bound is the measured
-    /// residual of `w - alpha * s * c`, so tokens stay the full head's. About
-    /// 2 % tighter bounds than per-row FP4 alone (offline, real head).
-    /// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_PAIR8_COLEQ=0` (all `s = 1`: bit-identical
-    /// to the plain kernels).
     static let pair8ColEq: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_PAIR8_COLEQ"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1547,7 +1538,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             }
         }
 
-        // Single-row exact 6-bit logit for draft token seeding directly from checkpoint.
         template <typename T>
         inline float plane_exact_row_raw(
             const device uint* w, const device T* scales, const device T* biases,
@@ -1570,38 +1560,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             return simd_sum(acc);
         }
 
-        // Exact 6-bit packed-head partials directly from checkpoint weights (zero lower plane).
-        template <typename T, int TC>
-        inline void plane_exact_raw(
-            const device uint* w, const device T* scales, const device T* biases,
-            const device float* terms, uint tile, uint open, uint lane,
-            thread float (&result)[TC][4]
-        ) {
-            const device ushort* base_w = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
-            for (uint k = 0; k < 8; ++k) {
-                const device ushort* src = base_w + k * 96u;
-                float wf[4][12], sc[4], bi[4];
-                for (uint r = 0; r < 4; ++r) {
-                    const device ushort* v = src + r * 768u;
-                    const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
-                    plane_fragments_raw(bits, wf[r]);
-                    const uint idx = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
-                    sc[r] = float(scales[idx]);
-                    bi[r] = float(biases[idx]);
-                }
-                for (int t = 0; t < TC; ++t) {
-                    if ((open & (1u << t)) == 0) continue;
-                    const device float* p = terms + (uint(t) * 8u + k) * 288u;
-                    float xt[8];
-                    for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
-                    plane_scale(xt);
-                    const float sum = p[256u + lane];
-                    for (int r = 0; r < 4; ++r) {
-                        result[t][r] += plane_dot(wf[r], xt, sc[r], bi[r], sum);
-                    }
-                }
-            }
-        }
         """
 
     /// 16-bit exact factor codec (`s == bf16(-b / n)`, `n in [29, 60]`).
@@ -1936,23 +1894,45 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
           hits &= hits - 1u;
           const uint tile = first + at;
           const uint open = simd_shuffle(wanted, ushort(at));
-          float result[TC][4] = {};
-          plane_exact_raw<T, TC>(w, scales, biases, terms, tile, open, lane, result);
           const int ids = metal::min(4, LIMIT - int(tile) * 4);
-          for (int t = 0; t < TC; ++t) {
-            if ((open & (1u << t)) == 0u) continue;
-            const float val = qwen4_lane_sum<4>(result[t], lane);
-            if (int(lane) < ids) {
-              const T value = T(val);
-              if (!plane_finite(value)) {
-                atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
-                continue;
+          for (uint r = 0; r < 4; ++r) {
+            if (int(r) >= ids) break;
+            const uint id = tile * 4u + r;
+            const device ushort* base_w = (const device ushort*)w + id * 768u + lane * 3u;
+            float acc[TC] = {};
+            for (uint k = 0; k < 8; ++k) {
+              const device ushort* v = base_w + k * 96u;
+              const ulong bits = ulong(v[0]) | (ulong(v[1]) << 16) | (ulong(v[2]) << 32);
+              float wf[12];
+              plane_fragments_raw(bits, wf);
+              const uint idx = id * 32u + k * 4u + lane / 8u;
+              const float sc = float(scales[idx]), bi = float(biases[idx]);
+              _Pragma("clang loop unroll(full)")
+              for (uint t = 0u; t < uint(TC); ++t) {
+                if ((open & (1u << t)) == 0u) continue;
+                const device float* p = terms + (t * 8u + k) * 288u;
+                float xt[8];
+                for (uint i = 0; i < 8; ++i) xt[i] = p[8u * lane + i];
+                plane_scale(xt);
+                acc[t] += plane_dot(wf, xt, sc, bi, p[256u + lane]);
               }
-              const uint id = tile * 4u + lane;
-              const uint key = plane_key(value);
-              if (key < seeds[t]) continue;
-              atomic_fetch_max_explicit(&state[t * 4 + int(id >> 16)],
-                  (key << 16) | (65535u - (id & 65535u)), memory_order_relaxed);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint t = 0u; t < uint(TC); ++t) {
+              if ((open & (1u << t)) == 0u) continue;
+              const float val = simd_sum(acc[t]);
+              if (lane == 0u) {
+                const T value = T(val);
+                if (!plane_finite(value)) {
+                  atomic_store_explicit(&state[TC * 4 + t], 1u, memory_order_relaxed);
+                } else {
+                  const uint key = plane_key(value);
+                  if (key >= seeds[t]) {
+                    atomic_fetch_max_explicit(&state[t * 4 + int(id >> 16)],
+                        (key << 16) | (65535u - (id & 65535u)), memory_order_relaxed);
+                  }
+                }
+              }
             }
           }
         }
@@ -2089,8 +2069,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return built
     }
 
-    /// `[2048]` float32 column factors (all >= 1) for the pair8 FP4 screen; all
-    /// ones when off or when anything about the sample is not finite.
     private static func pair8ColumnScales(_ sources: [MLXArray]) -> MLXArray {
         let ones = MLXArray([Float](repeating: 1, count: 2048))
         guard pair8ColEq, sources.count == 3 else { return ones }

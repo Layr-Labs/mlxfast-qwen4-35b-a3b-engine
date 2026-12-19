@@ -899,6 +899,34 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         advancePositionOffsets(by: keys.dim(2))
     }
 
+    /// Commit a fresh prompt chunk (`offset == baseOffset`) and emit the layer
+    /// submission boundary without running dense SDPA, for callers running a
+    /// verified fused prefill attention+gate kernel. Returns `false` before any
+    /// mutation when ineligible or write validation fails.
+    public func qwen4WritePromptKVForFusedSDPA(
+        queries: MLXArray, keys: MLXArray, values: MLXArray
+    ) -> Bool {
+        guard acceptsPromptKVWithoutAttention, pagedRows.count == 1,
+            kind.attention == .full, !kind.isBidirectional, attentionSoftcap == nil,
+            !pagedRows[0].isReleased,
+            pagedRows[0].absoluteOffset == pagedRows[0].baseOffset,
+            pagedRows[0].frozenHighWater == 0,
+            keys.ndim == 4, keys.dim(2) > 1
+        else { return false }
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex),
+            pool.writeValidation.validateShape(
+                keys: keys, values: values,
+                group: pool.groupKey(forLayer: layerIndex), rank: 4, batch: 1,
+                tokens: keys.dim(2), layerIndex: layerIndex)
+        else { return false }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        writePromptKVWithoutAttention(keys: keys, values: values)
+        return true
+    }
+
     /// Commit all `L` K/V tokens of a B1 full-attention prompt chunk, then run
     /// blocked SDPA on only the trailing `tailQueryRows` queries (used on
     /// layer 39 when earlier query rows are discarded: `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK`).

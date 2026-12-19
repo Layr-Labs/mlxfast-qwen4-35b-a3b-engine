@@ -2331,6 +2331,13 @@ final class Qwen4ExpAttention: Module {
                             false
                         )
                     }
+                    if offset == 0, positionIds == nil, roped,
+                        let fused = Qwen4ExpQSAPrefillGate.attendAndGate(
+                            queries: queries, keys: keys, values: values, gate: fusedGate,
+                            scale: scale, paged: paged)
+                    {
+                        return (fused.reshaped(B, L, -1), true)
+                    }
                     let attended =
                         paged.qwen4AttendDense(
                             queries: queries, keys: keys, values: values, scale: scale)
@@ -2340,9 +2347,11 @@ final class Qwen4ExpAttention: Module {
                     if L > 1, Qwen4ExpDenseIndexKeyOnly.prefillStridedGateEnabled,
                         attended.dtype == fusedGate.dtype, fusedGate.dtype == x.dtype
                     {
-                        let gatedOut = Qwen35DecodeFusions.sigmoidGate(
-                            attended.transposed(0, 2, 1, 3), fusedGate
-                        ).reshaped(B, L, -1)
+                        let attT = attended.transposed(0, 2, 1, 3)
+                        let gatedOut =
+                            (Qwen4ExpQSAPrefillGate.apply(attT, gate: fusedGate)
+                                ?? Qwen35DecodeFusions.sigmoidGate(attT, fusedGate))
+                            .reshaped(B, L, -1)
                         return (gatedOut, true)
                     }
                     return (
@@ -5764,6 +5773,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             attention.headDim == 256
         {
             CBv2Qwen4CausalSoftmax.preCheck(
+                heads: attention.attentionHeads, kvHeads: attention.kvHeads)
+            Qwen4ExpQSAPrefillGate.preCheckSDPA(
                 heads: attention.attentionHeads, kvHeads: attention.kvHeads)
         }
         if configuration.modelType.hasPrefix("qwen4_moe") {
