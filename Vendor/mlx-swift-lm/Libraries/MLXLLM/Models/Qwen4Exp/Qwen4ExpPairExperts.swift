@@ -939,27 +939,96 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
         live && wideLock.withLock { wideSelected[windows] != nil }
     }
 
+    // Load-only. Project the seeded activations onto the separating planes
+    // of their eighth and ninth logits. Check the actual BF16 router again.
+    private static func cutoffInputs(
+        _ x: MLXArray, _ logits: MLXArray, _ w: MLXArray
+    ) throws -> MLXArray? {
+        let a = x.asType(.float32), b = logits.asType(.float32), c = w.asType(.float32)
+        try checkedEval([a, b, c])
+        var data = a.asArray(Float.self)
+        let z = b.asArray(Float.self), weight = c.asArray(Float.self)
+        guard data.count == 32 * 2048, z.count == 32 * 256, weight.count == 256 * 2048
+        else { return nil }
+        for row in 0 ..< 32 {
+            let ix = (0 ..< 256).sorted { z[256 * row + $0] > z[256 * row + $1] }
+            let i = ix[7] * 2048, j = ix[8] * 2048
+            var dot: Float = 0, norm: Float = 0
+            for k in 0 ..< 2048 {
+                let d = weight[i + k] - weight[j + k]
+                dot += data[row * 2048 + k] * d
+                norm += d * d
+            }
+            guard norm > 0, (dot / norm).isFinite else { return nil }
+            let scale = dot / norm
+            for k in 0 ..< 2048 {
+                data[row * 2048 + k] -= scale * (weight[i + k] - weight[j + k])
+            }
+        }
+        return MLXArray(data).reshaped(1, 32, 2048).asType(.bfloat16)
+    }
+
     /// Preserve the full activation through router, front and tail. This
     /// path is published only after checking scores and expert outputs.
-    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+    private static func runWideFront(
+        _ front: Launch, _ project: Launch?, _ inputs: [MLXArray]
+    ) -> [MLXArray]? {
+        let f = front(inputs)
+        guard f.count == 5 else { return nil }
+        guard let project else { return f }
+        // f[2] has only tile zero initialized. Never read or return it.
+        let yr = project([inputs[0], inputs[10], inputs[11], inputs[12], f[3]])
+        guard yr.count == 1 else { return nil }
+        return [f[0], f[1], yr[0], f[3], f[4]]
+    }
+
+    static func wideExperts(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, checkingAgainst stock: Launch? = nil,
+        stress: Bool = false, logits forced: MLXArray? = nil
+    ) -> [MLXArray]? {
         guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[8] }),
             let banks = ExpertBanks(block),
-            let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
+            let logits = forced ?? Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
         var inputs = [x]
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
         inputs += [routed.weight, routed.scales, routed.biases, logits]
-        let f = sel.front(inputs)
-        guard f.count == 5 else { return nil }
+        guard let f = runWideFront(sel.front, sel.project, inputs) else { return nil }
+        if let stock {
+            guard (try? Qwen4ExpExpertFront.matches(stock(inputs), f)) == true else { return nil }
+            if stress {
+                var v = [Float](repeating: 0, count: 32 * 256)
+                for row in 1 ..< 32 {
+                    // Keep the first cutoff witnesses in their original ID order.
+                    // Row 6 repeats row 1 on a different activation.
+                    let shift = row <= 6 ? 0 : (row - 1) * 37
+                    for id in 7 ..< 256 {
+                        let j = row * 256 + ((id + shift) % 256)
+                        switch row % 5 {
+                        case 0: v[j] = -128
+                        case 2: v[j] = id == 7 ? -1.578125 : -6.75
+                        case 3: v[j] = id == 7 || id == 255 ? -0.1435546875 : -5.03125
+                        case 4: v[j] = id == 7 ? 0 : (id == 255 ? -0.0001220703125 : -16)
+                        default: v[j] = id == 7 ? -0.1435546875 : (id == 255 ? -0.14453125 : -5.03125)
+                        }
+                    }
+                }
+                var args = inputs
+                args[13] = MLXArray(v).reshaped(32, 256).asType(.bfloat16)
+                guard let trial = runWideFront(sel.front, sel.project, args),
+                    (try? Qwen4ExpExpertFront.matches(stock(args), trial)) == true
+                else { return nil }
+            }
+        }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
             banks.routed.down.weight,
@@ -983,6 +1052,171 @@ extension Qwen4ExpPairExperts {
         return [out[0].reshaped(1, 32, 2048)]
     }
 
+    /// `DARKBLOOM_QWEN4_WIDE_STOCK_PREFIX`: unset = check, control and race; `force` = check and
+    /// control only; `0` = the original front. `DARKBLOOM_QWEN4_WIDE_PREFIX_DECODE`: `alt` (default),
+    /// `half2`, or `0`/`stock` (the stock Q4 unpack in the indexed projection).
+    nonisolated(unsafe) private static var prefixTies = 0
+    private static let prefixMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_STOCK_PREFIX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    private static let prefixDecode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREFIX_DECODE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "alt"
+        return r == "half2" ? "half2" : (["0", "off", "false", "no", "stock"].contains(r) ? "stock" : "alt")
+    }()
+
+    /// Negative control: a projection that skips its last eight groups must differ from stock,
+    /// with the correct results kept alive so its output buffer cannot already hold them.
+    private static func missingTileSeen(
+        _ block: Qwen35SparseMoeBlock, stock: Launch, prefix: Launch, project: Launch, holey: Launch
+    ) throws -> Bool {
+        let x = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(0x5749_7000)) * 0.5).asType(.bfloat16)
+        guard let banks = ExpertBanks(block), let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x) else { return false }
+        var inputs = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+        let routed = banks.routed.gateUp
+        inputs += [routed.weight, routed.scales, routed.biases, logits]
+        let reference = stock(inputs)
+        try checkedEval(reference)
+        guard let good = runWideFront(prefix, project, inputs),
+            try Qwen4ExpExpertFront.matches(reference, good)
+        else { return false }
+        // Both correct results stay alive, so the skipping launch cannot be handed a buffer that
+        // already holds these outputs.
+        let seen = try withExtendedLifetime((reference, good)) { () -> Bool in
+            guard let bad = runWideFront(prefix, holey, inputs) else { return false }
+            return try !Qwen4ExpExpertFront.matches(reference, bad)
+        }
+        return seen
+    }
+
+    /// Router logits giving exactly `unique` distinct experts over 32 rows x 8 (ids spread by x97 mod 256).
+    private static func diversityLogits(unique: Int) -> MLXArray {
+        var v = [Float](repeating: -8, count: 32 * 256)
+        for t in 0 ..< 32 {
+            for k in 0 ..< 8 { v[t * 256 + ((t * 8 + k) % unique) * 97 % 256] = 4 - 0.25 * Float(k) }
+        }
+        return MLXArray(v).reshaped(32, 256).asType(.bfloat16)
+    }
+
+    /// Dependent chain of 32-row MoE blocks (each output is the next input) over at least 24 layer
+    /// steps (the model's layers repeated) at 86 / 113 / 163 unique experts. Served regime: default
+    /// command-buffer limits, an untimed warm chain before each sample, the timed chain built first
+    /// and evaluated in one call (commits back to back). 16 balanced pairs, median prefix/stock.
+    /// Also measured, for the log only: both arms with one command buffer per chain.
+    /// Unique experts per 32-row round used by the race: p10 / median / p90 / max of the real model's
+    /// per-layer counts on the held-copy prompt (54 / 71 / 87 / 103), weighted 0.2 / 0.5 / 0.2 / 0.1.
+    static let raceDiversity = [54, 71, 87, 103]
+    private static let raceWeights = [0.2, 0.5, 0.2, 0.1]
+    private static func weightedMean(_ r: [Double]) -> Double {
+        guard r.count == raceWeights.count else { return 9.9 }
+        return exp(zip(r, raceWeights).map { log($0) * $1 }.reduce(0, +))
+    }
+
+    /// Diagnostic (`DARKBLOOM_QWEN4_WIDE_FRONT_TAIL_TABLE=1`, off by default): front stock|prefix x
+    /// tail stock|grouped against stock+stock at each race diversity, served regime, 8 balanced pairs.
+    private static func frontTailTable(
+        _ all: [Qwen4ExpDecoderLayer], windows n: Int, rows: Int,
+        stock: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?),
+        prefix: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?)
+    ) {
+        guard let grouped = Qwen4ExpWideGroupTail.served(rows: rows) else { return }
+        defer { Qwen4ExpWideGroupTail.set(rows: rows, grouped) }
+        let base = spread(all, count: min(24, all.count))
+        var chainLayers = base
+        while chainLayers.count < 24 { chainLayers += base }
+        let x0 = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(0x5749_7200)) * 0.5).asType(.bfloat16)
+        let arms: [(String, (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?), Bool)] = [
+            ("stock+stock", stock, false), ("stock+grouped", stock, true),
+            ("prefix+stock", prefix, false), ("prefix+grouped", prefix, true),
+        ]
+        var out = [String]()
+        for u in raceDiversity {
+            let logits = diversityLogits(unique: u)
+            try? checkedEval([x0, logits])
+            func sample(_ arm: (String, (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?), Bool)) -> Double? {
+                wideLock.withLock { wideSelected[n] = arm.1 }
+                Qwen4ExpWideGroupTail.set(rows: rows, arm.2 ? grouped : nil)
+                func build(_ layers: [Qwen4ExpDecoderLayer]) -> MLXArray? {
+                    var x = x0
+                    for l in layers {
+                        guard let y = wideExperts(l.mlp, x, logits: logits)?.first else { return nil }
+                        x = y
+                    }
+                    return x
+                }
+                guard let warm = build(base), (try? checkedEval(warm)) != nil, let x = build(chainLayers) else { return nil }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                guard (try? checkedEval(x)) != nil else { return nil }
+                return Double(DispatchTime.now().uptimeNanoseconds - t0)
+            }
+            var cells = ["\(u)u:"]
+            for arm in arms.dropFirst() {
+                _ = sample(arm); _ = sample(arms[0])
+                var rs = [Double]()
+                for trial in 0 ..< 8 {
+                    let first = trial % 2 == 1
+                    guard let a = sample(first ? arm : arms[0]), let b = sample(first ? arms[0] : arm) else { break }
+                    rs.append(first ? a / max(b, 1) : b / max(a, 1))
+                }
+                cells.append(rs.count == 8 ? String(format: "%@=%.4f", arm.0, rs.sorted()[4]) : "\(arm.0)=failed")
+            }
+            out.append(cells.joined(separator: " "))
+        }
+        FileHandle.standardError.write(Data("[qwen4-wide-front-tail] vs front stock + tail stock (served regime, 24-layer chain, 8 pairs): \(out.joined(separator: " | "))\n".utf8))
+    }
+
+    private static func raceDiversities(
+        _ all: [Qwen4ExpDecoderLayer], windows n: Int,
+        stock: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?),
+        prefix: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?)
+    ) -> (served: [Double], oneBuffer: [Double])? {
+        let base = spread(all, count: min(24, all.count))
+        var chainLayers = base
+        while chainLayers.count < 24 { chainLayers += base }
+        let x0 = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(0x5749_7100)) * 0.5).asType(.bfloat16)
+        var served = [Double](), single = [Double]()
+        for u in raceDiversity {
+            let logits = diversityLogits(unique: u)
+            func build(_ sel: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?), _ layers: [Qwen4ExpDecoderLayer]) -> MLXArray? {
+                wideLock.withLock { wideSelected[n] = sel }
+                var x = x0
+                for l in layers {
+                    guard let y = wideExperts(l.mlp, x, logits: logits)?.first else { return nil }
+                    x = y
+                }
+                return x
+            }
+            func sample(_ sel: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, project: Launch?), oneBuffer: Bool) -> Double? {
+                guard let warm = build(stock, base), (try? checkedEval(warm)) != nil,
+                    let x = build(sel, chainLayers)
+                else { return nil }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let ok: Bool = oneBuffer
+                    ? GPU.withCommandBufferLimits(.init(operations: 1 << 20, megabytes: 1 << 20)) { (try? checkedEval(x)) != nil }
+                    : (try? checkedEval(x)) != nil
+                return ok ? Double(DispatchTime.now().uptimeNanoseconds - t0) : nil
+            }
+            try? checkedEval([x0, logits])
+            for oneBuffer in [false, true] {
+                guard sample(prefix, oneBuffer: oneBuffer) != nil, sample(stock, oneBuffer: oneBuffer) != nil else { return nil }
+                var rs = [Double]()
+                for trial in 0 ..< (oneBuffer ? 8 : 16) {
+                    let prefixFirst = trial % 2 == 1
+                    guard let a = sample(prefixFirst ? prefix : stock, oneBuffer: oneBuffer),
+                        let b = sample(prefixFirst ? stock : prefix, oneBuffer: oneBuffer)
+                    else { return nil }
+                    rs.append(prefixFirst ? a / max(b, 1) : b / max(a, 1))
+                }
+                let median = rs.sorted()[rs.count / 2]
+                if oneBuffer { single.append(median) } else { served.append(median) }
+            }
+        }
+        return (served, single)
+    }
+
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
@@ -993,24 +1227,74 @@ extension Qwen4ExpPairExperts {
             guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(4 * n) unavail"); continue }
+            // The grouped tail (its own check and race) first; the front's checks and race then run
+            // on whatever tail it selected, in both arms.
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: 4 * n, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
-            wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20) }
-            var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            var ok = false
+            var tag = ""
+            if prefixMode != "off", let prefix = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n, prefix: true) {
+                if let proj = Qwen4ExpExpertFront.wideIndexedProjection(decode: prefixDecode),
+                    let holey = Qwen4ExpExpertFront.wideIndexedProjection(decode: prefixDecode, missingTiles: true)
+                {
+                    var line = "decode=\(prefixDecode)"
+                    wideLock.withLock { wideSelected[n] = (prefix, tail, useSB, tailSB20, proj) }
+                    ok = attempt { try wideMatches(layers, windows: n, checkingAgainst: front) ? true : nil } == true
+                    line += ok ? " bits=same plane-ties=\(prefixTies)" : " bits=DIFFER"
+                    if ok, let l0 = layers.first {
+                        // The comparison must see a projection that skips tiles, even in a reused buffer.
+                        ok = attempt { try missingTileSeen(l0.mlp, stock: front, prefix: prefix, project: proj, holey: holey) ? true : nil } == true
+                        line += ok ? " control=fired" : " control=NOT-fired"
+                    }
+                    if ok, Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_TAIL_TABLE"] == "1" {
+                        frontTailTable(model.layers, windows: n, rows: 4 * n, stock: (front, tail, useSB, tailSB20, nil),
+                            prefix: (prefix, tail, useSB, tailSB20, proj))
+                        wideLock.withLock { wideSelected[n] = (prefix, tail, useSB, tailSB20, proj) }
+                    }
+                    if ok && prefixMode == "race" {
+                        let r = attempt {
+                            raceDiversities(model.layers, windows: n, stock: (front, tail, useSB, tailSB20, nil),
+                                prefix: (prefix, tail, useSB, tailSB20, proj))
+                        }
+                        if let r {
+                            let g = weightedMean(r.served), g1 = weightedMean(r.oneBuffer)
+                            line += " race[served: default commits, warm, 24-layer chain, 16 pairs] "
+                                + zip(raceDiversity, r.served).map { String(format: "%du=%.4f", $0, $1) }.joined(separator: " ")
+                                + String(format: " weighted=%.4f (one-buffer ", g)
+                                + zip(raceDiversity, r.oneBuffer).map { String(format: "%du=%.4f", $0, $1) }.joined(separator: " ")
+                                + String(format: " weighted=%.4f)", g1)
+                            ok = g < 0.98
+                        } else { line += " race=failed"; ok = false }
+                        wideLock.withLock { wideSelected[n] = (prefix, tail, useSB, tailSB20, proj) }
+                    }
+                    if ok {
+                        ok = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil } == true
+                    }
+                    FileHandle.standardError.write(Data("[qwen4-wide-front-prefix] \(line) -> serves \(ok ? "prefix" : "stock")\n".utf8))
+                    if ok { tag = " prefix_\(prefixDecode)" }
+                    else { for l in model.layers { l.wideExperts.reset() } }
+                }
+            }
+            if !ok {
+                wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20, nil) }
+                ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            }
             if !ok, Qwen4ExpWideGroupTail.drop(rows: 4 * n) {
                 for l in model.layers { l.wideExperts.reset() }
                 ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             }
             if ok {
-                _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+                if tag.isEmpty {
+                    _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+                }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
             } else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
-            report.append("\(4 * n) \(ok ? "bit-exact" : "off")")
+            report.append("\(4 * n) \(ok ? "bit-exact" : "off")\(tag)")
         }
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
     }
-    private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+    private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int, checkingAgainst stock: Launch? = nil) throws -> Bool {
         for (i, l) in layers.enumerated() {
             for (j, f) in [Float(1), 4, 0.05, 1].enumerated() {
                 let x = (MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))) * f).asType(.bfloat16)
@@ -1026,7 +1310,25 @@ extension Qwen4ExpPairExperts {
                     try Qwen4ExpExpertFront.matches([concatenated(reference, axis: 0)], [routed])
                 else { return false }
                 let want = [concatenated(ws.map { l.mlp($0) }, axis: 1)]
-                guard let got = wideExperts(l.mlp, input),
+                if i == 0, j == 0, let stock {
+                    guard let tied = try cutoffInputs(input, routed, l.mlp.gate.weight),
+                        let actual = Qwen4ExpRouterGEMV.applyWide(l.mlp.gate, tied)
+                    else { return false }
+                    let z = actual.asType(.float32)
+                    try checkedEval([z])
+                    let values = z.asArray(Float.self)
+                    guard values.count == 32 * 256 else { return false }
+                    let ties = (0 ..< 32).filter { row in
+                        let sorted = values[(256 * row) ..< (256 * (row + 1))].sorted(by: >)
+                        return sorted[7] == sorted[8]
+                    }
+                    // Rows projected onto the 8th/9th separating plane: exact ties when BF16 allows,
+                    // near-ties otherwise. Exact ties are also forced through the logits (stress rows).
+                    prefixTies = ties.count
+                    guard let tiedOut = wideExperts(l.mlp, tied, checkingAgainst: stock) else { return false }
+                    try checkedEval(tiedOut)
+                }
+                guard let got = wideExperts(l.mlp, input, checkingAgainst: stock, stress: i == 0 && j == 0),
                     try Qwen4ExpExpertFront.matches(want, got)
                 else { return false }
                 for _ in 0 ..< 2 {
