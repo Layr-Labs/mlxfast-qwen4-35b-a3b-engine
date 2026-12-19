@@ -682,11 +682,16 @@ enum Qwen4ExpGDNDeferred {
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
         }
-        let o = launch([
-            qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
-            qScale.reshaped([1]), gdn.norm.weight,
-            ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
-        ])
+        let o: [MLXArray]
+        if let ds = Qwen4ExpGDNDeferred.runDVSplit(rows: 8, gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm) {
+            o = ds
+        } else {
+            o = launch([
+                qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                qScale.reshaped([1]), gdn.norm.weight,
+                ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+            ])
+        }
         guard o.count == 6 else { return nil }
         let tapeA = o[3][0..., 0 ..< 4]
         let tapeGBA = o[4][0..., 0 ..< 4]
@@ -1049,6 +1054,21 @@ enum Qwen4ExpGDNDeferred {
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
         let pairOK = ordinaryOK && probePacked && pairEnabled
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
+        if pairOK, let pk = pairKernel {
+            let hk = gdn.numKHeads, hv = gdn.numVHeads, ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+            let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+            let pl = cachedStepLaunch(for: StepLaunchKey(kernel: ObjectIdentifier(pk), keyHeads: hk, valueHeads: hv, channels: ch, steps: 8, rowsPerSimdgroup: rps, prevKeep: 0)) {
+                pk.prepare(template: [("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv), ("C", ch), ("S", 8), ("RPS", rps)],
+                    grid: (1024, 1, hv), threadGroup: (1024, 1, 1),
+                    outputShapes: [[1, 8, hv, 128], [1, 8, 3, ch], [1, hv, 128, 128], [1, 8, 3, hv, 128], [1, 8, hv, 2], [8 * hv * 16]],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32, .float32])
+            }
+            prepareDVSplit(rows: 8, gdn) { qkv, z, a, b, cv, ssm in
+                let r = pl([qkv, z, a, b, cv, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                            qS.reshaped([1]), gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+                return r.count == 6 ? r : nil
+            }
+        }
         lock.withLock {
             selection = ordinaryOK
                 ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
