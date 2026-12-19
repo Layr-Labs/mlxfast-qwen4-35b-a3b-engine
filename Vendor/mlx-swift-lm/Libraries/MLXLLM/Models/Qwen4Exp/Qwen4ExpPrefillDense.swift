@@ -14,14 +14,16 @@ import MLXNN
 ///   27 MB) is gone through once per row tile. 0: today's path. 1024 is MLX's
 ///   order from this file's kernel (no bank has that many blocks), a control.
 /// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS`: which banks, a comma list of
-///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o` (default: the two
-///   wide ones, `gdn_in,qsa_q`).
+///   `gdn_in`, `gdn_out`, `qsa_q`, `qsa_o` (default: all four).
+/// - `DARKBLOOM_QWEN4_PREFILL_DENSE_BCF`: `0|off` keeps the 18.4 KiB staged
+///   kernel; `auto` (default) bit-checks and cold-races bank-conflict-free
+///   `r4_xor` 16 KiB (`DB=true`) and 8 KiB (`DB=false`) NAX kernels per bank
+///   kind across distinct layers; `force16k` / `force8k` forces one variant
+///   after bit verification.
 ///
-/// The kernel is MLX's own text (`Qwen4ExpGDNHalfOut.staged`) with MLX's tile
-/// sizes. Only the order of the threadgroups changes; each computes and writes
-/// what it did. At load every bank is compared bit for bit with today's path,
-/// over the whole 512-row window and over its two halves; a bank that differs,
-/// or whose launch fails, keeps today's path. Nothing is timed at load.
+/// Every bank is compared bit for bit with today's path at load, over the whole
+/// 512-row window and over its two halves; a bank that differs, or whose launch
+/// fails, keeps today's path.
 enum Qwen4ExpPrefillDense {
     static let band: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BAND"]?
@@ -31,6 +33,31 @@ enum Qwen4ExpPrefillDense {
     /// False with `BAND=0`: the only cost of the hooks then.
     static let active = band > 0
 
+    /// Slice `final_hc` in MTP prefill to the last 64 rows (exact BM=64 NAX tile
+    /// parity on row S-1 at 1/8th cost). Kill: `DARKBLOOM_QWEN4_PREFILL_FINAL_HC_TAIL=0`.
+    static let finalHCTailEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_FINAL_HC_TAIL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    private enum BCFMode { case off, auto, force16k, force8k }
+    private static let bcfMode: BCFMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BCF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return .off }
+        if raw == "force16k" { return .force16k }
+        if raw == "force8k" { return .force8k }
+        return .auto
+    }()
+
+    /// Per-kind kernel variant: 0 = 18.4 KiB staged incumbent, 1 = 16 KiB BCF
+    /// (`DB=true`, 82 GPR), 2 = 8 KiB BCF (`DB=false`, 76 GPR).
+    private enum Variant: Int {
+        case stock = 0, bcf16k = 1, bcf8k = 2
+        var label: String { ["18k", "bcf16k", "bcf8k"][rawValue] }
+    }
+
     enum Kind: Int, CaseIterable {
         case gdnIn, gdnOut, qsaQ, qsaO
 
@@ -39,7 +66,8 @@ enum Qwen4ExpPrefillDense {
         var n: Int { [12352, 2048, 8192, 2048][rawValue] }
     }
     private static let kinds: Set<String> = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] ?? "gdn_in,qsa_q"
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"]
+            ?? "gdn_in,gdn_out,qsa_q,qsa_o"
         let names = raw.lowercased().split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -51,11 +79,11 @@ enum Qwen4ExpPrefillDense {
 
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
+    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant)] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
-    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear)? {
+    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, variant: Variant)? {
         lock.withLock { table[ObjectIdentifier(bank)] }
     }
 
@@ -74,7 +102,7 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]))
+        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant)
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
@@ -83,12 +111,25 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x)
+        return run(e.kind, e.bank, x, variant: e.variant)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
-    private static func run(_ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray) -> MLXArray {
+    private static func run(
+        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock
+    ) -> MLXArray {
         let rows = x.dim(0)
+        if variant != .stock {
+            return kernelBCF(
+                [x, bank.weight, bank.scales, bank.biases!],
+                template: [
+                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                    ("DB", variant == .bcf16k),
+                ],
+                grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
+                threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
+                outputDTypes: [x.dtype])[0]
+        }
         return kernel(
             [x, bank.weight, bank.scales, bank.biases!],
             template: [
@@ -120,25 +161,39 @@ enum Qwen4ExpPrefillDense {
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
 
-        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)]()
+        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant)]()
+        var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
         for (kind, linear) in jobs where kinds.contains(kind.name) {
             guard let q = Qwen4ExpGDNHalfOut.supports(linear), q.weight.dim(0) == kind.n,
                 q.weight.dim(1) * 4 == kind.k
             else { continue }
-            if verify(kind, linear, q) {
-                next[ObjectIdentifier(linear)] = (kind, q)
-                same[kind, default: 0] += 1
-            } else {
-                different[kind, default: 0] += 1
+            byKind[kind, default: []].append((linear, q))
+        }
+        var chosenVariant = [Kind: Variant]()
+        for kind in Kind.allCases {
+            guard let list = byKind[kind], !list.isEmpty else { continue }
+            let picked = selectVariant(kind: kind, banks: list)
+            chosenVariant[kind] = picked
+            for (linear, q) in list {
+                if verify(kind, linear, q, variant: picked) {
+                    next[ObjectIdentifier(linear)] = (kind, q, picked)
+                    same[kind, default: 0] += 1
+                } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
+                    next[ObjectIdentifier(linear)] = (kind, q, .stock)
+                    same[kind, default: 0] += 1
+                } else {
+                    different[kind, default: 0] += 1
+                }
             }
         }
         lock.withLock { table = next }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let list = Kind.allCases.map { kind -> String in
             let bad = different[kind] ?? 0
-            return "\(kind.name) \(same[kind] ?? 0) of \(jobs.filter { $0.0 == kind }.count)"
+            let v = chosenVariant[kind]?.label ?? "-"
+            return "\(kind.name)[\(v)] \(same[kind] ?? 0) of \(jobs.filter { $0.0 == kind }.count)"
                 + (bad > 0 ? " (\(bad) DIFFERENT, stock)" : "")
         }
         FileHandle.standardError.write(
@@ -148,8 +203,66 @@ enum Qwen4ExpPrefillDense {
                     + String(format: "; %.0f ms\n", ms)).utf8))
     }
 
+    /// Bit-checks and cold-races 16 KiB (`DB=true`) and 8 KiB (`DB=false`) BCF
+    /// kernels against the 18.4 KiB staged incumbent across distinct layers.
+    private static func selectVariant(
+        kind: Kind, banks: [(Linear, QuantizedLinear)]
+    ) -> Variant {
+        guard bcfMode != .off, let first = banks.first else { return .stock }
+        let candidates: [Variant]
+        switch bcfMode {
+        case .off: return .stock
+        case .force16k: candidates = [.bcf16k]
+        case .force8k: candidates = [.bcf8k]
+        case .auto: candidates = [.bcf16k, .bcf8k]
+        }
+        var verifiedCands: [Variant] = []
+        for cand in candidates {
+            if verify(kind, first.0, first.1, variant: cand) {
+                verifiedCands.append(cand)
+            }
+        }
+        guard !verifiedCands.isEmpty else { return .stock }
+        if bcfMode == .force16k || bcfMode == .force8k {
+            return verifiedCands[0]
+        }
+        // Cold-race across distinct layers (stride over up to 4 banks so 48 MB SLC stays cold).
+        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
+        let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount].1 }
+        let x512 = MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8400 + kind.rawValue)))
+            .asType(.bfloat16)
+        eval(x512)
+        var best: Variant = .stock
+        var bestRatio = 1.0
+        for cand in verifiedCands {
+            let outcome = try? withError { error -> (Bool, Double) in
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    let v: Variant = alt ? cand : .stock
+                    return raceBanks.map { run(kind, $0, x512, variant: v) }
+                }
+                try error.check()
+                return r
+            }
+            if let (won, ratio) = outcome {
+                FileHandle.standardError.write(
+                    Data(
+                        String(
+                            format: "[qwen4-prefill-dense-bcf] %@ %@ vs 18k: ratio=%.4f (%@)\n",
+                            kind.name, cand.label, ratio, won ? "faster" : "slower"
+                        ).utf8))
+                if won && ratio < bestRatio {
+                    best = cand
+                    bestRatio = ratio
+                }
+            }
+        }
+        return best
+    }
+
     /// Today's path against this kernel, whole window and both parts.
-    private static func verify(_ kind: Kind, _ linear: Linear, _ q: QuantizedLinear) -> Bool {
+    private static func verify(
+        _ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, variant: Variant = .stock
+    ) -> Bool {
         (try? withError { error -> Bool in
             var want = [MLXArray]()
             var got = [MLXArray]()
@@ -161,8 +274,12 @@ enum Qwen4ExpPrefillDense {
                     .reshaped([512, kind.n])
                 want += [stock, stock]
                 got += [
-                    run(kind, q, flat),
-                    concatenated([run(kind, q, flat[..<h]), run(kind, q, flat[h...])], axis: 0),
+                    run(kind, q, flat, variant: variant),
+                    concatenated(
+                        [
+                            run(kind, q, flat[..<h], variant: variant),
+                            run(kind, q, flat[h...], variant: variant),
+                        ], axis: 0),
                 ]
             }
             try error.check()
@@ -194,6 +311,86 @@ enum Qwen4ExpPrefillDense {
         header: MiMoV26NAXMetalSources.mlxHeader
             + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + Qwen4ExpGDNHalfOut.staged + "\n",
+        ensureRowContiguous: true)
+
+    // Bank-conflict-free `r4_xor` W8 NAX kernel: 16,384 B TGP (`DB=true`, 82 GPR)
+    // or 8,192 B TGP (`DB=false`, 76 GPR), 0 B spill, 2x packed_uint4 weight loads.
+    private static let kernelBCF = MLXFast.metalKernel(
+        name: "qwen4_prefill_dense_bcf",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: #"""
+            static_assert(sizeof(T) == 2 && (K % 64) == 0 && (N % 64) == 0, "W8 dense 64x64");
+            constexpr int tile = 64 * 64;
+            threadgroup T Ws[(DB ? 2 : 1) * tile];
+            uint3 tid = threadgroup_position_in_grid;
+            const uint gx = threadgroups_per_grid.x;
+            const uint gy = threadgroups_per_grid.y;
+            const uint i = tid.y * gx + tid.x;
+            const uint first = i / (uint(BAND) * gy) * uint(BAND);
+            const uint width = min(uint(BAND), gx - first);
+            const uint j = i - first * gy;
+            tid.x = first + j % width;
+            tid.y = j / width;
+            const uint t = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+            const int lane_off = hcn_bcf_lane_off(fc);
+            const int y0 = int(tid.y) * 64;
+            const int n0 = int(tid.x) * 64;
+            const int m = y0 + int(sg) * 16;
+            const int M = int(x_shape[0]);
+            const device T* xa = x + size_t(m) * size_t(K);
+            const int bi = int(t) >> 1, bj = int(t) & 1;
+            const int row = n0 + bi;
+            const int g = row * (K / 64);
+            const device uint32_t* src = w + size_t(row) * size_t(K / 4) + bj * 8;
+            const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+            threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+            HcnStage8BCF loader;
+            loader.fetch(src, float(scales[g]), float(biases[g]));
+            if (DB) loader.store(dst, off0, off1);
+            hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+            const bool full_m = (m + 16) <= M;
+            const int m_rem = M - m;
+            _Pragma("clang loop unroll(disable)")
+            for (int step = 0; step < K / 64; step++) {
+              if (!DB) loader.store(dst, off0, off1);
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              const int next = step + 1;
+              const bool more = next < K / 64;
+              if (more) loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
+              const threadgroup T* wcur = Ws + (DB ? (step & 1) * tile : 0) + lane_off;
+              _Pragma("clang loop unroll(disable)")
+              for (short s = 0; s < 4; s++) {
+                const vec<T, 8> av = full_m
+                    ? hcn_load_a<T, true>(xa + step * 64 + s * 16, K, fc, 16)
+                    : hcn_load_a<T, false>(xa + step * 64 + s * 16, K, fc, m_rem);
+                const threadgroup T* ps = wcur + s * 1024;
+                hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+                hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
+              }
+              if (more) {
+                if (DB) loader.store(dst + (next & 1) * tile, off0, off1);
+                else threadgroup_barrier(mem_flags::mem_threadgroup);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (short q = 0; q < 4; q++) {
+              const int col = n0 + int(q) * 16 + int(fc.x);
+              _Pragma("clang loop unroll(full)")
+              for (short r = 0; r < 2; r++) {
+                const int outRow = m + int(fc.y) + int(r) * 8;
+                if (full_m || outRow < M) {
+                  vec<T, 4> out;
+                  _Pragma("clang loop unroll(full)")
+                  for (short c = 0; c < 4; c++) out[c] = static_cast<T>(C[q][r * 4 + c]);
+                  *(device vec<T, 4>*)(y + size_t(outRow) * size_t(N) + col) = out;
+                }
+              }
+            }
+            """#,
+        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader,
         ensureRowContiguous: true)
 }
 
