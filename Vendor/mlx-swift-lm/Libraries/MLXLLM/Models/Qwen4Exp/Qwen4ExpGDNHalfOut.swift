@@ -477,3 +477,82 @@ enum Qwen4ExpGDNHalfOut {
         }
         """#
 }
+
+/// Fused join for split GDN prompt windows (`outA` copied verbatim + `outB`
+/// staged NAX GEMM in one launch). Eliminates 30 `concatenated` launches,
+/// 30 barriers, and ~60 MiB DRAM/prefill. Kill: `DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN=0`.
+extension Qwen4ExpGDNHalfOut {
+    static let joinEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) static var joinVerified = false
+
+    static func launchJoined(first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear) -> MLXArray? {
+        guard joinEnabled, joinVerified else { return nil }
+        return runJoined(first: first, x, q)
+    }
+
+    private static func runJoined(first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear) -> MLXArray? {
+        let n = q.weight.dim(0), k = q.weight.dim(1) * 4, m = x.dim(0)
+        guard x.ndim == 2, first.ndim == 2, x.dim(1) == k, x.dtype == .bfloat16,
+            first.dtype == x.dtype, first.dim(1) == n, n % 64 == 0, m > 0, first.dim(0) == m,
+            let biases = q.biases
+        else { return nil }
+        let out = stagedJoinKernel(
+            [x, q.weight, q.scales, biases, first],
+            template: [("T", x.dtype), ("K", k), ("N", n)],
+            grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[2 * m, n]], outputDTypes: [x.dtype])
+        guard out.count == 1, out[0].shape == [2 * m, n] else { return nil }
+        return out[0]
+    }
+
+    static func preCheckJoin(_ linear: Linear?) {
+        joinVerified = false
+        guard joinEnabled, verified, let linear, let q = supports(linear) else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let k = q.weight.dim(1) * 4
+        let ok = (try? withError { error -> Bool in
+            for seed in 0 ..< 3 {
+                let half = seed == 2 ? 128 : 256
+                let x = (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6330 + seed)))
+                    * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
+                let outA = launch(x[..<half], q)
+                let want = concatenated([outA, launch(x[half...], q)], axis: 0)
+                guard let got = runJoined(first: outA, x[half...], q) else { return false }
+                try error.check()
+                guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+            }
+            return true
+        }) ?? false
+        joinVerified = ok
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(String(format: "[qwen4-gdn-half-out-join] load-time check (staged): %@, %.0f ms\n", ok ? "same, on" : "DIFFERENT, off", ms).utf8))
+    }
+
+    private static let stagedJoinKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_staged_join",
+        inputNames: ["x", "w", "scales", "biases", "first"], outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            const uint3 tid = threadgroup_position_in_grid;
+            const int rows_a = int(first_shape[0]);
+            const int r0 = int(tid.y) * 64, c0 = int(tid.x) * 64;
+            const uint lid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+            for (uint ii = lid; ii < 512u; ii += 128u) {
+              const int r = r0 + int(ii >> 3);
+              if (r < rows_a) {
+                const size_t o = size_t(r) * size_t(N) + size_t(c0) + size_t(ii & 7u) * 8u;
+                *((device uint4*)(y + o)) = *((const device uint4*)(first + o));
+              }
+            }
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+                w, scales, biases, x, y + size_t(rows_a) * size_t(N), Ws, K, N,
+                int(x_shape[0]), K, tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n" + staged + "\n",
+        ensureRowContiguous: true)
+}
