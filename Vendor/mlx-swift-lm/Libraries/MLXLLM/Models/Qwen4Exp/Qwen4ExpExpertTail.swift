@@ -815,7 +815,10 @@ struct Qwen4ExpExpertTail {
         guard !interleavedSB || (downSBMode.enabled && laneSum && !sb20i) else { return nil }
         guard !sb20i || (Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled && laneSum) else { return nil }
         let balancedForm = method == .balanced4 || pairBalanced
-        var src = balancedForm
+        // At 32 rows one shared group produces all four channels in the same reduction order.
+        let parallel4 = rows == 32 && balancedForm && laneSum && !sb20i && !compactSB
+        let groups = balancedForm && !parallel4 ? 10 : 9
+        var src = groups == 10
             ? (laneSum ? balancedLaneSource : balancedSource)
             : (laneSum ? parallelLaneSource : parallelSource)
         var inputs = names + ["scores", "gate"]
@@ -829,8 +832,10 @@ struct Qwen4ExpExpertTail {
             guard let rewritten = sbTailSource(src) else { return nil }
             src = rewritten; inputs = sbNames; hdr = downLaneSBHeader; suffix = compactSB ? "_sb_c" : "_sb"
         }
+        if parallel4 { hdr = Qwen4ExpMagicDecode.wide + hdr }
+        let name = balancedForm ? "qwen4_tail_wide_balanced4" : "qwen4_tail_wide_windows"
         let kernel = MLXFast.metalKernel(
-            name: (balancedForm ? "qwen4_tail_wide_balanced4" : "qwen4_tail_wide_windows") + suffix,
+            name: (parallel4 ? "qwen4_tail_wide_parallel4" : name) + suffix,
             inputNames: inputs, outputNames: ["y"], source: src, header: hdr, ensureRowContiguous: true)
         var tpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("N", 2048), ("R", balancedForm ? 4 : 2),
@@ -838,8 +843,8 @@ struct Qwen4ExpExpertTail {
         if interleavedSB || sb20i { tpl.append(("COMPACT", balancedForm && compactSB ? 1 : 0)) }
         return kernel.prepare(
             template: tpl,
-            grid: balancedForm ? (32, 10 * rows, 512) : (32, 9 * rows, 1024),
-            threadGroup: balancedForm ? (32, 10, 1) : (32, 9, 1),
+            grid: (32, groups * rows, balancedForm ? 512 : 1024),
+            threadGroup: (32, groups, 1),
             outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
     }
 
@@ -1200,6 +1205,9 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
             inline float tail_qdot4(
                 const thread uint2& packed, const thread float* xt, float scale, float bias,
                 float sum) {
+            #ifdef QWEN4_WIDE_Q4
+              return qwen4_wide_qdot4(packed, xt, scale, bias, sum);
+            #else
               const ushort4 ws = as_type<ushort4>(packed);
               float accum = 0.0f;
               for (int i = 0; i < 4; ++i) {
@@ -1210,6 +1218,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
                      + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
               }
               return scale * accum + sum * bias;
+            #endif
             }
             #endif
 

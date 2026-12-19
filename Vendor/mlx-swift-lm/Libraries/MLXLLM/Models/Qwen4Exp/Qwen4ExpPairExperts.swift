@@ -939,7 +939,7 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -957,8 +957,10 @@ extension Qwen4ExpPairExperts {
         var inputs = [x]
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
-        inputs += [routed.weight, routed.scales, routed.biases, logits]
-        let f = sel.front(inputs)
+        let picks = sel.route?([logits]) ?? []
+        guard picks.count == (sel.route == nil ? 0 : 2) else { return nil }
+        inputs += [routed.weight, routed.scales, routed.biases, picks.first ?? logits]
+        let f = sel.front(inputs) + picks
         guard f.count == 5 else { return nil }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
@@ -989,10 +991,11 @@ extension Qwen4ExpPairExperts {
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
         for n in [8] where n <= wideWindows {
-            guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
+            let route = Qwen4ExpExpertFront.pairedRouteLaunch(wide: true)
+            guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n, routeFirst: route != nil),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(4 * n) unavail"); continue }
-            wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20) }
+            wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20, route) }
             let ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if ok {
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
