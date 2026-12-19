@@ -2524,8 +2524,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
-            && state.copiedTokensHeld + 6 * projectedPairs >= 48
+        let windows = 2 * projectedPairs
+        let drafts = state.copiedTokensHeld + 3 * windows
+        guard state.copySpansBroken == 0, state.copyWindowsHeld + windows >= 8 else { return false }
+        return drafts >= 48 || (drafts >= 24 && state.fullCopyStreak + windows >= 8)
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2562,6 +2564,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
@@ -3251,6 +3260,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 rescoreK: Qwen4ExpDraftDepthList.resolvedRescoreK(
                     modelType: target.configuration.modelType))
         }
+        prepareDraftTopK(head)
+    }
+
+    private func prepareDraftTopK(_ head: QuantizedLinear) {
+        let k = Qwen4ExpDraftDepthList.resolvedRescoreK(
+            modelType: target.configuration.modelType)
+        let rows = head.weight.dim(0)
+        var sizes = Self.qwen4MoEDraftVocabularyTiers.filter { $0 < rows }
+        if Self.draftListHighEnabled, Self.qwen4ControlTokenStart < rows {
+            sizes.append(Self.qwen4ControlTokenStart)
+        }
+        if let forced = Self.draftVocabularyOverride, let prefix = forced, prefix < rows {
+            sizes.append(prefix)
+        }
+        Qwen4ExpDraftTopK.preCheck(
+            k: k, sizes: sizes, head: head,
+            logits: { x, count in self.leadingRowLogits(hidden: x, rows: count) },
+            stock: { x, row, count in
+                self.rescoredDraft(
+                    hidden: x, row: row, columns: nil, k: k, leading: count, allowFast: false)
+            })
     }
 
     private func draftHeadRows(_ head: QuantizedLinear) -> DraftHeadRows? {
@@ -3512,7 +3542,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `k == Qwen4ExpDraftDepthList.blockMode`: the best of every 1,024-row
     /// block of the `leading` rows plus every later column.
     private func rescoredDraft(
-        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int
+        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int,
+        allowFast: Bool = true
     ) -> MLXArray? {
         guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             !target.configuration.tieWordEmbeddings, k != 0
@@ -3531,7 +3562,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 : winners
         } else {
             let count = min(k, flat.dim(0))
-            positions = argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
+            if allowFast, columns == nil,
+                let token = Qwen4ExpDraftTopK.rescored(
+                    hidden: hidden, flat: flat, k: count, head: head)
+            {
+                return token
+            }
+            positions =
+                (allowFast ? Qwen4ExpDraftTopK.select(flat, k: count) : nil)
+                ?? argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
         }
         let ids = (columns.map { take($0, positions) } ?? positions).asType(.int32)
         let exact = quantizedMM(
