@@ -675,6 +675,27 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[nextFirst ..< nextLast].map(Int.init)
     }
 
+    /// Look ahead along an uninterrupted source without advancing the index,
+    /// realignment anchor, or a pause counter. From the current carry we need
+    /// seven further pair inputs and a whole 32-row verification window.
+    func hasWideContinuation(after drafts: [Int], stopTokens: Set<Int>) -> Bool {
+        let tail = tokens.count - 1
+        guard drafts.count == 3, tail >= Self.enterMatch - 1, !isPaused,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return false }
+        for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
+            let end = Int(rawEnd)
+            guard end >= Self.enterMatch - 1, tail - end >= 39,
+                (3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
+                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
+            else { continue }
+            return stopTokens.isEmpty || !tokens[(end + 1)...(end + 39)].contains {
+                stopTokens.contains(Int($0))
+            }
+        }
+        return false
+    }
+
     /// A proposal was skipped because proposals are paused.
     func notePausedProposal() {
         if quiet > 0 { quiet -= 1 }
