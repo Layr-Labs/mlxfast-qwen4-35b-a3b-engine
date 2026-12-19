@@ -939,7 +939,7 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -957,11 +957,9 @@ extension Qwen4ExpPairExperts {
             guard let l = scores(block.gate, windows[2 * p], windows[2 * p + 1]) else { return nil }
             logits += [l.0.reshaped(4, 256), l.1.reshaped(4, 256)]
         }
-        var inputs = [concatenated(windows, axis: 1)]
-        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
-        let routed = banks.routed.gateUp
-        inputs += [routed.weight, routed.scales, routed.biases, concatenated(logits, axis: 0)]
-        let f = sel.front(inputs)
+        let f = wideFront(
+            sel.front, route: sel.route, banks: banks,
+            x: concatenated(windows, axis: 1), logits: concatenated(logits, axis: 0))
         guard f.count == 5 else { return nil }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
@@ -986,6 +984,66 @@ extension Qwen4ExpPairExperts {
         return (0 ..< n).map { y[(4 * $0) ..< (4 * $0 + 4), 0...].expandedDimensions(axis: 0) }
     }
 
+    private static func wideFront(
+        _ launch: Launch, route: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
+    ) -> [MLXArray] {
+        var inputs = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp] {
+            inputs += [q.weight, q.scales, q.biases]
+        }
+        guard let route else { return launch(inputs + [logits]) }
+        let r = route([logits])
+        guard r.count == 5 else { return [] }
+        let products = launch(inputs + [r[2], r[3], r[4]])
+        return products + [r[0], r[1]]
+    }
+
+    /// Include the cost of route construction, rotating banks larger than the cache.
+    /// Compare all five outputs before the down projection can hide a difference.
+    private static func groupedWideWins(
+        _ layers: [Qwen4ExpDecoderLayer], base: Launch, candidate: (route: Launch, front: Launch)
+    ) throws -> Bool {
+        var cases = [(ExpertBanks, MLXArray, MLXArray)]()
+        for (i, l) in layers.enumerated() {
+            guard let banks = ExpertBanks(l.mlp) else { return false }
+            let key = MLXRandom.key(UInt64(0x5747_0000 + i))
+            let x = MLXRandom.normal([1, 32, 2048], key: key).asType(.bfloat16)
+            var groups = [MLXArray]()
+            for j in 0 ..< 4 {
+                let pair = realisticOverlapLogits(layerOffset: i + j * 3)
+                groups += [pair.0, pair.1]
+            }
+            let overlap = concatenated(groups, axis: 1).reshaped(32, 256)
+            let random = MLXRandom.normal([32, 256], key: MLXRandom.key(UInt64(350 + i))).asType(.bfloat16)
+            var routes = [overlap, random]
+            if i == 0 {
+                // Smallest and largest possible unique counts, plus the last
+                // slot of a partial packet. Ties also exercise route ordering.
+                let distinct: [Float] = (0 ..< 8192).map { ($0 % 256) / 8 == $0 / 256 ? 8 : 0 }
+                routes += [MLXArray.zeros([32, 256], dtype: .bfloat16),
+                           MLXArray(distinct).reshaped(32, 256).asType(.bfloat16)]
+            }
+            for logits in routes {
+                let want = wideFront(base, route: nil, banks: banks, x: x, logits: logits)
+                let got = wideFront(candidate.front, route: candidate.route, banks: banks, x: x, logits: logits)
+                guard want.count == 5, try Qwen4ExpExpertFront.matches(want, got) else { return false }
+            }
+            cases.append((banks, x, i == 1 ? random : overlap))
+        }
+        guard cases.count == 3,
+            try Qwen4ExpExpertFront.pairedDedupContractionMatches(
+                candidate.front, candidate.route, wide: true)
+        else { return false }
+        return try Qwen4ExpKernelChoice.preferAlternative(
+            "wide grouped vs fused front", outputs: 5, timeGraphConstruction: false,
+            trials: 10, cutoff: 0.97
+        ) { alt, i in
+            let (banks, x, logits) = cases[i]
+            return wideFront(alt ? candidate.front : base, route: alt ? candidate.route : nil,
+                             banks: banks, x: x, logits: logits)
+        }
+    }
+
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
@@ -996,8 +1054,19 @@ extension Qwen4ExpPairExperts {
             guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(4 * n) unavail"); continue }
-            wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20) }
-            let ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            var ok = false
+            if let grouped = Qwen4ExpExpertFront.wideGroupedLaunches(),
+                attempt({ try groupedWideWins(layers, base: front, candidate: grouped) }) == true
+            {
+                wideLock.withLock { wideSelected[n] = (grouped.front, tail, useSB, tailSB20, grouped.route) }
+                ok = attempt { try wideMatches(layers, windows: n) } == true
+                if ok { report.append("grouped") }
+                else { for l in model.layers { l.wideExperts.reset() } }
+            }
+            if !ok {
+                wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20, nil) }
+                ok = attempt { try wideMatches(layers, windows: n) } == true
+            }
             if ok {
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }

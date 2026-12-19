@@ -307,7 +307,7 @@ extension EngineLoopV2 {
             // paired window's layer 38 first, so the lead waits for it here.
             let pairLeadLayers =
                 (mtp.model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPPairLeadLayers ?? 0
-            if pairLeadLayers > 0, adjacent.started, let source = pendingMTPCopyPrefix,
+            if pairLeadLayers > 0, adjacent.started, !adjacent.skipPairLead, let source = pendingMTPCopyPrefix,
                 source.isAdjacent, let leadAfter,
                 let prediction = adjacent.prediction, source.requestID == prediction.id,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,

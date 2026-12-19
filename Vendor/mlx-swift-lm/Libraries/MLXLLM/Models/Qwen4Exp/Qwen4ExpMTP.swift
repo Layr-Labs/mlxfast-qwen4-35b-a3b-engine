@@ -2417,11 +2417,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             .drafts.count
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=0`: the copy gates read the
-    /// prefolded first draft only when it is already finished (else unknown);
-    /// by default they wait for it. Read per round.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
+    /// prefolded first draft; by default they read it only when it is already
+    /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
     /// Lab counters: head reads finished already / waited for / unknown
     /// (no prefolded draft, or not finished without waiting); copies opened
     /// from a tiny match; short copies the agreement gate closed.
@@ -2520,10 +2520,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
     }
 
-    static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
+    static func wideWidthPays(
+        state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
+    ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
-            && state.copiedTokensHeld >= 48
+        return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
+            && state.copiedTokensHeld + 6 * projectedPairs >= 48
+    }
+
+    // Two accepted depth-three windows add six drafts. If the next
+    // verification will be wide, neither half of the 21-layer lead can
+    // be reused. Leave the actual width decision to the committed cursor.
+    package func expectsWideCopyAfterPair(
+        requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
+    ) -> Bool {
+        guard remaining >= 32, Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1),
+            let state = requestState as? RequestState, state.singleRequestCopyDepth == 3,
+            state.roundDraftSteps == 3, state.copiesFullLongWindow,
+            state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
+            target.cbv2ServesWideVerify(width: 32, position: copy.count - 1 + 8)
+        else { return false }
+        return copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
