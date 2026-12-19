@@ -56,7 +56,12 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        let coalesce = verifyLayers > 4 && batchSize == 1 && (2 ... 4).contains(sequenceWidth)
+        // The 32-row copied verify (`wide`) is far behind the host for every
+        // layer: group up to three layers there too
+        // (`DARKBLOOM_QWEN4_WIDE_VERIFY_COALESCE=0` keeps one per layer).
+        let coalesce = verifyLayers > 4 && batchSize == 1
+            && ((2 ... 4).contains(sequenceWidth)
+                || (wide && environment["DARKBLOOM_QWEN4_WIDE_VERIFY_COALESCE", default: "1"] == "1"))
             && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
             && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(

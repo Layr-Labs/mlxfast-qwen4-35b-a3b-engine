@@ -1227,9 +1227,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 
     private static let panelsMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
-        return ["bn256", "force", "sb20"].contains(r) ? r : "race"
+        return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {

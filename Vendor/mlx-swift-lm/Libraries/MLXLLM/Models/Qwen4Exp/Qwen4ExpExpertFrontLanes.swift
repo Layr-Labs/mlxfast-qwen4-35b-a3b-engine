@@ -455,15 +455,50 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
-    static func wideWindowsLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+    static func wideRouteLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard pairScalarRoute, rows % 4 == 0, (16 ... 32).contains(rows) else { return nil }
+        let source = """
+            constexpr bool EARLY_RANKS = true;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint sg = 0;
+            const uint lane = thread_index_in_simdgroup;
+            const int t = 0;
+            const int k = 0;
+            \(scalarLaneRoute)
+            (void)expert;
+            """
+        guard !source.contains("/*") else { return nil }
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_moe_front_wide_route_only", inputNames: ["logits"],
+            outputNames: ["ids_out", "scores_out"], source: source,
+            header: "using namespace metal;", ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16])
+    }
+
+    static func wideLaneSumsLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch {
+        laneSumsKernel.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 4, rows), threadGroup: (32, 4, 1),
+            outputShapes: [[rows, 4, 32]], outputDTypes: [.float32])
+    }
+
+    static func wideWindowsLaunch(
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false
+    ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
-        let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
+        let routeSource = routeFirst
+            ? "const uint expert = ids[slot];"
+            : (pairScalarRoute ? scalarLaneRoute : lanesRouteSource)
+        let routedBody = precomputedSums ? sumsRoutedPairSource : stockRoutedPairSource
         guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 32).contains(rows),
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
         let text = baseSrc
             .replacingOccurrences(of: "/*EXPERT*/", with: routeSource)
-            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: stockRoutedPairSource)
+            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: routedBody)
         guard !text.contains("/*") else { return nil }
         let tall = pairFrontRows == 4
         let text4 = text
@@ -475,10 +510,15 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
+        let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
+        let inputNames = lanesInputs
+            + [routeFirst ? "ids" : "logits"]
+            + (precomputedSums ? ["sums"] : [])
+        let outputNames = routeFirst ? ["y", "yl", "yr"] : ["y", "yl", "yr", "ids_out", "scores_out"]
         let kernel = MLXFast.metalKernel(
-            name: tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows",
-            inputNames: lanesInputs + ["logits"],
-            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+            name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
+            inputNames: inputNames,
+            outputNames: outputNames,
             source: tall ? text4 : text,
             header: oneGroupKernelSpec.header, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
@@ -486,8 +526,12 @@ extension Qwen4ExpExpertFront {
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
             grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
-            outputShapes: [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
-            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+            outputShapes: routeFirst
+                ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
+                : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
+            outputDTypes: routeFirst
+                ? [.bfloat16, .bfloat16, .bfloat16]
+                : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
@@ -1429,7 +1473,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
                           "packed loads need scalar alignment");
 
             template <typename T>
-            inline float pair_load_vector4(const device T* x, thread float* xt) {
+            __attribute__((always_inline)) inline float pair_load_vector4(const device T* x, thread float* xt) {
               float sum = 0.0f;
               const device packed_ushort4* xa = (const device packed_ushort4*)x;
               _Pragma("clang loop unroll(full)")
@@ -1445,7 +1489,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             }
 
             template <typename T>
-            inline float pair_load_vector8(const device T* x, thread float* xt) {
+            __attribute__((always_inline)) inline float pair_load_vector8(const device T* x, thread float* xt) {
               float sum = 0.0f;
               const device packed_ushort4* xa = (const device packed_ushort4*)x;
               _Pragma("clang loop unroll(full)")
@@ -2438,7 +2482,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
 
         template <typename T, int N, int bits>
-        inline float qmv_load_vector(const device T* x, thread float* xt) {
+        __attribute__((always_inline)) inline float qmv_load_vector(const device T* x, thread float* xt) {
             float sum = 0.0f;
             if (bits == 4) {
                 for (int i = 0; i < N; i += 4) {

@@ -106,6 +106,17 @@ final class Qwen4ExpMTPContextCopy {
     /// of where a one-token substitution would put the source.
     static let realignLookback = 8
     static let realignWindow = 8
+    /// Extended search radius for multi-token deletions/insertions after a
+    /// long match (`DARKBLOOM_QWEN4_MTP_COPY_REALIGN_WIDE=0` keeps `realignWindow`).
+    /// Positions past `realignWindow` require 2-token evidence (`back >= 1 || fits`).
+    static let realignWindowWide: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_WIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw else { return 32 }
+        if ["0", "off", "false", "no"].contains(raw) { return realignWindow }
+        guard let v = Int(raw), v >= realignWindow, v <= 128 else { return 32 }
+        return v
+    }()
     /// Resumed match after a confirmed realignment (`Resume`), on by default
     /// (needs `realignEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_RESUME=0/off`
     /// counts the match from the break, as without it. Read once.
@@ -165,6 +176,15 @@ final class Qwen4ExpMTPContextCopy {
     static let generalResumeTightTargetGap = 4
     static let generalResumeTightSourceRange = -2 ... 16
     static let generalResumeLocalSourceRange = -4 ... 48
+    /// Consecutive verified tokens required to confirm a tight local resume
+    /// (`DARKBLOOM_QWEN4_MTP_COPY_TIGHT_CONFIRM=3..6`, default 3).
+    static let generalResumeTightConfirm: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TIGHT_CONFIRM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), (3 ... 6).contains(v)
+        else { return 3 }
+        return v
+    }()
 
     /// The newest verified raw (un-carried) verbatim copy of at least
     /// `resumeMinimum` tokens: `targetEnd` matched `sourceEnd` over `length`
@@ -199,6 +219,11 @@ final class Qwen4ExpMTPContextCopy {
     }
     private var resume: Resume?
     private var lastResumeStart = Int.min / 2
+    /// Cached 3-gram backward scan for `predictNextLongCopyWindow` so repeated
+    /// lookaheads (`ahead = 1, 2, 3`) at the same committed tail run in O(1).
+    private var cachedPredictScan: (
+        count: Int, resumeStart: Int, resumeDelta: Int, bestEnd: Int, bestLength: Int
+    )?
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
     /// (needs `resumeEnabled`). `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR=0/off`:
@@ -276,7 +301,7 @@ final class Qwen4ExpMTPContextCopy {
             Self.generalResumeTightSourceRange.contains(sourceGap)
         {
             tier = 0
-            confirm = 4
+            confirm = Self.generalResumeTightConfirm
         } else if Self.generalResumeLocalSourceRange.contains(sourceGap) {
             tier = 1
             confirm = 6
@@ -393,6 +418,7 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        cachedPredictScan = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -517,8 +543,9 @@ final class Qwen4ExpMTPContextCopy {
         }
         guard let hit = found else { return [] }
         let nominal = hit.end + 2 + hit.since
-        let low = max(1, nominal - Self.realignWindow)
-        let high = min(tokens.count - 2, nominal + Self.realignWindow, tail - 1)
+        let searchRadius = Self.realignWindowWide
+        let low = max(1, nominal - searchRadius)
+        let high = min(tokens.count - 2, nominal + searchRadius, tail - 1)
         guard low <= high, let head = consult(), head.probability >= Self.tinyConfidence,
             let headToken = Int32(exactly: head.token)
         else { return [] }
@@ -531,6 +558,8 @@ final class Qwen4ExpMTPContextCopy {
                 back += 1
             }
             let fits = q - 1 - hit.since >= 0 && tokens[q - 1 - hit.since] == hit.replaced
+            // Outside the tight ±8 window, require 2-token evidence to avoid false jumps.
+            if abs(q - nominal) > Self.realignWindow && back == 0 && !fits { continue }
             let key = (-back, fits ? 0 : 1, abs(q - nominal))
             if bestStart < 0 || key < bestKey {
                 bestStart = q
@@ -636,31 +665,41 @@ final class Qwen4ExpMTPContextCopy {
             tokens.count > minimumMatch
         else { return nil }
         let tail = tokens.count - 1
-        guard tail >= 2,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
+        guard tail >= 2 else { return nil }
+        let rStart = resume?.start ?? Int.min
+        let rDelta = resume?.delta ?? 0
         var bestEnd = -1
         var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var raw = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
-                raw += 1
+        if let hit = cachedPredictScan, hit.count == tokens.count,
+            hit.resumeStart == rStart, hit.resumeDelta == rDelta
+        {
+            bestEnd = hit.bestEnd
+            bestLength = hit.bestLength
+        } else {
+            guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+            else { return nil }
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= tail { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var raw = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                    raw += 1
+                }
+                if raw >= Self.resumeMinimum {
+                    updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
+                }
+                let length = carried(length: raw, end: end, tail: tail)
+                if length > bestLength {
+                    bestEnd = end
+                    bestLength = length
+                    if length == Self.maximumMatch { break }
+                }
             }
-            if raw >= Self.resumeMinimum {
-                updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
-            }
-            let length = carried(length: raw, end: end, tail: tail)
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
-            }
+            cachedPredictScan = (tokens.count, rStart, rDelta, bestEnd, bestLength)
         }
         // A tight realignment has no 3-gram at its alignment yet: use the resume's.
         if bestLength < minimumMatch, Self.realignLongEnabled, Self.generalResumeEnabled,
