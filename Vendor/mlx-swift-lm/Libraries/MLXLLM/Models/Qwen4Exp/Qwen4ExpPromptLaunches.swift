@@ -122,6 +122,9 @@ enum Qwen4ExpPrefillShared {
     }
     static let fuses = on("DARKBLOOM_QWEN4_SHARED_GATE_UP_DIRECT")
     static let runsEarly = on("DARKBLOOM_QWEN4_SHARED_EARLY")
+    /// 64-row tiles for the fused gate/up instead of 32 (same per-element
+    /// arithmetic; checked at load). Opt in: DARKBLOOM_QWEN4_SHARED_GATE_UP_TM4=1.
+    static let tileRows = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_GATE_UP_TM4"] == "1" ? 64 : 32
     /// The early shared expert encoded beside the routed gate/up and down
     /// instead of the router (same kernels and bits). Read per window.
     /// `DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS`.
@@ -156,7 +159,7 @@ enum Qwen4ExpPrefillShared {
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
             partitions: CBv2Qwen4SharedGateUp.partitions(
                 rows: rows, outputs: outputs, inputs: inputs, groupSize: 128),
-            tileRows: 32
+            tileRows: tileRows
         )?.reshaped([1, rows, outputs])
     }
 

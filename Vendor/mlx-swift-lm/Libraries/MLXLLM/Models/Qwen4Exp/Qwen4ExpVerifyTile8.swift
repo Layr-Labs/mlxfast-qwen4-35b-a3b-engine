@@ -1433,6 +1433,13 @@ extension Qwen4ExpVerifyTile8 {
         let w: MLXArray; let s: MLXArray; let b: MLXArray
         var inter: MLXArray?; var sb20: MLXArray?; var meta: MLXArray?
     }
+    /// The joined eight-row launches' packed-scale forms, raced at load:
+    /// opt-in (`DARKBLOOM_QWEN4_Q8_SB_R8=1`), the dense form serves otherwise.
+    private static let sbR8Race: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_Q8_SB_R8"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
     private static let sbLock = NSLock()
     nonisolated(unsafe) private static var sbEntries = [ObjectIdentifier: Q8SBEntry]()
     nonisolated(unsafe) private static let dummyMeta: MLXArray = {
@@ -1633,7 +1640,7 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
                     if let l = ls[w] { win.sbLaunches[k] = (w, l); if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[rows] = win }
                 }
             }
-            if var w4 = curPlan.windows[4], let joined = (k == 2048 ? w4.pairedInput : w4.pairedOutput) {
+            if Self.sbR8Race, var w4 = curPlan.windows[4], let joined = (k == 2048 ? w4.pairedInput : w4.pairedOutput) {
                 let pSums = k == 2048 ? w4.inputSums : w4.outputSums
                 let xs = [Float(0.5), 4, 0.01].enumerated().map { (MLXRandom.normal([1, 8, k], key: MLXRandom.key(UInt64(0x5B08_0000 + k + $0.0))) * $0.1).asType(.bfloat16) }
                 let xA = xs.map { contiguous($0[0..., 0 ..< 4, 0...]) }, xB = xs.map { contiguous($0[0..., 4 ..< 8, 0...]) }

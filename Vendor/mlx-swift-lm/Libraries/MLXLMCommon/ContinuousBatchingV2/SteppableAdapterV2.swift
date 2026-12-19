@@ -670,6 +670,28 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
             requestID: requestID, first: first, second: second, source: source,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
+
+    package var cbv2MTPWideLeadLayers: Int {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPWideLeadLayers ?? 0
+    }
+
+    package var cbv2MTPWideLeadStateIndices: [Int] {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2MTPWideLeadStateIndices ?? []
+    }
+
+    package func cbv2BuildMTPWideLead(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        (model as? any CBv2MTPCopyPrefixTargetProviding)?.cbv2BuildMTPWideLead(
+            requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
 }
 
 extension CBv2SteppableLanguageModelAdapter: CBv2MTPWideVerifyServing {

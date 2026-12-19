@@ -56,18 +56,26 @@ enum Qwen4ExpHCFold {
     /// Down rows a threadgroup: 2 for one token, 4 for several (KI1c).
     static func foldRows(tokens: Int) -> Int { tokens == 1 ? 2 : 4 }
 
-    /// The weight prefetch before the barrier: one token only (KI1c).
-    static func prefetch(tokens: Int) -> Bool { tokens == 1 }
+    /// 6-bit down rows (the drafter's hyper mixer) take the fused final mixer and the folded
+    /// launch too. `DARKBLOOM_QWEN4_MTP_HC_FOLD6=0` keeps them on their separate launches.
+    static let sixBitDown: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_FOLD6"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// The weight prefetch before the barrier: one token (KI1c), 8-bit down rows only.
+    static func prefetch(tokens: Int, downBits: Int = 8) -> Bool { tokens == 1 && downBits == 8 }
 
     /// Whether the folded launch reproduces this bank and split. It needs
-    /// 8-bit down and inject rows (two norm threads a down lane, one an
-    /// inject lane), four streams, every SIMD group's blocks in one stream,
+    /// 8-bit (or `sixBitDown` 6-bit) down and 8-bit inject rows (two norm threads
+    /// a down lane, one an inject lane), four streams, every SIMD group's blocks in one stream,
     /// and rows that fill the threadgroups.
     static func covers(
         hidden: Int, width: Int, rows: Int, downBits: Int, injectBits: Int, split: Int,
         groupRows: Int
     ) -> Bool {
-        guard downBits == 8, injectBits == 8, width == 4 * hidden, hidden % 256 == 0,
+        guard downBits == 8 || (downBits == 6 && sixBitDown), injectBits == 8, width == 4 * hidden, hidden % 256 == 0,
             hidden / 128 <= 32, split == 16 || split == 32, width % (256 * split) == 0,
             width % (128 * split) == 0, groupRows > 0, rows % groupRows == 0
         else { return false }
@@ -219,10 +227,27 @@ let qwen4HCFoldHeader = """
 
     """
 
-func qwen4HCNormHybridFoldSource(rows: Int) -> String {
-    Qwen4ExpHCFold.useOptimized
+func qwen4HCNormHybridFoldSource(rows: Int, downBits: Int = 8) -> String {
+    if downBits == 6, let source = qwen4HCNormHybridFoldSixBitSource(rows: rows) { return source }
+    return Qwen4ExpHCFold.useOptimized
         ? qwen4HCNormHybridFoldOptSource(rows: rows)
         : qwen4HCNormHybridFoldStockSource(rows: rows)
+}
+
+/// The stock fold without the 8-bit register path (6-bit rows are never prefetched): `hc_qdot`
+/// reads the packs, and the staged store holds only the slots in use. nil if an anchor moved.
+func qwen4HCNormHybridFoldSixBitSource(rows: Int) -> String? {
+    let staged = "threadgroup float staged_q[STAGED * 32];"
+    var t = qwen4HCNormHybridFoldStockSource(rows: rows)
+    guard t.components(separatedBy: staged).count == 2 else { return nil }
+    t = t.replacingOccurrences(
+        of: staged,
+        with: "constexpr int DS = RPT*(K/256-K/(256*SPLIT)), IS = IRPT*(K/128-K/(128*SPLIT)), US = DS>IS?DS:IS;\nstatic_assert(US <= STAGED, \"staged\");\nthreadgroup float staged_q[US * 32];")
+    guard let a = t.range(of: "const float qv = PFW"),
+        let b = t.range(of: ": hc_qdot<VPT, DOWN_BITS>(", range: a.upperBound ..< t.endIndex)
+    else { return nil }
+    t.replaceSubrange(a.lowerBound ..< b.upperBound, with: "const float qv = hc_qdot<VPT, DOWN_BITS>(")
+    return t.contains("hc_qdot_regs") ? nil : t
 }
 
 func qwen4HCNormHybridFoldOptSource(rows: Int) -> String {

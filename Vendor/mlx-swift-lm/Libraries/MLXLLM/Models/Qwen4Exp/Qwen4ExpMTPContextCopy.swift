@@ -177,6 +177,14 @@ final class Qwen4ExpMTPContextCopy {
     private var lastLongAnchor: Anchor?
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// Only a verbatim match ending at the current carry counts, never a resume's credit.
+    func continuousSource(depth: Int) -> ArraySlice<Int32>? {
+        guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
+            a.length == Self.maximumMatch, depth > 0, depth <= a.targetEnd - a.sourceEnd
+        else { return nil }
+        return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
+    }
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed
@@ -694,6 +702,25 @@ final class Qwen4ExpMTPContextCopy {
             }
         }
         return false
+    }
+
+    /// The `width` source tokens after `drafts` (the next round's carry and
+    /// drafts), all committed already. Moves no index, anchor or counter.
+    func wideContinuation(after drafts: [Int], width: Int) -> [Int]? {
+        let tail = tokens.count - 1
+        let depth = drafts.count
+        guard width > Self.enterMatch, depth > 0, tail >= Self.enterMatch - 1,
+            !isPaused, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
+            let end = Int(rawEnd)
+            guard end >= Self.enterMatch - 1, tail - end >= depth + width,
+                (3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
+                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
+            else { continue }
+            return tokens[(end + 1 + depth) ..< (end + 1 + depth + width)].map(Int.init)
+        }
+        return nil
     }
 
     /// A proposal was skipped because proposals are paused.

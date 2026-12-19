@@ -3130,6 +3130,9 @@ final class Qwen4ExpDecoderLayer: Module {
         _ current: Residual, _ next: Residual, pleHidden: (MLXArray, MLXArray)?
     ) -> (PreparedInput, PreparedInput)? {
         guard isLinear, let gdn = linearAttn else { return nil }
+        if pleHidden == nil, let rows = Qwen4ExpLayerZeroTable.pairedPrepared(self, current, next) {
+            return rows
+        }
         let first: MLXArray
         let second: MLXArray
         if let pleHidden {
@@ -3207,12 +3210,16 @@ final class Qwen4ExpDecoderLayer: Module {
         selectOutputRow: MLXArray? = nil,
         deferCopyQuery: Bool = false,
         submitFirstMixer: ((MLXArray) -> Void)? = nil,
-        preparedInput: PreparedInput? = nil,
+        preparedInput given: PreparedInput? = nil,
         attentionBranch: MLXArray? = nil,
         expertsInput: Qwen4ExpPairExperts.Held? = nil,
         mixerHold: Qwen4ExpHCWindow.MixerHold? = nil,
         pleHidden: MLXArray? = nil
     ) -> Residual {
+        // Layer 0 of a verify window: its token rows (`Qwen4ExpLayerZeroTable`).
+        let preparedInput =
+            given ?? (captureRecurrentWindow && modelLayerIndex == 0
+                ? Qwen4ExpLayerZeroTable.prepared(self, input) : nil)
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
         typealias P = Qwen4ExpDecodeProfile
@@ -3592,8 +3599,12 @@ final class Qwen4ExpTextModelInner: Module {
             inputEmbeddings
             ?? (inputs.dtype == .int32 ? targetRows?.apply(embedTokens, inputs) : nil)
             ?? embedTokens(inputs)
-        return Qwen4ExpActivation.keep(
+        let hidden = Qwen4ExpActivation.keep(
             tiled(embedded, repetitions: [1, 1, configuration.hcCount]))
+        if inputEmbeddings == nil, inputs.dtype == .int32 {
+            Qwen4ExpLayerZeroTable.note(hidden, ids: inputs)
+        }
+        return hidden
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -3685,6 +3696,7 @@ final class Qwen4ExpTextModelInner: Module {
             SwitchGLUSortScope.minimumAssignments == staged.sortMinimumAssignments,
             (Qwen4ExpHCWindow.current != nil) == staged.hcWindowActive,
             (Qwen4ExpVerifyTile8.window != nil) == staged.verifyTile8Active,
+            Qwen4ExpWideWindow.rows == staged.wideRows,
             MLX.Stream.defaultStream == staged.stream,
             Qwen4ExpDecodeProfile.dumpDirectory == nil,
             Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
@@ -3707,6 +3719,10 @@ final class Qwen4ExpTextModelInner: Module {
         {
             adoption.adopted = true
             Qwen4ExpCopyPrefix.recordAdopted()
+            if staged.wideRows > 0 {
+                Qwen4ExpCopyPrefix.recordWideLead(
+                    adopted: true, layers: staged.layerCount, position: staged.expectedPosition)
+            }
             if let lead = staged.lead {
                 Qwen4ExpCopyPrefix.recordPairLead(staged.requestID, held: true)
                 Qwen4ExpCopyPrefix.countPairLead(
@@ -5174,13 +5190,16 @@ final class Qwen4ExpTextModelInner: Module {
         detachedEvaluation: CBv2RecurrentStateEvaluation,
         sortMinimumAssignments: Int?,
         after: MLXArray? = nil,
-        caches: [any CBv2AttendingLayerCache] = []
+        caches: [any CBv2AttendingLayerCache] = [],
+        wideLayers: [Int]? = nil
     ) -> Qwen4ExpSpeculativeVerifyPrefix? {
-        var layerIndices = copyPrefixLayerIndices()
+        var layerIndices = wideLayers ?? copyPrefixLayerIndices()
+        let wide = wideLayers == nil ? 0 : Qwen4ExpWideWindow.rows
         guard Qwen4ExpCopyPrefix.enabledByEnvironment,
             configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu,
-            (2 ... 6).contains(tokens.count),
+            wide == 0 ? (2 ... 6).contains(tokens.count) : tokens.count == wide && wide > 8,
+            wideLayers?.allSatisfy({ layers[$0].isLinear }) ?? true,
             Qwen4ExpGDNDeferred.active(positions: tokens.count),
             CBv2DeferredHostFill.current == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed,
@@ -5302,7 +5321,21 @@ final class Qwen4ExpTextModelInner: Module {
             attentionViews: attentionViews,
             attentionChain: attentionChain)
         prefix.opensPair = opensPair
+        prefix.wideRows = wide
+        if wide > 0 {
+            Qwen4ExpCopyPrefix.recordWideLead(
+                adopted: false, layers: layerIndices.count, position: expectedPosition)
+        }
         return prefix
+    }
+
+    /// The layers a wide lead runs: the first recurrent layers only.
+    func wideLeadLayerIndices() -> [Int] {
+        let count = min(Qwen4ExpCopyPrefix.wideLeadLayers, layers.count - 1)
+        guard count >= 1,
+            (0 ..< count).allSatisfy({ layers[$0].isLinear && layers[$0].linearAttn != nil })
+        else { return [] }
+        return Array(0 ..< count)
     }
 
     func cbv2Forward(
@@ -5782,6 +5815,20 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 hcWindow: hcWindow, verifyTile8: verifyTile8)
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
+        }
+        // Layer 0's token rows, built and checked under the windows' own scopes.
+        Qwen4ExpLayerZeroTable.prepare(model, vocabulary: vocabularySize) { tokens, body in
+            let wide = Qwen4ExpWideWindow.width(of: tokens)
+            guard wide > 0 else {
+                return hcWindow.withWindow(tokens) { verifyTile8.withWindow(tokens, body) }
+            }
+            Qwen4ExpWideWindow.$tile4.withValue(verifyTile8.window(rows: 4)) {
+                Qwen4ExpWideWindow.$hc4.withValue(hcWindow.window(rows: 4)) {
+                    Qwen4ExpWideWindow.$rows.withValue(wide) {
+                        hcWindow.withWindow(tokens) { verifyTile8.withWindow(tokens, body) }
+                    }
+                }
+            }
         }
     }
 
@@ -6416,16 +6463,19 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                 }
             }
         }
-        return Qwen4ExpWideWindow.$tile4.withValue(verifyTile8.window(rows: 4)) {
+        return withWideWindowScopes(tokens, width: wide) {
+            hiddenCapture(
+                tokens, caches: caches, recurrentState: recurrentState,
+                positionIds: positionIds, captureRecurrentWindow: true)
+        }
+    }
+
+    /// The scopes of a wide verify window; a wide lead builds under the same ones.
+    func withWideWindowScopes<R>(_ tokens: MLXArray, width: Int, _ body: () -> R) -> R {
+        Qwen4ExpWideWindow.$tile4.withValue(verifyTile8.window(rows: 4)) {
             Qwen4ExpWideWindow.$hc4.withValue(hcWindow.window(rows: 4)) {
-                Qwen4ExpWideWindow.$rows.withValue(wide) {
-                    hcWindow.withWindow(tokens) {
-                        verifyTile8.withWindow(tokens) {
-                            hiddenCapture(
-                                tokens, caches: caches, recurrentState: recurrentState,
-                                positionIds: positionIds, captureRecurrentWindow: true)
-                        }
-                    }
+                Qwen4ExpWideWindow.$rows.withValue(width) {
+                    hcWindow.withWindow(tokens) { verifyTile8.withWindow(tokens) { body() } }
                 }
             }
         }
@@ -6876,6 +6926,16 @@ enum Qwen4ExpCopyPrefix {
     /// Longest prefix without an attention layer.
     static let recurrentOnlyLayers = 3
 
+    /// Recurrent layers of a predicted wide window run behind the round before it
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_LEAD=1...3`; unset/0/off: none).
+    static let wideLeadLayers: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return 0 }
+        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 0 }
+        return count
+    }()
+
     /// A paired pass also runs the first layers of the next two copied windows,
     /// behind its own result (or beside it, `pairLeadBeside`), for the pass after
     /// next (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 21, 1 to `maximumPairLead`
@@ -7265,6 +7325,22 @@ enum Qwen4ExpCopyPrefix {
         statsLock.withLock { (builtCount, adoptedCount, missedCount) }
     }
 
+    nonisolated(unsafe) private static var wideLeads = (staged: 0, adopted: 0)
+
+    /// A wide lead staged or adopted; one line under `..._COPY_PREFIX_LOG=1`.
+    static func recordWideLead(adopted: Bool, layers: Int, position: Int) {
+        let snap = statsLock.withLock { () -> (Int, Int) in
+            if adopted { wideLeads.adopted += 1 } else { wideLeads.staged += 1 }
+            return wideLeads
+        }
+        if logEnabled {
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-wide-lead] \(adopted ? "adopted" : "staged") layers=\(layers) "
+                        + "position=\(position) staged=\(snap.0) adopted=\(snap.1)\n").utf8))
+        }
+    }
+
     static func resetCounters() {
         statsLock.withLock {
             builtCount = 0
@@ -7394,6 +7470,8 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
 
     var isAdjacent = false
     var opensPair = false
+    /// Rows of the wide window this prefix belongs to (0: narrow).
+    var wideRows = 0
     /// Materialized final residual (`[1, 4, 8192]` BF16) and greedy head picks
     /// computed alongside Window A when the paired 8-row NAX head ran.
     var materializedResidual: MLXArray?
@@ -7716,6 +7794,42 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
             ? Qwen4ExpCopyPrefix.pairLeadLayers : 0
     }
 
+    package var cbv2MTPWideLeadLayers: Int {
+        cbv2MTPCopyPrefixEnabled ? model.wideLeadLayerIndices().count : 0
+    }
+
+    package var cbv2MTPWideLeadStateIndices: [Int] {
+        guard cbv2MTPWideLeadLayers > 0 else { return [] }
+        return model.copyPrefixStateIndices(model.wideLeadLayerIndices())
+    }
+
+    /// Under the wide window's own scopes, so the layers run the arithmetic of
+    /// the round that adopts them.
+    package func cbv2BuildMTPWideLead(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        let layers = model.wideLeadLayerIndices()
+        guard !layers.isEmpty, !mmapPLE,
+            tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) })
+        else { return nil }
+        let plain = MLXArray(tokens.map { Int32($0) }).reshaped([1, tokens.count])
+        let wide = Qwen4ExpWideWindow.width(of: plain)
+        guard wide == tokens.count else { return nil }
+        let inputIds = Qwen4ExpCopyPrefix.ids(plain, behind: after)
+        return withWideWindowScopes(inputIds, width: wide) {
+            model.buildSpeculativeCopyVerifyPrefix(
+                requestID: requestID, tokens: tokens, inputIds: inputIds,
+                expectedPosition: expectedPosition, detachedEvaluation: detachedEvaluation,
+                sortMinimumAssignments: sortMinimumAssignments, after: after,
+                wideLayers: layers)
+        }
+    }
+
     package func cbv2BuildMTPPairLead(
         requestID: CBv2RequestID,
         first: [Int],
@@ -7830,6 +7944,26 @@ extension Qwen4ExpModel: CBv2MTPCopyPrefixTargetProviding {
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
         languageModel.cbv2BuildMTPPairLead(
             requestID: requestID, first: first, second: second, source: source,
+            sortMinimumAssignments: sortMinimumAssignments, after: after)
+    }
+
+    package var cbv2MTPWideLeadLayers: Int { languageModel.cbv2MTPWideLeadLayers }
+
+    package var cbv2MTPWideLeadStateIndices: [Int] {
+        languageModel.cbv2MTPWideLeadStateIndices
+    }
+
+    package func cbv2BuildMTPWideLead(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? {
+        languageModel.cbv2BuildMTPWideLead(
+            requestID: requestID, tokens: tokens, expectedPosition: expectedPosition,
+            detachedEvaluation: detachedEvaluation,
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }

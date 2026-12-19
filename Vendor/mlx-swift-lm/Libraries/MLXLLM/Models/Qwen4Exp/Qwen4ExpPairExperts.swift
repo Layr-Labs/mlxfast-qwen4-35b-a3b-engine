@@ -977,7 +977,8 @@ extension Qwen4ExpPairExperts {
             tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         tailInputs += [f[4], f[1]]
-        let out = sel.tail(tailInputs)
+        let out = Qwen4ExpWideGroupTail.served(rows: 32)
+            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs) }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
         return [out[0].reshaped(1, 32, 2048)]
     }
@@ -992,8 +993,14 @@ extension Qwen4ExpPairExperts {
             guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(4 * n) unavail"); continue }
+            Qwen4ExpWideGroupTail.prepare(
+                model.layers.map(\.mlp), rows: 4 * n, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
             wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20) }
-            let ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            if !ok, Qwen4ExpWideGroupTail.drop(rows: 4 * n) {
+                for l in model.layers { l.wideExperts.reset() }
+                ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            }
             if ok {
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }

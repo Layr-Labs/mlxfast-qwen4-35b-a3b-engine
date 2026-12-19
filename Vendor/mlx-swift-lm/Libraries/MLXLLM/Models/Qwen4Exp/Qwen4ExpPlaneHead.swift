@@ -341,15 +341,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let wide = bank.wide[width], bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
-        let windows = (0 ..< width / 4).map { mixed[0..., (4 * $0) ..< (4 * $0 + 4), 0...] }
-        let n = windows.count
-        let out = wide.run(windows, bank.sources, seedTokens: seedTokens)
-        guard out.count == 2 * n + n / 2 else { return nil }
-        lock.withLock { lastPair8 = out[2 * n] }
-        return (
-            concatenated((0 ..< n).map { out[2 * $0] }, axis: 0),
-            concatenated((0 ..< n).map { out[2 * $0 + 1] }, axis: 0)
-        )
+        guard let screen = wide.screen(mixed) else { return nil }
+        let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
+        guard out.count == 3 else { return nil }
+        // Word 40 still counts survivors in the first eight rows.
+        lock.withLock { lastPair8 = out[2] }
+        return (out[0], out[1])
     }
 
     /// Looks at the last round's survivor count without waiting for it. Three
@@ -2403,49 +2400,119 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     private struct Wide {
         let pair8: Pair8
+        let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
+        let seeds: MLXFast.MLXFastKernel.Launch
+        let rescue: MLXFast.MLXFastKernel.Launch
+        let merge: MLXFast.MLXFastKernel.Launch
         let rows: Int
 
-        func screen(_ windows: [MLXArray]) -> (prepared: [[MLXArray]], scanned: [MLXArray])? {
-            guard windows.count == rows / 4 else { return nil }
-            var prepared: [[MLXArray]] = []
-            for h in 0 ..< rows / 8 {
-                let p = pair8.terms([windows[2 * h], windows[2 * h + 1], pair8.colScale])
-                guard p.count == 3 else { return nil }
-                prepared.append(p)
-            }
-            let scanned = scan([
-                concatenated(prepared.map { $0[1] }, axis: 0),
-                concatenated(prepared.map { $0[2] }, axis: 0),
-                pair8.wNAX, pair8.rowScale, pair8.bounds,
-            ])
-            return scanned.count == 2 ? (prepared, scanned) : nil
+        typealias Screen = (terms: MLXArray, limits: MLXArray, best: MLXArray)
+
+        func screen(_ mixed: MLXArray) -> Screen? {
+            let p = terms([mixed, pair8.colScale])
+            guard p.count == 3 else { return nil }
+            let r = scan([p[1], p[2], pair8.wNAX, pair8.rowScale, pair8.bounds])
+            return r.count == 2 ? (p[0], r[0], r[1]) : nil
         }
 
-        func run(_ windows: [MLXArray], _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
-            guard sources.count == 3, let screened = screen(windows) else { return [] }
-            let (prepared, scanned) = screened
-            let seeds = seedTokens.flatMap {
+        func run(_ s: Screen, _ sources: [MLXArray], seedTokens: MLXArray?) -> [MLXArray] {
+            guard sources.count == 3 else { return [] }
+            let hint = seedTokens.flatMap {
                 $0.dtype == .int32 && $0.size == rows ? $0.reshaped([rows]) : nil
             }
-            var picks: [MLXArray] = []
-            var states: [MLXArray] = []
-            for h in 0 ..< rows / 8 {
-                let hint = Route.normalizedSeeds(seeds?[(8 * h) ..< (8 * h + 8)], rows: 8)
-                guard let bar = pair8.seeds([
-                        prepared[h][0], scanned[1][h], hint, sources[0], sources[1], sources[2],
-                    ]).first,
-                    let state = pair8.rescue([
-                        prepared[h][0], scanned[0][h], bar, sources[0], sources[1], sources[2],
-                    ]).first
-                else { return [] }
-                let out = pair8.merge([state])
-                guard out.count == 4 else { return [] }
-                picks += out
-                states.append(state)
-            }
-            return picks + states
+            let ids = Route.normalizedSeeds(hint, rows: rows)
+            guard let bar = seeds([s.terms, s.best, ids] + sources).first,
+                let state = rescue([s.terms, s.limits, bar] + sources).first
+            else { return [] }
+            let out = merge([state])
+            return out.count == 2 ? [out[0], out[1], state] : []
         }
+    }
+
+    // Each grid row owns an independent eight-token plane, including its atomic state.
+    private static let wideTermsSource = Qwen4ExpWideWindows.edited(termsPair8NAXSource, [
+        ("const device T* xsrc = (t < 4u) ? a : b;", "const device T* xsrc = x;"),
+        ("const uint tl = t & 3u;", "const uint tl = t;"),
+    ])
+
+    private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
+        guard rows == 32, let wideTermsSource else { return nil }
+        let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
+        let planes = rows / 8
+        let seed = k2SeedWide ? seedV3WideSource : nil
+        let split = k2RescueSplit ? rescueV3SplitSource : nil
+        let nx = seed == nil ? 256 : 1024, ny = split == nil ? 1 : 4
+        let terms = MLXFast.metalKernel(
+            name: "qwen4_plane_terms32", inputNames: ["x", "col_s"],
+            outputNames: ["terms", "scan_x", "meta"], source: wideTermsSource,
+            header: headerV3, ensureRowContiguous: true)
+        let plane = """
+            const uint plane = threadgroup_position_in_grid.y;
+            auto terms = all_terms + plane * 8u * 8u * 288u;
+
+            """
+        let seeds = MLXFast.metalKernel(
+            name: "qwen4_plane_seeds32",
+            inputNames: ["all_terms", "best", "hints", "w", "scales", "biases"],
+            outputNames: ["bars"],
+            source: plane + """
+                auto part_best = best + plane * 8u * uint(PART_COUNT);
+                auto seed_tokens = hints + plane * 8u;
+                auto seeds = bars + plane * 8u;
+
+                """ + (seed ?? seedV3Source), header: headerV3, ensureRowContiguous: true)
+        let rescue = MLXFast.metalKernel(
+            name: "qwen4_plane_rescue32",
+            inputNames: ["all_terms", "bounds", "bars", "w", "scales", "biases"],
+            outputNames: ["states"],
+            source: plane + """
+                auto limits = bounds + plane * 8u * uint(LT);
+                auto seeds = bars + plane * 8u;
+                auto state = states + plane * 41u;
+
+                """ + (split ?? rescueV3Source), header: headerV3, ensureRowContiguous: true,
+            atomicOutputs: true)
+        let merge = MLXFast.metalKernel(
+            name: "qwen4_plane_merge32", inputNames: ["states"], outputNames: ["tokens", "flags"],
+            source: """
+                const uint i = thread_position_in_grid.x, t = i & 7u;
+                auto state = states + (i >> 3u) * 41u;
+                uint best = 0, id = 0;
+                for (uint s = 0; s < 4; ++s) {
+                  const uint word = state[t * 4u + s];
+                  if ((word >> 16) > best) {
+                    best = word >> 16;
+                    id = s * 65536u + (65535u - (word & 65535u));
+                  }
+                }
+                tokens[i] = int(id);
+                flags[i] = int(state[32u + t]);
+                """, ensureRowContiguous: true)
+        return Wide(
+            pair8: pair8,
+            terms: terms.prepare(
+                template: [("T", DType.bfloat16)], grid: (256, rows, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows, 8, 288], [rows, 2048], [rows, 16]],
+                outputDTypes: [.float32, .float16, .float32]),
+            scan: scanWideNAXFP4Kernel.prepare(
+                template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
+                           ("WD", rows), ("LT", limTiles), ("PC", pc)],
+                grid: (128, 1, pc), threadGroup: (128, 1, 1),
+                outputShapes: [[planes, limTiles, 8], [planes, pc, 8]],
+                outputDTypes: [.uint16, .uint32]),
+            seeds: seeds.prepare(
+                template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc)],
+                grid: (nx, planes, 8), threadGroup: (nx, 1, 1),
+                outputShapes: [[rows]], outputDTypes: [.uint32]),
+            rescue: rescue.prepare(
+                template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("LT", limTiles)],
+                grid: (32, ny * planes, (limit + 127) / 128), threadGroup: (32, ny, 1),
+                outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0),
+            merge: merge.prepare(
+                grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
+                outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
+            rows: rows)
     }
 
     private static func prepareWide(_ pair8: Pair8, sources: [MLXArray], limit: Int) -> [Int: Wide] {
@@ -2455,22 +2522,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             return [:]
         }
         let pc = (limit + 63) / 64
-        let limTiles = max(Self.tiles, pc * 16)
         let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
         var out: [Int: Wide] = [:]
         for rows in Qwen4ExpWideWindows.widths {
             let planes = rows / 8
-            let wide = Wide(
-                pair8: pair8,
-                scan: scanWideNAXFP4Kernel.prepare(
-                    template: [
-                        ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
-                        ("WD", rows), ("LT", limTiles), ("PC", pc),
-                    ],
-                    grid: (128, 1, pc), threadGroup: (128, 1, 1),
-                    outputShapes: [[planes, limTiles, 8], [planes, pc, 8]],
-                    outputDTypes: [.uint16, .uint32]),
-                rows: rows)
+            guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
             var groups = 0
             let ok = (try? withError { error -> Bool in
                 while (groups + 1) * planes <= probes8.count {
@@ -2481,19 +2537,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     let seeds: MLXArray? = groups % 3 == 1
                         ? MLXArray((0 ..< rows).map { Int32(($0 * 7_919 + groups * 131) % limit) })
                         : nil
-                    guard let screened = wide.screen(windows) else { return false }
-                    let got = wide.run(windows, sources, seedTokens: seeds)
-                    guard got.count == 2 * windows.count + planes else { return false }
+                    guard let screened = wide.screen(concatenated(windows, axis: 1)) else { return false }
+                    let got = wide.run(screened, sources, seedTokens: seeds)
+                    guard got.count == 3 else { return false }
                     var want: [MLXArray] = [], have: [MLXArray] = []
                     for h in 0 ..< planes {
-                        let p = screened.prepared[h]
+                        let p = pair8.terms([windows[2 * h], windows[2 * h + 1], pair8.colScale])
+                        guard p.count == 3 else { return false }
                         let alone = pair8.scan([p[1], p[2], pair8.wNAX, pair8.rowScale, pair8.bounds])
                         let r = pair8.run(windows[2 * h], windows[2 * h + 1], sources,
                                           seedTokens: seeds?[(8 * h) ..< (8 * h + 8)])
                         guard alone.count == 2, r.count == 5 else { return false }
-                        want += [alone[0][0 ..< (pc * 16)], alone[1]] + r
-                        have += [screened.scanned[0][h][0 ..< (pc * 16)], screened.scanned[1][h]]
-                            + got[(4 * h) ..< (4 * h + 4)] + [got[2 * windows.count + h]]
+                        let lo = 8 * h, mid = lo + 4, hi = lo + 8
+                        want += [p[0], alone[0][0 ..< (pc * 16)], alone[1]] + r
+                        have += [screened.terms[lo ..< hi], screened.limits[h][0 ..< (pc * 16)],
+                                 screened.best[h], got[0][lo ..< mid], got[1][lo ..< mid],
+                                 got[0][mid ..< hi], got[1][mid ..< hi], got[2][h]]
                     }
                     try error.check()
                     guard try Qwen4ExpWideWindows.bitEqual(want, have) else { return false }

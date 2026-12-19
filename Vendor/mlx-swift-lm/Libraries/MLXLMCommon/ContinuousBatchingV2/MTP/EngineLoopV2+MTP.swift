@@ -450,6 +450,73 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            // Wide lead: when the next round will be a wide copied window, its
+            // first recurrent layers run behind this round's result, in the gap
+            // the GPU otherwise idles. `DARKBLOOM_QWEN4_MTP_WIDE_LEAD=0`: off.
+            if pendingMTPCopyPrefix == nil, let verify = graph.verify, verify.rows.count == 1,
+                !adjacent.started, CBv2CopiedWide.widths.contains(verify.k + 1) || verify.k == 3,
+                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                verify.diagnostics.isEmpty,
+                CBv2DeferredHostFill.current == nil,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode != .serialTarget,
+                logitDiagnostic == nil, !CBv2StepProfiler.enabled,
+                scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                targetProvider.cbv2MTPCopyPrefixEnabled,
+                targetProvider.cbv2MTPWideLeadLayers > 0,
+                let server = mtp.model as? any CBv2MTPWideVerifyServing,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let assistantState = verify.rows[0].assistantState,
+                let record = scheduler.record(for: verify.rows[0].id),
+                !record.cancelRequested, !record.isPaused,
+                record.request.tokenConstraint == nil,
+                record.request.multimodal == nil,
+                record.request.positionState == nil,
+                record.request.sampling.temperature == 0,
+                record.request.sampling.topLogprobs == 0,
+                record.request.sampling.logitBias.isEmpty,
+                !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
+                let kvState = kvStates[verify.rows[0].id],
+                let recurrentState = recurrentStates[verify.rows[0].id],
+                // Widest first, as the planner tries them.
+                case let (width, nextTokens)? = CBv2CopiedWide.widths.lazy.compactMap({ width in
+                    server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
+                        ? predictor.predictWideLeadWindow(
+                            requestState: assistantState, width: width,
+                            remaining: record.request.maxTokens - record.generatedTokenCount
+                                - (verify.k + 1),
+                            stopTokens: record.request.stopTokens).map { (width, $0) } : nil
+                }).first,
+                nextTokens.count == width,
+                let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
+                    layerIndices: targetProvider.cbv2MTPWideLeadStateIndices),
+                (try? requireNativeWork()) != nil,
+                let prefix = targetProvider.cbv2BuildMTPWideLead(
+                    requestID: verify.rows[0].id,
+                    tokens: nextTokens,
+                    expectedPosition: Self.positionOffset(kvState),
+                    detachedEvaluation: detachedEvaluation,
+                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                        rows: 1, width: width,
+                        drafter: mtp.drafter.verifySortMinimumAssignments),
+                    after: verify.targetTokens)
+            {
+                if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(prefix.evaluationRoots)
+                        try fault.check()
+                    }
+                    _ = try? nativeWorkSubmitted()
+                    pendingMTPCopyPrefix = prefix
+                    predictor.noteWideLeadStaged(requestState: assistantState)
+                } catch {
+                    // Not staged: the next round runs from layer 0.
+                }
+            }
             shapes?.attach()
             return step
         } catch {

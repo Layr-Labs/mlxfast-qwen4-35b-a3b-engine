@@ -843,6 +843,15 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
     }
 
+    /// The stock helpers `Qwen4ExpWideGroupTail` calls (`tail_load_vector`, the magic
+    /// decode, lane sums); nil unless the stock tail uses exactly these.
+    static func wideGroupedHeader(sb20i: Bool) -> String? {
+        guard allowed, tailVecEnabled, Qwen4ExpMagicDecode.enabled, Qwen4ExpLaneSums.on("tail")
+        else { return nil }
+        return Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n"
+            + downLaneHeader + (sb20i ? "\n" + Qwen4ExpSB20Interleaved.decodeHeader : "")
+    }
+
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
 
     private static let packDownSBKernel = MLXFast.metalKernel(
@@ -961,7 +970,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   float acc[R] = {};
   if (COMPACT != 0) {
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(full)
     for (uint r = 0; r < R; ++r) {
       const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
 #if QWEN4_MAGIC_DECODE

@@ -1043,6 +1043,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// A wide lead was staged and not yet adopted: none is staged again.
+        var wideLeadOutstanding = false
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
         /// on a confirmed full-accept long-copy round.
         var copyPrefixMissCooldown = 0
@@ -2570,6 +2572,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
@@ -3259,6 +3268,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 rescoreK: Qwen4ExpDraftDepthList.resolvedRescoreK(
                     modelType: target.configuration.modelType))
         }
+        prepareDraftTopK(head)
+    }
+
+    private func prepareDraftTopK(_ head: QuantizedLinear) {
+        let k = Qwen4ExpDraftDepthList.resolvedRescoreK(
+            modelType: target.configuration.modelType)
+        let rows = head.weight.dim(0)
+        var sizes = Self.qwen4MoEDraftVocabularyTiers.filter { $0 < rows }
+        if Self.draftListHighEnabled, Self.qwen4ControlTokenStart < rows {
+            sizes.append(Self.qwen4ControlTokenStart)
+        }
+        if let forced = Self.draftVocabularyOverride, let prefix = forced, prefix < rows {
+            sizes.append(prefix)
+        }
+        Qwen4ExpDraftTopK.preCheck(
+            k: k, sizes: sizes, head: head,
+            logits: { x, count in self.leadingRowLogits(hidden: x, rows: count) },
+            stock: { x, row, count in
+                self.rescoredDraft(
+                    hidden: x, row: row, columns: nil, k: k, leading: count, allowFast: false)
+            })
     }
 
     private func draftHeadRows(_ head: QuantizedLinear) -> DraftHeadRows? {
@@ -3520,7 +3550,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `k == Qwen4ExpDraftDepthList.blockMode`: the best of every 1,024-row
     /// block of the `leading` rows plus every later column.
     private func rescoredDraft(
-        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int
+        hidden: MLXArray, row: MLXArray, columns: MLXArray?, k: Int, leading: Int,
+        allowFast: Bool = true
     ) -> MLXArray? {
         guard let head = target.lmHead as? QuantizedLinear, head.bias == nil,
             !target.configuration.tieWordEmbeddings, k != 0
@@ -3539,7 +3570,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 : winners
         } else {
             let count = min(k, flat.dim(0))
-            positions = argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
+            if allowFast, columns == nil,
+                let token = Qwen4ExpDraftTopK.rescored(
+                    hidden: hidden, flat: flat, k: count, head: head)
+            {
+                return token
+            }
+            positions =
+                (allowFast ? Qwen4ExpDraftTopK.select(flat, k: count) : nil)
+                ?? argPartition(-flat.asType(.float32), kth: count - 1)[0 ..< count]
         }
         let ids = (columns.map { take($0, positions) } ?? positions).asType(.int32)
         let exact = quantizedMM(
@@ -4211,6 +4250,56 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard let state = requestState as? RequestState, !state.isReleased, !hit else { return }
         state.pairMisses += 1
         state.fullCopyStreak = 0
+    }
+
+    static let wideLeadEarly: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD_EARLY"] == "1"
+    /// The next round's wide window, when the round in flight is a full copy
+    /// and the record's gate passes on the counts finalize records if it holds.
+    /// The counts are restored: nothing is written.
+    package func predictWideLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>
+    ) -> [Int]? {
+        guard Qwen4ExpCopyPrefix.wideLeadLayers > 0 else { return nil }
+        guard CBv2CopiedWide.widths.contains(width), remaining >= width,
+            !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            !state.wideLeadOutstanding,
+            let depth = state.singleRequestCopyDepth, state.roundDraftSteps == depth,
+            CBv2CopiedWide.widths.contains(depth + 1) || depth == Self.qwen4MoEMaximumDraftTokens,
+            state.copiesFullLongWindow, !state.roundCopyTiny,
+            let copy = state.contextCopy
+        else { return nil }
+        let saved = (
+            state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
+            state.copyPrefixMissCooldown
+        )
+        state.copyWindowsHeld += 1
+        state.copiedTokensHeld += depth
+        state.fullCopyStreak += 1
+        state.copyPrefixMissCooldown = max(0, state.copyPrefixMissCooldown - 1)
+        let opens =
+            Self.wideWidthPays(state: state, width: width)
+            && state.copyPrefixMissCooldown == 0 && state.pairPays()
+        // Below 48 held drafts `wideCopySpan` also needs the post-commit raw anchor match, which is
+        // not known yet: no lead there (an unadopted lead ends leads for the request).
+        let early = state.copiedTokensHeld < 48 && !Self.wideLeadEarly
+        (
+            state.copyWindowsHeld, state.copiedTokensHeld, state.fullCopyStreak,
+            state.copyPrefixMissCooldown
+        ) = saved
+        guard opens, !early, let next = copy.wideContinuation(after: state.roundCopy, width: width),
+            !next.contains(where: stopTokens.contains)
+        else { return nil }
+        return next
+    }
+
+    package func noteWideLeadStaged(requestState: any CBv2MTPRequestState) {
+        (requestState as? RequestState)?.wideLeadOutstanding = true
+    }
+
+    package func noteWideLeadAdopted(requestState: any CBv2MTPRequestState) {
+        (requestState as? RequestState)?.wideLeadOutstanding = false
     }
 }
 

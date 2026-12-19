@@ -34,6 +34,14 @@ enum Qwen4ExpHCPrefillDown {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// The stock joint launch stages one weight tile instead of two (9 KiB
+    /// TGP; same loads and multiply order). Opt in: DARKBLOOM_QWEN4_HC_DOWN_SINGLE=1.
+    static let singleBuffer: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_SINGLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw == "1"
+    }()
+
     private enum Mode16K { case off, race, force16k, forcePref, force8k }
 
     private static let mode16K: Mode16K = {
@@ -95,7 +103,7 @@ enum Qwen4ExpHCPrefillDown {
         let baseTpl: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
         ]
-        let tpl = mode == 0 ? baseTpl : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
+        let tpl = mode == 0 ? baseTpl + [("SB", singleBuffer)] : baseTpl + [("DB", mode != 3), ("PREF_A", mode == 2)]
         return (mode == 0 ? joint : jointBCF)(
             inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
@@ -433,7 +441,7 @@ if (tg < tiles) {
     private static let jointSource = """
         constexpr int BKP = 64 + 8;
         constexpr int TS = 64 * BKP;
-        threadgroup T Ws[2 * TS];
+        threadgroup T Ws[(SB ? 1 : 2) * TS];
         const int M = int(x_shape[0]);
         const int K = int(x_shape[1]);
         const int N = int(scales_shape[0]);
@@ -486,7 +494,7 @@ if (tg < tiles) {
                         a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
                         a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
                     }
-                    const threadgroup T* ws = Ws + (it & 1) * TS + sc.y * BKP + sc.x;
+                    const threadgroup T* ws = Ws + (SB ? 0 : (it & 1) * TS) + sc.y * BKP + sc.x;
                     _Pragma("clang loop unroll(full)")
                     for (short s = 0; s < 4; s++) {
                         _Pragma("clang loop unroll(full)")
@@ -515,7 +523,12 @@ if (tg < tiles) {
                         a_cur[s][1] = a_next[s][1];
                     }
                 }
-                if (more) ld.store(ldst + ((it + 1) & 1) * TS);
+                if (SB) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (more) ld.store(ldst);
+                } else if (more) {
+                    ld.store(ldst + ((it + 1) & 1) * TS);
+                }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (rows > 0) {

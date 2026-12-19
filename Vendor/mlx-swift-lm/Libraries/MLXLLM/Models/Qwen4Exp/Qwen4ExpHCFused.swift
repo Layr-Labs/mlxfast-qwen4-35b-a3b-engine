@@ -1566,7 +1566,8 @@ extension Qwen4ExpHCFused {
                         hidden: plan.hidden, width: width, rows: bank.rows,
                         downBits: bank.down.bits, injectBits: bank.injection.bits, split: split,
                         groupRows: foldRows)
-                ? normHybridFoldKernel(rows: bank.rows, tokenMinor: minor, act: act) : nil
+                ? normHybridFoldKernel(
+                    rows: bank.rows, tokenMinor: minor, act: act, downBits: bank.down.bits) : nil
             let groupRows = foldKernel != nil ? foldRows : 4
             let actKernel =
                 act && foldKernel == nil
@@ -1576,7 +1577,8 @@ extension Qwen4ExpHCFused {
                 foldKernel ?? actKernel
                 ?? normHybridWideKernel(rows: bank.rows, tokenMinor: minor)
             let hasFold = foldKernel != nil
-            let pfw = hasFold ? Qwen4ExpHCFold.prefetch(tokens: tokens) : false
+            let pfw = hasFold ? Qwen4ExpHCFold.prefetch(
+                tokens: tokens, downBits: bank.down.bits) : false
             let inputs = [
                 hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
                 bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
@@ -1830,19 +1832,23 @@ extension Qwen4ExpHCFused {
     /// The folded wide launch (`Qwen4ExpHCFold`), token-major or token-minor,
     /// with or without the act writer; nil where the act source could not be
     /// derived.
-    static func normHybridFoldKernel(rows: Int, tokenMinor: Bool, act: Bool)
+    static func normHybridFoldKernel(rows: Int, tokenMinor: Bool, act: Bool, downBits: Int = 8)
         -> MLXFast.MLXFastKernel?
     {
         normHybridWideLock.withLock {
-            let key = rows * 4 + (tokenMinor ? 1 : 0) + (act ? 2 : 0)
+            let sixBit = downBits == 6
+            let key = rows * 8 + (tokenMinor ? 1 : 0) + (act ? 2 : 0) + (sixBit ? 4 : 0)
             if let kernel = normHybridFoldKernels[key] { return kernel }
+            if sixBit, qwen4HCNormHybridFoldSixBitSource(rows: rows) == nil { return nil }
             let source =
                 act
-                ? qwen4HCNormHybridWideActSource(rows: rows, tokenMinor: tokenMinor, fold: true)
-                : qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: true)
+                ? qwen4HCNormHybridWideActSource(
+                    rows: rows, tokenMinor: tokenMinor, fold: true, downBits: downBits)
+                : qwen4HCNormHybridWideOrderedSource(
+                    rows: rows, tokenMinor: tokenMinor, fold: true, downBits: downBits)
             let kernel = source.map {
                 MLXFast.metalKernel(
-                    name: "qwen4_hc_norm_hybrid_fold\(act ? "_act" : "")_r\(rows)"
+                    name: "qwen4_hc_norm_hybrid_fold\(act ? "_act" : "")\(sixBit ? "_b6" : "")_r\(rows)"
                         + (tokenMinor ? "_tm" : ""),
                     inputNames: [
                         "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
@@ -1850,8 +1856,8 @@ extension Qwen4ExpHCFused {
                     ],
                     outputNames: ["hidden", "normed", "combined"] + (act ? ["act"] : []),
                     source: $0,
-                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCFoldHeader
-                        + (act ? qwen4HCActHeader : ""),
+                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader
+                        + (sixBit ? "" : qwen4HCFoldHeader) + (act ? qwen4HCActHeader : ""),
                     ensureRowContiguous: true)
             }
             normHybridFoldKernels[key] = kernel
@@ -2156,9 +2162,13 @@ let qwen4HCActHeader = """
     """
 
 /// `qwen4HCNormHybridWideSource` in token-major or token-minor dispatch order.
-func qwen4HCNormHybridWideOrderedSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String {
+func qwen4HCNormHybridWideOrderedSource(
+    rows: Int, tokenMinor: Bool, fold: Bool = false, downBits: Int = 8
+) -> String {
     let source =
-        fold ? qwen4HCNormHybridFoldSource(rows: rows) : qwen4HCNormHybridWideSource(rows: rows)
+        fold
+        ? qwen4HCNormHybridFoldSource(rows: rows, downBits: downBits)
+        : qwen4HCNormHybridWideSource(rows: rows)
     guard tokenMinor else { return source }
     return
         source
@@ -2174,8 +2184,11 @@ func qwen4HCNormHybridWideOrderedSource(rows: Int, tokenMinor: Bool, fold: Bool 
 /// The wide source whose down-row writer also stores `act` (the rounded down
 /// value's silu(v / hc), `hca_activate`); nil unless that writer occurs
 /// exactly once.
-func qwen4HCNormHybridWideActSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String? {
-    let source = qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: fold)
+func qwen4HCNormHybridWideActSource(
+    rows: Int, tokenMinor: Bool, fold: Bool = false, downBits: Int = 8
+) -> String? {
+    let source = qwen4HCNormHybridWideOrderedSource(
+        rows: rows, tokenMinor: tokenMinor, fold: fold, downBits: downBits)
     let writer = "if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);"
     guard source.components(separatedBy: writer).count == 2 else { return nil }
     return source.replacingOccurrences(
@@ -4051,75 +4064,92 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                 return ps.count == w / 4 ? ps : nil
             }
         }
+        typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
         for w in CBv2CopiedWide.widths.sorted() {
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 outputNames: ["combined", "act"], source: wideProjSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
             let uK = MLXFast.metalKernel(name: "qwen4_hc_wide_up_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                 outputNames: ["mixed", "injection"], source: wideUpSource(width: w),
                 header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-            let pair = (
-                proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
-                    outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))
-            launchCacheLock.withLock { wideHCSets[w] = pair }
-            var ok = true
-            for (i, s) in mk(w, min(6, cold.count), 0x5748_4300).enumerated() where ok {
-                for res in [false, true] where ok {
-                    guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil),
-                          let ps = ref4(cold[i], s, w, res) else { ok = false; continue }
-                    let r = (concatenated(ps.map(\.0), axis: 1), concatenated(ps.map(\.1), axis: 1), concatenated(ps.map(\.2), axis: 1))
-                    let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
-                              arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
-                              arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
-                    eval(eq); ok = eq.allSatisfy { $0.item(Bool.self) }
-                }
-            }
-            var ratio = 0.0
-            if ok && wideHCMode == "race" {
-                let xs = mk(w, 2, 0x5748_5000)
-                func sweep(_ fused: Bool) -> Double {
-                    var ns: UInt64 = 0
-                    for (idx, m) in cold.enumerated() {
-                        let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
-                        if fused, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2)) { eval(g.0, g.1, g.2) }
-                        else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
-                        ns += DispatchTime.now().uptimeNanoseconds - t0
-                    }
-                    return Double(ns) / 1e6
-                }
-                _ = sweep(true); _ = sweep(false)
-                var ft = 0.0, bt = 0.0
-                for it in 0 ..< 2 { if it % 2 == 0 { ft += sweep(true); bt += sweep(false) } else { bt += sweep(false); ft += sweep(true) } }
-                ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
-            }
-            if !ok { launchCacheLock.withLock { wideHCSets[w] = nil } }
-            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-hc] W=%d: ratio=%.4f -> %@\n", w, ratio, ok ? "ENABLED" : "off").utf8))
-            if ok, wideHCSplit, let upSplit = wideUpSplitSource(width: w) {
+            var cands: [(name: String, set: WideSet)] = []
+            // The split set goes first: it is checked and raced against the 4-row reference on its own,
+            // so it no longer depends on the unsplit set passing its race.
+            if wideHCSplit, w % 16 == 0, let upSplit = wideUpSplitSource(width: w) {
                 let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                     outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let split = (
+                cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                     up: uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
-                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))
-                var exact = true, checks = 0
-                for (i, s) in mk(w, min(6, cold.count), 0x5748_4300).enumerated() where exact {
-                    for res in [false, true] where exact {
-                        guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: split),
-                              let r = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil) else { exact = false; continue }
+                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+            }
+            cands.append((name: "fused", set: (
+                proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
+                    outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
+                up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+            let samples = mk(w, min(6, cold.count), 0x5748_4300)
+            func exact(_ set: WideSet) -> Int? {
+                var checks = 0
+                for (i, s) in samples.enumerated() {
+                    for res in [false, true] {
+                        guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: set),
+                              let ps = ref4(cold[i], s, w, res) else { return nil }
+                        let r = (concatenated(ps.map(\.0), axis: 1), concatenated(ps.map(\.1), axis: 1), concatenated(ps.map(\.2), axis: 1))
                         let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
                                   arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
                                   arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
-                        eval(eq); exact = eq.allSatisfy { $0.item(Bool.self) }; checks += 1
+                        eval(eq)
+                        guard eq.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                        checks += 1
                     }
                 }
-                if exact { launchCacheLock.withLock { wideHCSets[w] = split } }
-                FileHandle.standardError.write(Data("[qwen4-wide-hc-split] W=\(w): \(checks) checks, \(exact ? "bit-exact -> ENABLED" : "mismatch -> off")\n".utf8))
+                return checks
             }
+            var report: [String] = []
+            let passed = cands.filter { c in
+                let n = exact(c.set)
+                report.append("\(c.name) " + (n.map { "\($0) checks exact" } ?? "mismatch"))
+                return n != nil
+            }
+            var chosen: (name: String, set: WideSet)? = nil
+            if wideHCMode == "force" {
+                chosen = passed.first
+            } else if !passed.isEmpty {
+                let xs = mk(w, 2, 0x5748_5000)
+                func sweep(_ set: WideSet?) -> Double {
+                    var ns: UInt64 = 0
+                    for (idx, m) in cold.enumerated() {
+                        let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                        if let set, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: set) { eval(g.0, g.1, g.2) }
+                        else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
+                        ns += DispatchTime.now().uptimeNanoseconds - t0
+                    }
+                    return Double(ns) / 1e6
+                }
+                // Each candidate is timed against the 4-row reference in alternating order.
+                func race() -> [Double] {
+                    _ = sweep(nil); for c in passed { _ = sweep(c.set) }
+                    var bt = 0.0, ft = [Double](repeating: 0, count: passed.count)
+                    for it in 0 ..< 4 {
+                        if it % 2 == 0 { bt += sweep(nil); for (k, c) in passed.enumerated() { ft[k] += sweep(c.set) } }
+                        else { for (k, c) in passed.enumerated().reversed() { ft[k] += sweep(c.set) }; bt += sweep(nil) }
+                    }
+                    return ft.map { bt > 0 ? $0 / bt : 9.9 }
+                }
+                var ratios = race()
+                // One re-race when the best ratio lands just above the cutoff (2 of 29 local loads read 1.05-1.06).
+                if let best = ratios.min(), best >= 0.985, best < 1.15 {
+                    ratios = race(); report.append("re-raced")
+                }
+                for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
+                if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
+            FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
         }
     }
 }

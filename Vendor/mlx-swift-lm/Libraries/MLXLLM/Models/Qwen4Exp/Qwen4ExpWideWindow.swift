@@ -30,6 +30,13 @@ enum Qwen4ExpWideWindow {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
+    /// Paired byte unpack candidates (4 and 8 outputs). `DARKBLOOM_QWEN4_WIDE_Q8_PAIR`:
+    /// unset races them; `force` takes them after the bit checks; `0` keeps the stock choice.
+    static let wideQ8PairMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_PAIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
 
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var multiTokenShapes = Set<[Int]>()
@@ -131,6 +138,38 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
 }
 """, header: "", ensureRowContiguous: true)
 
+    // Same per-output FP32 graph as `qwen4_wide_q8`; bytes go to half two at a time
+    // (0x6400|q is 1024+q, exact for 0...255). R is 4 or 8 outputs per simdgroup.
+    private static let wideQ8PairKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_pair", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: """
+static_assert(W==32&&K%256==0&&(R==4||R==8)&&N%R==0&&alignof(packed_uint2)==4,"s");
+constexpr int TPG=W/8;
+uint r0=threadgroup_position_in_grid.y*uint(R),t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
+float acc[TPG][R]={};
+#pragma clang loop unroll(disable)
+for(uint k=0u;k<uint(K);k+=256u){
+ uint col=k+lane*8u,grp=col>>6,wi=col>>2;vec<T,4> u[TPG],v[TPG];float sm[TPG];
+ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
+  uint4 pk=*(const device uint4*)(x+size_t(t0+uint(t))*uint(K)+col);
+  u[t]=as_type<vec<T,4>>(pk.xy);v[t]=as_type<vec<T,4>>(pk.zw);float s=0.0f;
+  for(int j=0;j<4;++j)s+=float(u[t][j]);for(int j=0;j<4;++j)s+=float(v[t][j]);sm[t]=s;
+ }
+ _Pragma("clang loop unroll(full)") for(int r=0;r<R;++r){
+  uint rr=r0+uint(r),gg=rr*GS+grp;uint2 pw=uint2(*(const device packed_uint2*)(w+rr*WS+wi));
+  half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024);
+  half4 lo=half4(ev.x,od.x,ev.y,od.y),hi=half4(ev.z,od.z,ev.w,od.w);float sc=float(scales[gg]),bi=float(biases[gg]);
+  _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
+   float q=0.0f;for(int j=0;j<4;++j)q+=float(u[t][j])*float(lo[j]);for(int j=0;j<4;++j)q+=float(v[t][j])*float(hi[j]);
+   acc[t][r]+=sc*q+sm[t]*bi;
+  }
+ }
+}
+_Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unroll(full)") for(int r=0;r<R;++r){
+ float val=simd_sum(acc[t][r]);if(lane==0u)y[size_t(t0+uint(t))*uint(N)+r0+uint(r)]=T(val);
+}
+""", header: "", ensureRowContiguous: true)
+
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
         guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
@@ -201,9 +240,137 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
                 }
                 if ok { kept[q8Key(w, k, n)] = fn }
                 FileHandle.standardError.write(Data(String(format: "[qwen4-wide-q8] W=%d %dx%d: ratio=%.4f -> %@\n", w, k, n, ratio, ok ? "ENABLED" : "off").utf8))
+                // Only where stock passed its check and serves: the pair kernels replace stock.
+                if wideQ8PairMode != "off", ok {
+                    switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {
+                    case .kernel(let pick): kept[q8Key(w, k, n)] = pick
+                    case .chunks: kept[q8Key(w, k, n)] = nil
+                    }
+                }
             }
         }
         stateLock.withLock { wideQ8Sets = kept }
+    }
+
+    private enum PairPick { case chunks, kernel(MLXFast.MLXFastKernel.Launch) }
+    private struct PairFault: Error {}
+
+    /// Bit-checks the paired-unpack kernels against stock on every bank of the shape,
+    /// then races each in a dependent chain against the current pick (4-row pair first,
+    /// then 8-row pair against the better 4-row one). Stock differing from the chunked
+    /// path on any new input makes the chunked path serve; a fault in a race restores stock.
+    private static func pairCandidates(
+        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], banks: [(QuantizedLinear, MLXArray)],
+        stock: MLXFast.MLXFastKernel.Launch,
+        base: (QuantizedLinear, MLXArray) -> MLXArray
+    ) -> PairPick {
+        typealias Launch = MLXFast.MLXFastKernel.Launch
+        let started = DispatchTime.now().uptimeNanoseconds
+        func say(_ m: String) { FileHandle.standardError.write(Data("[qwen4-wide-q8-pair] W=\(w) \(k)x\(n): \(m)\n".utf8)) }
+        func one(_ f: Launch, _ a: [MLXArray]) throws -> MLXArray {
+            let r = f(a)
+            guard r.count == 1 else { throw PairFault() }
+            return r[0]
+        }
+        // Contraction probe: codes 1, scale 1.5, bias -1.5, x = 1 and 2^-23 in one lane per token.
+        let probe = QuantizedLinear(
+            weight: MLXArray.full([n, k / 4], values: MLXArray(UInt32(0x0101_0101)), dtype: .uint32), bias: nil,
+            scales: MLXArray.full([n, k / 64], values: MLXArray(Float(1.5)), dtype: .bfloat16),
+            biases: MLXArray.full([n, k / 64], values: MLXArray(Float(-1.5)), dtype: .bfloat16), groupSize: 64, bits: 8)
+        var px = [Float](repeating: 0, count: w * k)
+        for t in 0 ..< w {
+            let c = ((t * 37) % (k / 8)) * 8 + 2 * (t % 4)
+            px[t * k + c] = 1; px[t * k + c + 1] = 0x1p-23
+        }
+        let scalesX: [Float] = [0.25, 2.0, 0.01, 3000, 1e-38]
+        var cases = [(q: QuantizedLinear, b: MLXArray, x: MLXArray, vsBase: Bool)]()
+        for (i, b) in all.enumerated() {
+            for j in 0 ..< 2 {
+                let s = j == 0 ? scalesX[0] : scalesX[1 + i % 4]
+                let x = (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_8000 + w * 97 + k + n + 2 * i + j))) * s).asType(.bfloat16)
+                cases.append((b.0, b.1, x, i < 3 && j == 0))
+            }
+        }
+        cases.append((probe, probe.biases!, MLXArray(px, [1, w, k]).asType(.bfloat16), true))
+        func args(_ c: (q: QuantizedLinear, b: MLXArray, x: MLXArray, vsBase: Bool)) -> [MLXArray] {
+            [c.x, c.q.weight, c.q.scales, c.b]
+        }
+        // Stock reference on every case; stock vs chunks on the first three banks and the probe.
+        var refs = [MLXArray]()
+        let refsOK = (try? withError { fault -> Bool in
+            for c in cases {
+                let r = try one(stock, args(c))
+                var e = [r]
+                if c.vsBase { e.append(arrayEqual(r.view(dtype: .uint16), base(c.q, c.x).view(dtype: .uint16))) }
+                try checkedEval(e); try fault.check()
+                if c.vsBase && !e[1].item(Bool.self) { return false }
+                refs.append(r)
+            }
+            return true
+        }) ?? false
+        guard refsOK else {
+            say("stock not identical to chunks (or failed) on \(refs.count + 1)/\(cases.count) -> chunks serve")
+            return .chunks
+        }
+        var cands = [(String, Launch)]()
+        for r in n >= 2048 && n % 8 == 0 ? [4, 8] : [4] {
+            let name = "pair\(r)"
+            let f = wideQ8PairKernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n), ("R", r)],
+                grid: (32, 8 * (n / r), 1), threadGroup: (32, 8, 1),
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+            let same = (try? withError { fault -> Bool in
+                for (i, c) in cases.enumerated() {
+                    let eq = arrayEqual(try one(f, args(c)).view(dtype: .uint16), refs[i].view(dtype: .uint16))
+                    try checkedEval(eq); try fault.check()
+                    if !eq.item(Bool.self) { return false }
+                }
+                return true
+            }) ?? false
+            if same { cands.append((name, f)) } else { say("\(name) bits DIFFER or failed -> off") }
+        }
+        refs.removeAll()
+        // Dependent chain over the real banks: each output feeds the next input.
+        var chainBanks = banks
+        while chainBanks.count < 8 { chainBanks += banks }
+        let x0 = (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5751_C000 + w * 97 + k + n))) * 0.25).asType(.bfloat16)
+        func bridge(_ y: MLXArray) -> MLXArray {
+            n >= k ? y[0..., 0..., 0 ..< k] : tiled(y, repetitions: [1, 1, (k + n - 1) / n])[0..., 0..., 0 ..< k]
+        }
+        func chain(_ f: Launch, _ fault: ErrorBox) throws -> Double {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            var x = x0
+            for b in chainBanks { x = bridge(try one(f, [x, b.0.weight, b.0.scales, b.1])) }
+            try checkedEval(x); try fault.check()
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        var serve = stock, serveName = "stock4"
+        for (name, f) in cands {
+            var ratio: Double? = 0
+            if wideQ8PairMode != "force" { ratio = try? withError { fault -> Double in
+                try checkedEval(x0)
+                _ = try chain(f, fault); _ = try chain(serve, fault)
+                var ratios = [Double]()
+                for trial in 0 ..< 8 {
+                    let candFirst = trial % 2 == 1
+                    let a = try chain(candFirst ? f : serve, fault), b = try chain(candFirst ? serve : f, fault)
+                    ratios.append(candFirst ? a / max(b, 1) : b / max(a, 1))
+                }
+                return ratios.sorted()[ratios.count / 2]
+            } }
+            guard let ratio else {
+                say("\(name) race vs \(serveName) failed -> stock4 serves")
+                serve = stock; serveName = "stock4"
+                break
+            }
+            let chosen = ratio < 0.98
+            say(String(format: "%@ bits=%d/%d same, chain ratio vs %@ %.4f -> %@", name, cases.count, cases.count, serveName,
+                ratio, chosen ? "selected" : "kept"))
+            if chosen { serve = f; serveName = name }
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+        say(String(format: "serves %@ (%d banks, load %.1f ms)", serveName, all.count, ms))
+        return .kernel(serve)
     }
 
     static func coldRace(

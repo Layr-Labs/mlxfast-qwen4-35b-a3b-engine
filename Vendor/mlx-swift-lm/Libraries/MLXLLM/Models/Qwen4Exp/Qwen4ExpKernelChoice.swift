@@ -16,6 +16,36 @@ enum Qwen4ExpKernelChoice {
         return max(6, min(raw.flatMap { Int($0) } ?? 6, 400))
     }()
 
+    /// Unpinned decode races whose samples are mostly host time: 48 balanced
+    /// pairs instead of 6 or 16 (label prefix, suffix). Kill:
+    /// `DARKBLOOM_QWEN4_KERNEL_CHOICE_DEEP=0`.
+    private static let deepTrials: [(prefix: String, suffix: String, pairs: Int)] = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_DEEP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !["0", "false", "no", "off"].contains(raw ?? "") else { return [] }
+        return [
+            ("pair attention 8x3x2 vs 8x2x2", "", 48),
+            ("8-bit verify K=4096 N=2048 rows=", " vec_r2 vs incumbent", 48),
+            ("qsa pair qk 8-row", "", 48),
+            ("qsa decode ", "", 48),
+        ]
+    }()
+
+    /// Forced picks by label prefix, on top of the pins: `prefix=1;prefix=0`
+    /// (`DARKBLOOM_QWEN4_KERNEL_CHOICE_FORCE`, unset by default). The longest
+    /// matching prefix wins.
+    private static let forced: [(prefix: String, pick: Bool)] = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_FORCE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return [] }
+        var list = [(prefix: String, pick: Bool)]()
+        for entry in raw.split(separator: ";") {
+            guard let at = entry.lastIndex(of: "="), at > entry.startIndex else { continue }
+            list.append((String(entry[..<at]), entry[entry.index(after: at)...] == "1"))
+        }
+        return list.sorted { $0.prefix.count > $1.prefix.count }
+    }()
+
     /// Choices fixed by a long calibration instead of six pairs at load. A pin
     /// is read only after the caller's bit comparison passed, so it selects
     /// between two checked kernels. `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS`:
@@ -176,12 +206,19 @@ enum Qwen4ExpKernelChoice {
         trials customTrials: Int? = nil, cutoff: Double = 0.98,
         run: (Bool, Int) throws -> [MLXArray]
     ) throws -> Bool {
+        if let force = forced.first(where: { label.hasPrefix($0.prefix) }) {
+            FileHandle.standardError.write(
+                Data("[qwen4-kernel-choice] \(label) forced \(force.pick ? "selected" : "original")\n".utf8))
+            return force.pick
+        }
         if let pinned = pins[label] {
             FileHandle.standardError.write(
                 Data("[qwen4-kernel-choice] \(label) pinned \(pinned ? "selected" : "original")\n".utf8))
             return pinned
         }
-        let pairCount = customTrials.map { max(trials, min($0, 400)) } ?? trials
+        let deep = deepTrials.first { label.hasPrefix($0.prefix) && label.hasSuffix($0.suffix) }
+        let pairCount = max(
+            customTrials.map { max(trials, min($0, 400)) } ?? trials, deep?.pairs ?? 0)
         func sample(_ alternative: Bool) throws -> Double? {
             var results = [MLXArray]()
             results.reserveCapacity(3 * outputs)
@@ -211,7 +248,8 @@ enum Qwen4ExpKernelChoice {
         let ratio = ratios.sorted()[pairCount / 2]
         let chosen = ratio < cutoff
         let message = "[qwen4-kernel-choice] \(label) upper median relative time "
-            + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
+            + String(format: "%.4f", ratio) + (deep == nil ? "" : " pairs=\(pairCount)")
+            + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))
         return chosen
     }

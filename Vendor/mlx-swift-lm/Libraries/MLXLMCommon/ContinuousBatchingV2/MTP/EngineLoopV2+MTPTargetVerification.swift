@@ -53,7 +53,12 @@ extension EngineLoopV2 {
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let wideRound = CBv2CopiedWide.widths.contains(columns.count)
-        let stagedCopyPrefix = wideRound ? nil : pendingMTPCopyPrefix
+        // A wide round adopts only a wide lead of its width, a narrow round only a
+        // narrow prefix. A wide lead's outcome touches no copy gate.
+        let wideLead = (pendingMTPCopyPrefix?.wideRows ?? 0) > 0
+        let stagedCopyPrefix =
+            (wideRound ? pendingMTPCopyPrefix?.wideRows == columns.count : !wideLead)
+            ? pendingMTPCopyPrefix : nil
         pendingMTPCopyPrefix = nil
         var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
         defer {
@@ -63,7 +68,13 @@ extension EngineLoopV2 {
             if copyPrefixAdoption?.adopted == true, let lead = stagedCopyPrefix?.pairLead {
                 CBv2MTPCopyPrefixScope.adjacent?.adoptedLead = lead
             }
-            if stagedCopyPrefix != nil,
+            if wideLead, copyPrefixAdoption?.adopted == true,
+                let state = copyPrefixAssistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
+            {
+                predictor.noteWideLeadAdopted(requestState: state)
+            }
+            if stagedCopyPrefix != nil, !wideLead,
                 let state = copyPrefixAssistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
             {

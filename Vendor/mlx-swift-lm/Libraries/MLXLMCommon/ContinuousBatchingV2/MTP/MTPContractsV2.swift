@@ -1245,6 +1245,7 @@ extension CBv2MTPSpeculativeVerifyPrefix {
     package var opensPair: Bool { false }
     package var carriesPairLead: Bool { false }
     package var awaitsLateLayers: Bool { false }
+    package var wideRows: Int { 0 }
     package var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? {
         get { nil }
         set {}
@@ -1263,6 +1264,9 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// A pair lead whose last layers are still to be built
     /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`): not adoptable as it is.
     var awaitsLateLayers: Bool { get }
+    /// The width of a wide copied window this prefix belongs to (0: a narrow
+    /// one). A wide round adopts only a prefix of its own width.
+    var wideRows: Int { get }
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
@@ -1308,6 +1312,20 @@ package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
     func cbv2FinishMTPPairLead(
         _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// Leading recurrent layers (no attention, no K/V) of a predicted wide
+    /// window (0: none), and their recurrent state indices.
+    var cbv2MTPWideLeadLayers: Int { get }
+    var cbv2MTPWideLeadStateIndices: [Int] { get }
+    /// Those layers of the predicted next wide window `tokens`, started when
+    /// `after` (the wide round's result) is ready. Nil where it does not apply.
+    func cbv2BuildMTPWideLead(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
 }
 
 extension CBv2MTPCopyPrefixTargetProviding {
@@ -1324,6 +1342,16 @@ extension CBv2MTPCopyPrefixTargetProviding {
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
     package func cbv2FinishMTPPairLead(
         _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
+    package var cbv2MTPWideLeadLayers: Int { 0 }
+    package var cbv2MTPWideLeadStateIndices: [Int] { [] }
+    package func cbv2BuildMTPWideLead(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
     ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
 }
 
@@ -1373,6 +1401,18 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         requestState: any CBv2MTPRequestState,
         hit: Bool
     )
+
+    /// The next round's wide window when the base gate will choose it once the
+    /// copied round in flight holds. Reads state only.
+    func predictWideLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>
+    ) -> [Int]?
+
+    /// A wide lead was staged / adopted. One never adopted ends wide leads for
+    /// the request (one strike); no other state changes.
+    func noteWideLeadStaged(requestState: any CBv2MTPRequestState)
+    func noteWideLeadAdopted(requestState: any CBv2MTPRequestState)
 }
 
 extension CBv2MTPCopyPrefixPredicting {
@@ -1391,6 +1431,12 @@ extension CBv2MTPCopyPrefixPredicting {
         requestState: any CBv2MTPRequestState,
         hit: Bool
     ) {}
+    package func predictWideLeadWindow(
+        requestState: any CBv2MTPRequestState, width: Int, remaining: Int,
+        stopTokens: Set<Int>
+    ) -> [Int]? { nil }
+    package func noteWideLeadStaged(requestState: any CBv2MTPRequestState) {}
+    package func noteWideLeadAdopted(requestState: any CBv2MTPRequestState) {}
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into

@@ -1,0 +1,466 @@
+// Copyright © 2026 Eigen Labs / Darkbloom.
+//
+// Grouped MoE tail for the wide verify windows (16..32 rows). The stock wide
+// tail (`Qwen4ExpExpertTail.wideWindowsLaunch`) runs one threadgroup per
+// token: every routed slot re-reads and re-decodes its expert's 4-bit down
+// rows, and every token re-reads the 8-bit shared down bank. Here:
+//  1. `route`: the 8 * rows slots are bucketed by expert and cut into packets
+//     of at most four slots of one expert (no host readback).
+//  2. `proj`: per packet and row group, each SIMD group loads and decodes the
+//     weight words once and applies them to every slot of the packet; the
+//     shared expert runs the same way over packets of four tokens. Each slot
+//     writes `T(T(lane sum) * score)`, each token its shared `T(lane sum)`:
+//     the values the stock kernel keeps in registers or threadgroup memory.
+//  3. `reduce`: per (token, channel) the eight products in rank order, then
+//     the gated shared value, with the stock types and operations.
+// Every per-lane expression, the lane-sum butterfly (rank independent) and
+// every cast point are the stock ones, so the output is bit-identical; it is
+// bit-checked against the stock wide tail at load and falls back on any
+// difference. Kill switch: `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL=0`.
+
+import Foundation
+import MLX
+import MLXLMCommon
+
+enum Qwen4ExpWideGroupTail {
+    typealias Launch = MLXFast.MLXFastKernel.Launch
+
+    static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
+
+    /// The three launches over `rows` rows. `form`: 0 dense routed scales and
+    /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
+    struct Launches {
+        let route: Launch
+        let proj: Launch
+        let reduce: Launch
+        let form: Int
+        let rows: Int
+    }
+
+    /// Row groups raced at load: rows per step `r`, SIMD groups per
+    /// threadgroup `s`, steps per SIMD group `nr`.
+    static let shapes: [(r: Int, s: Int, nr: Int)] = [(2, 2, 16), (4, 1, 8)]
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var selected = [Int: Launches]()
+
+    /// The grouped launches serving `rows` rows, if selected at load.
+    static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
+
+    static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
+
+    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
+        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
+            r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
+            let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
+        else { return nil }
+        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+        let routed: [String]
+        switch form {
+        case 0: routed = ["s_r", "b_r"]
+        case 1: routed = ["sb_r"]
+        default: routed = ["pk_r", "mt_r"]
+        }
+        let suffix = ["", "_sb", "_sb20i"][form]
+        let route = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_route", inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"], source: routeSource,
+            header: "using namespace metal;\n", ensureRowContiguous: true)
+        let proj = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_proj" + suffix,
+            inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
+                + ["scores", "jobs", "slots", "job_count"],
+            outputNames: ["yp", "ys"], source: projSource, header: header,
+            ensureRowContiguous: true)
+        let reduce = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
+            outputNames: ["y"], source: reduceSource,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
+        let tiles = 2048 / (r * s * nr), sharedJobs = rows / 4
+        return Launches(
+            route: route.prepare(
+                template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+            proj: proj.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
+                ],
+                grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
+                outputShapes: [[8 * rows, 2048], [rows, 2048]],
+                outputDTypes: [.bfloat16, .bfloat16]),
+            reduce: reduce.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048)],
+                grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
+            form: form, rows: rows)
+    }
+
+    /// The stock wide tail's inputs, in its order:
+    /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
+    static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+        let routedCount = l.form == 1 ? 1 : 2
+        guard a.count == 9 + routedCount else { return nil }
+        let r = l.route([a[5]])
+        guard r.count == 3 else { return nil }
+        let p = l.proj(
+            [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
+                + [a[7 + routedCount], r[0], r[1], r[2]])
+        guard p.count == 2 else { return nil }
+        return l.reduce([p[0], p[1], a[8 + routedCount]]).first
+    }
+
+    // MARK: - Load-time selection
+
+    /// Bit-check each shape against the stock wide tail `stock` on three
+    /// layers' real down banks (every output, edge routes included), then race
+    /// the first exact shape against it on cold banks. Selects at most one.
+    static func prepare(_ blocks: [Qwen35SparseMoeBlock], rows: Int, form: Int, stock: Launch) {
+        _ = drop(rows: rows)
+        guard enabled, blocks.count >= 3 else { return }
+        let picks = [blocks[0], blocks[blocks.count / 2], blocks[blocks.count - 1]]
+        let banks = picks.compactMap { bankInputs($0, form: form) }
+        guard banks.count == 3 else {
+            report(rows, "off: banks unavailable"); return
+        }
+        var notes = [String]()
+        for shape in shapes {
+            let label = "r\(shape.r)s\(shape.s)n\(shape.nr)"
+            guard let l = launches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
+                notes.append("\(label) unavailable"); continue
+            }
+            let exact = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
+            guard exact else { notes.append("\(label) MISMATCH"); continue }
+            let cases = (0 ..< 3).map { i in tailInputs(banks[i], rows: rows, route: .copy, seed: 0x4754_0000 + i) }
+            let wins = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide grouped vs stock tail \(rows)", outputs: 1, timeGraphConstruction: false,
+                    trials: 10, cutoff: 0.97
+                ) { alt, i in
+                    let y = alt ? run(l, cases[i]) : stock(cases[i]).first
+                    return y.map { [$0] } ?? []
+                }
+            }) ?? false
+            notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
+            if wins { lock.withLock { selected[rows] = l }; break }
+        }
+        report(rows, notes.joined(separator: ", "))
+    }
+
+    private static func report(_ rows: Int, _ text: String) {
+        FileHandle.standardError.write(Data("[qwen4-wide-grouped-tail] \(rows) rows: \(text)\n".utf8))
+    }
+
+    /// The stock tail's weight inputs `w_s, s_s, b_s, w_r, <routed scale form>`.
+    private static func bankInputs(_ block: Qwen35SparseMoeBlock, form: Int) -> [MLXArray]? {
+        guard let shared = Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.downProj, rows: 4),
+            let routed = block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([4, 8], dtype: .uint32))?.down,
+            shared.weight.shape == [2048, 128], routed.weight.shape == [256, 2048, 64]
+        else { return nil }
+        let head = [shared.weight, shared.scales, shared.biases, routed.weight]
+        switch form {
+        case 0: return head + [routed.scales, routed.biases]
+        case 1: return Qwen4ExpExpertTail.downSB(for: routed).map { head + [$0] }
+        default:
+            return Qwen4ExpSB20Interleaved.bank(
+                forWeight: routed.weight, scales: routed.scales, biases: routed.biases
+            ).map { head + [$0.pkts, $0.meta] }
+        }
+    }
+
+    enum Route { case copy, random, same, singles, mixed }
+
+    /// Expert ids per row: `copy` keeps about five of the previous row's eight,
+    /// `same` gives every row one set (packets of four), `singles` gives every
+    /// slot its own expert, `mixed` gives expert loads 1...4 and more.
+    private static func routeIDs(_ route: Route, rows: Int, seed: Int) -> [UInt32] {
+        var state = UInt64(truncatingIfNeeded: seed) &* 0x9E37_79B9_7F4A_7C15 | 1
+        func next(_ n: Int) -> Int {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            return Int(state % UInt64(n))
+        }
+        func sample(_ pool: [Int], _ k: Int) -> [Int] {
+            var p = pool
+            for i in 0 ..< k { p.swapAt(i, i + next(p.count - i)) }
+            return Array(p[0 ..< k])
+        }
+        var out = [Int]()
+        switch route {
+        case .random:
+            for _ in 0 ..< rows { out += sample(Array(0 ..< 256), 8) }
+        case .same:
+            let set = sample(Array(0 ..< 256), 8)
+            for _ in 0 ..< rows { out += sample(set, 8) }
+        case .singles:
+            out = sample(Array(0 ..< 256), 8 * rows)
+        case .mixed:
+            let pool = sample(Array(0 ..< 256), 24)
+            for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
+        case .copy:
+            var cur = sample(Array(0 ..< 256), 8)
+            for _ in 0 ..< rows {
+                out += cur
+                let keep = sample(cur, 5)
+                cur = keep + sample((0 ..< 256).filter { !keep.contains($0) }, 3)
+            }
+        }
+        return out.map { UInt32($0) }
+    }
+
+    /// Stock-order tail inputs over one layer's banks.
+    private static func tailInputs(
+        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
+    ) -> [MLXArray] {
+        let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 6)
+        let xs = (MLXRandom.normal([1, rows, 512], key: k[0]) * scale).asType(.bfloat16)
+        var xr = (MLXRandom.normal([rows * 8, 512], key: k[1]) * scale).asType(.bfloat16)
+        if seed % 2 == 0 {
+            // Exact zeros of both signs.
+            let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows * 8, 512], key: k[2])
+            xr = which(u .< Float(0.25), MLXArray(Float(-0.0)).asType(.bfloat16), xr)
+        }
+        let ids = MLXArray(routeIDs(route, rows: rows, seed: seed)).reshaped(rows, 8)
+        var scores = (MLXRandom.uniform(low: Float(0), high: Float(0.3), [rows, 8], key: k[3])).asType(.bfloat16)
+        if seed % 3 == 0 {
+            let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows, 8], key: k[5])
+            scores = which(u .< Float(0.2), MLXArray(Float(0)).asType(.bfloat16), scores)
+        }
+        let gate = (MLXRandom.normal([1, rows, 1], key: k[4]) * 2).asType(.bfloat16)
+        return [xs] + Array(banks[0 ..< 3]) + [xr, ids] + Array(banks[3...]) + [scores, gate]
+    }
+
+    private static func matches(
+        _ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
+    ) throws -> Bool {
+        let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
+        for (i, b) in banks.enumerated() {
+            for (j, route) in routes.enumerated() {
+                for (m, scale) in [Float(1), 4, 0.05].enumerated() {
+                    let a = tailInputs(b, rows: rows, route: route, seed: 0x4754_4300 + 64 * i + 8 * j + m, scale: scale)
+                    guard let want = stock(a).first, let got = run(l, a),
+                        try Qwen4ExpExpertFront.matches([want], [got])
+                    else { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    // MARK: - Kernels
+
+    // `tail_qdot4` (magic decode) and `tail_qdot8` with the weight decode
+    // hoisted out: the same decoded values, products and sums, in order.
+    static let groupHeader = """
+        // Exact integer nibbles n, 16n, 256n, 4096n of both 16-bit words of
+        // one uint, in packed halves (every value and step is exact), then
+        // widened: the floats `qwen4_magic_u(word & mask)` gives, in its order.
+        inline void gt_decode4(const thread uint2& packed, thread float* wd) {
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = packed[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
+            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
+            wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
+            wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
+            wd[8 * h + 6] = float(c.y); wd[8 * h + 7] = float(d.y);
+          }
+        }
+        inline float gt_qdot4(
+            const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          for (int i = 0; i < 4; ++i) {
+            accum +=
+                (xt[4 * i] * wd[4 * i]
+                 + xt[4 * i + 1] * wd[4 * i + 1]
+                 + xt[4 * i + 2] * wd[4 * i + 2]
+                 + xt[4 * i + 3] * wd[4 * i + 3]);
+          }
+          return scale * accum + sum * bias;
+        }
+        inline void gt_decode8(const thread uint2& packed, thread float* wd) {
+          const half4 lo = half4(as_type<uchar4>(packed.x));
+          const half4 hi = half4(as_type<uchar4>(packed.y));
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+        }
+        inline float gt_qdot8(
+            const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[i] * wd[i];
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) accum += xt[4 + i] * wd[4 + i];
+          return scale * accum + sum * bias;
+        }
+        """
+
+    // One threadgroup of 256 threads. Counting sort of the slots by expert
+    // (the order inside a bucket is free: each slot is computed on its own),
+    // then packets of at most four slots, written in expert order.
+    static let routeSource = """
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tid = sg * 32u + lane;
+        threadgroup atomic_uint counts[256];
+        threadgroup uint ebase[256], sorted[256], sbase[8], jbase[8];
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool live = tid < uint(W) * 8u;
+        uint expert = 0u, pos = 0u;
+        if (live) {
+          expert = idx[tid] & 255u;
+          pos = atomic_fetch_add_explicit(&counts[expert], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        const uint pk = (c + 3u) >> 2;
+        const uint soff = simd_prefix_exclusive_sum(c), joff = simd_prefix_exclusive_sum(pk);
+        if (lane == 31u) { sbase[sg] = soff + c; jbase[sg] = joff + pk; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+          const uint a = lane < 8u ? sbase[lane] : 0u, b = lane < 8u ? jbase[lane] : 0u;
+          const uint sa = simd_prefix_exclusive_sum(a), sb = simd_prefix_exclusive_sum(b);
+          if (lane < 8u) { sbase[lane] = sa; jbase[lane] = sb; }
+          if (lane == 8u) job_count[0] = sb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint s0 = sbase[sg] + soff;
+        ebase[tid] = s0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) sorted[ebase[expert] + pos] = tid;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint dst = jbase[sg] + joff;
+        for (uint p = 0; p < pk; ++p) {
+          const uint n = min(4u, c - 4u * p);
+          uint packed = 0u;
+          for (uint j = 0; j < n; ++j) packed |= sorted[s0 + 4u * p + j] << (8u * j);
+          jobs[dst] = (tid << 8) | n;
+          slots[dst] = packed;
+          ++dst;
+        }
+        """
+
+    // z < SHJ * TILES: shared packets of four tokens; then routed packets,
+    // job-major. Each SIMD group keeps its packet's activations in registers
+    // and walks `NR` steps of `R` rows; each weight word is decoded once.
+    static let projSource = """
+        constexpr uint TILES = uint(N) / uint(S * R * NR);
+        constexpr uint SHJ = uint(W) / 4u;
+        const uint z = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        if (z < SHJ * TILES) {
+          const uint job = z / TILES, tile = z % TILES;
+          const uint nb = (tile * uint(S) + sg) * uint(R * NR);
+          float xv0[4][8], xv1[4][8], sum0[4], sum1[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            const device T* x = xs + (job * 4u + j) * 512u + lane * 8u;
+            sum0[j] = tail_load_vector<T, 8, 8>(x, xv0[j]);
+            sum1[j] = tail_load_vector<T, 8, 8>(x + 256u, xv1[j]);
+          }
+          #pragma clang loop unroll(disable)
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R);
+            float acc[4][R];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              const uint p0 = (n0 + r) * 128u + lane * 2u;
+              const uint g0 = (n0 + r) * 4u + (lane >> 4);
+              float wd0[8], wd1[8];
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0)), wd0);
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0 + 64u)), wd1);
+              const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
+              const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                acc[j][r] = 0.0f;
+                acc[j][r] += gt_qdot8(wd0, xv0[j], sc0, bi0, sum0[j]);
+                acc[j][r] += gt_qdot8(wd1, xv1[j], sc1, bi1, sum1[j]);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+              if (lane < uint(R)) ys[(job * 4u + j) * uint(N) + n0 + lane] = value;
+            }
+          }
+          return;
+        }
+        const uint zr = z - SHJ * TILES;
+        const uint job = zr / TILES, tile = zr % TILES;
+        if (job >= job_count[0]) return;
+        const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+        const uint nb = (tile * uint(S) + sg) * uint(R * NR);
+        const uint ebase = (info >> 8) * uint(N);
+        float xt[4][16], xsum[4], sco[4];
+        uint sl[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 4u; ++j) {
+          sl[j] = (packed_slots >> (8u * j)) & 255u;
+          if (j < cnt) {
+            xsum[j] = tail_load_vector<T, 16, 4>(xr + sl[j] * 512u + lane * 16u, xt[j]);
+            sco[j] = float(scores[sl[j]]);
+          }
+        }
+        #if GT_FORM == 2
+        const uint lut = mt_r[lane];
+        #endif
+        #pragma clang loop unroll_count(4)
+        for (uint i = 0; i < uint(NR); ++i) {
+          const uint n0 = nb + i * uint(R), first = ebase + n0;
+          #if GT_FORM == 2
+          const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
+          #endif
+          float acc[4][R];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < uint(R); ++r) {
+            float wd[16];
+            gt_decode4(uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u)), wd);
+          #if GT_FORM == 0
+            const uint g = (first + r) * 8u + (lane >> 2);
+            const float sc = float(s_r[g]), bi = float(b_r[g]);
+          #elif GT_FORM == 1
+            const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
+            const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
+          #else
+            const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+            const float sc = v.x, bi = v.y;
+          #endif
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              if (j < cnt) {
+                acc[j][r] = 0.0f;
+                acc[j][r] += gt_qdot4(wd, xt[j], sc, bi, xsum[j]);
+              }
+            }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            if (j < cnt) {
+              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+              if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+            }
+          }
+        }
+        """
+
+    // The stock combine: eight BF16 additions in rank order, then the gated
+    // shared value.
+    static let reduceSource = """
+        const uint i = thread_position_in_grid.x;
+        const uint t = i / (uint(N) / 4u), c0 = (i % (uint(N) / 4u)) * 4u;
+        const T s = DedupSharedSigmoid()(gate[t]);
+        _Pragma("clang loop unroll(full)")
+        for (uint c = 0; c < 4u; ++c) {
+          const uint ch = c0 + c;
+          T acc = T(0.0f);
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 8u; ++k) acc = T(float(acc) + float(yp[(t * 8u + k) * uint(N) + ch]));
+          const T weighted = s * ys[t * uint(N) + ch];
+          y[t * uint(N) + ch] = acc + weighted;
+        }
+        """
+}
