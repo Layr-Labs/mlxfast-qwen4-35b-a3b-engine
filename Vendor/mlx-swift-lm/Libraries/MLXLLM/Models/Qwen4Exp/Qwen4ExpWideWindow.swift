@@ -170,6 +170,41 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
 }
 """, header: "", ensureRowContiguous: true)
 
+    // Zero-alloca 2-token/SG paired byte-unpack kernel (`grid.z = 2` doubles TGs
+    // on narrow N=512/640 shapes, `qwen4_lane_sum4_reg` -> 0 B private alloca).
+    private static let wideQ8PairR2Kernel = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_pair_r2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: """
+static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
+const uint r0=threadgroup_position_in_grid.y*4u,t0=threadgroup_position_in_grid.z*16u+simdgroup_index_in_threadgroup*2u,lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
+float a00=0,a01=0,a02=0,a03=0,a10=0,a11=0,a12=0,a13=0;
+#pragma clang loop unroll(disable)
+for(uint k=0u;k<uint(K);k+=256u){
+ const uint col=k+lane*8u,grp=col>>6,wi=col>>2;
+ const uint4 pk0=*(const device uint4*)(x+size_t(t0)*uint(K)+col);
+ const vec<T,4> u0=as_type<vec<T,4>>(pk0.xy),v0=as_type<vec<T,4>>(pk0.zw);
+ float sm0=0.0f;
+ _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j)sm0+=float(u0[j]);
+ _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j)sm0+=float(v0[j]);
+ const uint4 pk1=*(const device uint4*)(x+size_t(t0+1u)*uint(K)+col);
+ const vec<T,4> u1=as_type<vec<T,4>>(pk1.xy),v1=as_type<vec<T,4>>(pk1.zw);
+ float sm1=0.0f;
+ _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j)sm1+=float(u1[j]);
+ _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j)sm1+=float(v1[j]);
+ #define Q8_R2(R,A0,A1) { uint rr=r0+uint(R),gg=rr*GS+grp; uint2 pw=uint2(*(const device packed_uint2*)(w+rr*WS+wi)); \
+  half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024); \
+  half4 lo=half4(ev.x,od.x,ev.y,od.y),hi=half4(ev.z,od.z,ev.w,od.w); float sc=float(scales[gg]),bi=float(biases[gg]); \
+  float q0=0.0f,q1=0.0f; \
+  _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j){ float wl=float(lo[j]); q0+=float(u0[j])*wl; q1+=float(u1[j])*wl; } \
+  _Pragma("clang loop unroll(full)") for(int j=0;j<4;++j){ float wh=float(hi[j]); q0+=float(v0[j])*wh; q1+=float(v1[j])*wh; } \
+  A0+=sc*q0+sm0*bi; A1+=sc*q1+sm1*bi; }
+ Q8_R2(0,a00,a10); Q8_R2(1,a01,a11); Q8_R2(2,a02,a12); Q8_R2(3,a03,a13);
+ #undef Q8_R2
+}
+const float s0=qwen4_lane_sum4_reg(a00,a01,a02,a03,lane),s1=qwen4_lane_sum4_reg(a10,a11,a12,a13,lane);
+if(lane<4u){ y[size_t(t0)*uint(N)+r0+lane]=T(s0); y[size_t(t0+1u)*uint(N)+r0+lane]=T(s1); }
+""", header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
         guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
@@ -318,6 +353,22 @@ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unr
             let f = wideQ8PairKernel.prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n), ("R", r)],
                 grid: (32, 8 * (n / r), 1), threadGroup: (32, 8, 1),
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+            let same = (try? withError { fault -> Bool in
+                for (i, c) in cases.enumerated() {
+                    let eq = arrayEqual(try one(f, args(c)).view(dtype: .uint16), refs[i].view(dtype: .uint16))
+                    try checkedEval(eq); try fault.check()
+                    if !eq.item(Bool.self) { return false }
+                }
+                return true
+            }) ?? false
+            if same { cands.append((name, f)) } else { say("\(name) bits DIFFER or failed -> off") }
+        }
+        if Qwen4ExpLaneSums.on("v8"), n % 4 == 0, n <= 2048 {
+            let name = "pair_r2_z2"
+            let f = wideQ8PairR2Kernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
+                grid: (32, 8 * (n / 4), 2), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
             let same = (try? withError { fault -> Bool in
                 for (i, c) in cases.enumerated() {

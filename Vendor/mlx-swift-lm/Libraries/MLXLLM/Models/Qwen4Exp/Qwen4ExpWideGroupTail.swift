@@ -102,6 +102,14 @@ enum Qwen4ExpWideGroupTail {
         guard a.count == 9 + routedCount else { return nil }
         let r = l.route([a[5]])
         guard r.count == 3 else { return nil }
+        return runPreRouted(l, a, routed: r)
+    }
+
+    /// Reuses pre-bucketed `[jobs, slots, job_count]` emitted by
+    /// `Qwen4ExpWideGroupFront.route`, skipping the second route launch.
+    static func runPreRouted(_ l: Launches, _ a: [MLXArray], routed r: [MLXArray]) -> MLXArray? {
+        let routedCount = l.form == 1 ? 1 : 2
+        guard a.count == 9 + routedCount, r.count == 3 else { return nil }
         let p = l.proj(
             [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
                 + [a[7 + routedCount], r[0], r[1], r[2]])
