@@ -1,8 +1,6 @@
 // Copyright © 2026 Eigen Labs.
-
 import Foundation
 import MLXLMCommon
-
 /// Several SIMD-group sums finished together, each lane keeping one.
 ///
 /// A SIMD group that ends with four (or eight, sixteen) per-lane partials ran
@@ -29,40 +27,37 @@ import MLXLMCommon
 /// and `fold8` (multi-bank 8-bit QSA/PLE verify fold). Unset: `defaultUses`.
 /// Read once: every use is a kernel text.
 enum Qwen4ExpLaneSums {
-    static let allUses: Set<String> = [
-        "gdn", "upmix", "quad", "head", "v8s", "v8", "tail", "front", "fold8",
-    ]
-    static let defaultUses: Set<String> = allUses
-    static let uses: Set<String> = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LANE_SUMS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
-        else { return defaultUses }
-        if ["0", "false", "no", "off", "none"].contains(raw) { return [] }
-        if ["1", "true", "yes", "on", "all"].contains(raw) { return allUses }
-        return Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-            .intersection(allUses)
-    }()
-    static func on(_ use: String) -> Bool { uses.contains(use) }
-
-    /// One line on stderr per launch family that takes the lane sums.
-    static func report(_ name: String, applied: Bool) {
-        FileHandle.standardError.write(
-            Data("[qwen4-lane-sums] \(name): \(applied ? "on" : "pattern not found, kept")\n".utf8))
-    }
-
-    /// Every match of `pattern` replaced by the literal `template` where
-    /// there are exactly `count` matches; nil otherwise.
-    static func replacingMatches(
-        _ text: String, _ pattern: String, _ template: String, count: Int
-    ) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard regex.numberOfMatches(in: text, range: range) == count else { return nil }
-        return regex.stringByReplacingMatches(
-            in: text, range: range,
-            withTemplate: NSRegularExpression.escapedTemplate(for: template))
-    }
-
+static let allUses: Set<String> = [
+"gdn", "upmix", "quad", "head", "v8s", "v8", "tail", "front", "fold8",
+]
+static let defaultUses: Set<String> = allUses
+static let uses: Set<String> = {
+guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_LANE_SUMS"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+else { return defaultUses }
+if ["0", "false", "no", "off", "none"].contains(raw) { return [] }
+if ["1", "true", "yes", "on", "all"].contains(raw) { return allUses }
+return Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+.intersection(allUses)
+}()
+static func on(_ use: String) -> Bool { uses.contains(use) }
+/// One line on stderr per launch family that takes the lane sums.
+static func report(_ name: String, applied: Bool) {
+FileHandle.standardError.write(
+Data("[qwen4-lane-sums] \(name): \(applied ? "on" : "pattern not found, kept")\n".utf8))
+}
+/// Every match of `pattern` replaced by the literal `template` where
+/// there are exactly `count` matches; nil otherwise.
+static func replacingMatches(
+_ text: String, _ pattern: String, _ template: String, count: Int
+) -> String? {
+guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+let range = NSRange(text.startIndex..., in: text)
+guard regex.numberOfMatches(in: text, range: range) == count else { return nil }
+return regex.stringByReplacingMatches(
+in: text, range: range,
+withTemplate: NSRegularExpression.escapedTemplate(for: template))
+}
     static let header = """
 
         // Lane l ends with simd_sum(v[l % N]): the butterfly over lane strides
@@ -94,6 +89,36 @@ enum Qwen4ExpLaneSums {
         inline float qwen4_lane_sum(const thread float* v, uint lane) {
           static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16, "lane sums: N a power of two <= 16");
           return Qwen4LaneHalve<N, 1>::run(v, lane);
+        }
+
+        // 0-alloca scalar-register exact butterflies matching qwen4_lane_sum<4> / <8>.
+        inline float qwen4_lane_sum4_reg(float a0, float a1, float a2, float a3, uint lane) {
+          const bool b0 = (lane & 1u) != 0u;
+          const bool b1 = (lane & 2u) != 0u;
+          const float r0 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+          const float r1 = (b0 ? a3 : a2) + simd_shuffle_xor(b0 ? a2 : a3, ushort(1));
+          float x = (b1 ? r1 : r0) + simd_shuffle_xor(b1 ? r0 : r1, ushort(2));
+          x = x + simd_shuffle_xor(x, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        inline float qwen4_lane_sum8_reg(
+            float a0, float a1, float a2, float a3,
+            float a4, float a5, float a6, float a7, uint lane) {
+          const bool b0 = (lane & 1u) != 0u;
+          const bool b1 = (lane & 2u) != 0u;
+          const bool b2 = (lane & 4u) != 0u;
+          const float r0 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+          const float r1 = (b0 ? a3 : a2) + simd_shuffle_xor(b0 ? a2 : a3, ushort(1));
+          const float r2 = (b0 ? a5 : a4) + simd_shuffle_xor(b0 ? a4 : a5, ushort(1));
+          const float r3 = (b0 ? a7 : a6) + simd_shuffle_xor(b0 ? a6 : a7, ushort(1));
+          const float t0 = (b1 ? r1 : r0) + simd_shuffle_xor(b1 ? r0 : r1, ushort(2));
+          const float t1 = (b1 ? r3 : r2) + simd_shuffle_xor(b1 ? r2 : r3, ushort(2));
+          float x = (b2 ? t1 : t0) + simd_shuffle_xor(b2 ? t0 : t1, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
         }
 
         // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
