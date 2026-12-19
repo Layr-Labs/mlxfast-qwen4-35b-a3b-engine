@@ -586,6 +586,49 @@ extension Qwen4ExpExpertFront {
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
     }
 
+    static let wide32DedupMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE32_DEDUP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+
+    static func wide32DedupLaunches(sb20: Bool = false, strideTGs: Int = 2048)
+        -> (route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch)?
+    {
+        let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        guard wide32DedupMode != "off", lanesEnabled, bandFolded, oneGroup, pairScalarRoute,
+            packs == 2, logitPacks == 1, strideTGs > 0,
+            !sb20 || Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled
+        else { return nil }
+        let rk = MLXFast.metalKernel(
+            name: "qwen4_moe_front_w32_dedup_route", inputNames: ["logits"],
+            outputNames: ["ids_out", "scores_out", "u_exp", "u_mask", "u_count"],
+            source: wide32DedupRouteSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+        let fNames = sb20
+            ? ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+               "w_r", "pk_r", "mt_r", "ids_out", "u_exp", "u_mask", "u_count"]
+            : lanesInputs + ["ids_out", "u_exp", "u_mask", "u_count"]
+        let fHdr = lanesHeader + "\n" + wide32DedupHelpers
+            + (sb20 ? "\n" + Qwen4ExpSB20Interleaved.decodeHeader : "")
+        let fk = MLXFast.metalKernel(
+            name: sb20 ? "qwen4_moe_front_w32_dedup_sb20i" : "qwen4_moe_front_w32_dedup_dense",
+            inputNames: fNames, outputNames: ["y", "yl", "yr"],
+            source: wide32DedupFrontSource(sb20: sb20), header: fHdr, ensureRowContiguous: true)
+        return (
+            rk.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (32, 32, 1), threadGroup: (32, 32, 1),
+                outputShapes: [[32, 8], [32, 8], [256], [256], [1]],
+                outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]),
+            fk.prepare(
+                template: [("T", DType.bfloat16), ("STRIDE", strideTGs)],
+                grid: (32, 4, 129 + strideTGs), threadGroup: (32, 4, 1),
+                outputShapes: [[1, 32, 512], [1, 32, 1], [256, 512]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+        )
+    }
+
     static func pairedDedupFrontSB20Launch() -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
@@ -1805,6 +1848,227 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         \(compact)
         """
     }()
+
+    private static let wide32DedupRouteSource: String = """
+        const uint b_idx = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tid = b_idx * 32u + lane;
+        threadgroup uint tg_ids[256], sg_cnt[40];
+        threadgroup atomic_uint tg_mask[256];
+        if (tid < 256u) atomic_store_explicit(&tg_mask[tid], 0u, memory_order_relaxed);
+        {
+        \(dedupRouteSoftmax(inExpr: "logits + size_t(b_idx) * 256u"))
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 256u) atomic_fetch_or_explicit(&tg_mask[tg_ids[tid]], 1u << (tid >> 3), memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint m = 0u, cnt = 0u, bk = 0u, off = 0u;
+        if (b_idx < 8u) {
+          m = atomic_load_explicit(&tg_mask[tid], memory_order_relaxed);
+          cnt = popcount(m);
+          bk = cnt >= 5u ? 0u : 5u - cnt;
+          const uint lm = (1u << lane) - 1u;
+          _Pragma("clang loop unroll(full)")
+          for (uint b = 0u; b < 5u; ++b) {
+            const bool ok = cnt != 0u && bk == b;
+            const uint bt = uint(simd_vote::vote_t(simd_ballot(ok)));
+            if (ok) off = popcount(bt & lm);
+            if (lane == 0u) sg_cnt[b * 8u + b_idx] = popcount(bt);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b_idx == 0u) {
+          const uint c0 = sg_cnt[lane], p0 = simd_prefix_exclusive_sum(c0);
+          sg_cnt[lane] = p0;
+          const uint s0 = simd_broadcast(p0 + c0, ushort(31));
+          const uint c1 = lane < 8u ? sg_cnt[32u + lane] : 0u;
+          const uint p1 = simd_prefix_exclusive_sum(c1);
+          if (lane < 8u) sg_cnt[32u + lane] = s0 + p1;
+          if (lane == 7u) u_count[0] = s0 + p1 + c1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b_idx < 8u && cnt != 0u) {
+          const uint o = sg_cnt[bk * 8u + b_idx] + off;
+          u_exp[o] = tid;
+          u_mask[o] = m;
+        }
+        """
+
+    private static let wide32DedupHelpers = """
+        inline float w32_sum4(float v0, float v1, float v2, float v3, uint lane) {
+          const bool b0 = (lane & 1u) != 0u, b1 = (lane & 2u) != 0u;
+          float a0 = (b0 ? v1 : v0) + simd_shuffle_xor(b0 ? v0 : v1, ushort(1));
+          float a1 = (b0 ? v3 : v2) + simd_shuffle_xor(b0 ? v2 : v3, ushort(1));
+          float x = (b1 ? a1 : a0) + simd_shuffle_xor(b1 ? a0 : a1, ushort(2));
+          x += simd_shuffle_xor(x, ushort(4));
+          x += simd_shuffle_xor(x, ushort(8));
+          x += simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        inline float w32_sum8(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, uint lane) {
+          const bool b0 = (lane & 1u) != 0u, b1 = (lane & 2u) != 0u, b2 = (lane & 4u) != 0u;
+          float a0 = (b0 ? v1 : v0) + simd_shuffle_xor(b0 ? v0 : v1, ushort(1));
+          float a1 = (b0 ? v3 : v2) + simd_shuffle_xor(b0 ? v2 : v3, ushort(1));
+          float a2 = (b0 ? v5 : v4) + simd_shuffle_xor(b0 ? v4 : v5, ushort(1));
+          float a3 = (b0 ? v7 : v6) + simd_shuffle_xor(b0 ? v6 : v7, ushort(1));
+          float c0 = (b1 ? a1 : a0) + simd_shuffle_xor(b1 ? a0 : a1, ushort(2));
+          float c1 = (b1 ? a3 : a2) + simd_shuffle_xor(b1 ? a2 : a3, ushort(2));
+          float x = (b2 ? c1 : c0) + simd_shuffle_xor(b2 ? c0 : c1, ushort(4));
+          x += simd_shuffle_xor(x, ushort(8));
+          x += simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        template <typename T>
+        inline void w32_stream_s8(const device T* xp, uint2 gw, uint2 uw, T gs, T gb, T us, T ub, thread float& g, thread float& u) {
+          const device packed_ushort4* xa = (const device packed_ushort4*)xp;
+          float sum = 0.0f, ag = 0.0f, au = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (int j = 0; j < 2; ++j) {
+            const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+            const uchar4 wg = as_type<uchar4>(j == 0 ? gw.x : gw.y), wu = as_type<uchar4>(j == 0 ? uw.x : uw.y);
+            sum += vx[0]; sum += vx[1]; sum += vx[2]; sum += vx[3];
+            for (int i = 0; i < 4; ++i) { ag += vx[i] * float(half(wg[i])); au += vx[i] * float(half(wu[i])); }
+          }
+          g += float(gs) * ag + sum * float(gb);
+          u += float(us) * au + sum * float(ub);
+        }
+        template <typename T>
+        inline void w32_stream_r4(const device T* xp, uint2 gw, uint2 uw, T gs, T gb, T us, T ub, thread float& g, thread float& u) {
+          const device packed_ushort4* xa = (const device packed_ushort4*)xp;
+          float sum = 0.0f, ag = 0.0f, au = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (int j = 0; j < 4; ++j) {
+            const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+            sum += vx[0] + vx[1] + vx[2] + vx[3];
+            const float x0 = vx[0], x1 = vx[1] / 16.0f, x2 = vx[2] / 256.0f, x3 = vx[3] / 4096.0f;
+            const uint sh = uint(j & 1) * 16u;
+            const uint wg = ((j < 2) ? gw.x : gw.y) >> sh, wu = ((j < 2) ? uw.x : uw.y) >> sh;
+        #if QWEN4_MAGIC_DECODE
+            ag += x0 * qwen4_magic_u(wg & 15u) + x1 * qwen4_magic_u(wg & 0xf0u) + x2 * qwen4_magic_u(wg & 0xf00u) + x3 * qwen4_magic_u(wg & 0xf000u);
+            au += x0 * qwen4_magic_u(wu & 15u) + x1 * qwen4_magic_u(wu & 0xf0u) + x2 * qwen4_magic_u(wu & 0xf00u) + x3 * qwen4_magic_u(wu & 0xf000u);
+        #else
+            ag += x0 * (wg & 15u) + x1 * (wg & 0xf0u) + x2 * (wg & 0xf00u) + x3 * (wg & 0xf000u);
+            au += x0 * (wu & 15u) + x1 * (wu & 0xf0u) + x2 * (wu & 0xf00u) + x3 * (wu & 0xf000u);
+        #endif
+          }
+          g += float(gs) * ag + sum * float(gb);
+          u += float(us) * au + sum * float(ub);
+        }
+        """
+
+    private static func wide32DedupFrontSource(sb20: Bool) -> String {
+        let lutDecl = sb20 ? "const uint lut = mt_r[lane];" : ""
+        let sbLoad = sb20
+            ? """
+              const uint pg = row_idx * 4u + uint(k >> 9), gl = lane >> 2;
+              const ushort2 ug = sb20i_load_u2(pk_r, mt_r, pg, gl, lut);
+              const ushort2 uu = sb20i_load_u2(pk_r, mt_r, pg + 2048u, gl, lut);
+              const T gs = as_type<T>(ug.x), gb = as_type<T>(ug.y), us = as_type<T>(uu.x), ub = as_type<T>(uu.y);
+              """
+            : """
+              const size_t q = size_t(row_idx) * 32u + size_t(lane >> 2) + size_t(k >> 6);
+              const T gs = s_r[q], gb = b_r[q], us = s_r[q + 512u * 32u], ub = b_r[q + 512u * 32u];
+              """
+        return """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (tile < 128u) {
+          const uint out_row = tile * 4u + sg;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + size_t(out_row) * 2048u + size_t(lane) * 8u;
+          const int gi = int(out_row) * 16 + int(lane >> 4);
+          #pragma clang loop unroll(disable)
+          for (uint bt = 0u; bt < 32u; bt += 4u) {
+            float g0 = 0, g1 = 0, g2 = 0, g3 = 0, u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < 2048; k += 256) {
+              const int q = gi + (k >> 7);
+              const uint2 gw = uint2(*(const device packed_uint2*)(g8 + k));
+              const uint2 uw = uint2(*(const device packed_uint2*)(u8 + k));
+              const T gs = s_g[q], gb = b_g[q], us = s_u[q], ub = b_u[q];
+              const device T* xb = x + size_t(bt) * 2048u + size_t(k) + size_t(lane) * 8u;
+              w32_stream_s8<T>(xb, gw, uw, gs, gb, us, ub, g0, u0);
+              w32_stream_s8<T>(xb + 2048u, gw, uw, gs, gb, us, ub, g1, u1);
+              w32_stream_s8<T>(xb + 4096u, gw, uw, gs, gb, us, ub, g2, u2);
+              w32_stream_s8<T>(xb + 6144u, gw, uw, gs, gb, us, ub, g3, u3);
+            }
+            const float s = w32_sum8(g0, g1, g2, g3, u0, u1, u2, u3, lane);
+            const float uvf = simd_shuffle_down(s, ushort(4));
+            if (lane < 4u) {
+              const T gv = T(s), uv = T(uvf);
+              y[size_t(bt + lane) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
+            }
+          }
+          return;
+        }
+        if (tile == 128u) {
+          if (sg != 0u) return;
+          #pragma clang loop unroll(disable)
+          for (uint bt = 0u; bt < 32u; bt += 4u) {
+            float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < 2048; k += 128) {
+              const uchar4 w4 = as_type<uchar4>(w_l[(k >> 2) + int(lane)]);
+              const int q = (k >> 6) + int(lane >> 4);
+              const float sc = float(s_l[q]), bs = float(b_l[q]);
+              #pragma clang loop unroll(disable)
+              for (uint t = 0u; t < 4u; ++t) {
+                const float4 vx = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(x + size_t(bt + t) * 2048u + size_t(k) + size_t(lane) * 4u))));
+                const float sm = ((vx[0] + vx[1]) + vx[2]) + vx[3];
+                const float ac = (((vx[0] * float(half(w4[0]))) + vx[1] * float(half(w4[1]))) + vx[2] * float(half(w4[2]))) + vx[3] * float(half(w4[3]));
+                const float dv = sc * ac + sm * bs;
+                if (t == 0u) a0 += dv; else if (t == 1u) a1 += dv; else if (t == 2u) a2 += dv; else a3 += dv;
+              }
+            }
+            const float val = w32_sum4(a0, a1, a2, a3, lane);
+            if (lane < 4u) yl[bt + lane] = T(val);
+          }
+          return;
+        }
+        const uint total = min(u_count[0], 256u) * 128u;
+        \(lutDecl)
+        for (uint t_idx = tile - 129u; t_idx < total; t_idx += uint(STRIDE)) {
+          const uint u = t_idx >> 7;
+          const uint out_row = (t_idx & 127u) * 4u + sg;
+          const uint eid = u_exp[u], row_idx = eid * 1024u + out_row;
+          uint rem = u_mask[u];
+          while (rem != 0u) {
+            uint pack_t = 0u, cnt = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0u; i < 4u; ++i) {
+              if (rem != 0u) { pack_t |= (ctz(rem) << (i * 5u)); rem &= rem - 1u; cnt += 1u; }
+            }
+            float g0 = 0, u0 = 0, g1 = 0, u1 = 0, g2 = 0, u2 = 0, g3 = 0, u3 = 0;
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < 2048; k += 512) {
+              const device uint8_t* g8 = (const device uint8_t*)w_r
+                  + size_t(row_idx) * 1024u + size_t(lane) * 8u + size_t(k >> 1);
+              const uint2 gw = uint2(*(const device packed_uint2*)(g8));
+              const uint2 uw = uint2(*(const device packed_uint2*)(g8 + 512u * 1024u));
+              \(sbLoad)
+              const uint xl = uint(k) + lane * 16u;
+              #pragma clang loop unroll(disable)
+              for (uint i = 0u; i < cnt; ++i) {
+                float ga = 0, ua = 0;
+                w32_stream_r4<T>(x + size_t((pack_t >> (i * 5u)) & 31u) * 2048u + xl, gw, uw, gs, gb, us, ub, ga, ua);
+                if (i == 0u) { g0 += ga; u0 += ua; } else if (i == 1u) { g1 += ga; u1 += ua; } else if (i == 2u) { g2 += ga; u2 += ua; } else { g3 += ga; u3 += ua; }
+              }
+            }
+            const float s8 = w32_sum8(g0, g1, g2, g3, u0, u1, u2, u3, lane);
+            const float u8v = simd_shuffle_down(s8, ushort(4));
+            if (lane < cnt) {
+              const uint bs = ((pack_t >> (lane * 5u)) & 31u) * 8u;
+              uint rk = 0u;
+              _Pragma("clang loop unroll(full)")
+              for (uint q = 0u; q < 8u; ++q) { if (ids_out[bs + q] == eid) rk = q; }
+              const T gv = T(s8), uv = T(u8v);
+              yr[size_t(bs + rk) * 512u + out_row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
+            }
+          }
+        }
+        """
+    }
 
     private static let dedupFrontHelpers = """
         template <typename T>

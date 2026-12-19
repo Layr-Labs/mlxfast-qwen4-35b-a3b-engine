@@ -843,6 +843,172 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
     }
 
+    static func wide32DedupTailLaunches(sb20i: Bool, strideTGs: Int = 1024)
+        -> (partials: MLXFast.MLXFastKernel.Launch, reduce: MLXFast.MLXFastKernel.Launch)?
+    {
+        guard allowed, !sb20i || Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled, strideTGs > 0 else { return nil }
+        let hdr = Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpMagicDecode.define
+            + (sb20i ? "\n" + Qwen4ExpSB20Interleaved.decodeHeader : "")
+        let pNames = sb20i
+            ? ["xr", "w_r", "pk_r", "mt_r", "ids_out", "scores_out", "u_exp", "u_mask", "u_count"]
+            : ["xr", "w_r", "s_r", "b_r", "ids_out", "scores_out", "u_exp", "u_mask", "u_count"]
+        let pk = MLXFast.metalKernel(
+            name: sb20i ? "qwen4_tail_w32_dedup_partials_sb20i" : "qwen4_tail_w32_dedup_partials_dense",
+            inputNames: pNames, outputNames: ["partials"],
+            source: wide32DedupTailPartialsSource(sb20i: sb20i), header: hdr, ensureRowContiguous: true)
+        let rk = MLXFast.metalKernel(
+            name: "qwen4_tail_w32_dedup_reduce",
+            inputNames: ["xs", "w_s", "s_s", "b_s", "partials", "gate"], outputNames: ["y"],
+            source: wide32DedupTailReduceSource, header: Qwen4ExpMoEFrontDedup.frontDedupHeader,
+            ensureRowContiguous: true)
+        return (
+            pk.prepare(
+                template: [("T", DType.bfloat16), ("STRIDE", strideTGs)],
+                grid: (32, 4, strideTGs), threadGroup: (32, 4, 1),
+                outputShapes: [[256, 2048]], outputDTypes: [.bfloat16]),
+            rk.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (32, 4, 4 * 256), threadGroup: (32, 4, 1),
+                outputShapes: [[32, 2048]], outputDTypes: [.bfloat16])
+        )
+    }
+
+    private static func wide32DedupTailPartialsSource(sb20i: Bool) -> String {
+        let lutDecl = sb20i ? "const uint lut = mt_r[lane]; const uint gl = lane >> 2;" : "const uint gl = lane >> 2;"
+        let sbLoad = sb20i
+            ? """
+              const ushort2 sb0 = sb20i_load_u2(pk_r, mt_r, size_t(first + 0u), gl, lut);
+              const ushort2 sb1 = sb20i_load_u2(pk_r, mt_r, size_t(first + 1u), gl, lut);
+              const ushort2 sb2 = sb20i_load_u2(pk_r, mt_r, size_t(first + 2u), gl, lut);
+              const ushort2 sb3 = sb20i_load_u2(pk_r, mt_r, size_t(first + 3u), gl, lut);
+              const float sc0 = float(as_type<T>(sb0.x)), bs0 = float(as_type<T>(sb0.y));
+              const float sc1 = float(as_type<T>(sb1.x)), bs1 = float(as_type<T>(sb1.y));
+              const float sc2 = float(as_type<T>(sb2.x)), bs2 = float(as_type<T>(sb2.y));
+              const float sc3 = float(as_type<T>(sb3.x)), bs3 = float(as_type<T>(sb3.y));
+              """
+            : """
+              const uint g0 = (first + 0u) * 8u + gl, g1 = (first + 1u) * 8u + gl;
+              const uint g2 = (first + 2u) * 8u + gl, g3 = (first + 3u) * 8u + gl;
+              const float sc0 = float(s_r[g0]), bs0 = float(b_r[g0]);
+              const float sc1 = float(s_r[g1]), bs1 = float(b_r[g1]);
+              const float sc2 = float(s_r[g2]), bs2 = float(b_r[g2]);
+              const float sc3 = float(s_r[g3]), bs3 = float(b_r[g3]);
+              """
+        return """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint total = min(u_count[0], 256u) * 128u;
+        \(lutDecl)
+        for (uint t_idx = tile; t_idx < total; t_idx += uint(STRIDE)) {
+          const uint u = t_idx >> 7;
+          const uint n = (t_idx & 127u) * 16u + sg * 4u;
+          const uint eid = u_exp[u], first = eid * 2048u + n;
+          const uint2 w0 = uint2(*(const device packed_uint2*)(w_r + (first + 0u) * 64u + lane * 2u));
+          const uint2 w1 = uint2(*(const device packed_uint2*)(w_r + (first + 1u) * 64u + lane * 2u));
+          const uint2 w2 = uint2(*(const device packed_uint2*)(w_r + (first + 2u) * 64u + lane * 2u));
+          const uint2 w3 = uint2(*(const device packed_uint2*)(w_r + (first + 3u) * 64u + lane * 2u));
+          \(sbLoad)
+          uint rem = u_mask[u];
+          while (rem != 0u) {
+            const uint ti = ctz(rem); rem &= rem - 1u;
+            const uint tb = ti * 8u; uint rk = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint q = 0u; q < 8u; ++q) { if (ids_out[tb + q] == eid) rk = q; }
+            const uint slot = tb + rk;
+            const device packed_ushort4* xa = (const device packed_ushort4*)(xr + size_t(slot) * 512u + lane * 16u);
+            float sm = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            #pragma clang loop unroll(disable)
+            for (int j = 0; j < 4; ++j) {
+              const vec<T, 4> vb = as_type<vec<T, 4>>(ushort4(xa[j]));
+              const T s4b = ((vb[0] + vb[1]) + vb[2]) + vb[3];
+              sm += float(s4b);
+              const float4 vx = float4(vb);
+              const float x0 = vx[0], x1 = vx[1] / 16.0f, x2 = vx[2] / 256.0f, x3 = vx[3] / 4096.0f;
+              const uint sh = uint(j & 1) * 16u;
+              const uint c0 = ((j < 2) ? w0.x : w0.y) >> sh, c1 = ((j < 2) ? w1.x : w1.y) >> sh;
+              const uint c2 = ((j < 2) ? w2.x : w2.y) >> sh, c3 = ((j < 2) ? w3.x : w3.y) >> sh;
+        #if QWEN4_MAGIC_DECODE
+              a0 += x0 * qwen4_magic_u(c0 & 15u) + x1 * qwen4_magic_u(c0 & 0xf0u) + x2 * qwen4_magic_u(c0 & 0xf00u) + x3 * qwen4_magic_u(c0 & 0xf000u);
+              a1 += x0 * qwen4_magic_u(c1 & 15u) + x1 * qwen4_magic_u(c1 & 0xf0u) + x2 * qwen4_magic_u(c1 & 0xf00u) + x3 * qwen4_magic_u(c1 & 0xf000u);
+              a2 += x0 * qwen4_magic_u(c2 & 15u) + x1 * qwen4_magic_u(c2 & 0xf0u) + x2 * qwen4_magic_u(c2 & 0xf00u) + x3 * qwen4_magic_u(c2 & 0xf000u);
+              a3 += x0 * qwen4_magic_u(c3 & 15u) + x1 * qwen4_magic_u(c3 & 0xf0u) + x2 * qwen4_magic_u(c3 & 0xf00u) + x3 * qwen4_magic_u(c3 & 0xf000u);
+        #else
+              a0 += x0 * (c0 & 15u) + x1 * (c0 & 0xf0u) + x2 * (c0 & 0xf00u) + x3 * (c0 & 0xf000u);
+              a1 += x0 * (c1 & 15u) + x1 * (c1 & 0xf0u) + x2 * (c1 & 0xf00u) + x3 * (c1 & 0xf000u);
+              a2 += x0 * (c2 & 15u) + x1 * (c2 & 0xf0u) + x2 * (c2 & 0xf00u) + x3 * (c2 & 0xf000u);
+              a3 += x0 * (c3 & 15u) + x1 * (c3 & 0xf0u) + x2 * (c3 & 0xf00u) + x3 * (c3 & 0xf000u);
+        #endif
+            }
+            a0 = sc0 * a0 + sm * bs0; a1 = sc1 * a1 + sm * bs1;
+            a2 = sc2 * a2 + sm * bs2; a3 = sc3 * a3 + sm * bs3;
+            const bool b0 = (lane & 1u) != 0u, b1 = (lane & 2u) != 0u;
+            float p0 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+            float p1 = (b0 ? a3 : a2) + simd_shuffle_xor(b0 ? a2 : a3, ushort(1));
+            float s4 = (b1 ? p1 : p0) + simd_shuffle_xor(b1 ? p0 : p1, ushort(2));
+            s4 += simd_shuffle_xor(s4, ushort(4));
+            s4 += simd_shuffle_xor(s4, ushort(8));
+            s4 += simd_shuffle_xor(s4, ushort(16));
+            if (lane < 4u) {
+              const T v = T(s4);
+              partials[size_t(slot) * 2048u + n + lane] = T(float(v) * float(scores_out[slot]));
+            }
+          }
+        }
+        """
+    }
+
+    private static let wide32DedupTailReduceSource = """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint bt = (tile >> 8) * 8u;
+        const uint n = (tile & 255u) * 8u + sg * 2u;
+        const uint p0 = n * 128u + lane * 2u, g0 = n * 4u + (lane >> 4);
+        const uint2 w00 = uint2(*(const device packed_uint2*)(w_s + p0));
+        const uint2 w10 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+        const uint2 w01 = uint2(*(const device packed_uint2*)(w_s + p0 + 128u));
+        const uint2 w11 = uint2(*(const device packed_uint2*)(w_s + p0 + 192u));
+        const T s00 = s_s[g0], b00 = b_s[g0], s10 = s_s[g0 + 2u], b10 = b_s[g0 + 2u];
+        const T s01 = s_s[g0 + 4u], b01 = b_s[g0 + 4u], s11 = s_s[g0 + 6u], b11 = b_s[g0 + 6u];
+        for (uint tok = bt; tok < bt + 8u; ++tok) {
+          float a0 = 0, a1 = 0;
+          #pragma clang loop unroll(disable)
+          for (int hi = 0; hi < 2; ++hi) {
+            const device packed_ushort4* xa = (const device packed_ushort4*)(xs + size_t(tok) * 512u + uint(hi) * 256u + lane * 8u);
+            float sm = 0, q0 = 0, q1 = 0;
+            const uint2 wa = hi == 0 ? w00 : w10, wb = hi == 0 ? w01 : w11;
+            #pragma clang loop unroll(disable)
+            for (int j = 0; j < 2; ++j) {
+              const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
+              const uchar4 ca = as_type<uchar4>(j == 0 ? wa.x : wa.y), cb = as_type<uchar4>(j == 0 ? wb.x : wb.y);
+              sm += vx[0]; sm += vx[1]; sm += vx[2]; sm += vx[3];
+              for (int i = 0; i < 4; ++i) { q0 += vx[i] * float(half(ca[i])); q1 += vx[i] * float(half(cb[i])); }
+            }
+            a0 += float(hi == 0 ? s00 : s10) * q0 + sm * float(hi == 0 ? b00 : b10);
+            a1 += float(hi == 0 ? s01 : s11) * q1 + sm * float(hi == 0 ? b01 : b11);
+          }
+          const bool b0 = (lane & 1u) != 0u;
+          float s2 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+          s2 += simd_shuffle_xor(s2, ushort(2));
+          s2 += simd_shuffle_xor(s2, ushort(4));
+          s2 += simd_shuffle_xor(s2, ushort(8));
+          s2 += simd_shuffle_xor(s2, ushort(16));
+          const T val = T(s2);
+          if (lane < 2u) {
+            T acc = T(0.0f);
+            _Pragma("clang loop unroll(full)")
+            for (uint k = 0u; k < 8u; ++k) acc = T(float(acc) + float(partials[size_t(tok * 8u + k) * 2048u + n + lane]));
+            const T s = DedupSharedSigmoid()(gate[tok]);
+            {
+              #pragma clang fp contract(off)
+              const T weighted = s * val;
+              y[size_t(tok) * 2048u + n + lane] = acc + weighted;
+            }
+          }
+        }
+        """
+
     private static let sbNames = ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "sb_r", "scores", "gate"]
 
     private static let packDownSBKernel = MLXFast.metalKernel(

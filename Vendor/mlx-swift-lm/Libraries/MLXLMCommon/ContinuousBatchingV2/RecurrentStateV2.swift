@@ -235,7 +235,26 @@ public struct CBv2RecurrentStateSpec: Sendable, Equatable {
 
 public struct CBv2RecurrentLayerState {
     public let conv: MLXArray?
-    public let ssm: MLXArray?
+    private let storedSSM: MLXArray?
+    private let lazySSM: LazySSM?
+    /// The state; a deferred one is built at its first read, once (same object after).
+    public var ssm: MLXArray? { lazySSM?.value ?? storedSSM }
+    /// A deferred state nobody has read yet (its graph does not exist).
+    public var ssmUnbuilt: Bool { lazySSM?.built == nil && lazySSM != nil }
+
+    /// Engine-thread only, like the request state that owns it.
+    final class LazySSM {
+        var build: (() -> MLXArray)?
+        var built: MLXArray?
+        init(_ build: @escaping () -> MLXArray) { self.build = build }
+        var value: MLXArray {
+            if let built { return built }
+            let made = build!()
+            built = made
+            build = nil
+            return made
+        }
+    }
 
     /// One optional prefix per committed layer. Replacement and release drop it
     /// with its exact SSM generation. Rollback keeps that generation intact.
@@ -262,7 +281,18 @@ public struct CBv2RecurrentLayerState {
     public init(conv: MLXArray?, ssm: MLXArray?, pendingReplay: PendingReplay?) {
         self.pendingReplay = pendingReplay
         self.conv = conv
-        self.ssm = ssm
+        self.storedSSM = ssm
+        self.lazySSM = nil
+    }
+
+    /// A state whose `ssm` graph is built only if read: a pending replay's
+    /// fold, which the next window's step normally replays in registers.
+    public init(conv: MLXArray?, deferredSSM: @escaping () -> MLXArray, pendingReplay: PendingReplay)
+    {
+        self.pendingReplay = pendingReplay
+        self.conv = conv
+        self.storedSSM = nil
+        self.lazySSM = LazySSM(deferredSSM)
     }
 }
 

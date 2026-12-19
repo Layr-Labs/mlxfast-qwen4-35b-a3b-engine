@@ -1047,6 +1047,9 @@ extension EngineLoopV2 {
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
+                    if batch == 1, draftIndex == 1, CBv2MTPGapReorder.earlyCommitFlush {
+                        flushDeferredRecurrentCommits()
+                    }
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
