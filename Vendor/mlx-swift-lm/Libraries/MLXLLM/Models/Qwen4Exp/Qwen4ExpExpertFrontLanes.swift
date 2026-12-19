@@ -562,157 +562,66 @@ extension Qwen4ExpExpertFront {
     /// - up to 64 * 128 TGs (4 SGs/TG) routed gate+up (1 row/SG, ascending unique
     ///   expert order, reusing weights across up to 4 active tokens per pass,
     ///   streaming 4-at-a-time decode with 0 B register spill on `applegpu_g17s`).
-    static func pairedDedupFrontLaunch() -> MLXFast.MLXFastKernel.Launch? {
+    /// Rewrites `pairedDedupFrontSource` (plain or SB20i) so `experts * 128`
+    /// threadgroups grid-stride over `min(u_count[0], 64) * 128` routed items,
+    /// skipping empty `(64 - u_count) * 128` early-exit threadgroups.
+    private static func stridedDedupSource(_ source: String) -> String? {
+        let head = "const uint t_idx = tile - 129u, u = t_idx >> 7;"
+        let exit = "if (u >= u_count[0]) { return; }"
+        guard source.components(separatedBy: head).count == 2,
+            source.components(separatedBy: exit).count == 2
+        else { return nil }
+        let loop = """
+            const uint n_items = min(u_count[0], 64u) * 128u;
+            for (uint t_idx = tile - 129u; t_idx < n_items; t_idx += uint(STRIDE)) {
+            const uint u = t_idx >> 7;
+            """
+        return source
+            .replacingOccurrences(of: head, with: loop)
+            .replacingOccurrences(of: exit, with: "") + "\n}\n"
+    }
+
+    static func pairedDedupFrontLaunch(strideExperts: Int? = nil) -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         guard pairDedupEnabled, lanesEnabled, bandFolded, oneGroup,
             Qwen4ExpLaneSums.on("front"), packs == 2, logitPacks == 1
         else { return nil }
+        let src: String
+        let tpl: [(String, any KernelTemplateArg)]
+        let gridZ: Int
+        if let experts = strideExperts {
+            guard (1 ... 63).contains(experts), let s = stridedDedupSource(pairedDedupFrontSource)
+            else { return nil }
+            let stride = experts * 128
+            src = s
+            tpl = [("T", DType.bfloat16), ("STRIDE", stride)]
+            gridZ = 128 + 1 + stride
+        } else {
+            src = pairedDedupFrontSource
+            tpl = [("T", DType.bfloat16)]
+            gridZ = 128 + 1 + 64 * 128
+        }
         let names = ["x", "x2"] + Array(lanesInputs.dropFirst()) + ["u_info", "u_ranks", "u_count"]
         let header =
             lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup",
+            name: strideExperts == nil
+                ? "qwen4_moe_front_paired_dedup" : "qwen4_moe_front_paired_dedup_strided",
             inputNames: names,
             outputNames: ["y", "yl", "yr"],
-            source: pairedDedupFrontSource,
+            source: src,
             header: header,
             ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)],
-            grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
+            template: tpl,
+            grid: (32, 4, gridZ), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
     }
 
-    /// One work list for all 256 assignments in a wide verification. Four
-    /// original (token, rank) slots fit in one word, including slot 255.
-    /// There is no host count readback. The front bounds its own grid.
-    static func wideGroupedLaunches() -> (
-        route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch
-    )? {
-        guard pairScalarRoute, Qwen4ExpLaneSums.on("front"),
-            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_FRONT"),
-            Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8) == 2,
-            Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8) == 1
-        else { return nil }
-        let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_routes", inputNames: ["logits"],
-            outputNames: ["ids_out", "scores_out", "jobs", "slots", "job_count"],
-            source: wideRouteSource, header: "using namespace metal;\n", ensureRowContiguous: true)
-        let front = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front", inputNames: lanesInputs + ["jobs", "slots", "job_count"],
-            outputNames: ["y", "yl", "yr"], source: wideFrontSource,
-            header: lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
-                + Qwen4ExpLaneSums.header, ensureRowContiguous: true)
-        return (
-            route.prepare(
-                template: [("T", DType.bfloat16)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[32, 8], [32, 8], [256], [256], [1]],
-                outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]),
-            front.prepare(
-                template: [("T", DType.bfloat16)],
-                grid: (32, 4, 4 * 129 + 256 * 128), threadGroup: (32, 4, 1),
-                outputShapes: [[1, 32, 512], [1, 32, 1], [256, 512]],
-                outputDTypes: [.bfloat16, .bfloat16, .bfloat16]))
-    }
-
-    private static let wideRouteSource = """
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const uint tid = sg * 32u + lane;
-        threadgroup uint tg_ids[256], bases[8];
-        threadgroup atomic_uint masks[256];
-        threadgroup uchar ranks[256 * 32];
-        atomic_store_explicit(&masks[tid], 0u, memory_order_relaxed);
-        #pragma clang loop unroll(disable)
-        for (uint b_idx = sg; b_idx < 32u; b_idx += 8u) {
-          \(dedupRouteSoftmax(inExpr: "logits + b_idx * 256u"))
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Each expert occurs at most once per row. Bit t represents token t.
-        const uint expert = tg_ids[tid], tok = tid >> 3;
-        ranks[expert * 32u + tok] = uchar(tid & 7u);
-        atomic_fetch_or_explicit(&masks[expert], 1u << tok, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Now one lane per expert. Prefix-sum packet counts across the group.
-        uint mask = atomic_load_explicit(&masks[tid], memory_order_relaxed);
-        const uint packets = (popcount(mask) + 3u) >> 2;
-        const uint offset = simd_prefix_exclusive_sum(packets);
-        if (lane == 31u) bases[sg] = offset + packets;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-          const uint size = lane < 8u ? bases[lane] : 0u;
-          const uint start = simd_prefix_exclusive_sum(size);
-          if (lane < 8u) bases[lane] = start;
-          if (lane == 8u) job_count[0] = start;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint dst = bases[sg] + offset;
-        while (mask != 0u) {
-          uint packed_slots = 0u, cnt = 0u;
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (mask != 0u) {
-              const uint t = ctz(mask);
-              const uint slot = t * 8u + uint(ranks[tid * 32u + t]);
-              packed_slots |= slot << (8u * j);
-              mask &= mask - 1u;
-              cnt++;
-            }
-          }
-          jobs[dst] = (tid << 8) | cnt;
-          slots[dst++] = packed_slots;
-        }
-        """
-
-    private static let wideFrontSource = """
-        const uint z = threadgroup_position_in_grid.z;
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        if (z < 4u * 129u) {
-          const uint tile = z >> 2, first = (z & 3u) * 8u;
-          const device T* x2 = x + (first + 4u) * 2048u;
-          x += first * 2048u;
-          y += first * 512u;
-          yl += first;
-          \(dedupSharedEight)
-          return;
-        }
-        const uint idx = z - 4u * 129u, job = idx >> 7;
-        if (job >= job_count[0]) return;
-        const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
-        const uint row = (idx & 127u) * 4u + sg;
-        const uint r = (info >> 8) * 1024u + row;
-        float g[4] = {}, u[4] = {};
-        #pragma clang loop unroll(disable)
-        for (uint k = 0; k < 2048u; k += 512u) {
-          const device uint* w = w_r + r * 256u + lane * 2u + (k >> 3);
-          const uint q = r * 32u + (lane >> 2) + (k >> 6);
-          const uint2 gw = uint2(*(const device packed_uint2*)w);
-          const uint2 uw = uint2(*(const device packed_uint2*)(w + 512u * 256u));
-          const T gs = s_r[q], gb = b_r[q], us = s_r[q + 512u * 32u], ub = b_r[q + 512u * 32u];
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              const uint t = (packed_slots >> (8u * j + 3u)) & 31u;
-              step_routed4_1row<T>(x + t * 2048u + k + lane * 16u, gw, uw,
-                  gs, gb, us, ub, g[j], u[j]);
-            }
-          }
-        }
-        float flat[8] = {g[0], g[1], g[2], g[3], u[0], u[1], u[2], u[3]};
-        const float sum = qwen4_lane_sum<8>(flat, lane);
-        const float up_sum = simd_shuffle_down(sum, ushort(4));
-        if (lane < cnt) {
-          const uint slot = (packed_slots >> (lane * 8u)) & 255u;
-          const T gv = T(sum), uv = T(up_sum);
-          yr[slot * 512u + row] = (gv * Qwen4SharedSigmoid()(gv)) * uv;
-        }
-        """
-
-    static func pairedDedupFrontSB20Launch() -> MLXFast.MLXFastKernel.Launch? {
+    static func pairedDedupFrontSB20Launch(strideExperts: Int? = nil) -> MLXFast.MLXFastKernel.Launch? {
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         guard Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled, pairDedupEnabled, lanesEnabled,
@@ -741,23 +650,52 @@ extension Qwen4ExpExpertFront {
         var src = pairedDedupFrontSource
         src.replaceSubrange(cs.lowerBound ..< ce.upperBound, with: newC)
         src = src.replacingOccurrences(of: oldQ, with: newP).replacingOccurrences(of: oldS, with: "")
+        let tpl: [(String, any KernelTemplateArg)]
+        let gridZ: Int
+        if let experts = strideExperts {
+            guard (1 ... 63).contains(experts), let s = stridedDedupSource(src) else { return nil }
+            let stride = experts * 128
+            src = s
+            tpl = [("T", DType.bfloat16), ("STRIDE", stride)]
+            gridZ = 128 + 1 + stride
+        } else {
+            tpl = [("T", DType.bfloat16)]
+            gridZ = 128 + 1 + 64 * 128
+        }
         let names = ["x", "x2", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
                      "w_r", "pk_r", "mt_r", "u_info", "u_ranks", "u_count"]
         let header = lanesHeader + "\n" + pairHeader + "\n" + dedupFrontHelpers + "\n"
             + Qwen4ExpLaneSums.header + "\n" + Qwen4ExpSB20Interleaved.decodeHeader
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_moe_front_paired_dedup_sb20i", inputNames: names,
+            name: strideExperts == nil
+                ? "qwen4_moe_front_paired_dedup_sb20i" : "qwen4_moe_front_paired_dedup_sb20i_strided",
+            inputNames: names,
             outputNames: ["y", "yl", "yr"], source: src, header: header, ensureRowContiguous: true)
         return kernel.prepare(
-            template: [("T", DType.bfloat16)],
-            grid: (32, 4, 128 + 1 + 64 * 128), threadGroup: (32, 4, 1),
+            template: tpl,
+            grid: (32, 4, gridZ), threadGroup: (32, 4, 1),
             outputShapes: [[1, 8, 512], [1, 8, 1], [64, 512]],
-            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
-    }
+outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+}
+static let wide32DedupMode: String = {
+let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE32_DEDUP_FRONT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+}()
+static func wide32DedupLaunches() -> (route: MLXFast.MLXFastKernel.Launch, front: MLXFast.MLXFastKernel.Launch)? {
+let p = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
+let lp = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+guard wide32DedupMode != "off", lanesEnabled, bandFolded, oneGroup, pairScalarRoute, Qwen4ExpLaneSums.on("front"), p == 2, lp == 1 else { return nil }
+let rk = MLXFast.metalKernel(name: "qwen4_moe_front_w32_dedup_route", inputNames: ["logits"], outputNames: ["ids_out", "scores_out", "u_exp", "u_mask", "u_count"], source: wide32DedupRouteSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+let fk = MLXFast.metalKernel(name: "qwen4_moe_front_w32_dedup", inputNames: lanesInputs + ["ids_out", "u_exp", "u_mask", "u_count"], outputNames: ["y", "yl", "yr"], source: wide32DedupFrontSource, header: lanesHeader + "\n" + pairHeader + "\n" + Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+return (
+rk.prepare(template: [("T", DType.bfloat16)], grid: (32, 32, 1), threadGroup: (32, 32, 1), outputShapes: [[32, 8], [32, 8], [256], [256], [1]], outputDTypes: [.uint32, .bfloat16, .uint32, .uint32, .uint32]),
+fk.prepare(template: [("T", DType.bfloat16)], grid: (32, 1, 128 + 1 + 256 * 128), threadGroup: (32, 1, 1), outputShapes: [[1, 32, 512], [1, 32, 1], [256, 512]], outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+)
+}
 
     static func pairedDedupContractionMatches(
         _ frontLaunch: MLXFast.MLXFastKernel.Launch, _ routeLaunch: MLXFast.MLXFastKernel.Launch,
-        sb20: Bool = false, wide: Bool = false
+        sb20: Bool = false
     ) throws -> Bool {
         var values = [Float](repeating: 0, count: 8 * 2048)
         var scores = [Float](repeating: 0, count: 8 * 256)
@@ -790,15 +728,9 @@ extension Qwen4ExpExpertFront {
             guard one.count == 5 else { return false }
             reference.append(one)
         }
-        // Replicate the contraction witness across the four shared panels.
-        let pairLogits = [window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)]
-        let routed = routeLaunch(wide
-            ? [concatenated(Array(repeating: logits, count: 4), axis: 0).reshaped(32, 256)]
-            : pairLogits)
+        let routed = routeLaunch([window(logits, 0).reshaped(4, 256), window(logits, 1).reshaped(4, 256)])
         guard routed.count == 5 else { return false }
-        var inputs = wide
-            ? [concatenated(Array(repeating: x, count: 4), axis: 0).reshaped(1, 32, 2048)]
-            : [window(x, 0), window(x, 1)]
+        var inputs = [window(x, 0), window(x, 1)]
         for q in [g, u, l] { inputs += [q.weight, q.scales, q.biases] }
         if sb20 {
             guard let sb = Qwen4ExpSB20Interleaved.packArrays(scales: r.scales, biases: r.biases) else { return false }
@@ -810,8 +742,7 @@ extension Qwen4ExpExpertFront {
         guard out.count == 3 else { return false }
         let got = [out[0], out[1], out[2], routed[0], routed[1]]
         let joined = [1, 1, 0, 0, 0].enumerated().map { i, axis in
-            let pair = concatenated([reference[0][i], reference[1][i]], axis: axis)
-            return wide ? concatenated(Array(repeating: pair, count: 4), axis: axis) : pair
+            concatenated([reference[0][i], reference[1][i]], axis: axis)
         }
         return try matches(joined, got)
     }
@@ -1938,6 +1869,46 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         \(compact)
         """
     }()
+private static let wide32DedupRouteSource: String = """
+const uint b_idx=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup,tid=b_idx*32u+lane;
+threadgroup uint tg_ids[256],sg_cnt[40];threadgroup atomic_uint tg_mask[256];
+if(tid<256u)atomic_store_explicit(&tg_mask[tid],0u,memory_order_relaxed);
+{\(dedupRouteSoftmax(inExpr: "logits + size_t(b_idx) * 256u"))}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(tid<256u)atomic_fetch_or_explicit(&tg_mask[tg_ids[tid]],1u<<(tid>>3),memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint m=0u,cnt=0u,bk=0u,off=0u;
+if(b_idx<8u){m=atomic_load_explicit(&tg_mask[tid],memory_order_relaxed);cnt=popcount(m);bk=cnt>=5u?0u:5u-cnt;uint lm=(1u<<lane)-1u;
+_Pragma("clang loop unroll(full)") for(uint b=0u;b<5u;++b){bool ok=cnt!=0u&&bk==b;uint bt=uint(simd_vote::vote_t(simd_ballot(ok)));if(ok)off=popcount(bt&lm);if(lane==0u)sg_cnt[b*8u+b_idx]=popcount(bt);}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(b_idx==0u){uint c0=sg_cnt[lane],p0=simd_prefix_exclusive_sum(c0);sg_cnt[lane]=p0;uint s0=simd_broadcast(p0+c0,ushort(31));
+uint c1=lane<8u?sg_cnt[32u+lane]:0u,p1=simd_prefix_exclusive_sum(c1);if(lane<8u)sg_cnt[32u+lane]=s0+p1;if(lane==7u)u_count[0]=s0+p1+c1;}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if(b_idx<8u&&cnt!=0u){uint o=sg_cnt[bk*8u+b_idx]+off;u_exp[o]=tid;u_mask[o]=m;}
+"""
+private static let wide32DedupFrontSource = """
+uint tile=threadgroup_position_in_grid.z,lane=thread_index_in_simdgroup;
+if(tile<128u){int r0=int(tile*4u);
+for(uint t=0u;t<32u;++t){float g[4]={},u[4]={};pair_rows<T,8,128,2,2048,4>(x+size_t(t)*2048u,w_g,s_g,b_g,w_u,s_u,b_u,r0,lane,g,u);
+float fl[8]={g[0],g[1],g[2],g[3],u[0],u[1],u[2],u[3]};float s=qwen4_lane_sum<8>(fl,lane),uvf=simd_shuffle_down(s,ushort(4));
+if(lane<4u){T gv=T(s),uv=T(uvf);y[size_t(t)*512u+uint(r0)+lane]=(gv*Qwen4SharedSigmoid()(gv))*uv;}}return;}
+if(tile==128u){for(uint ch=0u;ch<32u;ch+=4u){float a0=0,a1=0,a2=0,a3=0;
+#pragma clang loop unroll(disable)
+for(int k=0;k<2048;k+=128){uint w=w_l[(k>>2)+int(lane)];int q=(k>>6)+int(lane>>4);float sc=s_l[q],bs=b_l[q];half4 w4=half4(as_type<uchar4>(w));const device T*xb=x+size_t(ch)*2048u+uint(k)+lane*4u;
+#pragma clang loop unroll(disable)
+for(uint t=0u;t<4u;++t){float4 vx=float4(as_type<vec<T,4>>(ushort4(*(const device packed_ushort4*)(xb+t*2048u))));
+float sm=((vx[0]+vx[1])+vx[2])+vx[3],ac=(((vx[0]*float(w4[0]))+vx[1]*float(w4[1]))+vx[2]*float(w4[2]))+vx[3]*float(w4[3]),dv=sc*ac+sm*bs;
+if(t==0u)a0+=dv;else if(t==1u)a1+=dv;else if(t==2u)a2+=dv;else a3+=dv;}}
+float fl[4]={a0,a1,a2,a3};float v=qwen4_lane_sum<4>(fl,lane);if(lane<4u)yl[ch+lane]=T(v);}return;}
+uint ti0=tile-129u,u=ti0>>7;if(u>=u_count[0])return;
+uint eid=u_exp[u],r0=(ti0&127u)*4u,rem=u_mask[u];
+const device uint32_t*ew=w_r+size_t(eid)*(1024u*256u),*eu=ew+512u*256u;
+const device T*es=s_r+size_t(eid)*(1024u*32u),*eb=b_r+size_t(eid)*(1024u*32u);
+while(rem!=0u){uint b=ctz(rem);rem&=rem-1u;float g[4]={},up[4]={};
+pair_rows<T,4,64,2,2048,4>(x+size_t(b)*2048u,ew,es,eb,eu,es+512u*32u,eb+512u*32u,int(r0),lane,g,up);
+float fl[8]={g[0],g[1],g[2],g[3],up[0],up[1],up[2],up[3]};float s=qwen4_lane_sum<8>(fl,lane),uvf=simd_shuffle_down(s,ushort(4));
+if(lane<4u){uint bs=b*8u,rk=0u;_Pragma("clang loop unroll(full)") for(uint q=0u;q<8u;++q)if(ids_out[bs+q]==eid)rk=q;T gv=T(s),uv=T(uvf);yr[(bs+rk)*512u+r0+lane]=(gv*Qwen4SharedSigmoid()(gv))*uv;}}
+"""
 
     private static let dedupFrontHelpers = """
         template <typename T>
@@ -1993,7 +1964,10 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
         """
 
-    private static let dedupSharedEight = """
+    private static let pairedDedupFrontSource = """
+        const uint tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
         if (tile < 128u) {
           const uint out_row = tile * 4u + sg;
           const device uint8_t* g8 = (const device uint8_t*)w_g + size_t(out_row) * 2048u + size_t(lane) * 8u;
@@ -2050,13 +2024,6 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           if (lane < 8u) { yl[lane] = T(val); }
           return;
         }
-        """
-
-    private static let pairedDedupFrontSource = """
-        const uint tile = threadgroup_position_in_grid.z;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        \(dedupSharedEight)
         const uint t_idx = tile - 129u, u = t_idx >> 7;
         if (u >= u_count[0]) { return; }
         const uint out_row = (t_idx & 127u) * 4u + sg;
@@ -2796,4 +2763,3 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
         """
 }
-// Archive revision marker for paired-runner re-measurement; no compiled logic change.

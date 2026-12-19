@@ -74,7 +74,7 @@ package enum CBv2CopiedWide {
     }()
     package static let maximumWidth = 32
     package static let depth: Int = windows == 0 ? 0 : min(4 * windows, maximumWidth) - 1
-    // Only 32: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
+    // Strictly [32]: never hijack W=8 pair-lead, trigger W=16 P2, or W=64 P3 regressions.
     package static let widths: [Int] = depth >= 31 ? [32] : []
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter

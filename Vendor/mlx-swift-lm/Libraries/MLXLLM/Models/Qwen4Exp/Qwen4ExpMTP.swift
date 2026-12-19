@@ -2418,7 +2418,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
-    /// prefolded first draft; by default they read it only when it is already
+    /// prefolded first draft; by default they read it only when already
     /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
@@ -2525,7 +2525,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
         return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
-            && state.copiedTokensHeld + 6 * projectedPairs >= 48
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2534,7 +2533,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     package func expectsWideCopyAfterPair(
         requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
     ) -> Bool {
-        guard remaining >= 32, Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1),
+        guard remaining >= 32,
+            Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1),
             let state = requestState as? RequestState, state.singleRequestCopyDepth == 3,
             state.roundDraftSteps == 3, state.copiesFullLongWindow,
             state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
@@ -4608,8 +4608,16 @@ enum Qwen4ExpMTPCompress {
         return (before, bytes(of: replacement))
     }
 
+    static let hcDownBitsOverride: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
+        return 6
+    }()
+
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
         guard let b = profile.bits, Device.defaultDevice().deviceType == .gpu else { return }
+        let hcDown = hcDownBitsOverride
         var swapped = 0
         var beforeTotal = 0
         var afterTotal = 0
@@ -4623,9 +4631,12 @@ enum Qwen4ExpMTPCompress {
         step(mtp, "fc_embedding", mtp.fcEmbedding, b.fcE)
         step(mtp, "fc_hidden", mtp.fcHidden, b.fcH)
         step(mtp.hyperConnectionMixer, "input_mix_weight_up", mtp.hyperConnectionMixer.inputMixWeightUp, b.hcUp)
+        step(mtp.hyperConnectionMixer, "input_mix_weight_down", mtp.hyperConnectionMixer.inputMixWeightDown, hcDown)
         for layer in mtp.layers {
             step(layer.attnHyperConnection, "input_mix_weight_up", layer.attnHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.attnHyperConnection, "input_mix_weight_down", layer.attnHyperConnection.inputMixWeightDown, hcDown)
             step(layer.mlpHyperConnection, "input_mix_weight_up", layer.mlpHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.mlpHyperConnection, "input_mix_weight_down", layer.mlpHyperConnection.inputMixWeightDown, hcDown)
             if let attn = layer.selfAttn {
                 step(attn, "q_proj", attn.qProj, b.qkvIdx)
                 step(attn, "k_proj", attn.kProj, b.qkvIdx)
@@ -4638,6 +4649,6 @@ enum Qwen4ExpMTPCompress {
             Memory.clearCache()
         }
         FileHandle.standardError.write(Data(
-            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
+            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp),hcDown=\(hcDown)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
     }
 }

@@ -15,14 +15,22 @@ import MLXNN
 /// 512-row result (`preCheck`).
 enum Qwen4ExpGDNHalfOut {
     nonisolated(unsafe) static var verified = false
+    nonisolated(unsafe) static var swzSelected = false
+    nonisolated(unsafe) static var swzBM = 64
+    static let swzMode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_SWZ"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "force" ? "force" : "race"
+    }()
 
-    static func supports(_ linear: Linear) -> QuantizedLinear? {
+    static func supports(_ linear: Linear, groupSize: Int = 64) -> QuantizedLinear? {
         guard let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
-            q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 64,
+            q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == groupSize,
             let biases = q.biases, q.weight.dtype == .uint32, q.scales.dtype == .bfloat16,
             biases.dtype == .bfloat16, q.globalScale == nil, q.weight.ndim == 2,
-            q.weight.dim(0) % 64 == 0, (q.weight.dim(1) * 4) % 64 == 0
+            q.weight.dim(0) % 64 == 0, (q.weight.dim(1) * 4) % max(64, groupSize) == 0
         else { return nil }
         return q
     }
@@ -31,19 +39,36 @@ enum Qwen4ExpGDNHalfOut {
     static func launch(_ x: MLXArray, _ q: QuantizedLinear) -> MLXArray {
         // Launch order (`Qwen4ExpPrefillDense`).
         if Qwen4ExpPrefillDense.active, let y = Qwen4ExpPrefillDense.applyGDNOut(x, q) { return y }
+        return launchRaw(x, q, useSwz: swzSelected, bm: swzSelected ? swzBM : 64)
+    }
+
+    private static func launchRaw(
+        _ x: MLXArray, _ q: QuantizedLinear, useSwz: Bool, bm: Int = 64,
+        bankOverride: (MLXArray, MLXArray, MLXArray)? = nil
+    ) -> MLXArray {
         let n = q.weight.dim(0)
         let k = q.weight.dim(1) * 4
         let m = x.dim(0)
-        return kernel(
-            [x, q.weight, q.scales, q.biases!],
-            template: [("T", x.dtype), ("K", k), ("N", n)],
-            grid: (n / 64 * 128, (m + 63) / 64, 1), threadGroup: (128, 1, 1),
+        let effBM = useSwz ? bm : 64
+        let thr = (effBM / 16) * 32
+        let bw = bankOverride?.0 ?? q.weight
+        let bs = bankOverride?.1 ?? q.scales
+        let bb = bankOverride?.2 ?? q.biases!
+        let tpl: [(String, any KernelTemplateArg)] = useSwz
+            ? [("T", x.dtype), ("K", k), ("N", n), ("BM", effBM)]
+            : [("T", x.dtype), ("K", k), ("N", n)]
+        return (useSwz ? swzKernel : kernel)(
+            [x, bw, bs, bb],
+            template: tpl,
+            grid: (n / 64 * thr, (m + effBM - 1) / effBM, 1), threadGroup: (thr, 1, 1),
             outputShapes: [[m, n]], outputDTypes: [x.dtype])[0]
     }
 
     /// Both halves of a 512-row window against MLX's whole-window result.
     static func preCheck(_ linear: Linear?) {
         verified = false
+        swzSelected = false
+        swzBM = 64
         guard let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
@@ -54,7 +79,8 @@ enum Qwen4ExpGDNHalfOut {
                 let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
                 let flat = x.reshaped([512, k])
                 let got = concatenated(
-                    [launch(flat[..<256], q), launch(flat[256...], q)], axis: 0)
+                    [launchRaw(flat[..<256], q, useSwz: false), launchRaw(flat[256...], q, useSwz: false)],
+                    axis: 0)
                 try error.check()
                 try checkedEval(want, got)
                 guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
@@ -65,6 +91,66 @@ enum Qwen4ExpGDNHalfOut {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
             Data(String(format: "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@, %.0f ms\n", ok ? "same" : "DIFFERENT, off", ms).utf8))
+        guard swzMode != "off" else { return }
+        let swzNote = checkAndRaceSwz(q)
+        FileHandle.standardError.write(Data("[qwen4-gdn-half-out-swz] \(swzNote)\n".utf8))
+    }
+
+    private static func checkAndRaceSwz(_ q: QuantizedLinear) -> String {
+        let k = q.weight.dim(1) * 4
+        var note = "mismatch"
+        var chosenBM = 64
+        let won: Bool = (try? withError { error -> Bool in
+            var okBMs = [Int]()
+            for bm in [64, 128] {
+                var bmOK = true
+                for seed in 0 ..< 2 {
+                    let x = (MLXRandom.normal([512, k], key: MLXRandom.key(UInt64(6310 + seed)))
+                        * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
+                    let refW = launchRaw(x, q, useSwz: false)
+                    let gotW = launchRaw(x, q, useSwz: true, bm: bm)
+                    let refH = concatenated([launchRaw(x[..<256], q, useSwz: false), launchRaw(x[256...], q, useSwz: false)], axis: 0)
+                    let gotH = concatenated([launchRaw(x[..<256], q, useSwz: true, bm: bm), launchRaw(x[256...], q, useSwz: true, bm: bm)], axis: 0)
+                    try error.check()
+                    try checkedEval(refW, gotW, refH, gotH)
+                    if !Qwen4ExpPrefillMoE.sameBits(refW, gotW) || !Qwen4ExpPrefillMoE.sameBits(refH, gotH) {
+                        bmOK = false; break
+                    }
+                }
+                if bmOK { okBMs.append(bm) }
+            }
+            guard !okBMs.isEmpty else { return false }
+            guard verified else { note = "0-ULP vs staged bm=\(okBMs) (stock off)"; return false }
+            if swzMode == "force" { chosenBM = okBMs.first!; note = "forced bm\(chosenBM)"; return true }
+            guard Qwen4ExpHCPrefillNax.available else { note = "0-ULP vs staged bm=\(okBMs) (no NAX)"; return false }
+            defer { Memory.clearCache() }
+            let coldCount = 12
+            let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(zeroU, zeroB)
+            var banks = [(MLXArray, MLXArray, MLXArray)]()
+            var xs = [MLXArray]()
+            for i in 0 ..< coldCount {
+                banks.append(try Qwen4ExpHCPrefillNax.cloneBank(q.weight, q.scales, q.biases!, zeroU: zeroU, zeroB: zeroB))
+                let xi = (MLXRandom.normal([256, k], key: MLXRandom.key(UInt64(6320 + i))) * Float(i % 2 == 0 ? 1 : 3)).asType(.bfloat16)
+                try checkedEval(xi); xs.append(xi)
+            }
+            var bestWon = false, parts = [String]()
+            for bm in okBMs {
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    let swz = alt ? true : bestWon
+                    let curBM = alt ? bm : chosenBM
+                    return (0 ..< coldCount).map { launchRaw(xs[$0], q, useSwz: swz, bm: curBM, bankOverride: banks[$0]) }
+                }
+                parts.append(String(format: "bm%d=%.4f", bm, r.ratio))
+                if r.won { bestWon = true; chosenBM = bm }
+            }
+            try error.check()
+            note = "\(bestWon ? "selected swz16k bm\(chosenBM)" : "kept staged") (cold12 \(parts.joined(separator: ", ")))"
+            return bestWon
+        }) ?? false
+        swzSelected = won
+        swzBM = chosenBM
+        return note
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -81,6 +167,170 @@ enum Qwen4ExpGDNHalfOut {
         header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + staged + "\n",
         ensureRowContiguous: true)
+
+    private static let swzKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_swz",
+        inputNames: ["x", "w", "scales", "biases"],
+        outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * 64];
+            qmm_t_nax_swz_impl<T, 64, 8, T, BM, 64, 64, 16>(
+                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup,
+                thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + staged + "\n" + swzStaged + "\n",
+        ensureRowContiguous: true)
+
+    // XOR-swizzled 64x64 double-buffered Ws (16,384 B vs 18,432 B -> 2 TGs/core,
+    // zero bank conflicts) + streamed A loads (drops 32-GPR a_cur+a_next live range:
+    // 103 -> 88 GPR, 0 B spill, 0-ULP identical dequantize/MMA order).
+    static let swzStaged = #"""
+        template <
+            typename T,
+            short BROWS,
+            short BCOLS,
+            short tgp_size,
+            short group_size,
+            short bits>
+        struct QuantizedBlockLoaderSwz {
+          MLX_MTL_CONST short pack_factor = get_affine_pack_factor<bits, 8>();
+          MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
+          MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
+          MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
+          MLX_MTL_CONST short n_words = n_reads * bytes_per_pack / 4;
+          static_assert(
+              BCOLS_PACKED * BROWS >= tgp_size &&
+                  n_words * 4 == n_reads * bytes_per_pack &&
+                  (n_reads * pack_factor) % 8 == 0 &&
+                  n_reads * pack_factor <= group_size &&
+                  n_reads * pack_factor <= BCOLS,
+              "swz loader invariants");
+          const short bi, bj;
+          const device uint8_t* src;
+          const device T* scales;
+          const device T* biases;
+          uint32_t raw[n_words];
+          T scale, bias;
+          QuantizedBlockLoaderSwz(
+              const device uint8_t* src_, const device T* scales_, const device T* biases_,
+              const int src_ld, ushort simd_group_id, ushort simd_lane_id) thread
+              : bi(n_reads * (simd_group_id * 32 + simd_lane_id) / BCOLS_PACKED),
+                bj((n_reads * (simd_group_id * 32 + simd_lane_id)) % BCOLS_PACKED),
+                src(src_ + size_t(bi) * size_t(src_ld) * bytes_per_pack / pack_factor + bj * bytes_per_pack),
+                scales(scales_ + size_t(bi) * size_t(src_ld / group_size)),
+                biases(biases_ + size_t(bi) * size_t(src_ld / group_size)) {}
+          void fetch(const int k) thread {
+            auto p = (const device uint32_t*)(src + k * bytes_per_pack / pack_factor);
+            if constexpr (n_words == 4) {
+              const uint4 q = *(const device uint4*)p;
+              raw[0] = q.x; raw[1] = q.y; raw[2] = q.z; raw[3] = q.w;
+            } else if constexpr (n_words == 2) {
+              const uint2 q = *(const device uint2*)p;
+              raw[0] = q.x; raw[1] = q.y;
+            } else {
+              STEEL_PRAGMA_UNROLL for (short i = 0; i < n_words; i++) raw[i] = p[i];
+            }
+            const int g = (k + bj * pack_factor) / group_size;
+            scale = scales[g]; bias = biases[g];
+          }
+          void store(threadgroup T* dst) const thread {
+            constexpr short n_vals = n_reads * pack_factor;
+            T v[n_vals];
+            uint8_t b[n_words * 4];
+            STEEL_PRAGMA_UNROLL for (short i = 0; i < n_words * 4; i++) b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
+            STEEL_PRAGMA_UNROLL for (short i = 0; i < n_reads; i++)
+              dequantize<T, pack_factor, bits>(b + i * bytes_per_pack, scale, bias, v + i * pack_factor);
+            dst += bi * BCOLS;
+            STEEL_PRAGMA_UNROLL for (short i = 0; i < n_vals; i += 8) {
+              const short c8 = ((bj * pack_factor + i) >> 3) ^ (bi & 7);
+              *(threadgroup vec<T, 8>*)(dst + (c8 << 3)) = *(thread vec<T, 8>*)(v + i);
+            }
+          }
+        };
+
+        template <
+            typename T,
+            int group_size,
+            int bits,
+            typename U = T,
+            int BM = 64,
+            int BK = 64,
+            int BN = 64,
+            int SM = 16>
+        METAL_FUNC void qmm_t_nax_swz_impl(
+            const device uint32_t* w, const device T* scales, const device T* biases,
+            const device T* x, device U* y, threadgroup T* Ws,
+            const int K, const int N, const int M, const int k_end,
+            uint3 tid, uint simd_gid, uint simd_lid) {
+          static_assert(
+              BK == 64 && BN == 64 && SM == 16 && (BM == 64 || BM == 128 || BM == 256)
+                  && sizeof(T) == 2 && bits == 8 && (group_size == 64 || group_size == 128),
+              "swz 64x64 Q8");
+          constexpr int pack_factor = get_affine_pack_factor<bits, 8>();
+          constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+          constexpr int tile_size = BN * BK;
+          using loader_w_t = QuantizedBlockLoaderSwz<T, BN, BK, (BM / SM) * SIMD_SIZE, group_size, bits>;
+          using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+          const int K_w = K * bytes_per_pack / pack_factor, K_g = K / group_size;
+          const int y_row = tid.y * BM, y_col = tid.x * BN;
+          loader_w_t loader_w(
+              (const device uint8_t*)w + size_t(y_col) * size_t(K_w),
+              scales + size_t(y_col) * size_t(K_g),
+              biases + size_t(y_col) * size_t(K_g),
+              K, simd_gid, simd_lid);
+          const int tile_rows = min(BM, M - y_row);
+          const int sm = SM * int(simd_gid), rows = min(SM, tile_rows - sm);
+          const short2 sc = BaseNAXFrag::get_coord();
+          const short sc_x4 = sc.x & 4, sc_c8 = sc.x >> 3, sc_y7 = sc.y & 7;
+          const int r0 = min(sm + int(sc.y), tile_rows - 1);
+          const int r1 = min(sm + int(sc.y) + 8, tile_rows - 1);
+          const device T* x0 = x + (y_row + r0) * static_cast<int64_t>(K) + sc.x;
+          const device T* x1 = x + (y_row + r1) * static_cast<int64_t>(K) + sc.x;
+          NAXTile<float, 1, BN / 16> Dtile;
+          Dtile.clear();
+          loader_w.fetch(0);
+          loader_w.store(Ws);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (int k = 0, it = 0; k < k_end; k += BK, it++) {
+            const bool more = k + BK < k_end;
+            if (more) loader_w.fetch(k + BK);
+            if (rows > 0) {
+              const threadgroup T* ws_base = Ws + (it & 1) * tile_size;
+              STEEL_PRAGMA_NO_UNROLL
+              for (short s = 0; s < BK / 16; s++) {
+                const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + k + s * 16);
+                const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + k + s * 16);
+                frag_t a;
+                STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { a[c] = a0[c]; a[4 + c] = a1[c]; }
+                const short kc = short(((s * 2 + sc_c8) ^ sc_y7) << 3) + sc_x4;
+                STEEL_PRAGMA_UNROLL for (short j = 0; j < BN / 16; j += 2) {
+                  const threadgroup T* p0 = ws_base + (j * 16 + int(sc.y)) * BK + kc;
+                  const threadgroup T* p1 = p0 + 16 * BK;
+                  frag_t b0, b1;
+                  STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+                    const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK);
+                    const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK);
+                    STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
+                  }
+                  BaseNAXFrag::mma(
+                      Dtile.frag_at(0, j), Dtile.frag_at(0, j + 1), a,
+                      metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+                }
+              }
+            }
+            if (more) {
+              loader_w.store(Ws + ((it + 1) & 1) * tile_size);
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+          }
+          if (rows <= 0) return;
+          y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
+          if (rows == SM) Dtile.store(y, N);
+          else Dtile.store_safe(y, N, short2(BN, rows));
+        }
+        """#
 
     // MLX quantized_nax.h (Apple, MIT): pack helpers, dequantize, the staged
     // loader and qmm_t_nax_staged_impl, unchanged except that K, N and M are
@@ -476,4 +726,187 @@ enum Qwen4ExpGDNHalfOut {
           }
         }
         """#
+}
+
+/// Fused join for split GDN prompt windows (`outA` copied verbatim + `outB`
+/// staged NAX GEMM in one launch). Eliminates 30 `concatenated` launches,
+/// 30 barriers, and ~60 MiB DRAM/prefill. Kill: `DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN=0`.
+extension Qwen4ExpGDNHalfOut {
+    static let joinEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) static var joinVerified = false
+    nonisolated(unsafe) static var joinSwzSelected = false
+    nonisolated(unsafe) static var joinSwzBM = 64
+
+    static func launchJoined(first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear) -> MLXArray? {
+        guard joinEnabled, joinVerified else { return nil }
+        return runJoined(first: first, x, q, useSwz: joinSwzSelected, bm: joinSwzSelected ? joinSwzBM : 64)
+    }
+
+    private static func runJoined(
+        first: MLXArray, _ x: MLXArray, _ q: QuantizedLinear, useSwz: Bool, bm: Int = 64,
+        bankOverride: (MLXArray, MLXArray, MLXArray)? = nil
+    ) -> MLXArray? {
+        let n = q.weight.dim(0), k = q.weight.dim(1) * 4, m = x.dim(0)
+        guard x.ndim == 2, first.ndim == 2, x.dim(1) == k, x.dtype == .bfloat16,
+            first.dtype == x.dtype, first.dim(1) == n, n % 64 == 0, m > 0, first.dim(0) == m,
+            let biases = q.biases
+        else { return nil }
+        let effBM = useSwz ? bm : 64
+        let thr = (effBM / 16) * 32
+        let bw = bankOverride?.0 ?? q.weight
+        let bs = bankOverride?.1 ?? q.scales
+        let bb = bankOverride?.2 ?? biases
+        let tpl: [(String, any KernelTemplateArg)] = useSwz
+            ? [("T", x.dtype), ("K", k), ("N", n), ("BM", effBM)]
+            : [("T", x.dtype), ("K", k), ("N", n)]
+        let out = (useSwz ? stagedJoinSwzKernel : stagedJoinKernel)(
+            [x, bw, bs, bb, first],
+            template: tpl,
+            grid: (n / 64 * thr, (m + effBM - 1) / effBM, 1), threadGroup: (thr, 1, 1),
+            outputShapes: [[2 * m, n]], outputDTypes: [x.dtype])
+        guard out.count == 1, out[0].shape == [2 * m, n] else { return nil }
+        return out[0]
+    }
+
+    static func preCheckJoin(_ linear: Linear?) {
+        joinVerified = false
+        joinSwzSelected = false
+        guard joinEnabled, let linear, let q = supports(linear) else { return }
+        if !verified {
+            if swzMode != "off" {
+                let swzNote = checkAndRaceJoinSwz(q)
+                FileHandle.standardError.write(Data("[qwen4-gdn-half-out-join-swz] \(swzNote)\n".utf8))
+            }
+            return
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let k = q.weight.dim(1) * 4
+        let ok = (try? withError { error -> Bool in
+            for seed in 0 ..< 3 {
+                let half = seed == 2 ? 128 : 256
+                let x = (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6330 + seed)))
+                    * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
+                let outA = launchRaw(x[..<half], q, useSwz: false)
+                let want = concatenated([outA, launchRaw(x[half...], q, useSwz: false)], axis: 0)
+                guard let got = runJoined(first: outA, x[half...], q, useSwz: false) else { return false }
+                try error.check()
+                guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+            }
+            return true
+        }) ?? false
+        joinVerified = ok
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data(String(format: "[qwen4-gdn-half-out-join] load-time check (staged): %@, %.0f ms\n", ok ? "same, on" : "DIFFERENT, off", ms).utf8))
+        guard ok, swzMode != "off" else { return }
+        let swzNote = checkAndRaceJoinSwz(q)
+        FileHandle.standardError.write(Data("[qwen4-gdn-half-out-join-swz] \(swzNote)\n".utf8))
+    }
+
+    private static func checkAndRaceJoinSwz(_ q: QuantizedLinear) -> String {
+        let k = q.weight.dim(1) * 4
+        var note = "mismatch"
+        var chosenBM = 64
+        let won: Bool = (try? withError { error -> Bool in
+            var okBMs = [Int]()
+            for bm in [64, 128] {
+                var bmOK = true
+                for seed in 0 ..< 3 {
+                    let half = seed == 2 ? 128 : 256
+                    let x = (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6340 + seed)))
+                        * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
+                    let outA = launchRaw(x[..<half], q, useSwz: false)
+                    guard let want = runJoined(first: outA, x[half...], q, useSwz: false),
+                        let got = runJoined(first: outA, x[half...], q, useSwz: true, bm: bm)
+                    else { bmOK = false; break }
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { bmOK = false; break }
+                }
+                if bmOK { okBMs.append(bm) }
+            }
+            guard !okBMs.isEmpty else { return false }
+            if !verified { note = "0-ULP vs stagedJoin bm=\(okBMs) (stock off)"; return false }
+            if swzMode == "force" { chosenBM = okBMs.first!; note = "forced bm\(chosenBM)"; return true }
+            guard Qwen4ExpHCPrefillNax.available else { note = "0-ULP bm=\(okBMs) (no NAX)"; return false }
+            defer { Memory.clearCache() }
+            let coldCount = 12
+            let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(zeroU, zeroB)
+            var banks = [(MLXArray, MLXArray, MLXArray)]()
+            var xs = [(MLXArray, MLXArray)]()
+            for i in 0 ..< coldCount {
+                banks.append(try Qwen4ExpHCPrefillNax.cloneBank(q.weight, q.scales, q.biases!, zeroU: zeroU, zeroB: zeroB))
+                let xi = (MLXRandom.normal([256, k], key: MLXRandom.key(UInt64(6350 + i))) * Float(i % 2 == 0 ? 1 : 3)).asType(.bfloat16)
+                let ai = launchRaw(xi, q, useSwz: false, bankOverride: banks[i])
+                try checkedEval(xi, ai); xs.append((ai, xi))
+            }
+            var bestWon = false, parts = [String]()
+            for bm in okBMs {
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    let swz = alt ? true : bestWon
+                    let curBM = alt ? bm : chosenBM
+                    return (0 ..< coldCount).compactMap { runJoined(first: xs[$0].0, xs[$0].1, q, useSwz: swz, bm: curBM, bankOverride: banks[$0]) }
+                }
+                parts.append(String(format: "bm%d=%.4f", bm, r.ratio))
+                if r.won { bestWon = true; chosenBM = bm }
+            }
+            try error.check()
+            note = "\(bestWon ? "selected swz16k bm\(chosenBM)" : "kept staged") (cold12 \(parts.joined(separator: ", ")))"
+            return bestWon
+        }) ?? false
+        joinSwzSelected = won
+        joinSwzBM = chosenBM
+        return note
+    }
+
+    private static let stagedJoinSwzKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_swz_join",
+        inputNames: ["x", "w", "scales", "biases", "first"], outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * 64];
+            const uint3 tid = threadgroup_position_in_grid;
+            const int rows_a = int(first_shape[0]);
+            const int r0 = int(tid.y) * BM, c0 = int(tid.x) * 64;
+            const uint lid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+            for (uint ii = lid; ii < uint(BM * 8); ii += uint(BM * 2)) {
+              const int r = r0 + int(ii >> 3);
+              if (r < rows_a) {
+                const size_t o = size_t(r) * size_t(N) + size_t(c0) + size_t(ii & 7u) * 8u;
+                *((device uint4*)(y + o)) = *((const device uint4*)(first + o));
+              }
+            }
+            qmm_t_nax_swz_impl<T, 64, 8, T, BM, 64, 64, 16>(
+                w, scales, biases, x, y + size_t(rows_a) * size_t(N), Ws, K, N,
+                int(x_shape[0]), K, tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+            + staged + "\n" + swzStaged + "\n",
+        ensureRowContiguous: true)
+
+    private static let stagedJoinKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_half_out_staged_join",
+        inputNames: ["x", "w", "scales", "biases", "first"], outputNames: ["y"],
+        source: """
+            threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
+            const uint3 tid = threadgroup_position_in_grid;
+            const int rows_a = int(first_shape[0]);
+            const int r0 = int(tid.y) * 64, c0 = int(tid.x) * 64;
+            const uint lid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+            for (uint ii = lid; ii < 512u; ii += 128u) {
+              const int r = r0 + int(ii >> 3);
+              if (r < rows_a) {
+                const size_t o = size_t(r) * size_t(N) + size_t(c0) + size_t(ii & 7u) * 8u;
+                *((device uint4*)(y + o)) = *((const device uint4*)(first + o));
+              }
+            }
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+                w, scales, biases, x, y + size_t(rows_a) * size_t(N), Ws, K, N,
+                int(x_shape[0]), K, tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n" + staged + "\n",
+        ensureRowContiguous: true)
 }

@@ -62,6 +62,20 @@ enum Qwen4ExpPairExperts {
     static let routerEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ROUTER")
     nonisolated(unsafe) private static var routerJoint = false
 
+    /// `DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE=0|race|N` (default `16`): grid-stride
+    /// routed tiles on both plain and SB20i deduplicated paired fronts, skipping
+    /// empty `(64 - u_count) * 128` early-exit threadgroups on P2/P3.
+    static let dedupStrideMode: (enabled: Bool, force: Bool, experts: Int) = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PAIR_DEDUP_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return (false, false, 0) }
+        if raw == "force" { return (true, true, 16) }
+        if raw == "race" || raw.isEmpty { return (true, false, 16) }
+        if let n = Int(raw), (1 ... 63).contains(n) { return (true, true, n) }
+        return (true, false, 16)
+    }()
+    nonisolated(unsafe) private(set) static var dedupStrided = false
+
     private static func scores(_ gate: Linear, _ first: MLXArray, _ second: MLXArray)
         -> (MLXArray, MLXArray)?
     {
@@ -220,6 +234,7 @@ enum Qwen4ExpPairExperts {
         lock.withLock {
             selected = nil
             routerJoint = false
+            dedupStrided = false
         }
         wideLock.withLock { wideSelected = [:] }
         // Single-window QR=4 check before any compiled MoE trace is created.
@@ -251,29 +266,88 @@ enum Qwen4ExpPairExperts {
             // unique-expert routed reuse. Bit-checked on all probes + contraction,
             // raced on realistic 38/64-unique overlapping routes.
             var dedupOn = false
+            var stridedOn = false
             if !packed, Qwen4ExpExpertFront.pairDedupEnabled,
                 let dedupRoute = Qwen4ExpExpertFront.pairedDedupRouteLaunch(),
-                let dedupFront = Qwen4ExpExpertFront.pairedDedupFrontLaunch(),
-                attempt({
-                    try dedupFrontWins(layers.map(\.mlp), pair, dedupFront, dedupRoute) ? true : nil
-                }) == true
+                let dedupFront = Qwen4ExpExpertFront.pairedDedupFrontLaunch()
             {
-                lock.withLock { selected = (.default, dedupFront, pair.tail, false, nil, dedupRoute, false, false, false) }
-                dedupOn = true
+                if attempt({
+                    try dedupFrontWins(layers.map(\.mlp), pair, dedupFront, dedupRoute) ? true : nil
+                }) == true {
+                    lock.withLock { selected = (.default, dedupFront, pair.tail, false, nil, dedupRoute, false, false, false) }
+                    dedupOn = true
+                    if dedupStrideMode.enabled,
+                        let strided = Qwen4ExpExpertFront.pairedDedupFrontLaunch(
+                            strideExperts: dedupStrideMode.experts),
+                        attempt({
+                            try dedupFrontWins(
+                                layers.map(\.mlp), (dedupFront, pair.tail), strided, dedupRoute,
+                                baseDedupRoute: dedupRoute,
+                                label: "pair dedup strided vs slot front") ? true : nil
+                        }) == true
+                    {
+                        lock.withLock {
+                            selected = (.default, strided, pair.tail, false, nil, dedupRoute, false, false, false)
+                            dedupStrided = true
+                        }
+                        stridedOn = true
+                    }
+                } else if dedupStrideMode.enabled,
+                    let strided = Qwen4ExpExpertFront.pairedDedupFrontLaunch(
+                        strideExperts: dedupStrideMode.experts),
+                    attempt({
+                        try dedupFrontWins(layers.map(\.mlp), pair, strided, dedupRoute) ? true : nil
+                    }) == true
+                {
+                    lock.withLock {
+                        selected = (.default, strided, pair.tail, false, nil, dedupRoute, false, false, false)
+                        dedupStrided = true
+                    }
+                    dedupOn = true
+                    stridedOn = true
+                }
             }
             var frontSB20Won = false
             if !packed, dedupOn, Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled,
                 let cur = lock.withLock({ selected }), let dr = cur.dedupRoute,
-                let dedupSB20 = Qwen4ExpExpertFront.pairedDedupFrontSB20Launch(),
-                attempt({
+                let dedupSB20 = Qwen4ExpExpertFront.pairedDedupFrontSB20Launch()
+            {
+                let sb20Candidate =
+                    dedupStrideMode.enabled
+                    ? (Qwen4ExpExpertFront.pairedDedupFrontSB20Launch(
+                        strideExperts: dedupStrideMode.experts) ?? dedupSB20)
+                    : dedupSB20
+                let sb20IsStrided = dedupStrideMode.enabled && sb20Candidate !== dedupSB20
+                if attempt({
                     try choosePairFrontSB20(
                         layers.map(\.mlp), coldBlocks: spread(model.layers, count: 8).map(\.mlp),
-                        baseFront: cur.front, sb20Front: dedupSB20, dedupRoute: dr, tailLaunch: pair.tail) ? true : nil
+                        baseFront: cur.front, sb20Front: sb20Candidate, dedupRoute: dr, tailLaunch: pair.tail) ? true : nil
                 }) == true,
-                Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers)
-            {
-                lock.withLock { selected = (.default, dedupSB20, cur.tail, false, nil, dr, false, true, false) }
-                frontSB20Won = true
+                    Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers)
+                {
+                    lock.withLock {
+                        selected = (.default, sb20Candidate, cur.tail, false, nil, dr, false, true, false)
+                        dedupStrided = sb20IsStrided
+                    }
+                    frontSB20Won = true
+                } else if sb20IsStrided,
+                    attempt({
+                        try choosePairFrontSB20(
+                            layers.map(\.mlp), coldBlocks: spread(model.layers, count: 8).map(\.mlp),
+                            baseFront: cur.front, sb20Front: dedupSB20, dedupRoute: dr, tailLaunch: pair.tail) ? true : nil
+                    }) == true,
+                    Qwen4ExpSB20Interleaved.ensureAllGateUp(model.layers)
+                {
+                    lock.withLock {
+                        selected = (.default, dedupSB20, cur.tail, false, nil, dr, false, true, false)
+                        dedupStrided = false
+                    }
+                    frontSB20Won = true
+                }
+            }
+            if stridedOn || lock.withLock({ dedupStrided }) {
+                FileHandle.standardError.write(Data(
+                    "[qwen4-pair-dedup-stride] active experts=\(dedupStrideMode.experts) sb20=\(frontSB20Won)\n".utf8))
             }
             // Split route (off unless asked for): taken only if bit-equal and faster.
             var splitRoute: Launch?
@@ -356,13 +430,17 @@ enum Qwen4ExpPairExperts {
             {
                 lock.withLock {
                     selected = (.default, dedupPlain, pair.tail, false, nil, dr, false, false, false)
+                    dedupStrided = false
                 }
                 frontSB20Won = false
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
             if same != true, dedupOn {
-                lock.withLock { selected = (.default, pair.front, pair.tail, packed, nil, nil, false, false, false) }
+                lock.withLock {
+                    selected = (.default, pair.front, pair.tail, packed, nil, nil, false, false, false)
+                    dedupStrided = false
+                }
                 dedupOn = false
                 frontSB20Won = false
                 tailSBLabel = nil
@@ -517,7 +595,9 @@ enum Qwen4ExpPairExperts {
     /// race `dedupRoute + dedupFront + tail` against `fused.front + tail`.
     private static func dedupFrontWins(
         _ blocks: [Qwen35SparseMoeBlock], _ fused: (front: Launch, tail: Launch),
-        _ dedupFront: Launch, _ dedupRoute: Launch
+        _ dedupFront: Launch, _ dedupRoute: Launch,
+        baseDedupRoute: Launch? = nil,
+        label: String = "pair dedup front vs fused front"
     ) throws -> Bool {
         var cases = [(banks: ExpertBanks, a: MLXArray, b: MLXArray, logits: (MLXArray, MLXArray))]()
         for (i, block) in blocks.enumerated() {
@@ -535,7 +615,8 @@ enum Qwen4ExpPairExperts {
                 if i == 0, j == 0 { routes += syntheticLogits() }
                 for logits in routes {
                     guard
-                        let want = front(fused.front, banks, a, b, logits),
+                        let want = front(
+                            fused.front, banks, a, b, logits, dedupRoute: baseDedupRoute),
                         let got = front(dedupFront, banks, a, b, logits, dedupRoute: dedupRoute),
                         try Qwen4ExpExpertFront.matches(want, got)
                     else { return false }
@@ -548,9 +629,11 @@ enum Qwen4ExpPairExperts {
         guard try Qwen4ExpExpertFront.pairedDedupContractionMatches(dedupFront, dedupRoute),
             cases.count == 3
         else { return false }
-        if Qwen4ExpExpertFront.pairDedupMode.force { return true }
+        if baseDedupRoute == nil ? Qwen4ExpExpertFront.pairDedupMode.force : dedupStrideMode.force {
+            return true
+        }
         return try Qwen4ExpKernelChoice.preferAlternative(
-            "pair dedup front vs fused front", outputs: 2, timeGraphConstruction: false,
+            label, outputs: 2, timeGraphConstruction: false,
             trials: 12, cutoff: 0.99
         ) { alternative, i in
             var outA: MLXArray?
@@ -562,7 +645,7 @@ enum Qwen4ExpPairExperts {
                 guard
                     let products = front(
                         alternative ? dedupFront : fused.front, c.banks, inA, inB, c.logits,
-                        dedupRoute: alternative ? dedupRoute : nil),
+                        dedupRoute: alternative ? dedupRoute : baseDedupRoute),
                     let y = tail(fused.tail, c.banks, products)
                 else { return [] }
                 outA = y.0
@@ -936,195 +1019,201 @@ enum Qwen4ExpPairExperts {
 }
 
 extension Qwen4ExpPairExperts {
-    static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
-    private static let wideLock = NSLock()
-    nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?)] = [:]
-    nonisolated(unsafe) static var wideServed = 0
-
-    static func wideIsServed(windows: Int) -> Bool {
-        live && wideLock.withLock { wideSelected[windows] != nil }
-    }
-
-    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ windows: [MLXArray]) -> [MLXArray]? {
-        let n = windows.count
-        guard live, n % 2 == 0, let sel = wideLock.withLock({ wideSelected[n] }),
-            windows.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 }),
-            let banks = ExpertBanks(block)
-        else { return nil }
-        var logits = [MLXArray]()
-        for p in 0 ..< n / 2 {
-            guard let l = scores(block.gate, windows[2 * p], windows[2 * p + 1]) else { return nil }
-            logits += [l.0.reshaped(4, 256), l.1.reshaped(4, 256)]
-        }
-        let f = wideFront(
-            sel.front, route: sel.route, banks: banks,
-            x: concatenated(windows, axis: 1), logits: concatenated(logits, axis: 0))
-        guard f.count == 5 else { return nil }
-        var tailInputs = [
-            f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
-            banks.routed.down.weight,
-        ]
-        if sel.sb20i {
-            guard let sb = Qwen4ExpSB20Interleaved.bank(
-                forWeight: banks.routed.down.weight, scales: banks.routed.down.scales,
-                biases: banks.routed.down.biases)
-            else { return nil }
-            tailInputs += [sb.pkts, sb.meta]
-        } else if sel.sb {
-            guard let sb = Qwen4ExpExpertTail.downSB(for: banks.routed.down) else { return nil }
-            tailInputs.append(sb)
-        } else {
-            tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
-        }
-        tailInputs += [f[4], f[1]]
-        let out = sel.tail(tailInputs)
-        guard out.count == 1 else { return nil }
-        let y = out[0]
-        return (0 ..< n).map { y[(4 * $0) ..< (4 * $0 + 4), 0...].expandedDimensions(axis: 0) }
-    }
-
-    private static func wideFront(
-        _ launch: Launch, route: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
-    ) -> [MLXArray] {
-        var inputs = [x]
-        for q in [banks.gate, banks.up, banks.gateLogit, banks.routed.gateUp] {
-            inputs += [q.weight, q.scales, q.biases]
-        }
-        guard let route else { return launch(inputs + [logits]) }
-        let r = route([logits])
-        guard r.count == 5 else { return [] }
-        let products = launch(inputs + [r[2], r[3], r[4]])
-        return products + [r[0], r[1]]
-    }
-
-    /// Include the cost of route construction, rotating banks larger than the cache.
-    /// Compare all five outputs before the down projection can hide a difference.
-    private static func groupedWideWins(
-        _ layers: [Qwen4ExpDecoderLayer], base: Launch, candidate: (route: Launch, front: Launch)
-    ) throws -> Bool {
-        var cases = [(ExpertBanks, MLXArray, MLXArray)]()
-        for (i, l) in layers.enumerated() {
-            guard let banks = ExpertBanks(l.mlp) else { return false }
-            let key = MLXRandom.key(UInt64(0x5747_0000 + i))
-            let x = MLXRandom.normal([1, 32, 2048], key: key).asType(.bfloat16)
-            var groups = [MLXArray]()
-            for j in 0 ..< 4 {
-                let pair = realisticOverlapLogits(layerOffset: i + j * 3)
-                groups += [pair.0, pair.1]
-            }
-            let overlap = concatenated(groups, axis: 1).reshaped(32, 256)
-            let random = MLXRandom.normal([32, 256], key: MLXRandom.key(UInt64(350 + i))).asType(.bfloat16)
-            var routes = [overlap, random]
-            if i == 0 {
-                // Smallest and largest possible unique counts, plus the last
-                // slot of a partial packet. Ties also exercise route ordering.
-                let distinct: [Float] = (0 ..< 8192).map { ($0 % 256) / 8 == $0 / 256 ? 8 : 0 }
-                routes += [MLXArray.zeros([32, 256], dtype: .bfloat16),
-                           MLXArray(distinct).reshaped(32, 256).asType(.bfloat16)]
-            }
-            for logits in routes {
-                let want = wideFront(base, route: nil, banks: banks, x: x, logits: logits)
-                let got = wideFront(candidate.front, route: candidate.route, banks: banks, x: x, logits: logits)
-                guard want.count == 5, try Qwen4ExpExpertFront.matches(want, got) else { return false }
-            }
-            cases.append((banks, x, i == 1 ? random : overlap))
-        }
-        guard cases.count == 3,
-            try Qwen4ExpExpertFront.pairedDedupContractionMatches(
-                candidate.front, candidate.route, wide: true)
-        else { return false }
-        return try Qwen4ExpKernelChoice.preferAlternative(
-            "wide grouped vs fused front", outputs: 5, timeGraphConstruction: false,
-            trials: 10, cutoff: 0.97
-        ) { alt, i in
-            let (banks, x, logits) = cases[i]
-            return wideFront(alt ? candidate.front : base, route: alt ? candidate.route : nil,
-                             banks: banks, x: x, logits: logits)
-        }
-    }
-
-    fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
-        wideLock.withLock { wideSelected = [:] }
-        for l in model.layers { l.wideExperts.reset() }
-        guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
-        let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
-        var report = [String](), anySB = false, anySB20i = false
-        for n in [8] where n <= wideWindows {
-            guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
-                let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
-            else { report.append("\(4 * n) unavail"); continue }
-            var ok = false
-            if let grouped = Qwen4ExpExpertFront.wideGroupedLaunches(),
-                attempt({ try groupedWideWins(layers, base: front, candidate: grouped) }) == true
-            {
-                wideLock.withLock { wideSelected[n] = (grouped.front, tail, useSB, tailSB20, grouped.route) }
-                ok = attempt { try wideMatches(layers, windows: n) } == true
-                if ok { report.append("grouped") }
-                else { for l in model.layers { l.wideExperts.reset() } }
-            }
-            if !ok {
-                wideLock.withLock { wideSelected[n] = (front, tail, useSB, tailSB20, nil) }
-                ok = attempt { try wideMatches(layers, windows: n) } == true
-            }
-            if ok {
-                _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
-                if useSB { anySB = true }; if tailSB20 { anySB20i = true }
-            } else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
-            report.append("\(4 * n) \(ok ? "bit-exact" : "off")")
-        }
-        FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
-        return (anySB, anySB20i)
-    }
-    private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
-        for (i, l) in layers.enumerated() {
-            for (j, f) in [Float(1), 4, 0.05, 1].enumerated() {
-                let x = (MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))) * f).asType(.bfloat16)
-                var ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
-                if j == 3 { ws = Array(repeating: ws[0], count: n) }
-                let want = ws.map { l.mlp($0) }
-                guard let got = wideExperts(l.mlp, ws), got.count == n, try Qwen4ExpExpertFront.matches(want, got) else { return false }
-                for _ in 0 ..< 2 {
-                    guard let tr = l.wideExperts.run(l.mlp, ws) else { break }
-                    guard try Qwen4ExpExpertFront.matches(want, tr) else { return false }
-                }
-            }
-        }
-        return true
-    }
-    private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
-        for (i, l) in layers.enumerated() {
-            let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
-            let ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
-            guard let out = l.wideExperts.run(l.mlp, ws) else { continue }
-            try checkedEval(out)
-        }
-        return true
-    }
+static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
+private static let wideLock = NSLock()
+nonisolated(unsafe) private static var wideSelected:
+[Int: (front: Launch, route: Launch?, tail: Launch, sb: Bool, sb20i: Bool)] = [:]
+nonisolated(unsafe) static var wideServed = 0
+static func wideIsServed(windows: Int) -> Bool {
+live && wideLock.withLock { wideSelected[windows] != nil }
+}
+static func wideExpertsFlat(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> MLXArray? {
+guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
+let sel = wideLock.withLock({ wideSelected[8] }), let banks = ExpertBanks(block)
+else { return nil }
+let lCat: MLXArray
+if let fast = Qwen4ExpRouterGEMV.applyWide32(block.gate, x) { lCat = fast } else {
+var logits = [MLXArray]()
+for p in 0 ..< 4 {
+guard let l = scores(block.gate, contiguous(x[0..., (8*p)..<(8*p+4), 0...]), contiguous(x[0..., (8*p+4)..<(8*p+8), 0...])) else { return nil }
+logits += [l.0.reshaped(4, 256), l.1.reshaped(4, 256)]
+}
+lCat = concatenated(logits, axis: 0)
+}
+let routed = banks.routed.gateUp, f: [MLXArray]
+if let rt = sel.route {
+let p = rt([lCat]); guard p.count == 5 else { return nil }
+var fi = [x]
+for q in [banks.gate, banks.up, banks.gateLogit] { fi += [q.weight, q.scales, q.biases] }
+fi += [routed.weight, routed.scales, routed.biases, p[0], p[2], p[3], p[4]]
+let y = sel.front(fi); guard y.count == 3 else { return nil }
+f = [y[0], y[1], y[2], p[0], p[1]]
+} else {
+var inputs = [x]
+for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+inputs += [routed.weight, routed.scales, routed.biases, lCat]
+f = sel.front(inputs)
+}
+guard f.count == 5 else { return nil }
+var tailInputs = [f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3], banks.routed.down.weight]
+if sel.sb20i {
+guard let sb = Qwen4ExpSB20Interleaved.bank(forWeight: banks.routed.down.weight, scales: banks.routed.down.scales, biases: banks.routed.down.biases) else { return nil }
+tailInputs += [sb.pkts, sb.meta]
+} else if sel.sb {
+guard let sb = Qwen4ExpExpertTail.downSB(for: banks.routed.down) else { return nil }
+tailInputs.append(sb)
+} else { tailInputs += [banks.routed.down.scales, banks.routed.down.biases] }
+tailInputs += [f[4], f[1]]
+let out = sel.tail(tailInputs)
+guard out.count == 1 else { return nil }
+return out[0].expandedDimensions(axis: 0)
+}
+static func wideExperts(_ block: Qwen35SparseMoeBlock, _ windows: [MLXArray]) -> [MLXArray]? { nil }
+fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
+wideLock.withLock { wideSelected = [:] }
+for l in model.layers { l.wideExperts.reset() }
+guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
+let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
+var report = [String](), anySB = false, anySB20i = false
+for n in [8] where n <= wideWindows {
+_ = Qwen4ExpRouterGEMV.checkWide32(layers)
+guard let front = Qwen4ExpExpertFront.wideWindowsLaunch(rows: 4 * n),
+let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: 4 * n, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
+else { report.append("\(4 * n) unavail"); continue }
+wideLock.withLock { wideSelected[n] = (front, nil, tail, useSB, tailSB20) }
+let ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+if ok && n == 8, let dd = Qwen4ExpExpertFront.wide32DedupLaunches() {
+let dOK = attempt { try wide32DedupWins(layers, cold: spread(model.layers, count: 12), base: front, route: dd.route, dedup: dd.front) ? true : nil } == true
+if dOK {
+wideLock.withLock { wideSelected[n] = (dd.front, dd.route, tail, useSB, tailSB20) }
+if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+wideLock.withLock { wideSelected[n] = (front, nil, tail, useSB, tailSB20) }
+} else { report.append("dedup") }
+}
+}
+if ok {
+_ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+if useSB { anySB = true }; if tailSB20 { anySB20i = true }
+} else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
+report.append("\(4 * n) \(ok ? "bit-exact" : "off")")
+}
+FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
+return (anySB, anySB20i)
+}
+private static func wide32DedupWins(_ layers: [Qwen4ExpDecoderLayer], cold: [Qwen4ExpDecoderLayer], base: Launch, route: Launch, dedup: Launch) throws -> Bool {
+func runPair(_ b: ExpertBanks, _ x: MLXArray, _ l: MLXArray, useDedup: Bool) -> [MLXArray]? {
+let r = b.routed.gateUp
+var fi = [x]
+for q in [b.gate, b.up, b.gateLogit] { fi += [q.weight, q.scales, q.biases] }
+fi += [r.weight, r.scales, r.biases]
+if useDedup {
+let p = route([l]); guard p.count == 5 else { return nil }
+let y = dedup(fi + [p[0], p[2], p[3], p[4]]); guard y.count == 3 else { return nil }
+return [y[0], y[1], y[2], p[0], p[1]]
+}
+let o = base(fi + [l]); return o.count == 5 ? o : nil
+}
+var ties = [Float](repeating: 0, count: 32 * 256); ties[0] = 0.001
+var sh = [Float](repeating: 0, count: 32 * 256)
+for t in 0 ..< 32 {
+for s in 0 ..< 8 { sh[t * 256 + (s < 4 ? [0, 255, 1, 254][s] : (4 * t + s) & 255)] = 4 + Float((s + 3 * t) % 8) * 0.5 }
+}
+let syn = [MLXArray(ties).reshaped(32, 256).asType(.bfloat16), MLXArray(sh).reshaped(32, 256).asType(.bfloat16)]
+for (i, l) in layers.enumerated() {
+guard let b = ExpertBanks(l.mlp) else { return false }
+for (j, f) in [Float(1), 4, 0.05].enumerated() {
+let x = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(UInt64(0x5732_2000 + 8 * i + j))) * f).asType(.bfloat16)
+var lps = [MLXArray]()
+for p in 0 ..< 4 {
+guard let s = scores(l.mlp.gate, contiguous(x[0..., (8*p)..<(8*p+4), 0...]), contiguous(x[0..., (8*p+4)..<(8*p+8), 0...])) else {
+FileHandle.standardError.write(Data("[qwen4-wide32-dedup-front] router nil\n".utf8)); return false
+}
+lps += [s.0.reshaped(4, 256), s.1.reshaped(4, 256)]
+}
+var rs = [concatenated(lps, axis: 0)]
+if i == 0, j == 0 { rs += syn }
+for (ri, r) in rs.enumerated() {
+guard let w = runPair(b, x, r, useDedup: false), let g = runPair(b, x, r, useDedup: true),
+try Qwen4ExpExpertFront.matches(w, g) else {
+FileHandle.standardError.write(Data("[qwen4-wide32-dedup-front] mismatch L\(i) j\(j) r\(ri)\n".utf8)); return false
+}
+}
+if j == 0 {
+let x0 = contiguous(x[0..., 0 ..< 4, 0...]), x8 = concatenated(Array(repeating: x0, count: 8), axis: 1)
+guard let l0 = Qwen4ExpRouterGEMV.apply(l.mlp.gate, x0) else { return false }
+let l8 = concatenated(Array(repeating: l0.reshaped(4, 256), count: 8), axis: 0)
+guard let w = runPair(b, x8, l8, useDedup: false), let g = runPair(b, x8, l8, useDedup: true),
+try Qwen4ExpExpertFront.matches(w, g) else {
+FileHandle.standardError.write(Data("[qwen4-wide32-dedup-front] dup32 mismatch L\(i)\n".utf8)); return false
+}
+}
+}
+}
+if Qwen4ExpExpertFront.wide32DedupMode == "force" {
+FileHandle.standardError.write(Data("[qwen4-wide32-dedup-front] exact, force\n".utf8)); return true
+}
+var race = [(b: ExpertBanks, x: MLXArray, l: MLXArray)]()
+for (i, layer) in cold.enumerated() {
+guard let b = ExpertBanks(layer.mlp) else { continue }
+let x = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(UInt64(0x5732_4000 + i))) * 0.25).asType(.bfloat16)
+let l = MLXRandom.normal([32, 256], key: MLXRandom.key(UInt64(0x5732_6000 + i))).asType(.bfloat16)
+eval(x, l); race.append((b, x, l))
+}
+guard race.count >= 4 else { return false }
+let nC = race.count, per = min(4, nC)
+let won = try Qwen4ExpKernelChoice.preferAlternative("wide32 dedup front cold", outputs: per * 5, timeGraphConstruction: false, trials: 12, cutoff: 0.985) { alt, i in
+var out = [MLXArray]()
+for s in 0 ..< per { let c = race[(i * per + s) % nC]; guard let o = runPair(c.b, c.x, c.l, useDedup: alt) else { return [] }; out += o }
+return out
+}
+FileHandle.standardError.write(Data("[qwen4-wide32-dedup-front] exact -> \(won ? "on" : "off")\n".utf8))
+return won
+}
+private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+for (i, l) in layers.enumerated() {
+for (j, f) in [Float(1), 4, 0.05, 1].enumerated() {
+var x = (MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))) * f).asType(.bfloat16)
+let x0 = contiguous(x[0..., 0 ..< 4, 0...])
+if j == 3 { x = concatenated(Array(repeating: x0, count: n), axis: 1) }
+let ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
+let want = [concatenated(ws.map { l.mlp($0) }, axis: 1)]
+guard let got = wideExpertsFlat(l.mlp, x), try Qwen4ExpExpertFront.matches(want, [got]) else { return false }
+for _ in 0 ..< 2 {
+guard let tr = l.wideExperts.runFlat(l.mlp, x) else { break }
+guard try Qwen4ExpExpertFront.matches(want, [tr]) else { return false }
+}
+}
+}
+return true
+}
+private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+for (i, l) in layers.enumerated() {
+let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
+guard let out = l.wideExperts.runFlat(l.mlp, x) else { continue }
+try checkedEval([out])
+}
+return true
+}
 }
 final class Qwen4ExpWideBlock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
-    func run(_ block: Qwen35SparseMoeBlock, _ ws: [MLXArray]) -> [MLXArray]? {
-        let n = ws.count
-        guard Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
-            SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
-            !CBv2ForwardShapeObservation.isActive, ws.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 })
-        else { return nil }
-        let out = trace(block, windows: n)(ws)
-        guard out.count == n else { return nil }
-        Qwen4ExpPairExperts.wideServed += 1; return out
-    }
-    func reset() { lock.withLock { compiled = [:] } }
-    private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int) -> @Sendable ([MLXArray]) -> [MLXArray] {
-        lock.withLock {
-            if let f = compiled[n] { return f }
-            nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.wideExperts(block, a) ?? []
-            }
-            let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[n] = r; return r
-        }
-    }
+private let lock = NSLock()
+private var compiledFlat: (@Sendable ([MLXArray]) -> [MLXArray])?
+func runFlat(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> MLXArray? {
+guard Qwen4ExpPairExperts.wideIsServed(windows: 8), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
+SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 32,
+!CBv2ForwardShapeObservation.isActive, x.shape == [1, 32, 2048], x.dtype == .bfloat16
+else { return nil }
+let f = lock.withLock { () -> @Sendable ([MLXArray]) -> [MLXArray] in
+if let c = compiledFlat { return c }
+nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
+Qwen4ExpPairExperts.wideExpertsFlat(block, a[0]).map { [$0] } ?? []
+}
+let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiledFlat = r; return r
+}
+let out = f([x]); guard out.count == 1 else { return nil }
+Qwen4ExpPairExperts.wideServed += 1; return out[0]
+}
+func reset() { lock.withLock { compiledFlat = nil } }
 }
 
 /// A layer's sparse block over two windows, replayed as one compiled trace
