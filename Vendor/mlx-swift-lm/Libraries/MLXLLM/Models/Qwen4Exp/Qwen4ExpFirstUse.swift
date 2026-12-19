@@ -246,7 +246,7 @@ enum Qwen4ExpFirstUse {
                 let w = MLXArray.zeros([512, k * bits / 32], dtype: .uint32)
                 let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
                 let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
-                for vectors in [8, 32] {
+                for vectors in [8, 32, 64] {
                     out.append(quantizedMM(
                         rows(vectors, k, 200 + vectors), w, scales: s, biases: b,
                         transpose: true, groupSize: 64, bits: bits))

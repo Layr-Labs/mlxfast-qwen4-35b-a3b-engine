@@ -1113,6 +1113,253 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let compactHeader = #"""
+namespace qwen4_ahead {
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int GX, bool SB20, bool BYTES, bool MF = false>
+METAL_FUNC void run_bn64_np(
+    const device T* x, const device uint* w, const device uint* tiles, uint tc,
+    const device uint* row_map, device T* y, uint3 tg, uint sgid, uint lane, const device uint* meta = nullptr) {
+  constexpr int col_blocks = N_C / 64, K_it = K_C / kBK, stride = SB20 ? 276 : 288, o0 = SB20 ? 20 : 32;
+  const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+  if (tile >= int(tc)) return;
+  const int col_block = int(tg.y % uint(col_blocks));
+  const uint4 desc = *((const device uint4*)tiles + tile);
+  const int row_start = int(desc.x), rows = min(int(kSM), int(desc.z));
+  if (rows <= 0) return;
+  const bool two_frags = rows > 16;
+  const short2 sc = BaseNAXFrag::get_coord();
+  const uint group = (desc.y * uint(N_C) + uint(col_block * 64) + sgid * 32u) / 32u;
+  const device uint* wsrc = w + size_t(group) * size_t(K_C / kGS) * (SB20 ? 276u : 288u);
+  uint x_off[2][2];
+  if constexpr (!MF) {
+    STEEL_PRAGMA_UNROLL for (short i = 0; i < 2; i++) STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+      uint off = 0;
+      if (i == 0 || two_frags) {
+        const int sr = row_start + min(int(i * 16 + sc.y + h * 8), rows - 1);
+        off = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K_C) + uint(sc.x);
+      }
+      x_off[i][h] = off;
+    }
+  }
+  constexpr auto desc_m = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_m, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+  using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+  auto c0 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  auto c1 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  const int nmf = MF ? (two_frags ? 2 : 1) : 1;
+  STEEL_PRAGMA_NO_UNROLL for (int mf = 0; mf < nmf; mf++) {
+    const int base_r = mf * 16;
+    if constexpr (MF) {
+      STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+        const int sr = row_start + min(base_r + int(sc.y) + int(h) * 8, rows - 1);
+        x_off[0][h] = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K_C) + uint(sc.x);
+      }
+    }
+    STEEL_PRAGMA_UNROLL for (short e = 0; e < 16; e++) { c0[e] = 0.0f; if constexpr (!MF) c1[e] = 0.0f; }
+    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++) {
+      const device uint* p = wsrc + kb * stride;
+      const uint cur_sb = SB20 ? decode_sb20_lane((lane < 20u) ? p[lane] : 0u, lane, meta[lane], meta) : p[lane];
+      STEEL_PRAGMA_NO_UNROLL for (short hs = 0; hs < 4; hs++) {
+        const short h = hs >> 1, sub = hs & 1;
+        const int k = kb * kBK + int(hs) * 16;
+        const uint4 w4 = uint4(*(const device uint4*)(p + o0 + h * 128 + 4 * lane));
+        const ushort4 packs = as_type<ushort4>(sub == 0 ? w4.xy : w4.zw);
+        STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
+          const uint sb = simd_shuffle(cur_sb, ushort((lane & ~9u) | uint((rr & 1) + (rr >> 1) * 8)));
+          const ushort2 u = as_type<ushort2>(sb);
+          const float srf = float(as_type<T>(u.x)), brf = float(as_type<T>(u.y));
+          if constexpr (BYTES) {
+            const uint code = (w4[rr] >> (4 * sub)) & 0x0f0f0f0fu;
+            const half4 qv = half4(as_type<uchar4>(code));
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = static_cast<T>(srf * float(qv[j]) + brf);
+          } else {
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = static_cast<T>(srf * float((uint(packs[rr]) >> (4 * j)) & 0xfu) + brf);
+          }
+        }
+        const vec<T, 4> a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
+        const vec<T, 4> a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+        op.run(ct_a, ct_b, c0);
+        if constexpr (!MF) {
+          if (two_frags) {
+            const vec<T, 4> a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
+            const vec<T, 4> a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
+            STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
+            op.run(ct_a, ct_b, c1);
+          }
+        }
+      }
+    }
+    if constexpr (EPI) {
+      device T* yb = y + size_t(row_start) * size_t(N_C / 2) + col_block * 32 + 16 * sgid;
+      st_epi16(c0, yb, N_C / 2, sc, base_r, rows); if constexpr (!MF) { if (two_frags) st_epi16(c1, yb, N_C / 2, sc, 16, rows); }
+    } else {
+      device T* yb = y + size_t(row_start) * size_t(N_C) + col_block * 64 + kSN * sgid;
+      st_lin16(c0, yb, N_C, sc, base_r, rows); if constexpr (!MF) { if (two_frags) st_lin16(c1, yb, N_C, sc, 16, rows); }
+    }
+  }
+}
+
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int GX, bool SB20, bool BYTES, bool MF = false>
+METAL_FUNC void run_bn256_swz(
+    const device T* x, const device uint* w, const device uint* tiles, uint tc,
+    const device uint* row_map, device T* y, threadgroup T* Xs, uint3 tg, uint sgid, uint lane,
+    const device uint* meta = nullptr) {
+  constexpr int col_blocks = N_C / 256, kLDX = 64, K_it = K_C / kBK, kS = (MF ? 16 : 32) * kLDX, stride = SB20 ? 276 : 288, o0 = SB20 ? 20 : 32;
+  const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+  if (tile >= int(tc)) return;
+  const int col_block = int(tg.y % uint(col_blocks));
+  const uint4 desc = *((const device uint4*)tiles + tile);
+  const int row_start = int(desc.x), rows = min(int(kSM), int(desc.z));
+  if (rows <= 0) return;
+  const uint tid = sgid * 32u + lane;
+  const int ld_r = int(tid >> 3), ld_c = int(tid & 7u) * 8, ld_c8 = int(tid & 7u) ^ (ld_r & 7);
+  const bool two_frags = rows > 16, ld_act = MF ? (ld_r < 16) : (two_frags || ld_r < 16);
+  const short2 sc = BaseNAXFrag::get_coord();
+  const short sc_x4 = sc.x & 4, sc_c8 = sc.x >> 3, sc_y7 = sc.y & 7;
+  const uint group = (desc.y * uint(N_C) + uint(col_block * 256) + sgid * 32u) / 32u;
+  const device uint* wsrc = w + size_t(group) * size_t(K_C / kGS) * (SB20 ? 276u : 288u);
+  const uint lut = (SB20 && !MF) ? meta[lane] : 0u;
+  constexpr auto desc_m = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_m, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+  using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+  auto c0 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  auto c1 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  const int nmf = MF ? (two_frags ? 2 : 1) : 1;
+  STEEL_PRAGMA_NO_UNROLL for (int mf = 0; mf < nmf; mf++) {
+    const int base_r = mf * 16;
+    const int sr = row_start + min(base_r + ld_r, rows - 1);
+    const device T* x_ld = x + size_t(ROW_MAP ? row_map[sr] : uint(sr)) * size_t(K_C) + ld_c;
+    if constexpr (MF) { if (mf > 0) threadgroup_barrier(mem_flags::mem_threadgroup); }
+    if (ld_act) *(threadgroup uint4*)(Xs + ld_r * kLDX + (ld_c8 << 3)) = *(const device uint4*)x_ld;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_UNROLL for (short e = 0; e < 16; e++) { c0[e] = 0.0f; if constexpr (!MF) c1[e] = 0.0f; }
+    STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++) {
+      const device uint* p = wsrc + kb * stride;
+      const uint cur_sb = SB20 ? decode_sb20_lane((lane < 20u) ? p[lane] : 0u, lane, MF ? meta[lane] : lut, meta) : p[lane];
+      const threadgroup T* xs_cur = Xs + (kb & 1) * kS;
+      STEEL_PRAGMA_NO_UNROLL for (short hs = 0; hs < 4; hs++) {
+        const short h = hs >> 1, sub = hs & 1;
+        const short kc = short(((h * 4 + sub * 2 + sc_c8) ^ sc_y7) << 3) + sc_x4;
+        const uint4 w4 = uint4(*(const device uint4*)(p + o0 + h * 128 + 4 * lane));
+        const ushort4 packs = as_type<ushort4>(sub == 0 ? w4.xy : w4.zw);
+        STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
+          const uint sb = simd_shuffle(cur_sb, ushort((lane & ~9u) | uint((rr & 1) + (rr >> 1) * 8)));
+          const vec<T, 2> v = as_type<vec<T, 2>>(sb); const float srf = float(v[0]), brf = float(v[1]);
+          if constexpr (BYTES) {
+            const uint code = (w4[rr] >> (4 * sub)) & 0x0f0f0f0fu;
+            const half4 qv = half4(as_type<uchar4>(code));
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float(qv[j]) + brf);
+          } else {
+            STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float((uint(packs[rr]) >> (4 * j)) & 0xfu) + brf);
+          }
+        }
+        const vec<T, 4> a00 = *(const threadgroup vec<T, 4>*)(xs_cur + int(sc.y) * kLDX + kc);
+        const vec<T, 4> a01 = *(const threadgroup vec<T, 4>*)(xs_cur + (int(sc.y) + 8) * kLDX + kc);
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+        op.run(ct_a, ct_b, c0);
+        if constexpr (!MF) {
+          if (two_frags) {
+            const vec<T, 4> a10 = *(const threadgroup vec<T, 4>*)(xs_cur + (16 + int(sc.y)) * kLDX + kc);
+            const vec<T, 4> a11 = *(const threadgroup vec<T, 4>*)(xs_cur + (24 + int(sc.y)) * kLDX + kc);
+            STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
+            op.run(ct_a, ct_b, c1);
+          }
+        }
+      }
+      if (kb + 1 < K_it) {
+        if (ld_act) *(threadgroup uint4*)(Xs + ((kb + 1) & 1) * kS + ld_r * kLDX + (ld_c8 << 3)) = *(const device uint4*)(x_ld + (kb + 1) * kBK);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    if constexpr (EPI) {
+      device T* yb = y + size_t(row_start) * size_t(N_C / 2) + col_block * 128 + 16 * sgid;
+      st_epi16(c0, yb, N_C / 2, sc, base_r, rows); if constexpr (!MF) { if (two_frags) st_epi16(c1, yb, N_C / 2, sc, 16, rows); }
+    } else {
+      device T* yb = y + size_t(row_start) * size_t(N_C) + col_block * 256 + kSN * sgid;
+      st_lin16(c0, yb, N_C, sc, base_r, rows); if constexpr (!MF) { if (two_frags) st_lin16(c1, yb, N_C, sc, 16, rows); }
+    }
+  }
+}
+}
+"""#
+
+    private static let panelNPKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_np_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_bn64_np<T, ROW_MAP, EPI, N_C, K_C, GX, false, BYTES, MF>(
+                x, panels, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panelNPSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_np_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_bn64_np<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, MF>(
+                x, panels, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel256SwzKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_swz_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup T Xs[2 * 32 * 64];
+            qwen4_ahead::run_bn256_swz<T, ROW_MAP, EPI, N_C, K_C, GX, false, BYTES, false>(
+                x, panels, tiles, tile_count[0], row_map, y, Xs,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel256SwzSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_swz_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup T Xs[2 * 32 * 64];
+            qwen4_ahead::run_bn256_swz<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, false>(
+                x, panels, tiles, tile_count[0], row_map, y, Xs,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel256SwzMfKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_swz_mf_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup T Xs[2 * 16 * 64];
+            qwen4_ahead::run_bn256_swz<T, ROW_MAP, EPI, N_C, K_C, GX, false, BYTES, true>(
+                x, panels, tiles, tile_count[0], row_map, y, Xs,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel256SwzMfSB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn256_swz_mf_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup T Xs[2 * 16 * 64];
+            qwen4_ahead::run_bn256_swz<T, ROW_MAP, EPI, N_C, K_C, GX, true, BYTES, true>(
+                x, panels, tiles, tile_count[0], row_map, y, Xs,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + compactHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
     private static let panelSB20Kernel = MLXFast.metalKernel(
         name: "qwen4_pfmoe_panels_sb20_nax",
         inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
@@ -1170,13 +1417,15 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         let bytePairs: Bool
         let bn256: Bool
         let gx: Int
+        let compact: Bool
+        let mf: Bool
 
         var sb20: Bool { meta != nil }
         var label: String {
-            let s = sb20 ? "-s20" : ""
+            let s = sb20 ? "-s20" : "", m = mf ? "-mf" : ""
             return bn256
-                ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
+                ? "bn256\(compact ? (mf ? "-mf" : "-s8k") : "")-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
+                : "bn64-a\(ahead)\(m)-b\(bytePairs ? 1 : 0)\(s)"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1189,7 +1438,12 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             } ?? [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
             if bn256 {
                 let groups = (sorted.maxTiles + gx - 1) / gx * (n / 256)
-                return (sb20 ? panel256SB20Kernel : panel256Kernel)(
+                let kObj = compact
+                    ? (mf
+                        ? (sb20 ? panel256SwzMfSB20Kernel : panel256SwzMfKernel)
+                        : (sb20 ? panel256SwzSB20Kernel : panel256SwzKernel))
+                    : (sb20 ? panel256SB20Kernel : panel256Kernel)
+                return kObj(
                     inputs,
                     template: [
                         ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
@@ -1199,6 +1453,16 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     outputShapes: outShape, outputDTypes: [.bfloat16])[0]
             }
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
+            if ahead == 0 {
+                return (sb20 ? panelNPSB20Kernel : panelNPKernel)(
+                    inputs,
+                    template: [
+                        ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                        ("N_C", n), ("K_C", k), ("GX", gx), ("BYTES", bytePairs), ("MF", mf),
+                    ],
+                    grid: (gx * 32, groups * 2, 1), threadGroup: (32, 2, 1),
+                    outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+            }
             return (sb20 ? panelSB20Kernel : panelKernel)(
                 inputs,
                 template: [
@@ -1223,7 +1487,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
-        return ["bn256", "force", "sb20"].contains(r) ? r : "race"
+        return ["bn256", "force", "sb20", "mf"].contains(r) ? r : "race"
     }()
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
@@ -1326,15 +1590,19 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 }
                 guard let (data, meta) = packedPair else { continue }
                 var cands = [Panel]()
-                if panelsMode == "bn256" || panelsMode == "sb20" {
-                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
+                if panelsMode == "bn256" || panelsMode == "sb20" || panelsMode == "mf" {
+                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32, compact: true, mf: panelsMode == "mf"))
                 } else {
-                    for ahead in [1, 2, 3] {
-                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32))
+                    for ahead in [0, 1, 2, 3] {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32, compact: false, mf: false))
                     }
-                    for gx in [8, 32] {
-                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
+                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 0, bytePairs: bytePairs, bn256: false, gx: 32, compact: false, mf: true))
+                    for compact in [false, true] {
+                        for gx in [8, 32] {
+                            cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx, compact: compact, mf: false))
+                        }
                     }
+                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32, compact: true, mf: true))
                 }
                 for candidate in cands {
                     var exact = true
@@ -1347,7 +1615,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         log("panels \(candidate.label) gateUp=\(gateUp) mismatch")
                         continue
                     }
-                    if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                    if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" || panelsMode == "mf" {
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
                         return candidate
                     }
@@ -1386,10 +1654,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     panel = winner
                 } else if winner.sb20 {
                     guard let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, compact: winner.compact, mf: winner.mf)
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, compact: winner.compact, mf: winner.mf)
                 }
                 if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
                 installed += 1

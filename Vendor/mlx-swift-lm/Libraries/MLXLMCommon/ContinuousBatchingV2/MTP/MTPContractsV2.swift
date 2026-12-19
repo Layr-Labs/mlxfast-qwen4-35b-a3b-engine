@@ -1381,11 +1381,11 @@ extension CBv2MTPCopyPrefixPredicting {
     ) -> [Int]? {
         ahead == 1 ? predictNextCopyVerifyWindow(requestState: requestState, depth: depth) : nil
     }
+    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
+    package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
     package func expectsWideCopyAfterPair(
         requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
     ) -> Bool { false }
-    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
-    package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
     package func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState) {}
     package func recordCopyPairOutcome(
         requestState: any CBv2MTPRequestState,
