@@ -942,7 +942,7 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, project: Launch?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -950,7 +950,8 @@ extension Qwen4ExpPairExperts {
     }
 
     private static func runWideFront(
-        _ front: Launch, route: Launch?, sums: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
+        _ front: Launch, route: Launch?, sums: Launch?, project: Launch? = nil,
+        banks: ExpertBanks, x: MLXArray, logits: MLXArray
     ) -> [MLXArray]? {
         var inputs = [x]
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
@@ -970,17 +971,22 @@ extension Qwen4ExpPairExperts {
         }
         inputs.append(logits)
         let f = front(inputs)
-        return f.count == 5 ? f : nil
+        guard f.count == 5 else { return nil }
+        guard let project else { return f }
+        // `f[2]` has only tile zero initialized; `project` writes all 256 routed rows.
+        let yr = project([x, routed.weight, routed.scales, routed.biases, f[3]])
+        guard yr.count == 1 else { return nil }
+        return [f[0], f[1], yr[0], f[3], f[4]]
     }
 
-    /// Preserve the full activation through router, front and tail. This
-    /// path is published only after checking scores and expert outputs.
-    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+    static func wideExperts(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, logits forced: MLXArray? = nil
+    ) -> [MLXArray]? {
         guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[8] }),
             let banks = ExpertBanks(block),
-            let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x),
-            let f = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits)
+            let logits = forced ?? Qwen4ExpRouterGEMV.applyWide(block.gate, x),
+            let f = runWideFront(sel.front, route: sel.route, sums: sel.sums, project: sel.project, banks: banks, x: x, logits: logits)
         else { return nil }
         var tailInputs = [
             f[0], banks.down.weight, banks.down.scales, banks.down.biases, f[2], f[3],
@@ -1005,6 +1011,69 @@ extension Qwen4ExpPairExperts {
         return [out[0].reshaped(1, 32, 2048)]
     }
 
+    private static let prefixMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_STOCK_PREFIX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    private static let prefixDecode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREFIX_DECODE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "alt"
+        return r == "half2" ? "half2" : (["0", "off", "false", "no", "stock"].contains(r) ? "stock" : "alt")
+    }()
+    private static let raceDiversity = [54, 71, 87, 103]
+    private static let raceWeights = [0.2, 0.5, 0.2, 0.1]
+    private static func diversityLogits(unique: Int) -> MLXArray {
+        var v = [Float](repeating: -8, count: 32 * 256)
+        for t in 0 ..< 32 {
+            for k in 0 ..< 8 { v[t * 256 + ((t * 8 + k) % unique) * 97 % 256] = 4 - 0.25 * Float(k) }
+        }
+        return MLXArray(v).reshaped(32, 256).asType(.bfloat16)
+    }
+    private static func weightedMean(_ r: [Double]) -> Double {
+        guard r.count == raceWeights.count else { return 9.9 }
+        return exp(zip(r, raceWeights).map { log($0) * $1 }.reduce(0, +))
+    }
+    private typealias WideSel = (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, project: Launch?)
+    private static func racePrefixVsBest(
+        _ all: [Qwen4ExpDecoderLayer], windows n: Int, best: WideSel, prefix: WideSel
+    ) -> [Double]? {
+        let base = spread(all, count: min(24, all.count))
+        var chainLayers = base
+        while chainLayers.count < 24 { chainLayers += base }
+        let x0 = (MLXRandom.normal([1, 32, 2048], key: MLXRandom.key(0x5749_7100)) * 0.5).asType(.bfloat16)
+        var served = [Double]()
+        for u in raceDiversity {
+            let logits = diversityLogits(unique: u)
+            func build(_ sel: WideSel, _ ls: [Qwen4ExpDecoderLayer]) -> MLXArray? {
+                wideLock.withLock { wideSelected[n] = sel }
+                var x = x0
+                for l in ls {
+                    guard let y = wideExperts(l.mlp, x, logits: logits)?.first else { return nil }
+                    x = y
+                }
+                return x
+            }
+            func sample(_ sel: WideSel) -> Double? {
+                guard let warm = build(best, base), (try? checkedEval(warm)) != nil,
+                    let x = build(sel, chainLayers) else { return nil }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                guard (try? checkedEval(x)) != nil else { return nil }
+                return Double(DispatchTime.now().uptimeNanoseconds - t0)
+            }
+            try? checkedEval([x0, logits])
+            guard sample(prefix) != nil, sample(best) != nil else { return nil }
+            var rs = [Double]()
+            for trial in 0 ..< 16 {
+                let pFirst = trial % 2 == 1
+                guard let a = sample(pFirst ? prefix : best), let b = sample(pFirst ? best : prefix) else { return nil }
+                rs.append(pFirst ? a / max(b, 1) : b / max(a, 1))
+            }
+            served.append(rs.sorted()[rs.count / 2])
+        }
+        return served
+    }
+
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
@@ -1018,7 +1087,7 @@ extension Qwen4ExpPairExperts {
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
-            wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
+            wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
                 for l in model.layers { l.wideExperts.reset() }
@@ -1085,16 +1154,49 @@ extension Qwen4ExpPairExperts {
                 }
                 if bestRoute != nil {
                     for l in model.layers { l.wideExperts.reset() }
-                    wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums) }
+                    wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums, nil) }
                     if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
                         for l in model.layers { l.wideExperts.reset() }
-                        wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
+                        bestFront = baseFront; bestRoute = nil; bestSums = nil; bestFrontLbl = "fused"
+                        wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
+                    }
+                }
+                // Bit-check & race 1615011 split stock-prefix + wideIndexedProjection head-to-head vs bestFront.
+                var frontTag = ""
+                if prefixMode != "off", rows == 32,
+                    let pref = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows, prefix: true),
+                    let proj = Qwen4ExpExpertFront.wideIndexedProjection(decode: prefixDecode)
+                {
+                    let bestSel: WideSel = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums, nil)
+                    let prefSel: WideSel = (pref, tail, useSB, tailSB20, nil, nil, proj)
+                    for l in model.layers { l.wideExperts.reset() }
+                    wideLock.withLock { wideSelected[n] = prefSel }
+                    var pOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                    var line = "decode=\(prefixDecode) vs=\(bestFrontLbl) bits=\(pOK ? "same" : "DIFF")"
+                    if pOK && prefixMode == "race" {
+                        if let rs = attempt({ racePrefixVsBest(model.layers, windows: n, best: bestSel, prefix: prefSel) }) {
+                            let g = weightedMean(rs)
+                            line += " race=" + zip(raceDiversity, rs).map { String(format: "%du=%.4f", $0, $1) }.joined(separator: " ")
+                                + String(format: " weighted=%.4f", g)
+                            pOK = g < 0.985
+                        } else { line += " race=failed"; pOK = false }
+                    }
+                    FileHandle.standardError.write(Data("[qwen4-wide-front-prefix] \(line) -> serves \(pOK ? "prefix" : bestFrontLbl)\n".utf8))
+                    for l in model.layers { l.wideExperts.reset() }
+                    if pOK {
+                        wideLock.withLock { wideSelected[n] = prefSel }
+                        frontTag = " prefix_\(prefixDecode)"
+                    } else {
+                        wideLock.withLock { wideSelected[n] = bestSel }
                     }
                 }
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
-            } else { wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() } }
-            report.append("\(rows) \(ok ? "bit-exact" : "off")")
+                report.append("\(rows) bit-exact\(frontTag)")
+            } else {
+                wideLock.withLock { wideSelected[n] = nil }; for l in model.layers { l.wideExperts.reset() }
+                report.append("\(rows) off")
+            }
         }
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
