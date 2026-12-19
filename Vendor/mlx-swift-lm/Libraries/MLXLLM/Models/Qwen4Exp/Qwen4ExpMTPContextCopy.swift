@@ -73,14 +73,14 @@ final class Qwen4ExpMTPContextCopy {
     /// when the head's first draft equals the copy's first token (unknown
     /// head: as before). `DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE=0` disables.
     nonisolated(unsafe) static var shortNeedsAgreement = !off("DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE")
-    /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 3, 0 = off): also copy after a
+    /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 0 = off): also copy after a
     /// match this long and shorter than `shortEnterMatch`, when the head's first
     /// draft equals the copy's first token and its probability is at least
     /// `tinyConfidence` (`DARKBLOOM_QWEN4_MTP_COPY_TINY_CONFIDENCE`, default
     /// 0.5). Such a round never pauses a source (`observe` is not called).
     nonisolated(unsafe) static var tinyEnterMatch: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH"]
-        guard let raw else { return 3 }
+        guard let raw else { return 0 }
         guard let value = Int(raw.trimmingCharacters(in: .whitespaces)), value >= 3 else { return 0 }
         return value
     }()
