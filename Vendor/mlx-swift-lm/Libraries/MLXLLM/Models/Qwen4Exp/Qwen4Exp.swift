@@ -6875,7 +6875,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 21 }
+        else { return 22 }
         guard let count = Int(raw), (1 ... maximumPairLead).contains(count) else { return 0 }
         return count
     }()
