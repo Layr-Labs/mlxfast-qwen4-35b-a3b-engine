@@ -4,6 +4,7 @@ enum Qwen4ExpWideWindows {
     static let widths = [32]
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
+    static let foldWarmEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FOLD_WARM")
     static func edited(_ text: String, _ edits: [(String, String)]) -> String? {
         var o = text
         for (a, b) in edits { guard o.components(separatedBy: a).count == 2 else { return nil }; o = o.replacingOccurrences(of: a, with: b) }
@@ -183,12 +184,21 @@ extension Qwen4ExpGDNDeferred {
                         sums.append(ref)
                     }
                     want.append(concatenated(sums, axis: 0)); got.append(wide.normedSums)
-                    for keep in [1, 3, 4, 5, 8, 11, rows - 4, rows - 1] {
+                    let checkedKeeps = [1, 3, 4, 5, 8, 11, rows - 4, rows - 1]
+                    for keep in checkedKeeps {
                         let w = keep / 4
                         want.append(keep % 4 == 0 ? starts[w] : fold(base: starts[w], tape: chained[w].tape, tapeGB: chained[w].tapeGB, keep: keep % 4, valueHeads: hv))
                         got.append(fold(base: st, tape: wide.step.tape, tapeGB: wide.step.tapeGB, keep: keep, valueHeads: hv))
                     }
                     guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
+                    if i == 0, Qwen4ExpWideWindows.foldWarmEnabled {
+                        let warmed = Set(checkedKeeps)
+                        for keep in 1 ..< rows where !warmed.contains(keep) {
+                            try checkedEval([
+                                fold(base: st, tape: wide.step.tape, tapeGB: wide.step.tapeGB, keep: keep, valueHeads: hv),
+                            ])
+                        }
+                    }
                 }
                 return true
             }) ?? false
