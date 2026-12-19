@@ -63,6 +63,28 @@ package enum CBv2CopiedVerify {
     }
 }
 
+package enum CBv2CopiedWide {
+    package static let defaultWindows = 8
+    package static let windows: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_COPY_WINDOWS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return defaultWindows }
+        guard let value = Int(raw), value == 8 else { return 0 }
+        return value
+    }()
+    package static let maximumWidth = 32
+    package static let depth: Int = windows == 0 ? 0 : min(4 * windows, maximumWidth) - 1
+    // Only 32: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
+    package static let widths: [Int] = depth >= 31 ? [32] : []
+    package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
+        depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
+    }
+}
+
+package protocol CBv2MTPWideVerifyServing {
+    func cbv2ServesWideVerify(width: Int, position: Int) -> Bool
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int

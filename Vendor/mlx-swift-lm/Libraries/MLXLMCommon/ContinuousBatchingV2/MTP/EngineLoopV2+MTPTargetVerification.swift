@@ -52,7 +52,8 @@ extension EngineLoopV2 {
         joined: CBv2ParallelArgMax.Window?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
-        let stagedCopyPrefix = pendingMTPCopyPrefix
+        let wideRound = CBv2CopiedWide.widths.contains(columns.count)
+        let stagedCopyPrefix = wideRound ? nil : pendingMTPCopyPrefix
         pendingMTPCopyPrefix = nil
         var copyPrefixAdoption: CBv2MTPCopyPrefixScope.Adoption?
         defer {
@@ -522,7 +523,9 @@ extension EngineLoopV2 {
                 let runRecurrentForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
-                            mtp.drafter.verifySortMinimumAssignments
+                            CBv2CopiedWide.sortMinimumAssignments(
+                                rows: rows.count, width: tokens.dim(1),
+                                drafter: mtp.drafter.verifySortMinimumAssignments)
                         ) {
                             try self.withQwen4PositionScope(
                                 ids: rows.map(\.rec.id), positionIds: positionIds
@@ -563,7 +566,9 @@ extension EngineLoopV2 {
                 let runForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
-                            mtp.drafter.verifySortMinimumAssignments
+                            CBv2CopiedWide.sortMinimumAssignments(
+                                rows: rows.count, width: tokens.dim(1),
+                                drafter: mtp.drafter.verifySortMinimumAssignments)
                         ) {
                             try self.checkedModelForward(phase: .mtpVerification) {
                                 mtp.model.forwardWithHidden(tokens: tokens, caches: caches)

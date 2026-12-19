@@ -142,6 +142,7 @@ enum PagedDirectVectorSDPA {
         let verifyPlan: Bool
         let fast: Bool
         let rotaryDim: Int
+        var variant: Int = 0
     }
 
     private static let launchCacheLimit = 64
@@ -407,6 +408,54 @@ enum PagedDirectVectorSDPA {
         group.writeFence = outputs[1]
         record(width: 8)
         return (outputs[0], outputs[2], outputs[3], outputs[4])
+    }
+
+    static func writeAndAttendGatedWide(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray,
+        group: PagedKVGroup, segment: PagedKVSegment, plan: PagedSelectedGather.Plan,
+        pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float
+    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+        let width = queries.ndim == 4 ? queries.dim(2) : 0
+        guard wideActive(queries.dtype, width: width),
+            Device.defaultDevice().deviceType == .gpu,
+            group.key.quantization == nil, !group.key.isAsymmetric,
+            group.pageSize == pageSize,
+            group.key.headDim == headDim, group.key.valueHeadDim == headDim,
+            keys.ndim == 4, values.ndim == 4, gate.ndim == 4,
+            queries.shape == [1, 16, width, headDim],
+            keys.shape == [1, 2, width, headDim], values.shape == [1, 2, width, headDim],
+            gate.shape == [1, width, 16, headDim],
+            keys.dtype == queries.dtype, values.dtype == queries.dtype,
+            gate.dtype == queries.dtype, group.dtype == queries.dtype,
+            offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
+            writeSlots.count == width, frontier >= 0, frontier + width <= maximumKeys,
+            plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size,
+            let launch = wideLaunch(dtype: queries.dtype, width: width)
+        else { return nil }
+        let bound0 = Int32(segment.pages.lowerBound)
+        let segPageCount = Int32(segment.pages.count)
+        guard segPageCount <= fastMaximumPages else { return nil }
+        for t in 0 ..< width {
+            let physical = writeSlots[t]
+            let physPage = physical / Int32(pageSize)
+            let localPage = physPage - bound0
+            let slot = physical % Int32(pageSize)
+            let pos = frontier + t
+            guard localPage > 0, localPage < segPageCount, slot >= 0, slot < Int32(pageSize),
+                pages[pos / pageSize] == physPage, pos % pageSize == Int(slot)
+            else { return nil }
+        }
+        let meta = windowMeta(frontier: frontier, width: width, bound: bound0)
+        let vbase = cachedVBase(segment.valueOffset)
+        guard let outputs = try? withError({
+            launch([
+                queries, keys, values, gate, segment.storage,
+                plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
+            ])
+        }), outputs.count == 5 else { return nil }
+        group.writeFence = outputs[1]
+        record(width: width)
+        return (outputs[0], outputs[3])
     }
 
     private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
@@ -929,6 +978,76 @@ enum PagedDirectVectorSDPA {
         source: pair8PipeKernelSource,
         header: fastHeader)
 
+    static let wideWidths: [Int] = [32]
+    static let wideEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private struct WideKey: Hashable { let dtype: DType; let width: Int }
+    nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
+    static func wideActive(_ dtype: DType, width: Int) -> Bool {
+        isEnabled && wideEnabled && wideKernels[width] != nil
+            && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
+    }
+
+    static func wideSource(width: Int) -> String? {
+        guard wideWidths.contains(width) else { return nil }
+        var source = pair8PipeKernelSource
+        let half = width / 2
+        let edits: [(String, String, Int)] = [
+            (
+                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;",
+                "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / \(width), wt = row_t % \(width);",
+                1
+            ),
+            ("KVH * 8 * 32", "KVH * \(width) * 32", 1),
+            ("next_offsets_a[0] = off0 + 4;", "next_offsets_a[0] = off0 + \(half);", 1),
+            ("next_offsets_b[0] = off0 + 8;", "next_offsets_b[0] = off0 + \(width);", 1),
+            (
+                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + 5;",
+                "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + \(half + 1);",
+                1
+            ),
+            ("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 3),
+        ]
+        for (from, to, count) in edits {
+            guard source.components(separatedBy: from).count == count + 1 else { return nil }
+            source = source.replacingOccurrences(of: from, with: to)
+        }
+        return source
+    }
+
+    private static let wideInputNames = [
+        "q", "k", "v", "gate", "segment", "table", "offsets", "meta", "vbase", "previous", "scale",
+    ]
+    private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
+        var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+        for width in wideWidths {
+            guard let source = wideSource(width: width) else { continue }
+            kernels[width] = pageKernel(
+                name: "cbv2_paged_verify_sdpa_wide\(width)", inputNames: wideInputNames,
+                outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+                source: source, header: fastHeader)
+        }
+        return kernels
+    }()
+
+    private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard let kernel = wideKernels[width] else { return nil }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+                rotaryDim: 0, variant: 2)
+        ) {
+            kernel.prepare(
+                template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
+                grid: (1024 * 8, width / 2, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+        }
+    }
+
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
         threadgroup float outputs[RB][BN * BDP];
@@ -1126,33 +1245,31 @@ enum PagedDirectVectorSDPA {
         const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
         const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
         const float q_scale = scale[0];
-        float qv[NQ][8], o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        static_assert(NQ * D == BN * BD, "q_tg");
+        threadgroup float* q_tg = &outputs[0][0];
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
         {
           const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
           const bool q_vec = (q_s3 == 1);
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {
-            const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
-            const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
-            if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+            if (simd_gid == 0u) {
+              const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);
+              const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
               float tmp[8];
-              paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
+              if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul)
+                paged_direct_unpack8<T>(*((const device uint4*)(q + qb)), tmp);
+              else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+                tmp[j] = static_cast<float>(q[qb + int64_t(j) * q_s3]);
               _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * tmp[j];
-                o[qi][j] = 0.0f;
-              }
-            } else {
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                qv[qi][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
-                o[qi][j] = 0.0f;
-              }
+              for (int j = 0; j < 8; ++j) q_tg[qi * D + j * 32 + int(simd_lid)] = q_scale * tmp[j];
             }
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
             max_score[qi] = -metal::numeric_limits<float>::max();
             sum_exp_score[qi] = 0.0f;
           }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
         const device T* vbase_p = kbase + v_offset;
         float buf[8];
@@ -1181,7 +1298,7 @@ enum PagedDirectVectorSDPA {
           for (int qi = 0; qi < NQ; ++qi) {
             float s = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+            for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
             sc[qi] = simd_sum(s);
           }
           paged_direct_unpack8<T>(vp_cur, buf);
@@ -1206,7 +1323,7 @@ enum PagedDirectVectorSDPA {
             if (qi >= HPT || i < limit_a) {
               float s = 0.0f;
               _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) s += qv[qi][j] * buf[j];
+              for (int j = 0; j < 8; ++j) s += q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j];
               sc[qi] = simd_sum(s);
             } else { sc[qi] = 0.0f; }
           }
@@ -1227,6 +1344,7 @@ enum PagedDirectVectorSDPA {
             g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
           }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_lid == 0u) {
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {
@@ -2253,7 +2371,135 @@ enum PagedDirectVectorSDPA {
             if !same { failed += 1 }
         }
         if pair8Enabled { _ = preCheckPair8(dtypes: dtypes) }
+        for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
+            preCheckWide(dtype: dtype)
+        }
         return (checked, failed)
+    }
+
+    private static func checkWide(
+        dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float
+    ) -> Bool {
+        let kvH = 2, qH = 16
+        let rowPages = (frontier + width + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3
+        let bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func makeSeg() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segRef = makeSeg(), segCand = makeSeg()
+        let q = (MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(seed + 2)) * magnitude).asType(dtype)
+        let k = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 3)).asType(dtype)
+        let v = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(seed + 4)).asType(dtype)
+        let gate = (MLXRandom.normal([1, width, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let prev = MLXArray([Int32(3)])
+        let scale = MLXArray([Float(1.0 / 16.0)])
+        return (try? withError { error -> Bool in
+            try checkedEval(segRef, segCand, table, q, k, v, gate)
+            guard let wide = wideLaunch(dtype: dtype, width: width) else { return false }
+            let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
+            var refOuts: [MLXArray] = []
+            var fence = prev, offsets = MLXArray([Int32(frontier)])
+            for w in 0 ..< width / 4 {
+                let rows = (4 * w) ..< (4 * w + 4), start = frontier + 4 * w
+                let meta = MLXArray([Int32(start + 4), Int32(start), Int32(4), Int32(bound0)])
+                let ref = refLaunch([
+                    q[0..., 0..., rows, 0...], k[0..., 0..., rows, 0...],
+                    v[0..., 0..., rows, 0...], gate[0..., rows, 0..., 0...],
+                    segRef, table, offsets, meta, vbase, fence, scale,
+                ])
+                guard ref.count == 3 else { return false }
+                refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
+            }
+            let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
+            let cand = wide([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+            guard cand.count == 5 else { return false }
+            let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
+            try error.check()
+            try checkedEval([refOut, refFloat, offsets] + cand)
+            let vals = refFloat.asArray(Float.self), sums = cand[4].asArray(Float.self)
+            guard vals.count == sums.count * 8 else { return false }
+            for idx in 0 ..< sums.count {
+                var tot: Float = 0
+                for j in 0 ..< 8 { tot += vals[idx * 8 + j] }
+                if tot.bitPattern != sums[idx].bitPattern { return false }
+            }
+            func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+            return bits(refOut) == bits(cand[0])
+                && offsets.asArray(Int32.self) == cand[3].asArray(Int32.self)
+                && bits(segRef) == bits(segCand)
+        }) ?? false
+    }
+
+    private static func preCheckWide(dtype: DType) {
+        guard wideEnabled else { return }
+        for width in wideWidths {
+            guard wideKernels[width] != nil else {
+                FileHandle.standardError.write(Data("[qwen4-sdpa-wide] W=\(width): anchors missing\n".utf8))
+                continue
+            }
+            let frontiers = [1, 13, 31, 33, 509, 512, 600, 640, maximumKeys - width]
+            var same = true
+            for (i, f) in frontiers.enumerated() where same {
+                for (m, mag) in [Float(0.05), 1, 6].enumerated() where same {
+                    same = checkWide(dtype: dtype, width: width, frontier: f,
+                                     seed: 701 + UInt64(64 * width + 8 * i + m), magnitude: mag)
+                }
+            }
+            cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = same }
+            FileHandle.standardError.write(Data(
+                "[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH, off")\n".utf8))
+        }
+    }
+
+    static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
+        guard let wide = wideLaunch(dtype: .bfloat16, width: width) else { return nil }
+        let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
+        let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
+        let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
+        let qs = (0 ..< segs).map { MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(UInt64(0x5344_0000 + $0))).asType(.bfloat16) }
+        let ks = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_1000 + $0))).asType(.bfloat16) }
+        let vs = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5344_2000 + $0))).asType(.bfloat16) }
+        let gs = (0 ..< segs).map { MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(UInt64(0x5344_3000 + $0))).asType(.bfloat16) }
+        let ss = (0 ..< segs).map { MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(0x5344_4000 + $0))).asType(.bfloat16) }
+        let vb = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0]), prev = MLXArray([Int32(3)]), sc = MLXArray([Float(1.0 / 16.0)])
+        let wM = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(b0)]), wO = MLXArray([Int32(frontier)])
+        let pM = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0 + 8), Int32(frontier + 8 * $0), Int32(8), Int32(b0)]) }
+        let pO = (0 ..< width / 8).map { MLXArray([Int32(frontier + 8 * $0)]) }
+        let pS = (0 ..< segs).map { i in (0 ..< width / 8).map { c -> [MLXArray] in
+            let r = (8 * c) ..< (8 * c + 8)
+            return [contiguous(qs[i][0..., 0..., r, 0...]), contiguous(ks[i][0..., 0..., r, 0...]),
+                    contiguous(vs[i][0..., 0..., r, 0...]), contiguous(gs[i][0..., r, 0..., 0...])]
+        }}
+        eval(qs + ks + vs + gs + ss + pS.flatMap { $0.flatMap { $0 } } + [tab, vb, prev, sc, wM, wO] + pM + pO)
+        func run(_ isW: Bool) -> Double {
+            var outs = [MLXArray]()
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for i in 0 ..< segs {
+                if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
+                else {
+                    var f = prev
+                    for c in 0 ..< width / 8 {
+                        let o = p8(pS[i][c] + [ss[i], tab, pO[c], pM[c], vb, f, sc])
+                        if o.count > 1 { f = o[1] }; outs.append(o[0])
+                    }
+                }
+            }
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        }
+        _ = run(true); _ = run(false)
+        var wt = 0.0, pt = 0.0
+        for it in 0 ..< 2 { if it % 2 == 0 { wt += run(true); pt += run(false) } else { pt += run(false); wt += run(true) } }
+        return (wt * 0.5, pt * 0.5)
     }
 
     private static let lock = NSLock()
@@ -2292,6 +2538,10 @@ public enum Qwen4PagedVerifySDPA {
 
     public static func preCheckPair8(dtypes: [DType]) -> (checked: Int, failed: Int) {
         PagedDirectVectorSDPA.preCheckPair8(dtypes: dtypes)
+    }
+
+    public static func benchWidePair8(width: Int = 32) -> (Double, Double)? {
+        PagedDirectVectorSDPA.benchWidePair8(width: width)
     }
 
     /// The fused q/k launch's self-check; nil when it does not apply.

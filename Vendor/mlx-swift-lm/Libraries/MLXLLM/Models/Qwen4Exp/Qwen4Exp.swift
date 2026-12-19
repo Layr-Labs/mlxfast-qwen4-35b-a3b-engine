@@ -644,6 +644,11 @@ final class Qwen4ExpGatedResidual: Module {
     }
 
     func mix(_ hyperInput: MLXArray) -> MLXArray {
+        if wideChunks(hyperInput) {
+            if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyperInput, pending: nil) { return f.1 }
+            return concatenated(
+                overChunks(hyperInput.dim(1)) { mix(hyperInput[0..., $0, 0...]) }, axis: 1)
+        }
         if !useCombine, Qwen4ExpHyperConnectionCompile.eligible(hyperInput),
             let fast = Qwen4ExpFinalHCFused.apply(self, hyperInput)
         {
@@ -678,7 +683,37 @@ final class Qwen4ExpGatedResidual: Module {
     }
     #endif
 
+    private func wideRows(_ hyper: MLXArray) -> Bool {
+        !Qwen4ExpWideWindow.hcChunks
+            && Qwen4ExpWideWindow.rows > 16 && hyper.ndim == 3 && hyper.dim(0) == 1
+            && hyper.dim(1) == Qwen4ExpWideWindow.rows && hyper.dim(1) % 4 == 0
+    }
+    private func wideChunks(_ hyper: MLXArray) -> Bool {
+        Qwen4ExpWideWindow.hcChunks
+            && Qwen4ExpWideWindow.rows >= 16 && hyper.ndim == 3 && hyper.dim(0) == 1
+            && hyper.dim(1) == Qwen4ExpWideWindow.rows && hyper.dim(1) % 4 == 0
+            && hyper.dtype == .bfloat16
+    }
+    private func overChunks<R>(_ n: Int, _ body: (Range<Int>) -> R) -> [R] {
+        stride(from: 0, to: n, by: 4).map { start in
+            Qwen4ExpWideWindow.$rows.withValue(0) {
+                Qwen4ExpHCWindow.$current.withValue(Qwen4ExpWideWindow.hc4) { body(start ..< start + 4) }
+            }
+        }
+    }
+
     private func project(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
+        if wideChunks(hyperInput) {
+            if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyperInput, pending: nil) { return (f.1, f.2) }
+            let parts = overChunks(hyperInput.dim(1)) { project(hyperInput[0..., $0, 0...]) }
+            return (concatenated(parts.map(\.mixed), axis: 1),
+                    concatenated(parts.map(\.injection), axis: 1))
+        }
+        if wideRows(hyperInput) {
+            let n = hyperInput.dim(1)
+            let out = projectRows(hyperInput.reshaped(n / 4, 4, -1))
+            return (out.mixed.reshaped(1, n, -1), out.injection.reshaped(1, n, -1))
+        }
         if foldsRows(hyperInput) {
             return projectRows(hyperInput)
         }
@@ -736,6 +771,16 @@ final class Qwen4ExpGatedResidual: Module {
         let leading = Array(hyper.shape.dropLast())
         guard branch.shape == leading + [hiddenSize], injection.shape == leading + [hcCount]
         else { return false }
+        if wideChunks(hyper) {
+            return overChunks(4) { _ in
+                canInjectThenProject(
+                    branch: branch[0..., 0 ..< 4, 0...], hyper: hyper[0..., 0 ..< 4, 0...],
+                    injection: injection[0..., 0 ..< 4, 0...])
+            }[0]
+        }
+        if wideRows(hyper) {
+            return foldedPlan(hyper.reshaped(hyper.dim(1) / 4, 4, -1)) != nil
+        }
         if foldsRows(hyper) {
             // Only the fused mixer's per-token kernels reproduce each row's
             // one-row injected call; otherwise the caller injects, then
@@ -751,7 +796,34 @@ final class Qwen4ExpGatedResidual: Module {
         onFusedUpmix: (QuantizedLinear) -> Void = { _ in }
     ) -> (MLXArray, MLXArray, MLXArray)
     {
+        if wideChunks(hyper) {
+            if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyper, pending: (branch, injection)) { return f }
+            let parts = overChunks(hyper.dim(1)) { r in
+                injectThenProject(
+                    branch: branch[0..., r, 0...], hyper: hyper[0..., r, 0...],
+                    injection: injection[0..., r, 0...], onFusedUpmix: onFusedUpmix)
+            }
+            return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
+                    concatenated(parts.map(\.2), axis: 1))
+        }
+        if wideRows(hyper) {
+            let n = hyper.dim(1)
+            let out = injectThenProjectRows(
+                branch: branch.reshaped(n / 4, 4, -1), hyper: hyper.reshaped(n / 4, 4, -1),
+                injection: injection.reshaped(n / 4, 4, -1))
+            return (out.0.reshaped(1, n, -1), out.1.reshaped(1, n, -1), out.2.reshaped(1, n, -1))
+        }
         if foldsRows(hyper) {
+            return injectThenProjectRows(branch: branch, hyper: hyper, injection: injection)
+        }
+        return injectThenProjectWindow(
+            branch: branch, hyper: hyper, injection: injection, onFusedUpmix: onFusedUpmix)
+    }
+
+    private func injectThenProjectRows(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+        -> (MLXArray, MLXArray, MLXArray)
+    {
+        do {
             let (rows, columns) = (hyper.dim(0), hyper.dim(1))
             let tokens = rows * columns
             if let plan = foldedPlan(hyper), let blockInjectWeight,
@@ -773,6 +845,12 @@ final class Qwen4ExpGatedResidual: Module {
             let projected = projectRows(hidden)
             return (hidden, projected.mixed, projected.injection)
         }
+    }
+
+    private func injectThenProjectWindow(
+        branch: MLXArray, hyper: MLXArray, injection: MLXArray,
+        onFusedUpmix: (QuantizedLinear) -> Void
+    ) -> (MLXArray, MLXArray, MLXArray) {
         if let plan = fusedPlan(hyper), let blockInjectWeight,
             let out = Qwen4ExpHCFused.apply(
                 plan, hyper: hyper, pending: (branch, injection), norm: hcNorm,
@@ -878,7 +956,8 @@ final class Qwen4ExpGatedResidual: Module {
     /// The prefill mixer (`Qwen4ExpHCFused.prefillPlan`) for chunks wider
     /// than the compiled trace.
     func prefillPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.PrefillPlan? {
-        Qwen4ExpHCFused.prefillPlan(
+        if wideRows(hyper) || wideChunks(hyper) { return nil }
+        return Qwen4ExpHCFused.prefillPlan(
             hyper: hyper, norm: hcNorm, hcCount: hcCount, hiddenSize: hiddenSize)
     }
 
@@ -2788,6 +2867,8 @@ final class Qwen4ExpDecoderLayer: Module {
     let tiesPrefillStates: Bool
     /// The sparse block over two verify windows (`Qwen4ExpPairExperts`).
     let pairedExperts = Qwen4ExpPairedBlock()
+    let wideExperts = Qwen4ExpWideBlock()
+    let promptPanels = Qwen4ExpPrefillMoEAhead.Panels()
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen35GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -3402,6 +3483,18 @@ final class Qwen4ExpDecoderLayer: Module {
                 expertsInput.rows = mlpInput
                 return mlpInput
             }
+            if Qwen4ExpWideWindow.rows > 8, P.dumpDirectory == nil, Qwen4ExpStageRepeat.spec == nil,
+                let wide = Qwen4ExpWideWindow.experts(self, mlpInput)
+            {
+                return wide
+            }
+            if Qwen4ExpWideWindow.rows > 16, mlpInput.ndim == 3, mlpInput.dim(1) > 16 {
+                let n = mlpInput.dim(1)
+                return concatenated(
+                    stride(from: 0, to: n, by: 16).map {
+                        routedMLP(mlpInput[0..., $0 ..< min($0 + 16, n), 0...])
+                    }, axis: 1)
+            }
             return routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpInput) { self.routedMLP($0) })
         }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
@@ -3423,7 +3516,7 @@ final class Qwen4ExpDecoderLayer: Module {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
             if let fast = Qwen4ExpSparseMoePrefill.apply(
-                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow)
+                mlp, x, tailRows: tailRows, replicateLastRow: replicateLastRow, panels: promptPanels)
             {
                 return fast
             }
@@ -5612,6 +5705,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             attention.projectionRows = .prepare(attention, assistant: false)
         }
         prepareGDNDeferredSelfCheck()
+        Qwen4ExpWideWindow.prepareDense()
         // Launch order of the dense prompt projections: before the split
         // check, which then covers it as well. Nothing runs with it off.
         preparePrefillDenseBanks()
@@ -5630,6 +5724,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckQuadUpmix(model.layers.prefix(3).map(\.attnHyperConnection))
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+        Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
+        Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -5680,6 +5776,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe") {
             // Last: it compares with the four-row launches selected above.
             Qwen4ExpPairExperts.prepare(model)
+            Qwen4ExpWideWindow.coldRace(
+                model, planeHead: planeHead, lmHead: lmHead,
+                validLimit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                hcWindow: hcWindow, verifyTile8: verifyTile8)
             // After every selection: the first decode's own pipelines.
             Qwen4ExpFirstUse.prepare(model.layers)
         }
@@ -6295,11 +6395,27 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         _ tokens: MLXArray, caches: [KVCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
     ) -> (logits: MLXArray, lastHidden: MLXArray) {
-        hcWindow.withWindow(tokens) {
-            verifyTile8.withWindow(tokens) {
-                hiddenCapture(
-                    tokens, caches: caches, recurrentState: recurrentState,
-                    positionIds: positionIds, captureRecurrentWindow: true)
+        let wide = Qwen4ExpWideWindow.width(of: tokens)
+        if wide == 0 {
+            return hcWindow.withWindow(tokens) {
+                verifyTile8.withWindow(tokens) {
+                    hiddenCapture(
+                        tokens, caches: caches, recurrentState: recurrentState,
+                        positionIds: positionIds, captureRecurrentWindow: true)
+                }
+            }
+        }
+        return Qwen4ExpWideWindow.$tile4.withValue(verifyTile8.window(rows: 4)) {
+            Qwen4ExpWideWindow.$hc4.withValue(hcWindow.window(rows: 4)) {
+                Qwen4ExpWideWindow.$rows.withValue(wide) {
+                    hcWindow.withWindow(tokens) {
+                        verifyTile8.withWindow(tokens) {
+                            hiddenCapture(
+                                tokens, caches: caches, recurrentState: recurrentState,
+                                positionIds: positionIds, captureRecurrentWindow: true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -6454,6 +6570,34 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                 ? concatenated(
                     [tokens[0, 1...].asType(.int32), MLXArray([Int32(-1)])], axis: 0)
                 : nil
+            if Qwen4ExpWideWindow.rows > 8, mixed.ndim == 3,
+                mixed.dim(1) == Qwen4ExpWideWindow.rows
+            {
+                if planeHead.supportsWide(width: mixed.dim(1), limit: validLimit),
+                    planeHead.admitPair8(limit: validLimit),
+                    let picked = planeHead.pickWide(
+                        lmHead, mixed: mixed, limit: validLimit, seedTokens: draftSeeds)
+                {
+                    deferredMask.picked = picked
+                    return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+                }
+                if !planeHead.hasPair8 {
+                    var toks = [MLXArray](), flags = [MLXArray]()
+                    var okAll = true
+                    for c in stride(from: 0, to: mixed.dim(1), by: 4) {
+                        if let p = planeHead.pick(
+                            lmHead, x: mixed[0..., c ..< (c + 4), 0...], limit: validLimit,
+                            seedTokens: draftSeeds?[c ..< (c + 4)])
+                        {
+                            toks.append(p.tokens); flags.append(p.nonFinite)
+                        } else { okAll = false; break }
+                    }
+                    if okAll, !toks.isEmpty {
+                        deferredMask.picked = (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
+                        return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+                    }
+                }
+            }
             if let picked = planeHead.pick(
                 lmHead, x: mixed, limit: validLimit, seedTokens: draftSeeds)
             {
@@ -7784,7 +7928,7 @@ extension Qwen4ExpTextModel {
                         }
                         let x = MLXArray(values).reshaped(1, tokens, 2048).asType(.bfloat16)
                         let result = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
-                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                            Qwen4ExpSparseMoePrefill.apply(block, x, panels: model.layers.first?.promptPanels)
                         }
                         guard let y = result else { continue }
                         try checkedEval(y)
@@ -7795,7 +7939,7 @@ extension Qwen4ExpTextModel {
         }
         var ok = run(fast: false)
         // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block), !run(fast: true) {
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block, layers: model.layers), !run(fast: true) {
             Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
             ok = run(fast: false)
         }
