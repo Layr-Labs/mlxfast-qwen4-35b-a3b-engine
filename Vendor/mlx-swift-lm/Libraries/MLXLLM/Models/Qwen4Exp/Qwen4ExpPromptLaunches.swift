@@ -128,6 +128,19 @@ enum Qwen4ExpPrefillShared {
     nonisolated(unsafe) static var besideExperts = on("DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS")
     private static let check = Qwen4ExpPromptLaunchCheck()
 
+    private enum DB16Mode { case off, race, force64, force128, force256 }
+    private static let db16Mode: DB16Mode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SGU_DB16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force256" || raw == "forcebm256" { return .force256 }
+        if raw == "force64" || raw == "forcebm64" { return .force64 }
+        if raw == "force" || raw == "force128" || raw == "forcebm128" { return .force128 }
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return .off }
+        return .race
+    }()
+    private static let db16Lock = NSLock()
+    nonisolated(unsafe) private static var db16TileRows = 0
+
     private static func bank(_ linear: Linear, inputs: Int) -> CBv2Qwen4SharedGateUp.Bank? {
         guard let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
@@ -140,11 +153,15 @@ enum Qwen4ExpPrefillShared {
         return (q.weight, q.scales, biases)
     }
 
-    private static func fused(_ mlp: Qwen3NextMLP, _ x: MLXArray) -> MLXArray? {
+    private static func fused(
+        _ mlp: Qwen3NextMLP, _ x: MLXArray, tileRowsOverride: Int? = nil,
+        banksOverride: (gate: CBv2Qwen4SharedGateUp.Bank, up: CBv2Qwen4SharedGateUp.Bank)? = nil
+    ) -> MLXArray? {
         guard x.ndim == 3, x.dim(0) == 1, x.dtype == .bfloat16 else { return nil }
         let (rows, inputs) = (x.dim(1), x.dim(2))
         guard (257 ... 512).contains(rows), inputs == 2048, Qwen4ExpHCPrefillNax.available,
-            let gate = bank(mlp.gateProj, inputs: inputs), let up = bank(mlp.upProj, inputs: inputs),
+            let gate = banksOverride?.gate ?? bank(mlp.gateProj, inputs: inputs),
+            let up = banksOverride?.up ?? bank(mlp.upProj, inputs: inputs),
             gate.weight.shape == up.weight.shape
         else { return nil }
         let outputs = gate.weight.dim(0)
@@ -152,11 +169,19 @@ enum Qwen4ExpPrefillShared {
             Qwen4ExpAffineQMM.matchesGeometry(
                 tokens: rows, inputDim: inputs, outputDim: outputs, bits: 8, groupSize: 128)
         { return nil }
+        let parts = CBv2Qwen4SharedGateUp.partitions(
+            rows: rows, outputs: outputs, inputs: inputs, groupSize: 128)
+        let dbTile = tileRowsOverride ?? db16Lock.withLock { db16TileRows }
+        if dbTile == 64 || dbTile == 128 || dbTile == 256,
+            let out = CBv2Qwen4SharedGateUp.launchDB16(
+                x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
+                partitions: parts, tileRows: dbTile)
+        {
+            return out.reshaped([1, rows, outputs])
+        }
         return CBv2Qwen4SharedGateUp.launch(
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
-            partitions: CBv2Qwen4SharedGateUp.partitions(
-                rows: rows, outputs: outputs, inputs: inputs, groupSize: 128),
-            tileRows: 32
+            partitions: parts, tileRows: 32
         )?.reshaped([1, rows, outputs])
     }
 
@@ -197,7 +222,7 @@ enum Qwen4ExpPrefillShared {
                 let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(301 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
                 try fault.check()
-                guard let got = fused(mlp, x) else { return false }
+                guard let got = fused(mlp, x, tileRowsOverride: 32) else { return false }
                 try fault.check()
                 let want = graph(mlp, x)
                 try fault.check()
@@ -206,5 +231,64 @@ enum Qwen4ExpPrefillShared {
             }
             return true
         }
+        guard check.enabled, db16Mode != .off, Qwen4ExpHCPrefillNax.available,
+            let gB = bank(mlp.gateProj, inputs: 2048), let uB = bank(mlp.upProj, inputs: 2048)
+        else { return }
+        defer { Memory.clearCache() }
+        var note = "mismatch"
+        let picked: Int = (try? withError { fault -> Int in
+            var ok: [Int: Bool] = [64: true, 128: true, 256: true]
+            for (seed, rows) in [257, 320, 384, 448, 512].enumerated() {
+                let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(341 + seed)))
+                    * Float(seed + 1)).asType(.bfloat16)
+                let want = graph(mlp, x)
+                try fault.check(); try checkedEval(want)
+                for bm in [64, 128, 256] where ok[bm] == true {
+                    guard let got = fused(mlp, x, tileRowsOverride: bm) else { ok[bm] = false; continue }
+                    try fault.check(); try checkedEval(got)
+                    if !Qwen4ExpPrefillMoE.sameBits(got, want) { ok[bm] = false }
+                }
+            }
+            switch db16Mode {
+            case .force64: note = ok[64] == true ? "forced bm64" : "mismatch"; return ok[64] == true ? 64 : 0
+            case .force128: note = ok[128] == true ? "forced bm128" : "mismatch"; return ok[128] == true ? 128 : 0
+            case .force256: note = ok[256] == true ? "forced bm256" : "mismatch"; return ok[256] == true ? 256 : 0
+            case .off: return 0
+            case .race: break
+            }
+            guard ok[64] == true || ok[128] == true || ok[256] == true else { return 0 }
+            let n = 24, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(zU, zB)
+            var cX: [MLXArray] = []
+            var cBanks: [(gate: CBv2Qwen4SharedGateUp.Bank, up: CBv2Qwen4SharedGateUp.Bank)] = []
+            for idx in 0 ..< n {
+                let xC = (MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(360 + idx)))
+                    * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
+                try checkedEval(xC); cX.append(xC)
+                let gC = try Qwen4ExpHCPrefillNax.cloneBank(gB.weight, gB.scales, gB.biases, zeroU: zU, zeroB: zB)
+                let uC = try Qwen4ExpHCPrefillNax.cloneBank(uB.weight, uB.scales, uB.biases, zeroU: zU, zeroB: zB)
+                cBanks.append((gate: gC, up: uC))
+            }
+            var best = 0, parts: [String] = []
+            for bm in [64, 128, 256] where ok[bm] == true {
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    let tr = alt ? bm : (best == 0 ? 32 : best)
+                    var outs: [MLXArray] = []
+                    for idx in 0 ..< n {
+                        if let o = fused(mlp, cX[idx], tileRowsOverride: tr, banksOverride: cBanks[idx]) {
+                            outs.append(o)
+                        }
+                    }
+                    return outs
+                }
+                parts.append(String(format: "bm%d=%.4f", bm, r.ratio))
+                if r.won { best = bm }
+            }
+            try fault.check()
+            note = "selected \(best == 0 ? "tm2" : "bm\(best)") (cold24: \(parts.joined(separator: ", ")))"
+            return best
+        }) ?? 0
+        db16Lock.withLock { db16TileRows = picked }
+        FileHandle.standardError.write(Data("[qwen4-shared-gate-up-db16] load-time cold-check: \(note)\n".utf8))
     }
 }

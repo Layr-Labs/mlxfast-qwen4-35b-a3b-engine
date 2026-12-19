@@ -434,6 +434,13 @@ enum Qwen4ExpPrefillMoE {
     /// 8 ids a token, fewer than 65,536 rows, ushort run bases).
     /// `reference` builds the stock `(ids, inverse, rowMap)` for the first-use
     /// check (argSort and the sort tail).
+    private static let sortCoalMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_SORT_COAL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        return ["0", "false", "off", "no"].contains(r) ? "off" : (r == "force" ? "force" : "race")
+    }()
+    nonisolated(unsafe) private static var sortCoalSelected: [Int: Bool] = [:]
+
     static func sort(
         flat: MLXArray, tileRows: Int,
         reference: () -> (ids: MLXArray, inverse: MLXArray, rowMap: MLXArray)
@@ -445,16 +452,22 @@ enum Qwen4ExpPrefillMoE {
         let kind = "sort bm\(tileRows)"
         if verdict(kind) == false { return nil }
         let bound = maxTiles(rows: n, tileRows: tileRows, experts: 256)
-        let out = sortKernel(
-            [flat, MLXArray([Int32(n), Int32(bound)])],
-            template: [("BM", tileRows)],
-            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-            outputShapes: [[n], [n], [n], [bound * 4], [1]],
-            outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
-        let got = Sorted(
-            ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
-            tileRows: tileRows, maxTiles: bound)
-        if verdict(kind) == true { return got }
+        func runSort(_ coal: Bool) -> Sorted {
+            let kObj = coal ? sortCoalKernel : sortKernel
+            let out = kObj(
+                [flat, MLXArray([Int32(n), Int32(bound)])],
+                template: [("BM", tileRows)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+            return Sorted(
+                ids: out[0], inverse: out[1], rowMap: out[2], tiles: out[3], tileCount: out[4],
+                tileRows: tileRows, maxTiles: bound)
+        }
+        if verdict(kind) == true {
+            return runSort(lock.withLock { sortCoalSelected[tileRows] ?? false })
+        }
+        let got = runSort(false)
 
         let want = reference()
         let scan = scanKernel(
@@ -473,7 +486,34 @@ enum Qwen4ExpPrefillMoE {
         if ok {
             ok = sameBits(got.tiles[0 ..< (count * 4)], scan[0][0 ..< (count * 4)])
         }
-        record(kind, ok, "rows=\(n) tiles=\(count)")
+        var coalNote = "off"
+        if ok, sortCoalMode != "off" {
+            let gc = runSort(true)
+            eval(gc.ids, gc.inverse, gc.rowMap, gc.tiles, gc.tileCount)
+            var cok = sameBits(gc.ids, got.ids) && sameBits(gc.inverse, got.inverse)
+                && sameBits(gc.rowMap, got.rowMap) && gc.tileCount.item(Int.self) == count
+            if cok { cok = sameBits(gc.tiles[0 ..< (count * 4)], got.tiles[0 ..< (count * 4)]) }
+            var won = false
+            if cok {
+                if sortCoalMode == "force" { won = true; coalNote = "forced" }
+                else if let r = { () -> (won: Bool, ratio: Double)? in
+                    let p = MLXArray([Int32(n), Int32(bound)])
+                    eval(p)
+                    return try? Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985, run: { alt in
+                        let kObj = alt ? sortCoalKernel : sortKernel
+                        return (0 ..< 40).flatMap { _ in
+                            kObj([flat, p], template: [("BM", tileRows)], grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                                 outputShapes: [[n], [n], [n], [bound * 4], [1]],
+                                 outputDTypes: [.uint32, .uint32, .uint32, .uint32, .uint32])
+                        }
+                    })
+                }() {
+                    won = r.won; coalNote = String(format: "%@ ratio=%.4f", r.won ? "selected" : "kept base", r.ratio)
+                }
+            } else { coalNote = "mismatch" }
+            lock.withLock { sortCoalSelected[tileRows] = won }
+        }
+        record(kind, ok, "rows=\(n) tiles=\(count) coal=\(coalNote)")
         return ok ? got : nil
     }
 
@@ -572,6 +612,66 @@ enum Qwen4ExpPrefillMoE {
                 }
               }
               simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static let sortCoalKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_counting_sort_coal",
+        inputNames: ["flat", "params"],
+        outputNames: ["ids", "inv", "rm", "tiles", "tile_count"],
+        source: """
+            constexpr int E = 256, TOPK = 8, CHUNKS = 32;
+            threadgroup ushort base[CHUNKS * E];
+            threadgroup uint sg_rows[CHUNKS], sg_tiles[CHUNKS];
+            const uint lid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            const int n = params[0]; const uint max_tiles = uint(params[1]);
+            const int tokens = n / TOPK, per = (tokens + CHUNKS - 1) / CHUNKS;
+            const int t0 = min(tokens, int(sg) * per), t1 = min(tokens, t0 + per);
+            for (int i = int(lid); i < CHUNKS * E; i += 1024) base[i] = 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint qslot = lane >> 3;
+            for (int tb = t0; tb < t1; tb += 4) {
+              const int ti = tb + int(qslot), idx = ti * TOPK + int(lane & 7u);
+              const uint e = (ti < t1) ? flat[idx] : uint(E);
+              #pragma clang loop unroll(full)
+              for (uint q = 0u; q < 4u; ++q) {
+                if (qslot == q && e < uint(E)) base[sg * E + e] += ushort(1);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint total = 0;
+            if (lid < uint(E)) { for (int c = 0; c < CHUNKS; c++) total += uint(base[c * E + int(lid)]); }
+            const uint ntiles = (total + uint(BM) - 1) / uint(BM);
+            const uint row_prefix = simd_prefix_exclusive_sum(total);
+            const uint tile_prefix = simd_prefix_exclusive_sum(ntiles);
+            if (lane == 31) { sg_rows[sg] = row_prefix + total; sg_tiles[sg] = tile_prefix + ntiles; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lid < uint(E)) {
+              uint start = row_prefix, first_tile = tile_prefix;
+              for (uint s = 0; s < sg; s++) { start += sg_rows[s]; first_tile += sg_tiles[s]; }
+              uint running = start;
+              for (int c = 0; c < CHUNKS; c++) { const uint v = uint(base[c * E + int(lid)]); base[c * E + int(lid)] = ushort(running); running += v; }
+              for (uint j = 0; j < ntiles && first_tile + j < max_tiles; j++) {
+                const uint r = start + j * uint(BM);
+                ((device uint4*)tiles)[first_tile + j] = uint4(r, lid, min(uint(BM), start + total - r), 0u);
+              }
+              if (lid == uint(E - 1)) tile_count[0] = min(first_tile + ntiles, max_tiles);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int tb = t0; tb < t1; tb += 4) {
+              const int ti = tb + int(qslot), idx = ti * TOPK + int(lane & 7u);
+              const uint e = (ti < t1) ? flat[idx] : uint(E);
+              #pragma clang loop unroll(full)
+              for (uint q = 0u; q < 4u; ++q) {
+                if (qslot == q && e < uint(E)) {
+                  const uint pos = uint(base[sg * E + e]);
+                  base[sg * E + e] = ushort(pos + 1);
+                  ids[pos] = e; inv[idx] = pos; rm[pos] = uint(ti);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+              }
             }
             """,
         ensureRowContiguous: true)
