@@ -38,18 +38,55 @@ enum Qwen4ExpLayerSubmission {
     /// keeps the fixed cadence.
     static let coalesceFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE"
 
+    /// `DARKBLOOM_QWEN4_LAYER_ASYNC_PAIRS` (default on, `0` off): in a
+    /// coalescing verify plan, after the first `pairsAfter` submissions (which
+    /// start the GPU as before), submit every second layer even when the GPU
+    /// has caught up, and keep the final layer's submission. Each submission
+    /// is one MLX evaluation with a fixed host cost (graph walk, encoder end,
+    /// command-buffer commit, completion handler); where the host builds the
+    /// round more slowly than the GPU runs it (M5 Max), that cost is on the
+    /// critical path about twenty times a round. The GPU-behind rule below
+    /// still groups up to three layers. Evaluation order only: the same graph,
+    /// the same kernels and inputs, never the arithmetic.
+    static let pairsFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_PAIRS"
+    static let pairsAfter = 4
+
+    /// The flags of `plan` read once: every Qwen4 flag is fixed at launch
+    /// (`Qwen4ExpEnvironment`), and `plan` runs once per forward. Only the
+    /// default `environment:` argument takes this path; an explicit
+    /// environment (tests) is read as before.
+    private struct Flags {
+        let enabled: Bool
+        let multirowOff: Bool
+        let every: Int
+        let everySet: Bool
+        let coalesce: Bool
+        let pairs: Bool
+
+        init(_ environment: [String: String]) {
+            enabled = Qwen4ExpLayerSubmission.enabled(environment: environment)
+            multirowOff = environment[multirowFlag, default: "1"] == "0"
+            every = Qwen4ExpLayerSubmission.every(environment: environment)
+            everySet = environment[everyFlag] != nil
+            coalesce = environment[coalesceFlag, default: "1"] == "1"
+            pairs = environment[pairsFlag, default: "1"] != "0"
+        }
+    }
+    private static let launchFlags = Flags(Qwen4ExpEnvironment.snapshot)
+
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
     /// enqueue points move.
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
         caches: [any CBv2AttendingLayerCache], maximumRows: Int = 1, verifyLayers: Int = 0,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String]? = nil
     ) -> Plan? {
-        let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
+        let flags = environment.map(Flags.init) ?? launchFlags
+        let rowLimit = flags.multirowOff ? 1 : maximumRows
         let wide = batchSize == 1 && sequenceWidth >= 16 && Qwen4ExpWideWindow.layerAsync
             && sequenceWidth == Qwen4ExpWideWindow.rows
-        guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
+        guard flags.enabled, (1 ... max(1, rowLimit)).contains(batchSize),
             (1 ... 6).contains(sequenceWidth) || wide, !hasEmbeddings, !hasPositions, !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
@@ -57,11 +94,12 @@ enum Qwen4ExpLayerSubmission {
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
         let coalesce = verifyLayers > 4 && batchSize == 1 && (2 ... 4).contains(sequenceWidth)
-            && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
+            && !flags.everySet && flags.coalesce
             && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
-            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0)
+            every: flags.every, verifyLayers: coalesce ? verifyLayers : 0,
+            pairs: coalesce && flags.pairs)
     }
 
     final class Plan {
@@ -75,16 +113,20 @@ enum Qwen4ExpLayerSubmission {
         private var verifyLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
         private let sharedFaultCache: PagedLayerCache?
+        /// `DARKBLOOM_QWEN4_LAYER_ASYNC_PAIRS` for this plan.
+        private let pairs: Bool
+        private var submissions = 0
 
         init(
             batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1,
-            verifyLayers: Int = 0
+            verifyLayers: Int = 0, pairs: Bool = false
         ) {
             self.batchSize = batchSize
             self.sequenceWidth = sequenceWidth
             self.caches = caches
             self.every = max(1, every)
             self.verifyLayersLeft = verifyLayers
+            self.pairs = pairs && verifyLayers > 0
             // Pool identity is fixed. Each pool shares a single write-fault latch.
             if verifyLayers > 0, let first = caches.first,
                 caches.allSatisfy({ $0.poolIdentity == first.poolIdentity })
@@ -118,6 +160,13 @@ enum Qwen4ExpLayerSubmission {
                     var ready = false
                     if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
                 }
+                // Past the first submissions, two layers a submission even with
+                // the GPU caught up; the final layer always submits.
+                if pairs, verifyLayersLeft > 0, submissions >= Qwen4ExpLayerSubmission.pairsAfter,
+                    layersSinceSubmit < 2
+                {
+                    return false
+                }
             }
             layersSinceSubmit = 0
             guard hidden.ndim == 3, hidden.dim(0) == batchSize,
@@ -149,6 +198,7 @@ enum Qwen4ExpLayerSubmission {
             if verifyLayersLeft > 0 {
                 recent = (recent.1, recent.2, recent.3, hidden)
             }
+            submissions += 1
             Qwen4ExpLayerSubmissionInvocation.record(width: sequenceWidth)
             return true
         }

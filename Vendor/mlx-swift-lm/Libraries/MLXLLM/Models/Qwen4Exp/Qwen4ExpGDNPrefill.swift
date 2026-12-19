@@ -286,8 +286,11 @@ enum Qwen4ExpGDNPrefill {
                 let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
             else { return nil }
             recB = rB
-            let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
-            output = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
+            let inputB = normB.reshaped([h, -1])
+            let joined =
+                Qwen4ExpGDNHalfOut.launchJoined(first: outA, inputB, half)
+                ?? concatenated([outA, Qwen4ExpGDNHalfOut.launch(inputB, half)], axis: 0)
+            output = joined.reshaped(1, S, -1)
         } else {
             guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
                 let normA = norm(recA.0, a0.z), let normB = norm(rB.0, b0.z)
@@ -312,6 +315,7 @@ enum Qwen4ExpGDNPrefill {
         PromptDelta.reset()
         let start = DispatchTime.now().uptimeNanoseconds
         Qwen4ExpGDNHalfOut.preCheck(gdn.outProj)
+        Qwen4ExpGDNHalfOut.preCheckJoin(gdn.outProj)
         var lines = [String]()
         let ok = (try? withError { error -> Bool in
             for (i, warm) in [false, true].enumerated() {
@@ -335,7 +339,21 @@ enum Qwen4ExpGDNPrefill {
                         let sc = split.states.first?.conv, let ss = split.states.first?.ssm
                     else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
                     try error.check()
-                    let same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                    var same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                    if !same, full, Qwen4ExpGDNHalfOut.joinVerified {
+                        Qwen4ExpGDNHalfOut.joinVerified = false
+                        lines.append("warm=\(warm) full=true join: DIFFERENT, join off")
+                        if let again = $splitFullOverride.withValue(true, operation: {
+                            splitRecurrent(gdn, x, states: states, tieStates: false)
+                        }),
+                            let againConv = again.states.first?.conv,
+                            let againSsm = again.states.first?.ssm
+                        {
+                            try error.check()
+                            same = try sameBits(
+                                [again.output, againConv, againSsm], [whole.output, wc, ws])
+                        }
+                    }
                     lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
                     if !same {
                         if full { Qwen4ExpGDNHalfOut.verified = false; continue }
@@ -346,6 +364,7 @@ enum Qwen4ExpGDNPrefill {
             return true
         }) ?? false
         splitVerified = ok
+        if !Qwen4ExpGDNHalfOut.verified { Qwen4ExpGDNHalfOut.joinVerified = false }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
             Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
