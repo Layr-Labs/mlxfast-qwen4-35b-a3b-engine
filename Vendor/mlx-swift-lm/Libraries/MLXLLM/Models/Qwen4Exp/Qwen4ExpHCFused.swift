@@ -3888,7 +3888,7 @@ inline void hc_wide_project(
    _Pragma("clang loop unroll(full)")
    for (int u = 0; u < STEP; ++u) {
     const uint lb = sg * uint(STEP) + uint(u), col = ((uint(p * PBLOCKS) + lb) * 32u + lane) * uint(N);
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(full)
     for (int t = 0; t < 8; ++t) {
      const device packed_ushort4* a = (const device packed_ushort4*)(x + uint(ch * 8 + t) * 8192u + col);
      float4 xv[N / 4]; float sum = 0.0f;
@@ -3952,7 +3952,7 @@ for (int h = 0; h < W / 4; ++h) {
  device T* mixed_p = mixed + uint(h * 4) * 2048u;
  T stream_v = lane < 16u ? normed[(uint(h * 4) + lt) * 8192u + column + ls * 2048u] : T(0);
  float v[16];
- #pragma clang loop unroll(disable)
+ #pragma clang loop unroll(full)
  for (int t = 0; t < 4; ++t) {
   const device packed_ushort4* a = (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
   const vec<T, 4> a0 = as_type<vec<T, 4>>(ushort4(a[0])), a1 = as_type<vec<T, 4>>(ushort4(a[1]));
