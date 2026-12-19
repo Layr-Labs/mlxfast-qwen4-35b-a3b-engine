@@ -41,6 +41,150 @@ struct Qwen4ExpSplitHead {
     private let refine: Launch
     private let merge: Launch
 
+    private struct ExtraRoute {
+        let rotate: Launch
+        let terms: Launch
+        let scan: Launch
+        let seeds: Launch
+        let list: Launch
+        let refine: Launch
+        let merge: Launch
+    }
+    private var extra: [Int: ExtraRoute] = [:]
+
+    func supports(width: Int) -> Bool { extra[width] != nil }
+
+    /// `[tokens, flags, state]` for `W = 1...4`, or empty on error.
+    func runSmall(_ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [MLXArray] {
+        let tc = x.dim(1)
+        guard sources.count == 3, let route = extra[tc], tc <= 4,
+            let y = route.rotate([x, rotation]).first,
+            case let xt = route.terms([x, y, mean]), xt.count == 3,
+            case let scanned = route.scan([xt[1], xt[2], bank[0], bank[1], bank[3], bank[4]]),
+            scanned.count == 2,
+            let bar = route.seeds([xt[0], scanned[1], seedTokens] + sources).first,
+            let rows = route.list([scanned[0], bar]).first,
+            let state = route.refine(
+                [xt[0], xt[1], xt[2], scanned[0], bar, rows, bank[2], bank[5]] + sources).first
+        else { return [] }
+        let out = route.merge([state])
+        return out.count == 2 ? out + [state] : []
+    }
+
+    /// `[tokens, flags, state]` for `W = 32`, or empty on error.
+    func runWide32(_ x: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray) -> [MLXArray] {
+        guard sources.count == 3, let route = extra[32], x.dim(1) == 32,
+            let y = route.rotate([x, rotation]).first,
+            case let xt = route.terms([x, y, mean]), xt.count == 3,
+            case let scanned = route.scan([xt[1], xt[2], bank[0], bank[1], bank[3], bank[4]]),
+            scanned.count == 2,
+            let bar = route.seeds([xt[0], scanned[1], seedTokens] + sources).first,
+            case let listed = route.list([scanned[0], bar]), listed.count == 2,
+            let state = route.refine(
+                [xt[0], xt[1], xt[2], scanned[0], bar, listed[0], listed[1], bank[2], bank[5]]
+                    + sources).first
+        else { return [] }
+        let out = route.merge([state])
+        return out.count == 2 ? out + [state] : []
+    }
+
+    /// Reuses the resident 197 MB rotated PCA bank (`0` extra weight bytes) for `W = 1...4` and `W = 32`.
+    func withExtra(
+        sources: [MLXArray], limit: Int, widths: [Int],
+        probesFor: (Int) -> [MLXArray],
+        full: @escaping (MLXArray) -> MLXArray
+    ) -> Qwen4ExpSplitHead {
+        guard Self.mode != "pair8", sources.count == 3, Qwen4ExpPlaneHead.seedV3WideSource != nil else {
+            return self
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let blocks = (limit + 31) / 32
+        let k4 = Self.fp4Columns, k2 = 2048 - Self.fp4Columns
+        var copy = self
+        var notes = [String]()
+        for tc in widths where (1 ... 4).contains(tc) || tc == 32 {
+            let wd = tc <= 4 ? 8 : 32
+            let sg = tc <= 4 ? 2 : 4
+            let chunk = tc <= 4 ? tc : 8
+            let gy = tc <= 4 ? 1 : tc / 8
+            let shape: [(String, any KernelTemplateArg)] = [
+                ("T", DType.bfloat16), ("TC", tc), ("WD", wd), ("SG", sg),
+                ("LIMIT", limit), ("N_ROWS", Self.n), ("K4", k4), ("K2", k2),
+            ]
+            let rotL = Self.rotateGenKernel.prepare(
+                template: [("T", DType.bfloat16), ("CHUNK", chunk)],
+                grid: (2048 * 32, gy, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[tc, 2048]], outputDTypes: [.float32])
+            let termsL = Self.termsGenKernel.prepare(
+                template: shape, grid: (256, wd, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tc, 8, 288], [wd, 2048], [tc, 24]],
+                outputDTypes: [.float32, .float16, .float32])
+            let scanL = Self.scanGenKernel.prepare(
+                template: shape, grid: (sg * 32, 1, blocks), threadGroup: (sg * 32, 1, 1),
+                outputShapes: [[tc, Self.n], [blocks, tc]], outputDTypes: [.uint16, .uint32])
+            let seedsL = Self.seedKernel.prepare(
+                template: [("T", DType.bfloat16), ("TC", tc), ("LIMIT", limit), ("PART_COUNT", blocks)],
+                grid: (1024, 1, tc), threadGroup: (1024, 1, 1), outputShapes: [[tc]], outputDTypes: [.uint32])
+            let listL: Launch = tc <= 4
+                ? Self.listGenKernel.prepare(
+                    template: [("TC", tc), ("LIMIT", limit), ("N_ROWS", Self.n)],
+                    grid: (blocks * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[Self.n + 1]], outputDTypes: [.uint32], initValue: 0)
+                : Self.listWideKernel.prepare(
+                    template: [("LIMIT", limit), ("N_ROWS", Self.n)],
+                    grid: (blocks * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[Self.n + 1], [Self.n]], outputDTypes: [.uint32, .uint32], initValue: 0)
+            let refineL: Launch = tc <= 4
+                ? Self.refineGenKernel.prepare(
+                    template: shape + [("WORKERS", Self.workers)],
+                    grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[5 * tc + 1]], outputDTypes: [.uint32], initValue: 0)
+                : Self.refineWideKernel.prepare(
+                    template: shape + [("WORKERS", Self.workers)],
+                    grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[5 * tc + 1]], outputDTypes: [.uint32], initValue: 0)
+            let mergeL = Self.mergeGenKernel.prepare(
+                template: [("TC", tc)],
+                grid: (tc, 1, 1), threadGroup: (tc, 1, 1),
+                outputShapes: [[tc], [tc]], outputDTypes: [.int32, .int32])
+            copy.extra[tc] = ExtraRoute(
+                rotate: rotL, terms: termsL, scan: scanL, seeds: seedsL,
+                list: listL, refine: refineL, merge: mergeL)
+            let probes = probesFor(tc)
+            guard !probes.isEmpty else { copy.extra.removeValue(forKey: tc); notes.append("W=\(tc):empty"); continue }
+            let ok = (try? withError { error -> Bool in
+                let none = MLXArray([Int32](repeating: -1, count: tc))
+                for (i, x) in probes.enumerated() {
+                    guard let want = CBv2ParallelArgMax.pick(
+                        full(x).reshaped([tc, Self.n]), validVocab: limit)
+                    else { return false }
+                    let other = MLXArray((0 ..< tc).map { Int32($0 == tc - 1 ? Self.n - 1 : (i * 131 + $0 * 997) % limit) })
+                    var checks = [MLXArray]()
+                    for hint in i % 8 == 0 ? [none, want.tokens.asType(.int32), other] : [none] {
+                        let got = tc <= 4
+                            ? copy.runSmall(x, sources, seedTokens: hint)
+                            : copy.runWide32(x, sources, seedTokens: hint)
+                        guard got.count == 3 else { return false }
+                        checks += [
+                            all(got[1] .== want.nonFinite),
+                            all((got[0] .== want.tokens) .|| (want.nonFinite .!= 0)),
+                        ]
+                    }
+                    eval(checks)
+                    try error.check()
+                    if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
+                }
+                return true
+            }) ?? false
+            if !ok { copy.extra.removeValue(forKey: tc) }
+            notes.append("W=\(tc):\(ok ? "\(probes.count)/\(probes.count)" : "MISMATCH")")
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(
+            Data("[qwen4-plane-head-split-extra] \(notes.joined(separator: " ")), \(String(format: "%.0f", ms)) ms\n".utf8))
+        return copy
+    }
+
     /// `[tokensA, flagsA, tokensB, flagsB, state]`, or empty on error.
     /// `seedTokens`: `[8]` int32, ignored where below 0 or not below the limit.
     func run(
@@ -637,6 +781,327 @@ struct Qwen4ExpSplitHead {
           const uint at = (row * uint(K2 / 256) + b) * 2u;
           rs[at] = half(a2);
           rs[at + 1u] = split_half_down(float(first) - second);
+        }
+        """
+
+    // MARK: - All-Width Kernels (W = 1...4 & W = 32)
+
+    private static let rotateGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_rotate_gen", inputNames: ["x", "rot"], outputNames: ["y"],
+        source: rotateGenSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+    private static let termsGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_terms_gen", inputNames: ["x", "y", "mean"],
+        outputNames: ["terms", "scan_x", "meta"],
+        source: termsGenSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+    private static let scanGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_scan_gen", inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
+        outputNames: ["limits", "part_best"],
+        source: scanGenSource, header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
+    private static let listGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_list_gen", inputNames: ["limits", "seeds"], outputNames: ["list"],
+        source: listGenSource, ensureRowContiguous: true, atomicOutputs: true)
+    private static let listWideKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_list_wide32", inputNames: ["limits", "seeds"], outputNames: ["list", "masks"],
+        source: listWideSource, ensureRowContiguous: true, atomicOutputs: true)
+    private static let refineGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_refine_gen",
+        inputNames: [
+            "terms", "scan_x", "meta", "limits", "seeds", "list", "r2", "rs", "w", "scales", "biases",
+        ],
+        outputNames: ["state"],
+        source: refineGenSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true,
+        atomicOutputs: true)
+    private static let refineWideKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_refine_wide32",
+        inputNames: [
+            "terms", "scan_x", "meta", "limits", "seeds", "list", "masks", "r2", "rs", "w", "scales", "biases",
+        ],
+        outputNames: ["state"],
+        source: refineWideSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true,
+        atomicOutputs: true)
+    private static let mergeGenKernel = MLXFast.metalKernel(
+        name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],
+        source: Qwen4ExpPlaneHead.mergeSource, ensureRowContiguous: true)
+
+    private static let rotateGenSource = """
+        const uint row = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;
+        const uint t0 = threadgroup_position_in_grid.y * uint(CHUNK);
+        float sums[CHUNK] = {};
+        for (uint k = 0; k < 8; ++k) {
+          const uint at = k * 256u + lane * 8u;
+          const device half4* q = (const device half4*)(rot + row * 2048u + at);
+          const float4 q0 = float4(q[0]), q1 = float4(q[1]);
+          _Pragma("clang loop unroll(full)")
+          for (uint t = 0; t < uint(CHUNK); ++t) {
+            const device T* v = x + (t0 + t) * 2048u + at;
+            sums[t] += dot(q0, float4(v[0], v[1], v[2], v[3])) + dot(q1, float4(v[4], v[5], v[6], v[7]));
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint t = 0; t < uint(CHUNK); ++t) {
+          const float v = simd_sum(sums[t]);
+          if (lane == 0u) y[(t0 + t) * 2048u + row] = v;
+        }
+        """
+
+    private static let termsGenSource = """
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
+        const uint at = (t * 8u + block) * 256u + lane * 8u;
+        if (t >= uint(TC)) {
+          ((device half4*)(scan_x + at))[0] = half4(0.0h);
+          ((device half4*)(scan_x + at))[1] = half4(0.0h);
+          return;
+        }
+        threadgroup float parts[8], extra[8], tops[8], inverse[1];
+        const device T* v = x + at;
+        device float* p = terms + (t * 8u + block) * 288u;
+        device float* mt = meta + t * 24u;
+        const float4 va = float4(v[0], v[1], v[2], v[3]), vb = float4(v[4], v[5], v[6], v[7]);
+        ((device float4*)p)[2u * lane] = va;
+        ((device float4*)p)[2u * lane + 1u] = vb;
+        p[256u + lane] = plane_lane_sum(v);
+        const device float4* m = (const device float4*)(mean + block * 256u + lane * 8u);
+        const float part = simd_sum(dot(va, va) + dot(vb, vb));
+        const float mid = simd_sum(dot(va, m[0]) + dot(vb, m[1]));
+        const float4 big = metal::max(metal::abs(va), metal::abs(vb));
+        const float top = simd_max(metal::max(metal::max(big.x, big.y), metal::max(big.z, big.w)));
+        if (lane == 0u) { parts[block] = part; extra[block] = mid; tops[block] = top; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u && block == 0u) {
+          float total = 0.0f, dotted = 0.0f, peak = 0.0f;
+          for (uint k = 0; k < 8; ++k) {
+            total += parts[k];
+            dotted += extra[k];
+            peak = metal::max(peak, tops[k]);
+          }
+          const float norm = metal::sqrt(total) * (1.0f + 0x1p-10f);
+          const bool ok = isfinite(norm) && norm < 1.0e15f && (total >= 0x1p-80f || peak == 0.0f);
+          const float safe = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
+          inverse[0] = ok && total > 0.0f ? 1.0f / safe : 0.0f;
+          mt[8] = safe;
+          mt[9] = ok ? dotted * inverse[0] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device float4* r = (const device float4*)(y + at);
+        const float4 ra = r[0] * inverse[0], rb = r[1] * inverse[0];
+        const half4 ha = half4(ra), hb = half4(rb);
+        ((device half4*)(scan_x + at))[0] = ha;
+        ((device half4*)(scan_x + at))[1] = hb;
+        const float size = simd_sum(dot(ra, ra) + dot(rb, rb));
+        const float sum = simd_sum(dot(float4(ha), 1.0f) + dot(float4(hb), 1.0f));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+          const bool ok = inverse[0] > 0.0f || parts[block] == 0.0f;
+          mt[block] = ok ? metal::sqrt(metal::max(size, 0.0f)) * (1.0f + 0x1p-10f) + 0x1p-10f : 1.0f;
+          extra[block] = block >= uint(K4 / 256) ? sum : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u && block == 0u) {
+          float total = 0.0f;
+          for (uint k = 0; k < 8; ++k) total += extra[k];
+          mt[16] = 1.5f * total;
+        }
+        """
+
+    private static let scanGenSource = """
+        const uint tg = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
+        const uint row0 = tg * 32u;
+        tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+            const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, WD));
+        typedef extents<int32_t, K4, dynamic_extent> Upper;
+        typedef extents<int32_t, K2, dynamic_extent> Lower;
+        tensor<device metal_fp4_e2m1_format, Upper, tensor_inline> W4(
+            const_cast<device uchar*>(w4), Upper(N_ROWS));
+        tensor<device uint2b_format, Lower, tensor_inline> W2(
+            const_cast<device uchar*>(w2), Lower(N_ROWS));
+        constexpr auto upper = matmul2d_descriptor(
+            WD, 32, K4, false, true, false, matmul2d_descriptor::mode::multiply);
+        constexpr auto lower = matmul2d_descriptor(
+            WD, 32, K2, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<upper, execution_simdgroups<SG>> op4;
+        matmul2d<lower, execution_simdgroups<SG>> op2;
+        auto r4 = W4.slice(0, int(row0));
+        auto acc4 = op4.template get_destination_cooperative_tensor<decltype(X), decltype(r4), float>();
+        op4.run(X, r4, acc4);
+        auto x2 = X.slice(K4, 0);
+        auto r2 = W2.slice(0, int(row0));
+        auto acc2 = op2.template get_destination_cooperative_tensor<decltype(x2), decltype(r2), float>();
+        op2.run(x2, r2, acc2);
+        threadgroup ushort keys[WD][32], guesses[WD][32];
+        for (uint z = tid; z < uint(WD * 32); z += uint(SG * 32)) {
+          keys[z / 32u][z % 32u] = 0u;
+          guesses[z / 32u][z % 32u] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < acc4.get_capacity(); ++i) {
+          if (!acc4.is_valid_element(i)) continue;
+          const auto at = acc4.get_multidimensional_index(i);
+          const uint n = uint(at[0]), m = uint(at[1]), row = row0 + n;
+          if (m >= uint(TC) || row >= uint(LIMIT)) continue;
+          const device float* mt = meta + m * 24u;
+          const device float4* mt4 = (const device float4*)mt;
+          const device half4* bd = (const device half4*)(bounds + row * 8u);
+          const float norm = mt[8];
+          bool paired = uint(i) < uint(acc2.get_capacity()) && acc2.is_valid_element(i);
+          if (paired) {
+            const auto at2 = acc2.get_multidimensional_index(i);
+            paired = at2[0] == at[0] && at2[1] == at[1];
+          }
+          const float low = paired ? float(acc2[i]) : 0.0f;
+          const float v = acc4[i] * float(sc[row * 2u])
+              + (low - mt[16]) * float(sc[row * 2u + 1u]) + mt[9];
+          const float err = 0x1p-19f + dot(float4(bd[0]), mt4[0]) + dot(float4(bd[1]), mt4[1]);
+          const bool ok = paired && isfinite(norm) && isfinite(v) && isfinite(err);
+          keys[m][n] = ok ? ushort(plane_key(bfloat((v + err) * norm))) : ushort(0xffffu);
+          guesses[m][n] = ok ? ushort(plane_key(bfloat(v * norm))) : ushort(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint z = tid; z < uint(TC * 32); z += uint(SG * 32)) {
+          limits[(z / 32u) * uint(N_ROWS) + (row0 + z % 32u)] = keys[z / 32u][z % 32u];
+        }
+        if (tid < uint(TC)) {
+          uint best = 0u;
+          for (uint n = 0; n < 32u; ++n) {
+            best = metal::max(best, (uint(guesses[tid][n]) << 16) | (65535u - ((row0 + n) >> 2u)));
+          }
+          part_best[tg * uint(TC) + tid] = best;
+        }
+        """
+
+    private static let listGenSource = """
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.x * 32u + lane;
+        uint open = 0u;
+        if (row < uint(LIMIT)) {
+          for (uint t = 0; t < uint(TC); ++t) if (uint(limits[t * uint(N_ROWS) + row]) >= seeds[t]) open |= 1u << t;
+        }
+        const uint hit = open != 0u ? 1u : 0u, count = simd_sum(hit);
+        if (count == 0u) return;
+        uint at = 0u;
+        if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
+        at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
+        if (hit != 0u) atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
+        """
+
+    private static let listWideSource = """
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.x * 32u + lane;
+        uint open = 0u;
+        if (row < uint(LIMIT)) {
+          for (uint t = 0; t < 32u; ++t) if (uint(limits[t * uint(N_ROWS) + row]) >= seeds[t]) open |= 1u << t;
+        }
+        const uint hit = open != 0u ? 1u : 0u, count = simd_sum(hit);
+        if (count == 0u) return;
+        uint at = 0u;
+        if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
+        at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
+        if (hit != 0u) {
+          atomic_store_explicit(&list[1u + at], row, memory_order_relaxed);
+          atomic_store_explicit(&masks[at], open, memory_order_relaxed);
+        }
+        """
+
+    private static let refineGenSource = """
+        const uint lane = thread_index_in_simdgroup, total = list[0];
+        constexpr int B4 = K4 / 256, B2 = K2 / 256;
+        uint scored = 0u;
+        for (uint i = threadgroup_position_in_grid.x; i < total; i += uint(WORKERS)) {
+          const uint item = list[1u + i], row = item & 0x3ffffu, open = item >> 18u;
+          const device ushort* codes = (const device ushort*)(r2 + row * uint(K2 / 4));
+          const device half2* fine = (const device half2*)rs + row * uint(B2);
+          float4 q[B2][2];
+          for (int b = 0; b < B2; ++b) {
+            const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
+            const float s = float(fine[b].x);
+            q[b][0] = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
+            q[b][1] = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+          }
+          for (uint t = 0; t < uint(TC); ++t) {
+            if ((open & (1u << t)) == 0u) continue;
+            const device float* mt = meta + t * 24u;
+            if (isfinite(mt[8])) {
+              float more = 0.0f, less = 0.0f;
+              for (int b = 0; b < B2; ++b) {
+                const device half4* x =
+                    (const device half4*)(scan_x + t * 2048u + uint(K4 + b * 256) + lane * 8u);
+                more += dot(q[b][0], float4(x[0])) + dot(q[b][1], float4(x[1]));
+                less += float(fine[b].y) * mt[B4 + b];
+              }
+              more = simd_sum(more);
+              const uint key = uint(limits[t * uint(N_ROWS) + row]);
+              const float was = float(as_type<bfloat>(ushort(key >= 0x8000u ? key ^ 0x8000u : ~key)));
+              const float now = was + metal::abs(was) * 0x1p-8f
+                  + (more - less * (1.0f - 0x1p-10f) + 0x1p-18f) * mt[8];
+              if (isfinite(now) && plane_key(T(now)) < seeds[t]) continue;
+            }
+            ++scored;
+            const T value = T(plane_exact_row_raw<T>(w, scales, biases, terms, row, t, lane));
+            if (lane != 0u) continue;
+            if (!plane_finite(value)) {
+              atomic_store_explicit(&state[uint(TC) * 4u + t], 1u, memory_order_relaxed);
+              continue;
+            }
+            const uint key = plane_key(value);
+            if (key < seeds[t]) continue;
+            atomic_fetch_max_explicit(&state[t * 4u + (row >> 16u)],
+                (key << 16) | (65535u - (row & 65535u)), memory_order_relaxed);
+          }
+        }
+        if (lane == 0u && scored != 0u) {
+          atomic_fetch_add_explicit(&state[uint(TC) * 5u], (scored + 3u) / 4u, memory_order_relaxed);
+        }
+        """
+
+    private static let refineWideSource = """
+        const uint lane = thread_index_in_simdgroup, total = list[0];
+        constexpr int B4 = K4 / 256, B2 = K2 / 256;
+        uint scored = 0u;
+        for (uint i = threadgroup_position_in_grid.x; i < total; i += uint(WORKERS)) {
+          const uint row = list[1u + i], open = masks[i];
+          const device ushort* codes = (const device ushort*)(r2 + row * uint(K2 / 4));
+          const device half2* fine = (const device half2*)rs + row * uint(B2);
+          float4 q[B2][2];
+          for (int b = 0; b < B2; ++b) {
+            const uint4 c = uint4(uint(codes[b * 32 + int(lane)]));
+            const float s = float(fine[b].x);
+            q[b][0] = (float4((c >> uint4(0, 2, 4, 6)) & 3u) - 1.5f) * s;
+            q[b][1] = (float4((c >> uint4(8, 10, 12, 14)) & 3u) - 1.5f) * s;
+          }
+          for (uint t = 0; t < 32u; ++t) {
+            if ((open & (1u << t)) == 0u) continue;
+            const device float* mt = meta + t * 24u;
+            if (isfinite(mt[8])) {
+              float more = 0.0f, less = 0.0f;
+              for (int b = 0; b < B2; ++b) {
+                const device half4* x =
+                    (const device half4*)(scan_x + t * 2048u + uint(K4 + b * 256) + lane * 8u);
+                more += dot(q[b][0], float4(x[0])) + dot(q[b][1], float4(x[1]));
+                less += float(fine[b].y) * mt[B4 + b];
+              }
+              more = simd_sum(more);
+              const uint key = uint(limits[t * uint(N_ROWS) + row]);
+              const float was = float(as_type<bfloat>(ushort(key >= 0x8000u ? key ^ 0x8000u : ~key)));
+              const float now = was + metal::abs(was) * 0x1p-8f
+                  + (more - less * (1.0f - 0x1p-10f) + 0x1p-18f) * mt[8];
+              if (isfinite(now) && plane_key(T(now)) < seeds[t]) continue;
+            }
+            ++scored;
+            const T value = T(plane_exact_row_raw<T>(w, scales, biases, terms, row, t, lane));
+            if (lane != 0u) continue;
+            if (!plane_finite(value)) {
+              atomic_store_explicit(&state[128u + t], 1u, memory_order_relaxed);
+              continue;
+            }
+            const uint key = plane_key(value);
+            if (key < seeds[t]) continue;
+            atomic_fetch_max_explicit(&state[t * 4u + (row >> 16u)],
+                (key << 16) | (65535u - (row & 65535u)), memory_order_relaxed);
+          }
+        }
+        if (lane == 0u && scored != 0u) {
+          atomic_fetch_add_explicit(&state[160], (scored + 3u) / 4u, memory_order_relaxed);
         }
         """
 }
