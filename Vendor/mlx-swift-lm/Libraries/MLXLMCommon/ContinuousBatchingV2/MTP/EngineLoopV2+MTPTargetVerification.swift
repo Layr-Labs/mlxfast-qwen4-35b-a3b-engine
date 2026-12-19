@@ -503,14 +503,9 @@ extension EngineLoopV2 {
                     let kv = kvStates[rows[0].rec.id]
                 {
                     adjacent.prediction = (rows[0].rec.id, next, Self.positionOffset(kv) + 4)
-                    // A wide round cannot adopt a narrow lead. Decide once for
-                    // both the woven work and the follow-up launch after submission.
-                    let rec = rows[0].rec
-                    adjacent.skipPairLead = predictor.expectsWideCopyAfterPair(
-                        requestState: state,
-                        remaining: rec.request.maxTokens - rec.generatedTokenCount - 8,
-                        stopTokens: rec.request.stopTokens)
-                    if !adjacent.skipPairLead, CBv2MTPCopyPrefixScope.pairLeadWeave,
+                    // The lead's windows, for a lead woven into this round: the
+                    // same predictions and limits the lead takes after the round.
+                    if CBv2MTPCopyPrefixScope.pairLeadWeave,
                         rows[0].rec.generatedTokenCount + 16 <= rows[0].rec.request.maxTokens,
                         let first = predictor.predictCopyVerifyWindow(
                             requestState: state, depth: 3, ahead: 2),
