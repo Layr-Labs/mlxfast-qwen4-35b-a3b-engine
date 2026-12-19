@@ -91,11 +91,74 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask, so the bits are the same. Kill:
     /// DARKBLOOM_QWEN4_QSA_INDEXER_STAGED=0.
     static let stagedScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_STAGED"
+    static let score32EnvFlag = "DARKBLOOM_QWEN4_QSA_INDEXER_32"
 
     static func stagedScoresEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
         enabled(environment[stagedScoreEnvFlag])
+    }
+
+    private static let score32Mode: String = {
+        let r = Qwen4ExpEnvironment.snapshot[score32EnvFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        return ["0", "false", "no", "off"].contains(r) ? "off" : (r == "force" ? "force" : "race")
+    }()
+    nonisolated(unsafe) private static var score32Selected = false
+    nonisolated(unsafe) private static var score32Checked = false
+
+    private static func runStaged(_ q: MLXArray, _ k: MLXArray, _ mo: MLXArray, _ dtype: DType, _ bm: Int) -> MLXArray {
+        let m = q.dim(2), n = k.dim(2)
+        return qwen4IndexerScoreStagedKernel(
+            [q, k, mo], template: [("T", dtype), ("BM", bm)],
+            grid: (((n + bm - 1) / bm) * scoreThreads, (m + bm - 1) / bm, 1),
+            threadGroup: (scoreThreads, 1, 1), outputShapes: [[1, m, n]], outputDTypes: [.float32])[0]
+    }
+
+    static func preCheckScore32() {
+        guard score32Mode != "off", scoresEnabled(), stagedScoresEnabled(),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        if scoreLock.withLock({ score32Checked }) { return }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let win: (ok: Bool, ratio: Double) = (try? withError { fault -> (Bool, Double) in
+            for (i, (m, n, off)) in [(512, 128, 0), (512, 129, 0), (67, 133, 19), (33, 64, 7)].enumerated() {
+                let q = MLXRandom.normal([1, 4, m, headDim], key: MLXRandom.key(UInt64(0x5153_3200 + i))).asType(.bfloat16)
+                let k = MLXRandom.normal([1, 1, n, headDim], key: MLXRandom.key(UInt64(0x5153_3300 + i))).asType(.bfloat16)
+                let mo = MLXArray([Int32(off)])
+                let got = runStaged(q, k, mo, .bfloat16, 32), ref = runStaged(q, k, mo, .bfloat16, 64)
+                try fault.check()
+                guard try Qwen4ExpGDNPrefill.sameBits([got], [ref]) else { return (false, 1.0) }
+            }
+            if score32Mode == "force" { return (true, 0.0) }
+            let mo = MLXArray([Int32(0)])
+            let pairs = (0 ..< 80).map { i in
+                (MLXRandom.normal([1, 4, 512, headDim], key: MLXRandom.key(UInt64(0x5153_4000 + i))).asType(.bfloat16),
+                 MLXRandom.normal([1, 1, 128, headDim], key: MLXRandom.key(UInt64(0x5153_5000 + i))).asType(.bfloat16))
+            }
+            try fault.check()
+            try checkedEval(pairs.flatMap { [$0.0, $0.1] } + [mo])
+            func smp(_ alt: Bool) throws -> Double {
+                let bm = alt ? 32 : 64
+                let outs = pairs.map { runStaged($0.0, $0.1, mo, .bfloat16, bm) }
+                let s = DispatchTime.now().uptimeNanoseconds
+                try checkedEval(outs)
+                return Double(DispatchTime.now().uptimeNanoseconds - s)
+            }
+            _ = try smp(false); _ = try smp(true)
+            var rs = [Double]()
+            for t in 0 ..< 12 {
+                let af = t % 2 == 1, a = try smp(af), b = try smp(!af)
+                if a > 0 && b > 0 { rs.append(af ? a / b : b / a) }
+            }
+            guard !rs.isEmpty else { return (false, 1.0) }
+            let med = rs.sorted()[rs.count / 2]
+            return (med < 0.985, med)
+        }) ?? (false, 1.0)
+        scoreLock.withLock { score32Checked = true; score32Selected = win.ok }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        let tag = score32Mode == "force" ? "forced" : (win.ok ? "selected" : "kept 64x64")
+        FileHandle.standardError.write(Data(String(format: "[qwen4-qsa-indexer-32] %@ (ratio=%.4f), %.0f ms\n", tag, win.ratio, ms).utf8))
     }
 
     /// The top-512 kernel finds the same 32-bit threshold in two 12-bit
@@ -158,18 +221,21 @@ enum Qwen4ExpNativeIndexer: Sendable {
             Qwen4ExpIndexerScoreInvocation.recordSteel()
             return steel
         }
-        let tilesN = (blocks + tileN - 1) / tileN
-        let tilesM = (queryTokens + tileM - 1) / tileM
-        let kernel =
-            stagedScoresEnabled(environment: environment)
-            ? qwen4IndexerScoreStagedKernel : qwen4IndexerScoreKernel
-        let output = kernel(
-            [q, k, offset],
-            template: [("T", dtype)],
-            grid: (tilesN * scoreThreads, tilesM, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, queryTokens, blocks]],
-            outputDTypes: [.float32])[0]
+        let output: MLXArray
+        if stagedScoresEnabled(environment: environment) {
+            let bm = (dtype == .bfloat16 && score32Mode != "off" && scoreLock.withLock({ score32Selected })) ? 32 : 64
+            output = runStaged(q, k, offset, dtype, bm)
+        } else {
+            let tilesN = (blocks + tileN - 1) / tileN
+            let tilesM = (queryTokens + tileM - 1) / tileM
+            output = qwen4IndexerScoreKernel(
+                [q, k, offset],
+                template: [("T", dtype)],
+                grid: (tilesN * scoreThreads, tilesM, 1),
+                threadGroup: (scoreThreads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]],
+                outputDTypes: [.float32])[0]
+        }
         if !isScoreProven {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             eval(output)
@@ -527,14 +593,15 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
     inputNames: ["queries", "pooled", "mask_q_offset"],
     outputNames: ["scores"],
     source: """
-            constexpr int BM = 64;
-            constexpr int BN = 64;
+            constexpr int BN = BM;
             constexpr int H = 4;
             constexpr int D = 128;
             constexpr int AK = 64;
             constexpr int LDA = AK + 8;
             constexpr int LDB = D + 8;
             constexpr int WN = 2;
+            constexpr int RM = BM / 16;
+            constexpr int RN = BN / 16;
             constexpr float kInvSqrtD = 0.08838834764831845f;
             const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
 
@@ -552,8 +619,8 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
 
             const int c_row = int(tile_m) * BM;
             const int c_col = int(tile_n) * BN;
-            const int sg_m = int(sg / WN) * 32;
-            const int sg_n = int(sg % WN) * 32;
+            const int sg_m = int(sg / WN) * (BM / 2);
+            const int sg_n = int(sg % WN) * (BN / 2);
             const bool rows_full = c_row + BM <= M;
             const bool cols_full = c_col + BN <= N;
             const int mask_off = int(mask_q_offset[0]);
@@ -584,13 +651,13 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
             }
 
             using Frag = QsaBaseMMAFrag<float>;
-            QsaMMATile<float, 4, 4> Acc;
+            QsaMMATile<float, RM, RN> Acc;
             Acc.clear();
             const short2 coord = Frag::get_coord(ushort(lane));
 
             STEEL_PRAGMA_UNROLL
             for (int h = 0; h < H; ++h) {
-                QsaMMATile<float, 4, 4> Ctile;
+                QsaMMATile<float, RM, RN> Ctile;
                 Ctile.clear();
                 const device T* q_head = queries + ulong(h) * q_h;
                 for (int d0 = 0; d0 < D; d0 += AK) {
@@ -615,17 +682,17 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     STEEL_PRAGMA_UNROLL
                     for (int kk = 0; kk < AK; kk += 8) {
-                        QsaMMATile<float, 4, 1> Atile;
-                        QsaMMATile<float, 1, 4> Btile;
+                        QsaMMATile<float, RM, 1> Atile;
+                        QsaMMATile<float, 1, RN> Btile;
                         Atile.template load<T, 1, 1, LDA, 1>(
                             &As[(sg_m + coord.y) * LDA + kk + coord.x]);
                         Btile.template load<T, 1, 1, 1, LDB>(
                             &Bs[(sg_n + coord.x) * LDB + d0 + kk + coord.y]);
-                        qsa_tile_matmad<float, 4, 4, 1>(Ctile, Atile, Btile, Ctile);
+                        qsa_tile_matmad<float, RM, RN, 1>(Ctile, Atile, Btile, Ctile);
                     }
                 }
                 STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 32; ++t) {
+                for (int t = 0; t < RM * RN * 2; ++t) {
                     Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
                 }
             }
@@ -633,10 +700,10 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
             const short sm = coord.y;
             const short sn = coord.x;
             STEEL_PRAGMA_UNROLL
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < RM; ++i) {
                 const int row = c_row + sg_m + i * 8 + sm;
                 STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < RN; ++j) {
                     const thread auto& frag = Acc.frag_at(i, j);
                     STEEL_PRAGMA_UNROLL
                     for (int e = 0; e < 2; ++e) {

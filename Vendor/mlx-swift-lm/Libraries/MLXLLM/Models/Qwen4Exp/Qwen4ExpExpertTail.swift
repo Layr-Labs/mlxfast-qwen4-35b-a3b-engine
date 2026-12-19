@@ -806,7 +806,7 @@ struct Qwen4ExpExpertTail {
     static func wideWindowsLaunch(
         rows: Int, interleavedSB: Bool = false, compactSB: Bool = false, sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, rows % 4 == 0, (16 ... 32).contains(rows),
+        guard allowed, rows % 4 == 0, (32 ... 64).contains(rows),
             let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
@@ -1730,4 +1730,156 @@ const uint total_items = u_cnt[0] + 1u;
         inputNames: names + ["scores", "gate"], outputNames: ["y"],
         source: singleTgpDedupSource,
         header: tgpDedupHeader, ensureRowContiguous: true)
+
+    // Pair8 (W=8, 64 slots) TGP-dedup tail (R=1 only): reads shared expert ONCE
+    // (not 8x) and each unique routed expert ONCE (~45 vs 64), 0 extra launch,
+    // 2,048 TGs (vs 1,024 R=2), 0 LLVM allocas, 48-53 NF / 40-45 FM GPR, 0 B spill,
+    // 916 B TGP on applegpu_g17s (under default QWEN4_MAGIC_DECODE=1).
+    // Kill: `DARKBLOOM_QWEN4_PAIR_TAIL_DEDUP=0|race|force` (default `race`).
+    static let pairDedupMode = Qwen4ExpSB20Interleaved.envMode("DARKBLOOM_QWEN4_PAIR_TAIL_DEDUP")
+
+    private static let pairedTgpDedupHeader: String = tgpDedupHeader + """
+
+template <typename T>
+inline T tail_routed4_dot_r1_packed(
+    const device T* xp, uint2 w0, float sc0, float bs0, uint lane) {
+  const device packed_ushort4* xa = (const device packed_ushort4*)xp;
+  float sum = 0.0f, ag0 = 0.0f;
+  _Pragma("clang loop unroll(full)")
+  for (int j = 0; j < 4; ++j) {
+    const vec<T, 4> vx = as_type<vec<T, 4>>(ushort4(xa[j]));
+    sum += float(((vx[0] + vx[1]) + vx[2]) + vx[3]);
+    const float x0 = float(vx[0]), x1 = float(vx[1]) / 16.0f, x2 = float(vx[2]) / 256.0f, x3 = float(vx[3]) / 4096.0f;
+    const uint w16 = ((j < 2) ? w0.x : w0.y) >> ((j & 1) * 16);
+#if QWEN4_MAGIC_DECODE
+    const float f0 = float(half(qwen4_magic_u(w16 & 0xfu))), f1 = float(half(qwen4_magic_u(w16 & 0xf0u))),
+                f2 = float(half(qwen4_magic_u(w16 & 0xf00u))), f3 = float(half(qwen4_magic_u(w16 & 0xf000u)));
+#else
+    const float f0 = float(half(w16 & 0xfu)), f1 = float(half(w16 & 0xf0u)),
+                f2 = float(half(w16 & 0xf00u)), f3 = float(half(w16 & 0xf000u));
+#endif
+    ag0 += (x0 * f0 + x1 * f1 + x2 * f2 + x3 * f3);
+  }
+  float acc[1] = {sc0 * ag0 + sum * bs0};
+  return T(qwen4_lane_sum<1>(acc, lane));
+}
+"""
+
+    private static let pairedTgpDedupPreamble = """
+threadgroup uint u_exp[64], u_lo[64], u_hi[64], u_cnt[1];
+if (sg == 0u) {
+  const uint e0 = idx[lane], e1 = idx[lane + 32u];
+  uint lo0 = 0u, hi0 = 0u, lo1 = 0u, hi1 = 0u;
+  bool f0 = true, f1 = true;
+  #pragma clang loop unroll(disable)
+  for (ushort j = 0u; j < 32u; ++j) {
+    const uint o0 = simd_shuffle(e0, j), o1 = simd_shuffle(e1, j);
+    const bool m00 = (o0 == e0), m01 = (o1 == e0), m10 = (o0 == e1), m11 = (o1 == e1);
+    f0 = f0 && !(m00 && uint(j) < lane);
+    f1 = f1 && !m10 && !(m11 && uint(j) < lane);
+    lo0 |= m00 ? (1u << uint(j)) : 0u; hi0 |= m01 ? (1u << uint(j)) : 0u;
+    lo1 |= m10 ? (1u << uint(j)) : 0u; hi1 |= m11 ? (1u << uint(j)) : 0u;
+  }
+  const uint o0 = simd_prefix_exclusive_sum(uint(f0)), n0 = simd_sum(uint(f0));
+  const uint o1 = n0 + simd_prefix_exclusive_sum(uint(f1)), n1 = simd_sum(uint(f1));
+  if (f0) { u_exp[o0] = e0; u_lo[o0] = lo0; u_hi[o0] = hi0; }
+  if (f1) { u_exp[o1] = e1; u_lo[o1] = lo1; u_hi[o1] = hi1; }
+  if (lane == 0u) u_cnt[0] = n0 + n1;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const uint total_items = u_cnt[0] + 1u;
+"""
+
+    private static func pairedTgpDedupSource(sb: Bool, sb20i: Bool) -> String {
+        let sbPre = sb20i ? "const uint lut = mt_r[lane];\n" : ""
+        let sbLd: String
+        if sb20i {
+            sbLd = """
+    const uint pw0 = lane < 5u ? pk_r[first * 5u + lane] : 0u;
+    const uint2 w0 = uint2(*(const device packed_uint2*)(w_r + first * 64u + lane * 2u));
+    const float2 sbv = sb20i_row(pw0, 0u, lane >> 2, lut, mt_r);
+    const float sc0 = sbv.x, bs0 = sbv.y;
+"""
+        } else if sb {
+            sbLd = """
+    const uint g = first * 8u + (lane >> 2);
+    const uint2 w0 = uint2(*(const device packed_uint2*)(w_r + first * 64u + lane * 2u));
+    const ushort2 pair = as_type<ushort2>(sb_r[g]);
+    const float sc0 = float(as_type<T>(pair.x)), bs0 = float(as_type<T>(pair.y));
+"""
+        } else {
+            sbLd = """
+    const uint g = first * 8u + (lane >> 2);
+    const uint2 w0 = uint2(*(const device packed_uint2*)(w_r + first * 64u + lane * 2u));
+    const float sc0 = float(s_r[g]), bs0 = float(b_r[g]);
+"""
+        }
+        return """
+const uint n = threadgroup_position_in_grid.z;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+threadgroup T slot_val[8 * 8], shared_val[8];
+\(sbPre)\(pairedTgpDedupPreamble)
+uint base = 0u, phase = 0u;
+#pragma clang loop unroll(disable)
+while (base < total_items) {
+  const uint item = base + ((phase & 1u) == 0u ? sg : (uint(S) - 1u - sg));
+  base += uint(S); phase += 1u;
+  if (item >= total_items) break;
+  if (item == 0u) {
+    tail_shared8_unpack_once<T, 1, 8>(xs, w_s, s_s, b_s, n, lane, shared_val);
+  } else {
+    const uint u = item - 1u;
+    const uint eid = u_exp[u]; uint rlo = u_lo[u], rhi = u_hi[u];
+    const uint first = eid * N + n;
+\(sbLd)
+    while ((rlo | rhi) != 0u) {
+      const uint slot = rlo != 0u ? ctz(rlo) : (32u + ctz(rhi));
+      if (rlo != 0u) rlo &= rlo - 1u; else rhi &= rhi - 1u;
+      const T val = tail_routed4_dot_r1_packed<T>(xr + slot * 512u + lane * 16u, w0, sc0, bs0, lane);
+      if (lane == 0u) slot_val[slot] = T(float(val) * float(scores[slot]));
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && lane < 8u) {
+  const uint t = lane;
+  T acc = T(0.0f);
+  _Pragma("clang loop unroll(full)")
+  for (uint k = 0u; k < 8u; ++k) acc = T(float(acc) + float(slot_val[t * 8u + k]));
+  const T weighted = DedupSharedSigmoid()(gate[t]) * shared_val[t];
+  (t < 4u ? y : y2)[(t & 3u) * N + n] = acc + weighted;
+}
+"""
+    }
+
+    private static let pairedTgpDedupPlainKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_tgp_dedup",
+        inputNames: names + ["scores", "gate"], outputNames: ["y", "y2"],
+        source: pairedTgpDedupSource(sb: false, sb20i: false),
+        header: pairedTgpDedupHeader, ensureRowContiguous: true)
+    private static let pairedTgpDedupSBKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_tgp_dedup_sb",
+        inputNames: sbNames, outputNames: ["y", "y2"],
+        source: pairedTgpDedupSource(sb: true, sb20i: false),
+        header: pairedTgpDedupHeader, ensureRowContiguous: true)
+    private static let pairedTgpDedupSB20iKernel = MLXFast.metalKernel(
+        name: "qwen4_tail_paired_tgp_dedup_sb20i",
+        inputNames: sb20iNames, outputNames: ["y", "y2"],
+        source: pairedTgpDedupSource(sb: false, sb20i: true),
+        header: pairedTgpDedupHeader + "\n" + Qwen4ExpSB20Interleaved.decodeHeader, ensureRowContiguous: true)
+
+    static func pairedTgpDedupLaunch(
+        interleavedSB: Bool = false, sb20i: Bool = false, s: Int = 8
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        guard allowed, pairDedupMode.enabled, Qwen4ExpLaneSums.on("tail"),
+            !(interleavedSB && sb20i), (s == 4 || s == 8 || s == 16),
+            !interleavedSB || downSBMode.enabled,
+            !sb20i || Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled
+        else { return nil }
+        let k = sb20i ? pairedTgpDedupSB20iKernel : (interleavedSB ? pairedTgpDedupSBKernel : pairedTgpDedupPlainKernel)
+        return k.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("S", s)],
+            grid: (32, s, 2048), threadGroup: (32, s, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
 }

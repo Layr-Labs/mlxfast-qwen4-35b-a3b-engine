@@ -135,7 +135,8 @@ enum Qwen4ExpFinalHCFused {
             let up = mixer.inputMixWeightUp as? QuantizedLinear,
             ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedLinear.self),
             ObjectIdentifier(type(of: up)) == ObjectIdentifier(QuantizedLinear.self),
-            down.mode == .affine, down.bias == nil, down.bits == 8, down.groupSize == 64,
+            down.mode == .affine, down.bias == nil, down.bits == 8 || down.bits == 6,
+            down.groupSize == 64,
             down.scales.dtype == .bfloat16
         else { return false }
         let width = mixer.hcCount * mixer.hiddenSize
@@ -152,13 +153,13 @@ enum Qwen4ExpFinalHCFused {
             return true
         }
 
-        let zeroW = MLXArray.zeros([mixer.hcCount, down.weight.dim(1)], dtype: .uint32)
+        let zeroW = MLXArray.zeros([mixer.hcCount, width / 4], dtype: .uint32)
         let zeroS = MLXArray.zeros([mixer.hcCount, width / down.groupSize], dtype: .bfloat16)
         let zeroB = MLXArray.zeros([mixer.hcCount, width / down.groupSize], dtype: .bfloat16)
         eval(zeroW, zeroS, zeroB)
         let zeroInject = QuantizedLinear(
             weight: zeroW, bias: nil, scales: zeroS, biases: zeroB,
-            groupSize: down.groupSize, bits: down.bits, mode: .affine)
+            groupSize: down.groupSize, bits: 8, mode: .affine)
 
         if mixer.hcActOnce {
             _ = Qwen4ExpHCFused.preCheckActOnce(
