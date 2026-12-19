@@ -1,10 +1,8 @@
 // Copyright © 2026 Eigen Labs.
-
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-
 /// Greedy tokens of two adjacent four-row verify windows from a head that is
 /// screened in a rotated basis.
 ///
@@ -28,258 +26,246 @@ import MLXNN
 /// load against the paired head, on probes whose noise has no preferred
 /// direction, so that race undercounts what the rotation removes on text.
 struct Qwen4ExpSplitHead {
-    private typealias Launch = MLXFast.MLXFastKernel.Launch
-
-    private let rotation: MLXArray
-    private let mean: MLXArray
-    private let bank: [MLXArray]  // w4, w2, r2, sc, bounds, rs
-    private let rotate: Launch
-    private let terms: Launch
-    private let scan: Launch
-    private let seeds: Launch
-    private let list: Launch
-    private let refine: Launch
-    private let merge: Launch
-
-    /// `[tokensA, flagsA, tokensB, flagsB, state]`, or empty on error.
-    /// `seedTokens`: `[8]` int32, ignored where below 0 or not below the limit.
-    func run(
-        _ a: MLXArray, _ b: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray
-    ) -> [MLXArray] {
-        guard sources.count == 3, let y = rotate([a, b, rotation]).first,
-            case let x = terms([a, b, y, mean]), x.count == 3,
-            case let scanned = scan([x[1], x[2], bank[0], bank[1], bank[3], bank[4]]),
-            scanned.count == 2,
-            let bar = seeds([x[0], scanned[1], seedTokens] + sources).first,
-            let rows = list([scanned[0], bar]).first,
-            let state = refine(
-                [x[0], x[1], x[2], scanned[0], bar, rows, bank[2], bank[5]] + sources).first
-        else { return [] }
-        let out = merge([state])
-        return out.count == 4 ? out + [state] : []
-    }
-
-    // MARK: - Load
-
-    private static let mode: String =
-        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    static let enabled = !["0", "false", "off", "no"].contains(mode)
-
-    private static let n = Qwen4ExpPlaneHead.n
-    private static let fp4Columns = 1_024
-    private static let workers = 2_048
-    private static let chunk = 15_520
-
-    /// `[2048, 2048]` float16, strongest direction first. Read from weights only:
-    /// `D (sum_e E_e E_e^T) D`, `E_e` the experts' output projections and `D`
-    /// the RMS gain of the final hyper-connection norm.
-    static func basis(experts: MLXArray, scales: MLXArray, biases: MLXArray, norm: MLXArray) -> MLXArray? {
-        guard experts.shape == [256, 2048, 64], scales.shape == [256, 2048, 8],
-            biases.shape == scales.shape, norm.size == 8192
-        else { return nil }
-        return try? withError { error in
-            var gram = MLXArray.zeros([2048, 2048], dtype: .float32)
-            for first in stride(from: 0, to: 256, by: 32) {
-                let part = first ..< first + 32
-                let e = dequantized(
-                    experts[part], scales: scales[part], biases: biases[part], groupSize: 64, bits: 4
-                ).asType(.float32).transposed(1, 0, 2).reshaped([2048, -1])
-                gram = gram + matmul(e, e.transposed())
-                eval(gram)
-            }
-            let gain = 1 + norm.asType(.float32).reshaped([4, 2048])
-            let d = sqrt((gain * gain).mean(axis: 0))
-            gram = gram * d.expandedDimensions(axis: 0) * d.expandedDimensions(axis: 1)
-            gram = gram / gram.max()
-            let vectors = eigh(gram, stream: .cpu).1
-            let order = MLXArray((0 ..< 2048).map { Int32(2047 - $0) })
-            let rotation = contiguous(take(vectors, order, axis: 1).transposed().asType(.float16))
-            let finite = all(isFinite(rotation))
-            eval(rotation, finite)
-            try error.check()
-            return finite.item(Bool.self) ? rotation : nil
-        }
-    }
-
-    /// The packed head, or nil unless its tokens and flags equal the full head's
-    /// on every probe (and, with `=race`, it beats `current` at load).
-    static func prepare(
-        sources: [MLXArray], basis: MLXArray, limit: Int, probes: [MLXArray],
-        full: @escaping (MLXArray) -> MLXArray,
-        current: @escaping (MLXArray, MLXArray) -> [MLXArray]
-    ) -> Qwen4ExpSplitHead? {
-        guard enabled, sources.count == 3, Qwen4ExpPlaneHead.seedV3WideSource != nil else {
-            return nil
-        }
-        let start = DispatchTime.now().uptimeNanoseconds
-        var verdict = "unavailable"
-        let built: Qwen4ExpSplitHead? = try? withError { error -> Qwen4ExpSplitHead? in
-            guard let head = Self(sources: sources, rotation: basis, limit: limit) else { return nil }
-            try error.check()
-            let none = MLXArray([Int32](repeating: -1, count: 8))
-            var pairs = [(MLXArray, MLXArray)]()
-            for (i, x) in probes.enumerated() {
-                let a = contiguous(x[0..., 0 ..< 4, 0...])
-                let b = contiguous(x[0..., 4 ..< 8, 0...])
-                guard let want = CBv2ParallelArgMax.pick(
-                    full(x).reshaped([8, n]), validVocab: limit)
-                else { return nil }
-                let other = MLXArray((0 ..< 8).map { Int32($0 == 7 ? n - 1 : (i * 131 + $0 * 997) % limit) })
-                var checks = [MLXArray]()
-                for hint in i % 8 == 0 ? [none, want.tokens.asType(.int32), other] : [none] {
-                    let got = head.run(a, b, sources, seedTokens: hint)
-                    guard got.count == 5 else { return nil }
-                    let tokens = concatenated([got[0], got[2]]), flags = concatenated([got[1], got[3]])
-                    checks += [
-                        all(flags .== want.nonFinite),
-                        all((tokens .== want.tokens) .|| (want.nonFinite .!= 0)),
-                    ]
-                }
-                eval(checks)
-                try error.check()
-                guard checks.allSatisfy({ $0.item(Bool.self) }) else {
-                    verdict = "probe MISMATCH"
-                    return nil
-                }
-                if pairs.count < 3 { pairs.append((a, b)) }
-            }
-            let faster = try mode != "race" || Qwen4ExpKernelChoice.preferAlternative(
-                "plane head split vs pair8", outputs: 4
-            ) { alternative, i in
-                let (a, b) = pairs[i % 3]
-                return Array(
-                    (alternative ? head.run(a, b, sources, seedTokens: none) : current(a, b)).prefix(4))
-            }
-            try error.check()
-            verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no")"
-            return faster ? head : nil
-        }
-        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        FileHandle.standardError.write(
-            Data("[qwen4-plane-head-split] \(verdict), \(String(format: "%.0f", ms)) ms\n".utf8))
-        return built
-    }
-
-    private init?(sources: [MLXArray], rotation: MLXArray, limit: Int) {
-        let k4 = Self.fp4Columns, k2 = 2048 - Self.fp4Columns
-        let rot = rotation.asType(.float32)
-        // A row's fixed allowance is scaled by the rotated input's block norms, so the
-        // stored rotation must not shrink any input by more than the allowance's 2^-5.
-        // `|R R^T - I|` in the row-sum norm bounds how far its singular values are from 1.
-        let defect = abs(matmul(rot, rot.transposed()) - MLXArray.eye(2048, dtype: .float32))
-            .sum(axis: 1).max()
-        eval(defect)
-        guard defect.item(Float.self) <= 0x1p-5 else { return nil }
-        func rows(_ first: Int) -> MLXArray {
-            let part = first ..< min(first + Self.chunk, Self.n)
-            // In float32: the kernel computes in the type of its scales, and bf16
-            // rows would differ from the exact score's by more than the bounds allow.
-            return dequantized(
-                sources[0][part], scales: sources[1][part].asType(.float32),
-                biases: sources[2][part].asType(.float32), groupSize: 64, bits: 6)
-        }
-        let starts = Array(stride(from: 0, to: Self.n, by: Self.chunk))
-        var total = MLXArray.zeros([2048], dtype: .float32)
-        for first in starts {
-            let part = rows(first)
-            total = total + part[0 ..< min(part.dim(0), max(limit - first, 0))].sum(axis: 0)
-            eval(total)
-        }
-        let mean = total / Float(limit)
-        let meanNorm = sqrt((mean * mean).sum())
-        var parts = [[MLXArray]]()
-        for first in starts {
-            let w = rows(first) - mean
-            let turned = matmul(w, rot.transposed())
-            let lost = w - matmul(turned, rot)
-            let part = first ..< first + w.dim(0)
-            let reach = 63 * abs(sources[1][part].asType(.float32)) + abs(sources[2][part].asType(.float32))
-            // What every bound of a row adds: the part of the row the stored rotation
-            // misses, the rounding of the rotated input and of the exact score, the mean's dot.
-            let extra =
-                (sqrt((lost * lost).sum(axis: 1)) + sqrt(64 * (reach * reach).sum(axis: 1)) * 0x1p-12
-                    + meanNorm * 0x1p-16) * (1 + 0x1p-5)
-            let packed = Self.packKernel(
-                [turned, extra], template: [("K4", k4), ("K2", k2)],
-                grid: (32, 8, w.dim(0)), threadGroup: (32, 8, 1),
-                outputShapes: [
-                    [w.dim(0), k4 / 2], [w.dim(0), k2 / 4], [w.dim(0), k2 / 4], [w.dim(0), 2],
-                    [w.dim(0), 8], [w.dim(0), k2 / 128],
-                ],
-                outputDTypes: [.uint8, .uint8, .uint8, .float16, .float16, .float16])
-            guard packed.count == 6 else { return nil }
-            eval(packed)
-            parts.append(packed)
-        }
-        self.bank = (0 ..< 6).map { i in contiguous(concatenated(parts.map { $0[i] })) }
-        self.rotation = rotation
-        self.mean = contiguous(mean)
-        eval(bank + [self.mean])
-
-        let blocks = (limit + 31) / 32
-        let shape: [(String, any KernelTemplateArg)] = [
-            ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("K4", k4), ("K2", k2),
-        ]
-        rotate = Self.rotateKernel.prepare(
-            template: [("T", DType.bfloat16)], grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[8, 2048]], outputDTypes: [.float32])
-        terms = Self.termsKernel.prepare(
-            template: shape, grid: (256, 8, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[8, 8, 288], [8, 2048], [8, 24]], outputDTypes: [.float32, .float16, .float32])
-        scan = Self.scanKernel.prepare(
-            template: shape, grid: (64, 1, blocks), threadGroup: (64, 1, 1),
-            outputShapes: [[Self.n, 8], [blocks, 8]], outputDTypes: [.uint16, .uint32])
-        seeds = Self.seedKernel.prepare(
-            template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", blocks)],
-            grid: (1024, 1, 8), threadGroup: (1024, 1, 1), outputShapes: [[8]], outputDTypes: [.uint32])
-        list = Self.listKernel.prepare(
-            template: [("LIMIT", limit)], grid: (blocks * 32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[Self.n + 1]], outputDTypes: [.uint32], initValue: 0)
-        refine = Self.refineKernel.prepare(
-            template: shape + [("WORKERS", Self.workers)],
-            grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
-            outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0)
-        merge = Qwen4ExpPlaneHead.mergePair8Kernel.prepare(
-            grid: (8, 1, 1), threadGroup: (8, 1, 1),
-            outputShapes: [[4], [4], [4], [4]], outputDTypes: [.int32, .int32, .int32, .int32])
-    }
-
-    // MARK: - Kernels
-
-    private static let rotateKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_rotate", inputNames: ["a", "b", "rot"], outputNames: ["y"],
-        source: rotateSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
-    private static let termsKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_terms", inputNames: ["a", "b", "y", "mean"],
-        outputNames: ["terms", "scan_x", "meta"],
-        source: termsSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
-    private static let scanKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_scan", inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
-        outputNames: ["limits", "part_best"],
-        source: scanSource, header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
-    private static let seedKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_seed",
-        inputNames: ["terms", "part_best", "seed_tokens", "w", "scales", "biases"], outputNames: ["seeds"],
-        source: Qwen4ExpPlaneHead.seedV3WideSource ?? "", header: Qwen4ExpPlaneHead.headerV3,
-        ensureRowContiguous: true)
-    private static let listKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_list", inputNames: ["limits", "seeds"], outputNames: ["list"],
-        source: listSource, ensureRowContiguous: true, atomicOutputs: true)
-    private static let refineKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_refine",
-        inputNames: [
-            "terms", "scan_x", "meta", "limits", "seeds", "list", "r2", "rs", "w", "scales", "biases",
-        ],
-        outputNames: ["state"],
-        source: refineSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true,
-        atomicOutputs: true)
-    private static let packKernel = MLXFast.metalKernel(
-        name: "qwen4_split_head_pack", inputNames: ["wr", "extra"],
-        outputNames: ["w4", "w2", "r2", "sc", "bounds", "rs"],
-        source: packSource, header: Qwen4ExpPlaneHead.headerV3 + "\n" + packHelpers, ensureRowContiguous: true)
-
-    /// One row of the rotation times the eight inputs.
+private typealias Launch = MLXFast.MLXFastKernel.Launch
+private let rotation: MLXArray
+private let mean: MLXArray
+private let bank: [MLXArray]  // w4, w2, r2, sc, bounds, rs
+private let rotate: Launch
+private let terms: Launch
+private let scan: Launch
+private let seeds: Launch
+private let list: Launch
+private let refine: Launch
+private let merge: Launch
+/// `[tokensA, flagsA, tokensB, flagsB, state]`, or empty on error.
+/// `seedTokens`: `[8]` int32, ignored where below 0 or not below the limit.
+func run(
+_ a: MLXArray, _ b: MLXArray, _ sources: [MLXArray], seedTokens: MLXArray
+) -> [MLXArray] {
+guard sources.count == 3, let y = rotate([a, b, rotation]).first,
+case let x = terms([a, b, y, mean]), x.count == 3,
+case let scanned = scan([x[1], x[2], bank[0], bank[1], bank[3], bank[4]]),
+scanned.count == 2,
+let bar = seeds([x[0], scanned[1], seedTokens] + sources).first,
+let rows = list([scanned[0], bar]).first,
+let state = refine(
+[x[0], x[1], x[2], scanned[0], bar, rows, bank[2], bank[5]] + sources).first
+else { return [] }
+let out = merge([state])
+return out.count == 4 ? out + [state] : []
+}
+// MARK: - Load
+private static let mode: String =
+(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+static let enabled = !["0", "false", "off", "no"].contains(mode)
+private static let n = Qwen4ExpPlaneHead.n
+private static let fp4Columns = 1_024
+private static let workers = 2_048
+private static let chunk = 15_520
+/// `[2048, 2048]` float16, strongest direction first. Read from weights only:
+/// `D (sum_e E_e E_e^T) D`, `E_e` the experts' output projections and `D`
+/// the RMS gain of the final hyper-connection norm.
+static func basis(experts: MLXArray, scales: MLXArray, biases: MLXArray, norm: MLXArray) -> MLXArray? {
+guard experts.shape == [256, 2048, 64], scales.shape == [256, 2048, 8],
+biases.shape == scales.shape, norm.size == 8192
+else { return nil }
+return try? withError { error in
+var gram = MLXArray.zeros([2048, 2048], dtype: .float32)
+for first in stride(from: 0, to: 256, by: 32) {
+let part = first ..< first + 32
+let e = dequantized(
+experts[part], scales: scales[part], biases: biases[part], groupSize: 64, bits: 4
+).asType(.float32).transposed(1, 0, 2).reshaped([2048, -1])
+gram = gram + matmul(e, e.transposed())
+eval(gram)
+}
+let gain = 1 + norm.asType(.float32).reshaped([4, 2048])
+let d = sqrt((gain * gain).mean(axis: 0))
+gram = gram * d.expandedDimensions(axis: 0) * d.expandedDimensions(axis: 1)
+gram = gram / gram.max()
+let vectors = eigh(gram, stream: .cpu).1
+let order = MLXArray((0 ..< 2048).map { Int32(2047 - $0) })
+let rotation = contiguous(take(vectors, order, axis: 1).transposed().asType(.float16))
+let finite = all(isFinite(rotation))
+eval(rotation, finite)
+try error.check()
+return finite.item(Bool.self) ? rotation : nil
+}
+}
+/// The packed head, or nil unless its tokens and flags equal the full head's
+/// on every probe (and, with `=race`, it beats `current` at load).
+static func prepare(
+sources: [MLXArray], basis: MLXArray, limit: Int, probes: [MLXArray],
+full: @escaping (MLXArray) -> MLXArray,
+current: @escaping (MLXArray, MLXArray) -> [MLXArray]
+) -> Qwen4ExpSplitHead? {
+guard enabled, sources.count == 3, Qwen4ExpPlaneHead.seedV3WideSource != nil else {
+return nil
+}
+let start = DispatchTime.now().uptimeNanoseconds
+var verdict = "unavailable"
+let built: Qwen4ExpSplitHead? = try? withError { error -> Qwen4ExpSplitHead? in
+guard let head = Self(sources: sources, rotation: basis, limit: limit) else { return nil }
+try error.check()
+let none = MLXArray([Int32](repeating: -1, count: 8))
+var pairs = [(MLXArray, MLXArray)]()
+for (i, x) in probes.enumerated() {
+let a = contiguous(x[0..., 0 ..< 4, 0...])
+let b = contiguous(x[0..., 4 ..< 8, 0...])
+guard let want = CBv2ParallelArgMax.pick(
+full(x).reshaped([8, n]), validVocab: limit)
+else { return nil }
+let other = MLXArray((0 ..< 8).map { Int32($0 == 7 ? n - 1 : (i * 131 + $0 * 997) % limit) })
+var checks = [MLXArray]()
+for hint in i % 8 == 0 ? [none, want.tokens.asType(.int32), other] : [none] {
+let got = head.run(a, b, sources, seedTokens: hint)
+guard got.count == 5 else { return nil }
+let tokens = concatenated([got[0], got[2]]), flags = concatenated([got[1], got[3]])
+checks += [
+all(flags .== want.nonFinite),
+all((tokens .== want.tokens) .|| (want.nonFinite .!= 0)),
+]
+}
+eval(checks)
+try error.check()
+guard checks.allSatisfy({ $0.item(Bool.self) }) else {
+verdict = "probe MISMATCH"
+return nil
+}
+if pairs.count < 3 { pairs.append((a, b)) }
+}
+let faster = try mode != "race" || Qwen4ExpKernelChoice.preferAlternative(
+"plane head split vs pair8", outputs: 4
+) { alternative, i in
+let (a, b) = pairs[i % 3]
+return Array(
+(alternative ? head.run(a, b, sources, seedTokens: none) : current(a, b)).prefix(4))
+}
+try error.check()
+verdict = "\(probes.count)/\(probes.count) probes ok, selected=\(faster ? "yes" : "no")"
+return faster ? head : nil
+}
+let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+FileHandle.standardError.write(
+Data("[qwen4-plane-head-split] \(verdict), \(String(format: "%.0f", ms)) ms\n".utf8))
+return built
+}
+private init?(sources: [MLXArray], rotation: MLXArray, limit: Int) {
+let k4 = Self.fp4Columns, k2 = 2048 - Self.fp4Columns
+let rot = rotation.asType(.float32)
+// A row's fixed allowance is scaled by the rotated input's block norms, so the
+// stored rotation must not shrink any input by more than the allowance's 2^-5.
+// `|R R^T - I|` in the row-sum norm bounds how far its singular values are from 1.
+let defect = abs(matmul(rot, rot.transposed()) - MLXArray.eye(2048, dtype: .float32))
+.sum(axis: 1).max()
+eval(defect)
+guard defect.item(Float.self) <= 0x1p-5 else { return nil }
+func rows(_ first: Int) -> MLXArray {
+let part = first ..< min(first + Self.chunk, Self.n)
+// In float32: the kernel computes in the type of its scales, and bf16
+// rows would differ from the exact score's by more than the bounds allow.
+return dequantized(
+sources[0][part], scales: sources[1][part].asType(.float32),
+biases: sources[2][part].asType(.float32), groupSize: 64, bits: 6)
+}
+let starts = Array(stride(from: 0, to: Self.n, by: Self.chunk))
+var total = MLXArray.zeros([2048], dtype: .float32)
+for first in starts {
+let part = rows(first)
+total = total + part[0 ..< min(part.dim(0), max(limit - first, 0))].sum(axis: 0)
+eval(total)
+}
+let mean = total / Float(limit)
+let meanNorm = sqrt((mean * mean).sum())
+var parts = [[MLXArray]]()
+for first in starts {
+let w = rows(first) - mean
+let turned = matmul(w, rot.transposed())
+let lost = w - matmul(turned, rot)
+let part = first ..< first + w.dim(0)
+let reach = 63 * abs(sources[1][part].asType(.float32)) + abs(sources[2][part].asType(.float32))
+// What every bound of a row adds: the part of the row the stored rotation
+// misses, the rounding of the rotated input and of the exact score, the mean's dot.
+let extra =
+(sqrt((lost * lost).sum(axis: 1)) + sqrt(64 * (reach * reach).sum(axis: 1)) * 0x1p-12
++ meanNorm * 0x1p-16) * (1 + 0x1p-5)
+let packed = Self.packKernel(
+[turned, extra], template: [("K4", k4), ("K2", k2)],
+grid: (32, 8, w.dim(0)), threadGroup: (32, 8, 1),
+outputShapes: [
+[w.dim(0), k4 / 2], [w.dim(0), k2 / 4], [w.dim(0), k2 / 4], [w.dim(0), 2],
+[w.dim(0), 8], [w.dim(0), k2 / 128],
+],
+outputDTypes: [.uint8, .uint8, .uint8, .float16, .float16, .float16])
+guard packed.count == 6 else { return nil }
+eval(packed)
+parts.append(packed)
+}
+self.bank = (0 ..< 6).map { i in contiguous(concatenated(parts.map { $0[i] })) }
+self.rotation = rotation
+self.mean = contiguous(mean)
+eval(bank + [self.mean])
+let blocks = (limit + 31) / 32
+let shape: [(String, any KernelTemplateArg)] = [
+("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n), ("K4", k4), ("K2", k2),
+]
+rotate = Self.rotateKernel.prepare(
+template: [("T", DType.bfloat16)], grid: (2048 * 32, 1, 1), threadGroup: (32, 1, 1),
+outputShapes: [[8, 2048]], outputDTypes: [.float32])
+terms = Self.termsKernel.prepare(
+template: shape, grid: (256, 8, 1), threadGroup: (256, 1, 1),
+outputShapes: [[8, 8, 288], [8, 2048], [8, 24]], outputDTypes: [.float32, .float16, .float32])
+scan = Self.scanKernel.prepare(
+template: shape, grid: (64, 1, blocks), threadGroup: (64, 1, 1),
+outputShapes: [[Self.n, 8], [blocks, 8]], outputDTypes: [.uint16, .uint32])
+seeds = Self.seedKernel.prepare(
+template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", blocks)],
+grid: (1024, 1, 8), threadGroup: (1024, 1, 1), outputShapes: [[8]], outputDTypes: [.uint32])
+list = Self.listKernel.prepare(
+template: [("LIMIT", limit)], grid: (blocks * 32, 1, 1), threadGroup: (32, 1, 1),
+outputShapes: [[Self.n + 1]], outputDTypes: [.uint32], initValue: 0)
+refine = Self.refineKernel.prepare(
+template: shape + [("WORKERS", Self.workers)],
+grid: (Self.workers * 32, 1, 1), threadGroup: (32, 1, 1),
+outputShapes: [[41]], outputDTypes: [.uint32], initValue: 0)
+merge = Qwen4ExpPlaneHead.mergePair8Kernel.prepare(
+grid: (8, 1, 1), threadGroup: (8, 1, 1),
+outputShapes: [[4], [4], [4], [4]], outputDTypes: [.int32, .int32, .int32, .int32])
+}
+// MARK: - Kernels
+private static let rotateKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_rotate", inputNames: ["a", "b", "rot"], outputNames: ["y"],
+source: rotateSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+private static let termsKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_terms", inputNames: ["a", "b", "y", "mean"],
+outputNames: ["terms", "scan_x", "meta"],
+source: termsSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true)
+private static let scanKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_scan", inputNames: ["scan_x", "meta", "w4", "w2", "sc", "bounds"],
+outputNames: ["limits", "part_best"],
+source: scanSource, header: Qwen4ExpPlaneHead.headerPair8NAX, ensureRowContiguous: true)
+private static let seedKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_seed",
+inputNames: ["terms", "part_best", "seed_tokens", "w", "scales", "biases"], outputNames: ["seeds"],
+source: Qwen4ExpPlaneHead.seedV3WideSource ?? "", header: Qwen4ExpPlaneHead.headerV3,
+ensureRowContiguous: true)
+private static let listKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_list", inputNames: ["limits", "seeds"], outputNames: ["list"],
+source: listSource, ensureRowContiguous: true, atomicOutputs: true)
+private static let refineKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_refine",
+inputNames: [
+"terms", "scan_x", "meta", "limits", "seeds", "list", "r2", "rs", "w", "scales", "biases",
+],
+outputNames: ["state"],
+source: refineSource, header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true,
+atomicOutputs: true)
+private static let packKernel = MLXFast.metalKernel(
+name: "qwen4_split_head_pack", inputNames: ["wr", "extra"],
+outputNames: ["w4", "w2", "r2", "sc", "bounds", "rs"],
+source: packSource, header: Qwen4ExpPlaneHead.headerV3 + "\n" + packHelpers, ensureRowContiguous: true)
+/// One row of the rotation times the eight inputs.
     private static let rotateSource = """
         const uint row = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup;
         float sums[8] = {};
@@ -297,9 +283,8 @@ struct Qwen4ExpSplitHead {
           if (lane == 0u) y[t * 2048u + row] = v;
         }
         """
-
-    /// The exact score's terms, the rotated input over its norm, and per input
-    /// 8 block norms, the norm, the mean's dot and 1.5 times the two-bit columns' sum.
+/// The exact score's terms, the rotated input over its norm, and per input
+/// 8 block norms, the norm, the mean's dot and 1.5 times the two-bit columns' sum.
     private static let termsSource = """
         const uint t = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup, block = simdgroup_index_in_threadgroup;
@@ -356,7 +341,6 @@ struct Qwen4ExpSplitHead {
           mt[16] = 1.5f * total;
         }
         """
-
     private static let scanSource = """
         const uint tg = threadgroup_position_in_grid.z, tid = thread_position_in_threadgroup.x;
         const uint row0 = tg * 32u;
@@ -424,8 +408,7 @@ struct Qwen4ExpSplitHead {
           part_best[tg * 8u + tid] = best;
         }
         """
-
-    /// `list[0]` rows follow: the row in 18 bits, then one bit per input.
+/// `list[0]` rows follow: the row in 18 bits, then one bit per input.
     private static let listSource = """
         const uint lane = thread_index_in_simdgroup;
         const uint row = threadgroup_position_in_grid.x * 32u + lane;
@@ -440,7 +423,6 @@ struct Qwen4ExpSplitHead {
         at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
         if (hit != 0u) atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
         """
-
     private static let refineSource = """
         const uint lane = thread_index_in_simdgroup, total = list[0];
         constexpr int B4 = K4 / 256, B2 = K2 / 256;
@@ -493,7 +475,6 @@ struct Qwen4ExpSplitHead {
           atomic_fetch_add_explicit(&state[40], (scored + 3u) / 4u, memory_order_relaxed);
         }
         """
-
     private static let packHelpers = """
         inline uint split_code4(float v, thread float& q) {
           constexpr float level[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -535,9 +516,8 @@ struct Qwen4ExpSplitHead {
           return h;
         }
         """
-
-    /// Codes, one scale per format, the limits' bounds, and the second two bits
-    /// with their scale and how much they lower each bound.
+/// Codes, one scale per format, the limits' bounds, and the second two bits
+/// with their scale and how much they lower each bound.
     private static let packSource = """
         const uint lane = thread_index_in_simdgroup, band = simdgroup_index_in_threadgroup;
         const uint row = threadgroup_position_in_grid.z;
