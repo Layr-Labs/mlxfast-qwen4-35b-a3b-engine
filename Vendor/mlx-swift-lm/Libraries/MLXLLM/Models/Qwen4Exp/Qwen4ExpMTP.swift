@@ -1058,6 +1058,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
+
+        /// A continuous run of eight accepted four-row windows covers
+        /// one wide pass. Keep the accumulated evidence test for runs
+        /// interrupted by ordinary drafts, and the veto after a copy miss.
+        func wideCopyReady(ahead: Int = 0) -> Bool {
+            guard copySpansBroken == 0 else { return false }
+            return fullCopyStreak + ahead >= 8
+                || (copyWindowsHeld + ahead >= 8 && copiedTokensHeld + 3 * ahead >= 48)
+        }
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
         /// to 39 layers when they do not; with the estimated costs it beats
@@ -2522,8 +2531,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
-            && state.copiedTokensHeld >= 48
+        return state.wideCopyReady()
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -4116,6 +4124,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
+        // Keep the adjacent window. If both windows hold, their paired
+        // lead would prepare the first layers of a pair the wide verifier
+        // cannot adopt. Only suppress that lookahead on a capable target.
+        // The planner still checks the actual proposal and all constraints.
+        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
+            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
+        {
+            return nil
+        }
         return copy.predictNextLongCopyWindow(
             currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }

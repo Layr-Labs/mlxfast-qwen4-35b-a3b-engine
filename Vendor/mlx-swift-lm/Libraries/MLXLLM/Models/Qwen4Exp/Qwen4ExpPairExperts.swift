@@ -946,21 +946,18 @@ extension Qwen4ExpPairExperts {
         live && wideLock.withLock { wideSelected[windows] != nil }
     }
 
-    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ windows: [MLXArray]) -> [MLXArray]? {
-        let n = windows.count
-        guard live, n % 2 == 0, let sel = wideLock.withLock({ wideSelected[n] }),
-            windows.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 }),
-            let banks = ExpertBanks(block)
+    /// Preserve the full activation through router, front and tail. This
+    /// path is published only after checking scores and expert outputs.
+    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+        guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
+            let sel = wideLock.withLock({ wideSelected[8] }),
+            let banks = ExpertBanks(block),
+            let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
-        var logits = [MLXArray]()
-        for p in 0 ..< n / 2 {
-            guard let l = scores(block.gate, windows[2 * p], windows[2 * p + 1]) else { return nil }
-            logits += [l.0.reshaped(4, 256), l.1.reshaped(4, 256)]
-        }
-        var inputs = [concatenated(windows, axis: 1)]
+        var inputs = [x]
         for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
-        inputs += [routed.weight, routed.scales, routed.biases, concatenated(logits, axis: 0)]
+        inputs += [routed.weight, routed.scales, routed.biases, logits]
         let f = sel.front(inputs)
         guard f.count == 5 else { return nil }
         var tailInputs = [
@@ -982,8 +979,7 @@ extension Qwen4ExpPairExperts {
         tailInputs += [f[4], f[1]]
         let out = sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
-        let y = out[0]
-        return (0 ..< n).map { y[(4 * $0) ..< (4 * $0 + 4), 0...].expandedDimensions(axis: 0) }
+        return [out[0].reshaped(1, 32, 2048)]
     }
 
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
@@ -1013,11 +1009,23 @@ extension Qwen4ExpPairExperts {
                 let x = (MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))) * f).asType(.bfloat16)
                 var ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
                 if j == 3 { ws = Array(repeating: ws[0], count: n) }
-                let want = ws.map { l.mlp($0) }
-                guard let got = wideExperts(l.mlp, ws), got.count == n, try Qwen4ExpExpertFront.matches(want, got) else { return false }
+                let input = j == 3 ? concatenated(ws, axis: 1) : x
+                var reference = [MLXArray]()
+                for p in stride(from: 0, to: n, by: 2) {
+                    guard let pair = scores(l.mlp.gate, ws[p], ws[p + 1]) else { return false }
+                    reference += [pair.0.reshaped(4, 256), pair.1.reshaped(4, 256)]
+                }
+                guard let routed = Qwen4ExpRouterGEMV.applyWide(l.mlp.gate, input),
+                    try Qwen4ExpExpertFront.matches([concatenated(reference, axis: 0)], [routed])
+                else { return false }
+                let want = [concatenated(ws.map { l.mlp($0) }, axis: 1)]
+                guard let got = wideExperts(l.mlp, input),
+                    try Qwen4ExpExpertFront.matches(want, got)
+                else { return false }
                 for _ in 0 ..< 2 {
-                    guard let tr = l.wideExperts.run(l.mlp, ws) else { break }
-                    guard try Qwen4ExpExpertFront.matches(want, tr) else { return false }
+                    guard let tr = l.wideExperts.run(l.mlp, input),
+                        try Qwen4ExpExpertFront.matches(want, tr)
+                    else { return false }
                 }
             }
         }
@@ -1026,8 +1034,7 @@ extension Qwen4ExpPairExperts {
     private static func warmWideTraces(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
         for (i, l) in layers.enumerated() {
             let x = MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5757_0000 + 64 * n + i))).asType(.bfloat16)
-            let ws = (0 ..< n).map { contiguous(x[0..., (4 * $0) ..< (4 * $0 + 4), 0...]) }
-            guard let out = l.wideExperts.run(l.mlp, ws) else { continue }
+            guard let out = l.wideExperts.run(l.mlp, x) else { return false }
             try checkedEval(out)
         }
         return true
@@ -1036,14 +1043,14 @@ extension Qwen4ExpPairExperts {
 final class Qwen4ExpWideBlock: @unchecked Sendable {
     private let lock = NSLock()
     private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
-    func run(_ block: Qwen35SparseMoeBlock, _ ws: [MLXArray]) -> [MLXArray]? {
-        let n = ws.count
+    func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+        let n = 8
         guard Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
             SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
-            !CBv2ForwardShapeObservation.isActive, ws.allSatisfy({ $0.shape == [1, 4, 2048] && $0.dtype == .bfloat16 })
+            !CBv2ForwardShapeObservation.isActive, x.shape == [1, 32, 2048], x.dtype == .bfloat16
         else { return nil }
-        let out = trace(block, windows: n)(ws)
-        guard out.count == n else { return nil }
+        let out = trace(block, windows: n)([x])
+        guard out.count == 1 else { return nil }
         Qwen4ExpPairExperts.wideServed += 1; return out
     }
     func reset() { lock.withLock { compiled = [:] } }
@@ -1051,7 +1058,7 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
         lock.withLock {
             if let f = compiled[n] { return f }
             nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.wideExperts(block, a) ?? []
+                Qwen4ExpPairExperts.wideExperts(block, a[0]) ?? []
             }
             let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[n] = r; return r
         }
