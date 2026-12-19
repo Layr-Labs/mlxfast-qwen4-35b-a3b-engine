@@ -83,7 +83,7 @@ enum Qwen4ExpGDNDeferred {
 
     /// One mode for every recurrent layer of a verify transaction.
     static func active(positions: Int) -> Bool {
-        enabledByEnvironment && verified && positions >= 2 && supports(positions: positions)
+        enabledByEnvironment && verified && positions >= 2 && positions <= 16
     }
 
     // MARK: kernels
@@ -1059,9 +1059,6 @@ extension Qwen4ExpTextModel {
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4ExpGDNDeferred.selfCheck(gdn, vectorState: layer.vecGDNState)
-        if !CBv2CopiedWide.widths.isEmpty {
-            Qwen4ExpGDNDeferred.prepareWide(gdn, vectorState: layer.vecGDNState)
-        }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-gdn-deferred] load-time self-check: \(result.checked) probes, "
@@ -1198,13 +1195,6 @@ extension Qwen35GatedDeltaNet {
         }
         // A replay guard miss must use the committed lazy fold for both step and commit.
         let pending = fused == nil ? nil : candidate
-        if fused == nil, vec,
-            let wide = Qwen4ExpGDNDeferred.wideStep(
-                self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmState)
-        {
-            fused = wide.step
-        }
-        if fused == nil, S > 16 { return nil }
         if fused == nil {
             func ordinary(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.step(
