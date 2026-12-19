@@ -216,6 +216,49 @@ final class Qwen4ExpMTPContextCopy {
         return nil
     }
 
+    /// Seam jump (`DARKBLOOM_QWEN4_MTP_COPY_SEAM_JUMP`, on by default; `0/off`
+    /// restores the parent's proposals exactly). At the seam (see `seamSource`)
+    /// the source holds the separator before the copy's own start; the copy
+    /// proposes source tokens past the seam one position on (the separator is
+    /// skipped). Where the target does not skip it, the draft at the seam is
+    /// rejected either way. Needs `generalResumeEnabled` (the anchor that
+    /// carries the skipped alignment). Proposals only. Read once.
+    nonisolated(unsafe) static var seamJumpEnabled: Bool = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_SEAM_JUMP")
+    /// Target position at which `lastLongAnchor` crossed a seam by the jump;
+    /// nil when the anchor is a plain verbatim one.
+    private var jumpTarget: Int?
+
+    /// Source index of the seam ahead of the alignment `tail` ~ `end`: the
+    /// verbatim match there is at least `maximumMatch` tokens (counted without
+    /// cap) and its seam lies after `end`. nil otherwise. Reads only.
+    private func seamAhead(tail: Int, end: Int) -> Int? {
+        guard Self.seamJumpEnabled, Self.generalResumeEnabled, end >= 0, end < tail else {
+            return nil
+        }
+        var matched = 0
+        while matched <= end && tokens[end - matched] == tokens[tail - matched] {
+            matched += 1
+        }
+        guard matched >= Self.maximumMatch else { return nil }
+        // A run that began at a jump ends at the skip, not at a separator: no seam.
+        if let j = jumpTarget, tail - matched + 1 == j { return nil }
+        let seam = tail - matched - 1
+        return seam > end && seam + 1 < tail ? seam : nil
+    }
+
+    /// Source index of copy offset `k` from `first`, past a `seam` skipped.
+    private static func sourceIndex(_ first: Int, _ k: Int, seam: Int?) -> Int {
+        if let seam, first + k >= seam { return first + k + 1 }
+        return first + k
+    }
+
+    /// The anchor that crossed a seam by the jump, while it still ends at `tail`.
+    private func jumpedAnchor(tail: Int) -> Anchor? {
+        guard jumpTarget != nil, let a = lastLongAnchor, a.targetEnd == tail else { return nil }
+        return a
+    }
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed
@@ -273,6 +316,7 @@ final class Qwen4ExpMTPContextCopy {
             return
         }
         lastLongAnchor = Anchor(targetEnd: targetEnd, sourceEnd: sourceEnd, length: length)
+        jumpTarget = nil
     }
 
     private func canResumeAgain(start: Int, anchorEnd: Int) -> Bool {
@@ -415,6 +459,14 @@ final class Qwen4ExpMTPContextCopy {
                     lastLongAnchor = Anchor(
                         targetEnd: end, sourceEnd: nextSource,
                         length: min(Self.maximumMatch, a.length + 1))
+                } else if Self.seamJumpEnabled,
+                    seamAhead(tail: end - 1, end: a.sourceEnd) == nextSource,
+                    tokens[nextSource + 1] == token
+                {
+                    // The target skipped the separator at the seam: carry the anchor.
+                    lastLongAnchor = Anchor(
+                        targetEnd: end, sourceEnd: nextSource + 1, length: a.length)
+                    jumpTarget = end
                 }
             }
         }
@@ -424,6 +476,7 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        jumpTarget = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -640,11 +693,28 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
             }
         }
+        // Right after a seam jump the 3-gram index has no match at the new alignment yet.
+        if let a = jumpedAnchor(tail: tail), a.length > bestLength {
+            bestEnd = a.sourceEnd
+            bestLength = a.length
+        }
         guard bestLength >= enter else { return ([], 0) }
         let first = bestEnd + 1
-        let last = min(tokens.count, first + limit)
-        guard last - first >= Self.minimumCopy else { return ([], 0) }
-        return (tokens[first ..< last].map(Int.init), bestLength)
+        let seam = bestLength == Self.maximumMatch ? seamAhead(tail: tail, end: bestEnd) : nil
+        if seam == nil {
+            let last = min(tokens.count, first + limit)
+            guard last - first >= Self.minimumCopy else { return ([], 0) }
+            return (tokens[first ..< last].map(Int.init), bestLength)
+        }
+        var drafts: [Int] = []
+        drafts.reserveCapacity(limit)
+        for k in 0 ..< limit {
+            let i = Self.sourceIndex(first, k, seam: seam)
+            guard i < tokens.count else { break }
+            drafts.append(Int(tokens[i]))
+        }
+        guard drafts.count >= Self.minimumCopy else { return ([], 0) }
+        return (drafts, bestLength)
     }
 
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
@@ -701,17 +771,38 @@ final class Qwen4ExpMTPContextCopy {
             bestEnd = tail - r.delta
             bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
         }
+        // The alignment a seam jump carried (`proposalWithLength` does the same).
+        if let a = jumpedAnchor(tail: tail), a.length > bestLength {
+            bestEnd = a.sourceEnd
+            bestLength = a.length
+        }
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
-        let nextFirst = currentFirst + depth + (ahead - 1) * (1 + depth)
-        let nextLast = nextFirst + 1 + depth
-        guard nextLast <= tokens.count else { return nil }
-        for i in 0 ..< depth {
-            if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
+        let nextOffset = depth + (ahead - 1) * (1 + depth)
+        let seam = bestLength == Self.maximumMatch ? seamAhead(tail: tail, end: bestEnd) : nil
+        if seam == nil {
+            let nextFirst = currentFirst + nextOffset
+            let nextLast = nextFirst + 1 + depth
+            guard nextLast <= tokens.count else { return nil }
+            for i in 0 ..< depth {
+                if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
+            }
+            // A pair lead's windows: its depth may follow the match length.
+            if ahead >= 2 { Qwen4ExpCopyPrefix.noteLeadMatch(bestLength) }
+            return tokens[nextFirst ..< nextLast].map(Int.init)
         }
-        // A pair lead's windows: its depth may follow the match length.
+        // The same source positions as the proposal: the seam token skipped.
+        guard Self.sourceIndex(currentFirst, nextOffset + depth, seam: seam) < tokens.count
+        else { return nil }
+        for i in 0 ..< depth {
+            if Int(tokens[Self.sourceIndex(currentFirst, i, seam: seam)]) != currentDrafts[i] {
+                return nil
+            }
+        }
         if ahead >= 2 { Qwen4ExpCopyPrefix.noteLeadMatch(bestLength) }
-        return tokens[nextFirst ..< nextLast].map(Int.init)
+        return (nextOffset ... nextOffset + depth).map {
+            Int(tokens[Self.sourceIndex(currentFirst, $0, seam: seam)])
+        }
     }
 
     /// Look ahead along an uninterrupted source without advancing the index,
