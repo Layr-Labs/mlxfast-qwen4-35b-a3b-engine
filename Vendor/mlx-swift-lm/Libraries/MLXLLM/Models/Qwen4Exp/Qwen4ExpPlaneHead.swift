@@ -169,6 +169,15 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
     }
 
+    /// Tiled `simd_max` variants for `Pair8` NAX FP4 scan (`n64_s4_simd`,
+    /// `n128_s8_simd` 2x fewer X reads, `n256_s8_simd` 4x fewer X reads).
+    /// `Pair8.scan` / `Pair8.seeds` stay at `n64_s4` (`pc=(limit+63)/64`) so
+    /// `prepareWide` (`W=16/32`) stays untouched. Kill/override:
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_SCAN_N=0|off|64|128|256|race` (default `race`).
+    private static let scanTileMode: String =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SCAN_N"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
     private struct Pair8 {
         let wNAX: MLXArray
         let rowScale: MLXArray
@@ -177,6 +186,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let terms: MLXFast.MLXFastKernel.Launch
         let scan: MLXFast.MLXFastKernel.Launch
         let seeds: MLXFast.MLXFastKernel.Launch
+        let runScan: MLXFast.MLXFastKernel.Launch
+        let runSeeds: MLXFast.MLXFastKernel.Launch
         let rescue: MLXFast.MLXFastKernel.Launch
         let merge: MLXFast.MLXFastKernel.Launch
 
@@ -187,9 +198,9 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let prepared = terms([a, b, colScale])
             let seedHint = Route.normalizedSeeds(seedTokens, rows: 8)
             guard prepared.count == 3, sources.count == 3,
-                case let scanned = scan([prepared[1], prepared[2], wNAX, rowScale, bounds]),
+                case let scanned = runScan([prepared[1], prepared[2], wNAX, rowScale, bounds]),
                 scanned.count == 2,
-                let bar = seeds([
+                let bar = runSeeds([
                     prepared[0], scanned[1], seedHint, sources[0], sources[1], sources[2],
                 ]).first,
                 let state = rescue([prepared[0], scanned[0], bar, sources[0], sources[1], sources[2]]).first
@@ -1998,27 +2009,31 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
             let pc = (limit + 63) / 64
             let limTiles = max(Self.tiles, pc * 16)
-            let cand = Pair8(
+            let baseScan = scanPair8NAXFP4Kernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
+                ],
+                grid: (128, 1, pc), threadGroup: (128, 1, 1),
+                outputShapes: [[limTiles, 8], [pc, 8]],
+                outputDTypes: [.uint16, .uint32])
+            let baseSeeds = ((Self.k2SeedWide ? seedV3WideKernel : nil) ?? seedV3Kernel).prepare(
+                template: [
+                    ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc),
+                ],
+                grid: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 8),
+                threadGroup: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 1),
+                outputShapes: [[8]], outputDTypes: [.uint32])
+            let baseCand = Pair8(
                 wNAX: packed[0], rowScale: packed[1], bounds: packed[2], colScale: colScale,
                 terms: termsPair8NAXKernel.prepare(
                     template: [("T", DType.bfloat16)],
                     grid: (256, 8, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[8, 8, 288], [8, 2048], [8, 16]],
                     outputDTypes: [.float32, .float16, .float32]),
-                scan: scanPair8NAXFP4Kernel.prepare(
-                    template: [
-                        ("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
-                    ],
-                    grid: (128, 1, pc), threadGroup: (128, 1, 1),
-                    outputShapes: [[limTiles, 8], [pc, 8]],
-                    outputDTypes: [.uint16, .uint32]),
-                seeds: ((Self.k2SeedWide ? seedV3WideKernel : nil) ?? seedV3Kernel).prepare(
-                    template: [
-                        ("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc),
-                    ],
-                    grid: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 8),
-                    threadGroup: (Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256, 1, 1),
-                    outputShapes: [[8]], outputDTypes: [.uint32]),
+                scan: baseScan,
+                seeds: baseSeeds,
+                runScan: baseScan,
+                runSeeds: baseSeeds,
                 rescue: ((Self.k2RescueSplit ? rescueV3SplitKernel : nil) ?? rescueV3Kernel).prepare(
                     template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit)],
                     grid: (
@@ -2031,6 +2046,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     grid: (8, 1, 1), threadGroup: (8, 1, 1),
                     outputShapes: [[4], [4], [4], [4]],
                     outputDTypes: [.int32, .int32, .int32, .int32]))
+            var cand = baseCand
             try error.check()
 
             let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
@@ -2082,6 +2098,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     return nil
                 }
                 pairs.append((pa, pb))
+            }
+            if let tuned = Self.choosePair8ScanTile(baseCand, pairs: pairs, sources: sources, limit: limit) {
+                cand = Pair8(
+                    wNAX: baseCand.wNAX, rowScale: baseCand.rowScale, bounds: baseCand.bounds,
+                    colScale: baseCand.colScale, terms: baseCand.terms,
+                    scan: baseCand.scan, seeds: baseCand.seeds,
+                    runScan: tuned.scan, runSeeds: tuned.seeds,
+                    rescue: baseCand.rescue, merge: baseCand.merge)
             }
             let faster = try Self.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
                 "plane head pair8 nax vs 2x4", outputs: 4
@@ -2565,6 +2589,220 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 "plane head wide \(rows) (\(groups) groups)", ok ? "bit-exact, used" : "MISMATCH, off")
         }
         return out
+    }
+
+    private static func makeScanPair8TiledSource(tileN: Int, simdgroups: Int) -> String? {
+        let marker = "threadgroup_barrier(mem_flags::mem_threadgroup);\n{"
+        let parts = scanPair8NAXFP4Source.components(separatedBy: marker)
+        guard parts.count == 2 else { return nil }
+        let thr = simdgroups * 32
+        var head = parts[0]
+        let shift = tileN == 64 ? 6 : (tileN == 128 ? 7 : 8)
+        for (old, new, count) in [
+            ("8, 64, static_cast<int>(dynamic_extent)", "8, \(tileN), static_cast<int>(dynamic_extent)", 1),
+            ("execution_simdgroups<4>", "execution_simdgroups<\(simdgroups)>", 1),
+            ("tg * 64u", "tg * \(tileN)u", 1),
+            ("tg_key[8][64]", "tg_key[8][\(tileN)]", 1),
+            ("tg_seed[8][64]", "tg_seed[8][\(tileN)]", 1),
+            ("z < 512u", "z < \(8 * tileN)u", 1),
+            ("z >> 6u", "z >> \(shift)u", 2),
+            ("z & 63u", "z & \(tileN - 1)u", 2),
+            ("z += 128u", "z += \(thr)u", 1),
+        ] {
+            guard head.components(separatedBy: old).count == count + 1 else { return nil }
+            head = head.replacingOccurrences(of: old, with: new)
+        }
+        let epi: String
+        if tileN == 64 && simdgroups == 4 {
+            epi = """
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                  const uint t = tid >> 4u;
+                  const uint lt = tid & 15u;
+                  const uint tile = (row0 >> 2u) + lt;
+                  uint best_w = 0u;
+                  if (tile * 4u < uint(LIMIT)) {
+                    const uint base_n = lt * 4u;
+                    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+                    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+                    limits[tile * 8u + t] = metal::max(k0, k1);
+                    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+                    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+                    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
+                  } else {
+                    limits[tile * 8u + t] = 0;
+                  }
+                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 8));
+                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
+                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
+                  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
+                  if (lt == 0u) part_best[tg * 8u + t] = best_w;
+                }
+                """
+        } else if tileN == 128 && simdgroups == 8 {
+            epi = """
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                  const uint t = tid >> 5u;
+                  const uint lt = tid & 31u;
+                  const uint tile = (row0 >> 2u) + lt;
+                  uint best_w = 0u;
+                  if (tile * 4u < uint(LIMIT)) {
+                    const uint base_n = lt * 4u;
+                    const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+                    const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+                    limits[tile * 8u + t] = metal::max(k0, k1);
+                    const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+                    const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+                    best_w = (metal::max(s0, s1) << 16) | (65535u - tile);
+                  } else {
+                    limits[tile * 8u + t] = 0;
+                  }
+                  best_w = simd_max(best_w);
+                  if (lt == 0u) part_best[tg * 8u + t] = best_w;
+                }
+                """
+        } else if tileN == 256 && simdgroups == 8 {
+            epi = """
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                  const uint t = tid >> 5u;
+                  const uint lane = tid & 31u;
+                  uint best_w = 0u;
+                  for (uint h = 0u; h < 2u; ++h) {
+                    const uint lt = h * 32u + lane;
+                    const uint tile = (row0 >> 2u) + lt;
+                    if (tile * 4u < uint(LIMIT)) {
+                      const uint base_n = lt * 4u;
+                      const ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);
+                      const ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);
+                      limits[tile * 8u + t] = metal::max(k0, k1);
+                      const uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));
+                      const uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));
+                      best_w = metal::max(best_w, (metal::max(s0, s1) << 16) | (65535u - tile));
+                    } else {
+                      limits[tile * 8u + t] = 0;
+                    }
+                  }
+                  best_w = simd_max(best_w);
+                  if (lane == 0u) part_best[tg * 8u + t] = best_w;
+                }
+                """
+        } else {
+            return nil
+        }
+        return head + epi
+    }
+
+    private static let scanPair8TiledKernels: [(label: String, n: Int, sg: Int, kernel: MLXFast.MLXFastKernel)] = {
+        var out: [(String, Int, Int, MLXFast.MLXFastKernel)] = []
+        for (label, n, sg) in [("n64_s4_simd", 64, 4), ("n128_s8_simd", 128, 8), ("n256_s8_simd", 256, 8)] {
+            if let src = makeScanPair8TiledSource(tileN: n, simdgroups: sg) {
+                let k = MLXFast.metalKernel(
+                    name: "qwen4_plane_head_scan_pair8_\(label)",
+                    inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+                    outputNames: ["limits", "part_best"],
+                    source: src, header: headerPair8NAX, ensureRowContiguous: true)
+                out.append((label, n, sg, k))
+            }
+        }
+        return out
+    }()
+
+    private static func choosePair8ScanTile(
+        _ base: Pair8, pairs: [(MLXArray, MLXArray)], sources: [MLXArray], limit: Int
+    ) -> (scan: MLXFast.MLXFastKernel.Launch, seeds: MLXFast.MLXFastKernel.Launch)? {
+        let mode = Self.scanTileMode
+        guard !["0", "false", "no", "none", "off"].contains(mode), !pairs.isEmpty, sources.count == 3
+        else { return nil }
+        let checkCount = min(pairs.count, 16)
+        var prepared: [[MLXArray]] = []
+        prepared.reserveCapacity(checkCount)
+        var refs: [(MLXArray, MLXArray)] = []
+        refs.reserveCapacity(checkCount)
+        guard (try? withError { error in
+            for (pa, pb) in pairs.prefix(checkCount) {
+                let p = base.terms([pa, pb, base.colScale])
+                guard p.count == 3 else { return }
+                let r = base.scan([p[1], p[2], base.wNAX, base.rowScale, base.bounds])
+                guard r.count == 2 else { return }
+                try error.check()
+                try checkedEval(p + r)
+                prepared.append(p)
+                refs.append((r[0], r[1].max(axis: 0)))
+            }
+        }) != nil, prepared.count == checkCount else { return nil }
+        let seedKernel = (Self.k2SeedWide ? seedV3WideKernel : nil) ?? seedV3Kernel
+        let seedThr = Self.k2SeedWide && seedV3WideKernel != nil ? 1024 : 256
+        let seedHint = Route.normalizedSeeds(nil, rows: 8)
+        let cmpTiles = (limit + 3) / 4
+        var exact: [(label: String, n: Int, scan: MLXFast.MLXFastKernel.Launch, seeds: MLXFast.MLXFastKernel.Launch)] = []
+        var report: [String] = []
+        for entry in scanPair8TiledKernels {
+            guard Self.n % entry.n == 0 else { continue }
+            let pc = (limit + entry.n - 1) / entry.n
+            let limTiles = max(Self.tiles, pc * (entry.n / 4))
+            let cScan = entry.kernel.prepare(
+                template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n)],
+                grid: (entry.sg * 32, 1, pc), threadGroup: (entry.sg * 32, 1, 1),
+                outputShapes: [[limTiles, 8], [pc, 8]], outputDTypes: [.uint16, .uint32])
+            let cSeeds = seedKernel.prepare(
+                template: [("T", DType.bfloat16), ("TC", 8), ("LIMIT", limit), ("PART_COUNT", pc)],
+                grid: (seedThr, 1, 8), threadGroup: (seedThr, 1, 1),
+                outputShapes: [[8]], outputDTypes: [.uint32])
+            let ok = (try? withError { error -> Bool in
+                for i in 0 ..< checkCount {
+                    let p = prepared[i]
+                    let g = cScan([p[1], p[2], base.wNAX, base.rowScale, base.bounds])
+                    guard g.count == 2 else { return false }
+                    let checks = [
+                        all(g[0][0 ..< cmpTiles] .== refs[i].0[0 ..< cmpTiles]),
+                        all(g[1].max(axis: 0) .== refs[i].1),
+                    ]
+                    try error.check()
+                    try checkedEval(checks)
+                    guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                }
+                return true
+            }) ?? false
+            report.append("\(entry.label)=\(ok ? "exact" : "MISMATCH")")
+            if ok { exact.append((entry.label, entry.n, cScan, cSeeds)) }
+        }
+        guard !exact.isEmpty else {
+            FileHandle.standardError.write(
+                Data("[qwen4-plane-head-scan-tile] winner=n64_s4 exact=[\(report.joined(separator: " "))]\n".utf8))
+            return nil
+        }
+        if let wantN = Int(mode), let forced = exact.first(where: { $0.n == wantN }) {
+            FileHandle.standardError.write(
+                Data("[qwen4-plane-head-scan-tile] forced=\(forced.label) exact=[\(report.joined(separator: " "))]\n".utf8))
+            return (forced.scan, forced.seeds)
+        }
+        let nRace = min(3, prepared.count)
+        var bestLabel = "n64_s4"
+        var best = (scan: base.scan, seeds: base.seeds)
+        for cand in exact {
+            let faster = (try? Qwen4ExpKernelChoice.preferAlternative(
+                "plane head scan \(cand.label) vs \(bestLabel)", outputs: 2,
+                timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { alt, i in
+                let p = prepared[i % nRace]
+                let sc = (alt ? cand.scan : best.scan)([p[1], p[2], base.wNAX, base.rowScale, base.bounds])
+                guard sc.count == 2,
+                    let bar = (alt ? cand.seeds : best.seeds)([
+                        p[0], sc[1], seedHint, sources[0], sources[1], sources[2],
+                    ]).first
+                else { return [] }
+                return [sc[0], bar]
+            }) ?? false
+            if faster {
+                bestLabel = cand.label
+                best = (cand.scan, cand.seeds)
+            }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-plane-head-scan-tile] winner=\(bestLabel) exact=[\(report.joined(separator: " "))]\n".utf8))
+        return bestLabel == "n64_s4" ? nil : best
     }
 
     private static let scanWideNAXFP4Source: String? = {

@@ -5759,6 +5759,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
+        Qwen4ExpHCFused.prepareUpSB20(model.layers)
+        Qwen4ExpHCFused.prepareDownSB20(model.layers, hcWindow: hcWindow)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -6936,12 +6938,13 @@ enum Qwen4ExpCopyPrefix {
     static let recurrentOnlyLayers = 3
 
     /// Recurrent layers of a predicted wide window run behind the round before it
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_LEAD=1...3`; unset/0/off: none).
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_LEAD=1...3`; unset: 3, 0/off: none).
     static let wideLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return 0 }
-        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 0 }
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return recurrentOnlyLayers }
+        if ["0", "off", "false", "no"].contains(raw) { return 0 }
+        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return recurrentOnlyLayers }
         return count
     }()
 
