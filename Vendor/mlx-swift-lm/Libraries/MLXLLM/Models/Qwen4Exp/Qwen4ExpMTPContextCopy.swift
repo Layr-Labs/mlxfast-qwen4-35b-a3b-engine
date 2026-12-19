@@ -185,6 +185,37 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
     }
 
+    /// The seam of a repeated passage. When the newest tokens repeat an earlier
+    /// stretch verbatim over `matched` tokens at distance `period`, the source
+    /// runs into the start of this very copy after `period - matched` more
+    /// tokens; what stands there is the copy's own beginning, not passage text
+    /// (on both public prompts the copy ends two tokens before that point, to
+    /// the token). Returns the `depth` source tokens after the newest verbatim
+    /// match of at least `maximumMatch` tokens (the one `proposalWithLength`
+    /// takes) when they and `margin` more end before the seam; nil otherwise.
+    /// Reads the tokens and the index only: no anchor, resume or counter moves.
+    func seamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
+        let tail = tokens.count - 1
+        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            var matched = 3
+            while matched <= end && tokens[end - matched] == tokens[tail - matched] {
+                matched += 1
+            }
+            guard matched >= Self.maximumMatch else { continue }
+            guard (tail - end) - matched - 2 >= depth + margin else { return nil }
+            return tokens[(end + 1)...(end + depth)]
+        }
+        return nil
+    }
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed
