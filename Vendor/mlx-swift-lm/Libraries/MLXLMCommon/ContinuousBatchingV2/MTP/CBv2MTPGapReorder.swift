@@ -4,9 +4,7 @@
 // and the first launch of the next verify window. Only host work that the
 // next window does not read moves, so every committed token, every target
 // value and every recurrent/KV state stay exactly as before.
-
 import Foundation
-
 /// `DARKBLOOM_MTP_GAP_REORDER`: unset or anything but `0/off/false/no` is on.
 /// A lab process may flip `enabled` between requests (engine thread idle).
 ///
@@ -20,19 +18,18 @@ import Foundation
 /// - Qwen4's first copied draft step keeps the consumed cache-only prefold and
 ///   its lazy head tail until `prefoldVerifyWindow` (`heldPrefold`).
 public enum CBv2MTPGapReorder {
-    nonisolated(unsafe) public static var enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_GAP_REORDER"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "off", "false", "no"].contains(raw ?? "")
-    }()
-
-    /// A head round commits the previous window's recurrent state right after
-    /// its second draft is submitted, while the host would otherwise spin on
-    /// the first draft's confidence, instead of after that spin.
-    /// `DARKBLOOM_MTP_EARLY_COMMIT_FLUSH=0` keeps the commit at the verify build.
-    public static let earlyCommitFlush: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_EARLY_COMMIT_FLUSH"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "off", "false", "no"].contains(raw ?? "")
-    }()
+nonisolated(unsafe) public static var enabled: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_GAP_REORDER"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "off", "false", "no"].contains(raw ?? "")
+}()
+/// A head round commits the previous window's recurrent state right after
+/// its second draft is submitted, while the host would otherwise spin on
+/// the first draft's confidence, instead of after that spin.
+/// `DARKBLOOM_MTP_EARLY_COMMIT_FLUSH=0` keeps the commit at the verify build.
+public static let earlyCommitFlush: Bool = {
+let raw = ProcessInfo.processInfo.environment["DARKBLOOM_MTP_EARLY_COMMIT_FLUSH"]?
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+return !["0", "off", "false", "no"].contains(raw ?? "")
+}()
 }
