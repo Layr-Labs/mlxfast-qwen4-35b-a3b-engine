@@ -2524,8 +2524,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
-            && state.copiedTokensHeld + 6 * projectedPairs >= 48
+        let windows = 2 * projectedPairs
+        let drafts = state.copiedTokensHeld + 3 * windows
+        guard state.copySpansBroken == 0, state.copyWindowsHeld + windows >= 8 else { return false }
+        return drafts >= 48 || (drafts >= 24 && state.fullCopyStreak + windows >= 8)
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2562,6 +2564,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
