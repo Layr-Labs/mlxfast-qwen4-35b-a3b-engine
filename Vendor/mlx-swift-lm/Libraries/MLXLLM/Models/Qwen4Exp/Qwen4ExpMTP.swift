@@ -1058,6 +1058,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
+        var streakWindows = 0
+        var streakTokens = 0
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
         /// to 39 layers when they do not; with the estimated costs it beats
@@ -1256,6 +1258,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             copyBreakCounted = false
             copiedTokensHeld = 0
             copySpansBroken = 0
+            streakWindows = 0
+            streakTokens = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
             draftListIDs.removeAll(keepingCapacity: false)
@@ -2520,10 +2524,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
     }
 
+    static let wideEscalationEnabled = enabledUnlessOff("DARKBLOOM_QWEN4_WIDE_ESCALATION")
+
     static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
-        guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
-            && state.copiedTokensHeld >= 48
+        guard let state = state as? RequestState else { return false }
+        guard wideEscalationEnabled else {
+            return width == 32 && state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
+                && state.copiedTokensHeld >= 48
+        }
+        if state.copySpansBroken == 0 {
+            if width == 16 { return state.streakWindows >= 2 && state.streakTokens >= 16 }
+            if width == 32 { return state.streakWindows >= 3 && state.streakTokens >= 32 }
+            return false
+        }
+        if width == 16 {
+            return state.streakWindows >= 2 && state.streakTokens >= 16
+                && state.copiedTokensHeld >= 24 * state.copySpansBroken
+        }
+        if width == 32 { return state.streakTokens >= 48 }
+        return false
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -3650,13 +3669,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if fullLongCopy {
             state.copyWindowsHeld += 1
             state.copiedTokensHeld += committedDraftCount
-        } else if state.copiesFullLongWindow, state.roundDraftSteps > 0,
-            state.singleRequestCopyDepth == state.roundDraftSteps
-        {
-            state.copyWindowsBroken += 1
-            state.copiedTokensHeld += committedDraftCount
-            state.copySpansBroken += 1
-            state.copyBreakCounted = true
+            state.streakWindows += 1
+            state.streakTokens += committedDraftCount + 1
+        } else {
+            state.streakWindows = 0
+            state.streakTokens = 0
+            if state.copiesFullLongWindow, state.roundDraftSteps > 0,
+                state.singleRequestCopyDepth == state.roundDraftSteps
+            {
+                state.copyWindowsBroken += 1
+                state.copiedTokensHeld += committedDraftCount
+                state.copySpansBroken += 1
+                state.copyBreakCounted = true
+            }
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)
@@ -4146,6 +4171,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
             state.copySpansBroken += 1
+            state.streakWindows = 0
+            state.streakTokens = 0
             state.copyBreakCounted = true
         }
     }
@@ -4177,6 +4204,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard let state = requestState as? RequestState, !state.isReleased, !hit else { return }
         state.pairMisses += 1
         state.fullCopyStreak = 0
+        state.streakWindows = 0
+        state.streakTokens = 0
     }
 }
 

@@ -28,6 +28,7 @@ enum Qwen4ExpFirstUse {
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
         guard enabled, !layers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
+        defer { Memory.clearCache() }
         let start = DispatchTime.now().uptimeNanoseconds
         var count = 0
         var failed: [String] = []
@@ -50,7 +51,6 @@ enum Qwen4ExpFirstUse {
         run("copies") { copies() }
         run("few-row products") { fewRowProducts() }
         run("vector attention") { vectorAttention() }
-        Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let end = failed.isEmpty ? "" : ", failed: \(failed.joined(separator: ", "))"
         FileHandle.standardError.write(
@@ -246,7 +246,7 @@ enum Qwen4ExpFirstUse {
                 let w = MLXArray.zeros([512, k * bits / 32], dtype: .uint32)
                 let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
                 let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
-                for vectors in [8, 32] {
+                for vectors in [8, 16, 32] {
                     out.append(quantizedMM(
                         rows(vectors, k, 200 + vectors), w, scales: s, biases: b,
                         transpose: true, groupSize: 64, bits: bits))

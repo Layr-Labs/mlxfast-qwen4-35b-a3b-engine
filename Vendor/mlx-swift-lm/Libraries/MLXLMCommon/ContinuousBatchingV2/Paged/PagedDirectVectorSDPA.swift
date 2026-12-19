@@ -978,7 +978,7 @@ enum PagedDirectVectorSDPA {
         source: pair8PipeKernelSource,
         header: fastHeader)
 
-    static let wideWidths: [Int] = [32]
+    static let wideWidths: [Int] = [16, 32]
     static let wideEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1413,11 +1413,8 @@ enum PagedDirectVectorSDPA {
             constexpr int D = 256;
             constexpr int S = 16;
 
-            constexpr int BDP = BD + 1;
-            constexpr int RB = 6;
-            threadgroup float outputs[RB][BN * BDP];
-            threadgroup float max_scores[HPT][BN];
-            threadgroup float sum_exp_scores[HPT][BN];
+            constexpr int RB = 4;
+            threadgroup float outputs[RB][BN * BD];
             #ifdef CBV2_QK_PREWORK
             threadgroup T qrow[HPT][D];
             threadgroup T krow[4][D];
@@ -1615,7 +1612,10 @@ enum PagedDirectVectorSDPA {
               }
             }
             #endif
-            float qv[HPT][8];
+            #ifndef CBV2_QK_PREWORK
+            static_assert(HPT * D <= BN * BD, "q_tg aliases outputs[0]");
+            threadgroup float* q_tg = &outputs[0][0];
+            #endif
             float o[HPT][8];
             float max_score[HPT];
             float sum_exp_score[HPT];
@@ -1626,23 +1626,29 @@ enum PagedDirectVectorSDPA {
             const int64_t q_s3 = q_strides[3];
             _Pragma("clang loop unroll(full)")
             for (int h = 0; h < HPT; ++h) {
-              const int qh = q_head_base + h;
-              const int64_t qb =
-                  int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
+              if (simd_gid == 0u) {
+                const int qh = q_head_base + h;
+                const int64_t qb =
+                    int64_t(qh) * q_s1 + int64_t(q_seq_idx) * q_s2 + int64_t(d0) * q_s3;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 8; ++j) {
+                  q_tg[h * D + j * 32 + int(simd_lid)] =
+                      q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
+                }
+              }
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 8; ++j) {
-                qv[h][j] = q_scale * static_cast<float>(q[qb + int64_t(j) * q_s3]);
                 o[h][j] = 0.0f;
               }
               max_score[h] = -metal::numeric_limits<float>::max();
               sum_exp_score[h] = 0.0f;
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #else
             _Pragma("clang loop unroll(full)")
             for (int h = 0; h < HPT; ++h) {
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 8; ++j) {
-                qv[h][j] = q_scale * static_cast<float>(qrow[h][d0 + j]);
                 o[h][j] = 0.0f;
               }
               max_score[h] = -metal::numeric_limits<float>::max();
@@ -1650,39 +1656,7 @@ enum PagedDirectVectorSDPA {
             }
             #endif
 
-            float kv[8];
-            float vv[8];
-            // This simdgroup's key among the newest tokens [frontier, limit), if any, read
-            // before the history loop.
-            const int i_new = frontier + ((int(simd_gid) - frontier) % BN + BN) % BN;
-            float kn[8];
-            float vn[8];
-            if (i_new < limit) {
-              const int64_t v_s1 = v_strides[1];
-              const int64_t v_s2 = v_strides[2];
-              const int64_t v_s3 = v_strides[3];
-              const int local_t = i_new - frontier;
-              const int64_t vb =
-                  int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
-            #ifdef CBV2_QK_PREWORK
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                kn[j] = static_cast<float>(krow[local_t][d0 + j]);
-                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-              }
-            #else
-              const int64_t k_s1 = k_strides[1];
-              const int64_t k_s2 = k_strides[2];
-              const int64_t k_s3 = k_strides[3];
-              const int64_t kb =
-                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                kn[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
-                vn[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
-              }
-            #endif
-            }
+            float buf[8];
             // Page p, slot s of this kv head and lane: kbase + p * KVH * S * D + s * D.
             const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
             const device T* vbase_p = kbase + v_offset;
@@ -1706,20 +1680,24 @@ enum PagedDirectVectorSDPA {
                 float sc[UNR][HPT];
                 _Pragma("clang loop unroll(full)")
                 for (int u = 0; u < UNR; ++u) {
-                  paged_direct_unpack8<T>(kp[u], kv);
+                  paged_direct_unpack8<T>(kp[u], buf);
                   _Pragma("clang loop unroll(full)")
                   for (int h = 0; h < HPT; ++h) {
                     float score = 0.0f;
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 8; ++j) {
-                      score += qv[h][j] * kv[j];
+                      #ifdef CBV2_QK_PREWORK
+                      score += (q_scale * static_cast<float>(qrow[h][d0 + j])) * buf[j];
+                      #else
+                      score += q_tg[h * D + j * 32 + int(simd_lid)] * buf[j];
+                      #endif
                     }
                     sc[u][h] = simd_sum(score);
                   }
                 }
                 _Pragma("clang loop unroll(full)")
                 for (int u = 0; u < UNR; ++u) {
-                  paged_direct_unpack8<T>(vp[u], vv);
+                  paged_direct_unpack8<T>(vp[u], buf);
                   _Pragma("clang loop unroll(full)")
                   for (int h = 0; h < HPT; ++h) {
                     const float score = sc[u][h];
@@ -1730,7 +1708,7 @@ enum PagedDirectVectorSDPA {
                     sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 8; ++j) {
-                      o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                      o[h][j] = o[h][j] * factor + exp_score * buf[j];
                     }
                   }
                 }
@@ -1738,16 +1716,26 @@ enum PagedDirectVectorSDPA {
               for (; i < hist_limit; i += BN, ++it) {
                 const int lp = simd_shuffle(my_page, ushort(it));
                 const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
-                paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), kv);
-                paged_direct_unpack8<T>(*((const device uint4*)(vbase_p + src)), vv);
+                const uint4 vp_cur = *((const device uint4*)(vbase_p + src));
+                paged_direct_unpack8<T>(*((const device uint4*)(kbase + src)), buf);
+                float sc[HPT];
                 _Pragma("clang loop unroll(full)")
                 for (int h = 0; h < HPT; ++h) {
                   float score = 0.0f;
                   _Pragma("clang loop unroll(full)")
                   for (int j = 0; j < 8; ++j) {
-                    score += qv[h][j] * kv[j];
+                    #ifdef CBV2_QK_PREWORK
+                    score += (q_scale * static_cast<float>(qrow[h][d0 + j])) * buf[j];
+                    #else
+                    score += q_tg[h * D + j * 32 + int(simd_lid)] * buf[j];
+                    #endif
                   }
-                  score = simd_sum(score);
+                  sc[h] = simd_sum(score);
+                }
+                paged_direct_unpack8<T>(vp_cur, buf);
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < HPT; ++h) {
+                  const float score = sc[h];
                   float new_max = max(max_score[h], score);
                   float factor = metal::fast::exp(max_score[h] - new_max);
                   float exp_score = metal::fast::exp(score - new_max);
@@ -1755,22 +1743,47 @@ enum PagedDirectVectorSDPA {
                   sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
                   _Pragma("clang loop unroll(full)")
                   for (int j = 0; j < 8; ++j) {
-                    o[h][j] = o[h][j] * factor + exp_score * vv[j];
+                    o[h][j] = o[h][j] * factor + exp_score * buf[j];
                   }
                 }
               }
             }
 
-            // Pass 2: the newest key, if this simdgroup has one (i == i_new here).
+            // Pass 2: the newest key, if this simdgroup has one (`i == i_new`).
             if (i < limit) {
+              const int local_t = i - frontier;
+              const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+              const int64_t vb =
+                  int64_t(kv_head_idx) * v_s1 + int64_t(local_t) * v_s2 + int64_t(d0) * v_s3;
+              #ifdef CBV2_QK_PREWORK
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(krow[local_t][d0 + j]);
+              #else
+              const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+              const int64_t kb =
+                  int64_t(kv_head_idx) * k_s1 + int64_t(local_t) * k_s2 + int64_t(d0) * k_s3;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+              #endif
+              float sc[HPT];
               _Pragma("clang loop unroll(full)")
               for (int h = 0; h < HPT; ++h) {
                 float score = 0.0f;
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 8; ++j) {
-                  score += qv[h][j] * kn[j];
+                  #ifdef CBV2_QK_PREWORK
+                  score += (q_scale * static_cast<float>(qrow[h][d0 + j])) * buf[j];
+                  #else
+                  score += q_tg[h * D + j * 32 + int(simd_lid)] * buf[j];
+                  #endif
                 }
-                score = simd_sum(score);
+                sc[h] = simd_sum(score);
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                const float score = sc[h];
                 float new_max = max(max_score[h], score);
                 float factor = metal::fast::exp(max_score[h] - new_max);
                 float exp_score = metal::fast::exp(score - new_max);
@@ -1778,66 +1791,59 @@ enum PagedDirectVectorSDPA {
                 sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 8; ++j) {
-                  o[h][j] = o[h][j] * factor + exp_score * vn[j];
+                  o[h][j] = o[h][j] * factor + exp_score * buf[j];
                 }
               }
             }
 
-            // Cross-simdgroup reduction in the reference order. The 8 * HPT output values
-            // of each simdgroup are transposed through a padded buffer RB at a time; each
-            // dimension's sum over the 32 simdgroups is one simd_sum, and lane j keeps
-            // dimension j.
+            // Cross-simdgroup reduction via XOR-swizzled RB=4 buffer (exact 16,384 B).
             const int out_d0 = int(simd_gid) * 8;
             constexpr int NV = 8 * HPT;
             constexpr int ROUNDS = (NV + RB - 1) / RB;
-            float x[HPT][8];
+            float acc_h[HPT] = {};
             float factor[HPT];
             float total_sum[HPT];
+            #ifndef CBV2_QK_PREWORK
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #endif
+            if (simd_lid == 0u) {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < HPT; ++h) {
+                outputs[0][h * BN + int(simd_gid)] = max_score[h];
+                outputs[0][(HPT + h) * BN + int(simd_gid)] = sum_exp_score[h];
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < HPT; ++h) {
+              const float ms = outputs[0][h * BN + int(simd_lid)];
+              const float new_max = simd_max(ms);
+              factor[h] = metal::fast::exp(ms - new_max);
+              total_sum[h] = simd_sum(outputs[0][(HPT + h) * BN + int(simd_lid)] * factor[h]);
+            }
+            const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
+            const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < ROUNDS; ++r) {
-              if (r > 0) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-              }
-              if (r == 0 && simd_lid == 0) {
-                _Pragma("clang loop unroll(full)")
-                for (int h = 0; h < HPT; ++h) {
-                  max_scores[h][simd_gid] = max_score[h];
-                  sum_exp_scores[h][simd_gid] = sum_exp_score[h];
-                }
-              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
               _Pragma("clang loop unroll(full)")
               for (int b = 0; b < RB; ++b) {
                 const int f = r * RB + b;
-                if (f < NV) {
-                  outputs[b][simd_lid * BDP + simd_gid] = o[f / 8][f % 8];
-                }
+                if (f < NV) outputs[b][xw] = o[f / 8][f % 8];
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
-              if (r == 0) {
-                _Pragma("clang loop unroll(full)")
-                for (int h = 0; h < HPT; ++h) {
-                  const float ms = max_scores[h][simd_lid];
-                  const float new_max = simd_max(ms);
-                  factor[h] = metal::fast::exp(ms - new_max);
-                  total_sum[h] = simd_sum(sum_exp_scores[h][simd_lid] * factor[h]);
-                }
-              }
               _Pragma("clang loop unroll(full)")
               for (int b = 0; b < RB; ++b) {
                 const int f = r * RB + b;
                 if (f < NV) {
-                  x[f / 8][f % 8] = outputs[b][simd_gid * BDP + simd_lid] * factor[f / 8];
+                  const float total = simd_sum(outputs[b][xr] * factor[f / 8]);
+                  acc_h[f / 8] = int(simd_lid & 7u) == (f % 8) ? total : acc_h[f / 8];
                 }
               }
             }
             _Pragma("clang loop unroll(full)")
             for (int h = 0; h < HPT; ++h) {
-              float acc = 0.0f;
-              _Pragma("clang loop unroll(full)")
-              for (int j = 0; j < 8; ++j) {
-                const float total = simd_sum(x[h][j]);
-                acc = int(simd_lid & 7u) == j ? total : acc;
-              }
+              const float acc = acc_h[h];
               const float val = total_sum[h] == 0.0f ? acc : metal::precise::divide(acc, total_sum[h]);
               if (simd_lid < 8) {
                 const int qh = q_head_base + h;
