@@ -177,6 +177,15 @@ final class Qwen4ExpMTPContextCopy {
     private var lastLongAnchor: Anchor?
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// Only the forecast can count the eight tokens a successful pair would add.
+    func continuousSource(depth: Int, afterPair: Bool = false) -> ArraySlice<Int32>? {
+        guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
+            a.length >= Self.maximumMatch - (afterPair ? 8 : 0),
+            depth > 0, depth <= a.targetEnd - a.sourceEnd
+        else { return nil }
+        return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
+    }
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed

@@ -1059,13 +1059,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copiedTokensHeld = 0
         var copySpansBroken = 0
 
-        /// A continuous run of eight accepted four-row windows covers
-        /// one wide pass. Keep the accumulated evidence test for runs
-        /// interrupted by ordinary drafts, and the veto after a copy miss.
+        func sustainedCopy(ahead: Int = 0) -> Bool {
+            fullCopyStreak + ahead >= 8
+                || (copyWindowsHeld + ahead >= 8 && copiedTokensHeld + 3 * ahead >= 48)
+        }
+
+        /// A forecast checks the source in expectsWideCopyAfterPair; admission checks it after commit.
         func wideCopyReady(ahead: Int = 0) -> Bool {
             guard copySpansBroken == 0 else { return false }
-            return fullCopyStreak + ahead >= 8
-                || (copyWindowsHeld + ahead >= 8 && copiedTokensHeld + 3 * ahead >= 48)
+            return sustainedCopy(ahead: ahead)
+                || (fullCopyStreak + ahead >= 2 && copiedTokensHeld + 3 * ahead >= 6)
         }
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
@@ -2548,7 +2551,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
             target.cbv2ServesWideVerify(width: 32, position: copy.count - 1 + 8)
         else { return false }
-        return copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
+        if state.sustainedCopy(ahead: 2) {
+            return copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
+        }
+        // Seven remaining pair inputs followed by all 32 wide inputs from the same source.
+        guard let source = copy.continuousSource(depth: 39, afterPair: true),
+            source.prefix(3).elementsEqual(state.roundCopy, by: { Int($0) == $1 })
+        else { return false }
+        return stopTokens.isEmpty || !source.contains { stopTokens.contains(Int($0)) }
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -2568,8 +2578,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let state = requestState as? RequestState,
             let copy = state.contextCopy
         else { return nil }
+        // Avoid a second proposal search on short repeats that must stay narrow.
+        let early = !state.sustainedCopy()
+        let source = early ? copy.continuousSource(depth: depth) : nil
+        if early && (copy.count != state.committedHostEnd || source == nil) { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        if let source, !source.elementsEqual(proposal.drafts, by: { Int($0) == $1 }) {
+            return nil
+        }
         return proposal.drafts
     }
 
@@ -4145,7 +4162,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         // lead would prepare the first layers of a pair the wide verifier
         // cannot adopt. Only suppress that lookahead on a capable target.
         // The planner still checks the actual proposal and all constraints.
-        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
+        if ahead >= 2, depth == 3, state.copySpansBroken == 0, state.sustainedCopy(ahead: 2),
             target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
         {
             return nil
