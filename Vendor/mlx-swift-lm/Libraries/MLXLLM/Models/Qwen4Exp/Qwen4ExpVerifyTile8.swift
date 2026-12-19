@@ -91,13 +91,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             else { return nil }
             let outputs: [MLXArray]
             let sums = Qwen4ExpVerifyTile8.window?.inputSums.flatMap { $0.joined === launch ? $0 : nil }
-            if let psb = Qwen4ExpVerifyTile8.window?.pairedInputSB,
-                let sb = Qwen4ExpVerifyTile8.q8SB(forWeight: w, scales: scales, biases: biases, mode: psb.mode)
-            {
-                outputs = (psb.split != nil && parts != nil)
-                    ? psb.split!([parts!.0, parts!.1, w, sb.0, sb.1])
-                    : psb.joined([x, w, sb.0, sb.1])
-            } else if let split, let parts {
+            if let split, let parts {
                 outputs = sums?.split(parts.0, parts.1, w, scales, biases)
                     ?? split([parts.0, parts.1, w, scales, biases])
             } else {
@@ -153,8 +147,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         var outputSums: PairSums? = nil
         var launches = [Int: MLXFast.MLXFastKernel.Launch]()
         var sbLaunches = [Int: (mode: Int, launch: MLXFast.MLXFastKernel.Launch)]()
-        var pairedInputSB: (mode: Int, joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? = nil
-        var pairedOutputSB: (mode: Int, joined: MLXFast.MLXFastKernel.Launch, split: MLXFast.MLXFastKernel.Launch?)? = nil
 
         func apply(
             _ q: QuantizedLinear, _ x: MLXArray,
@@ -332,13 +324,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         else { return nil }
         let outputs: [MLXArray]
         let sums = window?.outputSums.flatMap { $0.joined === launch ? $0 : nil }
-        let psb = window?.pairedOutputSB
-        let sb = psb.flatMap { q8SB(forWeight: w, scales: scales, biases: biases, mode: $0.mode) }
-        if let psb, let sb, let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
-            outputs = psb.joined([joined, w, sb.0, sb.1])
-        } else if let psb, let sb, let sp = psb.split {
-            outputs = sp([first, second, w, sb.0, sb.1])
-        } else if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
+        if let joined, joined.shape == [1, 8, 4096], joined.dtype == .bfloat16 {
             if let sums, fusedOutputSumsEnabled, let precomputedSums,
                 precomputedSums.shape == [4096], precomputedSums.dtype == .float32
             {
@@ -1483,43 +1469,6 @@ inline void q8_sb20i_r4(const device T* x,const device uint* w,const device uint
   const float val0=qwen4_lane_sum<NP>(flat,lane);
   if(lane<uint(NV)){const uint r=lane%uint(R);if(base+r>=start)y[(lane/uint(R))*ns+base+r]=T(val0);}
 }
-template<typename T,int K,int SBM,bool SPLIT>
-inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* w,const device uint* sb,const device uint* mt,device T* y,uint ns,uint start,uint lane){
-  static_assert(alignof(packed_uint2)==4&&alignof(packed_ushort4)==2&&K%2048==0,"align");
-  if(start>=ns)return;
-  const uint base=min(start,ns-2u);constexpr uint G=uint(K)/64u,W20=(uint(K)/512u)*5u;
-  const uint lut=(SBM==2)?mt[lane]:0u;
-  float res[8][2]={};
-  #pragma clang loop unroll(disable)
-  for(uint st=0u;st<uint(K);st+=2048u){
-    uint fac[2];
-    _Pragma("clang loop unroll(full)") for(int r=0;r<2;++r)
-      fac[r]=(SBM==1)?sb[(base+uint(r))*G+(st>>6u)+lane]:(lane<20u?sb[(base+uint(r))*W20+((st>>9u)*5u)+lane]:0u);
-    #pragma clang loop unroll(disable)
-    for(uint sp=0u;sp<8u;++sp){
-      const uint col=st+sp*256u+lane*8u;const ushort own=ushort(sp*4u+(lane>>3u));
-      half4 lo[2],hi[2];float sr[2],br[2];
-      _Pragma("clang loop unroll(full)") for(int r=0;r<2;++r){
-        if(SBM==1){const ushort2 p=as_type<ushort2>(simd_shuffle(fac[r],own));sr[r]=float(as_type<T>(p.x));br[r]=float(as_type<T>(p.y));}
-        else{const float2 v=sb20i_row(fac[r],uint(own)>>3u,uint(own)&7u,lut,mt);sr[r]=v.x;br[r]=v.y;}
-        const uint2 pw=uint2(*(const device packed_uint2*)(w+(base+uint(r))*(uint(K)/4u)+(col>>2u)));
-        lo[r]=half4(as_type<uchar4>(pw.x));hi[r]=half4(as_type<uchar4>(pw.y));
-      }
-      _Pragma("clang loop unroll(full)") for(int t=0;t<8;++t){
-        const device packed_ushort4* a=(const device packed_ushort4*)((SPLIT?((t<4?x:x2)+uint(t&3)*uint(K)):(x+uint(t)*uint(K)))+col);
-        const float4 u=float4(as_type<vec<T,4>>(ushort4(a[0]))),v=float4(as_type<vec<T,4>>(ushort4(a[1])));
-        float sum=0.0f;for(int j=0;j<4;++j)sum+=u[j];for(int j=0;j<4;++j)sum+=v[j];
-        _Pragma("clang loop unroll(full)") for(int r=0;r<2;++r){
-          float d=0.0f;for(int j=0;j<4;++j)d+=u[j]*float(lo[r][j]);for(int j=0;j<4;++j)d+=v[j]*float(hi[r][j]);
-          const float term=sr[r]*d+sum*br[r];res[t][r]+=term;
-        }
-      }
-    }
-  }
-  float f[16];_Pragma("clang loop unroll(full)") for(int i=0;i<16;++i)f[i]=res[i>>1][i&1];
-  const float val=qwen4_lane_sum<16>(f,lane);
-  if(lane<16u){const uint r=lane&1u;if(base+r>=start)y[(lane>>1u)*ns+base+r]=T(val);}
-}
 """
     private static let sbInterPackK = MLXFast.metalKernel(
         name: "qwen4_q8_sb_inter_pack", inputNames: ["scales", "biases"], outputNames: ["out"],
@@ -1528,14 +1477,6 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
     private static let sbKernel = MLXFast.metalKernel(
         name: "qwen4_q8_sb20i_r4", inputNames: ["x", "w", "sb", "mt"], outputNames: ["y"],
         source: "q8_sb20i_r4<T,K_SIZE,TC,2,SBM>(x,w,sb,mt,y,uint(N_SIZE),(threadgroup_position_in_grid.z*2u+simdgroup_index_in_threadgroup)*2u,thread_index_in_simdgroup);",
-        header: q8SBHeader, ensureRowContiguous: true)
-    private static let sbR8Kernel = MLXFast.metalKernel(
-        name: "qwen4_q8_sb20i_r8", inputNames: ["x", "w", "sb", "mt"], outputNames: ["y"],
-        source: "q8_sb20i_r8<T,K_SIZE,SBM,false>(x,x,w,sb,mt,y,uint(N_SIZE),(threadgroup_position_in_grid.z*2u+simdgroup_index_in_threadgroup)*2u,thread_index_in_simdgroup);",
-        header: q8SBHeader, ensureRowContiguous: true)
-    private static let sbR8SplitKernel = MLXFast.metalKernel(
-        name: "qwen4_q8_sb20i_r8_split", inputNames: ["x", "x2", "w", "sb", "mt"], outputNames: ["y"],
-        source: "q8_sb20i_r8<T,K_SIZE,SBM,true>(x,x2,w,sb,mt,y,uint(N_SIZE),(threadgroup_position_in_grid.z*2u+simdgroup_index_in_threadgroup)*2u,thread_index_in_simdgroup);",
         header: q8SBHeader, ensureRowContiguous: true)
     private static func spread<T>(_ xs: [T], _ n: Int) -> [T] { xs.count > n && n > 1 ? (0 ..< n).map { xs[$0 * (xs.count - 1) / (n - 1)] } : xs }
     private static func packBank(_ w: MLXArray, _ sc: MLXArray, _ bi: MLXArray, _ ni: Bool, _ ns: Bool) -> Bool {
@@ -1631,41 +1572,6 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
                         return m == 0 ? inc([x, wt, sc, bi]) : ls[m].flatMap { l in Self.q8SB(forWeight: wt, scales: sc, biases: bi, mode: m).map { l([x, wt, $0.0, $0.1]) } }
                     }
                     if let l = ls[w] { win.sbLaunches[k] = (w, l); if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[rows] = win }
-                }
-            }
-            if var w4 = curPlan.windows[4], let joined = (k == 2048 ? w4.pairedInput : w4.pairedOutput) {
-                let pSums = k == 2048 ? w4.inputSums : w4.outputSums
-                let xs = [Float(0.5), 4, 0.01].enumerated().map { (MLXRandom.normal([1, 8, k], key: MLXRandom.key(UInt64(0x5B08_0000 + k + $0.0))) * $0.1).asType(.bfloat16) }
-                let xA = xs.map { contiguous($0[0..., 0 ..< 4, 0...]) }, xB = xs.map { contiguous($0[0..., 4 ..< 8, 0...]) }
-                let preS: [MLXArray]? = (k == 4096) ? pSums.map { s in xs.compactMap { s.sums([$0]).first } } : nil
-                if (try? checkedEval(xs + xA + xB + (preS ?? []))) != nil {
-                    var ls = [Int: (MLXFast.MLXFastKernel.Launch, MLXFast.MLXFastKernel.Launch?)]()
-                    for m in [1, 2] where (m == 1 ? iOK : sOK) {
-                        let tpl: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("SBM", m)]
-                        let lj = Self.sbR8Kernel.prepare(template: tpl, grid: (32, 2, n / 4), threadGroup: (32, 2, 1), outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
-                        let lsp = Self.sbR8SplitKernel.prepare(template: tpl, grid: (32, 2, n / 4), threadGroup: (32, 2, 1), outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
-                        var okJ = true, okS = true
-                        for ti in 0 ..< 3 where okJ { for q in race where okJ {
-                            guard let (w, sc, bi) = Self.packed(q, k: k, n: n), let b = Self.q8SB(forWeight: w, scales: sc, biases: bi, mode: m),
-                                let ref = joined([xs[ti], w, sc, bi]).first, eq(lj([xs[ti], w, b.0, b.1]).first, ref) else { okJ = false; break }
-                            if okS && !eq(lsp([xA[ti], xB[ti], w, b.0, b.1]).first, ref) { okS = false }
-                        } }
-                        if okJ { ls[m] = (lj, okS ? lsp : nil) }
-                    }
-                    if !ls.isEmpty {
-                        let w = Self.pickWinner("\(tag) r8", count: race.count, interOK: ls[1] != nil, sb20OK: ls[2] != nil) { m, i in
-                            guard let (wt, sc, bi) = Self.packed(race[i], k: k, n: n) else { return nil }; let ti = i % 3
-                            if m == 0 {
-                                if k == 4096, let s = pSums, let preS, preS.count == 3 { return s(xs[ti], precomputedSums: preS[ti], wt, sc, bi) }
-                                return pSums.map { $0(xs[ti], wt, sc, bi) } ?? joined([xs[ti], wt, sc, bi])
-                            }
-                            return ls[m].flatMap { l in Self.q8SB(forWeight: wt, scales: sc, biases: bi, mode: m).map { l.0([xs[ti], wt, $0.0, $0.1]) } }
-                        }
-                        if let l = ls[w] {
-                            if k == 2048 { w4.pairedInputSB = (w, l.0, l.1) } else { w4.pairedOutputSB = (w, l.0, l.1) }
-                            if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[4] = w4
-                        }
-                    }
                 }
             }
             Self.dropFmt(race.map(\.weight), !keepI, !keepS)

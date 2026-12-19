@@ -2570,6 +2570,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
@@ -4628,8 +4635,8 @@ enum Qwen4ExpMTPCompress {
     static let hcDownBitsOverride: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
-        return 6
+        if ["6"].contains(raw) { return 6 }
+        return 8
     }()
 
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
