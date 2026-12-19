@@ -207,6 +207,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let limit: Int
         let routes: [Int: Route]
         let pair8: Pair8?
+        /// Serves the 8-row window ahead of `pair8`, which stays for the wide windows.
+        let split: Qwen4ExpSplitHead?
         let f16Factors: Bool
         var wide: [Int: Wide] = [:]
     }
@@ -268,7 +270,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     /// if paused), before the caller constructs Window B's final mixer graph.
     func admitPair8(limit: Int) -> Bool {
         lock.withLock {
-            guard let bank = checked, bank.limit == limit, bank.pair8 != nil, bank.stream == .default
+            guard let bank = checked, bank.limit == limit, bank.pair8 != nil || bank.split != nil,
+                bank.stream == .default
             else { return false }
             if let state = lastPair8 {
                 var ready = false
@@ -303,10 +306,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             a.ndim == 3, a.dim(0) == 1, a.dim(1) == 4, a.dim(2) == 2048, a.dtype == .bfloat16,
             b.ndim == 3, b.dim(0) == 1, b.dim(1) == 4, b.dim(2) == 2048, b.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
-            let pair8 = bank.pair8, bank.stream == .default,
+            bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
-        let out = pair8.run(a, b, bank.sources, seedTokens: seedTokens)
+        let out =
+            bank.split?.run(
+                a, b, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: 8))
+            ?? bank.pair8?.run(a, b, bank.sources, seedTokens: seedTokens) ?? []
         guard out.count == 5 else { return nil }
         lock.withLock { lastPair8 = out[4] }
         return ((out[0], out[1]), (out[2], out[3]))
@@ -375,7 +381,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     /// Builds the planes and publishes the widths whose winners and flags
     /// equal the full head's on every probe and that were faster at load.
-    func prepare(_ linear: Linear, limit: Int, full: @escaping (MLXArray) -> MLXArray) {
+    /// `splitBasis`: the rotation of `Qwen4ExpSplitHead`, nil where its weights are missing.
+    func prepare(
+        _ linear: Linear, limit: Int, splitBasis: () -> MLXArray? = { nil },
+        full: @escaping (MLXArray) -> MLXArray
+    ) {
         lock.withLock { checked = nil }
         guard Self.enabled, Device.defaultDevice().deviceType == .gpu,
             let head = linear as? QuantizedLinear,
@@ -592,9 +602,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 pair8 = Self.preparePair8(
                     sources: sources, planes: planes, route4: route4, limit: limit, full: full)
             }
+            var splitHead: Qwen4ExpSplitHead? = nil
+            if let pair8, Qwen4ExpSplitHead.enabled {
+                if let basis = splitBasis() {
+                    splitHead = Qwen4ExpSplitHead.prepare(
+                        sources: sources, basis: basis, limit: limit,
+                        probes: Self.probes(rows: 8, limit: limit, sources: sources), full: full
+                    ) { a, b in pair8.run(a, b, sources) }
+                } else {
+                    FileHandle.standardError.write(
+                        Data("[qwen4-plane-head-split] unavailable: no basis\n".utf8))
+                }
+            }
             var made = Bank(
                 sources: sources, identities: ids, stream: .default,
-                planes: planes, limit: limit, routes: routes, pair8: pair8, f16Factors: useF16Bank)
+                planes: planes, limit: limit, routes: routes, pair8: pair8,
+                split: splitHead, f16Factors: useF16Bank)
             if let pair8, !CBv2CopiedWide.widths.isEmpty {
                 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
             }
@@ -1402,7 +1425,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     // MARK: V3 4-bit upper-only plane (no lower plane, 8-block CS, FP16 inner-dot, draft-seeded).
 
-    private static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers + "\n"
+    static let headerV3 = header + "\n" + Qwen4ExpLaneSums.header + "\n" + v3Helpers + "\n"
     private static let headerV3F16 = headerV3 + v3F16Helpers + "\n"
     private static let packV3 = MLXFast.metalKernel(
         name: "qwen4_plane_head_pack_v3",
@@ -2128,7 +2151,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         }
         """
 
-    private static let headerPair8NAX =
+    static let headerPair8NAX =
         "#include <metal_tensor>\n"
         + "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
         + headerV3 + "\n"
@@ -2158,7 +2181,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         header: headerPair8NAX,
         ensureRowContiguous: true)
 
-    private static let mergePair8Kernel = MLXFast.metalKernel(
+    static let mergePair8Kernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_merge_pair8",
         inputNames: ["state"],
         outputNames: ["tokens_a", "flags_a", "tokens_b", "flags_b"],

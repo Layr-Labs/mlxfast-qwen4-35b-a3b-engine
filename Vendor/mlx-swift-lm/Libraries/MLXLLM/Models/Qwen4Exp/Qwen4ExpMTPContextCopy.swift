@@ -696,6 +696,49 @@ final class Qwen4ExpMTPContextCopy {
         return false
     }
 
+    /// Whether the newest tokens' long copy can run `length` tokens further before
+    /// its source reaches the start of the repeat itself. The first repeat of a
+    /// block usually ends there. A text that already passed that point is periodic
+    /// and goes on.
+    func longCopyFitsBlock(_ length: Int) -> Bool {
+        guard let reach = longCopyReach() else { return false }
+        return reach.run > reach.distance || reach.distance - reach.run >= length
+    }
+
+    /// The newest tokens' long copy: how far back its source is, and how many
+    /// tokens repeat exactly there (prompt included, counted up to one past the
+    /// distance). Nil without one. Reads the index only; no resume or anchor is noted.
+    func longCopyReach() -> (distance: Int, run: Int)? {
+        let tail = tokens.count - 1
+        guard tail >= 2,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var bestEnd = -1
+        var bestLength = 0
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            var match = 3
+            let cap = min(Self.maximumMatch, end + 1)
+            while match < cap && tokens[end - match] == tokens[tail - match] { match += 1 }
+            if match > bestLength {
+                bestEnd = end
+                bestLength = match
+                if match == Self.maximumMatch { break }
+            }
+        }
+        guard bestLength >= Self.enterMatch else { return nil }
+        let distance = tail - bestEnd
+        var run = bestLength
+        while run <= distance, run <= bestEnd, tokens[bestEnd - run] == tokens[tail - run] {
+            run += 1
+        }
+        return (distance, run)
+    }
+
     /// A proposal was skipped because proposals are paused.
     func notePausedProposal() {
         if quiet > 0 { quiet -= 1 }

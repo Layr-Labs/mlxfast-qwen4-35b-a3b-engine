@@ -5939,6 +5939,16 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             if masksReservedTokens, !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction {
                 planeHead.prepare(
                     lmHead, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
+                    splitBasis: {
+                        guard let block = model.layers.last?.mlp,
+                            let down = block.switchMLP.qwen4DecodeBanks(
+                                MLXArray.zeros([4, 8], dtype: .uint32))?.down,
+                            down.bits == 4, down.groupSize == 64
+                        else { return nil }
+                        return Qwen4ExpSplitHead.basis(
+                            experts: down.weight, scales: down.scales, biases: down.biases,
+                            norm: model.hyperConnectionMixer.hcNorm.weight)
+                    },
                     full: unmaskedHeadLogits)
             }
             checked += result.checked

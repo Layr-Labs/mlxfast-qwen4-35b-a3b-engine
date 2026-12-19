@@ -2520,12 +2520,23 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
     }
 
+    /// Tokens a request must have committed by full copy rounds, with no broken
+    /// span, before a wide round follows them.
+    static let wideHeldTokens = 64
+    /// Or none yet: the first copy round may be wide when the prompt itself already
+    /// ends in an exact repeat at least this long
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_OPENING=0`: never).
+    static let wideOpeningRun = 64
+    static let wideOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_OPENING")
+
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
-            && state.copiedTokensHeld + 6 * projectedPairs >= 48
+        guard state.copySpansBroken == 0 else { return false }
+        let held = state.copiedTokensHeld + state.copyWindowsHeld + 8 * projectedPairs
+        if held > 0 { return held >= wideHeldTokens }
+        return wideOpening && (state.contextCopy?.longCopyReach()?.run ?? 0) >= wideOpeningRun
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2540,7 +2551,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
             target.cbv2ServesWideVerify(width: 32, position: copy.count - 1 + 8)
         else { return false }
-        return copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
+        return copy.longCopyFitsBlock(8 + 32)
+            && copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -2561,7 +2573,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let copy = state.contextCopy
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
-        guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth,
+            copy.longCopyFitsBlock(depth + 1)
+        else { return nil }
         return proposal.drafts
     }
 
