@@ -475,20 +475,38 @@ METAL_FUNC void ahead_loop(
       }
       const uint2 words = sub == 0 ? uint2(w4.x, w4.y) : uint2(w4.z, w4.w);
       const ushort4 packs = PANEL ? as_type<ushort4>(words) : transpose_packs(words, lane);
-      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-        const ushort2 u = as_type<ushort2>(sh_sb[r]);
-        const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
-        if constexpr (BYTES) {
+      if constexpr (BYTES) {
+        STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+          const ushort2 u = as_type<ushort2>(sh_sb[r]);
+          const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
           const uint code = (w4[r] >> (4 * sub)) & 0x0f0f0f0fu;
-          const half4 qv = half4(as_type<uchar4>(code));
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-            ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(sr * float(qv[j]) + br);
-          }
-        } else {
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-            const uint qv = (uint(packs[r]) >> (4 * j)) & 0xfu;
-            ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = static_cast<T>(sr * float(qv) + br);
-          }
+          const half2 ev = as_type<half2>((code & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+          const half2 od = as_type<half2>(((code >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+          const int bo = (r / 2) * 8 + (r & 1) * 4;
+          ct_b[bo + 0] = static_cast<T>(sr * float(ev.x) + br);
+          ct_b[bo + 1] = static_cast<T>(sr * float(od.x) + br);
+          ct_b[bo + 2] = static_cast<T>(sr * float(ev.y) + br);
+          ct_b[bo + 3] = static_cast<T>(sr * float(od.y) + br);
+        }
+      } else {
+        const uint2 pk = as_type<uint2>(packs);
+        STEEL_PRAGMA_UNROLL for (short p = 0; p < 2; p++) {
+          const ushort2 u0 = as_type<ushort2>(sh_sb[2 * p]), u1 = as_type<ushort2>(sh_sb[2 * p + 1]);
+          const float s0 = float(as_type<T>(u0.x)), b0 = float(as_type<T>(u0.y));
+          const float s1 = float(as_type<T>(u1.x)), b1 = float(as_type<T>(u1.y));
+          const uint wp = pk[p];
+          const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          ct_b[p * 8 + 0] = static_cast<T>(s0 * float(n0.x) + b0);
+          ct_b[p * 8 + 1] = static_cast<T>(s0 * float(n1.x) + b0);
+          ct_b[p * 8 + 2] = static_cast<T>(s0 * float(n2.x) + b0);
+          ct_b[p * 8 + 3] = static_cast<T>(s0 * float(n3.x) + b0);
+          ct_b[p * 8 + 4] = static_cast<T>(s1 * float(n0.y) + b1);
+          ct_b[p * 8 + 5] = static_cast<T>(s1 * float(n1.y) + b1);
+          ct_b[p * 8 + 6] = static_cast<T>(s1 * float(n2.y) + b1);
+          ct_b[p * 8 + 7] = static_cast<T>(s1 * float(n3.y) + b1);
         }
       }
       if constexpr (!EARLY) {
@@ -507,12 +525,8 @@ METAL_FUNC void ahead_loop(
       }
     };
     auto run_half = [&](uint4 w4, int k_base) {
-      if constexpr (PANEL) {
-        run_sub(w4, k_base, 0);
-        run_sub(w4, k_base, 1);
-      } else {
-        STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) run_sub(w4, k_base, sub);
-      }
+      run_sub(w4, k_base, 0);
+      run_sub(w4, k_base, 1);
     };
     run_half(cur0, kb * kBK);
     if constexpr (kSplitFetch) {
@@ -645,9 +659,19 @@ METAL_FUNC void bn128_reg_loop(
         r0 = uint4(p[0]); sb = as_type<uint>(vec<T, 2>(sc_src[kb + 1], bi_src[kb + 1]));
       } else if (s4 == 3 && kb + 1 < K_it) { r1 = uint4(((const device packed_uint4*)(wsrc + (kb + 1) * 8))[1]); }
       const ushort4 packs = transpose_packs(w2, lane);
-      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-        const vec<T, 2> v = as_type<vec<T, 2>>(sh_sb[r]); const float sr = float(v[0]), br = float(v[1]);
-        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(r / 2) * 8 + (r & 1) * 4 + j] = T(sr * float((uint(packs[r]) >> (4 * j)) & 0xfu) + br);
+      const uint2 pk = as_type<uint2>(packs);
+      STEEL_PRAGMA_UNROLL for (short p = 0; p < 2; p++) {
+        const vec<T, 2> v0 = as_type<vec<T, 2>>(sh_sb[2 * p]), v1 = as_type<vec<T, 2>>(sh_sb[2 * p + 1]);
+        const float s0 = float(v0[0]), b0 = float(v0[1]), s1 = float(v1[0]), b1 = float(v1[1]);
+        const uint wp = pk[p];
+        const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        ct_b[p * 8 + 0] = T(s0 * float(n0.x) + b0); ct_b[p * 8 + 1] = T(s0 * float(n1.x) + b0);
+        ct_b[p * 8 + 2] = T(s0 * float(n2.x) + b0); ct_b[p * 8 + 3] = T(s0 * float(n3.x) + b0);
+        ct_b[p * 8 + 4] = T(s1 * float(n0.y) + b1); ct_b[p * 8 + 5] = T(s1 * float(n1.y) + b1);
+        ct_b[p * 8 + 6] = T(s1 * float(n2.y) + b1); ct_b[p * 8 + 7] = T(s1 * float(n3.y) + b1);
       }
       STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
       if constexpr (kF > 1) {
@@ -756,9 +780,19 @@ METAL_FUNC void run_bn128_tgpx(
         r0 = uint4(p[0]); sb = as_type<uint>(vec<T, 2>(sc_src[kb + 1], bi_src[kb + 1]));
       } else if (s4 == 3 && kb + 1 < K_it) { r1 = uint4(((const device packed_uint4*)(wsrc + (kb + 1) * 8))[1]); }
       const ushort4 packs = transpose_packs(w2, lane);
-      STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
-        const vec<T, 2> v = as_type<vec<T, 2>>(sh_sb[rr]); const float srf = float(v[0]), brf = float(v[1]);
-        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float((uint(packs[rr]) >> (4 * j)) & 0xfu) + brf);
+      const uint2 pk = as_type<uint2>(packs);
+      STEEL_PRAGMA_UNROLL for (short p = 0; p < 2; p++) {
+        const vec<T, 2> v0 = as_type<vec<T, 2>>(sh_sb[2 * p]), v1 = as_type<vec<T, 2>>(sh_sb[2 * p + 1]);
+        const float s0 = float(v0[0]), b0 = float(v0[1]), s1 = float(v1[0]), b1 = float(v1[1]);
+        const uint wp = pk[p];
+        const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+        ct_b[p * 8 + 0] = T(s0 * float(n0.x) + b0); ct_b[p * 8 + 1] = T(s0 * float(n1.x) + b0);
+        ct_b[p * 8 + 2] = T(s0 * float(n2.x) + b0); ct_b[p * 8 + 3] = T(s0 * float(n3.x) + b0);
+        ct_b[p * 8 + 4] = T(s1 * float(n0.y) + b1); ct_b[p * 8 + 5] = T(s1 * float(n1.y) + b1);
+        ct_b[p * 8 + 6] = T(s1 * float(n2.y) + b1); ct_b[p * 8 + 7] = T(s1 * float(n3.y) + b1);
       }
       STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
       op.run(ct_a, ct_b, c0);
@@ -845,14 +879,30 @@ METAL_FUNC void bn256_tgpx_loop(
         else r1 = uint4(((const device packed_uint4*)(wsrc + (kb + 1) * 8))[1]);
       }
       const ushort4 packs = PANEL ? as_type<ushort4>(w2) : transpose_packs(w2, lane);
-      STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
-        const vec<T, 2> v = as_type<vec<T, 2>>(sh_sb[rr]); const float srf = float(v[0]), brf = float(v[1]);
-        if constexpr (BYTES) {
+      if constexpr (BYTES) {
+        STEEL_PRAGMA_UNROLL for (short rr = 0; rr < 4; rr++) {
+          const vec<T, 2> v = as_type<vec<T, 2>>(sh_sb[rr]); const float srf = float(v[0]), brf = float(v[1]);
           const uint code = (w4[rr] >> (4 * (s4 & 1))) & 0x0f0f0f0fu;
-          const half4 qv = half4(as_type<uchar4>(code));
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float(qv[j]) + brf);
-        } else {
-          STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) ct_b[(rr / 2) * 8 + (rr & 1) * 4 + j] = T(srf * float((uint(packs[rr]) >> (4 * j)) & 0xfu) + brf);
+          const half2 ev = as_type<half2>((code & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+          const half2 od = as_type<half2>(((code >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+          const int bo = (rr / 2) * 8 + (rr & 1) * 4;
+          ct_b[bo + 0] = T(srf * float(ev.x) + brf); ct_b[bo + 1] = T(srf * float(od.x) + brf);
+          ct_b[bo + 2] = T(srf * float(ev.y) + brf); ct_b[bo + 3] = T(srf * float(od.y) + brf);
+        }
+      } else {
+        const uint2 pk = as_type<uint2>(packs);
+        STEEL_PRAGMA_UNROLL for (short p = 0; p < 2; p++) {
+          const vec<T, 2> v0 = as_type<vec<T, 2>>(sh_sb[2 * p]), v1 = as_type<vec<T, 2>>(sh_sb[2 * p + 1]);
+          const float s0 = float(v0[0]), b0 = float(v0[1]), s1 = float(v1[0]), b1 = float(v1[1]);
+          const uint wp = pk[p];
+          const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+          ct_b[p * 8 + 0] = T(s0 * float(n0.x) + b0); ct_b[p * 8 + 1] = T(s0 * float(n1.x) + b0);
+          ct_b[p * 8 + 2] = T(s0 * float(n2.x) + b0); ct_b[p * 8 + 3] = T(s0 * float(n3.x) + b0);
+          ct_b[p * 8 + 4] = T(s1 * float(n0.y) + b1); ct_b[p * 8 + 5] = T(s1 * float(n1.y) + b1);
+          ct_b[p * 8 + 6] = T(s1 * float(n2.y) + b1); ct_b[p * 8 + 7] = T(s1 * float(n3.y) + b1);
         }
       }
       STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
@@ -1227,9 +1277,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 
     private static let panelsMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
-        return ["bn256", "force", "sb20"].contains(r) ? r : "race"
+        return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {

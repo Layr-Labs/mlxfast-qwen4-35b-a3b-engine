@@ -276,7 +276,7 @@ STEEL_PRAGMA_NO_UNROLL for (int g = 0; g < k_groups; g++) {
   uint4 sh_sb;
   STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++)
     sh_sb[r] = simd_shuffle(csb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
-  STEEL_PRAGMA_NO_UNROLL for (short s_kk = 0; s_kk < 4; s_kk++) {
+  STEEL_PRAGMA_UNROLL for (short s_kk = 0; s_kk < 4; s_kk++) {
     const vec<T, 4> ax = *(const threadgroup vec<T, 4>*)(xs + g * 64 + int(s_kk) * 16 + sc.x);
     uint w0, w1, w2;
     if (s_kk == 0) { w0 = b0.x; w1 = b0.y; w2 = b0.z; }
@@ -347,7 +347,7 @@ STEEL_PRAGMA_NO_UNROLL for (int g = 0; g < k_groups; g++) {
   }
   const uint3 words[4] = {uint3(c0.x, c0.y, c0.z), uint3(c0.w, c1.x, c1.y),
                           uint3(c1.z, c1.w, c2.x), uint3(c2.y, c2.z, c2.w)};
-  STEEL_PRAGMA_NO_UNROLL for (short s_kk = 0; s_kk < 4; s_kk++) {
+  STEEL_PRAGMA_UNROLL for (short s_kk = 0; s_kk < 4; s_kk++) {
     const vec<T, 4> ax = *(const device vec<T, 4>*)(x + g * 64 + int(s_kk) * 16 + sc.x);
     frag_t A;
     STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { A[c] = ax[c]; A[4 + c] = ax[c]; }

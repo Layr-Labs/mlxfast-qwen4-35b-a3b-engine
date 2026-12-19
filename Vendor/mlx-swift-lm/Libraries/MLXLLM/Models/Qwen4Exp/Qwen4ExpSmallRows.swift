@@ -161,8 +161,10 @@ enum Qwen4ExpSmallRows {
               float s[R], b[R];
               _Pragma("clang loop unroll(full)")
               for (int r = 0; r < R; ++r) {
-                lo[r] = half4(as_type<uchar4>(pw[r].x));
-                hi[r] = half4(as_type<uchar4>(pw[r].y));
+                const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                hi[r] = half4(ev.z, od.z, ev.w, od.w);
                 if (SHUF) {
                   const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
                   s[r] = float(as_type<T>(sb.x));

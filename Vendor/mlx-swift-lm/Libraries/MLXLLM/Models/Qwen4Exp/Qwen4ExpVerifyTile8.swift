@@ -726,8 +726,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             float s[2], b[2];
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; ++r) {
-              bytes[r][0] = half4(as_type<uchar4>(pw[r].x));
-              bytes[r][1] = half4(as_type<uchar4>(pw[r].y));
+              const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+              bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
               const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
               s[r] = float(as_type<T>(sb.x));
               b[r] = float(as_type<T>(sb.y));
@@ -822,8 +824,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             for (int r = 0; r < ROWS; ++r) {
               const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
               const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-              bytes[r][0] = half4(as_type<uchar4>(p.x));
-              bytes[r][1] = half4(as_type<uchar4>(p.y));
+              const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              bytes[r][0] = half4(ev.x, od.x, ev.y, od.y);
+              bytes[r][1] = half4(ev.z, od.z, ev.w, od.w);
               const ushort2 sb = as_type<ushort2>(simd_shuffle(factors[r], owner));
               s[r] = float(as_type<T>(sb.x));
               b[r] = float(as_type<T>(sb.y));
@@ -970,8 +974,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
                     const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
                     const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-                    lo[r] = half4(as_type<uchar4>(p.x));
-                    hi[r] = half4(as_type<uchar4>(p.y));
+                    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
                     s[r] = float(scales[gi]);
                     b[r] = float(biases[gi]);
                   }
@@ -1015,8 +1021,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
                     const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
                     const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-                    lo[r] = half4(as_type<uchar4>(p.x));
-                    hi[r] = half4(as_type<uchar4>(p.y));
+                    const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
                     s[r] = float(scales[gi]);
                     b[r] = float(biases[gi]);
                   }
@@ -1036,8 +1044,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                   float s[2], b[2];
                   _Pragma("clang loop unroll(full)")
                   for (int r = 0; r < 2; ++r) {
-                    lo[r] = half4(as_type<uchar4>(pw[r].x));
-                    hi[r] = half4(as_type<uchar4>(pw[r].y));
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
                     s[r] = float(sc_raw[r]);
                     b[r] = float(bs_raw[r]);
                   }
@@ -1192,8 +1202,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                   float s[3], b[3];
                   _Pragma("clang loop unroll(full)")
                   for (int r = 0; r < 3; ++r) {
-                    lo[r] = half4(as_type<uchar4>(pw[r].x));
-                    hi[r] = half4(as_type<uchar4>(pw[r].y));
+                    const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    lo[r] = half4(ev.x, od.x, ev.y, od.y);
+                    hi[r] = half4(ev.z, od.z, ev.w, od.w);
                     s[r] = float(sc_raw[r]);
                     b[r] = float(bs_raw[r]);
                   }
@@ -1385,8 +1397,10 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
             const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
             const uint2 p = uint2(*(const device packed_uint2*)(w + wi));
-            lo[r] = half4(as_type<uchar4>(p.x));
-            hi[r] = half4(as_type<uchar4>(p.y));
+            const half4 ev = as_type<half4>((p & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od = as_type<half4>(((p >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            lo[r] = half4(ev.x, od.x, ev.y, od.y);
+            hi[r] = half4(ev.z, od.z, ev.w, od.w);
             s[r] = float(scales[gi]);
             b[r] = float(biases[gi]);
           }
@@ -1474,7 +1488,8 @@ inline void q8_sb20i_r4(const device T* x,const device uint* w,const device uint
         if(SBM==1){const ushort2 p=as_type<ushort2>(simd_shuffle(fac[r],own));sr=float(as_type<T>(p.x));br=float(as_type<T>(p.y));}
         else{const float2 v=sb20i_row(fac[r],uint(own)>>3u,uint(own)&7u,lut,mt);sr=v.x;br=v.y;}
         const uint2 pw=uint2(*(const device packed_uint2*)(w+(base+uint(r))*(uint(K)/4u)+(col>>2u)));
-        const half4 lo=half4(as_type<uchar4>(pw.x)),hi=half4(as_type<uchar4>(pw.y));
+        const half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024);
+        const half4 lo=half4(ev.x,od.x,ev.y,od.y),hi=half4(ev.z,od.z,ev.w,od.w);
         _Pragma("clang loop unroll(full)") for(int t=0;t<TC;++t){
           const device packed_ushort4* a=(const device packed_ushort4*)(x+uint(t)*uint(K)+col);
           const float4 u=float4(as_type<vec<T,4>>(ushort4(a[0]))),v=float4(as_type<vec<T,4>>(ushort4(a[1])));
@@ -1510,7 +1525,8 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
         if(SBM==1){const ushort2 p=as_type<ushort2>(simd_shuffle(fac[r],own));sr[r]=float(as_type<T>(p.x));br[r]=float(as_type<T>(p.y));}
         else{const float2 v=sb20i_row(fac[r],uint(own)>>3u,uint(own)&7u,lut,mt);sr[r]=v.x;br[r]=v.y;}
         const uint2 pw=uint2(*(const device packed_uint2*)(w+(base+uint(r))*(uint(K)/4u)+(col>>2u)));
-        lo[r]=half4(as_type<uchar4>(pw.x));hi[r]=half4(as_type<uchar4>(pw.y));
+        const half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024);
+        lo[r]=half4(ev.x,od.x,ev.y,od.y);hi[r]=half4(ev.z,od.z,ev.w,od.w);
       }
       _Pragma("clang loop unroll(full)") for(int t=0;t<8;++t){
         const device packed_ushort4* a=(const device packed_ushort4*)((SPLIT?((t<4?x:x2)+uint(t&3)*uint(K)):(x+uint(t)*uint(K)))+col);

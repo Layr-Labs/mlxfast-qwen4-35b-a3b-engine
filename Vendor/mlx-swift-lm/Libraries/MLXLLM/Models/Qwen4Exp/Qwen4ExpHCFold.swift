@@ -206,22 +206,25 @@ let qwen4HCFoldHeader = """
     }
 
     template <int N, int bits>
-    inline float hc_qdot_u2_regs(uint2 w2, const thread float* xt, float sc, float bi, float sum) {
+    __attribute__((always_inline)) inline float hc_qdot_u2_regs(uint2 w2, const thread float* xt, float sc, float bi, float sum) {
      static_assert(bits == 8 && N == 8, "u2r");
-     const uchar4 lo = as_type<uchar4>(w2.x), hi = as_type<uchar4>(w2.y);
+     const half4 ev = as_type<half4>((w2 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+     const half4 od = as_type<half4>(((w2 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
      float a = 0.0f;
-     a += xt[0]*lo.x; a += xt[1]*lo.y; a += xt[2]*lo.z; a += xt[3]*lo.w;
-     a += xt[4]*hi.x; a += xt[5]*hi.y; a += xt[6]*hi.z; a += xt[7]*hi.w;
+     a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
+     a += xt[4]*float(ev.z); a += xt[5]*float(od.z); a += xt[6]*float(ev.w); a += xt[7]*float(od.w);
      return sc * a + sum * bi;
     }
 
     template <int N, int bits>
-    inline float hc_qdot_u2(const device uint8_t* w, const thread float* xt, float sc, float bi, float sum) {
+    __attribute__((always_inline)) inline float hc_qdot_u2(const device uint8_t* w, const thread float* xt, float sc, float bi, float sum) {
      static_assert(bits == 8 && (N == 4 || N == 8), "u2");
      if (N == 8) return hc_qdot_u2_regs<8, 8>(*(const device uint2*)w, xt, sc, bi, sum);
-     const uchar4 lo = as_type<uchar4>(*(const device uint*)w);
+     const uint w1 = *(const device uint*)w;
+     const half2 ev = as_type<half2>((w1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+     const half2 od = as_type<half2>(((w1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
      float a = 0.0f;
-     a += xt[0]*lo.x; a += xt[1]*lo.y; a += xt[2]*lo.z; a += xt[3]*lo.w;
+     a += xt[0]*float(ev.x); a += xt[1]*float(od.x); a += xt[2]*float(ev.y); a += xt[3]*float(od.y);
      return sc * a + sum * bi;
     }
 

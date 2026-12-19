@@ -823,15 +823,20 @@ enum Qwen4ExpGDNPrefillPrework {
             vec<T, 4> r0 = q4_load_row<T>(fast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
             vec<T, 4> r1 = q4_load_row<T>(fast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
             vec<T, 4> r2 = q4_load_row<T>(fast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> tv[4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+              const uint c = c0 + uint(i);
+              tv[i] = fast ? *(const device vec<T, 4>*)(w + c * ws0)
+                  : vec<T, 4>(w[c * ws0], w[c * ws0 + ws1], w[c * ws0 + 2 * ws1], w[c * ws0 + 3 * ws1]);
+            }
             #pragma clang loop unroll(disable)
             for (int u = 0; u < 4; ++u) {
               const vec<T, 4> r3 = q4_load_row<T>(fast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
               T x[4];
               #pragma clang loop unroll(full)
               for (int i = 0; i < 4; ++i) {
-                const uint c = c0 + uint(i);
-                const vec<T, 4> tvi = fast ? *(const device vec<T, 4>*)(w + c * ws0)
-                    : vec<T, 4>(w[c * ws0], w[c * ws0 + ws1], w[c * ws0 + 2 * ws1], w[c * ws0 + 3 * ws1]);
+                const vec<T, 4> tvi = tv[i];
                 float acc = 0.0f;
                 acc += static_cast<float>(r0[i]) * static_cast<float>(tvi[0]);
                 acc += static_cast<float>(r1[i]) * static_cast<float>(tvi[1]);

@@ -50,7 +50,7 @@ enum Qwen4ExpMagicDecodeExt {
 
     /// The function, for a kernel header.
     static let function = """
-        inline float qwen4_magic_u(uint v) { return as_type<float>(0x4B000000u | v) - 8388608.0f; }
+        __attribute__((always_inline)) inline float qwen4_magic_u(uint v) { return float(half(ushort(v))); }
 
         """
 

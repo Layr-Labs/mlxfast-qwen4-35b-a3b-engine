@@ -803,6 +803,103 @@ struct Qwen4ExpExpertTail {
             outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
+    static func pairedOptTailLaunches() -> [(label: String, launch: MLXFast.MLXFastKernel.Launch)] {
+        guard allowed, Qwen4ExpLaneSums.on("tail"), downSBMode.enabled,
+            let sbPar = sbTailSource(parallelLaneSource)
+        else { return [] }
+        let store = "y[t * N + n + lane] = "
+        guard sbPar.components(separatedBy: store).count == 2 else { return [] }
+        let pairParSrc = sbPar.replacingOccurrences(
+            of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + lane] = ")
+        let k9 = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_9sg_sb", inputNames: sbNames, outputNames: ["y", "y2"],
+            source: pairParSrc, header: downLaneSBHeader, ensureRowContiguous: true)
+        let k17 = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_17sg_2tok_sb", inputNames: sbNames, outputNames: ["y", "y2"],
+            source: tail17SG2TokSource(splitPair: true), header: downLaneSBHeader, ensureRowContiguous: true)
+        var out = [(String, MLXFast.MLXFastKernel.Launch)]()
+        out.append(("sb_9sg_r4", k9.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("COMPACT", 0)],
+            grid: (32, 9 * 8, 512), threadGroup: (32, 9, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])))
+        out.append(("sb_17sg_2tok_r4", k17.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
+            grid: (32, 17 * 4, 512), threadGroup: (32, 17, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])))
+        out.append(("sb_9sg_r8", k9.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 8), ("COMPACT", 0)],
+            grid: (32, 9 * 8, 256), threadGroup: (32, 9, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])))
+        return out
+    }
+
+    static func wideOptTailLaunches(rows: Int) -> [(label: String, launch: MLXFast.MLXFastKernel.Launch)] {
+        guard allowed, rows % 4 == 0, (16 ... 32).contains(rows),
+            Qwen4ExpLaneSums.on("tail"), downSBMode.enabled,
+            let sbPar = sbTailSource(parallelLaneSource)
+        else { return [] }
+        let k9 = MLXFast.metalKernel(
+            name: "qwen4_tail_wide_9sg_sb", inputNames: sbNames, outputNames: ["y"],
+            source: sbPar, header: downLaneSBHeader, ensureRowContiguous: true)
+        let k17 = MLXFast.metalKernel(
+            name: "qwen4_tail_wide_17sg_2tok_sb", inputNames: sbNames, outputNames: ["y"],
+            source: tail17SG2TokSource(splitPair: false), header: downLaneSBHeader, ensureRowContiguous: true)
+        var out = [(String, MLXFast.MLXFastKernel.Launch)]()
+        out.append(("sb_9sg_r4", k9.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("COMPACT", 0)],
+            grid: (32, 9 * rows, 512), threadGroup: (32, 9, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])))
+        out.append(("sb_17sg_2tok_r4", k17.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
+            grid: (32, 17 * (rows / 2), 512), threadGroup: (32, 17, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])))
+        out.append(("sb_9sg_r8", k9.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 8), ("COMPACT", 0)],
+            grid: (32, 9 * rows, 256), threadGroup: (32, 9, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])))
+        return out
+    }
+
+    private static func tail17SG2TokSource(splitPair: Bool) -> String {
+        let store0 = splitPair
+            ? "(t0 < 4u ? y : y2)[(t0 % 4u) * N + n + lane] = acc0 + weighted0;"
+            : "y[t0 * N + n + lane] = acc0 + weighted0;"
+        let store1 = splitPair
+            ? "((t0 + 1u) < 4u ? y : y2)[((t0 + 1u) % 4u) * N + n + lane] = acc1 + weighted1;"
+            : "y[(t0 + 1u) * N + n + lane] = acc1 + weighted1;"
+        return """
+        const uint t0 = threadgroup_position_in_grid.y * 2u;
+        const uint n = threadgroup_position_in_grid.z * uint(R);
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup T products[16 * R];
+        T val0 = T(0), val1 = T(0);
+        if (sg < 16u) {
+          const uint local_t = sg >> 3u, k_idx = sg & 7u;
+          const uint slot = (t0 + local_t) * 8u + k_idx;
+          const uint first = idx[slot] * N + n;
+          const T v = tail_down_lane_sb4<T, R, 0>(xr + slot * 512u, w_r, sb_r, first, lane);
+          if (lane < uint(R)) products[sg * uint(R) + lane] = T(float(v) * float(scores[slot]));
+        } else {
+          tail_down_lane_shared_2tok<T, R>(
+              xs + t0 * 512u, xs + (t0 + 1u) * 512u, w_s, s_s, b_s, n, lane, val0, val1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 16u && lane < uint(R)) {
+          T acc0 = T(0.0f), acc1 = T(0.0f);
+          #pragma unroll
+          for (uint k = 0; k < 8u; ++k) {
+            acc0 = T(float(acc0) + float(products[k * uint(R) + lane]));
+            acc1 = T(float(acc1) + float(products[(8u + k) * uint(R) + lane]));
+          }
+          const T weighted0 = DedupSharedSigmoid()(gate[t0]) * val0;
+          const T weighted1 = DedupSharedSigmoid()(gate[t0 + 1u]) * val1;
+          \(store0)
+          \(store1)
+        }
+        """
+    }
+
     static func wideWindowsLaunch(
         rows: Int, interleavedSB: Bool = false, compactSB: Bool = false, sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
@@ -871,7 +968,7 @@ const ushort4 bv = ((const device ushort4*)biases)[i];
         return Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n" + downLaneHeader + """
 
 template <typename T>
-inline float tail_sb4_dot(const thread uint2& w, uint sb, const thread float* xv, float sum) {
+__attribute__((always_inline)) inline float tail_sb4_dot(const thread uint2& w, uint sb, const thread float* xv, float sum) {
   const ushort2 p = as_type<ushort2>(sb);
 #if QWEN4_MAGIC_DECODE
   return tail_qdot4(w, xv, float(as_type<T>(p.x)), float(as_type<T>(p.y)), sum);
@@ -880,8 +977,20 @@ inline float tail_sb4_dot(const thread uint2& w, uint sb, const thread float* xv
 #endif
 }
 template <typename T, int R, int COMPACT>
-inline T tail_down_lane_sb4(const device T* x, const device uint* w, const device uint* sb_r, uint first, uint lane) {
-  float xv[16]; float sum = 0.0f; uint2 words[R]; uint sb[R];
+__attribute__((always_inline)) inline T tail_down_lane_sb4(const device T* x, const device uint* w, const device uint* sb_r, uint first, uint lane) {
+  float xv[16]; float sum = 0.0f;
+  float acc[R] = {};
+  if (R > 4) {
+    sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0; r < R; ++r) {
+      const uint2 wd = uint2(*(const device packed_uint2*)(w + (first + r) * 64u + lane * 2u));
+      const uint sb = sb_r[(first + r) * 8u + (lane >> 2)];
+      acc[r] = tail_sb4_dot<T>(wd, sb, xv, sum);
+    }
+    return T(qwen4_lane_sum<R>(acc, lane));
+  }
+  uint2 words[R]; uint sb[R];
   if (COMPACT != 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   _Pragma("clang loop unroll(full)")
   for (uint r = 0; r < R; ++r) {
@@ -889,15 +998,37 @@ inline T tail_down_lane_sb4(const device T* x, const device uint* w, const devic
     sb[r] = sb_r[(first + r) * 8u + (lane >> 2)];
   }
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
-  float acc[R] = {};
-  if (COMPACT != 0) {
-    #pragma clang loop unroll(disable)
-    for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
-  } else {
-    _Pragma("clang loop unroll(full)")
-    for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
-  }
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
   return T(qwen4_lane_sum<R>(acc, lane));
+}
+template <typename T, int R>
+__attribute__((always_inline)) inline void tail_down_lane_shared_2tok(
+    const device T* x0, const device T* x1, const device uint* w, const device T* scales,
+    const device T* biases, uint first, uint lane, thread T& out0, thread T& out1) {
+  float xv0a[8], xv1a[8], xv0b[8], xv1b[8];
+  const float s0a = tail_load_vector<T, 8, 8>(x0 + lane * 8u, xv0a);
+  const float s1a = tail_load_vector<T, 8, 8>(x0 + 256u + lane * 8u, xv1a);
+  const float s0b = tail_load_vector<T, 8, 8>(x1 + lane * 8u, xv0b);
+  const float s1b = tail_load_vector<T, 8, 8>(x1 + 256u + lane * 8u, xv1b);
+  float acc0[R] = {}, acc1[R] = {};
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) {
+    const uint p0 = (first + r) * 128u + lane * 2u;
+    const uint g0 = (first + r) * 4u + (lane >> 4);
+    const uint2 w0 = uint2(*(const device packed_uint2*)(w + p0));
+    const uint2 w1 = uint2(*(const device packed_uint2*)(w + p0 + 64u));
+    const float sc0 = float(scales[g0]), bi0 = float(biases[g0]);
+    const float sc1 = float(scales[g0 + 2u]), bi1 = float(biases[g0 + 2u]);
+    acc0[r] = tail_qdot8(w0, xv0a, sc0, bi0, s0a) + tail_qdot8(w1, xv1a, sc1, bi1, s1a);
+    acc1[r] = tail_qdot8(w0, xv0b, sc0, bi0, s0b) + tail_qdot8(w1, xv1b, sc1, bi1, s1b);
+  }
+  float flat[2 * R];
+  _Pragma("clang loop unroll(full)")
+  for (uint r = 0; r < R; ++r) { flat[r] = acc0[r]; flat[uint(R) + r] = acc1[r]; }
+  const float v0 = qwen4_lane_sum<2 * R>(flat, lane);
+  const float v1 = simd_shuffle_down(v0, ushort(R));
+  out0 = T(v0); out1 = T(v1);
 }
 
 """
@@ -1296,11 +1427,12 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
               return sum;
             }
 
-            inline float tail_qdot8(
+            __attribute__((always_inline)) inline float tail_qdot8(
                 const thread uint2& packed, const thread float* xt, float scale, float bias,
                 float sum) {
-              const half4 lo = half4(as_type<uchar4>(packed.x));
-              const half4 hi = half4(as_type<uchar4>(packed.y));
+              const half4 ev = as_type<half4>((packed & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((packed >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
               float accum = 0.0f;
               _Pragma("clang loop unroll(full)")
               for (int i = 0; i < 4; ++i) accum += xt[i] * float(lo[i]);
@@ -1317,26 +1449,38 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
               constexpr int GS = BITS == 4 ? 64 : 128;
               float acc[R] = {};
               if constexpr (BITS == 8) {
-                uint2 w0[R], w1[R];
-                T s0[R], b0[R], s1[R], b1[R];
-                _Pragma("clang loop unroll(full)")
-                for (uint r = 0; r < R; ++r) {
-                  const uint p0 = (first + r) * 128u + lane * 2u;
-                  const uint g0 = (first + r) * 4u + (lane >> 4);
-                  w0[r] = uint2(*(const device packed_uint2*)(w + p0));
-                  s0[r] = scales[g0];
-                  b0[r] = biases[g0];
-                  w1[r] = uint2(*(const device packed_uint2*)(w + p0 + 64u));
-                  s1[r] = scales[g0 + 2u];
-                  b1[r] = biases[g0 + 2u];
-                }
                 float xv0[8], xv1[8];
                 const float sum0 = tail_load_vector<T, 8, 8>(x + lane * 8u, xv0);
                 const float sum1 = tail_load_vector<T, 8, 8>(x + 256u + lane * 8u, xv1);
-                _Pragma("clang loop unroll(full)")
-                for (uint r = 0; r < R; ++r) {
-                  acc[r] += tail_qdot8(w0[r], xv0, float(s0[r]), float(b0[r]), sum0);
-                  acc[r] += tail_qdot8(w1[r], xv1, float(s1[r]), float(b1[r]), sum1);
+                if constexpr (R > 4) {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < R; ++r) {
+                    const uint p0 = (first + r) * 128u + lane * 2u;
+                    const uint g0 = (first + r) * 4u + (lane >> 4);
+                    const uint2 w0 = uint2(*(const device packed_uint2*)(w + p0));
+                    const uint2 w1 = uint2(*(const device packed_uint2*)(w + p0 + 64u));
+                    acc[r] = tail_qdot8(w0, xv0, float(scales[g0]), float(biases[g0]), sum0)
+                           + tail_qdot8(w1, xv1, float(scales[g0 + 2u]), float(biases[g0 + 2u]), sum1);
+                  }
+                } else {
+                  uint2 w0[R], w1[R];
+                  T s0[R], b0[R], s1[R], b1[R];
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < R; ++r) {
+                    const uint p0 = (first + r) * 128u + lane * 2u;
+                    const uint g0 = (first + r) * 4u + (lane >> 4);
+                    w0[r] = uint2(*(const device packed_uint2*)(w + p0));
+                    s0[r] = scales[g0];
+                    b0[r] = biases[g0];
+                    w1[r] = uint2(*(const device packed_uint2*)(w + p0 + 64u));
+                    s1[r] = scales[g0 + 2u];
+                    b1[r] = biases[g0 + 2u];
+                  }
+                  _Pragma("clang loop unroll(full)")
+                  for (uint r = 0; r < R; ++r) {
+                    acc[r] += tail_qdot8(w0[r], xv0, float(s0[r]), float(b0[r]), sum0);
+                    acc[r] += tail_qdot8(w1[r], xv1, float(s1[r]), float(b1[r]), sum1);
+                  }
                 }
               } else {
                 #pragma unroll
