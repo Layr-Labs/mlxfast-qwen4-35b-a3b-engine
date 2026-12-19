@@ -1043,6 +1043,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// This full long-copy round deferred folding `roundTrusted` into the
+        /// assistant head caches; `finalizeRound` restores it to `backlog`.
+        var roundDeferredFold = false
+        var deferredPrefoldsSkipped = 0
+        var deferredFoldsSkipped = 0
+        var deferredFlushedRows = 0
         /// A wide lead was staged and not yet adopted: none is staged again.
         var wideLeadOutstanding = false
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
@@ -1176,6 +1182,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             // A finalized prefold also holds the next carry's row, which the
             // ordinary state keeps out of the head until the next round.
             let prefoldCarry = !roundInFlight && prefold?.keptRows != nil ? 1 : 0
+            let deferredTrusted =
+                roundInFlight && roundDeferredFold
+                ? roundTrustedTokens.reduce(0) { total, tokens in
+                    let (next, overflow) = total.addingReportingOverflow(tokens.dim(1))
+                    return overflow ? Int.max : next
+                } : 0
             let committedCache =
                 roundInFlight ? roundValidHistoryOffset : cacheOffset - prefoldCarry
             let inFlightColdBase = roundInFlight ? roundSkippedColdInputCount : 0
@@ -1183,9 +1195,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 inFlightColdBase)
             let (withCache, cacheOverflow) = base.addingReportingOverflow(
                 committedCache)
-            let (total, backlogOverflow) = withCache.addingReportingOverflow(
+            let (withDeferred, deferredOverflow) = withCache.addingReportingOverflow(
+                deferredTrusted)
+            let (total, backlogOverflow) = withDeferred.addingReportingOverflow(
                 backlogInputCount)
-            return baseOverflow || cacheOverflow || backlogOverflow ? Int.max : total
+            return baseOverflow || cacheOverflow || deferredOverflow || backlogOverflow
+                ? Int.max : total
         }
 
         /// Also true before a round whose drafts will be copied from the
@@ -1269,6 +1284,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopyTiny = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
+            roundDeferredFold = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
             cachedCopyProposal = nil
@@ -1290,6 +1306,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopyTiny = false
             singleRequestCopyDepth = nil
             roundStepCopied = false
+            roundDeferredFold = false
+            deferredPrefoldsSkipped = 0
+            deferredFoldsSkipped = 0
+            deferredFlushedRows = 0
             copyPrefixMissCooldown = 0
             fullCopyStreak = 0
             pairMisses = 0
@@ -2825,6 +2845,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             revertPrefold(state)
         }
+        if isFirstStep, canDeferCopyFold(state) {
+            prepareRound(
+                tokens: tokens, hidden: hidden, state: state, skippedColdInputCount: 0)
+            state.roundDeferredFold = true
+            let draft = MLXArray([Int32(state.roundCopy[0])])
+            state.roundRoots.append(draft)
+            state.roundStepCopied = true
+            state.roundDraftSteps = 1
+            state.deferredFoldsSkipped += 1
+            Qwen4ExpDeferredCopyPrefold.recordFoldDeferred()
+            return (draft, hidden)
+        }
+        if isFirstStep, state.deferredFoldsSkipped > 0, !state.backlogTokens.isEmpty {
+            state.deferredFlushedRows += state.backlogInputCount + 1
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -3833,6 +3868,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         } else {
             state.prefold = nil
             trim(state: state, to: state.roundValidHistoryOffset)
+            if state.roundDeferredFold {
+                state.backlogHidden = state.roundTrustedHidden + state.backlogHidden
+                state.backlogTokens = state.roundTrustedTokens + state.backlogTokens
+            }
             if committedDraftCount > 0 {
                 state.backlogTokens.append(committedDraftTokens)
                 state.backlogHidden.append(committedTargetHidden)
@@ -3991,6 +4030,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         && Qwen4ExpStageRepeat.spec == nil && !roundLog
 
+    /// `DARKBLOOM_QWEN4_MTP_DEFER_COPY_PREFOLD`: skip cache-only 1-layer MTP
+    /// head prefolds and per-round head folds during full long-copy streaks,
+    /// keeping trusted `(hidden, token)` pairs in `backlog` until a round that
+    /// actually needs the head folds them in one batched pass. Unset/`1`: on;
+    /// `0/off/false/no`: run per-round cache-only prefolds as before. Read once.
+    static let deferCopyPrefold = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DEFER_COPY_PREFOLD")
+
+    private func canDeferCopyFold(_ state: RequestState) -> Bool {
+        guard Self.deferCopyPrefold, Self.cacheOnlyOnCopy, Self.prefoldSkipsHeadOnCopy,
+            prefoldStorage.forTesting
+                ?? Self.resolvedPrefold(
+                    modelType: target.configuration.modelType, override: Self.prefoldOverride),
+            !Self.forceDoubleForward, Self.shortlistSize == nil,
+            state.prefold == nil, state.cacheOffset > 0,
+            state.copiesFullLongWindow,
+            !shouldSkipColdPromptReplay(state), boundedPrimingDrop(state) == 0,
+            Self.isMoETarget(modelType: target.configuration.modelType),
+            mtp.layers.count == 1, !mtp.layers[0].hasPLE
+        else { return false }
+        return true
+    }
+
     private func canPrefoldCacheOnly(_ state: RequestState, base: Int, width: Int) -> Bool {
         guard Self.cacheOnlyOnCopy, state.copiesFullLongWindow,
             state.singleRequestCopyDepth == width - 1, state.cacheOffset == base,
@@ -4054,7 +4115,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             !Self.forceDoubleForward,
             Self.shortlistSize == nil,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
-            state.prefold == nil, state.roundSkippedColdInputCount == 0,
+            state.prefold == nil, state.roundSkippedColdInputCount == 0
+        else { return nil }
+        if state.roundDeferredFold {
+            if state.copiesFullLongWindow {
+                state.deferredPrefoldsSkipped += 1
+                Qwen4ExpDeferredCopyPrefold.recordPrefoldSkipped()
+            }
+            return nil
+        }
+        guard
             targetHidden.ndim == 3, targetHidden.dim(0) == 1,
             targetHidden.dim(-1) == target.configuration.hcCount * target.configuration.hiddenSize,
             targetTokens.ndim == 2, targetTokens.dim(0) == 1,
@@ -4071,6 +4141,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             && state.roundCopy.count >= width - 1
             && (!state.roundCopyShort || Self.prefoldSkipsShortCopies)
         let cacheOnly = skipHead && canPrefoldCacheOnly(state, base: base, width: width)
+        if Self.deferCopyPrefold && cacheOnly && state.copiesFullLongWindow {
+            state.deferredPrefoldsSkipped += 1
+            Qwen4ExpDeferredCopyPrefold.recordPrefoldSkipped()
+            return nil
+        }
         // This round's chained proposals' rows go; the window's target rows
         // take their place (the verification read them already).
         trim(state: state, to: base)
@@ -4304,6 +4379,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     public func releaseRequestState(_ requestState: any CBv2MTPRequestState) {
         guard let state = requestState as? RequestState, !state.isReleased else {
             return
+        }
+        if state.deferredPrefoldsSkipped > 0 || state.deferredFoldsSkipped > 0 {
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-mtp-defer-copy] skipped_prefolds=\(state.deferredPrefoldsSkipped)"
+                        + " deferred_folds=\(state.deferredFoldsSkipped)"
+                        + " flushed_rows=\(state.deferredFlushedRows)\n").utf8))
         }
         state.clearAll()
     }
@@ -4541,6 +4623,33 @@ public enum Qwen4ExpPrefoldHeadSkip {
     }
     public static func snapshot() -> (skipped: Int, lateScored: Int) {
         lock.withLock { (skipped, lateScored) }
+    }
+}
+
+/// Full long-copy prefolds and per-round folds deferred until the head is
+/// needed again (`DARKBLOOM_QWEN4_MTP_DEFER_COPY_PREFOLD`). Witness only.
+public enum Qwen4ExpDeferredCopyPrefold {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var prefoldsSkipped = 0
+    nonisolated(unsafe) private static var foldsDeferred = 0
+    nonisolated(unsafe) private static var loggedFirst = false
+    static func recordPrefoldSkipped() {
+        let shouldLog = lock.withLock {
+            prefoldsSkipped += 1
+            if loggedFirst { return false }
+            loggedFirst = true
+            return true
+        }
+        if shouldLog {
+            FileHandle.standardError.write(
+                Data("[qwen4-mtp-defer-copy] active (first prefold skipped)\n".utf8))
+        }
+    }
+    static func recordFoldDeferred() {
+        lock.withLock { foldsDeferred += 1 }
+    }
+    public static func snapshot() -> (prefoldsSkipped: Int, foldsDeferred: Int) {
+        lock.withLock { (prefoldsSkipped, foldsDeferred) }
     }
 }
 

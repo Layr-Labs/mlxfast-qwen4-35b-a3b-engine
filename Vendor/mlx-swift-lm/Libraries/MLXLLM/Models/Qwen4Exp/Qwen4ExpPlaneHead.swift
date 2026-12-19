@@ -207,8 +207,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let limit: Int
         let routes: [Int: Route]
         let pair8: Pair8?
-        /// Serves the 8-row window ahead of `pair8`, which stays for the wide windows.
-        let split: Qwen4ExpSplitHead?
+        /// Serves the 8-row and (if raced faster) wide-32 windows ahead of `pair8`/`wide`.
+        var split: Qwen4ExpSplitHead?
         let f16Factors: Bool
         var wide: [Int: Wide] = [:]
     }
@@ -341,6 +341,12 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let wide = bank.wide[width], bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
+        if width == 32,
+            let w32 = bank.split?.runWide32(
+                mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width))
+        {
+            return (w32[0], w32[1])
+        }
         guard let screen = wide.screen(mixed) else { return nil }
         let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
         guard out.count == 3 else { return nil }
@@ -617,6 +623,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 split: splitHead, f16Factors: useF16Bank)
             if let pair8, !CBv2CopiedWide.widths.isEmpty {
                 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
+            }
+            if let s = made.split, let w = made.wide[32] {
+                made.split = s.withWide32(
+                    limit: limit, sources: sources,
+                    probes8: Self.probes(rows: 8, limit: limit, sources: sources),
+                    full: full
+                ) { x, hint in
+                    guard let screen = w.screen(x) else { return [] }
+                    return Array(w.run(screen, sources, seedTokens: hint).prefix(2))
+                }
             }
             return made
         }

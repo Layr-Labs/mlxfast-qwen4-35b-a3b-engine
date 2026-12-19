@@ -4,6 +4,12 @@ enum Qwen4ExpWideWindows {
     static let widths = [32]
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
+    static let dvSplitMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_DVSPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["force", "4", "8", "8r2"].contains(r ?? "") { return r! }
+        return ["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race"
+    }()
     static let foldWarmEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FOLD_WARM")
     static func edited(_ text: String, _ edits: [(String, String)]) -> String? {
         var o = text
@@ -104,6 +110,364 @@ extension Qwen4ExpGDNDeferred {
         return out
     }()
 
+    // MARK: - 4/8-way dv-split (0 B spill, 2.2-4.7 KiB TGP, 128-256 TGs)
+    struct DVSplitCfg: Hashable {
+        let label: String
+        let nsg: Int
+        let rps: Int
+        let chunk: Int
+        var sliceRows: Int { nsg * rps }
+        var nslices: Int { 128 / sliceRows }
+    }
+    static let dvSplitConfigs: [DVSplitCfg] = [
+        .init(label: "4", nsg: 8, rps: 4, chunk: 8),
+        .init(label: "8", nsg: 4, rps: 4, chunk: 8),
+        .init(label: "8r2", nsg: 8, rps: 2, chunk: 8),
+    ]
+
+    static func dvSplitStepSource(nsg: Int = 8, rps: Int = 4, chunk: Int = 8) -> String {
+        let sliceRows = nsg * rps
+        return """
+        static_assert(HK == 16 && HV == 32 && C == 8192 && RPS == \(rps) && (S == 8 || S == 32), "dv split");
+        constexpr int D = 128, n_per_t = 4, CHUNK = \(chunk);
+        constexpr uint NSG = \(nsg), SLICE_ROWS = \(sliceRows)u;
+        using V = metal::vec<T, 4>;
+        using VR = metal::vec<T, RPS>;
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const uint y_slice = threadgroup_position_in_grid.y, hv = threadgroup_position_in_grid.z;
+        const uint hk = hv / uint(HV / HK), bb = 0, dk_idx = lane, dv_base = y_slice * SLICE_ROWS;
+        threadgroup V tq[CHUNK * 32];
+        threadgroup V tk[CHUNK * 32];
+        threadgroup T tv[CHUNK * \(sliceRows)];
+        threadgroup float tg_g[CHUNK];
+        threadgroup float tg_beta[CHUNK];
+        float state_rows[RPS][n_per_t];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RPS; ++r) {
+          const uint dv_row = dv_base + sg * uint(RPS) + uint(r);
+          \(Qwen4ExpGDNFusedStep.vecStateLoad)
+        }
+        float state[RPS][n_per_t];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RPS; ++r) _Pragma("clang loop unroll(full)") for (int i = 0; i < n_per_t; ++i) state[r][i] = state_rows[r][i];
+        for (int s0 = 0; s0 < S; s0 += CHUNK) {
+          if (s0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (uint job = sg; job < 3u * uint(CHUNK); job += NSG) {
+            const int sl = int(job / 3u), s = s0 + sl;
+            const uint which = job % 3u;
+            if (which == 2u && y_slice > 0u && lane >= (SLICE_ROWS / 4u)) continue;
+            const uint ch_off = (which == 2u && y_slice > 0u) ? (dv_base + 4u * lane) : (4u * lane);
+            const uint channel = (which == 0u ? hk : (which == 1u ? HK + hk : 2u * HK + hv)) * D + ch_off;
+            const bool write_conv = (y_slice == 0u) && (which == 2u || (hv % uint(HV / HK)) == 0u);
+            V rows[4];
+            for (int tap = 0; tap < 4; ++tap) {
+              const int j = s + tap;
+              rows[tap] = j < 3
+                  ? qwen4_gdn_read4(st + j * st_strides[1] + channel * st_strides[2], st_strides[2])
+                  : qwen4_gdn_read4(qkv + (j - 3) * qkv_strides[1] + channel * qkv_strides[2], qkv_strides[2]);
+              if (write_conv && tap != 0) {
+                *(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];
+              }
+            }
+            V x;
+            for (int i = 0; i < 4; ++i) {
+              const V w = qwen4_gdn_read4(cw + (channel + uint(i)) * cw_strides[0], cw_strides[1]);
+              float acc = 0.0;
+              for (int tap = 0; tap < 4; ++tap) {
+                acc += static_cast<float>(rows[tap][i]) * w[tap];
+              }
+              const T conv = static_cast<T>(acc);
+              const T sig = Qwen4StepConvSigmoid()(conv);
+              x[i] = conv * sig;
+            }
+            if (which != 2u) {
+              T total = static_cast<T>(0);
+              for (int i = 0; i < 4; ++i) {
+                const T squared = x[i] * x[i];
+                total = squared + total;
+              }
+              total = static_cast<T>(simd_sum(static_cast<float>(total)));
+              total = static_cast<T>(0) + total;
+              const T shifted = total + static_cast<T>(1e-6f);
+              const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+              const T scale = qs[0];
+              for (int i = 0; i < 4; ++i) {
+                T yv = x[i] * inv;
+                if (which == 0u) yv = yv * scale;
+                x[i] = yv;
+              }
+            }
+            if (which == 0u) tq[sl * 32 + int(lane)] = x;
+            else if (which == 1u) tk[sl * 32 + int(lane)] = x;
+            else if (lane < (SLICE_ROWS / 4u)) {
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 4; ++i) tv[sl * int(SLICE_ROWS) + int(4u * lane) + i] = x[i];
+            }
+            if (y_slice == 0u) *(device V*)(tape + ((uint(s) * 3u + which) * HV + hv) * D + 4u * lane) = x;
+          }
+          if (sg == NSG - 1u && lane < uint(CHUNK)) {
+            const uint sl = lane, s = uint(s0) + sl;
+            const T av = ga[s * ga_strides[1] + hv * ga_strides[2]];
+            const T bv = gb[s * gb_strides[1] + hv * gb_strides[2]];
+            const T sp = Qwen4StepLogAddExp()(av + dtb[hv * dtb_strides[0]], static_cast<T>(0));
+            const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
+            const float g = metal::precise::exp(decay * static_cast<float>(sp));
+            const float beta = static_cast<float>(Qwen4StepSigmoid()(bv));
+            tg_g[sl] = g; tg_beta[sl] = beta;
+            if (y_slice == 0u) { tape_gb[(s * HV + hv) * 2] = g; tape_gb[(s * HV + hv) * 2 + 1] = beta; }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (int sl = 0; sl < CHUNK; ++sl) {
+            const float g_v = tg_g[sl], beta_v = tg_beta[sl];
+            const V k_vec = tk[sl * 32 + int(lane)], q_vec = tq[sl * 32 + int(lane)];
+            VR result;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RPS; ++r) {
+              const float v_s = static_cast<float>(tv[sl * int(SLICE_ROWS) + int(sg * uint(RPS)) + r]);
+              float kv_mem = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kv_comp = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] * g_v;
+                  auto prod = state[r][i] * k_vec[i];
+                  auto corr = prod - kv_comp;
+                  auto next_s = kv_mem + corr;
+                  kv_comp = (next_s - kv_mem) - corr;
+                  kv_mem = next_s;
+                }
+              }
+              kv_mem = simd_sum(kv_mem);
+              const auto delta = (v_s - kv_mem) * beta_v;
+              float out = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < n_per_t; ++i) { state[r][i] = state[r][i] + k_vec[i] * delta; out += state[r][i] * q_vec[i]; }
+              result[r] = static_cast<T>(simd_sum(out));
+            }
+            if (lane == 0u) *(device VR*)(y_raw + (uint(s0 + sl) * HV + hv) * D + dv_base + sg * uint(RPS)) = result;
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RPS; ++r) {
+          const uint dv_row = dv_base + sg * uint(RPS) + uint(r);
+          device float* o_state = state_final + (hv * D + dv_row) * D;
+          \(Qwen4ExpGDNFusedStep.vecStateStore)
+        }
+        """
+    }
+
+    static func dvSplitNormSumsSource() -> String {
+        """
+        constexpr int D = 128;
+        using V = metal::vec<T, 4>;
+        const uint lane = thread_index_in_simdgroup;
+        const uint norm_s = threadgroup_position_in_grid.y;
+        const uint hv = threadgroup_position_in_grid.z;
+        const V vals = *(const device V*)(y_raw + (norm_s * HV + hv) * D + 4u * lane);
+        const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2] + 4u * lane * zg_strides[3], zg_strides[3]);
+        const V w_pre = qwen4_gdn_read4(nw + 4u * lane * nw_strides[0], nw_strides[0]);
+        float thread_x[4], acc = 0.0f;
+        for (int i = 0; i < 4; ++i) { thread_x[i] = vals[i]; acc += thread_x[i] * thread_x[i]; }
+        acc = simd_sum(acc);
+        acc = simd_sum(lane == 0u ? acc : 0.0f);
+        const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        V result;
+        for (int i = 0; i < 4; ++i) {
+          const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+          result[i] = static_cast<T>(Qwen4StepSigmoid()(static_cast<float>(z[i])) * static_cast<float>(normed));
+        }
+        *(device V*)(y + (norm_s * HV + hv) * D + 4u * lane) = result;
+        float s0 = 0.0f;
+        for (int i = 0; i < 4; ++i) s0 += static_cast<float>(result[i]);
+        const float v0 = simd_shuffle_down(static_cast<float>(result[0]), 1);
+        const float v1 = simd_shuffle_down(static_cast<float>(result[1]), 1);
+        const float v2 = simd_shuffle_down(static_cast<float>(result[2]), 1);
+        const float v3 = simd_shuffle_down(static_cast<float>(result[3]), 1);
+        if ((lane & 1u) == 0u) {
+          s0 = (((s0 + v0) + v1) + v2) + v3;
+          y_sums[(norm_s * HV + hv) * (D / 8) + (lane >> 1u)] = s0;
+        }
+        """
+    }
+
+    private static let dvSplitStepKernels: [DVSplitCfg: MLXFast.MLXFastKernel] = {
+        var out = [DVSplitCfg: MLXFast.MLXFastKernel]()
+        for cfg in dvSplitConfigs {
+            out[cfg] = MLXFast.metalKernel(
+                name: "qwen4_gdn_dvsplit_step_\(cfg.label)",
+                inputNames: ["qkv", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs"],
+                outputNames: ["y_raw", "conv_stack", "state_final", "tape", "tape_gb"],
+                source: dvSplitStepSource(nsg: cfg.nsg, rps: cfg.rps, chunk: cfg.chunk),
+                header: Qwen4ExpGDNPackedWindow.header, ensureRowContiguous: false)
+        }
+        return out
+    }()
+
+    private static let dvSplitNormKernel: MLXFast.MLXFastKernel = {
+        MLXFast.metalKernel(
+            name: "qwen4_gdn_dvsplit_norm_sums",
+            inputNames: ["y_raw", "zg", "nw", "eps"],
+            outputNames: ["y", "y_sums"],
+            source: dvSplitNormSumsSource(), header: Qwen4ExpGDNPackedWindow.header,
+            ensureRowContiguous: false)
+    }()
+
+    private struct DVSplitKey: Hashable { let rows: Int; let cfg: DVSplitCfg }
+    nonisolated(unsafe) private static var dvSplitCache: [DVSplitKey: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)] = [:]
+    nonisolated(unsafe) private static var dvSplitSelected: [Int: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)] = [:]
+
+    private static func dvSplitPair(rows: Int, cfg: DVSplitCfg, hk: Int, hv: Int, ch: Int, rps: Int) -> (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)? {
+        guard rps == 4, (rows == 8 || rows == 32), Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps),
+            let k = dvSplitStepKernels[cfg] else { return nil }
+        let key = DVSplitKey(rows: rows, cfg: cfg)
+        return wideLock.withLock {
+            if let c = dvSplitCache[key] { return c }
+            let st = k.prepare(
+                template: [("T", MLX.DType.bfloat16), ("HK", hk), ("HV", hv), ("C", ch), ("S", rows), ("RPS", cfg.rps)],
+                grid: (32 * cfg.nsg, cfg.nslices, hv), threadGroup: (32 * cfg.nsg, 1, 1),
+                outputShapes: [[1, rows, hv, 128], [1, rows, 3, ch], [1, hv, 128, 128], [1, rows, 3, hv, 128], [1, rows, hv, 2]],
+                outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
+            let nm = dvSplitNormKernel.prepare(
+                template: [("T", MLX.DType.bfloat16), ("HV", hv)],
+                grid: (32, rows, hv), threadGroup: (32, 1, 1),
+                outputShapes: [[1, rows, hv, 128], [rows * hv * 16]],
+                outputDTypes: [.bfloat16, .float32])
+            let pair = (st, nm)
+            dvSplitCache[key] = pair; return pair
+        }
+    }
+
+    private static func runDVSplitPair(
+        _ pair: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch),
+        _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, ssm: MLXArray
+    ) -> [MLXArray]? {
+        let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+        let st = pair.step([qkv, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias, qS.reshaped([1])])
+        guard st.count == 5 else { return nil }
+        let nm = pair.norm([st[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+        guard nm.count == 2 else { return nil }
+        // [y, conv_stack, state_final, tape, tape_gb, y_sums]
+        return [nm[0], st[1], st[2], st[3], st[4], nm[1]]
+    }
+
+    static func runDVSplit(
+        rows: Int, _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, ssm: MLXArray
+    ) -> [MLXArray]? {
+        guard let pair = wideLock.withLock({ dvSplitSelected[rows] }) else { return nil }
+        return runDVSplitPair(pair, gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm)
+    }
+
+    static func prepareDVSplit(
+        rows: Int, _ gdn: Qwen35GatedDeltaNet, stock: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) -> [MLXArray]?
+    ) {
+        wideLock.withLock { _ = dvSplitSelected.removeValue(forKey: rows) }
+        let mode = Qwen4ExpWideWindows.dvSplitMode
+        guard mode != "off", Qwen4ExpGDNPackedWindow.covers(hk: gdn.numKHeads, hv: gdn.numVHeads, rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
+        else { return }
+        let hv = gdn.numVHeads, ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+        let cfgs = ["4", "8", "8r2"].contains(mode) ? dvSplitConfigs.filter { $0.label == mode } : dvSplitConfigs
+        var inputs = [(MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, MLXArray, [MLXArray])]()
+        let inputsOK = (try? withError { error -> Bool in
+            for (i, sc) in [(Float(1), Float(0.1)), (Float(4), Float(1)), (Float(0.05), Float(0))].enumerated() {
+                func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
+                    MLXRandom.normal(sh, key: MLXRandom.key(UInt64(0x4456_0000 + rows * 64 + i * 8 + k))) * f
+                }
+                let end = ch + hv * 128
+                let p = rnd([1, rows, end + 2 * hv], 1, sc.0).asType(.bfloat16)
+                let cv = rnd([1, 3, ch], 2, sc.0).asType(.bfloat16), ssm = rnd([1, hv, 128, 128], 3, sc.1).asType(.float32)
+                try checkedEval([p, cv, ssm])
+                let qkv = p[0..., 0..., 0 ..< ch], z = p[0..., 0..., ch ..< end].reshaped(1, rows, hv, 128)
+                let b = p[0..., 0..., end ..< (end + hv)], a = p[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                guard let want = stock(qkv, z, a, b, cv, ssm) else { return false }
+                try checkedEval(want); try error.check()
+                inputs.append((qkv, z, a, b, cv, ssm, want))
+            }
+            return true
+        }) ?? false
+        guard inputsOK, let rc = inputs.first else {
+            Qwen4ExpWideWindows.report("gdn dv-split S=\(rows)", "stock ref failed, off"); return
+        }
+        var bestPair: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)? = nil
+        var bestLabel = "stock"
+        var notes = [String]()
+        func timed(_ pair: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)?) -> Double? {
+            func chain(_ iters: Int) -> MLXArray? {
+                var s = rc.5
+                for _ in 0 ..< iters {
+                    let o = pair.map { runDVSplitPair($0, gdn, qkv: rc.0, z: rc.1, a: rc.2, b: rc.3, convState: rc.4, ssm: s) }
+                        ?? stock(rc.0, rc.1, rc.2, rc.3, rc.4, s)
+                    guard let o, o.count == 6 else { return nil }
+                    s = o[2]
+                }
+                return s
+            }
+            guard let w = chain(4), (try? checkedEval(w)) != nil, let x = chain(24) else { return nil }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            guard (try? checkedEval(x)) != nil else { return nil }
+            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+        }
+        func race(
+            _ cand: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch),
+            against inc: (step: MLXFast.MLXFastKernel.Launch, norm: MLXFast.MLXFastKernel.Launch)?
+        ) -> Double? {
+            guard timed(cand) != nil, timed(inc) != nil else { return nil }
+            var rs = [Double]()
+            for t in 0 ..< 16 {
+                let sf = t % 2 == 1
+                guard let a = timed(sf ? cand : inc), let b = timed(sf ? inc : cand) else { return nil }
+                rs.append(sf ? a / max(b, 1) : b / max(a, 1))
+            }
+            return rs.sorted()[8]
+        }
+        for cfg in cfgs {
+            guard let pair = dvSplitPair(rows: rows, cfg: cfg, hk: gdn.numKHeads, hv: hv, ch: ch, rps: rps) else { continue }
+            var diffMsg = ""
+            let exact: Bool
+            do {
+                exact = try withError { error -> Bool in
+                    for (i, inp) in inputs.enumerated() {
+                        guard let got = runDVSplitPair(pair, gdn, qkv: inp.0, z: inp.1, a: inp.2, b: inp.3, convState: inp.4, ssm: inp.5)
+                        else { diffMsg = "nil i=\(i)"; return false }
+                        if !(try Qwen4ExpWideWindows.bitEqual(inp.6, got)) {
+                            let names = ["y", "conv_stack", "state_final", "tape", "tape_gb", "y_sums"]
+                            var bad = [String]()
+                            for k in 0 ..< min(inp.6.count, got.count) {
+                                if !((try? Qwen4ExpWideWindows.bitEqual([inp.6[k]], [got[k]])) ?? false) {
+                                    let d = max(abs(inp.6[k].asType(.float32) - got[k].asType(.float32))).item(Float.self)
+                                    bad.append("\(names[k])(\(d))")
+                                }
+                            }
+                            diffMsg = "i=\(i):\(bad.joined(separator: ","))"
+                            return false
+                        }
+                        try error.check()
+                    }
+                    return true
+                }
+            } catch {
+                diffMsg = "THREW:\(error)"; exact = false
+            }
+            guard exact else { notes.append("\(cfg.label)=MISMATCH(\(diffMsg))"); continue }
+            if mode == "force" || mode == cfg.label {
+                bestPair = pair; bestLabel = cfg.label; notes.append("\(cfg.label)=forced"); break
+            }
+            guard let ratio = race(pair, against: bestPair) else { notes.append("\(cfg.label)=race-err"); continue }
+            let cut = bestPair == nil ? 0.985 : 0.99
+            if ratio < cut {
+                notes.append(String(format: "%@=%.4f(vs %@)*", cfg.label, ratio, bestLabel))
+                bestPair = pair; bestLabel = cfg.label
+            } else {
+                notes.append(String(format: "%@=%.4f(vs %@)", cfg.label, ratio, bestLabel))
+            }
+        }
+        if let bestPair { wideLock.withLock { dvSplitSelected[rows] = bestPair } }
+        Qwen4ExpWideWindows.report("gdn dv-split S=\(rows)", "\(notes.joined(separator: ", ")) -> \(bestLabel)")
+    }
+
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var wideRows: Set<Int> = []
@@ -140,8 +504,13 @@ extension Qwen4ExpGDNDeferred {
                 valueHeads: hv, wide: true),
             let launch = wideLaunch(rows: rows, hk: hk, hv: hv, channels: ch, rps: rps)
         else { return nil }
-        let o = launch([qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+        let o: [MLXArray]
+        if let ds = runDVSplit(rows: rows, gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm) {
+            o = ds
+        } else {
+            o = launch([qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
                         qS.reshaped([1]), gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+        }
         guard o.count == 6 else { return nil }
         return (Step(normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4]), o[5])
     }
@@ -154,7 +523,7 @@ extension Qwen4ExpGDNDeferred {
         var passed = Set<Int>()
         for rows in Qwen4ExpWideWindows.widths {
             let ok = (try? withError { error -> Bool in
-                for (i, sc) in [(Float(1), Float(0.1)), (4, 1), (0.05, 0)].enumerated() {
+                for (i, sc) in [(Float(1), Float(0.1)), (Float(4), Float(1)), (Float(0.05), Float(0))].enumerated() {
                     func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
                         MLXRandom.normal(sh, key: MLXRandom.key(UInt64(0x5744_0000 + rows * 64 + i * 8 + k))) * f
                     }
@@ -204,6 +573,14 @@ extension Qwen4ExpGDNDeferred {
             }) ?? false
             if ok { passed.insert(rows) }
             Qwen4ExpWideWindows.report("gdn deferred wide \(rows)", ok ? "bit-exact, used" : "MISMATCH, off")
+            if ok {
+                prepareDVSplit(rows: rows, gdn) { qkv, z, a, b, cv, ssm in
+                    guard let l = wideLaunch(rows: rows, hk: hk, hv: hv, channels: ch, rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup) else { return nil }
+                    let r = l([qkv, z, a, b, cv, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
+                               qS.reshaped([1]), gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+                    return r.count == 6 ? r : nil
+                }
+            }
         }
         wideLock.withLock { wideRows = passed }
     }

@@ -1257,7 +1257,8 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
     // Two packed words per lane. Reuse dec6306d's exact QMV helpers for both
     // projections. In particular the 4-bit down path keeps four-term BF16
     // sums before widening, unlike the routed gate/up projection.
-    private static let downHeader = Qwen4ExpMagicDecode.define + """
+    static let tailAltDot = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_ALT_DOT")
+    private static let downHeader = "#define QWEN4_TAIL_ALT_DOT \(tailAltDot ? 1 : 0)\n" + Qwen4ExpMagicDecode.define + """
         static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
 
         #if QWEN4_MAGIC_DECODE
@@ -1267,8 +1268,20 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
         inline float tail_qdot4(
             const thread uint2& packed, const thread float* xt, float scale, float bias,
             float sum) {
-          const ushort4 ws = as_type<ushort4>(packed);
           float accum = 0.0f;
+        #if QWEN4_TAIL_ALT_DOT
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = packed[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+            accum += (xt[8 * h] * float(a.x) + xt[8 * h + 1] * float(b.x) + xt[8 * h + 2] * float(c.x) + xt[8 * h + 3] * float(d.x));
+            accum += (xt[8 * h + 4] * float(a.y) + xt[8 * h + 5] * float(b.y) + xt[8 * h + 6] * float(c.y) + xt[8 * h + 7] * float(d.y));
+          }
+        #else
+          const ushort4 ws = as_type<ushort4>(packed);
           for (int i = 0; i < 4; ++i) {
             accum +=
                 (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
@@ -1276,6 +1289,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
                  + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
                  + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
           }
+        #endif
           return scale * accum + sum * bias;
         }
         #endif
@@ -1329,7 +1343,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
         """
 
     private static let downLaneHeader: String = {
-        let base = Qwen4ExpMagicDecode.define + """
+        let base = "#define QWEN4_TAIL_ALT_DOT \(tailAltDot ? 1 : 0)\n" + Qwen4ExpMagicDecode.define + """
             static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                           "packed loads need scalar alignment");
 
@@ -1340,8 +1354,20 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
             inline float tail_qdot4(
                 const thread uint2& packed, const thread float* xt, float scale, float bias,
                 float sum) {
-              const ushort4 ws = as_type<ushort4>(packed);
               float accum = 0.0f;
+            #if QWEN4_TAIL_ALT_DOT
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const uint w = packed[h];
+                const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+                const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+                accum += (xt[8 * h] * float(a.x) + xt[8 * h + 1] * float(b.x) + xt[8 * h + 2] * float(c.x) + xt[8 * h + 3] * float(d.x));
+                accum += (xt[8 * h + 4] * float(a.y) + xt[8 * h + 5] * float(b.y) + xt[8 * h + 6] * float(c.y) + xt[8 * h + 7] * float(d.y));
+              }
+            #else
+              const ushort4 ws = as_type<ushort4>(packed);
               for (int i = 0; i < 4; ++i) {
                 accum +=
                     (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
@@ -1349,6 +1375,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
                      + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
                      + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
               }
+            #endif
               return scale * accum + sum * bias;
             }
             #endif

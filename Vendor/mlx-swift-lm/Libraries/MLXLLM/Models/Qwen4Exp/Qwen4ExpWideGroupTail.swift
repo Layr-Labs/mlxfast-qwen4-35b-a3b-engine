@@ -26,6 +26,73 @@ enum Qwen4ExpWideGroupTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
+    static let altDot = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ALTDOT")
+    static let strideMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_TAIL_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    static let reduceFuseMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_TAIL_REDUCE_FUSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    static let reduceFusedEnabled: Bool =
+        enabled && reduceFuseMode != "off"
+        && Qwen4ExpDecodeProfile.dumpDirectory == nil
+        && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        && !Qwen4ExpDecodeProfile.evaluatingHooksArmed
+        && Qwen4ExpStageRepeat.spec == nil
+    @TaskLocal static var allowDeferredReduce = false
+
+    final class PendingReduce {
+        let yp: MLXArray
+        let ys: MLXArray
+        let gate: MLXArray
+        let reduce: Launch
+        init(yp: MLXArray, ys: MLXArray, gate: MLXArray, reduce: Launch) {
+            self.yp = yp; self.ys = ys; self.gate = gate; self.reduce = reduce
+        }
+    }
+
+    private static let pendingLock = NSLock()
+    nonisolated(unsafe) private static let pendingTable =
+        NSMapTable<MLXArray, PendingReduce>.weakToStrongObjects()
+    nonisolated(unsafe) private static var pendingMaybeNonEmpty = false
+
+    static var hasPending: Bool {
+        pendingMaybeNonEmpty && pendingLock.withLock { pendingTable.count > 0 }
+    }
+
+    static func takePending(for token: MLXArray) -> PendingReduce? {
+        guard pendingMaybeNonEmpty else { return nil }
+        return pendingLock.withLock {
+            guard let entry = pendingTable.object(forKey: token) else { return nil }
+            pendingTable.removeObject(forKey: token)
+            if pendingTable.count == 0 { pendingMaybeNonEmpty = false }
+            return entry
+        }
+    }
+
+    static func resolveIfPending(_ token: MLXArray) -> MLXArray {
+        guard let entry = takePending(for: token) else { return token }
+        return entry.reduce([entry.yp, entry.ys, entry.gate]).first?.reshaped(token.shape) ?? token
+    }
+
+    static func makeReduceLaunch(rows: Int) -> Launch? {
+        if let existing = served(rows: rows)?.reduce { return existing }
+        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows) else { return nil }
+        let reduce = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
+            outputNames: ["y"], source: reduceSource,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
+        return reduce.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048)],
+            grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+    }
+
+    static let strideCap = 160
 
     /// The three launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
@@ -49,12 +116,12 @@ enum Qwen4ExpWideGroupTail {
 
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
-    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
+    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int, strided: Bool = false) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
-        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+        let header = base + "\n#define GT_FORM \(form)\n#define GT_ALTDOT \(altDot ? 1 : 0)\n" + (strided ? "#define GT_STRIDE \(strideCap)u\n" : "") + groupHeader
         let routed: [String]
         switch form {
         case 0: routed = ["s_r", "b_r"]
@@ -67,10 +134,10 @@ enum Qwen4ExpWideGroupTail {
             outputNames: ["jobs", "slots", "job_count"], source: routeSource,
             header: "using namespace metal;\n", ensureRowContiguous: true)
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_proj" + suffix,
+            name: (strided ? "qwen4_wide_group_tail_proj_gs" : "qwen4_wide_group_tail_proj") + suffix,
             inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
                 + ["scores", "jobs", "slots", "job_count"],
-            outputNames: ["yp", "ys"], source: projSource, header: header,
+            outputNames: ["yp", "ys"], source: strided ? projStrideSource : projSource, header: header,
             ensureRowContiguous: true)
         let reduce = MLXFast.metalKernel(
             name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
@@ -85,7 +152,7 @@ enum Qwen4ExpWideGroupTail {
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
                 ],
-                grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
+                grid: (32, s, tiles * (strided ? strideCap : (sharedJobs + 8 * rows))), threadGroup: (32, s, 1),
                 outputShapes: [[8 * rows, 2048], [rows, 2048]],
                 outputDTypes: [.bfloat16, .bfloat16]),
             reduce: reduce.prepare(
@@ -98,15 +165,55 @@ enum Qwen4ExpWideGroupTail {
     /// The stock wide tail's inputs, in its order:
     /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
     static func run(_ l: Launches, _ a: [MLXArray]) -> MLXArray? {
+        runPreRouted(l, a, packets: nil)
+    }
+
+    static func runPreRouted(_ l: Launches, _ a: [MLXArray], packets: [MLXArray]?) -> MLXArray? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
-        let r = l.route([a[5]])
-        guard r.count == 3 else { return nil }
+        let r: [MLXArray]
+        if let packets, packets.count == 3 {
+            r = packets
+        } else {
+            let computed = l.route([a[5]])
+            guard computed.count == 3 else { return nil }
+            r = computed
+        }
         let p = l.proj(
             [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
                 + [a[7 + routedCount], r[0], r[1], r[2]])
         guard p.count == 2 else { return nil }
         return l.reduce([p[0], p[1], a[8 + routedCount]]).first
+    }
+
+    static func runPreRoutedParts(_ l: Launches, _ a: [MLXArray], packets: [MLXArray]?) -> [MLXArray]? {
+        let routedCount = l.form == 1 ? 1 : 2
+        guard a.count == 9 + routedCount else { return nil }
+        let r: [MLXArray]
+        if let packets, packets.count == 3 {
+            r = packets
+        } else {
+            let computed = l.route([a[5]])
+            guard computed.count == 3 else { return nil }
+            r = computed
+        }
+        let p = l.proj(
+            [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
+                + [a[7 + routedCount], r[0], r[1], r[2]])
+        guard p.count == 2 else { return nil }
+        return [p[0], p[1], a[8 + routedCount]]
+    }
+
+    static func registerPending(
+        yp: MLXArray, ys: MLXArray, gate: MLXArray, reduce: Launch, rows: Int
+    ) -> MLXArray {
+        let token = ys.reshaped(1, rows, 2048)
+        let entry = PendingReduce(yp: yp, ys: ys, gate: gate, reduce: reduce)
+        pendingLock.withLock {
+            pendingTable.setObject(entry, forKey: token)
+            pendingMaybeNonEmpty = true
+        }
+        return token
     }
 
     // MARK: - Load-time selection
@@ -141,7 +248,28 @@ enum Qwen4ExpWideGroupTail {
                 }
             }) ?? false
             notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
-            if wins { lock.withLock { selected[rows] = l }; break }
+            if wins {
+                var picked = l
+                if strideMode != "off",
+                    let gs = launches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr, strided: true)
+                {
+                    let gsExact = (try? withError { _ in try matches(gs, stock, banks, rows: rows) }) ?? false
+                    if gsExact {
+                        let gsWins = strideMode == "force" || ((try? withError { _ in
+                            try Qwen4ExpKernelChoice.preferAlternative(
+                                "wide grouped tail stride vs plain \(rows)", outputs: 1,
+                                timeGraphConstruction: false, trials: 10, cutoff: 0.99
+                            ) { alt, i in
+                                let y = run(alt ? gs : l, cases[i])
+                                return y.map { [$0] } ?? []
+                            }
+                        }) ?? false)
+                        if gsWins { picked = gs }
+                        notes.append("gs\(strideCap) \(gsWins ? "selected" : "slower")")
+                    } else { notes.append("gs\(strideCap) MISMATCH") }
+                }
+                lock.withLock { selected[rows] = picked }; break
+            }
         }
         report(rows, notes.joined(separator: ", "))
     }
@@ -259,13 +387,41 @@ enum Qwen4ExpWideGroupTail {
             const uint w = packed[h];
             const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
-            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
             wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
             wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
             wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
             wd[8 * h + 6] = float(c.y); wd[8 * h + 7] = float(d.y);
           }
+        }
+        template <typename U>
+        inline float gt_load_bf4(const device U* x, thread vec<U, 4>* out) {
+          float sum = 0.0f;
+          const device packed_ushort4* xa = (const device packed_ushort4*)x;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) {
+            const vec<U, 4> vx = as_type<vec<U, 4>>(ushort4(xa[j]));
+            out[j] = vx;
+            const U s4 = ((vx[0] + vx[1]) + vx[2]) + vx[3];
+            sum += float(s4);
+          }
+          return sum;
+        }
+        template <typename U>
+        inline float gt_qdot4_bf(
+            const thread float* wd, const thread vec<U, 4>* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) {
+            const vec<U, 4> vx = xt[i];
+            accum +=
+                (float(vx[0]) * wd[4 * i]
+                 + (float(vx[1]) * 0x1p-4f) * wd[4 * i + 1]
+                 + (float(vx[2]) * 0x1p-8f) * wd[4 * i + 2]
+                 + (float(vx[3]) * 0x1p-12f) * wd[4 * i + 3]);
+          }
+          return scale * accum + sum * bias;
         }
         inline float gt_qdot4(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
@@ -280,12 +436,19 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         inline void gt_decode8(const thread uint2& packed, thread float* wd) {
+        #if GT_ALTDOT
+          const half4 ev = as_type<half4>((packed & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          const half4 od = as_type<half4>(((packed >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          wd[0] = float(ev.x); wd[1] = float(od.x); wd[2] = float(ev.y); wd[3] = float(od.y);
+          wd[4] = float(ev.z); wd[5] = float(od.z); wd[6] = float(ev.w); wd[7] = float(od.w);
+        #else
           const half4 lo = half4(as_type<uchar4>(packed.x));
           const half4 hi = half4(as_type<uchar4>(packed.y));
           _Pragma("clang loop unroll(full)")
           for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
           _Pragma("clang loop unroll(full)")
           for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+        #endif
         }
         inline float gt_qdot8(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
@@ -442,6 +605,119 @@ enum Qwen4ExpWideGroupTail {
             if (j < cnt) {
               const T value = T(qwen4_lane_sum<R>(acc[j], lane));
               if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+            }
+          }
+        }
+        """
+
+    private static let projStrideSource = """
+        constexpr uint TILES = uint(N) / uint(S * R * NR);
+        constexpr uint SHJ = uint(W) / 4u;
+        static_assert(SHJ <= GT_STRIDE, "shared jobs fit in stride");
+        const uint z0 = threadgroup_position_in_grid.z;
+        const uint firstJob = z0 / TILES, tile = z0 % TILES;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint nb = (tile * uint(S) + sg) * uint(R * NR);
+        if (firstJob < SHJ) {
+          const uint job = firstJob;
+          float xv0[4][8], xv1[4][8], sum0[4], sum1[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            const device T* x = xs + (job * 4u + j) * 512u + lane * 8u;
+            sum0[j] = tail_load_vector<T, 8, 8>(x, xv0[j]);
+            sum1[j] = tail_load_vector<T, 8, 8>(x + 256u, xv1[j]);
+          }
+          #pragma clang loop unroll(disable)
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R);
+            float acc[4][R];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              const uint p0 = (n0 + r) * 128u + lane * 2u;
+              const uint g0 = (n0 + r) * 4u + (lane >> 4);
+              float wd0[8], wd1[8];
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0)), wd0);
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0 + 64u)), wd1);
+              const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
+              const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                acc[j][r] = 0.0f;
+                acc[j][r] += gt_qdot8(wd0, xv0[j], sc0, bi0, sum0[j]);
+                acc[j][r] += gt_qdot8(wd1, xv1[j], sc1, bi1, sum1[j]);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+              if (lane < uint(R)) ys[(job * 4u + j) * uint(N) + n0 + lane] = value;
+            }
+          }
+        }
+        const uint rStart = firstJob < SHJ ? (firstJob + GT_STRIDE - SHJ) : (firstJob - SHJ);
+        const uint rCount = job_count[0];
+        if (rStart >= rCount) return;
+        #if GT_FORM == 2
+        const uint lut = mt_r[lane];
+        #endif
+        #pragma clang loop unroll(disable)
+        for (uint job = rStart; job < rCount; job += GT_STRIDE) {
+          const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+          const uint ebase = (info >> 8) * uint(N);
+          vec<T, 4> xt[4][4];
+          float xsum[4], sco[4];
+          uint sl[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            sl[j] = (packed_slots >> (8u * j)) & 255u;
+            if (j < cnt) {
+              xsum[j] = gt_load_bf4<T>(xr + sl[j] * 512u + lane * 16u, xt[j]);
+              sco[j] = float(scores[sl[j]]);
+            }
+          }
+          #if R == 4
+          #pragma clang loop unroll(disable)
+          #else
+          #pragma clang loop unroll_count(4)
+          #endif
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R), first = ebase + n0;
+            #if GT_FORM == 2
+            const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
+            #endif
+            float acc[4][R];
+            #if R == 4
+            #pragma clang loop unroll(disable)
+            #else
+            _Pragma("clang loop unroll(full)")
+            #endif
+            for (uint r = 0; r < uint(R); ++r) {
+              float wd[16];
+              gt_decode4(uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u)), wd);
+            #if GT_FORM == 0
+              const uint g = (first + r) * 8u + (lane >> 2);
+              const float sc = float(s_r[g]), bi = float(b_r[g]);
+            #elif GT_FORM == 1
+              const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
+              const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
+            #else
+              const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+              const float sc = v.x, bi = v.y;
+            #endif
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                if (j < cnt) {
+                  acc[j][r] = 0.0f;
+                  acc[j][r] += gt_qdot4_bf<T>(wd, xt[j], sc, bi, xsum[j]);
+                }
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              if (j < cnt) {
+                const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+                if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+              }
             }
           }
         }
