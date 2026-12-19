@@ -381,6 +381,20 @@ enum Qwen4ExpPrefillMoERegFast {
                     from.lowerBound ..< to.lowerBound,
                     with: "          thread NAXTile<T, 1, 2>& Atile = Aall[kk1 / kSK][i];\n")
                 header = header.replacingOccurrences(of: c, with: earlyLoads + c)
+                // Each register tile has at most 32 rows. The split dispatch
+                // above already specializes the loop for exactly one or two
+                // live fragments. Reject empty tiles before loading weights,
+                // so the inner MMA loop needs no per-fragment predicate.
+                if !packed && wideEarly {
+                    let count = "const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);"
+                    let predicate = "if (kF > 1 || i < m_frags) {"
+                    if [count, predicate].allSatisfy({ header.components(separatedBy: $0).count == 2 }) {
+                        header = header.replacingOccurrences(
+                            of: count,
+                            with: "if (rows <= 0) return;\n  const short m_frags = 1 + short(rows > 16);"
+                        ).replacingOccurrences(of: predicate, with: "{")
+                    }
+                }
             }
         }
         // Optional fourth change (`DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT`, off): the
@@ -583,7 +597,7 @@ enum Qwen4ExpPrefillMoERegFast {
     static func project(
         _ kind: String, _ input: MLXArray, owned: Qwen4ExpPrefillMoE.Sorted?,
         rowMap: MLXArray?, bank: Qwen4ExpSparseMoePrefill.Bank, swiGLU: Bool, experts: Int,
-        fallback: () -> MLXArray
+        panel: Qwen4ExpPrefillMoEAhead.Panel? = nil, fallback: () -> MLXArray
     ) -> MLXArray {
         guard let owned,
             supports(
@@ -593,7 +607,12 @@ enum Qwen4ExpPrefillMoERegFast {
         return Qwen4ExpNAXGateUp.checked(
             "pfmoe-regfast \(kind) bm32", rows: owned.ids.size, experts: experts,
             kernel: {
-                launch(
+                if let panel, panel.gateUp == swiGLU, panel.matches(bank),
+                    input.dtype == .bfloat16, (rowMap != nil) == swiGLU
+                {
+                    return panel.project(input, owned, rowMap)
+                }
+                return launch(
                     x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
                     scales: bank.scales, biases: bank.biases, swiGLU: swiGLU)
             },
@@ -602,7 +621,7 @@ enum Qwen4ExpPrefillMoERegFast {
 
     /// The load-time bit check against the record's register kernel; true when
     /// the fast kernel may serve.
-    static func prepare(block: Qwen35SparseMoeBlock) -> Bool {
+    static func prepare(block: Qwen35SparseMoeBlock, layers: [Qwen4ExpDecoderLayer] = []) -> Bool {
         verified = false
         splitEarlyServed = (false, false)
         guard kernel != nil, Qwen4ExpPrefillMoENax.gemmEnabled,
@@ -671,7 +690,7 @@ enum Qwen4ExpPrefillMoERegFast {
         var packedOK = Qwen4ExpPackedScales.promptEnabled && packedKernel != nil
         Qwen4ExpPromptExpertForms.begin()
         Qwen4ExpPrefillMoEAhead.begin()
-        var aheadProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
+        var panelProbes = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
         let ok: Bool =
             (try? withError { error -> Bool in
                 for (name, tokens, ids) in routes {
@@ -768,12 +787,10 @@ enum Qwen4ExpPrefillMoERegFast {
                         Qwen4ExpPrefillMoEAhead.compare(
                             want, x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil, bank: bank,
                             gateUp: gateUp)
-                        if name == "random" || name == "skewed" {
-                            aheadProbes.append(
-                                .init(
-                                    gateUp: gateUp, x: x, sorted: s32,
-                                    rowMap: gateUp ? s32.rowMap : nil, bank: bank))
-                        }
+                        panelProbes.append(
+                            .init(
+                                gateUp: gateUp, x: x, sorted: s32,
+                                rowMap: gateUp ? s32.rowMap : nil, bank: bank))
                     }
                 }
                 return true
@@ -781,6 +798,7 @@ enum Qwen4ExpPrefillMoERegFast {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         verified = ok
         Qwen4ExpPromptExpertForms.finish(ok)
+        let aheadProbes = panelProbes.filter { $0.sorted.ids.size == 512 * 8 }
         var seNotes = [String]()
         if ok, splitEarlyMode != .off {
             for gateUp in [true, false] {
@@ -826,6 +844,9 @@ enum Qwen4ExpPrefillMoERegFast {
         }
         packedVerified = ok && packedOK && Qwen4ExpPackedScales.promptEnabled
         tileMajorVerified = ok && tileMajorOK
+        if ok, splitEarlyMode != .force {
+            Qwen4ExpPrefillMoEAhead.preparePanels(layers, probes: panelProbes)
+        }
         log(
             "load-time check against the register kernel: \(ok ? "ok" : "failed, off"); "
                 + "tile-major \(tileMajorVerified ? "same" : "off") (switch \(tileMajor ? "on" : "off")); "
