@@ -120,11 +120,14 @@ final class Qwen4ExpMTPContextCopy {
     static let resumeMinimum = 28
     static let resumeSpacing = 64
 
-    /// Generalized resumed match after a break (`DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME`,
-    /// on by default; `=0/off/false/no` restores the base single-token-realign-only rule).
-    /// Needs `resumeEnabled`. Read once.
-    nonisolated(unsafe) static var generalResumeEnabled: Bool = !off(
-        "DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME")
+    /// Generalized resumed match after a break (`DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME`):
+    /// off by default (the base single-token-realign-only rule); `=1/on/true/yes`
+    /// enables it. Needs `resumeEnabled`. Read once.
+    nonisolated(unsafe) static var generalResumeEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "on", "true", "yes"].contains(raw ?? "")
+    }()
     /// Maximum non-matching target tokens between a verified `>= resumeMinimum`
     /// verbatim copy and the resumed match (`generalResumeEnabled`).
     static let generalResumeMaxTargetGap = 12
@@ -673,27 +676,6 @@ final class Qwen4ExpMTPContextCopy {
         // A pair lead's windows: its depth may follow the match length.
         if ahead >= 2 { Qwen4ExpCopyPrefix.noteLeadMatch(bestLength) }
         return tokens[nextFirst ..< nextLast].map(Int.init)
-    }
-
-    /// Look ahead along an uninterrupted source without advancing the index,
-    /// realignment anchor, or a pause counter. From the current carry we need
-    /// seven further pair inputs and a whole 32-row verification window.
-    func hasWideContinuation(after drafts: [Int], stopTokens: Set<Int>) -> Bool {
-        let tail = tokens.count - 1
-        guard drafts.count == 3, tail >= Self.enterMatch - 1, !isPaused,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return false }
-        for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
-            let end = Int(rawEnd)
-            guard end >= Self.enterMatch - 1, tail - end >= 39,
-                (3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
-                drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
-            else { continue }
-            return stopTokens.isEmpty || !tokens[(end + 1)...(end + 39)].contains {
-                stopTokens.contains(Int($0))
-            }
-        }
-        return false
     }
 
     /// A proposal was skipped because proposals are paused.
