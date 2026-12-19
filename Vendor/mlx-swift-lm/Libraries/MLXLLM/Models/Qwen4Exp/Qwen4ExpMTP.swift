@@ -1058,15 +1058,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
-
-        /// A continuous run of eight accepted four-row windows covers
-        /// one wide pass. Keep the accumulated evidence test for runs
-        /// interrupted by ordinary drafts, and the veto after a copy miss.
-        func wideCopyReady(ahead: Int = 0) -> Bool {
-            guard copySpansBroken == 0 else { return false }
-            return fullCopyStreak + ahead >= 8
-                || (copyWindowsHeld + ahead >= 8 && copiedTokensHeld + 3 * ahead >= 48)
-        }
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
         /// to 39 layers when they do not; with the estimated costs it beats
@@ -2533,7 +2524,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.wideCopyReady(ahead: 2 * projectedPairs)
+        let windows = 2 * projectedPairs
+        let drafts = state.copiedTokensHeld + 3 * windows
+        guard state.copySpansBroken == 0, state.copyWindowsHeld + windows >= 8 else { return false }
+        return drafts >= 48 || (drafts >= 24 && state.fullCopyStreak + windows >= 8)
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2570,6 +2564,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
@@ -4141,15 +4142,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
-        // Keep the adjacent window. If both windows hold, their paired
-        // lead would prepare the first layers of a pair the wide verifier
-        // cannot adopt. Only suppress that lookahead on a capable target.
-        // The planner still checks the actual proposal and all constraints.
-        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
-            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
-        {
-            return nil
-        }
         return copy.predictNextLongCopyWindow(
             currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }
@@ -4625,16 +4617,8 @@ enum Qwen4ExpMTPCompress {
         return (before, bytes(of: replacement))
     }
 
-    static let hcDownBitsOverride: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
-        return 6
-    }()
-
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
         guard let b = profile.bits, Device.defaultDevice().deviceType == .gpu else { return }
-        let hcDown = hcDownBitsOverride
         var swapped = 0
         var beforeTotal = 0
         var afterTotal = 0
@@ -4648,12 +4632,9 @@ enum Qwen4ExpMTPCompress {
         step(mtp, "fc_embedding", mtp.fcEmbedding, b.fcE)
         step(mtp, "fc_hidden", mtp.fcHidden, b.fcH)
         step(mtp.hyperConnectionMixer, "input_mix_weight_up", mtp.hyperConnectionMixer.inputMixWeightUp, b.hcUp)
-        step(mtp.hyperConnectionMixer, "input_mix_weight_down", mtp.hyperConnectionMixer.inputMixWeightDown, hcDown)
         for layer in mtp.layers {
             step(layer.attnHyperConnection, "input_mix_weight_up", layer.attnHyperConnection.inputMixWeightUp, b.hcUp)
-            step(layer.attnHyperConnection, "input_mix_weight_down", layer.attnHyperConnection.inputMixWeightDown, hcDown)
             step(layer.mlpHyperConnection, "input_mix_weight_up", layer.mlpHyperConnection.inputMixWeightUp, b.hcUp)
-            step(layer.mlpHyperConnection, "input_mix_weight_down", layer.mlpHyperConnection.inputMixWeightDown, hcDown)
             if let attn = layer.selfAttn {
                 step(attn, "q_proj", attn.qProj, b.qkvIdx)
                 step(attn, "k_proj", attn.kProj, b.qkvIdx)
@@ -4666,6 +4647,6 @@ enum Qwen4ExpMTPCompress {
             Memory.clearCache()
         }
         FileHandle.standardError.write(Data(
-            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp),hcDown=\(hcDown)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
+            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
     }
 }

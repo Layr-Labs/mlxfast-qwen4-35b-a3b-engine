@@ -408,13 +408,9 @@ enum Qwen4ExpRouterGEMV {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    private static func makeMultiTokenSource(
-        unrollCount: Int, pair: Bool = false, grouped: Bool = false
-    ) -> String {
+    private static func makeMultiTokenSource(unrollCount: Int, pair: Bool = false, tiled: Bool = false) -> String {
         let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
-        // A wide launch has four independent eight-row groups. The expert
-        // index and the reduction tree within each SIMD group are unchanged.
-        let row = grouped ? "(size_t(threadgroup_position_in_grid.z) * R + r)" : "size_t(r)"
+        let row = tiled ? "(size_t(threadgroup_position_in_grid.z) * R + r)" : "size_t(r)"
         let xAddr = pair
             ? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
             : "(x + \(row) * K + bn)"
@@ -484,25 +480,23 @@ enum Qwen4ExpRouterGEMV {
         ensureRowContiguous: true)
     nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
 
-    private static let wideRouter = MLXFast.metalKernel(
-        name: "qwen4_router_gemv_mt_wide",
-        inputNames: ["x", "w"], outputNames: ["y"],
-        source: makeMultiTokenSource(unrollCount: 2, grouped: true),
-        ensureRowContiguous: true)
+    /// Four independent eight-row tiles, with the paired router's reduction order.
+    private static let wideLaunch = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_wide32", inputNames: ["x", "w"], outputNames: ["y"],
+        source: makeMultiTokenSource(unrollCount: 2, tiled: true), ensureRowContiguous: true
+    ).prepare(
+        template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+        grid: (32, 256, 4), threadGroup: (32, 2, 1),
+        outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
 
-    /// Load-time wideMatches checks all 8192 scores against the four pairs.
     static func applyWide(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
-        guard isEnabled, Device.defaultDevice().deviceType == .gpu,
-            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
-            linear.bias == nil, linear.weight.dtype == .bfloat16,
-            linear.weight.shape == [256, 2048], x.shape == [1, 32, 2048],
-            x.dtype == .bfloat16
+        guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+            linear.bias == nil, Device.defaultDevice().deviceType == .gpu,
+            linear.weight.dtype == .bfloat16, linear.weight.shape == [256, 2048],
+            x.dtype == .bfloat16, x.shape == [1, 32, 2048],
+            let y = wideLaunch([x, linear.weight]).first, y.shape == [32, 256], y.dtype == .bfloat16
         else { return nil }
-        let launch = wideRouter.prepare(
-            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-            grid: (32, 256, 4), threadGroup: (32, 2, 1),
-            outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
-        return launch([x, linear.weight]).first
+        return y
     }
 
     /// The router scores of two four-row windows `[1, 4, 2048]` from one
