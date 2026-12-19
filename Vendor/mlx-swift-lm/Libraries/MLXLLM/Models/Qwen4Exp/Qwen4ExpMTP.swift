@@ -2522,8 +2522,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     static func wideWidthPays(state: any CBv2MTPRequestState, width: Int) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.copySpansBroken == 0 && state.copyWindowsHeld >= 8
-            && state.copiedTokensHeld >= 48
+        return state.copySpansBroken == 0 && state.copyWindowsHeld >= 4
+            && state.copiedTokensHeld >= 12
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
