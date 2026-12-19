@@ -463,7 +463,7 @@ METAL_FUNC void ahead_loop(
       sh_sb[r] = simd_shuffle(cur_sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
     }
     auto run_half = [&](uint4 w4, int k_base) {
-      STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) {
+      STEEL_PRAGMA_UNROLL for (short sub = 0; sub < 2; sub++) {
         const int k = k_base + int(sub) * 16;
         vec<T, 4> a00, a01, a10, a11;
         if constexpr (EARLY) {
