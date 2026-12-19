@@ -26,6 +26,12 @@ enum Qwen4ExpWideGroupTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL")
+    static let strideMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_TAIL_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    static let strideCap = 160
 
     /// The three launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
@@ -49,12 +55,12 @@ enum Qwen4ExpWideGroupTail {
 
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
-    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
+    static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int, strided: Bool = false) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
-        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+        let header = base + "\n#define GT_FORM \(form)\n" + (strided ? "#define GT_STRIDE \(strideCap)u\n" : "") + groupHeader
         let routed: [String]
         switch form {
         case 0: routed = ["s_r", "b_r"]
@@ -67,10 +73,10 @@ enum Qwen4ExpWideGroupTail {
             outputNames: ["jobs", "slots", "job_count"], source: routeSource,
             header: "using namespace metal;\n", ensureRowContiguous: true)
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_proj" + suffix,
+            name: (strided ? "qwen4_wide_group_tail_proj_gs" : "qwen4_wide_group_tail_proj") + suffix,
             inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
                 + ["scores", "jobs", "slots", "job_count"],
-            outputNames: ["yp", "ys"], source: projSource, header: header,
+            outputNames: ["yp", "ys"], source: strided ? projStrideSource : projSource, header: header,
             ensureRowContiguous: true)
         let reduce = MLXFast.metalKernel(
             name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
@@ -85,7 +91,7 @@ enum Qwen4ExpWideGroupTail {
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
                 ],
-                grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
+                grid: (32, s, tiles * (strided ? strideCap : (sharedJobs + 8 * rows))), threadGroup: (32, s, 1),
                 outputShapes: [[8 * rows, 2048], [rows, 2048]],
                 outputDTypes: [.bfloat16, .bfloat16]),
             reduce: reduce.prepare(
@@ -141,7 +147,28 @@ enum Qwen4ExpWideGroupTail {
                 }
             }) ?? false
             notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
-            if wins { lock.withLock { selected[rows] = l }; break }
+            if wins {
+                var picked = l
+                if strideMode != "off",
+                    let gs = launches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr, strided: true)
+                {
+                    let gsExact = (try? withError { _ in try matches(gs, stock, banks, rows: rows) }) ?? false
+                    if gsExact {
+                        let gsWins = strideMode == "force" || ((try? withError { _ in
+                            try Qwen4ExpKernelChoice.preferAlternative(
+                                "wide grouped tail stride vs plain \(rows)", outputs: 1,
+                                timeGraphConstruction: false, trials: 10, cutoff: 0.99
+                            ) { alt, i in
+                                let y = run(alt ? gs : l, cases[i])
+                                return y.map { [$0] } ?? []
+                            }
+                        }) ?? false)
+                        if gsWins { picked = gs }
+                        notes.append("gs\(strideCap) \(gsWins ? "selected" : "slower")")
+                    } else { notes.append("gs\(strideCap) MISMATCH") }
+                }
+                lock.withLock { selected[rows] = picked }; break
+            }
         }
         report(rows, notes.joined(separator: ", "))
     }
@@ -442,6 +469,110 @@ enum Qwen4ExpWideGroupTail {
             if (j < cnt) {
               const T value = T(qwen4_lane_sum<R>(acc[j], lane));
               if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+            }
+          }
+        }
+        """
+
+    private static let projStrideSource = """
+        constexpr uint TILES = uint(N) / uint(S * R * NR);
+        constexpr uint SHJ = uint(W) / 4u;
+        static_assert(SHJ <= GT_STRIDE, "shared jobs fit in stride");
+        const uint z0 = threadgroup_position_in_grid.z;
+        const uint firstJob = z0 / TILES, tile = z0 % TILES;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint nb = (tile * uint(S) + sg) * uint(R * NR);
+        if (firstJob < SHJ) {
+          const uint job = firstJob;
+          float xv0[4][8], xv1[4][8], sum0[4], sum1[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            const device T* x = xs + (job * 4u + j) * 512u + lane * 8u;
+            sum0[j] = tail_load_vector<T, 8, 8>(x, xv0[j]);
+            sum1[j] = tail_load_vector<T, 8, 8>(x + 256u, xv1[j]);
+          }
+          #pragma clang loop unroll(disable)
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R);
+            float acc[4][R];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              const uint p0 = (n0 + r) * 128u + lane * 2u;
+              const uint g0 = (n0 + r) * 4u + (lane >> 4);
+              float wd0[8], wd1[8];
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0)), wd0);
+              gt_decode8(uint2(*(const device packed_uint2*)(w_s + p0 + 64u)), wd1);
+              const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
+              const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                acc[j][r] = 0.0f;
+                acc[j][r] += gt_qdot8(wd0, xv0[j], sc0, bi0, sum0[j]);
+                acc[j][r] += gt_qdot8(wd1, xv1[j], sc1, bi1, sum1[j]);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+              if (lane < uint(R)) ys[(job * 4u + j) * uint(N) + n0 + lane] = value;
+            }
+          }
+        }
+        const uint rStart = firstJob < SHJ ? (firstJob + GT_STRIDE - SHJ) : (firstJob - SHJ);
+        const uint rCount = job_count[0];
+        if (rStart >= rCount) return;
+        #if GT_FORM == 2
+        const uint lut = mt_r[lane];
+        #endif
+        #pragma clang loop unroll(disable)
+        for (uint job = rStart; job < rCount; job += GT_STRIDE) {
+          const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+          const uint ebase = (info >> 8) * uint(N);
+          float xt[4][16], xsum[4], sco[4];
+          uint sl[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4u; ++j) {
+            sl[j] = (packed_slots >> (8u * j)) & 255u;
+            if (j < cnt) {
+              xsum[j] = tail_load_vector<T, 16, 4>(xr + sl[j] * 512u + lane * 16u, xt[j]);
+              sco[j] = float(scores[sl[j]]);
+            }
+          }
+          #pragma clang loop unroll_count(4)
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R), first = ebase + n0;
+            #if GT_FORM == 2
+            const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
+            #endif
+            float acc[4][R];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              float wd[16];
+              gt_decode4(uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u)), wd);
+            #if GT_FORM == 0
+              const uint g = (first + r) * 8u + (lane >> 2);
+              const float sc = float(s_r[g]), bi = float(b_r[g]);
+            #elif GT_FORM == 1
+              const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
+              const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
+            #else
+              const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+              const float sc = v.x, bi = v.y;
+            #endif
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                if (j < cnt) {
+                  acc[j][r] = 0.0f;
+                  acc[j][r] += gt_qdot4(wd, xt[j], sc, bi, xsum[j]);
+                }
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              if (j < cnt) {
+                const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+                if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+              }
             }
           }
         }
