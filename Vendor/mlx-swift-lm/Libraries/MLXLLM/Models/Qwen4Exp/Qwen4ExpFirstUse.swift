@@ -24,7 +24,6 @@ import MLXNN
 /// this model or device returns nothing. `DARKBLOOM_QWEN4_FIRST_USE=0` skips it.
 enum Qwen4ExpFirstUse {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE")
-    private static var allWidths: [Int] { Array(1 ... 4) + CBv2CopiedWide.widths }
 
     static func prepare(_ layers: [Qwen4ExpDecoderLayer]) {
         guard enabled, !layers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return }
@@ -50,7 +49,6 @@ enum Qwen4ExpFirstUse {
         run("copies") { copies() }
         run("few-row products") { fewRowProducts() }
         run("vector attention") { vectorAttention() }
-        Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let end = failed.isEmpty ? "" : ", failed: \(failed.joined(separator: ", "))"
         FileHandle.standardError.write(
@@ -76,7 +74,7 @@ enum Qwen4ExpFirstUse {
             let shared = [
                 layer.mlp.sharedExpert.gateProj.weight, layer.mlp.sharedExpert.upProj.weight,
             ]
-            for tokens in allWidths {
+            for tokens in 1 ... 4 {
                 let x = rows(tokens, 2048, tokens)
                 let anchor = rows(tokens, 2048, 8 + tokens)
                 if let gdn = layer.linearAttn {
@@ -121,7 +119,7 @@ enum Qwen4ExpFirstUse {
     private static func ngramIDs(_ layers: [Qwen4ExpDecoderLayer]) -> [MLXArray] {
         guard let ple = layers.first(where: { $0.ple != nil })?.ple else { return [] }
         let tables = ple.tables
-        return allWidths.compactMap { width in
+        return (1 ... 4).compactMap { width in
             let history = MLXArray.zeros([1, tables.ngramSize - 1 + width], dtype: .int64)
             return Qwen4ExpNGramIDKernel.apply(history: history, inputWidth: width, tables: tables)
         }
@@ -131,7 +129,7 @@ enum Qwen4ExpFirstUse {
     /// the same ops on the same shapes.
     private static func acceptance() -> [MLXArray] {
         var out = [MLXArray]()
-        for width in allWidths {
+        for width in 1 ... 4 {
             for shape in [[width], [1, width]] {
                 let flags = MLXArray.zeros(shape, dtype: .int32) + MLXArray(Int32(1))
                 let targets = MLXArray.zeros(shape, dtype: .int32) + MLXArray(Int32(2))
@@ -175,23 +173,8 @@ enum Qwen4ExpFirstUse {
             concatenated([moved, moved], axis: 2),
         ]
         eval(out)
-        var wideOut = [MLXArray]()
-        for w in CBv2CopiedWide.widths {
-            let wIds = MLXArray.zeros([1, w], dtype: .int32)
-            let wRows = MLXArray.zeros([1, w, 2, 256], dtype: .bfloat16)
-            let wChunks = (0 ..< w / 4).map { _ in MLXArray.zeros([1, 4, 2048], dtype: .bfloat16) }
-            eval(wIds, wRows)
-            let wMoved = wRows.transposed(0, 2, 1, 3)
-            let wWritten = wIds + MLXArray(Int32(0))
-            eval(wWritten)
-            let wa = wWritten[0...]
-            wa[0..., 0 ..< w] = wIds[0..., 0 ..< w]
-            let part = [wa, wWritten, contiguous(wMoved), concatenated(wChunks, axis: 1)]
-            eval(part)
-            wideOut += part
-        }
         // Both sources live until here, so neither update could take their buffer.
-        return out + [written, filled] + wideOut
+        return out + [written, filled]
     }
 
     /// Few-row quantized products on zero banks: the Qwen4 decode QMV at the
@@ -206,7 +189,7 @@ enum Qwen4ExpFirstUse {
             let w = MLXArray.zeros([outputs, k * bits / 32], dtype: .uint32)
             let s = MLXArray.zeros([outputs, k / 64], dtype: .bfloat16)
             let b = MLXArray.zeros([outputs, k / 64], dtype: .bfloat16)
-            for tokens in allWidths {
+            for tokens in 1 ... 4 {
                 if let y = Qwen4ExpAffineQMV.tryMatmul(
                     x: rows(tokens, k, 30 + tokens), weight: w, scales: s, biases: b,
                     bits: bits, groupSize: 64)
@@ -220,37 +203,10 @@ enum Qwen4ExpFirstUse {
             let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
             let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
             for vectors in 2 ... 4 {
-                    out.append(
-                        quantizedMM(
-                            rows(vectors, k, 40 + vectors), w, scales: s, biases: b,
-                            transpose: true, groupSize: 64, bits: bits))
-            }
-        }
-        if !CBv2CopiedWide.widths.isEmpty {
-            let wideQMV: [(Int, Int, [Bool?])] = [
-                (2048, 12_352, [nil]), (4096, 2048, [nil]), (2048, 8192, [nil, true]),
-                (2048, 2048, [nil]), (2048, 512, [nil]), (2048, 640, [nil]), (2048, 128, [nil]),
-            ]
-            for (wk, wn, mts) in wideQMV {
-                let w = MLXArray.zeros([wn, wk * 8 / 32], dtype: .uint32)
-                let s = MLXArray.zeros([wn, wk / 64], dtype: .bfloat16)
-                let b = MLXArray.zeros([wn, wk / 64], dtype: .bfloat16)
-                let x = rows(8, wk, 108 + wn)
-                for mt in mts {
-                    if let y = Qwen4ExpAffineQMV.tryMatmul(
-                        x: x, weight: w, scales: s, biases: b, bits: 8, groupSize: 64, multiToken: mt)
-                    { out.append(y) }
-                }
-            }
-            for bits in [4, 8] {
-                let w = MLXArray.zeros([512, k * bits / 32], dtype: .uint32)
-                let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
-                let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
-                for vectors in [8, 32] {
-                    out.append(quantizedMM(
-                        rows(vectors, k, 200 + vectors), w, scales: s, biases: b,
+                out.append(
+                    quantizedMM(
+                        rows(vectors, k, 40 + vectors), w, scales: s, biases: b,
                         transpose: true, groupSize: 64, bits: bits))
-                }
             }
         }
         return out

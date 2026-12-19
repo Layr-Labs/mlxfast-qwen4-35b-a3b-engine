@@ -75,7 +75,7 @@ enum Qwen4ExpPrefillMirror {
         _ cache: any CBv2AttendingLayerCache, rows: Int,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) {
-        guard rows <= maximumVerifyRows || rows == Qwen4ExpWideWindow.rows, let paged = cache as? PagedLayerCache,
+        guard rows <= maximumVerifyRows, let paged = cache as? PagedLayerCache,
             releaseEnabled(environment: environment)
         else { return }
         paged.prefillMirrorAllowed = false
@@ -238,7 +238,7 @@ enum Qwen4ExpPrefillMirror {
         _ paged: PagedLayerCache, keys: MLXArray, charged: Bool = false,
         environment: [String: String], physicalMemory: UInt64
     ) -> Bool {
-        guard keys.ndim == 4, keys.dim(2) > maximumVerifyRows, Qwen4ExpWideWindow.rows == 0 else { return false }
+        guard keys.ndim == 4, keys.dim(2) > maximumVerifyRows else { return false }
         switch environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased() {
         case "1", "true", "on", "yes": return true
         case "0", "false", "off", "no": return false

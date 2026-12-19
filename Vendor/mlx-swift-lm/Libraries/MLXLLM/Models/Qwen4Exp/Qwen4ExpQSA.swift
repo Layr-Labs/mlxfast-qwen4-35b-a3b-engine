@@ -561,7 +561,6 @@ enum Qwen4ExpGatheredQSA {
     /// (single launch, already ascending int32) vs `topKIndices + sorted` on prefill
     /// shapes `[1, 512, 4096]`. Kill: `DARKBLOOM_QWEN4_QSA_PREFILL_ASC_TOPK=0`.
     static func preCheckPrefillTopK() {
-        Qwen4ExpQSASparseSplit.prepare()
         guard prefillAscTopKEnabled, Qwen4ExpNativeIndexer.topKEnabled(),
             Device.defaultDevice().deviceType == .gpu
         else { return }

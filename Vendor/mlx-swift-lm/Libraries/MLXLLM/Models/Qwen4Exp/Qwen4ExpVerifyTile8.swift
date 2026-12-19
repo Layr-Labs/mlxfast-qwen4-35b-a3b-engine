@@ -163,11 +163,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         }
     }
 
-    func window(rows: Int) -> Window? {
-        guard let plan = lock.withLock({ plan }), plan.stream == .default else { return nil }
-        return plan.windows[rows]
-    }
-
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
         guard tokens.ndim == 2, tokens.dim(0) == 1, (2 ... 4).contains(tokens.dim(1)),
             let plan = lock.withLock({ plan }), let window = plan.windows[tokens.dim(1)],

@@ -36,7 +36,6 @@ enum Qwen4ExpLocalTileFold {
     static let maxRows = 8
     static let supportedInputDim = 2048
     static let supportedBits = 8
-    static let supportedCompressedBits: Set<Int> = [4, 6]
     static let supportedGroupSize = 64
 
     static let tileTable: [Int: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)] = [
@@ -48,20 +47,13 @@ enum Qwen4ExpLocalTileFold {
     ) -> (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)? {
         guard isEnabled,
             Qwen4ExpTileQMV.enabledInProcess,
+            (3 ... maxRows).contains(rows),
             inputDim == supportedInputDim,
+            bits == supportedBits,
             groupSize == supportedGroupSize,
+            outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048],
             let geom = tileTable[rows],
             outputDims.allSatisfy({ $0 % (2 * geom.rowsPerSimdgroup) == 0 })
-        else { return nil }
-        if bits == supportedBits {
-            guard (3 ... maxRows).contains(rows),
-                outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048]
-            else { return nil }
-            return geom
-        }
-        guard supportedCompressedBits.contains(bits),
-            (3 ... 4).contains(rows),
-            outputDims == [8192, 512, 512, 128]
         else { return nil }
         return geom
     }
@@ -70,11 +62,11 @@ enum Qwen4ExpLocalTileFold {
     nonisolated(unsafe) private static var verdicts: [String: Bool] = [:]
 
     private static func kindKey(
-        outputDims: [Int], rows: Int, bits: Int,
+        outputDims: [Int], rows: Int,
         geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int), dtype: DType
     ) -> String {
         let sizes = outputDims.map(String.init).joined(separator: "/")
-        return "local_fold b\(bits) g64 k2048 n\(sizes) rows\(rows) r\(geometry.rowsPerSimdgroup) tc\(geometry.rowsPerThreadgroup) \(dtype)"
+        return "local_fold b8 g64 k2048 n\(sizes) rows\(rows) r\(geometry.rowsPerSimdgroup) tc\(geometry.rowsPerThreadgroup) \(dtype)"
     }
 
     /// Project `x` (`[..., 2048]`, `bfloat16`) through 2 or 4 packed 8-bit g64
@@ -104,15 +96,11 @@ enum Qwen4ExpLocalTileFold {
             packed.append(p)
         }
         let outputDims = packed.map { $0.weight.dim(0) }
-        let firstBits = packed[0].bits
         // Both windows read in place (`Qwen4ExpPairAttention`).
-        if firstBits == supportedBits, rows == 8, let pair,
-            let other = Qwen4ExpPairAttention.attention(pair, packed)
-        {
+        if rows == 8, let pair, let other = Qwen4ExpPairAttention.attention(pair, packed) {
             return other
         }
-        if firstBits == supportedBits,
-            ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),
+        if ((2 ... 4).contains(rows) || (rows == 8 && outputDims == [8192, 512, 512, 128])),
             outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048],
             let fast = Qwen4ExpVerifyFold8.projectPacked(x, packed, rows: rows)
         {
@@ -120,25 +108,24 @@ enum Qwen4ExpLocalTileFold {
         }
         guard let geom = geometry(
             rows: rows, inputDim: supportedInputDim, outputDims: outputDims,
-            bits: firstBits, groupSize: packed[0].groupSize)
+            bits: packed[0].bits, groupSize: packed[0].groupSize)
         else { return nil }
         for p in packed {
-            guard p.bits == firstBits, p.groupSize == supportedGroupSize,
+            guard p.bits == supportedBits, p.groupSize == supportedGroupSize,
                 p.weight.dtype == .uint32, p.weight.ndim == 2,
                 p.scales.dtype == .bfloat16, p.biases.dtype == .bfloat16,
-                p.weight.dim(1) == supportedInputDim * firstBits / 32,
+                p.weight.dim(1) == supportedInputDim * supportedBits / 32,
                 p.scales.shape == [p.weight.dim(0), supportedInputDim / supportedGroupSize],
                 p.biases.shape == p.scales.shape
             else { return nil }
         }
         let key = kindKey(
-            outputDims: outputDims, rows: rows, bits: firstBits, geometry: geom,
-            dtype: packed[0].scales.dtype)
+            outputDims: outputDims, rows: rows, geometry: geom, dtype: packed[0].scales.dtype)
         guard ensureVerdict(key: key, projections: packed, rows: rows, geometry: geom, when: "first use")
         else { return nil }
         let leading = Array(x.shape.dropLast())
-        if firstBits == supportedBits, let pair, rows == 8, pair.0.size == x.size / 2,
-            pair.1.size == pair.0.size, pair.0.dtype == x.dtype, pair.1.dtype == x.dtype,
+        if let pair, rows == 8, pair.0.size == x.size / 2, pair.1.size == pair.0.size,
+            pair.0.dtype == x.dtype, pair.1.dtype == x.dtype,
             lock.withLock({ verdicts[pairKey(key)] }) == true
         {
             return apply(
@@ -156,31 +143,21 @@ enum Qwen4ExpLocalTileFold {
             linears.count == 2 || linears.count == 4
         else { return (0, 0) }
         var packed: [Qwen4ExpTileProjection] = []
-        var firstBits: Int? = nil
         for linear in linears {
             guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: 3),
-                p.bits == supportedBits || supportedCompressedBits.contains(p.bits),
-                p.groupSize == supportedGroupSize,
+                p.bits == supportedBits, p.groupSize == supportedGroupSize,
                 p.weight.dtype == .uint32, p.weight.ndim == 2,
                 p.scales.dtype == .bfloat16, p.biases.dtype == .bfloat16,
-                p.weight.dim(1) == supportedInputDim * p.bits / 32,
+                p.weight.dim(1) == supportedInputDim * supportedBits / 32,
                 p.scales.shape == [p.weight.dim(0), supportedInputDim / supportedGroupSize],
                 p.biases.shape == p.scales.shape
             else {
                 return (0, 0)
             }
-            if let fb = firstBits {
-                guard p.bits == fb else { return (0, 0) }
-            } else {
-                firstBits = p.bits
-            }
             packed.append(p)
         }
-        guard let bits = firstBits else { return (0, 0) }
         let outputDims = packed.map { $0.weight.dim(0) }
-        if bits == supportedBits,
-            outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048]
-        {
+        if outputDims == [8192, 512, 512, 128] || outputDims == [8192, 2048] {
             _ = Qwen4ExpVerifyFold8.preCheckPacked(
                 packed, widths: outputDims.count == 2 ? [1, 2, 3, 4] : [2, 3, 4, 8])
             if outputDims.count == 4 {
@@ -194,19 +171,18 @@ enum Qwen4ExpLocalTileFold {
         for rows in 3 ... maxRows {
             guard let geom = geometry(
                 rows: rows, inputDim: supportedInputDim, outputDims: outputDims,
-                bits: bits, groupSize: packed[0].groupSize)
+                bits: packed[0].bits, groupSize: packed[0].groupSize)
             else { continue }
             let key = kindKey(
-                outputDims: outputDims, rows: rows, bits: bits, geometry: geom,
-                dtype: packed[0].scales.dtype)
+                outputDims: outputDims, rows: rows, geometry: geom, dtype: packed[0].scales.dtype)
             if lock.withLock({ verdicts[key] }) != nil { continue }
             checked += 1
             if !ensureVerdict(
                 key: key, projections: packed, rows: rows, geometry: geom, when: "load")
             {
                 failed += 1
-            } else if bits == supportedBits, rows == 8, geom.rowsPerThreadgroup == 4,
-                linears.count == 4, Qwen4ExpVerifyTile8.pairSplitEnabled
+            } else if rows == 8, geom.rowsPerThreadgroup == 4, linears.count == 4,
+                Qwen4ExpVerifyTile8.pairSplitEnabled
             {
                 let pairChecked = (try? withError { fault -> Bool in
                     let same = selfCheck(
@@ -274,7 +250,6 @@ enum Qwen4ExpLocalTileFold {
 
     private struct LaunchKey: Hashable {
         let dtype: DType
-        let bits: Int
         let rows: Int
         let used: Int
         let n0: Int
@@ -312,8 +287,6 @@ enum Qwen4ExpLocalTileFold {
         let used = projections.count
         guard used == 2 || used == 4, pair == nil || leading.count <= 2 else { return nil }
         let first = projections[0]
-        let bits = first.bits
-        guard pair == nil || bits == supportedBits else { return nil }
         let r = geometry.rowsPerSimdgroup
         let tc = geometry.rowsPerThreadgroup
         let chunks = (rows + tc - 1) / tc
@@ -325,22 +298,10 @@ enum Qwen4ExpLocalTileFold {
         var inputs: [MLXArray] = pair.map { [$0.0, $0.1] } ?? [x]
         for p in padded { inputs += [p.weight, p.scales, p.biases] }
         inputs.append(cachedTokenScalar(rows))
-        let chosenKernel = bits == supportedBits ? (pair == nil ? kernel : pairKernel) : compressedKernel
-        var template: [(String, any KernelTemplateArg)] = [
-            ("T", first.scales.dtype),
-            ("K_SIZE", supportedInputDim),
-            ("N0", sizes[0]), ("N1", sizes[1]), ("N2", sizes[2]), ("N3", sizes[3]),
-            ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
-            ("T3", tiles[0] + tiles[1] + tiles[2]),
-            ("ROWS", r),
-            ("TOKENS_PER_TG", tc),
-            ("PARTIAL", rows % tc == 0 ? 0 : 1),
-        ]
-        if bits != supportedBits { template.append(("BITS", bits)) }
         let outputs: [MLXArray]
         if leading.count <= 2 {
             let key = LaunchKey(
-                dtype: first.scales.dtype, bits: bits, rows: rows, used: used,
+                dtype: first.scales.dtype, rows: rows, used: used,
                 n0: sizes[0], n1: sizes[1], n2: sizes[2], n3: sizes[3],
                 r: r, tc: tc,
                 leading0: leading.count > 0 ? leading[0] : 0,
@@ -351,8 +312,17 @@ enum Qwen4ExpLocalTileFold {
                 let outputShapes: [[Int]] = (0 ..< 4).map { idx in
                     idx < used ? (leading + [sizes[idx]]) : [1]
                 }
-                let built = chosenKernel.prepare(
-                    template: template,
+                let built = (pair == nil ? kernel : pairKernel).prepare(
+                    template: [
+                        ("T", first.scales.dtype),
+                        ("K_SIZE", supportedInputDim),
+                        ("N0", sizes[0]), ("N1", sizes[1]), ("N2", sizes[2]), ("N3", sizes[3]),
+                        ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
+                        ("T3", tiles[0] + tiles[1] + tiles[2]),
+                        ("ROWS", r),
+                        ("TOKENS_PER_TG", tc),
+                        ("PARTIAL", rows % tc == 0 ? 0 : 1),
+                    ],
                     grid: (32, 2 * chunks, totalTiles),
                     threadGroup: (32, 2, 1),
                     outputShapes: outputShapes,
@@ -365,9 +335,18 @@ enum Qwen4ExpLocalTileFold {
             let outputShapes: [[Int]] = (0 ..< 4).map { idx in
                 idx < used ? (leading + [sizes[idx]]) : [1]
             }
-            outputs = chosenKernel(
+            outputs = kernel(
                 inputs,
-                template: template,
+                template: [
+                    ("T", first.scales.dtype),
+                    ("K_SIZE", supportedInputDim),
+                    ("N0", sizes[0]), ("N1", sizes[1]), ("N2", sizes[2]), ("N3", sizes[3]),
+                    ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
+                    ("T3", tiles[0] + tiles[1] + tiles[2]),
+                    ("ROWS", r),
+                    ("TOKENS_PER_TG", tc),
+                    ("PARTIAL", rows % tc == 0 ? 0 : 1),
+                ],
                 grid: (32, 2 * chunks, totalTiles),
                 threadGroup: (32, 2, 1),
                 outputShapes: outputShapes,
@@ -415,114 +394,6 @@ enum Qwen4ExpLocalTileFold {
     private static let kernel = makeKernel(pair: false)
     /// Token group 0 reads `x`, token group 1 reads `x2`.
     private static let pairKernel = makeKernel(pair: true)
-
-    /// Exact 4/6-bit g64 multi-projection tile fold matching `Qwen4ExpAffineQMV.tryMulti`
-    /// (`aluCopyAffineQMVHeader + aluCopyMultiTokenHeader`). Unpacks `R` weight rows once
-    /// and streams `t = 0..<TC` tokens through a single `xv[VPT]` register tile to keep
-    /// GPR pressure <= 98 with 0 B stack spill and 0 B TGP on `applegpu_g17s`.
-    private static let compressedKernel = MLXFast.metalKernel(
-        name: "qwen4_local_affine_qmv_tile_fold_c",
-        inputNames: [
-            "x",
-            "w0", "scales0", "biases0", "w1", "scales1", "biases1",
-            "w2", "scales2", "biases2", "w3", "scales3", "biases3", "tokens",
-        ],
-        outputNames: ["y0", "y1", "y2", "y3"],
-        source: """
-            constexpr int PF = qmv_pack_factor<BITS>();
-            constexpr int BP = qmv_bytes_per_pack<BITS>();
-            constexpr int PPT = 2;
-            constexpr int VPT = PF * PPT;
-            constexpr int WPT = qmv_unpacked_count<VPT, BITS>();
-            constexpr int BLOCK = VPT * 32;
-            constexpr int GS = 64;
-            constexpr int SCALE_STEP = GS / VPT;
-            constexpr int R = ROWS;
-            constexpr int TC = TOKENS_PER_TG;
-            constexpr int BN = 2 * R;
-            static_assert(K_SIZE % BLOCK == 0, "whole blocks only");
-            constexpr bool N_TAIL = (N0 % BN) != 0 || (N1 % BN) != 0
-                || (N2 % BN) != 0 || (N3 % BN) != 0;
-            const uint tile_all = threadgroup_position_in_grid.z;
-            const int proj = tile_all < uint(T1) ? 0
-                : (tile_all < uint(T2) ? 1 : (tile_all < uint(T3) ? 2 : 3));
-            const int N_SIZE = proj == 0 ? N0 : (proj == 1 ? N1 : (proj == 2 ? N2 : N3));
-            const device uint32_t* w = proj == 0 ? w0 : (proj == 1 ? w1 : (proj == 2 ? w2 : w3));
-            const device T* scales = proj == 0 ? scales0
-                : (proj == 1 ? scales1 : (proj == 2 ? scales2 : scales3));
-            const device T* biases = proj == 0 ? biases0
-                : (proj == 1 ? biases1 : (proj == 2 ? biases2 : biases3));
-            device T* y = proj == 0 ? y0 : (proj == 1 ? y1 : (proj == 2 ? y2 : y3));
-            uint n_tile = tile_all - uint(proj == 0 ? 0 : (proj == 1 ? T1 : (proj == 2 ? T2 : T3)));
-            uint chunk = threadgroup_position_in_grid.y;
-            uint sg = simdgroup_index_in_threadgroup;
-            uint lane = thread_index_in_simdgroup;
-            int out_row = int(n_tile) * BN + int(sg) * R;
-            if (N_TAIL && out_row >= N_SIZE) {
-              return;
-            }
-            const int rows_here = N_TAIL ? min(R, N_SIZE - out_row) : R;
-            int in_vec_size_w = K_SIZE * BP / PF;
-            int in_vec_size_g = K_SIZE / GS;
-            const device uint8_t* ws = (const device uint8_t*)w
-                + out_row * in_vec_size_w + int(lane) * PPT * BP;
-            auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-            auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-            const device T* xp = x + int(chunk) * TC * K_SIZE + int(lane) * VPT;
-            const int count = PARTIAL ? min(TC, int(tokens) - int(chunk) * TC) : TC;
-            float result[TC][R];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              _Pragma("clang loop unroll(full)")
-              for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
-            }
-            for (int k = 0; k < K_SIZE; k += BLOCK) {
-              float wf[R][WPT];
-              float s[R];
-              float b[R];
-              _Pragma("clang loop unroll(full)")
-              for (int row = 0; row < R; ++row) {
-                if (!N_TAIL || row < rows_here) {
-                  qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
-                  s[row] = float(sc[row * in_vec_size_g]);
-                  b[row] = float(bs[row * in_vec_size_g]);
-                }
-              }
-              _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < TC; ++t) {
-                if (!PARTIAL || t < count) {
-                  float xv[VPT];
-                  const float sum = qmv_load_vector<T, VPT, BITS>(xp + t * K_SIZE, xv);
-                  _Pragma("clang loop unroll(full)")
-                  for (int row = 0; row < R; ++row) {
-                    if (!N_TAIL || row < rows_here) {
-                      result[t][row] += qmv_qdot_unpacked<VPT, BITS>(wf[row], xv, s[row], b[row], sum);
-                    }
-                  }
-                }
-              }
-              ws += BLOCK * BP / PF;
-              sc += BLOCK / GS;
-              bs += BLOCK / GS;
-              xp += BLOCK;
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TC; ++t) {
-              if (PARTIAL && t >= count) {
-                break;
-              }
-              _Pragma("clang loop unroll(full)")
-              for (int row = 0; row < R; ++row) {
-                int n = out_row + row;
-                float r = simd_sum(result[t][row]);
-                if (lane == 0 && (!N_TAIL || row < rows_here)) {
-                  y[(int(chunk) * TC + t) * N_SIZE + n] = T(r);
-                }
-              }
-            }
-            """,
-        header: aluCopyAffineQMVHeader + aluCopyMultiTokenHeader,
-        ensureRowContiguous: true)
 
     private static func makeKernel(pair: Bool) -> MLXFast.MLXFastKernel {
       MLXFast.metalKernel(

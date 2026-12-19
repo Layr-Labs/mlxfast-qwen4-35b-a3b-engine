@@ -18,7 +18,7 @@ enum Qwen4ExpDraftDepthList {
     /// 49152 at every depth; a longer first list gained on our texts and lost on
     /// the judge.
     nonisolated(unsafe) static var rows: [Int] = {
-        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 49_152] }
+        guard let raw = env("DARKBLOOM_QWEN4_MTP_LIST_ROWS") else { return [49_152, 49_152, 40_960] }
         let values = raw.split(separator: ",").compactMap { Int($0) }
         return values.count == 3 && values.allSatisfy({ $0 >= 1024 && $0 % 1024 == 0 }) ? values : []
     }()

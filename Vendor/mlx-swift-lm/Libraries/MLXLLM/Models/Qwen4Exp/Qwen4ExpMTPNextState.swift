@@ -34,20 +34,6 @@ enum Qwen4ExpMTPNextState {
     }
     static let strength = strength(Qwen4ExpEnvironment.snapshot[envFlag])
 
-    private static let statsLock = NSLock()
-    nonisolated(unsafe) private static var reuseHits = 0
-    nonisolated(unsafe) private static var reuseMisses = 0
-
-    static func reuseSnapshot() -> (hits: Int, misses: Int) {
-        statsLock.withLock { (reuseHits, reuseMisses) }
-    }
-
-    private static func recordReuse(hit: Bool) {
-        statsLock.withLock {
-            if hit { reuseHits += 1 } else { reuseMisses += 1 }
-        }
-    }
-
     /// - Parameters:
     ///   - window: the target's residual rows `[1, W, 4 * D]`.
     ///   - row: the accepted row, an int32 `[1]`.
@@ -61,18 +47,8 @@ enum Qwen4ExpMTPNextState {
             window.dim(2) == targetMixer.hcCount * targetMixer.hiddenSize
         else { return nil }
         let last = window.dim(1) == 1 ? window : take(window, row, axis: 1)
-        let targetMixed: MLXArray
-        if let cached = Qwen4ExpFinalHCFused.cachedMixed(for: targetMixer, hyper: window),
-            cached.dtype == .bfloat16, cached.shape == [1, window.dim(1), targetMixer.hiddenSize]
-        {
-            recordReuse(hit: true)
-            targetMixed = window.dim(1) == 1 ? cached : take(cached, row, axis: 1)
-        } else {
-            recordReuse(hit: false)
-            targetMixed = targetMixer.mix(last)
-        }
         let streams = [1, targetMixer.hcCount, targetMixer.hiddenSize]
-        return combine([last.reshaped(streams), headMixed, targetMixed])[0]
+        return combine([last.reshaped(streams), headMixed, targetMixer.mix(last)])[0]
             .reshaped(last.shape)
     }
 

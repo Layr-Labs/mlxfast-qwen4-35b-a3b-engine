@@ -259,19 +259,6 @@ enum Qwen4ExpAffineQMM: Sendable {
         multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
         packedHead: Qwen4ExpPackedHead? = nil
     ) -> MLXArray {
-        if Qwen4ExpWideWindow.rows >= 16, x.ndim == 3, x.dim(0) == 1, x.dim(1) >= 16 {
-            let plain = multiToken == nil && multiTokenRows == nil && packedHead == nil
-            if let y = Qwen4ExpWideWindow.applyWideQ8(linear, x, plain: plain) { return y }
-            if let chunk = Qwen4ExpWideWindow.denseChunk(linear, rows: x.dim(1), plain: plain) {
-                let checked = chunk == 8 && Qwen4ExpWideWindow.multiTokenChecked(linear)
-                return Qwen4ExpWideWindow.chunked(x, rows: chunk) {
-                    apply(
-                        linear, $0, environment: environment,
-                        multiToken: checked && $0.dim(1) == 8 ? true : multiToken,
-                        multiTokenRows: multiTokenRows, tile: tile, packedHead: packedHead)
-                }
-            }
-        }
         // Launch order of the prompt projections (`Qwen4ExpPrefillDense`).
         if Qwen4ExpPrefillDense.active, multiToken == nil, multiTokenRows == nil,
             packedHead == nil, let y = Qwen4ExpPrefillDense.apply(linear, x)

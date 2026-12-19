@@ -671,10 +671,3 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPCopyPrefixTargetProviding {
             sortMinimumAssignments: sortMinimumAssignments, after: after)
     }
 }
-
-extension CBv2SteppableLanguageModelAdapter: CBv2MTPWideVerifyServing {
-    package func cbv2ServesWideVerify(width: Int, position: Int) -> Bool {
-        (model as? any CBv2MTPWideVerifyServing)?.cbv2ServesWideVerify(
-            width: width, position: position) ?? false
-    }
-}
