@@ -623,6 +623,8 @@ final class CBv2MTPRoundDriver {
             depthController.depthCap(plannedDecodeRows: 1) ?? fixed)
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         guard stateful.copiedDraftCount(requestState: state, limit: limit) > 0 else {
             return decision
         }
@@ -1102,26 +1104,32 @@ final class CBv2MTPRoundDriver {
         else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         let copied = stateful.copiedDraftCount(requestState: state, limit: limit)
         guard copied > 0 else { return nil }
         recordControllerFallback("context_copy")
         return min(copied, limit)
     }
 
-    func wideCopyDepth(for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int) -> Int? {
+    func wideCopyDepth(
+        for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int, generated: Int
+    ) -> Int? {
         guard config.acceptance == .exact, config.verificationMode != .serialTarget,
             assistantStates.count == 1, let state = assistantStates[id], let carry = carries[id],
             let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
             let server = model as? any CBv2MTPWideVerifyServing
         else { return nil }
         let widths = CBv2CopiedWide.widths.filter {
-            $0 <= remaining
+            CBv2CopiedWide.fits(width: $0, generated: generated, remaining: remaining)
                 && stateful.canTryWideCopy(requestState: state, width: $0)
                 && server.cbv2ServesWideVerify(width: $0, position: carry.kvOffset)
         }
         guard !widths.isEmpty else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         for width in widths {
             if let span = stateful.wideCopySpan(requestState: state, depth: width - 1),
                 span.count == width - 1, !span.contains(where: stopTokens.contains)
@@ -1835,4 +1843,11 @@ enum CBv2MTPHiddenIndex {
         precondition(targetOutputIndex >= 0 && targetOutputIndex <= draftDepth)
         return targetOutputIndex
     }
+}
+
+/// Optional hook for drafters that defer their cache fold on full long-copy rounds and fold the
+/// backlog on demand when a realignment consults the head.
+package protocol CBv2MTPCopyCarryStaging {
+    func stagePendingCopyCarry(
+        token: Int, hidden: MLXArray, requestState: any CBv2MTPRequestState)
 }
