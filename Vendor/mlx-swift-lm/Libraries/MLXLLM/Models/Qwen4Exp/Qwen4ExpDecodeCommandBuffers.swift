@@ -19,6 +19,7 @@ import MLXLMCommon
 enum Qwen4ExpDecodeCommandBuffers {
     static let decodeKey = "DARKBLOOM_QWEN4_DECODE_CB_OPS"
     static let mtpKey = "DARKBLOOM_QWEN4_MTP_CB_OPS"
+    static let wideMtpKey = "DARKBLOOM_QWEN4_WIDE_CB_OPS"
 
     /// Dispatches per command buffer unless overridden: Inkling2's measured
     /// value for a hybrid model whose expert banks pass MLX's input bound.
@@ -41,6 +42,7 @@ enum Qwen4ExpDecodeCommandBuffers {
     /// defaults for plain decode; `DARKBLOOM_QWEN4_MTP_CB_OPS=0` for MTP rounds.
     static let decode = limits(ProcessInfo.processInfo.environment[decodeKey])
     static let mtp = limits(ProcessInfo.processInfo.environment[mtpKey])
+    static let wideMtp = limits(ProcessInfo.processInfo.environment[wideMtpKey])
 
     /// Tests only: replaces the environment's choice for both kinds of step
     /// (`.some(nil)` keeps MLX's defaults). Set it only from a serialized test
@@ -49,6 +51,7 @@ enum Qwen4ExpDecodeCommandBuffers {
 
     static var currentDecode: GPU.CommandBufferLimits? { overrideForTesting ?? decode }
     static var currentMTP: GPU.CommandBufferLimits? { overrideForTesting ?? mtp }
+    static var currentWideMTP: GPU.CommandBufferLimits? { overrideForTesting ?? wideMtp }
 }
 
 extension Qwen4ExpTextModel: CBv2DecodeCommandBufferLimitsProviding {
@@ -59,6 +62,10 @@ extension Qwen4ExpTextModel: CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         Qwen4ExpDecodeCommandBuffers.currentMTP
     }
+
+    public var wideSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        Qwen4ExpDecodeCommandBuffers.currentWideMTP
+    }
 }
 
 extension Qwen4ExpModel: CBv2DecodeCommandBufferLimitsProviding {
@@ -68,5 +75,9 @@ extension Qwen4ExpModel: CBv2DecodeCommandBufferLimitsProviding {
 
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         languageModel.speculativeCommandBufferLimits
+    }
+
+    public var wideSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.wideSpeculativeCommandBufferLimits
     }
 }

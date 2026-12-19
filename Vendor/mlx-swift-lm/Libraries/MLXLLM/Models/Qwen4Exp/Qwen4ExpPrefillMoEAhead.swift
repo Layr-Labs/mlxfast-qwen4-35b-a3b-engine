@@ -507,12 +507,8 @@ METAL_FUNC void ahead_loop(
       }
     };
     auto run_half = [&](uint4 w4, int k_base) {
-      if constexpr (PANEL) {
-        run_sub(w4, k_base, 0);
-        run_sub(w4, k_base, 1);
-      } else {
-        STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) run_sub(w4, k_base, sub);
-      }
+      run_sub(w4, k_base, 0);
+      run_sub(w4, k_base, 1);
     };
     run_half(cur0, kb * kBK);
     if constexpr (kSplitFetch) {
@@ -1227,9 +1223,9 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
 
     private static let panelsMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
-        return ["bn256", "force", "sb20"].contains(r) ? r : "race"
+        return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {

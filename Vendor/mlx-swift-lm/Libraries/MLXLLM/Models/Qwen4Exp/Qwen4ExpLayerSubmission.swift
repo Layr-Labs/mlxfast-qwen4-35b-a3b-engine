@@ -37,6 +37,7 @@ enum Qwen4ExpLayerSubmission {
     /// layer stride (including 1) or `DARKBLOOM_QWEN4_VERIFY_COALESCE=0`
     /// keeps the fixed cadence.
     static let coalesceFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE"
+    static let wideCoalesceFlag = "DARKBLOOM_QWEN4_WIDE_VERIFY_COALESCE"
 
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
@@ -56,8 +57,11 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        let coalesce = verifyLayers > 4 && batchSize == 1 && (2 ... 4).contains(sequenceWidth)
-            && environment[everyFlag] == nil && environment[coalesceFlag, default: "1"] == "1"
+        let narrowCoalesce = (2 ... 4).contains(sequenceWidth)
+            && environment[coalesceFlag, default: "1"] == "1"
+        let wideCoalesce = wide && environment[wideCoalesceFlag, default: "1"] == "1"
+        let coalesce = verifyLayers > 4 && batchSize == 1 && (narrowCoalesce || wideCoalesce)
+            && environment[everyFlag] == nil
             && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,

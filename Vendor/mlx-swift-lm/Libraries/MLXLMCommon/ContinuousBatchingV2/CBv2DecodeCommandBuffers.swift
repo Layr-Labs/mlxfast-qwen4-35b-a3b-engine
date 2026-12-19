@@ -13,10 +13,13 @@ public protocol CBv2DecodeCommandBufferLimitsProviding: AnyObject {
     /// verification rows, or a prompt chunk that short); rounds with a longer
     /// row keep MLX's defaults.
     var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { get }
+    /// Limits for single-row wide copied-verify MTP rounds (`CBv2CopiedWide.widths`).
+    var wideSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? { get }
 }
 
 extension CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
+    public var wideSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
 }
 
 extension EngineLoopV2 {
@@ -35,10 +38,16 @@ extension EngineLoopV2 {
         else { return try body() }
         let limits: GPU.CommandBufferLimits?
         if speculative {
-            limits =
-                plan.assignments.allSatisfy({
-                    $0.numTokens <= Self.speculativeCommandBufferRowTokens
-                }) ? provider.speculativeCommandBufferLimits : nil
+            if plan.assignments.count == 1,
+                CBv2CopiedWide.widths.contains(plan.assignments[0].numTokens)
+            {
+                limits = provider.wideSpeculativeCommandBufferLimits
+            } else {
+                limits =
+                    plan.assignments.allSatisfy({
+                        $0.numTokens <= Self.speculativeCommandBufferRowTokens
+                    }) ? provider.speculativeCommandBufferLimits : nil
+            }
         } else {
             limits =
                 plan.assignments.allSatisfy({ $0.numTokens == 1 })

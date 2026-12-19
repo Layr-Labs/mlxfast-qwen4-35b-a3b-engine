@@ -5759,6 +5759,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCFused.prepareWideHC(model.layers, hcWindow: hcWindow)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
+        Qwen4ExpHCFused.prepareUpSB20(model.layers)
+        Qwen4ExpHCFused.prepareDownSB20(model.layers, hcWindow: hcWindow)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
@@ -6503,8 +6505,11 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
+        let mixInput =
+            (residual.ndim == 3 && residual.dim(1) > 64)
+            ? residual[0..., (residual.dim(1) - 64)..., 0...] : residual
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            model.hyperConnectionMixer.mix(residual)
+            model.hyperConnectionMixer.mix(mixInput)
         }
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         switch requirement {
