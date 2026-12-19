@@ -408,11 +408,16 @@ enum Qwen4ExpRouterGEMV {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    private static func makeMultiTokenSource(unrollCount: Int, pair: Bool = false) -> String {
+    private static func makeMultiTokenSource(
+        unrollCount: Int, pair: Bool = false, grouped: Bool = false
+    ) -> String {
         let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
+        // A wide launch has four independent eight-row groups. The expert
+        // index and the reduction tree within each SIMD group are unchanged.
+        let row = grouped ? "(size_t(threadgroup_position_in_grid.z) * R + r)" : "size_t(r)"
         let xAddr = pair
             ? "((r < R / 2 ? x : x2) + size_t(r % (R / 2)) * K + bn)"
-            : "(x + size_t(r) * K + bn)"
+            : "(x + \(row) * K + bn)"
         return """
             constexpr int TN = 4;
             constexpr int BLOCK_N = 32 * TN;
@@ -448,7 +453,7 @@ enum Qwen4ExpRouterGEMV {
                 acc += simd_shuffle_down(acc, sn);
               }
               if (lane == 0) {
-                y[size_t(r) * N + n] = static_cast<T>(acc);
+                y[\(row) * N + n] = static_cast<T>(acc);
               }
             }
             """
@@ -478,6 +483,27 @@ enum Qwen4ExpRouterGEMV {
         source: makeMultiTokenSource(unrollCount: 2, pair: true),
         ensureRowContiguous: true)
     nonisolated(unsafe) private static var pairLaunch: MLXFast.MLXFastKernel.Launch?
+
+    private static let wideRouter = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_wide",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: makeMultiTokenSource(unrollCount: 2, grouped: true),
+        ensureRowContiguous: true)
+
+    /// Load-time wideMatches checks all 8192 scores against the four pairs.
+    static func applyWide(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        guard isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+            linear.bias == nil, linear.weight.dtype == .bfloat16,
+            linear.weight.shape == [256, 2048], x.shape == [1, 32, 2048],
+            x.dtype == .bfloat16
+        else { return nil }
+        let launch = wideRouter.prepare(
+            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+            grid: (32, 256, 4), threadGroup: (32, 2, 1),
+            outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
+        return launch([x, linear.weight]).first
+    }
 
     /// The router scores of two four-row windows `[1, 4, 2048]` from one
     /// launch of `pairKernel`, split by window, or nil. Unchecked here:
