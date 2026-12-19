@@ -259,8 +259,8 @@ enum Qwen4ExpWideGroupTail {
             const uint w = packed[h];
             const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
-            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+            const half2 d = half2(as_type<ushort2>(w & 0xF000F000u));
             wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
             wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
             wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
