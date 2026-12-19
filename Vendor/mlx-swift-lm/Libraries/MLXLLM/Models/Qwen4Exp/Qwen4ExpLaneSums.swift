@@ -96,6 +96,45 @@ enum Qwen4ExpLaneSums {
           return Qwen4LaneHalve<N, 1>::run(v, lane);
         }
 
+        // 0-alloca scalar-register butterflies bit-identical to qwen4_lane_sum<2/4/8> and simd_sum.
+        inline float qwen4_lane_sum2_reg(float v0, float v1, uint lane) {
+          const bool u1 = (lane & 1u) != 0u;
+          float x = (u1 ? v1 : v0) + simd_shuffle_xor(u1 ? v0 : v1, ushort(1));
+          x = x + simd_shuffle_xor(x, ushort(2));
+          x = x + simd_shuffle_xor(x, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        inline float qwen4_lane_sum4_reg(float v0, float v1, float v2, float v3, uint lane) {
+          const bool u1 = (lane & 1u) != 0u;
+          float a0 = (u1 ? v1 : v0) + simd_shuffle_xor(u1 ? v0 : v1, ushort(1));
+          float a1 = (u1 ? v3 : v2) + simd_shuffle_xor(u1 ? v2 : v3, ushort(1));
+          const bool u2 = (lane & 2u) != 0u;
+          float x = (u2 ? a1 : a0) + simd_shuffle_xor(u2 ? a0 : a1, ushort(2));
+          x = x + simd_shuffle_xor(x, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        inline float qwen4_lane_sum8_reg(
+            float v0, float v1, float v2, float v3,
+            float v4, float v5, float v6, float v7, uint lane) {
+          const bool u1 = (lane & 1u) != 0u;
+          float a0 = (u1 ? v1 : v0) + simd_shuffle_xor(u1 ? v0 : v1, ushort(1));
+          float a1 = (u1 ? v3 : v2) + simd_shuffle_xor(u1 ? v2 : v3, ushort(1));
+          float a2 = (u1 ? v5 : v4) + simd_shuffle_xor(u1 ? v4 : v5, ushort(1));
+          float a3 = (u1 ? v7 : v6) + simd_shuffle_xor(u1 ? v6 : v7, ushort(1));
+          const bool u2 = (lane & 2u) != 0u;
+          float b0 = (u2 ? a1 : a0) + simd_shuffle_xor(u2 ? a0 : a1, ushort(2));
+          float b1 = (u2 ? a3 : a2) + simd_shuffle_xor(u2 ? a2 : a3, ushort(2));
+          const bool u4 = (lane & 4u) != 0u;
+          float x = (u4 ? b1 : b0) + simd_shuffle_xor(u4 ? b0 : b1, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+
         // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
         inline void qwen4_all_sum4(thread float* v, uint lane) {
           const bool b0 = (lane & 1u) != 0u;
