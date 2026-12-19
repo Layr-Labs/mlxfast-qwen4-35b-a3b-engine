@@ -608,6 +608,34 @@ final class Qwen4ExpMTPContextCopy {
         return (tokens[first ..< last].map(Int.init), bestLength)
     }
 
+    /// One pair of four-row windows takes a match of 4...7 tokens to 12...15,
+    /// preserving the phase of the long-copy pairs. Reject ambiguous suffixes,
+    /// including a truncated candidate list, and sources that run into the
+    /// repeated stretch. Never advance the realignment or long-copy counters.
+    func openingPair() -> (matched: Int, drafts: [Int], next: [Int])? {
+        let tail = tokens.count - 1
+        guard Self.shortEnterMatch == Self.defaultShortEnterMatch, Self.tinyEnterMatch == 0,
+            quiet == 0, shortQuiet == 0, misses == 0, shortMisses == 0, resume == nil,
+            tail >= 3, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])],
+            ends.count <= Self.candidates + 1
+        else { return nil }
+        var source: Int?
+        for raw in ends {
+            let end = Int(raw)
+            guard end < tail, end >= 3, tokens[end - 3] == tokens[tail - 3] else { continue }
+            guard source == nil else { return nil }
+            source = end
+        }
+        guard let end = source else { return nil }
+        var matched = 4
+        while matched < 8, end >= matched, tokens[end - matched] == tokens[tail - matched] {
+            matched += 1
+        }
+        guard matched < 8, end + 7 <= tail - matched else { return nil }
+        return (matched, tokens[(end + 1)...(end + 3)].map(Int.init),
+                tokens[(end + 4)...(end + 7)].map(Int.init))
+    }
+
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length
     /// `1 + depth`) when the newest committed tokens have a high-confidence
     /// long match (`>= minimumMatch`, default `enterMatch = 12`), proposals are
@@ -677,19 +705,22 @@ final class Qwen4ExpMTPContextCopy {
 
     /// Look ahead along an uninterrupted source without advancing the index,
     /// realignment anchor, or a pause counter. From the current carry we need
-    /// seven further pair inputs and a whole 32-row verification window.
-    func hasWideContinuation(after drafts: [Int], stopTokens: Set<Int>) -> Bool {
+    /// seven further pair inputs and a whole `minWidth`-row verification window.
+    func hasWideContinuation(
+        after drafts: [Int], stopTokens: Set<Int>, minWidth: Int = 32
+    ) -> Bool {
         let tail = tokens.count - 1
+        let span = 7 + minWidth
         guard drafts.count == 3, tail >= Self.enterMatch - 1, !isPaused,
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return false }
         for rawEnd in ends.reversed().prefix(Self.candidates + 1) {
             let end = Int(rawEnd)
-            guard end >= Self.enterMatch - 1, tail - end >= 39,
+            guard end >= Self.enterMatch - 1, tail - end >= span,
                 (3 ..< Self.enterMatch).allSatisfy({ tokens[end - $0] == tokens[tail - $0] }),
                 drafts.indices.allSatisfy({ Int(tokens[end + 1 + $0]) == drafts[$0] })
             else { continue }
-            return stopTokens.isEmpty || !tokens[(end + 1)...(end + 39)].contains {
+            return stopTokens.isEmpty || !tokens[(end + 1)...(end + span)].contains {
                 stopTokens.contains(Int($0))
             }
         }
