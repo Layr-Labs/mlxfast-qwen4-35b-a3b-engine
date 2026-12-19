@@ -3863,11 +3863,6 @@ extension Qwen4ExpHCFused {
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
     nonisolated(unsafe) private static var wideHCSets: [Int: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)] = [:]
-    static let wideHCSplit: Bool = {
-        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "off", "false"].contains(r ?? "")
-    }()
     private static let wideProjHeader = qwen4HCActHeader + windowPairProjectionHeader + """
 template <typename T, int N, int R, int W>
 inline void hc_wide_project(
@@ -3975,35 +3970,12 @@ for (int h = 0; h < W / 4; ++h) {
 }
 """
     }
-    // Same per-output statements with the serial token loops spread over threadgroups: the projection
-    // runs one 8-token chunk per threadgroup (W/8 times the threadgroups) and the up mix runs W/16 of
-    // the W/4 four-token groups per grid z slice (4 slices). Each output value's arithmetic and order
-    // are unchanged; the shorter per-threadgroup chains cut the latency of a dependent mixer chain.
-    private static func wideProjSplitSource(width w: Int) -> String {
-        """
-const uint tg0 = threadgroup_position_in_grid.y, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-const uint ch = tg0 / 132u, tg = tg0 % 132u;
-threadgroup float partial[16 * 8 * 32];
-const device T* xc = x + ch * 8u * 8192u; device T* cc = combined + ch * 8u * 260u; device T* ac = act + ch * 8u * 256u;
-if (tg < 4u) hc_wide_project<T, 4, 1, 8>(xc, inject_w, inject_s, inject_b, cc, ac, partial, tg, sg, lane);
-else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u * (tg - 4u), sg, lane);
-"""
-    }
-    private static func wideUpSplitSource(width w: Int) -> String? {
-        let src = wideUpSource(width: w)
-        let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
-        guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 16 == 0 else { return nil }
-        let hpz = w / 16
-        return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
-            .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
-    }
     static func applyWide(
-        _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
+        _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
         guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
-            let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
+            let set = launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
             let injW = mixer.blockInjectWeight as? QuantizedLinear, let downW = mixer.inputMixWeightDown as? QuantizedLinear,
@@ -4095,31 +4067,6 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
             if !ok { launchCacheLock.withLock { wideHCSets[w] = nil } }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-hc] W=%d: ratio=%.4f -> %@\n", w, ratio, ok ? "ENABLED" : "off").utf8))
-            if ok, wideHCSplit, let upSplit = wideUpSplitSource(width: w) {
-                let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-                    outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
-                let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
-                    outputNames: ["mixed", "injection"], source: upSplit,
-                    header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let split = (
-                    proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
-                        outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                    up: uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
-                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))
-                var exact = true, checks = 0
-                for (i, s) in mk(w, min(6, cold.count), 0x5748_4300).enumerated() where exact {
-                    for res in [false, true] where exact {
-                        guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: split),
-                              let r = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil) else { exact = false; continue }
-                        let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
-                                  arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
-                                  arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
-                        eval(eq); exact = eq.allSatisfy { $0.item(Bool.self) }; checks += 1
-                    }
-                }
-                if exact { launchCacheLock.withLock { wideHCSets[w] = split } }
-                FileHandle.standardError.write(Data("[qwen4-wide-hc-split] W=\(w): \(checks) checks, \(exact ? "bit-exact -> ENABLED" : "mismatch -> off")\n".utf8))
-            }
         }
     }
 }

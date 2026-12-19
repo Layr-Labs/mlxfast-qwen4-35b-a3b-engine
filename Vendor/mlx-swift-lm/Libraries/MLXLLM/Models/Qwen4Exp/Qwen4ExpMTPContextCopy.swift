@@ -177,6 +177,14 @@ final class Qwen4ExpMTPContextCopy {
     private var lastLongAnchor: Anchor?
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// Only a verbatim match ending at the current carry counts, never a resume's credit.
+    func continuousSource(depth: Int) -> ArraySlice<Int32>? {
+        guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
+            a.length == Self.maximumMatch, depth > 0, depth <= a.targetEnd - a.sourceEnd
+        else { return nil }
+        return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
+    }
+
     /// A realigned copy whose match may count from before the break. Target
     /// position `p >= start` corresponds to source position `p - delta`. The
     /// carry applies only once `confirm` tokens from `start` on are committed

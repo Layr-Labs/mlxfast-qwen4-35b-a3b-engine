@@ -5920,7 +5920,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 failed += result.failed
             }
         }
-        verifyTile8.prepareQ8SB(model.layers)
         if CBv2Qwen4QSATile3.enabledInProcess && Qwen4ExpDenseIndexKeyOnly.isEnabled
             && Qwen4ExpQSAProjectionFold.isEnabled && Qwen4ExpTileQMV.qsaFoldEnabledInProcess
         {
@@ -5940,16 +5939,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             if masksReservedTokens, !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction {
                 planeHead.prepare(
                     lmHead, limit: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound,
-                    splitBasis: {
-                        guard let block = model.layers.last?.mlp,
-                            let down = block.switchMLP.qwen4DecodeBanks(
-                                MLXArray.zeros([4, 8], dtype: .uint32))?.down,
-                            down.bits == 4, down.groupSize == 64
-                        else { return nil }
-                        return Qwen4ExpSplitHead.basis(
-                            experts: down.weight, scales: down.scales, biases: down.biases,
-                            norm: model.hyperConnectionMixer.hcNorm.weight)
-                    },
                     full: unmaskedHeadLogits)
             }
             checked += result.checked
@@ -6951,7 +6940,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLeadWeaveEvery: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
-        else { return pairLeadLayers == 21 ? 3 : 2 }
+        else { return 2 }
         return value
     }()
 
