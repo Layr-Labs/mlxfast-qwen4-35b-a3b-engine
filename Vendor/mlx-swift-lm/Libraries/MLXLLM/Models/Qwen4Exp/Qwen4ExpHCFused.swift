@@ -4075,26 +4075,10 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                     eval(eq); ok = eq.allSatisfy { $0.item(Bool.self) }
                 }
             }
-            var ratio = 0.0
-            if ok && wideHCMode == "race" {
-                let xs = mk(w, 2, 0x5748_5000)
-                func sweep(_ fused: Bool) -> Double {
-                    var ns: UInt64 = 0
-                    for (idx, m) in cold.enumerated() {
-                        let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
-                        if fused, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2)) { eval(g.0, g.1, g.2) }
-                        else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
-                        ns += DispatchTime.now().uptimeNanoseconds - t0
-                    }
-                    return Double(ns) / 1e6
-                }
-                _ = sweep(true); _ = sweep(false)
-                var ft = 0.0, bt = 0.0
-                for it in 0 ..< 2 { if it % 2 == 0 { ft += sweep(true); bt += sweep(false) } else { bt += sweep(false); ft += sweep(true) } }
-                ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
-            }
-            if !ok { launchCacheLock.withLock { wideHCSets[w] = nil } }
-            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-hc] W=%d: ratio=%.4f -> %@\n", w, ratio, ok ? "ENABLED" : "off").utf8))
+            // Validate against the reference through the exact unsplit launches.
+            // Race the selected implementation, so an unrelated timing cannot
+            // suppress the split kernels before they have even been tried.
+            var usingSplit = false
             if ok, wideHCSplit, let upSplit = wideUpSplitSource(width: w) {
                 let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                     outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
@@ -4117,9 +4101,32 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                         eval(eq); exact = eq.allSatisfy { $0.item(Bool.self) }; checks += 1
                     }
                 }
-                if exact { launchCacheLock.withLock { wideHCSets[w] = split } }
-                FileHandle.standardError.write(Data("[qwen4-wide-hc-split] W=\(w): \(checks) checks, \(exact ? "bit-exact -> ENABLED" : "mismatch -> off")\n".utf8))
+                if exact && checks > 0 {
+                    launchCacheLock.withLock { wideHCSets[w] = split }
+                    usingSplit = true
+                }
+                FileHandle.standardError.write(Data("[qwen4-wide-hc-split] W=\(w): \(checks) checks, \(usingSplit ? "bit-exact candidate" : "fallback to unsplit")\n".utf8))
             }
+            var ratio = 0.0
+            if ok && wideHCMode == "race" {
+                let xs = mk(w, 2, 0x5748_5000)
+                func sweep(_ fused: Bool) -> Double {
+                    var ns: UInt64 = 0
+                    for (idx, m) in cold.enumerated() {
+                        let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                        if fused, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2)) { eval(g.0, g.1, g.2) }
+                        else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
+                        ns += DispatchTime.now().uptimeNanoseconds - t0
+                    }
+                    return Double(ns) / 1e6
+                }
+                _ = sweep(true); _ = sweep(false)
+                var ft = 0.0, bt = 0.0
+                for it in 0 ..< 2 { if it % 2 == 0 { ft += sweep(true); bt += sweep(false) } else { bt += sweep(false); ft += sweep(true) } }
+                ratio = bt > 0 ? ft / bt : 9.9; ok = ratio < 0.985
+            }
+            if !ok { launchCacheLock.withLock { wideHCSets[w] = nil } }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-hc] W=%d: ratio=%.4f -> %@ (%@)\n", w, ratio, ok ? "ENABLED" : "off", usingSplit ? "split" : "unsplit").utf8))
         }
     }
 }
