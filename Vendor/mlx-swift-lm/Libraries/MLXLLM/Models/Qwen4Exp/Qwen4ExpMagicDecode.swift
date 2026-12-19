@@ -27,6 +27,28 @@ enum Qwen4ExpMagicDecode {
         return on
     }()
 
+    // Each masked value is a four-bit integer times a power of two, at most 61440.
+    // The half conversion is exact. Keep all products and additions in float.
+    static let wide = enabled ? """
+        using namespace metal;
+        #define QWEN4_WIDE_Q4 1
+        inline float qwen4_wide_qdot4(uint2 packed, const thread float* xt,
+                                       float scale, float bias, float sum) {
+          const ushort4 ws = as_type<ushort4>(packed);
+          const float4 a = float4(half4(ws & ushort(0x000f)));
+          const float4 b = float4(half4(ws & ushort(0x00f0)));
+          const float4 c = float4(half4(ws & ushort(0x0f00)));
+          const float4 d = float4(half4(ws & ushort(0xf000)));
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < 4; ++i) {
+            accum += (xt[4*i] * a[i] + xt[4*i+1] * b[i] + xt[4*i+2] * c[i] + xt[4*i+3] * d[i]);
+          }
+          return scale * accum + sum * bias;
+        }
+
+        """ : ""
+
     /// Prepended to a kernel header; the switch is the macro it defines.
     static let define = """
         using namespace metal;
