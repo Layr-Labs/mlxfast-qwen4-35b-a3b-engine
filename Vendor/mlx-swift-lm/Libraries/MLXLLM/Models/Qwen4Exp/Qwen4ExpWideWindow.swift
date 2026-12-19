@@ -116,7 +116,7 @@ static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
 constexpr int TPG=W/8;
 uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
 float acc[TPG][4]={};
-#pragma clang loop unroll(disable)
+#pragma clang loop unroll(full)
 for(uint k=0u;k<uint(K);k+=256u){
  uint col=k+lane*8u,grp=col>>6,wi=col>>2;vec<T,4> u[TPG],v[TPG];float sm[TPG];
  _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
