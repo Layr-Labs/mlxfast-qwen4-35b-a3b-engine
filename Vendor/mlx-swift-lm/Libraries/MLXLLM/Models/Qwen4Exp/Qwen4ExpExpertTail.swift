@@ -1543,3 +1543,54 @@ const uint total_items = u_cnt[0] + 1u;
         source: singleTgpDedupSource,
         header: tgpDedupHeader, ensureRowContiguous: true)
 }
+
+extension Qwen4ExpExpertTail {
+    /// Keep the balanced threadgroup, score rounding, shared path and rank
+    /// reduction intact. Each routed SIMD group reads just one packed tile.
+    static func pairedPanelLaunch(broadcast: Bool) -> MLXFast.MLXFastKernel.Launch? {
+        guard allowed, tailVecEnabled, Qwen4ExpLaneSums.on("tail") else { return nil }
+        let call = "tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);"
+        let store = "y[t * N + n + channel] = "
+        guard balancedLaneSource.components(separatedBy: call).count == 2,
+            balancedLaneSource.components(separatedBy: store).count == 2
+        else { return nil }
+        let source = balancedLaneSource.replacingOccurrences(
+            of: call, with: "tail_quad<T, BROADCAST>(xr + slot * 512, panel, first, lane);"
+        ).replacingOccurrences(of: store, with: "(t < 4u ? y : y2)[(t % 4u) * N + n + channel] = ")
+        let header = downLaneSBHeader + """
+
+            template <typename T, bool Broadcast>
+            inline T tail_quad(const device T* x, const device uint* panel, uint first, uint lane) {
+              const device uint* base = panel + (first >> 2u) * 288u;
+              const device uint4* codes = (const device uint4*)(base + 32u);
+              const uint4 a = codes[lane], b = codes[lane + 32u];
+              uint4 sb;
+              if constexpr (Broadcast) {
+                const uint word = base[lane];
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0; r < 4; ++r) {
+                  sb[r] = simd_shuffle(word, ushort((lane & 28u) + r));
+                }
+              } else {
+                sb = ((const device uint4*)base)[lane >> 2u];
+              }
+              float xv[16];
+              const float sum = tail_load_vector<T, 16, 4>(x + lane * 16u, xv);
+              const uint2 words[4] = {a.xy, a.zw, b.xy, b.zw};
+              float acc[4] = {};
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
+              return T(qwen4_lane_sum<4>(acc, lane));
+            }
+
+            """
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_tail_paired_quad",
+            inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "panel", "scores", "gate"],
+            outputNames: ["y", "y2"], source: source, header: header, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 4), ("BROADCAST", broadcast)],
+            grid: (32, 80, 512), threadGroup: (32, 10, 1),
+            outputShapes: [[1, 4, 2048], [1, 4, 2048]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+}
