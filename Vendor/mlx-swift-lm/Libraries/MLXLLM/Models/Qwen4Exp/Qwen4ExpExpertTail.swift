@@ -1254,6 +1254,50 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
         return Plan(method: method, compact: compact, launch: launch, stream: .default)
     }
 
+    static let altDotEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_TAIL_ALT_DOT")
+
+    private static var tailQdot4Source: String {
+        guard altDotEnabled else {
+            return """
+            inline float tail_qdot4(
+                const thread uint2& packed, const thread float* xt, float scale, float bias,
+                float sum) {
+              const ushort4 ws = as_type<ushort4>(packed);
+              float accum = 0.0f;
+              for (int i = 0; i < 4; ++i) {
+                accum +=
+                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
+                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
+                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
+                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
+              }
+              return scale * accum + sum * bias;
+            }
+            """
+        }
+        return """
+        inline float tail_qdot4(
+            const thread uint2& packed, const thread float* xt, float scale, float bias,
+            float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = packed[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+            const int i = 8 * h;
+            accum += (xt[i] * float(a.x) + xt[i + 1] * float(b.x)
+                      + xt[i + 2] * float(c.x) + xt[i + 3] * float(d.x));
+            accum += (xt[i + 4] * float(a.y) + xt[i + 5] * float(b.y)
+                      + xt[i + 6] * float(c.y) + xt[i + 7] * float(d.y));
+          }
+          return scale * accum + sum * bias;
+        }
+        """
+    }
+
     // Two packed words per lane. Reuse dec6306d's exact QMV helpers for both
     // projections. In particular the 4-bit down path keeps four-term BF16
     // sums before widening, unlike the routed gate/up projection.
@@ -1261,23 +1305,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
         static_assert(alignof(packed_uint2) == 4, "packed weights need scalar alignment");
 
         #if QWEN4_MAGIC_DECODE
-        // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
-        // the byte form built them), masks, products and sums; the decode is exact
-        // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
-        inline float tail_qdot4(
-            const thread uint2& packed, const thread float* xt, float scale, float bias,
-            float sum) {
-          const ushort4 ws = as_type<ushort4>(packed);
-          float accum = 0.0f;
-          for (int i = 0; i < 4; ++i) {
-            accum +=
-                (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
-                 + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
-                 + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
-                 + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
-          }
-          return scale * accum + sum * bias;
-        }
+        \(tailQdot4Source)
         #endif
 
         template <typename T, int BITS, int ROWS, int R>
@@ -1334,23 +1362,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
                           "packed loads need scalar alignment");
 
             #if QWEN4_MAGIC_DECODE
-            // `dedup_qmv_qdot_bytes<16, 4>`: the same four 16-bit words (little endian, as
-            // the byte form built them), masks, products and sums; the decode is exact
-            // (`qwen4_magic_u`) and the words are not rebuilt from bytes.
-            inline float tail_qdot4(
-                const thread uint2& packed, const thread float* xt, float scale, float bias,
-                float sum) {
-              const ushort4 ws = as_type<ushort4>(packed);
-              float accum = 0.0f;
-              for (int i = 0; i < 4; ++i) {
-                accum +=
-                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
-                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
-                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
-                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
-              }
-              return scale * accum + sum * bias;
-            }
+            \(tailQdot4Source)
             #endif
 
             """

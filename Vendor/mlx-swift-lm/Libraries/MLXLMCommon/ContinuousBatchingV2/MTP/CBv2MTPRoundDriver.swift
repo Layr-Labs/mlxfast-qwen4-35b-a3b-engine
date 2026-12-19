@@ -623,6 +623,8 @@ final class CBv2MTPRoundDriver {
             depthController.depthCap(plannedDecodeRows: 1) ?? fixed)
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         guard stateful.copiedDraftCount(requestState: state, limit: limit) > 0 else {
             return decision
         }
@@ -1102,6 +1104,8 @@ final class CBv2MTPRoundDriver {
         else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         let copied = stateful.copiedDraftCount(requestState: state, limit: limit)
         guard copied > 0 else { return nil }
         recordControllerFallback("context_copy")
@@ -1122,6 +1126,8 @@ final class CBv2MTPRoundDriver {
         guard !widths.isEmpty else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        (stateful as? any CBv2MTPCopyCarryStaging)?.stagePendingCopyCarry(
+            token: carry.token, hidden: carry.hidden, requestState: state)
         for width in widths {
             if let span = stateful.wideCopySpan(requestState: state, depth: width - 1),
                 span.count == width - 1, !span.contains(where: stopTokens.contains)
@@ -1835,4 +1841,11 @@ enum CBv2MTPHiddenIndex {
         precondition(targetOutputIndex >= 0 && targetOutputIndex <= draftDepth)
         return targetOutputIndex
     }
+}
+
+/// Optional hook for drafters that defer their cache fold on full long-copy rounds and fold the
+/// backlog on demand when a realignment consults the head.
+package protocol CBv2MTPCopyCarryStaging {
+    func stagePendingCopyCarry(
+        token: Int, hidden: MLXArray, requestState: any CBv2MTPRequestState)
 }
