@@ -322,6 +322,30 @@ enum Qwen4ExpPairExperts {
                 tailSB20Label = chosen.label
                 tailSBLabel = nil
             }
+            var dedupSelected = false
+            if !packed, Qwen4ExpExpertTail.pairDedupMode.enabled,
+                let cur = lock.withLock({ selected }),
+                let chosen = attempt({
+                    try choosePairTailDedup(
+                        layers.map(\.mlp), coldBlocks: coldBlocks,
+                        cur.tail, incumbentSB: cur.tailSB, incumbentSB20: cur.tailSB20,
+                        incumbentName: tailSB20Label ?? tailSBLabel ?? "dense",
+                        frontLaunch: cur.front, route: cur.route, dedupRoute: cur.dedupRoute,
+                        frontSB20: cur.frontSB20)
+                }),
+                (!chosen.sb || Qwen4ExpExpertTail.ensureAllDownSB(model.layers)),
+                (!chosen.sb20i || Qwen4ExpSB20Interleaved.ensureAllDown(model.layers))
+            {
+                lock.withLock {
+                    selected = (.default, cur.front, chosen.launch, false, cur.route, cur.dedupRoute, chosen.sb, cur.frontSB20, chosen.sb20i)
+                }
+                dedupSelected = true
+                tailSBLabel = chosen.sb ? chosen.label : nil
+                tailSB20Label = chosen.sb20i ? chosen.label : nil
+                if !chosen.sb && !chosen.sb20i {
+                    FileHandle.standardError.write(Data("[qwen4-pair-tail-dedup] active=\(chosen.label)\n".utf8))
+                }
+            }
             // Decided before the traces below are built: a trace keeps the
             // router it was built with.
             let wins: Bool? =
@@ -348,6 +372,18 @@ enum Qwen4ExpPairExperts {
                     }
                 }
                 tailSBLabel = nil
+                for layer in layers { layer.pairedExperts.reset() }
+                same = attempt { try replayMatches(layers) ? true : nil }
+            }
+            if same != true, dedupSelected {
+                lock.withLock {
+                    if let cur = selected {
+                        selected = (.default, cur.front, pair.tail, cur.packed, cur.route, cur.dedupRoute, false, cur.frontSB20, false)
+                    }
+                }
+                dedupSelected = false
+                tailSBLabel = nil
+                tailSB20Label = nil
                 for layer in layers { layer.pairedExperts.reset() }
                 same = attempt { try replayMatches(layers) ? true : nil }
             }
@@ -793,6 +829,108 @@ enum Qwen4ExpPairExperts {
         return winner
     }
 
+    private static func choosePairTailDedup(
+        _ blocks: [Qwen35SparseMoeBlock], coldBlocks: [Qwen35SparseMoeBlock],
+        _ incumbentTail: Launch, incumbentSB: Bool, incumbentSB20: Bool, incumbentName: String,
+        frontLaunch: Launch, route: Launch?, dedupRoute: Launch?, frontSB20: Bool
+    ) throws -> (label: String, launch: Launch, sb: Bool, sb20i: Bool)? {
+        let hasSB = Qwen4ExpExpertTail.downSBMode.enabled && Qwen4ExpExpertTail.packDownSB(blocks + coldBlocks)
+        let hasSB20 = Qwen4ExpSB20Interleaved.decodeSB20Mode.enabled && Qwen4ExpSB20Interleaved.packDown(blocks + coldBlocks, ignoreEnv: true)
+        var cands = [(label: String, launch: Launch, sb: Bool, sb20i: Bool)]()
+        if let l = Qwen4ExpExpertTail.pairedTgpDedupLaunch(interleavedSB: false, sb20i: false, s: 8) {
+            cands.append(("dedup_s8r1", l, false, false))
+        }
+        if hasSB, let l = Qwen4ExpExpertTail.pairedTgpDedupLaunch(interleavedSB: true, sb20i: false, s: 8) {
+            cands.append(("dedup_sb_s8r1", l, true, false))
+        }
+        if hasSB20 {
+            if let l = Qwen4ExpExpertTail.pairedTgpDedupLaunch(interleavedSB: false, sb20i: true, s: 8) {
+                cands.append(("dedup_sb20i_s8r1", l, false, true))
+            }
+            if let l = Qwen4ExpExpertTail.pairedTgpDedupLaunch(interleavedSB: false, sb20i: true, s: 16) {
+                cands.append(("dedup_sb20i_s16r1", l, false, true))
+            }
+        }
+        guard !cands.isEmpty else { return nil }
+        var checks = [(banks: ExpertBanks, outs: [MLXArray], ref: (MLXArray, MLXArray))]()
+        for (i, blk) in blocks.enumerated() {
+            guard let banks = ExpertBanks(blk),
+                !hasSB || Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil,
+                !hasSB20 || Qwen4ExpSB20Interleaved.bank(forWeight: banks.routed.down.weight, scales: banks.routed.down.scales, biases: banks.routed.down.biases) != nil
+            else { return nil }
+            let r42 = overlapLogits(cnts: coldCnts[1], layerOffset: i), hv = overlapLogits(cnts: heavyCnts, layerOffset: i)
+            for (j, f) in [Float(1), 4, 0.05].enumerated() {
+                let x = (MLXRandom.normal([1, 8, 2048], key: MLXRandom.key(UInt64(0x5043_9000 + 8 * i + j))) * f).asType(.bfloat16)
+                let (a, b) = (half(x, 0), half(x, 1))
+                guard let la = Qwen4ExpRouterGEMV.apply(blk.gate, a), let lb = Qwen4ExpRouterGEMV.apply(blk.gate, b) else { return nil }
+                var routes = [(la, lb)]
+                if j == 0 { routes.append(r42) }
+                if i == 0, j == 0 { routes += [hv] + syntheticLogits() }
+                for l in routes {
+                    guard let outs = front(frontLaunch, banks, a, b, l, route: route, dedupRoute: dedupRoute, frontSB20: frontSB20),
+                        let ref = tail(incumbentTail, banks, outs, interleavedSB: incumbentSB, sb20i: incumbentSB20) else { return nil }
+                    try checkedEval(outs + [ref.0, ref.1])
+                    checks.append((banks, outs, ref))
+                }
+            }
+        }
+        var exact = [(label: String, launch: Launch, sb: Bool, sb20i: Bool)](), rep = [String]()
+        for cand in cands {
+            var ok = true
+            for tc in checks {
+                guard let got = tail(cand.launch, tc.banks, tc.outs, interleavedSB: cand.sb, sb20i: cand.sb20i),
+                    try Qwen4ExpExpertFront.matches([tc.ref.0, tc.ref.1], [got.0, got.1])
+                else { ok = false; break }
+            }
+            rep.append("\(cand.label)=\(ok ? "exact" : "MISMATCH")")
+            if ok { exact.append(cand) }
+        }
+        FileHandle.standardError.write(Data("[qwen4-pair-tail-dedup-check] \(rep.joined(separator: " "))\n".utf8))
+        guard !exact.isEmpty else { return nil }
+        if let f = Qwen4ExpExpertTail.pairDedupMode.force {
+            return exact.first { $0.label == f } ?? exact.first { $0.sb20i } ?? exact[0]
+        }
+        var race = [(banks: ExpertBanks, outs: [MLXArray])]()
+        for (i, blk) in coldBlocks.enumerated() {
+            guard let banks = ExpertBanks(blk),
+                !incumbentSB || Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil,
+                !incumbentSB20 || Qwen4ExpSB20Interleaved.bank(forWeight: banks.routed.down.weight, scales: banks.routed.down.scales, biases: banks.routed.down.biases) != nil,
+                !hasSB || Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil,
+                !hasSB20 || Qwen4ExpSB20Interleaved.bank(forWeight: banks.routed.down.weight, scales: banks.routed.down.scales, biases: banks.routed.down.biases) != nil
+            else { continue }
+            let x = MLXRandom.normal([1, 8, 2048], key: MLXRandom.key(UInt64(0x5043_9400 + i))).asType(.bfloat16)
+            let l = overlapLogits(cnts: coldCnts[i % 3], layerOffset: i)
+            guard let outs = front(frontLaunch, banks, half(x, 0), half(x, 1), l, route: route, dedupRoute: dedupRoute, frontSB20: frontSB20) else { continue }
+            try checkedEval(outs)
+            race.append((banks, outs))
+        }
+        guard !race.isEmpty else { return nil }
+        let nCold = race.count, perStep = min(4, nCold)
+        var winner: (label: String, launch: Launch, sb: Bool, sb20i: Bool)?
+        for cand in exact {
+            let base = winner?.launch ?? incumbentTail
+            let baseSB = winner?.sb ?? incumbentSB
+            let baseSB20 = winner?.sb20i ?? incumbentSB20
+            let baseName = winner?.label ?? incumbentName
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                "pair tail cold \(cand.label) vs \(baseName)", outputs: perStep * 2,
+                timeGraphConstruction: false, trials: 12, cutoff: 0.985
+            ) { alt, i in
+                var out = [MLXArray](); out.reserveCapacity(perStep * 2)
+                for step in 0 ..< perStep {
+                    let c = race[(i * perStep + step) % nCold]
+                    guard let y = tail(alt ? cand.launch : base, c.banks, c.outs,
+                                       interleavedSB: alt ? cand.sb : baseSB, sb20i: alt ? cand.sb20i : baseSB20)
+                    else { return [] }
+                    out += [y.0, y.1]
+                }
+                return out
+            }
+            if faster { winner = cand }
+        }
+        return winner
+    }
+
     private static func choosePairFrontSB20(
         _ blocks: [Qwen35SparseMoeBlock], coldBlocks: [Qwen35SparseMoeBlock],
         baseFront: Launch, sb20Front: Launch, dedupRoute: Launch, tailLaunch: Launch
@@ -942,7 +1080,7 @@ extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
     nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?)] = [:]
+        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, project: Launch?)] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -950,12 +1088,21 @@ extension Qwen4ExpPairExperts {
     }
 
     private static func runWideFront(
-        _ front: Launch, route: Launch?, sums: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
+        _ front: Launch, route: Launch?, sums: Launch?, project: Launch? = nil,
+        banks: ExpertBanks, x: MLXArray, logits: MLXArray
     ) -> [MLXArray]? {
-        var inputs = [x]
-        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+        var sharedInputs = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit] { sharedInputs += [q.weight, q.scales, q.biases] }
         let routed = banks.routed.gateUp
-        inputs += [routed.weight, routed.scales, routed.biases]
+        if let route, let sums, let project {
+            let r = route([logits])
+            guard r.count == 2, let s = sums([x]).first else { return nil }
+            let f = front(sharedInputs)
+            let yr = project([x, s, routed.weight, routed.scales, routed.biases, r[0]])
+            guard f.count == 2, yr.count == 1 else { return nil }
+            return [f[0], f[1], yr[0], r[0], r[1]]
+        }
+        var inputs = sharedInputs + [routed.weight, routed.scales, routed.biases]
         if let route {
             let r = route([logits])
             guard r.count == 2 else { return nil }
@@ -990,7 +1137,7 @@ extension Qwen4ExpPairExperts {
             guard let grouped = Qwen4ExpWideGroupFront.run(gf, inputs) else { return nil }
             f = grouped
         } else {
-            guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits) else { return nil }
+            guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, project: sel.project, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
         }
         var tailInputs = [
@@ -1029,17 +1176,18 @@ extension Qwen4ExpPairExperts {
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
-            wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
+            wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
                 for l in model.layers { l.wideExperts.reset() }
                 ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             }
             if ok {
-                // Bit-check & cold-race separate 32-row route + precomputed sums front on 12 cold layers.
+                // Bit-check & cold-race separate 32-row route + precomputed sums + split hoisted routed front on 12 cold layers.
                 var bestFront = baseFront
                 var bestRoute: Launch? = nil
                 var bestSums: Launch? = nil
+                var bestProject: Launch? = nil
                 var bestFrontLbl = "fused"
                 if let wRoute = Qwen4ExpExpertFront.wideRouteLaunch(rows: rows) {
                     let coldLayers = spread(model.layers, count: min(12, model.layers.count))
@@ -1055,17 +1203,26 @@ extension Qwen4ExpPairExperts {
                     }
                     if !raceInputs.isEmpty {
                         let nCold = raceInputs.count, perStep = min(4, nCold)
-                        var frontCands = [(label: String, front: Launch, route: Launch, sums: Launch?)]()
+                        let wSums = Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows)
+                        var frontCands = [(label: String, front: Launch, route: Launch, sums: Launch?, project: Launch?)]()
                         if let fSep = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows, routeFirst: true) {
-                            frontCands.append(("sep_route", fSep, wRoute, nil))
+                            frontCands.append(("sep_route", fSep, wRoute, nil, nil))
                         }
                         if let fSepSums = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows, routeFirst: true, precomputedSums: true) {
-                            frontCands.append(("sep_route_sums", fSepSums, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows)))
+                            frontCands.append(("sep_route_sums", fSepSums, wRoute, wSums, nil))
+                        }
+                        if let fShared = Qwen4ExpExpertFront.wideSharedOnlyLaunch(rows: rows) {
+                            if let pMagic = Qwen4ExpExpertFront.wideIndexedProjectionSums(rows: rows, altDecode: false) {
+                                frontCands.append(("sep_route_sums_split_h1", fShared, wRoute, wSums, pMagic))
+                            }
+                            if let pAlt = Qwen4ExpExpertFront.wideIndexedProjectionSums(rows: rows, altDecode: true) {
+                                frontCands.append(("sep_route_sums_split_alt", fShared, wRoute, wSums, pAlt))
+                            }
                         }
                         for c in frontCands {
                             let exact = attempt { () -> Bool? in
                                 for item in raceInputs.prefix(3) {
-                                    guard let got = runWideFront(c.front, route: c.route, sums: c.sums, banks: item.banks, x: item.x, logits: item.logits),
+                                    guard let got = runWideFront(c.front, route: c.route, sums: c.sums, project: c.project, banks: item.banks, x: item.x, logits: item.logits),
                                         try Qwen4ExpExpertFront.matches(item.frontOut, got)
                                     else { return false }
                                 }
@@ -1081,32 +1238,40 @@ extension Qwen4ExpPairExperts {
                                     for step in 0 ..< perStep {
                                         let it = raceInputs[(i * perStep + step) % nCold]
                                         guard let r = alt
-                                            ? runWideFront(c.front, route: c.route, sums: c.sums, banks: it.banks, x: it.x, logits: it.logits)
-                                            : runWideFront(bestFront, route: bestRoute, sums: bestSums, banks: it.banks, x: it.x, logits: it.logits)
+                                            ? runWideFront(c.front, route: c.route, sums: c.sums, project: c.project, banks: it.banks, x: it.x, logits: it.logits)
+                                            : runWideFront(bestFront, route: bestRoute, sums: bestSums, project: bestProject, banks: it.banks, x: it.x, logits: it.logits)
                                         else { return [] }
                                         out += r
                                     }
                                     return out
                                 }
                             } == true
-                            if won { bestFront = c.front; bestRoute = c.route; bestSums = c.sums; bestFrontLbl = c.label }
+                            if won { bestFront = c.front; bestRoute = c.route; bestSums = c.sums; bestProject = c.project; bestFrontLbl = c.label }
                         }
                         FileHandle.standardError.write(Data("[qwen4-wide-moe-opt] W=\(rows) front=\(bestFrontLbl)\n".utf8))
                     }
                 }
                 if bestRoute != nil {
                     for l in model.layers { l.wideExperts.reset() }
-                    wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums) }
+                    wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums, bestProject) }
                     if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
                         for l in model.layers { l.wideExperts.reset() }
-                        wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
+                        wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
                     }
                 }
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
-                    let sf = sel.front, sr = sel.route, ss = sel.sums
+                    let sf = sel.front, sr = sel.route, ss = sel.sums, sp = sel.project
                     Qwen4ExpWideGroupFront.prepare(
                         model.layers.map(\.mlp), rows: rows,
                         stock: { a in
+                            if let route = sr, let sums = ss, let proj = sp {
+                                let r = route([a[13]])
+                                guard r.count == 2, let s = sums([a[0]]).first else { return [] }
+                                let f = sf([a[0]] + Array(a[1 ..< 10]))
+                                let yr = proj([a[0], s, a[10], a[11], a[12], r[0]])
+                                guard f.count == 2, yr.count == 1 else { return [] }
+                                return [f[0], f[1], yr[0], r[0], r[1]]
+                            }
                             if let route = sr {
                                 let r = route([a[13]])
                                 guard r.count == 2 else { return [] }
