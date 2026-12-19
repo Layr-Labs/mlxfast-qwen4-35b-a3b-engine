@@ -2417,11 +2417,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             .drafts.count
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=0`: the copy gates read the
-    /// prefolded first draft only when it is already finished (else unknown);
-    /// by default they wait for it. Read per round.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
+    /// prefolded first draft; by default they read it only when it is already
+    /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
     /// Lab counters: head reads finished already / waited for / unknown
     /// (no prefolded draft, or not finished without waiting); copies opened
     /// from a tiny match; short copies the agreement gate closed.
