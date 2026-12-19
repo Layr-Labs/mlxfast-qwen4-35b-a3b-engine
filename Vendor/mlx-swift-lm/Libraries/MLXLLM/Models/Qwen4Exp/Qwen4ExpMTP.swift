@@ -1024,6 +1024,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var roundCopy: [Int] = []
         /// True when `roundCopy` came from the short-match context-copy source.
         var roundCopyShort = false
+        /// Provisional second window for a short match. Never a pair lead.
+        var openingNext: [Int]?
         /// `roundCopy` came from a tiny (3..5-token) match: no source pauses on it.
         var roundCopyTiny = false
         /// The head's first draft and probability as the copy gates read them
@@ -1223,6 +1225,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
             roundCopy.removeAll(keepingCapacity: true)
+            openingNext = nil
             roundCopyShort = false
             roundCopyTiny = false
             singleRequestCopyDepth = nil
@@ -1244,6 +1247,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundTrustedTokens.removeAll(keepingCapacity: false)
             roundRoots.removeAll(keepingCapacity: false)
             roundCopy.removeAll(keepingCapacity: false)
+            openingNext = nil
             roundCopyShort = false
             roundCopyTiny = false
             singleRequestCopyDepth = nil
@@ -2394,6 +2398,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// confidence are already finished (non-blocking check), let a confident
     /// head (`>= draftWidthGate.lo`) outvote a disagreeing short copy.
     static let copyVersusHead: Bool = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COPY_VS_HEAD")
+    private static let openingPairs = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OPENING_PAIRS")
 
     private static func isAvailableNow(_ array: MLXArray) -> Bool {
         var available = false
@@ -2418,7 +2423,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     /// `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1`: the copy gates wait for the
-    /// prefolded first draft; by default they read it only when it is already
+    /// prefolded first draft; by default they read it only when already
     /// finished (else unknown). Read per round.
     nonisolated(unsafe) static var copyHeadWaits: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT"] == "1"
@@ -2523,9 +2528,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
-        guard width == 32, let state = state as? RequestState else { return false }
+        guard (width == 32 || width == 64), let state = state as? RequestState else { return false }
         return state.copySpansBroken == 0 && state.copyWindowsHeld + 2 * projectedPairs >= 8
-            && state.copiedTokensHeld + 6 * projectedPairs >= 48
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2534,13 +2538,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     package func expectsWideCopyAfterPair(
         requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
     ) -> Bool {
-        guard remaining >= 32, Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1),
+        guard remaining >= 32,
             let state = requestState as? RequestState, state.singleRequestCopyDepth == 3,
             state.roundDraftSteps == 3, state.copiesFullLongWindow,
-            state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
-            target.cbv2ServesWideVerify(width: 32, position: copy.count - 1 + 8)
+            state.copyPrefixMissCooldown == 0, let copy = state.contextCopy
         else { return false }
-        return copy.hasWideContinuation(after: state.roundCopy, stopTokens: stopTokens)
+        let pos = copy.count - 1 + 8
+        let serves32 =
+            Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1)
+            && target.cbv2ServesWideVerify(width: 32, position: pos)
+        let serves64 =
+            remaining >= 64
+            && Self.wideWidthPays(state: requestState, width: 64, projectedPairs: 1)
+            && target.cbv2ServesWideVerify(width: 64, position: pos)
+        guard serves32 || serves64 else { return false }
+        return copy.hasWideContinuation(
+            after: state.roundCopy, stopTokens: stopTokens, minWidth: serves32 ? 32 : 64)
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
@@ -2635,7 +2648,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.roundCopy = []
                 state.roundCopyShort = false
             } else {
-                let proposal = gatedCopyProposal(state, copy: copy, limit: copyLimit(state))
+                var proposal = gatedCopyProposal(state, copy: copy, limit: copyLimit(state))
+                // The depth planner has already selected an exact, greedy triple.
+                // Keep the ordinary short-copy veto at 6/7. At 4/5 only fill
+                // an empty proposal, consulting an already available head.
+                if Self.openingPairs, state.singleRequestCopyDepth == 3,
+                    state.copyWindowsHeld == 0, state.copySpansBroken == 0,
+                    state.copyPrefixMissCooldown == 0, state.pairingArmed,
+                    Qwen4ExpCopyPrefix.adjacentLayers > 0,
+                    let pair = copy.openingPair()
+                {
+                    if pair.matched < Qwen4ExpMTPContextCopy.shortEnterMatch,
+                        proposal.drafts.isEmpty,
+                        !Qwen4ExpMTPContextCopy.shortNeedsAgreement
+                            || prefoldedHead(state).map({ $0.token == pair.drafts[0] }) != false
+                    {
+                        proposal = (pair.drafts, true, false)
+                    }
+                    if proposal.short, !proposal.tiny, proposal.drafts == pair.drafts {
+                        state.openingNext = pair.next
+                    }
+                }
                 state.roundCopy = proposal.drafts
                 state.roundCopyShort = proposal.short
                 state.roundCopyTiny = proposal.tiny
@@ -2651,6 +2684,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     headOutvotesShortCopy(state, copyFirst: firstCopy)
                 {
                     state.roundCopy = []
+                    state.openingNext = nil
                     state.roundCopyShort = false
                     state.roundCopyTiny = false
                 }
@@ -3148,7 +3182,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["0", "off", "false", "no"].contains(value) { return .some(nil) }
-        guard let bits = Int(value), bits == 4 else { return nil }
+        guard let bits = Int(value), [2, 3, 4].contains(bits) else { return nil }
         return .some(bits)
     }()
 
@@ -3663,7 +3697,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             && state.singleRequestCopyDepth == state.roundDraftSteps
             && committedDraftCount == state.roundDraftSteps
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
-        state.copyBreakCounted = false
+        // A failed opening prediction has no long window to debit when the
+        // following round reports prefix adoption. Keep the normal cooldown.
+        state.copyBreakCounted = state.openingNext != nil
         if fullLongCopy {
             state.copyWindowsHeld += 1
             state.copiedTokensHeld += committedDraftCount
@@ -3870,7 +3906,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let base = state.roundValidHistoryOffset
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
             && state.roundCopy.count >= width - 1
-            && (!state.roundCopyShort || Self.prefoldSkipsShortCopies)
+            && (!state.roundCopyShort || state.openingNext != nil || Self.prefoldSkipsShortCopies)
         let cacheOnly = skipHead && canPrefoldCacheOnly(state, base: base, width: width)
         // This round's chained proposals' rows go; the window's target rows
         // take their place (the verification read them already).
@@ -4126,13 +4162,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard !Self.forceDoubleForward,
             let state = requestState as? RequestState,
             !state.isReleased, state.roundInFlight,
-            state.copiesFullLongWindow,
             depth <= Self.qwen4MoEMaximumDraftTokens,
             state.singleRequestCopyDepth == depth,
             state.roundDraftSteps == depth,
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
+        if let next = state.openingNext {
+            return depth == 3 && ahead == 1 ? next : nil
+        }
+        guard state.copiesFullLongWindow else { return nil }
         return copy.predictNextLongCopyWindow(
             currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }
@@ -4608,8 +4647,16 @@ enum Qwen4ExpMTPCompress {
         return (before, bytes(of: replacement))
     }
 
+    static let hcDownBitsOverride: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
+        return 6
+    }()
+
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {
         guard let b = profile.bits, Device.defaultDevice().deviceType == .gpu else { return }
+        let hcDown = hcDownBitsOverride
         var swapped = 0
         var beforeTotal = 0
         var afterTotal = 0
@@ -4623,9 +4670,12 @@ enum Qwen4ExpMTPCompress {
         step(mtp, "fc_embedding", mtp.fcEmbedding, b.fcE)
         step(mtp, "fc_hidden", mtp.fcHidden, b.fcH)
         step(mtp.hyperConnectionMixer, "input_mix_weight_up", mtp.hyperConnectionMixer.inputMixWeightUp, b.hcUp)
+        step(mtp.hyperConnectionMixer, "input_mix_weight_down", mtp.hyperConnectionMixer.inputMixWeightDown, hcDown)
         for layer in mtp.layers {
             step(layer.attnHyperConnection, "input_mix_weight_up", layer.attnHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.attnHyperConnection, "input_mix_weight_down", layer.attnHyperConnection.inputMixWeightDown, hcDown)
             step(layer.mlpHyperConnection, "input_mix_weight_up", layer.mlpHyperConnection.inputMixWeightUp, b.hcUp)
+            step(layer.mlpHyperConnection, "input_mix_weight_down", layer.mlpHyperConnection.inputMixWeightDown, hcDown)
             if let attn = layer.selfAttn {
                 step(attn, "q_proj", attn.qProj, b.qkvIdx)
                 step(attn, "k_proj", attn.kProj, b.qkvIdx)
@@ -4638,6 +4688,6 @@ enum Qwen4ExpMTPCompress {
             Memory.clearCache()
         }
         FileHandle.standardError.write(Data(
-            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
+            "[qwen4-mtp-compress] profile=\(profile.rawValue) swapped=\(swapped) bits=(qkvIdx=\(b.qkvIdx),o=\(b.o),fc=\(b.fcE)/\(b.fcH),hcUp=\(b.hcUp),hcDown=\(hcDown)) staticBytes=\(beforeTotal)->\(afterTotal) (saved=\(beforeTotal - afterTotal)B)\n".utf8))
     }
 }
