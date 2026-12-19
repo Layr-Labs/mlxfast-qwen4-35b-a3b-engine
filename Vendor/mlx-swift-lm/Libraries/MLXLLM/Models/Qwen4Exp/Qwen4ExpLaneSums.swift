@@ -96,6 +96,36 @@ enum Qwen4ExpLaneSums {
           return Qwen4LaneHalve<N, 1>::run(v, lane);
         }
 
+        // 0-alloca scalar-register exact butterflies matching qwen4_lane_sum<4> / <8>.
+        inline float qwen4_lane_sum4_reg(float a0, float a1, float a2, float a3, uint lane) {
+          const bool b0 = (lane & 1u) != 0u;
+          const bool b1 = (lane & 2u) != 0u;
+          const float r0 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+          const float r1 = (b0 ? a3 : a2) + simd_shuffle_xor(b0 ? a2 : a3, ushort(1));
+          float x = (b1 ? r1 : r0) + simd_shuffle_xor(b1 ? r0 : r1, ushort(2));
+          x = x + simd_shuffle_xor(x, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+        inline float qwen4_lane_sum8_reg(
+            float a0, float a1, float a2, float a3,
+            float a4, float a5, float a6, float a7, uint lane) {
+          const bool b0 = (lane & 1u) != 0u;
+          const bool b1 = (lane & 2u) != 0u;
+          const bool b2 = (lane & 4u) != 0u;
+          const float r0 = (b0 ? a1 : a0) + simd_shuffle_xor(b0 ? a0 : a1, ushort(1));
+          const float r1 = (b0 ? a3 : a2) + simd_shuffle_xor(b0 ? a2 : a3, ushort(1));
+          const float r2 = (b0 ? a5 : a4) + simd_shuffle_xor(b0 ? a4 : a5, ushort(1));
+          const float r3 = (b0 ? a7 : a6) + simd_shuffle_xor(b0 ? a6 : a7, ushort(1));
+          const float t0 = (b1 ? r1 : r0) + simd_shuffle_xor(b1 ? r0 : r1, ushort(2));
+          const float t1 = (b1 ? r3 : r2) + simd_shuffle_xor(b1 ? r2 : r3, ushort(2));
+          float x = (b2 ? t1 : t0) + simd_shuffle_xor(b2 ? t0 : t1, ushort(4));
+          x = x + simd_shuffle_xor(x, ushort(8));
+          x = x + simd_shuffle_xor(x, ushort(16));
+          return x;
+        }
+
         // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
         inline void qwen4_all_sum4(thread float* v, uint lane) {
           const bool b0 = (lane & 1u) != 0u;

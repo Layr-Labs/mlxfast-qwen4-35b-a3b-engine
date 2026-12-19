@@ -507,12 +507,8 @@ METAL_FUNC void ahead_loop(
       }
     };
     auto run_half = [&](uint4 w4, int k_base) {
-      if constexpr (PANEL) {
-        run_sub(w4, k_base, 0);
-        run_sub(w4, k_base, 1);
-      } else {
-        STEEL_PRAGMA_NO_UNROLL for (short sub = 0; sub < 2; sub++) run_sub(w4, k_base, sub);
-      }
+      run_sub(w4, k_base, 0);
+      run_sub(w4, k_base, 1);
     };
     run_half(cur0, kb * kBK);
     if constexpr (kSplitFetch) {
