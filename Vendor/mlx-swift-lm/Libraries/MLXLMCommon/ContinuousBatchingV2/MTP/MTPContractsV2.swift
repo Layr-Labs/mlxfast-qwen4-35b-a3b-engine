@@ -1354,6 +1354,11 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
         hit: Bool
     )
 
+    /// Forecast only. A hit suppresses speculative work beyond the current pair.
+    func expectsWideCopyAfterPair(
+        requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
+    ) -> Bool
+
     /// Whether a paired (lockstep) next window may start this round.
     func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool
 
@@ -1376,6 +1381,9 @@ extension CBv2MTPCopyPrefixPredicting {
     ) -> [Int]? {
         ahead == 1 ? predictNextCopyVerifyWindow(requestState: requestState, depth: depth) : nil
     }
+    package func expectsWideCopyAfterPair(
+        requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
+    ) -> Bool { false }
     package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
     package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
     package func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState) {}
@@ -1423,6 +1431,7 @@ package enum CBv2MTPCopyPrefixScope {
 
     package final class Adjacent: @unchecked Sendable {
         package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        package var skipPairLead = false
         /// The two copied windows after the paired one (the pair lead's), when
         /// the lead may be woven into this round (`pairLeadWeave`).
         package var leadWindows: (first: [Int], second: [Int])?
