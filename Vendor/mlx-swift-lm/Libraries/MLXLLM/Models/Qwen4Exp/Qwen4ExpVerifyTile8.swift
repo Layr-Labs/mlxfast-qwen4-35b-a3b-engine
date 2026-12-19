@@ -1633,41 +1633,6 @@ inline void q8_sb20i_r8(const device T* x,const device T* x2,const device uint* 
                     if let l = ls[w] { win.sbLaunches[k] = (w, l); if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[rows] = win }
                 }
             }
-            if var w4 = curPlan.windows[4], let joined = (k == 2048 ? w4.pairedInput : w4.pairedOutput) {
-                let pSums = k == 2048 ? w4.inputSums : w4.outputSums
-                let xs = [Float(0.5), 4, 0.01].enumerated().map { (MLXRandom.normal([1, 8, k], key: MLXRandom.key(UInt64(0x5B08_0000 + k + $0.0))) * $0.1).asType(.bfloat16) }
-                let xA = xs.map { contiguous($0[0..., 0 ..< 4, 0...]) }, xB = xs.map { contiguous($0[0..., 4 ..< 8, 0...]) }
-                let preS: [MLXArray]? = (k == 4096) ? pSums.map { s in xs.compactMap { s.sums([$0]).first } } : nil
-                if (try? checkedEval(xs + xA + xB + (preS ?? []))) != nil {
-                    var ls = [Int: (MLXFast.MLXFastKernel.Launch, MLXFast.MLXFastKernel.Launch?)]()
-                    for m in [1, 2] where (m == 1 ? iOK : sOK) {
-                        let tpl: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("SBM", m)]
-                        let lj = Self.sbR8Kernel.prepare(template: tpl, grid: (32, 2, n / 4), threadGroup: (32, 2, 1), outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
-                        let lsp = Self.sbR8SplitKernel.prepare(template: tpl, grid: (32, 2, n / 4), threadGroup: (32, 2, 1), outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
-                        var okJ = true, okS = true
-                        for ti in 0 ..< 3 where okJ { for q in race where okJ {
-                            guard let (w, sc, bi) = Self.packed(q, k: k, n: n), let b = Self.q8SB(forWeight: w, scales: sc, biases: bi, mode: m),
-                                let ref = joined([xs[ti], w, sc, bi]).first, eq(lj([xs[ti], w, b.0, b.1]).first, ref) else { okJ = false; break }
-                            if okS && !eq(lsp([xA[ti], xB[ti], w, b.0, b.1]).first, ref) { okS = false }
-                        } }
-                        if okJ { ls[m] = (lj, okS ? lsp : nil) }
-                    }
-                    if !ls.isEmpty {
-                        let w = Self.pickWinner("\(tag) r8", count: race.count, interOK: ls[1] != nil, sb20OK: ls[2] != nil) { m, i in
-                            guard let (wt, sc, bi) = Self.packed(race[i], k: k, n: n) else { return nil }; let ti = i % 3
-                            if m == 0 {
-                                if k == 4096, let s = pSums, let preS, preS.count == 3 { return s(xs[ti], precomputedSums: preS[ti], wt, sc, bi) }
-                                return pSums.map { $0(xs[ti], wt, sc, bi) } ?? joined([xs[ti], wt, sc, bi])
-                            }
-                            return ls[m].flatMap { l in Self.q8SB(forWeight: wt, scales: sc, biases: bi, mode: m).map { l.0([xs[ti], wt, $0.0, $0.1]) } }
-                        }
-                        if let l = ls[w] {
-                            if k == 2048 { w4.pairedInputSB = (w, l.0, l.1) } else { w4.pairedOutputSB = (w, l.0, l.1) }
-                            if w == 1 { keepI = true } else { keepS = true }; curPlan.windows[4] = w4
-                        }
-                    }
-                }
-            }
             Self.dropFmt(race.map(\.weight), !keepI, !keepS)
             if keepI || keepS { var ki = keepI, ks = keepS; packAll(allB.compactMap { Self.packed($0, k: k, n: n) }, &ki, &ks) }
         }

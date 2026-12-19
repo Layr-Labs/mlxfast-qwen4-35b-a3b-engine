@@ -2570,6 +2570,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
         guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // At the earlier handoff, require a full raw match, not a realignment's carried length.
+        if state.copiedTokensHeld < 48 {
+            guard copy.count == state.committedHostEnd,
+                let source = copy.continuousSource(depth: depth),
+                source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
+            else { return nil }
+        }
         return proposal.drafts
     }
 
@@ -4141,15 +4148,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             let copy = state.contextCopy,
             state.copyPrefixMissCooldown == 0 || copy.resumesCopy
         else { return nil }
-        // Keep the adjacent window. If both windows hold, their paired
-        // lead would prepare the first layers of a pair the wide verifier
-        // cannot adopt. Only suppress that lookahead on a capable target.
-        // The planner still checks the actual proposal and all constraints.
-        if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
-            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
-        {
-            return nil
-        }
         return copy.predictNextLongCopyWindow(
             currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
     }
@@ -4626,10 +4624,10 @@ enum Qwen4ExpMTPCompress {
     }
 
     static let hcDownBitsOverride: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if ["8", "off", "0", "false", "no"].contains(raw) { return 8 }
-        return 6
+        if let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_HC_DOWN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            raw == "6" { return 6 }
+        return 8
     }()
 
     static func apply(to mtp: Qwen4ExpMTPModule, profile: Profile = selectedProfile) {

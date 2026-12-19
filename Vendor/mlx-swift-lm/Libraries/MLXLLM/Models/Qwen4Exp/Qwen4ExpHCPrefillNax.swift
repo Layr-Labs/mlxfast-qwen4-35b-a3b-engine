@@ -422,7 +422,7 @@ struct HcnStage8BCF {
   }
   template <typename T>
   void store(threadgroup T* dst, int off0, int off1) const thread {
-    _Pragma("clang loop unroll(disable)")
+    _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 4; i++) {
       vec<T, 8> v;
       _Pragma("clang loop unroll(full)")

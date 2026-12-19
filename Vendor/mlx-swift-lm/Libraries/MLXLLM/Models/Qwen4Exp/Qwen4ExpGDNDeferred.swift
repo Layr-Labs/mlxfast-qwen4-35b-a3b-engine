@@ -77,6 +77,14 @@ enum Qwen4ExpGDNDeferred {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// A strict prefix's fold is built only if the next window reads it (its step
+    /// normally replays the prefix in registers). Kill: `DARKBLOOM_QWEN4_GDN_LAZY_FOLD=0`.
+    static let lazyFold: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_LAZY_FOLD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     /// Maximum cumulative previous accepted steps replayed in registers inside
     /// `stepWithPrevReplay` before materializing a standalone `fold` flush.
     static let maxFusedReplayKeep = 6
@@ -1171,8 +1179,9 @@ extension Qwen35GatedDeltaNet {
         let convState =
             state?.conv
             ?? MLXArray.zeros([1, convKernelSize - 1, convDim], dtype: inputs.dtype)
-        let ssmState =
-            state?.ssm ?? MLXArray.zeros([1, numVHeads, headVDim, headKDim], dtype: .float32)
+        // Read (and so build) a deferred input state only where it is used.
+        let ssmZeros = [1, numVHeads, headVDim, headKDim]
+        let ssmOf: () -> MLXArray = { state?.ssm ?? MLXArray.zeros(ssmZeros, dtype: .float32) }
         let qScale = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k
         let vec = Qwen4ExpGDNVecState.scope
         let options = vec
@@ -1200,7 +1209,7 @@ extension Qwen35GatedDeltaNet {
         let pending = fused == nil ? nil : candidate
         if fused == nil, vec,
             let wide = Qwen4ExpGDNDeferred.wideStep(
-                self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmState)
+                self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf())
         {
             fused = wide.step
         }
@@ -1209,7 +1218,7 @@ extension Qwen35GatedDeltaNet {
             func ordinary(_ packed: Bool) -> Qwen4ExpGDNDeferred.Step? {
                 Qwen4ExpGDNDeferred.step(
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
-                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
                     keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
             }
@@ -1230,18 +1239,20 @@ extension Qwen35GatedDeltaNet {
         }
         let strictRoots: [MLXArray] =
             if let pending {
-                kept + [pending.base, pending.tape, pending.tapeGB, ssmState]
+                kept + [pending.base, pending.tape, pending.tapeGB]
+                    + (state?.ssmUnbuilt == true ? [] : [ssmOf()])
             } else if let pairBase {
                 kept + [pairBase.base]
             } else {
-                kept + [ssmState]
+                kept + [ssmOf()]
             }
         // A prepended prefix is already charged in the materialized tape.
         let prefixBytes = pending.map {
             !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
                 ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
         } ?? 0
-        let strictBytes = strictRoots.reduce(prefixBytes) { $0 + $1.nbytes }
+        let unbuiltBytes = pending != nil && state?.ssmUnbuilt == true ? pending!.base.nbytes : 0
+        let strictBytes = strictRoots.reduce(prefixBytes + unbuiltBytes) { $0 + $1.nbytes }
         let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
         let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
         do {
@@ -1256,12 +1267,14 @@ extension Qwen35GatedDeltaNet {
                 deferFinalSSM: deferSSM,
                 replay: { keep in
                     var nextReplay: CBv2RecurrentLayerState.PendingReplay?
-                    let nextSSM: MLXArray
+                    let nextSSM: () -> MLXArray
                     if let pairBase {
                         let totalKeep = 4 + keep
-                        nextSSM = Qwen4ExpGDNDeferred.fold(
-                            base: pairBase.base, tape: pairBase.tape8, tapeGB: pairBase.tapeGB8,
-                            keep: totalKeep, valueHeads: valueHeads)
+                        nextSSM = {
+                            Qwen4ExpGDNDeferred.fold(
+                                base: pairBase.base, tape: pairBase.tape8, tapeGB: pairBase.tapeGB8,
+                                keep: totalKeep, valueHeads: valueHeads)
+                        }
                         if useFusedReplay, totalKeep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
                             nextReplay = .init(
                                 base: pairBase.base, tape: pairBase.tape8,
@@ -1275,23 +1288,32 @@ extension Qwen35GatedDeltaNet {
                         let combinedGB = carried ? tapeGB : contiguous(
                             concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
                         let totalKeep = pending.keep + keep
-                        nextSSM = Qwen4ExpGDNDeferred.fold(
-                            base: pending.base, tape: combinedTape, tapeGB: combinedGB,
-                            keep: totalKeep, valueHeads: valueHeads)
+                        nextSSM = {
+                            Qwen4ExpGDNDeferred.fold(
+                                base: pending.base, tape: combinedTape, tapeGB: combinedGB,
+                                keep: totalKeep, valueHeads: valueHeads)
+                        }
                         nextReplay = .init(
                             base: pending.base, tape: combinedTape, tapeGB: combinedGB, keep: totalKeep)
                     } else {
-                        nextSSM = Qwen4ExpGDNDeferred.fold(
-                            base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep,
-                            valueHeads: valueHeads)
+                        let base = ssmOf()
+                        nextSSM = {
+                            Qwen4ExpGDNDeferred.fold(
+                                base: base, tape: tape, tapeGB: tapeGB, keep: keep,
+                                valueHeads: valueHeads)
+                        }
                         if useFusedReplay, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
                             nextReplay = .init(
-                                base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep)
+                                base: base, tape: tape, tapeGB: tapeGB, keep: keep)
                         }
                     }
-                    return CBv2RecurrentLayerState(
-                        conv: convStack[(keep - 1) ..< keep],
-                        ssm: nextSSM, pendingReplay: nextReplay)
+                    let conv = convStack[(keep - 1) ..< keep]
+                    // The next step replays `nextReplay` in registers: build the fold only if read.
+                    if Qwen4ExpGDNDeferred.lazyFold, let nextReplay {
+                        return CBv2RecurrentLayerState(
+                            conv: conv, deferredSSM: nextSSM, pendingReplay: nextReplay)
+                    }
+                    return CBv2RecurrentLayerState(conv: conv, ssm: nextSSM(), pendingReplay: nextReplay)
                 })
         } catch {
             preconditionFailure(

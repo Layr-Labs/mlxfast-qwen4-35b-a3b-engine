@@ -882,7 +882,7 @@ inline T tail_down_lane_sb4(const device T* x, const device uint* w, const devic
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   float acc[R] = {};
   if (COMPACT != 0) {
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(full)
     for (uint r = 0; r < R; ++r) acc[r] = tail_sb4_dot<T>(words[r], sb[r], xv, sum);
   } else {
     _Pragma("clang loop unroll(full)")
@@ -961,7 +961,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
   if (COMPACT == 0) sum = \(loadFn)<T, 16, 4>(x + lane * 16u, xv);
   float acc[R] = {};
   if (COMPACT != 0) {
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll(full)
     for (uint r = 0; r < R; ++r) {
       const float2 sb = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
 #if QWEN4_MAGIC_DECODE

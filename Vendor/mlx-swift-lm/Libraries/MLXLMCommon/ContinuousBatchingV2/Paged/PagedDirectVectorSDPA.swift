@@ -1159,7 +1159,7 @@ enum PagedDirectVectorSDPA {
         }
         const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (int qi = 0; qi < NQ; ++qi) {
           const float ms = max_scores[qi][simd_lid];
           const float fac = metal::fast::exp(ms - simd_max(ms));
@@ -1364,7 +1364,7 @@ enum PagedDirectVectorSDPA {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
         const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (int qi = 0; qi < NQ; ++qi) {
           const float fac = fac_all[qi];
           const float total_sum = sum_all[qi];
