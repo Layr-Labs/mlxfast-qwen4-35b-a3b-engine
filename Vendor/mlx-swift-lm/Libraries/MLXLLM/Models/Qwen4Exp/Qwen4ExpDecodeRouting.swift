@@ -490,6 +490,162 @@ enum Qwen4ExpRouterGEMV {
         source: makeMultiTokenSource(unrollCount: 2, grouped: true),
         ensureRowContiguous: true)
 
+    /// Wide router with `KN` output rows per SIMD group: each input row is
+    /// loaded once per K step and reused across the group's output rows. The
+    /// per-row dot product keeps the incumbent's operation order and bits.
+    private static func makeWideRouterSource(unrollCount: Int) -> String {
+        let pragma = multiTokenUnroll ? "_Pragma(\"clang loop unroll_count(\(unrollCount))\")" : ""
+        return """
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup;
+            const uint n0 = g * uint(KN);
+            if (n0 >= uint(N)) {
+              return;
+            }
+            const size_t zrow = size_t(threadgroup_position_in_grid.z) * size_t(R);
+            float result[R][KN];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+              _Pragma("clang loop unroll(full)")
+              for (int k = 0; k < KN; ++k) {
+                result[r][k] = 0.0f;
+              }
+            }
+            int bn = int(lane) * TN;
+            \(pragma)
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              metal::vec<T, 4> wv[KN];
+              _Pragma("clang loop unroll(full)")
+              for (int k = 0; k < KN; ++k) {
+                const uint n = n0 + uint(k);
+                if (n < uint(N)) {
+                  wv[k] = *(const device metal::vec<T, 4>*)(w + size_t(n) * K + bn);
+                }
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < R; ++r) {
+                const metal::vec<T, 4> xv =
+                  *(const device metal::vec<T, 4>*)(x + (zrow + size_t(r)) * K + bn);
+                _Pragma("clang loop unroll(full)")
+                for (int k = 0; k < KN; ++k) {
+                  const uint n = n0 + uint(k);
+                  if (n < uint(N)) {
+                    result[r][k] += wv[k][0] * float(xv[0]);
+                    result[r][k] += wv[k][1] * float(xv[1]);
+                    result[r][k] += wv[k][2] * float(xv[2]);
+                    result[r][k] += wv[k][3] * float(xv[3]);
+                  }
+                }
+              }
+              bn += BLOCK_N;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+              const size_t row = zrow + size_t(r);
+              _Pragma("clang loop unroll(full)")
+              for (int k = 0; k < KN; ++k) {
+                const uint n = n0 + uint(k);
+                if (n < uint(N)) {
+                  float acc = result[r][k];
+                  for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                    acc += simd_shuffle_down(acc, sn);
+                  }
+                  if (lane == 0) {
+                    y[row * N + n] = static_cast<T>(acc);
+                  }
+                }
+              }
+            }
+            """
+    }
+
+    private static let wideRouterKN2 = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_wide_kn2",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: makeWideRouterSource(unrollCount: 2),
+        ensureRowContiguous: true)
+
+    private static let wideRouterKN4 = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_mt_wide_kn4",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: makeWideRouterSource(unrollCount: 2),
+        ensureRowContiguous: true)
+
+    nonisolated(unsafe) private static var wideRouterChoices:
+        [Int: MLXFast.MLXFastKernel.Launch] = [:]
+
+    /// Load-raced wide router launch per row count. Each candidate is
+    /// bit-checked against the incumbent before the race; a mismatch or loss
+    /// keeps the incumbent. `wideMatches` still checks every served width
+    /// against the four pairs at load.
+    private static func wideRouterLaunch(_ linear: Linear, rows: Int)
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        if let cached = multiTokenLock.withLock({ wideRouterChoices[rows] }) { return cached }
+        func prepared(_ kernel: MLXFast.MLXFastKernel, r: Int, kn: Int)
+            -> MLXFast.MLXFastKernel.Launch
+        {
+            if kn == 1 {
+                return kernel.prepare(
+                    template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", r)],
+                    grid: (32, 256, rows / r), threadGroup: (32, 2, 1),
+                    outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+            }
+            return kernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", r), ("KN", kn),
+                ],
+                grid: (32, 256 / kn, rows / r), threadGroup: (32, 2, 1),
+                outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+        }
+        var best = prepared(wideRouter, r: 8, kn: 1)
+        var bestName = "r8_kn1"
+        let weight = linear.weight
+        let xs = (0 ..< 3).map { i in
+            (MLXRandom.normal(
+                [1, rows, 2048], key: MLXRandom.key(UInt64(0x5752_1000 + rows * 17 + i))) * 0.5)
+                .asType(.bfloat16)
+        }
+        var candidates: [(String, MLXFast.MLXFastKernel.Launch)] = []
+        if rows % 8 == 0 {
+            candidates.append(("r8_kn2", prepared(wideRouterKN2, r: 8, kn: 2)))
+            candidates.append(("r8_kn4", prepared(wideRouterKN4, r: 8, kn: 4)))
+        }
+        if rows % 13 == 0, rows >= 52 {
+            candidates.append(("r13_kn2", prepared(wideRouterKN2, r: 13, kn: 2)))
+        }
+        for (name, cand) in candidates {
+            let exact = (try? withError { fault -> Bool in
+                for x in xs {
+                    guard let a = best([x, weight]).first, let b = cand([x, weight]).first,
+                        a.shape == b.shape
+                    else { return false }
+                    let eq = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                    try checkedEval(eq); try fault.check()
+                    if !eq.item(Bool.self) { return false }
+                }
+                return true
+            }) ?? false
+            guard exact else { continue }
+            let wins = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide router rows=\(rows) \(name) vs \(bestName)", outputs: 1,
+                    timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                ) { alt, i in
+                    let launch = alt ? cand : best
+                    return launch([xs[i % xs.count], weight]).first.map { [$0] } ?? []
+                }
+            }) ?? false
+            if wins { best = cand; bestName = name }
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-wide-router] rows=\(rows) winner=\(bestName)\n".utf8))
+        multiTokenLock.withLock { wideRouterChoices[rows] = best }
+        return best
+    }
+
     /// Load-time wideMatches checks all 8192 scores against the four pairs.
     static func applyWide(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
@@ -499,10 +655,7 @@ enum Qwen4ExpRouterGEMV {
             x.shape == [1, x.dim(1), 2048], x.dtype == .bfloat16
         else { return nil }
         let rows = x.dim(1)
-        let launch = wideRouter.prepare(
-            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-            grid: (32, 256, rows / 8), threadGroup: (32, 2, 1),
-            outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
+        let launch = wideRouterLaunch(linear, rows: rows)
         return launch([x, linear.weight]).first
     }
 
