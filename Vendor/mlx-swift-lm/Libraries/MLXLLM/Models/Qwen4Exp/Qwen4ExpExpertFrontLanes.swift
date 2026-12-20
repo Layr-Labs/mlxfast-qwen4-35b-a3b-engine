@@ -2127,7 +2127,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             const int q = (k >> 6) + int(lane >> 4);
             const float sc = float(s_l[q]), bs = float(b_l[q]);
             const half4 w4 = half4(as_type<uchar4>(word));
-            #pragma clang loop unroll(disable)
+            #pragma clang loop unroll(full)
             for (int t = 0; t < 8; ++t) {
               const device T* xp = (t < 4 ? x : x2) + size_t(t & 3) * 2048u + size_t(k) + size_t(lane) * 4u;
               const float4 vx = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)xp)));
