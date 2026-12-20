@@ -72,10 +72,37 @@ package enum CBv2CopiedWide {
         guard let value = Int(raw), value == 8 else { return 0 }
         return value
     }()
-    package static let maximumWidth = 32
-    package static let depth: Int = windows == 0 ? 0 : min(4 * windows, maximumWidth) - 1
-    // Only 32: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
-    package static let widths: [Int] = depth >= 31 ? [32] : []
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_MAX` (default 96: the 96/64/32 ladder; 32 the single
+    /// 32-row width, 64 the 64/32 ladder): the widest copied-verify round.
+    /// Wider rounds form a ladder down to 32 (`widths`, widest first). Read once.
+    package static let maximumWidth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_MAX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
+        return value
+    }()
+    package static let depth: Int = windows == 0 ? 0 : max(4 * windows, maximumWidth) - 1
+    // 32 and up only: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
+    package static let widths: [Int] =
+        depth < 31 ? [] : (maximumWidth == 96 ? [96, 64, 32] : (maximumWidth == 64 ? [64, 32] : [32]))
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN` (default 128; 0 off): a round wider than
+    /// 32 never runs past the end of the current block of this many tokens
+    /// (counting the first, seeded token), so it does not straddle a block
+    /// end the client may stop at. Width only; tokens are unchanged. Read once.
+    package static let alignBlock: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_ALIGN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), value >= 0 else { return 128 }
+        return value
+    }()
+    /// Whether a round of `width` rows fits after `generated` committed tokens
+    /// with `remaining` tokens left to the request's limit.
+    package static func fits(width: Int, generated: Int, remaining: Int) -> Bool {
+        guard width <= remaining else { return false }
+        guard width > 32, alignBlock > 0 else { return true }
+        let end = alignBlock * ((max(generated, 1) - 1) / alignBlock + 1) + 1
+        return generated + width <= end
+    }
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
     }

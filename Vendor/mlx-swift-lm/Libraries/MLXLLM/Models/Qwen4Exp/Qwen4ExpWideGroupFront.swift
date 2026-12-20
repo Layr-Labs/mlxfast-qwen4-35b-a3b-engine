@@ -32,9 +32,9 @@ enum Qwen4ExpWideGroupFront {
         let router: Launch
         let route: Launch
         let shared: Launch
+        let prep: Launch
         let proj: Launch
         let rows: Int
-        let r: Int
     }
 
     private static let lock = NSLock()
@@ -63,38 +63,70 @@ enum Qwen4ExpWideGroupFront {
             header: header, ensureRowContiguous: true)
     }()
 
-    static func launches(rows: Int, r: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), r == 2 || r == 4,
-            let routerKernel, let header = Qwen4ExpExpertFront.wideGroupedHeader()
+    private static let prepKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
+        source: """
+            const size_t at = size_t(thread_position_in_grid.y) * 2048u
+                + thread_position_in_grid.x * 16u;
+            float sum = 0.0f;
+            for (uint h = 0; h < 4u; ++h) {
+              const float4 v = float4(as_type<vec<T, 4>>(
+                  ushort4(*(const device packed_ushort4*)(x + at + h * 4u))));
+              sum += v[0] + v[1] + v[2] + v[3];
+              *(device packed_ushort4*)(xs + at + h * 4u) = packed_ushort4(as_type<ushort4>(
+                  vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
+            }
+            sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    static func launches(rows: Int, shared: Launch) -> Launches? {
+        guard enabled, rows % 4 == 0, (16 ... 96).contains(rows),
+            let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
-        let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_route", inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: Qwen4ExpWideGroupTail.routeSource,
-            header: "using namespace metal;\n", ensureRowContiguous: true)
+        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+        let tall = rows > 32
+        let projText: String
+        if tall {
+            guard let text = Qwen4ExpWideGroupTail.tallSource(
+                projSource, count: "tiles", z: "z") else { return nil }
+            projText = text
+        } else {
+            projText = projSource
+        }
+        let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_proj_r\(r)",
-            inputNames: ["x", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
-            outputNames: ["yr"], source: projSource, header: header, ensureRowContiguous: true)
-        let tiles = 512 / r
+            name: "qwen4_wide_group_front_packets" + (tall ? "_tall" : ""),
+            inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
+            outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
         return Launches(
             router: routerKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (32, rows, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
-            route: route.prepare(
-                template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+            route: route,
             shared: shared,
+            prep: prepKernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (128, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r)],
-                grid: (32, 1, tiles * 256), threadGroup: (32, 1, 1),
+                template: [("T", DType.bfloat16)] + (tall ? [("JG", 2 * rows)] : []),
+                grid: (32, 1, 256 * (tall ? 2 * rows : 256)), threadGroup: (32, 1, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
-            rows: rows, r: r)
+            rows: rows)
     }
 
     /// The stock front's inputs: `x, w_g, s_g, b_g, w_u, s_u, b_u, w_l, s_l,
     /// b_l, w_r, s_r, b_r, logits`. Returns `[y, yl, yr, ids, scores]`.
     static func run(_ l: Launches, _ a: [MLXArray]) -> [MLXArray]? {
+        runWithPackets(l, a)?.outputs
+    }
+
+    /// `run` plus its expert packets, which the grouped tail of the same width
+    /// accepts: both cut them from the same ids with the same source.
+    static func runWithPackets(
+        _ l: Launches, _ a: [MLXArray]
+    ) -> (outputs: [MLXArray], packets: [MLXArray])? {
         guard a.count == 14 else { return nil }
         let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
@@ -107,16 +139,18 @@ enum Qwen4ExpWideGroupFront {
         guard shared.count == 5 else { return nil }
         let packets = l.route([ids])
         guard packets.count == 3 else { return nil }
-        let p = l.proj([x, w_r, s_r, b_r, packets[0], packets[1], packets[2]])
+        let scaled = l.prep([x])
+        guard scaled.count == 2 else { return nil }
+        let p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
         guard p.count == 1 else { return nil }
-        return [shared[0], shared[1], p[0], ids, scores]
+        return ([shared[0], shared[1], p[0], ids, scores], packets)
     }
 
     // MARK: - Load-time selection
 
     /// Bit-check each shape against the stock wide front `stock` on three
     /// layers' real banks (every output, edge routes included), then race the
-    /// first exact shape against it on cold banks. Selects at most one.
+    /// exact shapes on cold banks. Selects the fastest, if it beats the stock.
     static func prepare(
         _ blocks: [Qwen35SparseMoeBlock], rows: Int, stock: ([MLXArray]) -> [MLXArray]
     ) {
@@ -130,30 +164,30 @@ enum Qwen4ExpWideGroupFront {
         guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
-        var notes = [String]()
-        for r in [2, 4] {
-            let label = "r\(r)"
-            guard let l = launches(rows: rows, r: r, shared: shared) else {
-                notes.append("\(label) unavailable"); continue
-            }
-            let exact = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
-            guard exact else { notes.append("\(label) MISMATCH"); continue }
-            let cases = (0 ..< 3).map { i in
-                frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
-            }
-            let wins = (try? withError { _ in
-                try Qwen4ExpKernelChoice.preferAlternative(
-                    "wide grouped vs stock front \(rows) \(label)", outputs: 5,
-                    timeGraphConstruction: false, trials: 10, cutoff: 0.97
-                ) { alt, i in
-                    let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
-                    return y ?? []
-                }
-            }) ?? false
-            notes.append("\(label) bit-exact \(wins ? "selected" : "slower")")
-            if wins { lock.withLock { selected[rows] = l }; break }
+        guard let l = launches(rows: rows, shared: shared) else {
+            report(rows, "off: launches unavailable"); return
         }
-        report(rows, notes.joined(separator: ", "))
+        do {
+            guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
+                report(rows, "MISMATCH"); return
+            }
+        } catch {
+            report(rows, "error: \(String(describing: error).prefix(300))"); return
+        }
+        let cases = (0 ..< 3).map { i in
+            frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
+        }
+        let wins = (try? withError { _ in
+            try Qwen4ExpKernelChoice.preferAlternative(
+                "wide grouped vs stock front \(rows)", outputs: 5,
+                timeGraphConstruction: false, trials: 10, cutoff: 0.97
+            ) { alt, i in
+                let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
+                return y ?? []
+            }
+        }) ?? false
+        if wins { lock.withLock { selected[rows] = l } }
+        report(rows, "bit-exact \(wins ? "selected" : "slower")")
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -205,7 +239,9 @@ enum Qwen4ExpWideGroupFront {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
+            // Distinct experts in each block of 32 rows.
+            for _ in 0 ..< (rows + 31) / 32 { out += sample(Array(0 ..< 256), 256) }
+            out = Array(out[0 ..< 8 * rows])
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
@@ -243,7 +279,7 @@ enum Qwen4ExpWideGroupFront {
         let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
         for (i, b) in banks.enumerated() {
             for (j, route) in routes.enumerated() {
-                for (m, scale) in [Float(1), 4, 0.05].enumerated() {
+                for (m, scale) in [Float(1), 4, 0.05, 1e-36].enumerated() {
                     let a = frontInputs(
                         b, rows: rows, route: route,
                         seed: 0x4746_4300 + 64 * i + 8 * j + m, scale: scale)
@@ -260,83 +296,96 @@ enum Qwen4ExpWideGroupFront {
     // MARK: - Kernel
 
     // Each threadgroup (one SIMD group) owns one packet of at most four slots
-    // of one expert and R output rows. It loads and decodes each gate/up weight
-    // word once and applies it to every slot of the packet, in the stock
-    // `pair_rows` lane mapping, k-block order and `pair_qdot4` terms.
+    // of one expert, two gate rows and the matching two up rows. Packets of one,
+    // two and up to four slots run their own code: a short packet pays for its
+    // own slots only, and no slot is tested inside the loops. The weight words
+    // are read once per packet and decoded four columns at a time, so a SIMD
+    // group keeps four activations per slot live instead of sixteen; wider
+    // passes spill on the M5 and lose to the stock front. `xs` holds the
+    // activations divided by the nibble scales 1, 16, 256 and 4096 (exact in
+    // bfloat16: only the exponent changes) and `sums` the 16-column sums of the
+    // stock loader. Products and sums are `pair_qdot4`'s, in its order.
+    static let packetHeader = """
+        template <typename T, int C>
+        __attribute__((always_inline)) inline void gf_packet(
+            const device T* xs, const device float* sums, const device uint32_t* w_r,
+            const device T* s_r, const device T* b_r, const thread uint* sl, uint cnt,
+            uint base, uint out_row, uint lane, device T* yr) {
+          constexpr uint N = 512u, K = 2048u;
+          float acc[4 * C] = {};
+          #pragma clang loop unroll(disable)
+          for (uint k = 0u; k < K; k += 512u) {
+            float q[4 * C] = {}, sum[C];
+            uint2 pw[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint a = 0; a < 4u; ++a) {
+              const uint row = base + (a & 1u) + (a >> 1) * N;
+              pw[a] = uint2(*(const device packed_uint2*)(
+                  w_r + size_t(row) * 256u + (k >> 3) + lane * 2u));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(C); ++j)
+              sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 4u; ++h) {
+              float4 xv[C];
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < uint(C); ++j)
+                xv[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(
+                    xs + size_t(sl[j] >> 3u) * K + k + lane * 16u + h * 4u))));
+              _Pragma("clang loop unroll(full)")
+              for (uint a = 0; a < 4u; ++a) {
+                const uint ws = (h & 1u) ? pw[a][h >> 1] >> 16 : pw[a][h >> 1] & 0xffffu;
+                const float4 wd = float4(
+                    float(half(ushort(ws & 0xfu))), float(half(ushort(ws & 0xf0u))),
+                    float(half(ushort(ws & 0xf00u))), float(half(ushort(ws & 0xf000u))));
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < uint(C); ++j)
+                  q[4u * j + a] += (xv[j].x * wd.x + xv[j].y * wd.y
+                                    + xv[j].z * wd.z + xv[j].w * wd.w);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint a = 0; a < 4u; ++a) {
+              const uint row = base + (a & 1u) + (a >> 1) * N;
+              const uint g = row * 32u + (lane >> 2) + (k >> 6);
+              const float sc = float(s_r[g]), bi = float(b_r[g]);
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < uint(C); ++j)
+                acc[4u * j + a] += sc * q[4u * j + a] + sum[j] * bi;
+            }
+          }
+          // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
+          const float s = qwen4_lane_sum<4 * C>(acc, lane);
+          const T a = T(s);
+          const T b = T(simd_shuffle_down(s, ushort(2)));
+          const uint j = lane >> 2, o = lane & 3u;
+          if (j < cnt && o < 2u) {
+            const T sv = Qwen4SharedSigmoid()(a);
+            const T v = a * sv;
+            yr[size_t(sl[j]) * N + out_row + o] = v * b;
+          }
+        }
+
+        """
+
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
         const uint z = threadgroup_position_in_grid.z;
-        const uint tiles = uint(N) / uint(R);
+        const uint tiles = 256u;
         const uint job = z / tiles, tile = z % tiles;
         if (job >= job_count[0]) return;
         const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
-        const uint expert = info >> 8;
-        const uint out_row = tile * uint(R);
-        const uint base = expert * (2u * uint(N));
-        const device uint32_t* we = w_r + size_t(base) * 256u;
-        const device T* se = s_r + size_t(base) * 32u;
-        const device T* be = b_r + size_t(base) * 32u;
+        const uint out_row = tile * 2u, base = (info >> 8) * 1024u + out_row;
         uint sl[4];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
-        float gate[4][R], up[4][R];
-        _Pragma("clang loop unroll(full)")
-        for (uint j = 0; j < 4u; ++j) {
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < uint(R); ++r) { gate[j][r] = 0.0f; up[j][r] = 0.0f; }
-        }
-        #pragma clang loop unroll(disable)
-        for (uint k = 0u; k < uint(K); k += 512u) {
-          float xv[4][16], sum[4];
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              const uint tok = sl[j] >> 3u;
-              const device T* xp = x + size_t(tok) * uint(K) + size_t(lane) * 16u + k;
-              sum[j] = pair_load_vector4<T>(xp, xv[j]);
-            }
-          }
-          uint2 gw[R], uw[R];
-          float gs[R], gb[R], us[R], ub[R];
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < uint(R); ++r) {
-            const uint row = out_row + r;
-            const uint q = row * 32u + lane / 4u + k / 64u;
-            const uint qu = (uint(N) + row) * 32u + lane / 4u + k / 64u;
-            const device uint8_t* gb8 = (const device uint8_t*)we
-                + size_t(row) * 1024u + size_t(lane) * 8u + k / 2u;
-            const device uint8_t* ub8 = (const device uint8_t*)we
-                + size_t(uint(N) + row) * 1024u + size_t(lane) * 8u + k / 2u;
-            gw[r] = uint2(*((const device packed_uint2*)gb8));
-            uw[r] = uint2(*((const device packed_uint2*)ub8));
-            gs[r] = float(se[q]); gb[r] = float(be[q]);
-            us[r] = float(se[qu]); ub[r] = float(be[qu]);
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              _Pragma("clang loop unroll(full)")
-              for (uint r = 0; r < uint(R); ++r) {
-                gate[j][r] += pair_qdot4(gw[r], xv[j], gs[r], gb[r], sum[j]);
-                up[j][r] += pair_qdot4(uw[r], xv[j], us[r], ub[r], sum[j]);
-              }
-            }
-          }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (uint j = 0; j < 4u; ++j) {
-          if (j < cnt) {
-            _Pragma("clang loop unroll(full)")
-            for (uint r = 0; r < uint(R); ++r) {
-              const T a = T(simd_sum(gate[j][r]));
-              const T b = T(simd_sum(up[j][r]));
-              if (lane == r) {
-                const T sv = Qwen4SharedSigmoid()(a);
-                const T v = a * sv;
-                yr[size_t(sl[j]) * uint(N) + out_row + r] = v * b;
-              }
-            }
-          }
+        if (cnt > 2u) {
+          gf_packet<T, 4>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
+        } else if (cnt == 2u) {
+          gf_packet<T, 2>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
+        } else {
+          gf_packet<T, 1>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
         }
         """
 }

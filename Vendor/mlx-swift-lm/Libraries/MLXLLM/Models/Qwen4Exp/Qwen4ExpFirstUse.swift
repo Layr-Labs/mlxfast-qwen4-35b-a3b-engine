@@ -50,6 +50,11 @@ enum Qwen4ExpFirstUse {
         run("copies") { copies() }
         run("few-row products") { fewRowProducts() }
         run("vector attention") { vectorAttention() }
+        if decodeTail {
+            run("seed mixer tail") { seedMixerTail() }
+            run("draft projections") { draftProjections() }
+            run("block products") { blockProducts() }
+        }
         Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let end = failed.isEmpty ? "" : ", failed: \(failed.joined(separator: ", "))"
@@ -274,6 +279,50 @@ enum Qwen4ExpFirstUse {
             out.append(
                 MLXFast.scaledDotProductAttention(
                     queries: queries, keys: keys, values: values, scale: scale, mask: mask))
+        }
+        return out
+    }
+
+    /// `DARKBLOOM_QWEN4_FIRST_USE_DECODE=0` skips the three groups below.
+    private static let decodeTail = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE_DECODE")
+
+    /// The mixer tail that ends the seed rows, evaluated with the first round.
+    private static func seedMixerTail() -> [MLXArray] {
+        let plan = Qwen4ExpHCFused.PrefillPlan(hidden: 2048, hcCount: 4)
+        let y = Qwen4ExpHCFused.tail(
+            plan, up: rows(9, 8192, 60), normed: rows(9, 8192, 61), injectRaw: rows(9, 4, 62))
+        return [y.0, y.1]
+    }
+
+    /// The draft layer's 6-bit products: one row of q/k/v in one launch, and eight rows.
+    private static func draftProjections() -> [MLXArray] {
+        func bank(_ outputs: Int) -> (MLXArray, MLXArray, MLXArray, Int, Int) {
+            (MLXArray.zeros([outputs, 2048 * 6 / 32], dtype: .uint32),
+             MLXArray.zeros([outputs, 32], dtype: .bfloat16),
+             MLXArray.zeros([outputs, 32], dtype: .bfloat16), 6, 64)
+        }
+        let one = bank(512)
+        var out = Qwen4ExpAffineQMV.tryMulti(
+            x: rows(1, 2048, 63), projections: [bank(8192), one, one]) ?? []
+        out.append(
+            quantizedMM(
+                rows(8, 2048, 64), one.0, scales: one.1, biases: one.2,
+                transpose: true, groupSize: 64, bits: 6))
+        return out
+    }
+
+    /// MLX's batched bf16 products with a transposed right side, at row and
+    /// column counts that are and are not whole blocks (64 and 128).
+    private static func blockProducts() -> [MLXArray] {
+        var out = [MLXArray]()
+        for m in [32, 64] {
+            for n in [128, 160] {
+                let q = MLXRandom.normal([1, 2, 8, m, 256], key: MLXRandom.key(UInt64(0x4655_0070 + m + n)))
+                    .asType(.bfloat16)
+                let k = MLXRandom.normal([1, 2, 1, n, 256], key: MLXRandom.key(UInt64(0x4655_0170 + m + n)))
+                    .asType(.bfloat16)
+                out.append(matmul(q, k.swappedAxes(-1, -2)))
+            }
         }
         return out
     }

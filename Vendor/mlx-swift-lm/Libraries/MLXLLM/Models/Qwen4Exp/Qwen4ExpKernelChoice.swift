@@ -193,6 +193,13 @@ enum Qwen4ExpKernelChoice {
         // about 2 % slower.
         "8-bit pair K=2048 N=12352 four rows": false,
         "8-bit pair K=4096 N=2048 four rows": false,
+        // Calibrated on an M5 Max, still bit-checked before selection. The load-time
+        // race times three layers at once and ranks the 96-row grouped front 1.5x
+        // slower, but in decode it saves about 4 ms per 96-row round. At 32 rows the
+        // packets are too short to pay for the extra launches.
+        "wide grouped vs stock front 96": true,
+        "wide grouped vs stock front 64": true,
+        "wide grouped vs stock front 32": false,
         // Prefill-only calibrated pins (M5 Max); bit-checked before selection.
         "GDN prompt XOR T=256 lanes=8 vs incumbent": true,
         "GDN prompt XOR T=512 lanes=8 vs incumbent": true,

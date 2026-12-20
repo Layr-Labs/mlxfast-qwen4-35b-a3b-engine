@@ -978,7 +978,7 @@ enum PagedDirectVectorSDPA {
         source: pair8PipeKernelSource,
         header: fastHeader)
 
-    static let wideWidths: [Int] = [32]
+    static let wideWidths: [Int] = CBv2CopiedWide.widths.sorted()
     static let wideEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1014,6 +1014,13 @@ enum PagedDirectVectorSDPA {
         for (from, to, count) in edits {
             guard source.components(separatedBy: from).count == count + 1 else { return nil }
             source = source.replacingOccurrences(of: from, with: to)
+        }
+        // Above 32 rows a query sees more than BN new keys: walk every BN-strided
+        // new key in order (the stepped windows' own per-simdgroup key order).
+        if width > 32 {
+            let from = "if (i < limit_b) {"
+            guard source.components(separatedBy: from).count == 2 else { return nil }
+            source = source.replacingOccurrences(of: from, with: "for (; i < limit_b; i += BN) {")
         }
         return source
     }
