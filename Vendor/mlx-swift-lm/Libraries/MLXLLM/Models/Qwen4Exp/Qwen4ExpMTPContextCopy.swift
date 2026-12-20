@@ -114,11 +114,10 @@ final class Qwen4ExpMTPContextCopy {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "off", "false", "no"].contains(raw ?? "")
     }()
-    /// The match before the break must be at least this long (the deep-lead
-    /// rule's 28 tokens), and resumes are at least `resumeSpacing` tokens apart:
-    /// a second break closer than that carries nothing.
+    /// Full credit needs a 28-token match and sufficient distance or a fresh anchor.
     static let resumeMinimum = 28
     static let resumeSpacing = 64
+    static let nearbyResumeEnabled = !off("DARKBLOOM_QWEN4_MTP_COPY_NEARBY_RESUME")
 
     /// Generalized resumed match after a break (`DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME`,
     /// on by default; `=0/off/false/no` restores the base single-token-realign-only rule).
@@ -280,6 +279,10 @@ final class Qwen4ExpMTPContextCopy {
         return true
     }
 
+    var resumesNearbyCopy: Bool {
+        resume?.carry == Self.enterMatch && resumesCopy
+    }
+
     /// `length`, the backward match of the newest token at `tail` against the
     /// source token at `end`, plus the carried pre-break match when this is
     /// the confirmed resumed alignment.
@@ -379,7 +382,19 @@ final class Qwen4ExpMTPContextCopy {
         guard before >= Self.resumeMinimum, delta > 0, runStart >= delta,
             canResumeAgain(start: runStart, anchorEnd: prefixEnd)
         else {
-            resume = nil
+            // A one-token shift on the confirmed source can earn one narrow match.
+            // Require fresh committed evidence; never chain these smaller credits.
+            if Self.nearbyResumeEnabled, single, evidence, start == prefixEnd + 2,
+                before >= Self.enterMatch, before < Self.resumeMinimum,
+                let prior = resume, prior.carry >= Self.resumeMinimum,
+                prior.start == lastConfirmedResumeStart, prefixEnd - prior.start + 1 >= Self.enterMatch,
+                prefixEnd - hitEnd == prior.delta, abs(delta - prior.delta) == 1,
+                delta > 0, start >= delta
+            {
+                resume = Resume(start: start, delta: delta, confirm: max(3, drafts), carry: Self.enterMatch)
+            } else {
+                resume = nil
+            }
             return
         }
         var confirm: Int
