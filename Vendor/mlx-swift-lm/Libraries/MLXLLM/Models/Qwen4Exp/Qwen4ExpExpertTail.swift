@@ -389,6 +389,18 @@ struct Qwen4ExpExpertTail {
         {
             winner = sb20Plan
         }
+        if forced == nil, !Qwen4ExpPackedScales.decodeEnabled, Qwen4ExpLaneSums.on("tail"),
+            let won = winner, won.method == .parallelR2,
+            let paired = try? withError({ err -> Plan? in
+                guard let pair = rankPairPlan(won, rows: rows) else { return nil }
+                try err.check()
+                return try raceTailPlan(
+                    pair, tag: "rank-pair", forced: false, problems: problems, probes: probes,
+                    coldBlocks: coldBlocks, rows: rows, incumbent: won)
+            })
+        {
+            winner = paired
+        }
         // Packed scales and biases (a switch, off by default): the schedule that
         // won, over the packed copy, taken on a bit match on every probe. No timing.
         if Qwen4ExpPackedScales.decodeEnabled, let won = winner,
@@ -593,6 +605,17 @@ struct Qwen4ExpExpertTail {
         guard Qwen4ExpLaneSums.on("tail"),
             let candPlan = sb20 ? makeSB20iPlan(incumbent.method, rows: rows) : makeSBPlan(incumbent.method, rows: rows)
         else { return nil }
+        let forced = sb20 ? (Qwen4ExpSB20Interleaved.decodeSB20Mode.force != nil) : (downSBMode.force != nil)
+        return try raceTailPlan(
+            candPlan, tag: sb20 ? "sb20i" : "sb", forced: forced, problems: problems, probes: probes,
+            coldBlocks: coldBlocks, rows: rows, incumbent: incumbent)
+    }
+
+    private static func raceTailPlan(
+        _ candPlan: Plan, tag: String, forced: Bool, problems: [Self],
+        probes: [(bank: Int, args: [MLXArray], reference: MLXArray)],
+        coldBlocks: [Qwen35SparseMoeBlock], rows: Int, incumbent: Plan
+    ) throws -> Plan? {
         var ok = true
         let runs: [Run] = problems.map { $0.runner(candPlan) }
         for p in probes {
@@ -610,16 +633,14 @@ struct Qwen4ExpExpertTail {
                 if !Qwen4ExpPrefillMoE.sameBits(got, ref) { ok = false; break }
             }
         }
-        let baseName = incumbent.method.rawValue + (incumbent.interleavedSB ? "+sb" : "")
-        let tag = sb20 ? "sb20i" : "sb"
+        let baseName = incumbent.method.rawValue + (incumbent.sb20i ? "+sb20i" : incumbent.interleavedSB ? "+sb" : "")
         func log(_ status: String) {
             FileHandle.standardError.write(Data("[qwen4-expert-tail-\(tag)] rows=\(rows) \(baseName): \(status)\n".utf8))
         }
         guard ok else { log("MISMATCH"); return nil }
-        let forced = sb20 ? (Qwen4ExpSB20Interleaved.decodeSB20Mode.force != nil) : (downSBMode.force != nil)
         if forced { log("forced"); return candPlan }
         let (coldProbs, coldArgs) = try coldSamples(
-            coldBlocks, rows: rows, requireSB: incumbent.interleavedSB, requireSB20: sb20)
+            coldBlocks, rows: rows, requireSB: incumbent.interleavedSB, requireSB20: candPlan.sb20i)
         guard !coldProbs.isEmpty else { return nil }
         var baseRuns = [Run](), altRuns = [Run]()
         for p in coldProbs { baseRuns.append(p.runner(incumbent)); altRuns.append(p.runner(candPlan)) }
@@ -1526,23 +1547,58 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
             """
     }()
 
-    private static let parallelLaneSource = """
+    private static func rankPairPlan(_ incumbent: Plan, rows: Int) -> Plan? {
+        let source = rankLaneSource(ranks: 2)
+        let kernel: MLXFast.MLXFastKernel
+        if incumbent.sb20i {
+            guard let body = sb20iTailSource(source) else { return nil }
+            kernel = MLXFast.metalKernel(
+                name: "qwen4_tail_r2_pair_sb20i", inputNames: sb20iNames, outputNames: ["y"],
+                source: body, header: downLaneSB20iHeader, ensureRowContiguous: true)
+        } else if incumbent.interleavedSB {
+            guard let body = sbTailSource(source) else { return nil }
+            kernel = MLXFast.metalKernel(
+                name: "qwen4_tail_r2_pair_sb", inputNames: sbNames, outputNames: ["y"],
+                source: body, header: downLaneSBHeader, ensureRowContiguous: true)
+        } else {
+            kernel = MLXFast.metalKernel(
+                name: "qwen4_tail_r2_pair", inputNames: names + ["scores", "gate"], outputNames: ["y"],
+                source: source, header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n"
+                    + Qwen4ExpLaneSums.header + "\n" + downLaneHeader, ensureRowContiguous: true)
+        }
+        let launch = kernel.prepare(
+            template: [("T", DType.bfloat16), ("N", 2048), ("R", 2), ("COMPACT", 0)],
+            grid: (32, 5 * rows, 1024), threadGroup: (32, 5, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        return Plan(method: .parallelR2, compact: nil, launch: launch, stream: .default,
+                    interleavedSB: incumbent.interleavedSB, sb20i: incumbent.sb20i)
+    }
+
+    private static let parallelLaneSource = rankLaneSource(ranks: 1)
+
+    private static func rankLaneSource(ranks: Int) -> String {
+        """
+        constexpr uint ranks = \(ranks);
         const uint t = threadgroup_position_in_grid.y;
         const uint n = threadgroup_position_in_grid.z * R;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         threadgroup T products[8 * R];
         T value;
-        if (sg < 8) {
-          const uint slot = t * 8 + sg;
-          const uint first = idx[slot] * N + n;
-          value = tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);
-          if (lane < R) products[sg * R + lane] = T(float(value) * float(scores[slot]));
+        if (sg < 8 / ranks) {
+          #pragma unroll
+          for (uint i = 0; i < ranks; ++i) {
+            const uint rank = sg * ranks + i;
+            const uint slot = t * 8 + rank;
+            const uint first = idx[slot] * N + n;
+            value = tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);
+            if (lane < R) products[rank * R + lane] = T(float(value) * float(scores[slot]));
+          }
         } else {
           value = tail_down_lane<T, 8, R>(xs + t * 512, w_s, s_s, b_s, n, lane);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 8 && lane < R) {
+        if (sg == 8 / ranks && lane < R) {
           T acc = T(0.0f);
           #pragma unroll
           for (uint k = 0; k < 8; ++k) acc = T(float(acc) + float(products[k * R + lane]));
@@ -1551,6 +1607,7 @@ inline T tail_down_lane_sb20i(const device T* x, const device uint* w, const dev
           y[t * N + n + lane] = acc + weighted;
         }
         """
+    }
 
     private static let balancedLaneSource = """
         const uint t = threadgroup_position_in_grid.y;
