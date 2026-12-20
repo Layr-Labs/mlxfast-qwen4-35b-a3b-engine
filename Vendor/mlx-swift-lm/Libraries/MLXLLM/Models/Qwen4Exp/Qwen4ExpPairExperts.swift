@@ -976,14 +976,13 @@ extension Qwen4ExpPairExperts {
     /// Preserve the full activation through router, front and tail. This
     /// path is published only after checking scores and expert outputs.
     static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
-        let rows = x.ndim == 3 ? x.dim(1) : 0
-        guard live, rows >= 32, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
-            let sel = wideLock.withLock({ wideSelected[rows / 4] }),
+        guard live, x.shape == [1, 32, 2048], x.dtype == .bfloat16,
+            let sel = wideLock.withLock({ wideSelected[8] }),
             let banks = ExpertBanks(block),
             let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
         let f: [MLXArray]
-        if let gf = Qwen4ExpWideGroupFront.served(rows: rows) {
+        if let gf = Qwen4ExpWideGroupFront.served(rows: 32) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
             let routed = banks.routed.gateUp
@@ -1011,10 +1010,10 @@ extension Qwen4ExpPairExperts {
             tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         tailInputs += [f[4], f[1]]
-        let out = Qwen4ExpWideGroupTail.served(rows: rows)
+        let out = Qwen4ExpWideGroupTail.served(rows: 32)
             .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs) }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
-        return [out[0].reshaped(1, rows, 2048)]
+        return [out[0].reshaped(1, 32, 2048)]
     }
 
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
@@ -1023,7 +1022,7 @@ extension Qwen4ExpPairExperts {
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
-        for n in [8, 16, 24] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
+        for n in [8] where n <= wideWindows {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
@@ -1181,10 +1180,10 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
     private let lock = NSLock()
     private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
     func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
-        let n = x.ndim == 3 ? x.dim(1) / 4 : 0
-        guard n >= 8, Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
+        let n = 8
+        guard Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
             SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
-            !CBv2ForwardShapeObservation.isActive, x.shape == [1, 4 * n, 2048], x.dtype == .bfloat16
+            !CBv2ForwardShapeObservation.isActive, x.shape == [1, 32, 2048], x.dtype == .bfloat16
         else { return nil }
         let out = trace(block, windows: n)([x])
         guard out.count == 1 else { return nil }

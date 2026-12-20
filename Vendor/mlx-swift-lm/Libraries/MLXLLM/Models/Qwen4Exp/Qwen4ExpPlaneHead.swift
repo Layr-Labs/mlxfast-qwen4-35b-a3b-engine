@@ -327,7 +327,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     func supportsWide(width: Int, limit: Int) -> Bool {
         lock.withLock {
             guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
-            if width > 32, width % 32 == 0 { return bank.wide[32] != nil }
             return bank.wide[width] != nil
         }
     }
@@ -336,18 +335,6 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
         let width = mixed.ndim == 3 ? mixed.dim(1) : 0
-        // Wider windows: the checked 32-row planes on each 32-row slice (planes are independent).
-        if width > 32, width % 32 == 0 {
-            var toks = [MLXArray](), flags = [MLXArray]()
-            for s in stride(from: 0, to: width, by: 32) {
-                guard let p = pickWide(
-                    linear, mixed: mixed[0..., s ..< (s + 32), 0...], limit: limit,
-                    seedTokens: seedTokens?[s ..< (s + 32)])
-                else { return nil }
-                toks.append(p.tokens); flags.append(p.nonFinite)
-            }
-            return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
-        }
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,

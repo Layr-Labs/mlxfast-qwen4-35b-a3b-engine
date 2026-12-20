@@ -481,11 +481,7 @@ extension EngineLoopV2 {
                 let recurrentState = recurrentStates[verify.rows[0].id],
                 // Widest first, as the planner tries them.
                 case let (width, nextTokens)? = CBv2CopiedWide.widths.lazy.compactMap({ width in
-                    CBv2CopiedWide.fits(
-                        width: width, generated: record.generatedTokenCount + verify.k + 1,
-                        remaining: record.request.maxTokens - record.generatedTokenCount
-                            - (verify.k + 1))
-                        && server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
+                    server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
                         ? predictor.predictWideLeadWindow(
                             requestState: assistantState, width: width,
                             remaining: record.request.maxTokens - record.generatedTokenCount

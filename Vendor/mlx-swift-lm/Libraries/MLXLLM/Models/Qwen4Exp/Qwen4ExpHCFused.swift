@@ -4024,22 +4024,6 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
-        // Wider windows: the checked 32-row set on each 32-row slice (rows are independent).
-        if w > 32, w % 32 == 0, override == nil, hyper.dim(0) == 1,
-            launchCacheLock.withLock({ wideHCSets[32] }) != nil
-        {
-            var parts = [(MLXArray, MLXArray, MLXArray)]()
-            for s in stride(from: 0, to: w, by: 32) {
-                let r = s ..< (s + 32)
-                guard let p = applyWide(
-                    mixer, hyper: hyper[0..., r, 0...],
-                    pending: pending.map { (branch: $0.branch[0..., r, 0...], inject: $0.inject[0..., r, 0...]) })
-                else { return nil }
-                parts.append(p)
-            }
-            return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
-                    concatenated(parts.map(\.2), axis: 1))
-        }
         guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
@@ -4090,7 +4074,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() where w == 32 {
+        for w in CBv2CopiedWide.widths.sorted() {
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 outputNames: ["combined", "act"], source: wideProjSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
             let uK = MLXFast.metalKernel(name: "qwen4_hc_wide_up_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],

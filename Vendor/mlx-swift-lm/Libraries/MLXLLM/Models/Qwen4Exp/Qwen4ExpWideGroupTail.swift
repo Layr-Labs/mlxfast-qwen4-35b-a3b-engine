@@ -1,6 +1,6 @@
 // Copyright © 2026 Eigen Labs / Darkbloom.
 //
-// Grouped MoE tail for the wide verify windows (16..96 rows). The stock wide
+// Grouped MoE tail for the wide verify windows (16..32 rows). The stock wide
 // tail (`Qwen4ExpExpertTail.wideWindowsLaunch`) runs one threadgroup per
 // token: every routed slot re-reads and re-decodes its expert's 4-bit down
 // rows, and every token re-reads the 8-bit shared down bank. Here:
@@ -50,7 +50,7 @@ enum Qwen4ExpWideGroupTail {
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
     static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 96).contains(rows), (0 ... 2).contains(form),
+        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
@@ -62,19 +62,15 @@ enum Qwen4ExpWideGroupTail {
         default: routed = ["pk_r", "mt_r"]
         }
         let suffix = ["", "_sb", "_sb20i"][form]
-        let tall = rows > 32
-        let projText: String
-        if tall {
-            guard let text = tallSource(projSource, count: "TILES", z: "zr") else { return nil }
-            projText = text
-        } else {
-            projText = projSource
-        }
+        let route = MLXFast.metalKernel(
+            name: "qwen4_wide_group_tail_route", inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"], source: routeSource,
+            header: "using namespace metal;\n", ensureRowContiguous: true)
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_proj" + suffix + (tall ? "_tall" : ""),
+            name: "qwen4_wide_group_tail_proj" + suffix,
             inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "w_r"] + routed
                 + ["scores", "jobs", "slots", "job_count"],
-            outputNames: ["yp", "ys"], source: projText, header: header,
+            outputNames: ["yp", "ys"], source: projSource, header: header,
             ensureRowContiguous: true)
         let reduce = MLXFast.metalKernel(
             name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
@@ -82,12 +78,14 @@ enum Qwen4ExpWideGroupTail {
             header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
         let tiles = 2048 / (r * s * nr), sharedJobs = rows / 4
         return Launches(
-            route: routeLaunch(rows: rows, name: "qwen4_wide_group_tail_route"),
+            route: route.prepare(
+                template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
             proj: proj.prepare(
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
-                ] + (tall ? [("JG", 2 * rows)] : []),
-                grid: (32, s, tiles * (sharedJobs + (tall ? 2 * rows : 8 * rows))), threadGroup: (32, s, 1),
+                ],
+                grid: (32, s, tiles * (sharedJobs + 8 * rows)), threadGroup: (32, s, 1),
                 outputShapes: [[8 * rows, 2048], [rows, 2048]],
                 outputDTypes: [.bfloat16, .bfloat16]),
             reduce: reduce.prepare(
@@ -193,9 +191,7 @@ enum Qwen4ExpWideGroupTail {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            // Distinct experts in each block of 32 rows.
-            for _ in 0 ..< (rows + 31) / 32 { out += sample(Array(0 ..< 256), 256) }
-            out = Array(out[0 ..< 8 * rows])
+            out = sample(Array(0 ..< 256), 8 * rows)
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
@@ -343,103 +339,6 @@ enum Qwen4ExpWideGroupTail {
           for (uint j = 0; j < n; ++j) packed |= sorted[s0 + 4u * p + j] << (8u * j);
           jobs[dst] = (tid << 8) | n;
           slots[dst] = packed;
-          ++dst;
-        }
-        """
-
-    /// Expert packets over `rows` rows: `routeSource` up to 32 rows, else
-    /// `tallRouteSource`, whose slot ids take 16 bits (two words per packet).
-    static func routeLaunch(rows: Int, name: String) -> Launch {
-        let tall = rows > 32
-        let kernel = MLXFast.metalKernel(
-            name: name + (tall ? "_tall" : ""), inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: tall ? tallRouteSource : routeSource,
-            header: "using namespace metal;\n", ensureRowContiguous: true)
-        // At most 256 experts hold 8 * rows slots, so ceil(c / 4) sums to at
-        // most (8 * rows + 3 * 256) / 4.
-        let jobs = tall ? (8 * rows + 768) / 4 : 256
-        return kernel.prepare(
-            template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-            outputShapes: [[jobs], [tall ? 2 * jobs : jobs], [1]],
-            outputDTypes: [.uint32, .uint32, .uint32])
-    }
-
-    /// A packet kernel for more than 32 rows: 16-bit slot ids, and `JG`
-    /// packets per pass of the grid. 8 * W slots make at least 2 * W = JG
-    /// packets, so no threadgroup is empty; packet j + JG follows packet j in
-    /// its threadgroup. The arithmetic is the source's own.
-    static func tallSource(_ source: String, count: String, z: String) -> String? {
-        let head = """
-            const uint job = \(z) / \(count), tile = \(z) % \(count);
-            if (job >= job_count[0]) return;
-            const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
-            """
-        let slot = "(packed_slots >> (8u * j)) & 255u"
-        guard source.components(separatedBy: head).count == 2,
-            source.components(separatedBy: slot).count == 2
-        else { return nil }
-        return source
-            .replacingOccurrences(
-                of: head,
-                with: """
-                    const uint tile = \(z) % \(count);
-                    for (uint job = \(z) / \(count); job < job_count[0]; job += uint(JG)) {
-                    const uint info = jobs[job], cnt = info & 255u;
-                    const uint2 packed_slots = uint2(slots[2u * job], slots[2u * job + 1u]);
-                    """)
-            .replacingOccurrences(of: slot, with: "(packed_slots[j >> 1] >> (16u * (j & 1u))) & 65535u")
-            + "\n}\n"
-    }
-
-    /// `routeSource` for up to 128 rows: each of the 256 threads files
-    /// `PASSES` slots, then emits its expert's packets.
-    static let tallRouteSource = """
-        constexpr uint SLOTS = uint(W) * 8u, PASSES = (SLOTS + 255u) / 256u;
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const uint tid = sg * 32u + lane;
-        threadgroup atomic_uint counts[256];
-        threadgroup ushort sorted[SLOTS];
-        threadgroup uint ebase[256], sbase[8], jbase[8];
-        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint expert[PASSES], pos[PASSES];
-        for (uint q = 0; q < PASSES; ++q) {
-          const uint s = tid + 256u * q;
-          expert[q] = 0u; pos[q] = 0u;
-          if (s < SLOTS) {
-            expert[q] = idx[s] & 255u;
-            pos[q] = atomic_fetch_add_explicit(&counts[expert[q]], 1u, memory_order_relaxed);
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
-        const uint pk = (c + 3u) >> 2;
-        const uint soff = simd_prefix_exclusive_sum(c), joff = simd_prefix_exclusive_sum(pk);
-        if (lane == 31u) { sbase[sg] = soff + c; jbase[sg] = joff + pk; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-          const uint a = lane < 8u ? sbase[lane] : 0u, b = lane < 8u ? jbase[lane] : 0u;
-          const uint sa = simd_prefix_exclusive_sum(a), sb = simd_prefix_exclusive_sum(b);
-          if (lane < 8u) { sbase[lane] = sa; jbase[lane] = sb; }
-          if (lane == 8u) job_count[0] = sb;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint s0 = sbase[sg] + soff;
-        ebase[tid] = s0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint q = 0; q < PASSES; ++q) {
-          const uint s = tid + 256u * q;
-          if (s < SLOTS) sorted[ebase[expert[q]] + pos[q]] = ushort(s);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint dst = jbase[sg] + joff;
-        for (uint p = 0; p < pk; ++p) {
-          const uint n = min(4u, c - 4u * p);
-          uint2 packed = uint2(0u);
-          for (uint j = 0; j < n; ++j) packed[j >> 1] |= uint(sorted[s0 + 4u * p + j]) << (16u * (j & 1u));
-          jobs[dst] = (tid << 8) | n;
-          slots[2u * dst] = packed.x;
-          slots[2u * dst + 1u] = packed.y;
           ++dst;
         }
         """

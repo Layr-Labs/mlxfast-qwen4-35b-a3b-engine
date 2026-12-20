@@ -248,9 +248,7 @@ extension EngineLoopV2 {
             request.sampling.topLogprobs == 0, request.sampling.logitBias.isEmpty,
             !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
         else { return nil }
-        return mtp.wideCopyDepth(
-            for: rec.id, stopTokens: request.stopTokens, remaining: remaining,
-            generated: rec.generatedTokenCount)
+        return mtp.wideCopyDepth(for: rec.id, stopTokens: request.stopTokens, remaining: remaining)
     }
 
     /// Scheduler speculation hook for one decode-ready running row.

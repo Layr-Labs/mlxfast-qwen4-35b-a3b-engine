@@ -207,7 +207,7 @@ enum Qwen4ExpGDNDeferred {
     // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
     // Leave room for both ordinary kernels at widths 9 through 16.
     private static let stepLaunchCacheLimit = 96
-    private static let foldLaunchCacheLimit = 160
+    private static let foldLaunchCacheLimit = 64
     private static let launchCacheLock = NSLock()
     nonisolated(unsafe) private static var stepLaunchCache:
         [StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
