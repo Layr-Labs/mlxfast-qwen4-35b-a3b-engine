@@ -337,7 +337,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
         let width = mixed.ndim == 3 ? mixed.dim(1) : 0
         // Wider windows: the checked 32-row planes on each 32-row slice (planes are independent).
-        if width > 32, width % 32 == 0 {
+        if width > 32, width % 32 == 0, lock.withLock({ checked?.wide[width] == nil }) {
             var toks = [MLXArray](), flags = [MLXArray]()
             for s in stride(from: 0, to: width, by: 32) {
                 guard let p = pickWide(
@@ -2450,7 +2450,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     ])
 
     private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-        guard rows == 32, let wideTermsSource else { return nil }
+        guard rows >= 32, rows % 32 == 0, let wideTermsSource else { return nil }
         let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
         let planes = rows / 8
         let seed = k2SeedWide ? seedV3WideSource : nil
@@ -2537,7 +2537,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let pc = (limit + 63) / 64
         let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
         var out: [Int: Wide] = [:]
-        for rows in Qwen4ExpWideWindows.widths {
+        for rows in CBv2CopiedWide.widths.sorted() {
             let planes = rows / 8
             guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
             var groups = 0
