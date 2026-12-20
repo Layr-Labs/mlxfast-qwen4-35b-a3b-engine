@@ -1044,7 +1044,8 @@ final class CBv2MTPRoundDriver {
         offeredDepth: Int,
         remainingTokens: Int,
         verificationLimit: Int,
-        decodeRowBucket: Int
+        decodeRowBucket: Int,
+        allowPendingCarry: Bool = false
     ) -> Int {
         guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
@@ -1056,7 +1057,8 @@ final class CBv2MTPRoundDriver {
         let cappedOffer = min(
             offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
         if let copied = copiedDraftDepth(
-            for: id, limit: min(cappedOffer, min(remainingTokens - 1, verificationLimit)))
+            for: id, limit: min(cappedOffer, min(remainingTokens - 1, verificationLimit)),
+            allowPendingCarry: allowPendingCarry)
         {
             return copied
         }
@@ -1096,12 +1098,20 @@ final class CBv2MTPRoundDriver {
     /// carry token recorded first so the proposal sees the round's newest
     /// committed token. nil when there is none. Counted as the controller
     /// reason `context_copy`.
-    func copiedDraftDepth(for id: CBv2RequestID, limit: Int) -> Int? {
+    func copiedDraftDepth(
+        for id: CBv2RequestID, limit: Int, allowPendingCarry: Bool = false
+    ) -> Int? {
         guard limit > 0, let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
             let state = assistantStates[id], let carry = carries[id]
         else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        if allowPendingCarry {
+            stateful.setPendingCarry(token: carry.token, hidden: carry.hidden, requestState: state)
+        } else {
+            stateful.setPendingCarry(token: nil, hidden: nil, requestState: state)
+        }
+        defer { stateful.setPendingCarry(token: nil, hidden: nil, requestState: state) }
         let copied = stateful.copiedDraftCount(requestState: state, limit: limit)
         guard copied > 0 else { return nil }
         recordControllerFallback("context_copy")
@@ -1109,7 +1119,8 @@ final class CBv2MTPRoundDriver {
     }
 
     func wideCopyDepth(
-        for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int, generated: Int
+        for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int, generated: Int,
+        allowPendingCarry: Bool = false
     ) -> Int? {
         guard config.acceptance == .exact, config.verificationMode != .serialTarget,
             assistantStates.count == 1, let state = assistantStates[id], let carry = carries[id],
@@ -1124,6 +1135,12 @@ final class CBv2MTPRoundDriver {
         guard !widths.isEmpty else { return nil }
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        if allowPendingCarry {
+            stateful.setPendingCarry(token: carry.token, hidden: carry.hidden, requestState: state)
+        } else {
+            stateful.setPendingCarry(token: nil, hidden: nil, requestState: state)
+        }
+        defer { stateful.setPendingCarry(token: nil, hidden: nil, requestState: state) }
         for width in widths {
             if let span = stateful.wideCopySpan(requestState: state, depth: width - 1),
                 span.count == width - 1, !span.contains(where: stopTokens.contains)

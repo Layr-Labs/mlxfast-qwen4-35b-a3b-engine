@@ -507,7 +507,7 @@ enum PagedDirectVectorSDPA {
             offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
             writeSlots.count == width, frontier >= 0, frontier + width <= maximumKeys,
             plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size,
-            let launch = wideLaunch(dtype: queries.dtype, width: width)
+            let launch = wideLaunch(dtype: queries.dtype, width: width, scale: scale)
         else { return nil }
         let bound0 = Int32(segment.pages.lowerBound)
         let segPageCount = Int32(segment.pages.count)
@@ -1094,7 +1094,9 @@ enum PagedDirectVectorSDPA {
     }()
     private struct WideKey: Hashable { let dtype: DType; let width: Int }
     nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
-    nonisolated(unsafe) private static var wideSelected: [WideKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var wideSelected: [
+        WideKey: (launch: MLXFast.MLXFastKernel.Launch, scaledQuery: Bool)
+    ] = [:]
     static func wideActive(_ dtype: DType, width: Int) -> Bool {
         isEnabled && wideEnabled && wideKernels[width] != nil
             && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
@@ -1239,7 +1241,21 @@ enum PagedDirectVectorSDPA {
               _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
               _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
             }
-            sc[qi] = simd_sum(s);
+            sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+          }
+          if constexpr (FOLD_MODE == 3) {
+            // Each lane combines the adjacent pair for one of the two
+            // heads, then reduces that head with the same butterfly.
+            static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+            const bool odd_score = (simd_lid & 1u) != 0u;
+            float dot_score = (odd_score ? sc[1] : sc[0])
+              + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 2; bit < 32; bit *= 2)
+              dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+            const float other = simd_shuffle_xor(dot_score, ushort(1));
+            sc[0] = odd_score ? other : dot_score;
+            sc[1] = odd_score ? dot_score : other;
           }
           paged_direct_unpack8<T>(vp, buf);
           _Pragma("clang loop unroll(full)")
@@ -1271,7 +1287,21 @@ enum PagedDirectVectorSDPA {
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
               }
-              sc[qi] = simd_sum(s);
+              sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+            }
+            if constexpr (FOLD_MODE == 3) {
+              // Each lane combines the adjacent pair for one of the two
+              // heads, then reduces that head with the same butterfly.
+              static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+              const bool odd_score = (simd_lid & 1u) != 0u;
+              float dot_score = (odd_score ? sc[1] : sc[0])
+                + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+              _Pragma("clang loop unroll(full)")
+              for (int bit = 2; bit < 32; bit *= 2)
+                dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+              const float other = simd_shuffle_xor(dot_score, ushort(1));
+              sc[0] = odd_score ? other : dot_score;
+              sc[1] = odd_score ? dot_score : other;
             }
             if (v_vec && (reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)
               paged_direct_unpack8<T>(*((const device uint4*)(v + vb)), buf);
@@ -1309,7 +1339,7 @@ enum PagedDirectVectorSDPA {
           sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint col = FOLD_MODE == 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
+        const uint col = FOLD_MODE >= 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
         const uint xw = simd_lid * uint(BD) + col;
         const uint xr = simd_gid * uint(BD) + col;
         #pragma clang loop unroll(full)
@@ -1363,6 +1393,247 @@ enum PagedDirectVectorSDPA {
         }
         """
 
+    // Two adjacent 8-element lanes per thread, two independent keys per
+    // SIMD group. Keep the original online order and the 32-key reduction.
+    private static let wideTwinKernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_wide_twin",
+        inputNames: wideInputNames,
+        outputNames: ["out", "fence", "next_offsets"],
+        source: """
+        constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
+        // Each value exchange uses all four floats at a single address.
+        // Separate maxima and denominators keep that array free while
+        // other groups still read the normalization statistics.
+        threadgroup float4 outputs[BN * BD];
+        threadgroup float stats[2 * NQ * BN];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int tok = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          if (lin < uint(KVH*32)) {
+            const int vec_d = int(lin & 31u), wh = int(lin >> 5), wt = tok;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u && tok == 0) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + W;
+          }
+        }
+        const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
+        // Pair adjacent eight-component lanes. Each 16-lane half owns a key.
+        // Consecutive even / odd keys are in the same page (S = 16).
+        const int my_page = page_raw - bound0;
+        const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
+        const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
+        const float q_scale = scale[0];
+        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
+        uint4 qpk[NQ][2];
+        auto load8 = [&](const device T* p, int64_t step) {
+          if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
+            return *((const device uint4*)p);
+          vec<T, 4> lo, hi;
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+            lo[j] = p[int64_t(j) * step];
+            hi[j] = p[int64_t(j + 4) * step];
+          }
+          return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        };
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const int64_t qb = int64_t(q_head_base + qi) * q_strides[1] + int64_t(tok) * q_strides[2]
+            + int64_t(d0) * q_strides[3];
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            uint4 raw = load8(q + qb + (h * 8) * q_strides[3], q_strides[3]);
+            // Reuse the two packed query fragments for every visible page.
+            const float4 lo = q_scale * float4(as_type<vec<T, 4>>(raw.xy));
+            const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
+            qpk[qi][h] = uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
+          }
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+        auto visit = [&](uint4 k0, uint4 k1, uint4 v0, uint4 v1) {
+          float buf[16], sc[NQ];
+          paged_direct_unpack8<T>(k0, buf);
+          paged_direct_unpack8<T>(k1, buf+8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float parts[2];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+              float s = 0.0f;
+              float q8[8];
+              paged_direct_unpack8<T>(qpk[qi][h], q8);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += q8[j] * buf[8 * h + j];
+              parts[h] = s;
+            }
+            sc[qi] = parts[0] + parts[1];
+          }
+          // Offsets 2..16 stay in the same key. Adjacent logical lanes
+          // own different heads until the final exchange.
+          {
+            const bool odd = (col_lane & 1) != 0;
+            float x = (odd ? sc[1] : sc[0]) + simd_shuffle_xor(odd ? sc[0] : sc[1], ushort(2));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 2; bit < 16; bit *= 2) x += simd_shuffle_xor(x, ushort(2 * bit));
+            const float other = simd_shuffle_xor(x, ushort(2));
+            sc[0] = odd ? other : x; sc[1] = odd ? x : other;
+          }
+          paged_direct_unpack8<T>(v0, buf);
+          paged_direct_unpack8<T>(v1, buf+8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float nm = max(max_score[qi], sc[qi]);
+            // The maximum has weight exp(0) = 1. Only scale the smaller term.
+            const bool higher = sc[qi] > max_score[qi];
+            const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+            const float f = metal::fast::exp(delta);
+            max_score[qi] = nm;
+            if (higher) {
+              sum_exp_score[qi] = sum_exp_score[qi] * f + 1.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) o[qi][j] = o[qi][j] * f + buf[j];
+            } else {
+              sum_exp_score[qi] += f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) {
+        #pragma clang fp contract(off)
+                o[qi][j] = o[qi][j] + f * buf[j];
+              }
+            }
+          }
+        };
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        for (int base = base_key; base < frontier; base += BN) {
+          const int page = simd_shuffle(my_page, ushort(base / BN));
+          const int i = base + half_key;
+          if (i < frontier) {
+            const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
+            const device uint4* kp = (const device uint4*)(kbase + off);
+            const device uint4* vp = (const device uint4*)(vbase_p + off);
+            visit(kp[0], kp[1], vp[0], vp[1]);
+          }
+        }
+        const int g = base_key + half_key;
+        for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok; lt += BN) {
+          const auto kp = k + kv_head_idx * k_strides[1] + lt * k_strides[2] + d0 * k_strides[3];
+          const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
+          visit(load8(kp,k_strides[3]),load8(kp+8*k_strides[3],k_strides[3]),
+                load8(vp,v_strides[3]),load8(vp+8*v_strides[3],v_strides[3]));
+        }
+        const int out_d0 = int(simd_gid) * 16, jl = int(simd_lid) & 15;
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 16u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (col_lane == 0) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            stats[qi * BN + g] = max_score[qi];
+            stats[(NQ + qi) * BN + g] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = stats[qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(stats[(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        // Write (component, key) and read (key, component). In physical
+        // coordinates this swaps the 4-bit group with bits 1...4 of the
+        // lane while preserving bit zero. The permutation is its own
+        // inverse, so the next chunk may overwrite this thread's last read.
+        const uint xw = uint(col_lane) * 32u + uint(col_lane ^ g);
+        const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float total_sum = sum_all[qi];
+          // Get this key's normalization factor, then perform the first
+          // step of the value butterfly while both keys are in registers.
+          // Adjacent lanes keep alternating components of the combined row.
+          const float fac = simd_shuffle(fac_all[qi], ushort(g));
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 16; c0 += 2 * RB) {
+            const bool rev = ((c0 / (2 * RB)) & 1) != 0;
+            const uint dst = rev ? xr : xw, src = rev ? xw : xr;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) {
+        #pragma clang fp contract(off)
+              const float even = fac * o[qi][c0 + 2*r], odd = fac * o[qi][c0 + 2*r+1];
+              outputs[dst][r] = (half_key ? odd : even)
+                + simd_shuffle_xor(half_key ? even : odd, ushort(1));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float vals[RB];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) vals[r] = outputs[src][r];
+            // Read back one combined value per pair. Lane bit zero is
+            // now the component parity, so the remaining exchanges use 2..16.
+            const bool upper2 = (simd_lid & 2u) != 0u;
+            float r2[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              const float even = vals[2*r], odd = vals[2*r+1];
+              r2[r] = (upper2 ? odd : even)
+                + simd_shuffle_xor(upper2 ? even : odd, ushort(2));
+            }
+            const bool upper4 = (simd_lid & 4u) != 0u;
+            float r1[1];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 1; ++r) {
+              const float even = r2[2*r], odd = r2[2*r+1];
+              r1[r] = (upper4 ? odd : even)
+                + simd_shuffle_xor(upper4 ? even : odd, ushort(4));
+            }
+            float val = r1[0];
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 8; bit < 32; bit *= 2) val += simd_shuffle_xor(val, ushort(bit));
+            if (jl / (2 * RB) == c0 / (2 * RB)) acc = val;
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 16u) {
+            const int qh = q_head_base + qi;
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+          }
+        }
+        """, header: fastHeader)
+
+    private static func wideTwinLaunch(width: Int) -> MLXFast.MLXFastKernel.Launch {
+        wideTwinKernel.prepare(
+            template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
+            grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[1, width, 16 * headDim], [1], [1]],
+            outputDTypes: [.bfloat16, .int32, .int32])
+    }
+
     private static func wideStockLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
         guard let kernel = wideKernels[width] else { return nil }
         return cachedLaunch(
@@ -1395,9 +1666,13 @@ enum PagedDirectVectorSDPA {
         }
     }
 
-    private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
-        if let picked = cacheLock.withLock({ wideSelected[WideKey(dtype: dtype, width: width)] }) {
-            return picked
+    private static func wideLaunch(dtype: DType, width: Int, scale: Float) -> MLXFast.MLXFastKernel.Launch? {
+        // Only the twin launch packs scaled BF16 queries. Its power-of-two
+        // scale shifts the exponent without rounding normal activations.
+        if let picked = cacheLock.withLock({ wideSelected[WideKey(dtype: dtype, width: width)] }),
+            !picked.scaledQuery || scale == 1.0 / 16.0
+        {
+            return picked.launch
         }
         return wideStockLaunch(dtype: dtype, width: width)
     }
@@ -1421,6 +1696,17 @@ enum PagedDirectVectorSDPA {
             guard let source = pair8QKRegSource(type) else { continue }
             let name = form == 1 ? "f32" : "bf"
             made[form] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            // The ordinary pair8 check compares every output, both offsets
+            // and the entire updated cache before the launch is timed.
+            for mode in 1 ... 2 {
+                let name = "bf_fold\(mode)"
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+            }
         }
         return made
     }()
@@ -3169,10 +3455,22 @@ enum PagedDirectVectorSDPA {
                 if dtype == .bfloat16,
                     ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_FOLD"] != "0"
                 {
-                    for form in 1 ... 2 {
+                    // Vary the query register footprint independently of
+                    // the scratch transpose. Every layout keeps the order
+                    // of the four pairwise reductions for each component.
+                    let folded: [(String, Int, Int, Int)] = [
+                        ("h2_bf_fold1", 2, 2, 1), ("h2_bf_fold2", 2, 2, 2),
+                        ("h2_f32_fold1", 2, 1, 1), ("h2_f32_fold2", 2, 1, 2),
+                        ("h4_bf_fold2", 4, 2, 2), ("h2_f32_pair", 2, 1, 3),
+                    ]
+                    for (name, heads, mode, form) in folded {
                         let l = wideRegLaunch(
-                            dtype: dtype, width: width, hpt: 2, qMode: 2, reduce: 4, foldMode: form)
-                        if verifyAll(l) { verified.append(("h2_bf_fold\(form)", l)) }
+                            dtype: dtype, width: width, hpt: heads, qMode: mode, reduce: 4, foldMode: form)
+                        if verifyAll(l) { verified.append((name, l)) }
+                    }
+                    if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_TWIN"] != "0" {
+                        let twin = wideTwinLaunch(width: width)
+                        if verifyAll(twin) { verified.append(("h2_bf_twin", twin)) }
                     }
                 }
                 if !verified.isEmpty {
@@ -3226,7 +3524,9 @@ enum PagedDirectVectorSDPA {
             }
             cacheLock.withLock {
                 wideVerdicts[WideKey(dtype: dtype, width: width)] = same
-                if same { wideSelected[WideKey(dtype: dtype, width: width)] = picked }
+                if same {
+                    wideSelected[WideKey(dtype: dtype, width: width)] = (picked, pickName == "h2_bf_twin")
+                }
             }
             FileHandle.standardError.write(Data(
                 "[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled (\(pickName))" : "MISMATCH, off")\n".utf8))
@@ -3234,7 +3534,7 @@ enum PagedDirectVectorSDPA {
     }
 
     static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
-        guard let wide = wideLaunch(dtype: .bfloat16, width: width) else { return nil }
+        guard let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0) else { return nil }
         let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
         let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
         let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })

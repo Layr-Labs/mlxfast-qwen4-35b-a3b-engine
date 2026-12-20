@@ -5764,6 +5764,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         // Launch order of the dense prompt projections: before the split
         // check, which then covers it as well. Nothing runs with it off.
         preparePrefillDenseBanks()
+        Qwen4ExpPrefillShared.prepareResident(model.layers)
         prepareGDNPrefillSeqSelfCheck()
         // Prompt pieces of gunjoh001 (8b061e8e), compared and timed here.
         if configuration.modelType.hasPrefix("qwen4_moe") {
@@ -5783,9 +5784,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillNax.prepareResident(model.layers)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillDown.prepareResident(model.layers)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)

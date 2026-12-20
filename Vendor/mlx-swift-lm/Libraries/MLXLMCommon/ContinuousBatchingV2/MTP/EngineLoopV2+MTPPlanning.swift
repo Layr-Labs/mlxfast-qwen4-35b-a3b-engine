@@ -218,7 +218,10 @@ extension EngineLoopV2 {
         // when a full round can follow after its one generated token.
         switch mtp.validatedCarry(for: rec) {
         case .valid:
-            if let wide = mtpWideCopyDepth(rec, remaining: remainingToLength) {
+            if let wide = mtpWideCopyDepth(
+                rec, remaining: remainingToLength,
+                allowPendingCarry: recordSkips && nativeShutdownState == nil)
+            {
                 if recordSkips { mtp.recordControllerFallback("wide_copy") }
                 return .round(k: wide)
             }
@@ -236,7 +239,9 @@ extension EngineLoopV2 {
         }
     }
 
-    private func mtpWideCopyDepth(_ rec: CBv2ScheduledRequest, remaining: Int) -> Int? {
+    private func mtpWideCopyDepth(
+        _ rec: CBv2ScheduledRequest, remaining: Int, allowPendingCarry: Bool
+    ) -> Int? {
         guard let mtp, let narrowest = CBv2CopiedWide.widths.last, remaining >= narrowest,
             scheduler.runningCount == 1, scheduler.waitingCount == 0,
             !rec.cancelRequested, !rec.isPaused,
@@ -250,7 +255,7 @@ extension EngineLoopV2 {
         else { return nil }
         return mtp.wideCopyDepth(
             for: rec.id, stopTokens: request.stopTokens, remaining: remaining,
-            generated: rec.generatedTokenCount)
+            generated: rec.generatedTokenCount, allowPendingCarry: allowPendingCarry)
     }
 
     /// Scheduler speculation hook for one decode-ready running row.
@@ -431,6 +436,8 @@ extension EngineLoopV2 {
                     decodeRowBucket: decision.decodeRowBucket,
                     advancesProbe: clamp != nil)
             } else {
+                let allowPendingCarry =
+                    clamp != nil && nativeShutdownState == nil && eligibleRows.count == 1
                 marginalDepth =
                     eligibleRows.map { rec in
                         mtp.marginalDepth(
@@ -438,7 +445,8 @@ extension EngineLoopV2 {
                             offeredDepth: offered,
                             remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
                             verificationLimit: verificationLimit,
-                            decodeRowBucket: decision.decodeRowBucket)
+                            decodeRowBucket: decision.decodeRowBucket,
+                            allowPendingCarry: allowPendingCarry && mtp.hasValidCarry(for: rec))
                     }.min() ?? 0
             }
             lower(to: marginalDepth, reason: "marginal_policy")

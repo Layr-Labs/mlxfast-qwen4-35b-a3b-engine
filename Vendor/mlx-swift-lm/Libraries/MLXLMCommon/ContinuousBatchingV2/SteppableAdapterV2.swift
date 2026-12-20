@@ -703,4 +703,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2MTPWideVerifyServing {
         (model as? any CBv2MTPWideVerifyServing)?.cbv2ServesWideVerify(
             width: width, position: position) ?? false
     }
+
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {
+        (model as? any CBv2MTPWideVerifyServing)?.cbv2PrewarmWideVerify(width: width, while: busy)
+    }
 }
