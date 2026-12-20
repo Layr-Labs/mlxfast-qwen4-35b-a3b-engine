@@ -1084,13 +1084,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let rearm = Qwen4ExpInlineMTPAssistant.wideRearmWindows
             guard rearm > 0 else { return false }
             if copySpansBroken == 2 {
-                // One more wide round after the second break, only for a request
-                // whose first post-break wide round held and before it runs one
-                // in this span.
                 let second = Qwen4ExpInlineMTPAssistant.wideRearmSecondWindows
-                guard second > 0, firstSpanBursts >= 1,
-                    postBreakBurstsCompleted == firstSpanBursts
-                else { return false }
+                guard second > 0, postBreakBurstsCompleted == firstSpanBursts else { return false }
+                // Two nearby edits may leave no room for a burst between them.
+                if firstSpanBursts == 0 {
+                    guard Qwen4ExpInlineMTPAssistant.wideRearmNearby,
+                        postBreakCleanWindows + ahead >= 4,
+                        contextCopy?.resumesNearbyCopy == true
+                    else { return false }
+                }
                 return postBreakCleanWindows + ahead >= second
                     && copiedTokensHeld + 3 * ahead >= 24
             }
@@ -2585,9 +2587,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return value
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND` (default 2; `0/off/false/no`
-    /// disables): after a second broken copy span, re-admit one 32-row copied
-    /// verification once this many consecutive full four-row copy windows hold,
-    /// only when a post-break wide round already held after the first break.
+    /// disables): after the second break, allow one more burst after this many
+    /// clean windows. Without a completed burst between breaks, require a
+    /// confirmed nearby shift and at least four clean windows.
     /// Proposals/width only; target verifies every committed token. Read once.
     static let wideRearmSecondWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND"]?
@@ -2597,6 +2599,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 2 }
         return value
     }()
+    static let wideRearmNearby = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_NEARBY")
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
