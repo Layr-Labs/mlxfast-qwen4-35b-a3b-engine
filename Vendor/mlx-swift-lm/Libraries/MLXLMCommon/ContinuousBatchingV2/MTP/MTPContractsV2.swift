@@ -622,6 +622,12 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Host carry `(token, hidden)` for the round being planned, or `nil` to
+    /// clear it, so a drafter that deferred its head fold across a wide copy
+    /// span can consult the head on demand on a copy break without leaking
+    /// pending carries across plans, previews, or batch rows. Default no-op.
+    func setPendingCarry(
+        token: Int?, hidden: MLXArray?, requestState: any CBv2MTPRequestState)
     /// Called by the MTP-step prompt path right after the final prompt chunk
     /// was observed (the row that samples the first token). A drafter may fold
     /// the queued prompt history into its own state there and return the
@@ -633,6 +639,9 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
 }
 
 extension CBv2MTPRequestStatefulDrafter {
+    public func setPendingCarry(
+        token: Int?, hidden: MLXArray?, requestState: any CBv2MTPRequestState
+    ) {}
     public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray] {
         []
     }

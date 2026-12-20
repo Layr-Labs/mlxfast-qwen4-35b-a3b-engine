@@ -79,11 +79,11 @@ enum Qwen4ExpPrefillDense {
 
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)] = [:]
+    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, directBand: Int)] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
-    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)? {
+    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, directBand: Int)? {
         lock.withLock { table[ObjectIdentifier(bank)] }
     }
 
@@ -102,7 +102,7 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded)
+        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded, directBand: e.directBand)
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
@@ -111,12 +111,12 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded)
+        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, directBand: e.directBand)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(
-        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock, expanded: MLXArray? = nil
+        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock, expanded: MLXArray? = nil, directBand: Int = 0
     ) -> MLXArray {
         let rows = x.dim(0)
         if let expanded {
@@ -126,7 +126,7 @@ enum Qwen4ExpPrefillDense {
                 return direct(
                     [x, expanded], template: [
                         ("T", x.dtype), ("K", kind.k), ("N", kind.n),
-                        ("SM", sm), ("SN", 32), ("SG", sg),
+                        ("SM", sm), ("SN", 32), ("SG", sg), ("BAND", directBand),
                     ], grid: (32 * sg * (kind.n / 32), rows / (sm * sg), 1),
                     threadGroup: (32 * sg, 1, 1), outputShapes: [[rows, kind.n]],
                     outputDTypes: [x.dtype])[0]
@@ -174,7 +174,7 @@ enum Qwen4ExpPrefillDense {
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
 
-        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)]()
+        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, directBand: Int)]()
         var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
@@ -189,16 +189,26 @@ enum Qwen4ExpPrefillDense {
             guard let list = byKind[kind], !list.isEmpty else { continue }
             let picked = selectVariant(kind: kind, banks: list)
             chosenVariant[kind] = picked
+            var expandedKeys = [(ObjectIdentifier, QuantizedLinear, MLXArray)]()
             for (linear, q) in list {
                 if verify(kind, linear, q, variant: picked) {
                     let expanded = predecode(kind, q, linear: linear)
-                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded)
+                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded, 0)
+                    if let expanded { expandedKeys.append((ObjectIdentifier(linear), q, expanded)) }
                     same[kind, default: 0] += 1
                 } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
-                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil)
+                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil, 0)
                     same[kind, default: 0] += 1
                 } else {
                     different[kind, default: 0] += 1
+                }
+            }
+            if expandedKeys.count >= 2,
+                let bestBand = selectDirectBand(kind: kind, banks: expandedKeys.map { ($0.1, $0.2) }),
+                bestBand > 0
+            {
+                for (id, _, _) in expandedKeys {
+                    if var e = next[id] { e.directBand = bestBand; next[id] = e }
                 }
             }
         }
@@ -275,6 +285,42 @@ enum Qwen4ExpPrefillDense {
         return best
     }
 
+    /// Cold-race SLC band swizzle (`BAND=0` vs `2` vs `4`) for resident BF16 `direct`
+    /// across distinct expanded banks (`> 48 MB SLC`). Same NAX MMA chain -> 0-ULP.
+    private static func selectDirectBand(
+        kind: Kind, banks: [(QuantizedLinear, MLXArray)]
+    ) -> Int? {
+        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_DIRECT_BAND") else { return nil }
+        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
+        guard raceCount >= 2 else { return nil }
+        let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount] }
+        let rows = (kind == .gdnIn || kind == .gdnOut) ? 256 : 512
+        let xProbe = MLXRandom.normal([rows, kind.k], key: MLXRandom.key(UInt64(8450 + kind.rawValue)))
+            .asType(.bfloat16)
+        eval(xProbe)
+        let ref = run(kind, raceBanks[0].0, xProbe, expanded: raceBanks[0].1, directBand: 0)
+        var best = 0
+        for cand in [2, 4] {
+            let got = run(kind, raceBanks[0].0, xProbe, expanded: raceBanks[0].1, directBand: cand)
+            guard (try? Qwen4ExpGDNPrefill.sameBits([got], [ref])) == true else { continue }
+            let outcome = try? withError { error -> (Bool, Double) in
+                let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    let b = alt ? cand : best
+                    return raceBanks.map { run(kind, $0.0, xProbe, expanded: $0.1, directBand: b) }
+                }
+                try error.check()
+                return r
+            }
+            if let (won, ratio) = outcome {
+                FileHandle.standardError.write(Data(String(
+                    format: "[qwen4-prefill-dense-direct] %@ band=%d vs %d (M=%d): ratio=%.4f (%@)\n",
+                    kind.name, cand, best, rows, ratio, won ? "faster" : "kept").utf8))
+                if won { best = cand }
+            }
+        }
+        return best
+    }
+
     /// Today's path against this kernel, whole window and both parts.
     private static func verify(
         _ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, variant: Variant = .stock, expanded: MLXArray? = nil
@@ -339,7 +385,16 @@ enum Qwen4ExpPrefillDense {
         source: """
             using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
             constexpr int BM=SM*SG;
-            const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
+            uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+            if constexpr (BAND > 0) {
+              const uint gxn = threadgroups_per_grid.x, gyn = threadgroups_per_grid.y;
+              const uint idx = gy * gxn + gx;
+              const uint first = (idx / (uint(BAND) * gyn)) * uint(BAND);
+              const uint width = min(uint(BAND), gxn - first);
+              const uint j = idx - first * gyn;
+              gx = first + (j % width);
+              gy = j / width;
+            }
             const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
             const uint n0 = gx * SN;
             const short2 co = BaseNAXFrag::get_coord();

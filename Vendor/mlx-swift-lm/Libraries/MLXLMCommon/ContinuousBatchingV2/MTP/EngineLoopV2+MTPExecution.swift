@@ -157,6 +157,55 @@ package enum CBv2CopiedWide {
 
 package protocol CBv2MTPWideVerifyServing {
     func cbv2ServesWideVerify(width: Int, position: Int) -> Bool
+    /// Allocates and releases, while `busy()`, the buffers a `width` round's first layers take, so
+    /// they wait in MLX's buffer cache. Host only: no GPU work, no values.
+    func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool)
+}
+
+extension CBv2MTPWideVerifyServing {
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {}
+}
+
+/// `DARKBLOOM_QWEN4_WIDE_PREWARM=0`: off. Once per request and width, for the widest round that
+/// fits after a wide round's full acceptance.
+enum CBv2WidePrewarm {
+    static let enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+    /// Ids repeat across requests: a claim whose generated count did not grow starts a new set.
+    nonisolated(unsafe) private static var done: (id: CBv2RequestID, generated: Int, widths: Set<Int>)?
+
+    static func claim(id: CBv2RequestID, after width: Int, generated: Int, maxTokens: Int) -> Int? {
+        let next = generated + width
+        guard enabled,
+            let target = CBv2CopiedWide.widths.first(where: {
+                CBv2CopiedWide.fits(width: $0, generated: next, remaining: maxTokens - next)
+            })
+        else { return nil }
+        return claim(id: id, width: target, generated: generated)
+    }
+
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_OPENING=0`: no pre-warm for the opening round.
+    static let opening =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_OPENING"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+
+    /// The opening round after a seed: `opening` rows, else the narrowest wide round.
+    static func claimOpening(id: CBv2RequestID, generated: Int, maxTokens: Int) -> Int? {
+        let next = generated + 1
+        guard enabled, opening, let target = CBv2CopiedWide.opening ?? CBv2CopiedWide.widths.last,
+            CBv2CopiedWide.fits(width: target, generated: next, remaining: maxTokens - next)
+        else { return nil }
+        return claim(id: id, width: target, generated: generated)
+    }
+
+    private static func claim(id: CBv2RequestID, width target: Int, generated: Int) -> Int? {
+        var widths: Set<Int> = []
+        if let done, done.id == id, generated > done.generated { widths = done.widths }
+        guard widths.insert(target).inserted else { return nil }
+        done = (id, generated, widths)
+        return target
+    }
 }
 
 struct CBv2MTPRowWork {

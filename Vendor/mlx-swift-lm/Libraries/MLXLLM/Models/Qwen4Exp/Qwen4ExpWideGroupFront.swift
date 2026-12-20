@@ -89,7 +89,10 @@ enum Qwen4ExpWideGroupFront {
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    static func launches(rows: Int, shared: Launch) -> Launches? {
+    static func launches(
+        rows: Int, shared: Launch,
+        sgOverride: Int? = nil, strideOverride: Int? = nil, swizzleB: Int? = nil, swizzleF: Int = 4
+    ) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
@@ -100,8 +103,12 @@ enum Qwen4ExpWideGroupFront {
         // unless the route produces fewer packets than the stride.
         let compact = rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
         let tiled = (tall || compact) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
-        let sg = tiled ? (rows > 64 ? 32 : 16) : 1
-        let stride = compact ? 3 * rows : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
+        let sg = sgOverride ?? (tiled ? (rows > 64 ? 32 : 16) : 1)
+        let stride = strideOverride ?? (compact ? 3 * rows : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows))
+        let bsw = swizzleB ?? (sg == 32 && stride == 128 ? 32 : 1)
+        guard sg > 0, swizzleF > 0, bsw > 0, 256 % sg == 0 else { return nil }
+        let tiles = 256 / sg
+        guard tiles % swizzleF == 0, stride % bsw == 0 else { return nil }
         let projText: String
         if tall || compact {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
@@ -128,8 +135,8 @@ enum Qwen4ExpWideGroupFront {
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("SG", sg), ("JG", stride)],
-                grid: (32, sg, (256 / sg) * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
+                template: [("T", DType.bfloat16), ("SG", sg), ("JG", stride), ("BSW", bsw), ("FSW", swizzleF)],
+                grid: (32, sg, tiles * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows)
     }
@@ -219,8 +226,42 @@ enum Qwen4ExpWideGroupFront {
                 return y ?? []
             }
         }) ?? false
-        if wins { lock.withLock { selected[rows] = l } }
-        report(rows, "bit-exact \(wins ? "selected" : "slower")")
+        var best: Launches? = wins ? l : nil
+        var bestTag = wins ? "default" : "stock"
+        let sharedFourOK = l.sharedFour != nil
+        if rows > 64, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED") {
+            let extraSpecs: [(tag: String, sg: Int, stride: Int, b: Int, f: Int)] = [
+                ("s8_j256_b32", 8, 256, 32, 4),
+                ("s8_j320_b16_f8", 8, 320, 16, 8),
+                ("s16_j256_b32", 16, 256, 32, 4),
+                ("s16_j320_b32", 16, 320, 32, 4),
+            ]
+            for spec in extraSpecs {
+                guard var cand = launches(
+                    rows: rows, shared: shared,
+                    sgOverride: spec.sg, strideOverride: spec.stride, swizzleB: spec.b, swizzleF: spec.f)
+                else { continue }
+                if !sharedFourOK { cand.sharedFour = nil }
+                let exact = (try? withError { _ in try matches(cand, stock, banks, rows: rows) }) ?? false
+                guard exact else { report(rows, "\(spec.tag) MISMATCH"); continue }
+                let incumbent = best
+                let beat = (try? withError { _ in
+                    try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide grouped front \(rows) \(spec.tag) vs \(bestTag)", outputs: 5,
+                        timeGraphConstruction: false, trials: 10, cutoff: incumbent == nil ? 0.97 : 0.985
+                    ) { alt, i in
+                        let y: [MLXArray]? = alt
+                            ? run(cand, cases[i])
+                            : (incumbent.flatMap { run($0, cases[i]) } ?? stock(cases[i]))
+                        return y ?? []
+                    }
+                }) ?? false
+                if beat { best = cand; bestTag = spec.tag }
+                report(rows, "\(spec.tag) bit-exact \(beat ? "selected" : "kept \(bestTag)")")
+            }
+        }
+        if let best { lock.withLock { selected[rows] = best } }
+        report(rows, "bit-exact \(best != nil ? "selected (\(bestTag))" : "slower")")
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -508,10 +549,10 @@ enum Qwen4ExpWideGroupFront {
 
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
-        // Swizzle full groups only. Walk four row tiles from a packet,
-        // then visit the next packet before crossing to the next half.
-        constexpr uint B = SG == 32 && JG == 128 ? 32u : 1u;
-        constexpr uint TILES = 256u / uint(SG), F = 4u;
+        // Swizzle full groups only. Walk F row tiles from a packet,
+        // then visit the next packet before crossing to the next band.
+        constexpr uint B = uint(BSW);
+        constexpr uint TILES = 256u / uint(SG), F = uint(FSW);
         const uint tid = threadgroup_position_in_grid.z;
         const uint p = (tid / (B * TILES)) * B + (tid / F) % B;
         const uint v = ((tid / (B * F)) % (TILES / F)) * F + tid % F;

@@ -663,9 +663,30 @@ enum Qwen4ExpPrefillMoERegFast {
             }
             return rows.flatMap { $0 }
         }
+        // Experts drawn with weight 1 / rank^2: about 145 of them serve 512
+        // tokens in about 245 tiles of 32 rows, close to what real prompts do.
+        func promptRoute() -> [UInt32] {
+            var edges = [UInt64](), total: UInt64 = 0
+            for rank in 1 ... 256 {
+                total += UInt64(1 << 30) / UInt64(rank * rank)
+                edges.append(total)
+            }
+            var ids = [UInt32]()
+            for _ in 0 ..< 512 {
+                var chosen = [UInt32]()
+                while chosen.count < 8 {
+                    let draw = next() % total
+                    let rank = edges.firstIndex { draw < $0 } ?? 0
+                    let e = UInt32(rank * 167 % 256)
+                    if !chosen.contains(e) { chosen.append(e) }
+                }
+                ids += chosen
+            }
+            return ids
+        }
         let routes: [(String, Int, [UInt32])] = [
             ("random", 512, route(512, hot: false)), ("skewed", 512, route(512, hot: true)),
-            ("boundary", 128, boundaryRoute()),
+            ("boundary", 128, boundaryRoute()), ("prompt", 512, promptRoute()),
         ]
         var lines = [String]()
         var tileMajorOK = true
@@ -776,7 +797,8 @@ enum Qwen4ExpPrefillMoERegFast {
                             gateUp: gateUp)
                         let rp = Qwen4ExpPrefillMoEAhead.RaceProbe(
                             gateUp: gateUp, x: x, sorted: s32,
-                            rowMap: gateUp ? s32.rowMap : nil, bank: bank)
+                            rowMap: gateUp ? s32.rowMap : nil, bank: bank,
+                            promptLike: name == "prompt")
                         panelProbes.append(rp)
                         if name == "random" || name == "skewed" {
                             aheadProbes.append(rp)
