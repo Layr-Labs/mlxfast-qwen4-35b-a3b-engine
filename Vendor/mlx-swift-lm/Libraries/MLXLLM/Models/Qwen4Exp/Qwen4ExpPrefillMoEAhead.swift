@@ -1282,6 +1282,16 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
 
+    private static let panelUpGX: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let v = Int(raw), [8, 16, 32].contains(v) else { return 8 }
+        return v
+    }()
+
+    private static let panelTournament = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_TOURNAMENT")
+
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
         let sS = scales.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
@@ -1404,6 +1414,85 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         continue
                     }
                     if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                        if panelsMode == "force", panelTournament, !candidate.bn256 {
+                            var winner = candidate
+                            func checkExact(_ p: Panel) throws -> Bool {
+                                for (pr, want) in zip(probes, reference) {
+                                    let got = p.project(pr.x, pr.sorted, pr.rowMap)
+                                    try checkedEval(got)
+                                    if !Qwen4ExpPrefillMoE.sameBits(want, got) { return false }
+                                }
+                                return true
+                            }
+                            for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.gx, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            for ahead in [2] where ahead != winner.ahead {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: ahead, bytePairs: bytePairs, bn256: false, gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            if !winner.bytePairs,
+                                let bpData = try pack(bank, gateUp: gateUp, bytePairs: true)
+                            {
+                                let alt = Panel(
+                                    bank: bank, data: bpData, meta: nil, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: true, bn256: false,
+                                    gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
+                            return winner
+                        }
+                        if panelsMode == "force", gateUp, !candidate.bn256, candidate.gx != panelUpGX {
+                            let alt = Panel(
+                                bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: panelUpGX)
+                            var altExact = true
+                            for (p, want) in zip(probes, reference) {
+                                let got = alt.project(p.x, p.sorted, p.rowMap)
+                                try checkedEval(got)
+                                if !Qwen4ExpPrefillMoE.sameBits(want, got) { altExact = false; break }
+                            }
+                            if altExact {
+                                let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    timed.map { p in (useAlt ? alt : candidate).project(p.x, p.sorted, p.rowMap) }
+                                }
+                                log(String(format: "panels %@ gx=%d vs gx=%d ratio=%.4f", alt.label, alt.gx, candidate.gx, r.ratio))
+                                if r.won { return alt }
+                            }
+                        }
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
                         return candidate
                     }
