@@ -571,6 +571,144 @@ extension Qwen4ExpExpertFront {
             outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_TILED=0`: the wide shared tiles one row per SIMD group again.
+    static let wideSharedTiledEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_TILED")
+
+    /// `wideSharedLaunch` with each SIMD group on `nr` rows and `ct` four-column tiles; arithmetic
+    /// is stock. Rows: those `wideSharedLaunch` serves (the grouped front picks only after it).
+    static func wideSharedTiledLaunch(rows: Int, nr: Int, ct: Int = 1) -> MLXFast.MLXFastKernel.Launch? {
+        guard wideSharedTiledEnabled, lanesEnabled, bandFolded, oneGroup, frontVecEnabled,
+            pairFrontRows == 4, Qwen4ExpLaneSums.on("front"), [2, 4, 8].contains(nr), [1, 2, 4].contains(ct),
+            rows > 0, rows % nr == 0,
+            Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8) == 2,
+            let kernel = wideSharedTiledKernel
+        else { return nil }
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT", 2), ("PPT2", logitPacks), ("NR", nr), ("CT", ct)],
+            grid: (32, rows / nr, 512 / (4 * ct) + 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1], [1], [1], [1]],
+            outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
+    }
+
+    private static let wideSharedTiledKernel: MLXFast.MLXFastKernel? = {
+        let header = oneGroupKernelSpec.header
+        guard header.contains("qwen4_lane_sum"), header.contains("pair_load_vector8") else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_moe_front_wide_shared_rt", inputNames: lanesInputs + ["logits"],
+            outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+            source: wideSharedTiledSource, header: header + wideSharedTiledHeader,
+            ensureRowContiguous: true)
+    }()
+
+    // `pair_qdot8` split in two: the decode, once per weight words, and the products,
+    // per row, in `pair_qdot8`'s order.
+    private static let wideSharedTiledHeader = """
+
+        inline void wide_shared_decode8(uint2 pw, thread float* wd) {
+          const half4 lo = half4(as_type<uchar4>(pw.x));
+          const half4 hi = half4(as_type<uchar4>(pw.y));
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) wd[j] = float(lo[j]);
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) wd[4 + j] = float(hi[j]);
+        }
+
+        inline float wide_shared_qdot8(
+            const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) accum += xt[j] * wd[j];
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) accum += xt[4 + j] * wd[4 + j];
+          return scale * accum + sum * bias;
+        }
+
+        """
+
+    // The stock shared tile (`pair_rows`, 8-bit, two packs per lane, QR = 4) and logit tile,
+    // with the row loop inside: rows `row0 ..< row0 + NR` share each block's weight words.
+    private static let wideSharedTiledSource = """
+        constexpr int QR = 4;
+        constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64;
+        constexpr int K_SIZE = 2048, N_SIZE = 512, N2_SIZE = 1;
+        constexpr int N_TILES = N_SIZE / QR;
+        constexpr int PF = qmv_pack_factor<BITS>();
+        constexpr int BP = qmv_bytes_per_pack<BITS>();
+        constexpr int VPT = PF * PPT;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int STEP = GS / VPT;
+        constexpr int WB = K_SIZE * BP / PF, WG = K_SIZE / GS;
+        static_assert(PPT == 2 && VPT == 8, "8-bit shared tiles: two packs per lane");
+        const uint n_tile = threadgroup_position_in_grid.z;
+        const uint row0 = threadgroup_position_in_grid.y * uint(NR);
+        const uint lane = thread_index_in_simdgroup;
+        constexpr int CQ = CT * QR;
+        if (int(n_tile) < N_TILES / CT) {
+          const int out_row = int(n_tile) * CQ;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + out_row * WB + int(lane) * PPT * BP;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + out_row * WB + int(lane) * PPT * BP;
+          const int gi = out_row * WG + int(lane) / STEP;
+          float gate[NR * CQ] = {}; float up[NR * CQ] = {};
+          for (int k = 0; k < K_SIZE; k += BLOCK) {
+            uint2 gw[CQ], uw[CQ];
+            T gs_r[CQ], gb_r[CQ], us_r[CQ], ub_r[CQ];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < CQ; ++r) {
+              const int o = r * WB + k / PF * BP, q = gi + r * WG + k / GS;
+              gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+              uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+              gs_r[r] = s_g[q]; gb_r[r] = b_g[q];
+              us_r[r] = s_u[q]; ub_r[r] = b_u[q];
+            }
+            float xv[NR][VPT];
+            float sum[NR];
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < NR; ++b) {
+              sum[b] = pair_load_vector8<T>(
+                  x + size_t(row0 + uint(b)) * K_SIZE + int(lane) * VPT + k, xv[b]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < CQ; ++r) {
+              float wd[8];
+              wide_shared_decode8(gw[r], wd);
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < NR; ++b)
+                gate[b * CQ + r] += wide_shared_qdot8(wd, xv[b], float(gs_r[r]), float(gb_r[r]), sum[b]);
+              wide_shared_decode8(uw[r], wd);
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < NR; ++b)
+                up[b * CQ + r] += wide_shared_qdot8(wd, xv[b], float(us_r[r]), float(ub_r[r]), sum[b]);
+            }
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int b = 0; b < NR; ++b) {
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < CT; ++c) {
+              const int a0 = b * CQ + c * QR;
+              float v4[8] = {gate[a0], gate[a0 + 1], gate[a0 + 2], gate[a0 + 3],
+                             up[a0], up[a0 + 1], up[a0 + 2], up[a0 + 3]};
+              const float s4 = qwen4_lane_sum<8>(v4, lane);
+              const T g = T(s4);
+              const T u = T(simd_shuffle_down(s4, ushort(4)));
+              if (lane < uint(QR)) {
+                const T sv = Qwen4SharedSigmoid()(g);
+                const T v = g * sv;
+                y[int(row0 + uint(b)) * N_SIZE + out_row + c * QR + int(lane)] = v * u;
+              }
+            }
+          }
+        } else {
+          for (int b = 0; b < NR; ++b) {
+            const device T* x_row = x + int(row0 + uint(b)) * K_SIZE;
+            float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            qwen4_qmv_rows<T, BITS2, GS2, PPT2, K_SIZE, N2_SIZE>(x_row, w_l, s_l, b_l, 0, lane, logit);
+            const float r = simd_sum(logit[0]);
+            if (lane == 0) { yl[int(row0 + uint(b))] = T(r); }
+          }
+        }
+        """
+
     /// Headers and route source the grouped wide front reuses.
     static func wideLanesHeader() -> String? { lanesHeader }
     static func wideGroupedHeader() -> String? { lanesHeader + "\n" + pairHeader }

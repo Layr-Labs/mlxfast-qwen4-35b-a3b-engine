@@ -161,9 +161,10 @@ enum Qwen4ExpWideGroupFront {
         guard banks.count == 3 else {
             report(rows, "off: banks unavailable"); return
         }
-        guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
+        guard let stockShared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
+        let shared = pickShared(rows: rows, stock: stockShared, banks: banks)
         guard let l = launches(rows: rows, shared: shared) else {
             report(rows, "off: launches unavailable"); return
         }
@@ -192,6 +193,61 @@ enum Qwen4ExpWideGroupFront {
 
     private static func report(_ rows: Int, _ text: String) {
         FileHandle.standardError.write(Data("[qwen4-wide-grouped-front] \(rows) rows: \(text)\n".utf8))
+    }
+
+    /// The row-tiled shared tiles (`wideSharedTiledLaunch`) where they match the stock shared
+    /// launch bit for bit on three layers' real banks and win a race on cold banks; else stock.
+    private static func pickShared(rows: Int, stock: Launch, banks: [[MLXArray]]) -> Launch {
+        var pick = stock
+        var picked = "stock"
+        for (nr, ct) in [(4, 1), (4, 2), (2, 2), (2, 4)] {
+            guard let tiled = Qwen4ExpExpertFront.wideSharedTiledLaunch(rows: rows, nr: nr, ct: ct)
+            else { continue }
+            let name = "NR=\(nr) CT=\(ct)"
+            let exact = (try? withError { _ in try sharedMatches(tiled, stock, banks, rows: rows) }) ?? false
+            guard exact else { reportShared(rows, "\(name) MISMATCH"); continue }
+            let cases = (0 ..< 3).map { i in
+                frontInputs(banks[i], rows: rows, route: .copy, seed: 0x5346_0000 + 16 * nr + ct + i)
+            }
+            let incumbent = pick
+            let wins = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide shared tiled \(name) vs \(picked) rows=\(rows)", outputs: 2,
+                    timeGraphConstruction: false, trials: 10, cutoff: 0.97
+                ) { alt, i in Array((alt ? tiled : incumbent)(cases[i]).prefix(2)) }
+            }) ?? false
+            if wins { pick = tiled; picked = name }
+        }
+        reportShared(rows, "bit-exact, selected \(picked)")
+        return pick
+    }
+
+    /// `y` and `yl` equal to the stock shared launch's in every bit over three layers and five
+    /// input scales; and, as a negative control, one changed input value must change them.
+    private static func sharedMatches(
+        _ tiled: Launch, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
+    ) throws -> Bool {
+        for (i, b) in banks.enumerated() {
+            for (m, scale) in [Float(1), 4, 0.05, 1e-36, 300].enumerated() {
+                let a = frontInputs(b, rows: rows, route: .random, seed: 0x5346_4300 + 8 * i + m, scale: scale)
+                let want = stock(a), got = tiled(a)
+                guard want.count == 5, got.count == 5,
+                    try Qwen4ExpExpertFront.matches(Array(want.prefix(2)), Array(got.prefix(2)))
+                else { return false }
+            }
+        }
+        var a = frontInputs(banks[1], rows: rows, route: .random, seed: 0x5346_4E43)
+        let want = stock(a)
+        var bump = [Float](repeating: 0, count: rows * 2048)
+        bump[(rows - 1) * 2048 + 777] = 1
+        a[0] = a[0] + MLXArray(bump, [1, rows, 2048]).asType(.bfloat16)
+        let got = tiled(a)
+        guard want.count == 5, got.count == 5 else { return false }
+        return try !Qwen4ExpExpertFront.matches(Array(want.prefix(2)), Array(got.prefix(2)))
+    }
+
+    private static func reportShared(_ rows: Int, _ text: String) {
+        FileHandle.standardError.write(Data("[qwen4-wide-shared-tiled] \(rows) rows: \(text)\n".utf8))
     }
 
     /// The stock front's weight inputs `w_g, s_g, b_g, w_u, s_u, b_u, w_l, s_l,
