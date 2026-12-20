@@ -8,7 +8,9 @@ import MLXLMCommon
 /// text uses them. Most of today's shapes were chosen on four rows. Every output keeps its products, its order of
 /// additions and its roundings; only the grouping changes.
 ///
-/// `DARKBLOOM_QWEN4_SMALL_<LAUNCH>_<ROWS>`, ROWS 2 or 3, all off by default:
+/// `DARKBLOOM_QWEN4_SMALL_<LAUNCH>_<ROWS>`, ROWS 2 or 3. The shapes are on by
+/// default (the ranked runner sets no environment); `0`/`off`/`false`/`no`
+/// restores today's shape for that launch and width:
 /// - `IN`, `OUT`: `RxS`, the DeltaNet input projection and the output
 ///   projections. R output rows a SIMD group (R times ROWS at most 16), S SIMD
 ///   groups a threadgroup (1, 2 or 4).
@@ -24,14 +26,25 @@ import MLXLMCommon
 enum Qwen4ExpSmallRows {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
+    /// Shapes used when the environment does not override them: four rows a
+    /// SIMD group (or four rows a threadgroup) for the two- and three-row
+    /// windows, and four down rows a threadgroup for the two-row mixer.
+    private static func defaultNumbers(_ launch: String, _ rows: Int) -> [Int]? {
+        switch launch {
+        case "IN", "OUT", "FRONT", "TAIL": return [4, 1]
+        case "MIXER": return rows == 2 ? [4] : [1]
+        default: return nil
+        }
+    }
+
     private static func numbers(_ launch: String, _ rows: Int, count: Int) -> [Int]? {
         guard rows == 2 || rows == 3 else { return nil }
         let key = "DARKBLOOM_QWEN4_SMALL_\(launch)_\(rows)"
         guard
             let raw = Qwen4ExpEnvironment.snapshot[key]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            !raw.isEmpty, raw != "0"
-        else { return nil }
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return defaultNumbers(launch, rows) }
+        if raw.isEmpty || ["0", "off", "false", "no"].contains(raw) { return nil }
         let parts = raw.split(separator: "x").compactMap { Int($0) }
         return parts.count == count ? parts : nil
     }
@@ -58,7 +71,7 @@ enum Qwen4ExpSmallRows {
         guard rows == 2 || rows == 3 else { return nil }
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(rows)"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else { return 1 }
+        guard let raw, !raw.isEmpty else { return rows == 2 ? 4 : 1 }
         guard let n = numbers("MIXER", rows, count: 1)?.first, n == 1 || (n == 4 && rows == 2)
         else { return nil }
         return n
