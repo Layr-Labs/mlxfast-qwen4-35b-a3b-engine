@@ -123,7 +123,7 @@ extension Qwen4ExpExpertFront {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_FRONT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force" { return (true, true) }
-        return (!["0", "false", "off", "no"].contains(raw ?? ""), false)
+        return (!["0", "false", "off", "no"].contains(raw ?? ""), true)
     }()
     static var pairDedupEnabled: Bool { pairDedupMode.enabled }
 

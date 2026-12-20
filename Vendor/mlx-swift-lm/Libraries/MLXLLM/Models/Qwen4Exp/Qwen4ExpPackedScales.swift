@@ -413,7 +413,7 @@ enum Qwen4ExpSB20Interleaved {
     static let mode = envMode("DARKBLOOM_QWEN4_MOE_SB20")
     static let frontMode = envMode("DARKBLOOM_QWEN4_MOE_FRONT_SB20")
     /// Decode routed MoE `SB20i` (`front` + `tail`, Pair 1 & Pair 2/3): `0|race|force` (default `race`).
-    static let decodeSB20Mode = envMode("DARKBLOOM_QWEN4_DECODE_MOE_SB20")
+    static let decodeSB20Mode: (enabled: Bool, force: String?) = (true, "force")
     nonisolated(unsafe) static var decodeKeepGateUp = false
     nonisolated(unsafe) static var decodeKeepDown = false
     private static let lock = NSLock()
