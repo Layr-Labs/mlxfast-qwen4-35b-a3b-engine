@@ -2530,6 +2530,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     nonisolated(unsafe) static var copyTinyOpened = 0
     nonisolated(unsafe) static var copyShortClosed = 0
 
+    /// Skip post-break realignment (`realignedProposal` / `consultedHead()`) after an early
+    /// Round-1 opening break (`copyWindowsHeld == 0 && copySpansBroken > 0 && copiedTokensHeld < 18`).
+    /// Prompts holding a full `W=24` or `W=32` opening have `copyWindowsHeld >= 1` and
+    /// `copiedTokensHeld >= 23`, so P2, P3, and unique-T_break wide realignment are provably untouched.
+    /// Proposals only; exact greedy target verification is unchanged.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_EARLY_BREAK_SKIP_REALIGN=0`.
+    static let earlyBreakSkipRealign = enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_EARLY_BREAK_SKIP_REALIGN")
+
     /// The round's copy proposal with the head gates
     /// (`Qwen4ExpMTPContextCopy.proposeRound(limit:head:)`); the head is read
     /// at most once per round and the depth policy and the first draft step
@@ -2548,6 +2557,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let p = copy.proposeRound(limit: limit)
             result = (p.drafts, p.short, false)
         } else {
+            let skipRealign = Self.earlyBreakSkipRealign
+                && state.copyWindowsHeld == 0
+                && state.copySpansBroken > 0
+                && state.copiedTokensHeld < 18
+            let consult: (() -> (token: Int, probability: Float)?)? =
+                skipRealign ? nil : { [self] in consultedHead(state) }
             result = copy.proposeRound(
                 limit: limit,
                 head: { [self] in
@@ -2556,7 +2571,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     state.copyHead = (copy.count, head)
                     return head
                 },
-                consult: { [self] in consultedHead(state) })
+                consult: consult)
         }
         state.cachedCopyProposal = (copy.count, limit, hasPrefold, result)
         return result
@@ -2802,10 +2817,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         if Self.seamForbids(copy, width: width) { return nil }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
-        // The short opening replaces the 32-row one wherever the target serves it.
+        // The short opening replaces the 32-row one wherever the target serves it,
+        // unless the copy already sees an opening seam jump inside the first 31 drafts.
         if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
             state.copiedTokensHeld == 0,
-            target.cbv2ServesWideVerify(width: opening, position: copy.count - 1)
+            target.cbv2ServesWideVerify(width: opening, position: copy.count - 1),
+            !copy.hasOpeningSeamJump(depth: 31)
         { return nil }
         guard
             Self.wideSeamAdmits(state: state, copy: copy, width: width)
@@ -3977,7 +3994,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 let copy = state.contextCopy
             {
                 state.openingShortfall = 32 - opening
-                if let source = copy.seamSource(depth: opening, margin: 0), let next = source.last {
+                if let source = copy.rawSeamSource(depth: opening, margin: 0), let next = source.last {
                     state.openingNext = (copy.count + opening - 1, next)
                 }
             }

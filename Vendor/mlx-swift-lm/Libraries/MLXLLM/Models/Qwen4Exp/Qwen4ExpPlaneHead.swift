@@ -493,7 +493,7 @@ let probes = Self.probes(rows: rows, limit: limit, sources: sources)
 // K2: the new seed / rescue launches against today's V3 route,
 // every output (tokens, flags, the whole scan state) bit for bit
 // on every probe; any difference keeps today's route. Two and three
-// rows only: at four rows (copied text) the base's form was faster.
+// rows only. Four rows keep the original seed and have a separate scorer choice.
 var useK2 = false
 if v3, rows < 4, Self.k2SeedWide || Self.k2RescueSplit {
 let k2 = Self.routeV3(
@@ -717,6 +717,11 @@ rows: Int, limit: Int, k2: Bool = false, fp16: Bool = false, f16Factors: Bool = 
 let partCount = (limit + 15) / 16
 let seedWide = k2 && k2SeedWide ? seedV3WideKernel : nil
 let rescueSplit = k2 && k2RescueSplit ? rescueV3SplitKernel : nil
+// Only change a three-row route after it passes the K2 checks.
+// The four-row route uses the existing full-head token and flag checks.
+let paired = useNarrowPairRescue && (rows == 4 || (rows == 3 && rescueSplit != nil))
+let rescueGroups = paired ? 2 : (rescueSplit == nil ? 1 : 4)
+let scorer = paired ? narrowPairRescueKernel : (rescueSplit ?? rescueV3Kernel)
 let shape: [(String, any KernelTemplateArg)] = [
 ("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit), ("PART_COUNT", partCount),
 ]
@@ -739,10 +744,10 @@ template: shape,
 grid: (seedWide == nil ? 256 : 1024, 1, rows),
 threadGroup: (seedWide == nil ? 256 : 1024, 1, 1),
 outputShapes: [[rows]], outputDTypes: [.uint32]),
-rescue: (rescueSplit ?? rescueV3Kernel).prepare(
+rescue: scorer.prepare(
 template: [("T", DType.bfloat16), ("TC", rows), ("LIMIT", limit)],
-grid: (32, rescueSplit == nil ? 1 : 4, (limit + 127) / 128),
-threadGroup: (32, rescueSplit == nil ? 1 : 4, 1),
+grid: (32, rescueGroups, (limit + 127) / 128),
+threadGroup: (32, rescueGroups, 1),
 outputShapes: [[5 * rows + 1]], outputDTypes: [.uint32], initValue: 0),
 merge: mergeKernel.prepare(
 template: [("TC", rows)],
@@ -2457,10 +2462,131 @@ outputNames: ["bars"],
                 """ + (seed ?? seedV3Source),
 header: headerV3, ensureRowContiguous: true)
 }()
+// Leave the previously checked single-SIMD and split implementations
+// available. The existing width-specific comparison still gates this path.
+private static let useWidePairRescue = k2RescueSplit
+    && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PAIR_RESCUE"] != "0"
+private static let widePairRescueHeader = """
+        // One or two requested positions share four physical weight rows.
+        // Three bytes encode four 6-bit weights. Mask the six fragments of
+        // these same bytes directly, in the order consumed by plane_dot.
+        template <typename T, int B>
+        inline void plane_compact(const device uint* w, const device T* scales, const device T* biases,
+                                  const device float* terms, uint tile, uint a, uint b, uint lane,
+                                  thread float (&r0)[4], thread float (&r1)[4]) {
+          const device ushort* base = (const device ushort*)w + tile * 4u * 768u + lane * 3u;
+          for (uint k = 0; k < 8; ++k) {
+            const device float* x0 = terms + (a * 8u + k) * 288u;
+            const device float* x1 = terms + (b * 8u + k) * 288u;
+            float xt[8], yt[8];
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
+              xt[i] = x0[8u * lane + i];
+              if constexpr (B == 2) yt[i] = x1[8u * lane + i];
+            }
+            plane_scale(xt);
+            if constexpr (B == 2) plane_scale(yt);
+            const float sum0 = x0[256u + lane];
+            const float sum1 = (B == 2) ? x1[256u + lane] : 0.0f;
+            _Pragma("clang loop unroll(full)") for (uint r = 0; r < 4; ++r) {
+              const device ushort* v = base + k * 96u + r * 768u;
+              float wf[12];
+              const device uchar* bytes = (const device uchar*)v;
+              _Pragma("clang loop unroll(full)") for (uint d = 0; d < 2; ++d) {
+                const uint a0 = bytes[3 * d], a1 = bytes[3 * d + 1], a2 = bytes[3 * d + 2];
+                wf[6 * d] = float(a0 & 63u);
+                wf[6 * d + 1] = float(a0 & 192u);
+                wf[6 * d + 2] = float(a1 & 15u);
+                wf[6 * d + 3] = float(a1 & 240u);
+                wf[6 * d + 4] = float(a2 & 3u);
+                wf[6 * d + 5] = float(a2 & 252u);
+              }
+              const uint ix = (tile * 4u + r) * 32u + k * 4u + lane / 8u;
+              const float scale = float(scales[ix]), bias = float(biases[ix]);
+              r0[r] += plane_dot(wf, xt, scale, bias, sum0);
+              if constexpr (B == 2) r1[r] += plane_dot(wf, yt, scale, bias, sum1);
+            }
+          }
+        }
+        template <typename T, int N>
+        inline void plane_compact_store(device atomic_uint* out, uint threshold, uint tile,
+                                        uint pos, uint lane, int count, thread float (&partial)[4]) {
+          const T value = T(qwen4_lane_sum<4>(partial, lane));
+          if (int(lane) < count) {
+            if (!plane_finite(value)) {
+              atomic_store_explicit(&out[4u * uint(N) + pos], 1u, memory_order_relaxed);
+            } else {
+              const uint key = plane_key(value);
+              if (key >= threshold) {
+                const uint id = tile * 4u + lane;
+                atomic_fetch_max_explicit(&out[pos * 4u + (id >> 16)], (key << 16) | (65535u - (id & 65535u)),
+                                          memory_order_relaxed);
+              }
+            }
+          }
+        }
+        """
+private static let widePairRescueBody = """
+        static_assert(TC == 3 || TC == 4 || TC == 8, "Invalid number of rescue positions");
+        const uint lane = thread_index_in_simdgroup;
+        const uint k2_sg = simdgroup_index_in_threadgroup;
+        const uint first = threadgroup_position_in_grid.z * 32u;
+        uint wanted = 0u;
+        if ((first + lane) * 4u < uint(LIMIT)) {
+          for (int t = 0; t < TC; ++t) {
+            if (uint(limits[(first + lane) * uint(TC) + uint(t)]) >= seeds[t]) wanted |= 1u << t;
+          }
+        }
+        uint hits = simd_or(wanted != 0u ? 1u << lane : 0u);
+        if (hits == 0u) return;
+        if (lane == 0u && k2_sg == 0u) {
+          atomic_fetch_add_explicit(&state[TC * 5], popcount(hits), memory_order_relaxed);
+        }
+        // Two groups for 3/4 rows, four for 8 rows. A single group owns each
+        // tile and each pair is visited in ascending token order.
+        uint k2_rank = 0u;
+        while (hits != 0u) {
+          const uint at = ctz(hits);
+          hits &= hits - 1u;
+          if ((k2_rank++ & (TC == 8 ? 3u : 1u)) != k2_sg) continue;
+          const uint tile = first + at;
+          const uint open = simd_shuffle(wanted, ushort(at));
+          const int ids = metal::min(4, LIMIT - int(tile) * 4);
+          uint mask = open;
+          while (mask != 0u) {
+            const uint a = ctz(mask);
+            mask &= mask - 1u;
+            const uint b = mask != 0u ? ctz(mask) : a;
+            float u[4] = {}, v[4] = {};
+            if (mask == 0u) {
+              plane_compact<T, 1>(w, scales, biases, terms, tile, a, a, lane, u, v);
+            } else {
+              plane_compact<T, 2>(w, scales, biases, terms, tile, a, b, lane, u, v);
+            }
+            plane_compact_store<T, TC>(state, seeds[a], tile, a, lane, ids, u);
+            if (mask != 0u) {
+              plane_compact_store<T, TC>(state, seeds[b], tile, b, lane, ids, v);
+              mask &= mask - 1u;
+            }
+          }
+        }
+        """
+private static let useNarrowPairRescue = k2RescueSplit
+    && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_NARROW_PAIR_RESCUE"] != "0"
+
+private static let narrowPairRescueKernel = MLXFast.metalKernel(
+    name: "qwen4_plane_rescue_narrow_pairs",
+    inputNames: ["terms", "limits", "seeds", "w", "scales", "biases"],
+    outputNames: ["state"],
+    source: widePairRescueBody, header: headerV3 + widePairRescueHeader + "\n",
+    ensureRowContiguous: true, atomicOutputs: true)
+
 private static let wideRescue32Kernel: MLXFast.MLXFastKernel = {
 let split = k2RescueSplit ? rescueV3SplitSource : nil
+let pair = useWidePairRescue
+let prelude = pair ? headerV3 + widePairRescueHeader + "\n" : headerV3
+let body = pair ? widePairRescueBody : (split ?? rescueV3Source)
 return MLXFast.metalKernel(
-name: "qwen4_plane_rescue32",
+name: pair ? "qwen4_plane_rescue_pairs" : "qwen4_plane_rescue32",
 inputNames: ["all_terms", "bounds", "bars", "w", "scales", "biases"],
 outputNames: ["states"],
             source: """
@@ -2470,8 +2596,8 @@ outputNames: ["states"],
                 auto seeds = bars + plane * 8u;
                 auto state = states + plane * 41u;
 
-                """ + (split ?? rescueV3Source),
-header: headerV3, ensureRowContiguous: true, atomicOutputs: true)
+                """ + body,
+header: prelude, ensureRowContiguous: true, atomicOutputs: true)
 }()
 private static func wideSeedsRescueLaunches(rows: Int, limit: Int, pc: Int, limTiles: Int)
 -> (seeds: MLXFast.MLXFastKernel.Launch, rescue: MLXFast.MLXFastKernel.Launch)

@@ -176,11 +176,665 @@ final class Qwen4ExpMTPContextCopy {
     private var lastLongAnchor: Anchor?
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// Master kill switch (`DARKBLOOM_QWEN4_MTP_SEAM_CROSS=0/off/false/no`):
+    /// disables opening-window multi-token deletion crossing, restoring verbatim
+    /// proposals. Proposals/width only; target verifies every committed token.
+    nonisolated(unsafe) static var seamCrossEnabled: Bool = !off("DARKBLOOM_QWEN4_MTP_SEAM_CROSS")
+
+    /// Default target deletion width (`0` = scan all `3...8`; `3...8` = pin single width `k`).
+    /// Single-constant parameterisation for Reading-B `d in 3...8` opening-window crossing.
+    static let defaultSeamDeleteWidth = 0
+
+    /// Runtime override (`DARKBLOOM_QWEN4_MTP_SEAM_DELETE_WIDTH=0|3..8`).
+    nonisolated(unsafe) static var seamDeleteWidth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_SEAM_DELETE_WIDTH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let v = Int(raw), v == 0 || (3 ... 8).contains(v) else {
+            return defaultSeamDeleteWidth
+        }
+        return v
+    }()
+
+    /// R1: Generalized observed prior `k`-token deletion (legacy `158f5b1` O1 +
+    /// new shorter context, boundary slack, earlier prompt, and wider templates).
+    /// Kill: `DARKBLOOM_QWEN4_MTP_SEAM_PRIOR_SKIP=0`.
+    nonisolated(unsafe) static var seamPriorSkipEnabled: Bool =
+        seamCrossEnabled && !off("DARKBLOOM_QWEN4_MTP_SEAM_PRIOR_SKIP")
+
+    /// Legacy `158f5b1` framed-template toggle (`DARKBLOOM_QWEN4_MTP_SEAM_PRIOR_TEMPLATE=0` disables).
+    nonisolated(unsafe) static var seamPriorTemplateEnabled: Bool =
+        seamPriorSkipEnabled && !off("DARKBLOOM_QWEN4_MTP_SEAM_PRIOR_TEMPLATE")
+
+    /// Legacy `158f5b1` BPE-impossible 2-token artifact pair toggle
+    /// (`DARKBLOOM_QWEN4_MTP_SEAM_ARTIFACT_PAIR=0` disables).
+    nonisolated(unsafe) static var seamArtifactPairEnabled: Bool =
+        seamCrossEnabled && !off("DARKBLOOM_QWEN4_MTP_SEAM_ARTIFACT_PAIR")
+    static let seamPriorMinContext = 6
+
+    /// R2: Own-seam `k`-token boundary marker (`tokens[(tStart - shift - k)..<(tStart - shift)]`,
+    /// exact or digit-incremented variant, absent from the copied prefix).
+    /// Kill: `DARKBLOOM_QWEN4_MTP_SEAM_OWN_BOUNDARY=0`.
+    nonisolated(unsafe) static var seamOwnBoundaryEnabled: Bool =
+        seamCrossEnabled && !off("DARKBLOOM_QWEN4_MTP_SEAM_OWN_BOUNDARY")
+
+    /// R3: Contiguous `k`-token source stutter (`S + S`, non-periodic, absent from copied prefix).
+    /// Kill: `DARKBLOOM_QWEN4_MTP_SEAM_STUTTER=0`.
+    nonisolated(unsafe) static var seamStutterEnabled: Bool =
+        seamCrossEnabled && !off("DARKBLOOM_QWEN4_MTP_SEAM_STUTTER")
+
+    /// R4: Pre-source delimited or recurring document tag (`S` in `tokens[0 ..< sStart]`).
+    /// Opt-in only (`DARKBLOOM_QWEN4_MTP_SEAM_PRE_SPAN=1` enables): default OFF because
+    /// structured documents (e.g., repeated JSON/code declarations) legitimately repeat
+    /// field patterns across `tokens[0 ..< sStart]` and the copied stretch.
+    nonisolated(unsafe) static var seamPreSpanEnabled: Bool = {
+        guard seamCrossEnabled else { return false }
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_SEAM_PRE_SPAN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "on", "true", "yes"].contains(raw ?? "")
+    }()
+
+    /// Skip `consultedHead()` during wide post-break realignment when the newly committed
+    /// break token (`hit.replaced`) uniquely identifies a tight resume point `q` inside
+    /// `low ... high` (`tokens[q - 1] == hit.replaced`) with a full `limit`-token suffix.
+    /// Proposals only; exact greedy target verification is unchanged.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_REALIGN_UNIQUE_BYPASS=0`.
+    nonisolated(unsafe) static var realignUniqueBypassEnabled: Bool =
+        !off("DARKBLOOM_QWEN4_MTP_REALIGN_UNIQUE_BYPASS")
+
+    private static var targetDeleteWidths: [Int] {
+        seamDeleteWidth == 0 ? [8, 7, 6, 5, 4, 3] : [seamDeleteWidth]
+    }
+
+    private struct SeamJumpPlan {
+        let at: Int
+        let skip: Int
+        let ownSeam: Int
+    }
+    private var jumpTarget: Int?
+    private var jumpOwnSeam: Int?
+    /// Exclusive upper bound of the opening observed copy round's accepted prefix.
+    /// Scopes `findSeamJump` strictly to the opening window and its accepted drafts,
+    /// protecting subsequent rounds (`W=96`, post-break `W=104`) and correction tokens.
+    private var openingAcceptedEnd: Int?
+    /// Planned jump from the opening spliced proposal, reused inside `record()` only
+    /// within the verified accepted prefix (`end < openingAcceptedEnd`).
+    private var pendingJump: (targetPos: Int, expectedSource: Int, skip: Int, ownSeam: Int)?
+
+    private static func isArtifactPair(_ a: Int32, _ b: Int32, next: Int32) -> Bool {
+        let isDigit = next >= 15 && next <= 24
+        let isNewline = next == 198 || next == 271
+        guard !isDigit, !isNewline else { return false }
+        if a == 220 && b == 220 { return true }
+        if (a == 198 || a == 271) && b == 220 { return true }
+        return false
+    }
+
+    private func tokensEqual(_ a: Int, _ b: Int, count: Int) -> Bool {
+        guard count > 0, a >= 0, b >= 0, a + count <= tokens.count, b + count <= tokens.count
+        else { return false }
+        for o in 0 ..< count {
+            if tokens[a + o] != tokens[b + o] { return false }
+        }
+        return true
+    }
+
+    private func isNonDegenerate(_ start: Int, count: Int) -> Bool {
+        guard count >= 2, start >= 0, start + count <= tokens.count else { return false }
+        let first = tokens[start]
+        for o in 1 ..< count {
+            if tokens[start + o] != first { return true }
+        }
+        return false
+    }
+
+    private func containsExactSpan(
+        _ needleStart: Int, count: Int, in rangeStart: Int, through rangeEnd: Int
+    ) -> Bool {
+        guard count > 0, needleStart >= 0, needleStart + count <= tokens.count,
+            rangeStart >= 0, rangeEnd < tokens.count, rangeEnd - count + 1 >= rangeStart
+        else { return false }
+        for j in rangeStart ... (rangeEnd - count + 1) {
+            if tokensEqual(j, needleStart, count: count) { return true }
+        }
+        return false
+    }
+
+    private func overlapMatches(at: Int, end: Int, skip: Int) -> Bool {
+        guard at < end + 1 else { return true }
+        for p in at ..< (end + 1) {
+            let shifted = p + skip
+            if shifted < 0 || shifted >= tokens.count || tokens[p] != tokens[shifted] {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func jumpedAnchor(tail: Int) -> (sourceEnd: Int, ownSeam: Int)? {
+        guard Self.seamCrossEnabled, jumpTarget != nil, let own = jumpOwnSeam,
+            let a = lastLongAnchor, a.targetEnd == tail, a.sourceEnd < own
+        else { return nil }
+        return (a.sourceEnd, own)
+    }
+
+    /// Exact `158f5b1` (`w20/seam-b-m3`) opening-window crossing logic, preserved
+    /// verbatim as a fast path so every plan `158f5b1` returns is returned identically.
+    private func findLegacySeamJump(
+        tail: Int, end: Int, sStart: Int, tStart: Int, j0: Int, ownSeam: Int,
+        horizon: Int, forRecord: Bool
+    ) -> SeamJumpPlan? {
+        if Self.seamPriorSkipEnabled {
+            let minCtx = Self.seamPriorMinContext
+            // 1a. Observed prior deletion (`d in 2...8`).
+            for d in 2 ... 8 {
+                guard sStart - d >= minCtx, tStart >= minCtx else { continue }
+                var ctxOK = true
+                for j in 0 ..< minCtx {
+                    if tokens[sStart - d - 1 - j] != tokens[tStart - 1 - j] {
+                        ctxOK = false
+                        break
+                    }
+                }
+                guard ctxOK else { continue }
+                let sBase = sStart - d
+                var seenInCopied = false
+                if tail - d + 1 >= tStart {
+                    for j in tStart ... (tail - d + 1) {
+                        var eq = true
+                        for o in 0 ..< d {
+                            if tokens[j + o] != tokens[sBase + o] { eq = false; break }
+                        }
+                        if eq { seenInCopied = true; break }
+                    }
+                }
+                guard !seenInCopied else { continue }
+                let scanStart = forRecord ? max(sStart, end + 1 - (d - 1)) : (end + 1)
+                let scanEnd = min(end + horizon, ownSeam - d)
+                guard scanStart <= scanEnd else { continue }
+                for at in scanStart ... scanEnd {
+                    var eq = true
+                    for o in 0 ..< d {
+                        if tokens[at + o] != tokens[sBase + o] { eq = false; break }
+                    }
+                    guard eq else { continue }
+                    if forRecord, at < end + 1 {
+                        var overlapOK = true
+                        for p in at ..< (end + 1) {
+                            if p + d >= tokens.count || tokens[p] != tokens[p + d] {
+                                overlapOK = false
+                                break
+                            }
+                        }
+                        guard overlapOK else { continue }
+                    }
+                    return SeamJumpPlan(at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                }
+                if Self.seamPriorTemplateEnabled {
+                    let prev = tokens[sBase - 1]
+                    func matchesTemplate(_ pos: Int, requireNextDigit: Bool) -> Bool {
+                        guard pos >= 1, pos + d <= tokens.count, tokens[pos - 1] == prev
+                        else { return false }
+                        var diffs = 0
+                        var diffIdx = -1
+                        for o in 0 ..< d where tokens[pos + o] != tokens[sBase + o] {
+                            diffs += 1
+                            diffIdx = o
+                            if diffs > 1 { return false }
+                        }
+                        guard diffs == 1 else { return false }
+                        if d == 2 {
+                            let a = tokens[sBase + diffIdx]
+                            let b = tokens[pos + diffIdx]
+                            guard a >= 15, a <= 24, b >= 15, b <= 24 else { return false }
+                            if requireNextDigit { return b == a + 1 }
+                        }
+                        return true
+                    }
+                    var templateSeen = false
+                    if tail - d + 1 >= tStart + 1 {
+                        for j in (tStart + 1) ... (tail - d + 1) {
+                            if matchesTemplate(j, requireNextDigit: false) {
+                                templateSeen = true
+                                break
+                            }
+                        }
+                    }
+                    if !templateSeen {
+                        for at in scanStart ... scanEnd {
+                            guard matchesTemplate(at, requireNextDigit: true) else { continue }
+                            if forRecord, at < end + 1 {
+                                var overlapOK = true
+                                for p in at ..< (end + 1) {
+                                    if p + d >= tokens.count || tokens[p] != tokens[p + d] {
+                                        overlapOK = false
+                                        break
+                                    }
+                                }
+                                guard overlapOK else { continue }
+                            }
+                            return SeamJumpPlan(
+                                at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                        }
+                    }
+                }
+            }
+            // 1b. Observed prior repeat (`k in 2...3`, `skip = -k`).
+            for k in 2 ... 3 {
+                guard sStart >= minCtx, tStart >= minCtx + k, sStart + k <= end + 1 else { continue }
+                var repOK = true
+                for o in 0 ..< k {
+                    if tokens[tStart - k + o] != tokens[sStart + o] { repOK = false; break }
+                }
+                guard repOK else { continue }
+                var ctxOK = true
+                for j in 0 ..< minCtx {
+                    if tokens[sStart - 1 - j] != tokens[tStart - k - 1 - j] {
+                        ctxOK = false
+                        break
+                    }
+                }
+                guard ctxOK else { continue }
+                let rBase = sStart
+                var unrepeated = false
+                if tail - k >= tStart + k {
+                    var j = tStart + k
+                    while j <= tail - k {
+                        var eq = true
+                        for o in 0 ..< k {
+                            if tokens[j + o] != tokens[rBase + o] { eq = false; break }
+                        }
+                        if eq {
+                            var doubled = j + 2 * k - 1 <= tail
+                            if doubled {
+                                for o in 0 ..< k {
+                                    if tokens[j + k + o] != tokens[rBase + o] {
+                                        doubled = false
+                                        break
+                                    }
+                                }
+                            }
+                            if !doubled { unrepeated = true; break }
+                            j += 2 * k
+                        } else {
+                            j += 1
+                        }
+                    }
+                }
+                guard !unrepeated else { continue }
+                let scanStart = forRecord ? max(k, end + 1 - (k - 1)) : max(k, end + 1)
+                let scanEnd = min(end + horizon, ownSeam)
+                guard scanStart <= scanEnd else { continue }
+                for at in scanStart ... scanEnd {
+                    guard at >= k, at < tokens.count else { continue }
+                    var eq = true
+                    for o in 0 ..< k {
+                        if tokens[at - k + o] != tokens[rBase + o] { eq = false; break }
+                    }
+                    guard eq else { continue }
+                    if at + k <= tokens.count {
+                        var already = true
+                        for o in 0 ..< k {
+                            if tokens[at + o] != tokens[rBase + o] { already = false; break }
+                        }
+                        if already { continue }
+                    }
+                    if forRecord, at < end + 1 {
+                        var overlapOK = true
+                        for p in at ..< (end + 1) {
+                            if p - k < 0 || tokens[p] != tokens[p - k] {
+                                overlapOK = false
+                                break
+                            }
+                        }
+                        guard overlapOK else { continue }
+                    }
+                    return SeamJumpPlan(at: forRecord ? (end + 1) : at, skip: -k, ownSeam: ownSeam)
+                }
+            }
+        }
+        if Self.seamArtifactPairEnabled {
+            var artifact: (Int32, Int32)?
+            if j0 >= 1, j0 + 1 < tokens.count,
+                Self.isArtifactPair(tokens[j0 - 1], tokens[j0], next: tokens[j0 + 1])
+            {
+                artifact = (tokens[j0 - 1], tokens[j0])
+            } else if j0 >= 2, j0 < tokens.count,
+                Self.isArtifactPair(tokens[j0 - 2], tokens[j0 - 1], next: tokens[j0])
+            {
+                artifact = (tokens[j0 - 2], tokens[j0 - 1])
+            }
+            if let (p0, p1) = artifact {
+                var seenInCopied = false
+                if tail >= j0 + 3 {
+                    for j in (j0 + 1) ... (tail - 2) {
+                        if tokens[j] == p0, tokens[j + 1] == p1,
+                            Self.isArtifactPair(p0, p1, next: tokens[j + 2])
+                        {
+                            seenInCopied = true
+                            break
+                        }
+                    }
+                }
+                if !seenInCopied {
+                    let scanStart = forRecord ? max(sStart, end) : (end + 1)
+                    let scanEnd = min(end + horizon, ownSeam - 2)
+                    if scanStart <= scanEnd {
+                        for at in scanStart ... scanEnd {
+                            guard at + 2 < tokens.count, tokens[at] == p0, tokens[at + 1] == p1,
+                                Self.isArtifactPair(p0, p1, next: tokens[at + 2])
+                            else { continue }
+                            if forRecord, at < end + 1 {
+                                guard at + 2 < tokens.count, tokens[at] == tokens[at + 2]
+                                else { continue }
+                            }
+                            return SeamJumpPlan(
+                                at: forRecord ? (end + 1) : at, skip: 2, ownSeam: ownSeam)
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Detect a general `k`-token forward deletion (`k in targetDeleteWidths`)
+    /// inside the opening `W=32` horizon. Runs `158f5b1`'s exact logic first
+    /// (`findLegacySeamJump`), then falls through on `nil` to the new R1-R4 rules.
+    /// Scoped strictly to the opening copy round and its accepted prefix. Pure.
+    private func findSeamJump(
+        tail: Int, end: Int, depth: Int, forRecord: Bool = false
+    ) -> SeamJumpPlan? {
+        guard Self.seamCrossEnabled, depth > 0, end >= Self.maximumMatch - 1, end < tail
+        else { return nil }
+        if forRecord {
+            guard let stop = openingAcceptedEnd, tail + 1 < stop else { return nil }
+        } else if openingAcceptedEnd != nil {
+            return nil
+        }
+        var matched = 0
+        while matched <= end && tokens[end - matched] == tokens[tail - matched] {
+            matched += 1
+        }
+        guard matched >= Self.maximumMatch else { return nil }
+        let tStart = tail - matched + 1
+        if let jt = jumpTarget, tStart == jt { return nil }
+        let sStart = end - matched + 1
+        let j0 = tail - matched
+        let ownSeam = j0 - 1
+        guard ownSeam > end + 1 else { return nil }
+        let horizon = forRecord ? 1 : min(depth, 31)
+        if let legacy = findLegacySeamJump(
+            tail: tail, end: end, sStart: sStart, tStart: tStart, j0: j0, ownSeam: ownSeam,
+            horizon: horizon, forRecord: forRecord)
+        {
+            return legacy
+        }
+        let widths = Self.targetDeleteWidths
+
+        // R1: Generalized observed prior `d`-token deletion (direct at `tStart` with
+        // boundary slack, or earlier in `tokens[0 ..< tStart]`).
+        if Self.seamPriorSkipEnabled {
+            for d in widths {
+                let scanStart = forRecord ? max(sStart, end + 1 - (d - 1)) : (end + 1)
+                let scanEnd = min(end + horizon, ownSeam - d)
+                guard scanStart <= scanEnd else { continue }
+
+                var priorBases: [(base: Int, allowTemplate: Bool)] = []
+                if sStart - d >= 4, tStart >= 4,
+                    tokensEqual(sStart - d - 4, tStart - 4, count: 4)
+                {
+                    priorBases.append((sStart - d, true))
+                } else if sStart - d - 1 >= 5, tStart - 1 >= 5,
+                    tokens[sStart - d - 1] != tokens[tStart - 1],
+                    tokensEqual(sStart - d - 6, tStart - 6, count: 5)
+                {
+                    priorBases.append((sStart - d, true))
+                } else if sStart - d >= 3, tStart >= 3,
+                    tokensEqual(sStart - d - 3, tStart - 3, count: 3)
+                {
+                    priorBases.append((sStart - d, false))
+                }
+                if priorBases.isEmpty, tStart >= 12, sStart >= d + 10 {
+                    let backMax = min(32, tStart - 6)
+                    if backMax >= 5 {
+                        for gap in 5 ... backMax {
+                            let tPrev = tStart - 1 - gap
+                            guard tPrev >= 5, tPrev + 4 < tStart else { continue }
+                            guard let ends = index[
+                                Self.key(tokens[tPrev - 2], tokens[tPrev - 1], tokens[tPrev])]
+                            else { continue }
+                            var examined = 0
+                            var foundBase = -1
+                            for rawEnd in ends.reversed() {
+                                let sPrev = Int(rawEnd)
+                                if sPrev >= sStart - d || sPrev < 5 { continue }
+                                examined += 1
+                                if examined > Self.candidates { break }
+                                guard sPrev + 1 + d + 4 <= sStart else { continue }
+                                guard tokens[sPrev + 1] != tokens[tPrev + 1] else { continue }
+                                if tokensEqual(sPrev - 5, tPrev - 5, count: 6),
+                                    tokensEqual(sPrev + 1 + d, tPrev + 1, count: 4)
+                                {
+                                    foundBase = sPrev + 1
+                                    break
+                                }
+                            }
+                            if foundBase >= 0 {
+                                priorBases.append((foundBase, true))
+                                break
+                            }
+                        }
+                    }
+                }
+
+                for entry in priorBases {
+                    let sBase = entry.base
+                    // R1-exact: `S` absent from copied stretch `tokens[tStart...tail]`.
+                    if !containsExactSpan(sBase, count: d, in: tStart, through: tail) {
+                        for at in scanStart ... scanEnd {
+                            guard tokensEqual(at, sBase, count: d) else { continue }
+                            guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                            else { continue }
+                            return SeamJumpPlan(
+                                at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                        }
+                    }
+                    guard entry.allowTemplate else { continue }
+                    // R1-template: Hamming-1 (any slot) OR outer-framed Hamming<=2 (`d >= 4`),
+                    // absent from `tokens[tStart...tail]`.
+                    func matchesPriorTemplate(_ pos: Int) -> Bool {
+                        guard pos >= 0, pos + d <= tokens.count else { return false }
+                        var diffs = 0
+                        for o in 0 ..< d where tokens[pos + o] != tokens[sBase + o] {
+                            diffs += 1
+                            if diffs > 2 { return false }
+                        }
+                        if diffs == 1 { return true }
+                        if diffs == 2, d >= 4,
+                            tokens[pos] == tokens[sBase],
+                            tokens[pos + d - 1] == tokens[sBase + d - 1]
+                        {
+                            return true
+                        }
+                        return false
+                    }
+                    var tplSeen = false
+                    if tail - d + 1 >= tStart {
+                        for j in tStart ... (tail - d + 1) where matchesPriorTemplate(j) {
+                            tplSeen = true
+                            break
+                        }
+                    }
+                    if !tplSeen {
+                        for at in scanStart ... scanEnd where matchesPriorTemplate(at) {
+                            guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                            else { continue }
+                            return SeamJumpPlan(
+                                at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                        }
+                    }
+                }
+            }
+        }
+
+        // R2: Own-seam `d`-token boundary marker (`tokens[(tStart - shift - d)..<(tStart - shift)]`).
+        if Self.seamOwnBoundaryEnabled {
+            for d in widths {
+                let scanStart = forRecord ? max(sStart, end + 1 - (d - 1)) : (end + 1)
+                let scanEnd = min(end + horizon, ownSeam - d)
+                guard scanStart <= scanEnd else { continue }
+                for shift in 0 ... 1 {
+                    let bStart = tStart - shift - d
+                    guard bStart > end, bStart + d <= tokens.count else { continue }
+                    guard isNonDegenerate(bStart, count: d) else { continue }
+                    if sStart - shift >= d, tokensEqual(sStart - shift - d, bStart, count: d) {
+                        continue
+                    }
+                    if !containsExactSpan(bStart, count: d, in: tStart, through: tail) {
+                        for at in scanStart ... scanEnd {
+                            guard tokensEqual(at, bStart, count: d) else { continue }
+                            guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                            else { continue }
+                            return SeamJumpPlan(
+                                at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                        }
+                    }
+                    // R2-digit: Hamming-1 digit variant of `S_seam` (`d >= 3`, digit in `15...24`).
+                    var hasDigit = false
+                    for o in 0 ..< d where tokens[bStart + o] >= 15 && tokens[bStart + o] <= 24 {
+                        hasDigit = true
+                        break
+                    }
+                    if hasDigit {
+                        func matchesSeamDigit(_ pos: Int) -> Bool {
+                            guard pos >= 0, pos + d <= tokens.count else { return false }
+                            var diffs = 0
+                            for o in 0 ..< d where tokens[pos + o] != tokens[bStart + o] {
+                                let a = tokens[bStart + o]
+                                let b = tokens[pos + o]
+                                guard a >= 15, a <= 24, b >= 15, b <= 24 else { return false }
+                                diffs += 1
+                                if diffs > 1 { return false }
+                            }
+                            return diffs == 1
+                        }
+                        var digitSeen = false
+                        if tail - d + 1 >= tStart {
+                            for j in tStart ... (tail - d + 1) where matchesSeamDigit(j) {
+                                digitSeen = true
+                                break
+                            }
+                        }
+                        if !digitSeen {
+                            for at in scanStart ... scanEnd where matchesSeamDigit(at) {
+                                guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                                else { continue }
+                                return SeamJumpPlan(
+                                    at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // R3: Contiguous `d`-token source stutter (`S + S`, non-periodic).
+        if Self.seamStutterEnabled {
+            for d in widths {
+                let scanStart = forRecord ? max(sStart, end + 1 - (d - 1)) : (end + 1)
+                let scanEnd = min(end + horizon, ownSeam - d)
+                guard scanStart <= scanEnd else { continue }
+                var stutterSeen = false
+                if tail - d + 1 >= tStart + d {
+                    for j in (tStart + d) ... (tail - d + 1) {
+                        if isNonDegenerate(j, count: d), tokensEqual(j - d, j, count: d) {
+                            stutterSeen = true
+                            break
+                        }
+                    }
+                }
+                guard !stutterSeen else { continue }
+                for at in scanStart ... scanEnd {
+                    guard at >= d, isNonDegenerate(at, count: d),
+                        tokensEqual(at - d, at, count: d)
+                    else { continue }
+                    if at > d, tokens[at - d - 1] == tokens[at - 1] { continue }
+                    if at + d <= ownSeam, tokens[at + d] == tokens[at] { continue }
+                    guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                    else { continue }
+                    return SeamJumpPlan(
+                        at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                }
+            }
+        }
+
+        // R4: Pre-source delimited or recurring document span (`tokens[0 ..< sStart]`).
+        if Self.seamPreSpanEnabled {
+            for d in widths {
+                guard sStart >= d else { continue }
+                let scanStart = forRecord ? max(sStart, end + 1 - (d - 1)) : (end + 1)
+                let scanEnd = min(end + horizon, ownSeam - d)
+                guard scanStart <= scanEnd else { continue }
+                let preMax = sStart - d
+                for at in scanStart ... scanEnd {
+                    guard isNonDegenerate(at, count: d) else { continue }
+                    if containsExactSpan(at, count: d, in: tStart, through: tail) { continue }
+                    var matchedPre = false
+                    for p in 0 ... preMax {
+                        guard tokensEqual(p, at, count: d) else { continue }
+                        if p >= 1, p + d < sStart {
+                            let delim = tokens[p - 1]
+                            if delim == tokens[p + d], delim != 220 {
+                                matchedPre = true
+                                break
+                            }
+                        }
+                        if d >= 4 {
+                            let beforeHit = containsExactSpan(
+                                at, count: d, in: sStart, through: at - 1)
+                            let afterHit = containsExactSpan(
+                                at, count: d, in: at + d, through: ownSeam)
+                            if beforeHit || afterHit {
+                                matchedPre = true
+                                break
+                            }
+                        }
+                    }
+                    guard matchedPre else { continue }
+                    guard !forRecord || overlapMatches(at: at, end: end, skip: d)
+                    else { continue }
+                    return SeamJumpPlan(
+                        at: forRecord ? (end + 1) : at, skip: d, ownSeam: ownSeam)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func splicedTokens(first: Int, depth: Int, plan: SeamJumpPlan) -> [Int32]? {
+        guard depth > 0, first >= 0 else { return nil }
+        let maxIdx = first + depth - 1 + max(0, plan.skip)
+        guard maxIdx < tokens.count else { return nil }
+        var out: [Int32] = []
+        out.reserveCapacity(depth)
+        for k in 0 ..< depth {
+            let idx = first + k < plan.at ? first + k : first + k + plan.skip
+            guard idx >= 0, idx < tokens.count else { return nil }
+            out.append(tokens[idx])
+        }
+        return out
+    }
+
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
     func continuousSource(depth: Int) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
             a.length == Self.maximumMatch, depth > 0, depth <= a.targetEnd - a.sourceEnd
         else { return nil }
+        if let plan = findSeamJump(tail: a.targetEnd, end: a.sourceEnd, depth: depth),
+            let spliced = splicedTokens(first: a.sourceEnd + 1, depth: depth, plan: plan)
+        {
+            return ArraySlice(spliced)
+        }
         return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
     }
 
@@ -194,15 +848,57 @@ final class Qwen4ExpMTPContextCopy {
     /// takes) when they and `margin` more end before the seam; nil otherwise.
     /// Reads the tokens and the index only: no anchor, resume or counter moves.
     func seamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
+        guard depth > 0, margin >= 0, quiet == 0 else { return nil }
+        let tail = tokens.count - 1
+        if let j = jumpedAnchor(tail: tail) {
+            let rem = j.ownSeam - j.sourceEnd - 1
+            guard rem >= depth, rem - depth >= margin,
+                j.sourceEnd + depth < tokens.count
+            else { return nil }
+            return tokens[(j.sourceEnd + 1)...(j.sourceEnd + depth)]
+        }
+        guard let seam = seam() else { return nil }
+        if let plan = findSeamJump(tail: tail, end: seam.end, depth: depth) {
+            let extra = max(0, plan.skip)
+            guard seam.left >= extra, seam.left - extra >= depth,
+                seam.left - extra - depth >= margin,
+                let spliced = splicedTokens(first: seam.end + 1, depth: depth, plan: plan)
+            else { return nil }
+            return ArraySlice(spliced)
+        }
+        guard seam.left >= depth, seam.left - depth >= margin else { return nil }
+        return tokens[(seam.end + 1)...(seam.end + depth)]
+    }
+
+    /// Whether the opening copy window already sees a valid seam jump within `depth` drafts.
+    func hasOpeningSeamJump(depth: Int) -> Bool {
+        guard Self.seamCrossEnabled, depth > 0, quiet == 0, openingAcceptedEnd == nil,
+            let seam = seam(),
+            let plan = findSeamJump(tail: tokens.count - 1, end: seam.end, depth: depth)
+        else { return false }
+        let extra = max(0, plan.skip)
+        guard seam.left >= extra, seam.left - extra >= depth else { return false }
+        return splicedTokens(first: seam.end + 1, depth: depth, plan: plan) != nil
+    }
+
+    /// Un-spliced seam source bypassing `findSeamJump` (used by `settleOpening`
+    /// to inspect the nominal source token after a short opening window).
+    func rawSeamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
         guard depth > 0, margin >= 0, quiet == 0, let seam = seam(),
-            seam.left >= depth + margin
+            seam.left >= depth, seam.left - depth >= margin,
+            seam.end + depth < tokens.count
         else { return nil }
         return tokens[(seam.end + 1)...(seam.end + depth)]
     }
 
     /// Source tokens left before the seam of the copy the newest tokens
     /// continue; negative once past it, nil when no such copy is known.
-    func seamRemaining() -> Int? { seam()?.left }
+    func seamRemaining() -> Int? {
+        if let j = jumpedAnchor(tail: tokens.count - 1) {
+            return j.ownSeam - j.sourceEnd - 1
+        }
+        return seam()?.left
+    }
 
     /// The seam also counts through a one-token realignment
     /// (`DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REALIGN=0/off`: verbatim matches only).
@@ -301,6 +997,9 @@ final class Qwen4ExpMTPContextCopy {
         {
             return
         }
+        jumpTarget = nil
+        jumpOwnSeam = nil
+        pendingJump = nil
         lastLongAnchor = Anchor(targetEnd: targetEnd, sourceEnd: sourceEnd, length: length)
     }
 
@@ -454,10 +1153,38 @@ final class Qwen4ExpMTPContextCopy {
             }
             if Self.generalResumeEnabled, let a = lastLongAnchor, end == a.targetEnd + 1 {
                 let nextSource = a.sourceEnd + 1
-                if nextSource < end, tokens[nextSource] == token {
+                if Self.seamCrossEnabled, a.length == Self.maximumMatch,
+                    let stop = openingAcceptedEnd, end < stop,
+                    let pj = pendingJump, end == pj.targetPos, nextSource == pj.expectedSource
+                {
+                    let jumped = nextSource + pj.skip
+                    pendingJump = nil
+                    if jumped >= 0, jumped < end, tokens[jumped] == token {
+                        lastLongAnchor = Anchor(
+                            targetEnd: end, sourceEnd: jumped, length: Self.maximumMatch)
+                        jumpTarget = end
+                        jumpOwnSeam = pj.ownSeam
+                    } else if nextSource < end, tokens[nextSource] == token {
+                        lastLongAnchor = Anchor(
+                            targetEnd: end, sourceEnd: nextSource,
+                            length: min(Self.maximumMatch, a.length + 1))
+                    }
+                } else if nextSource < end, tokens[nextSource] == token {
                     lastLongAnchor = Anchor(
                         targetEnd: end, sourceEnd: nextSource,
                         length: min(Self.maximumMatch, a.length + 1))
+                } else if Self.seamCrossEnabled, a.length == Self.maximumMatch,
+                    let plan = findSeamJump(
+                        tail: a.targetEnd, end: a.sourceEnd, depth: 1, forRecord: true),
+                    plan.at == nextSource
+                {
+                    let jumped = nextSource + plan.skip
+                    if jumped >= 0, jumped < end, tokens[jumped] == token {
+                        lastLongAnchor = Anchor(
+                            targetEnd: end, sourceEnd: jumped, length: Self.maximumMatch)
+                        jumpTarget = end
+                        jumpOwnSeam = plan.ownSeam
+                    }
                 }
             }
         }
@@ -467,6 +1194,10 @@ final class Qwen4ExpMTPContextCopy {
         tokens.removeSubrange(length...)
         resume = nil
         lastLongAnchor = nil
+        jumpTarget = nil
+        jumpOwnSeam = nil
+        openingAcceptedEnd = nil
+        pendingJump = nil
         index.removeAll(keepingCapacity: true)
         guard tokens.count >= 3 else { return }
         for end in 2 ..< tokens.count {
@@ -593,7 +1324,21 @@ final class Qwen4ExpMTPContextCopy {
         let nominal = hit.end + 2 + hit.since
         let low = max(1, nominal - Self.realignWindow)
         let high = min(tokens.count - 2, nominal + Self.realignWindow, tail - 1)
-        guard low <= high, let head = consult(), head.probability >= Self.tinyConfidence,
+        guard low <= high else { return [] }
+        if let uniqueStart = uniqueRealignStartWithoutConsult(
+            hit: hit, limit: limit, low: low, high: high, tail: tail)
+        {
+            let last = min(tokens.count, uniqueStart + limit)
+            guard last - uniqueStart >= Self.minimumCopy else { return [] }
+            noteRealigned(
+                start: tokens.count, source: uniqueStart, drafts: last - uniqueStart,
+                before: hit.length,
+                single: abs(uniqueStart - nominal) <= 1,
+                prefixEnd: tail - 1, hitEnd: hit.end, back: 0,
+                evidence: true)
+            return tokens[uniqueStart ..< last].map(Int.init)
+        }
+        guard let head = consult(), head.probability >= Self.tinyConfidence,
             let headToken = Int32(exactly: head.token)
         else { return [] }
         var bestStart = -1
@@ -630,6 +1375,34 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[bestStart ..< last].map(Int.init)
     }
 
+    /// Separate helper for wide post-break realignment (`limit >= resumeMinimum`):
+    /// when a full-length (`maximumMatch`) verbatim copy broke on the newest committed
+    /// token (`hit.since == 0`), check whether `hit.replaced` occurs at `tokens[q - 1]`
+    /// for a unique `q` across the entire `low ... high` window with a tight `sourceGap`
+    /// and a full `limit`-token suffix. When unique, `consultedHead()` is bypassed with
+    /// zero GPU/host-wait cost; otherwise returns `nil` and falls back to `consult()`.
+    private func uniqueRealignStartWithoutConsult(
+        hit: (since: Int, end: Int, replaced: Int32, length: Int),
+        limit: Int, low: Int, high: Int, tail: Int
+    ) -> Int? {
+        guard Self.realignUniqueBypassEnabled, Self.realignLongEnabled, Self.generalResumeEnabled,
+            limit >= Self.resumeMinimum, hit.since == 0,
+            hit.length >= max(Self.maximumMatch, Self.realignLongMinMatch),
+            canResumeAgain(start: tokens.count, anchorEnd: tail - 1)
+        else { return nil }
+        var match = -1
+        for q in low ... high where tokens[q - 1] == hit.replaced {
+            if match >= 0 { return nil }
+            match = q
+        }
+        guard match >= 0 else { return nil }
+        let sourceGap = match - (hit.end + 1)
+        guard Self.generalResumeTightSourceRange.contains(sourceGap),
+            tokens.count - match >= limit
+        else { return nil }
+        return match
+    }
+
     /// A round began with no copied drafts while the short source was
     /// paused: one round of its pause has passed.
     func noteRoundWithoutCopy() {
@@ -645,34 +1418,34 @@ final class Qwen4ExpMTPContextCopy {
             return ([], 0)
         }
         let tail = tokens.count - 1
-        guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return ([], 0) }
         var bestEnd = -1
         var bestLength = 0
         var bestAnchor: (resume: Resume, rank: (Int, Int, Int), end: Int, raw: Int)?
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var raw = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
-                raw += 1
-            }
-            if raw >= Self.resumeMinimum {
-                updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
-            } else if let cand = anchorResumeCandidate(rawLength: raw, end: end, tail: tail) {
-                if bestAnchor == nil || cand.rank < bestAnchor!.rank {
-                    bestAnchor = (cand.resume, cand.rank, end, raw)
+        if let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] {
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= tail { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var raw = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                    raw += 1
                 }
-            }
-            let length = carried(length: raw, end: end, tail: tail)
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
+                if raw >= Self.resumeMinimum {
+                    updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
+                } else if let cand = anchorResumeCandidate(rawLength: raw, end: end, tail: tail) {
+                    if bestAnchor == nil || cand.rank < bestAnchor!.rank {
+                        bestAnchor = (cand.resume, cand.rank, end, raw)
+                    }
+                }
+                let length = carried(length: raw, end: end, tail: tail)
+                if length > bestLength {
+                    bestEnd = end
+                    bestLength = length
+                    if length == Self.maximumMatch { break }
+                }
             }
         }
         if bestLength < Self.resumeMinimum, let cand = bestAnchor {
@@ -683,8 +1456,27 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
             }
         }
+        if bestLength < Self.maximumMatch, let j = jumpedAnchor(tail: tail) {
+            bestEnd = j.sourceEnd
+            bestLength = Self.maximumMatch
+        }
         guard bestLength >= enter else { return ([], 0) }
         let first = bestEnd + 1
+        if bestLength == Self.maximumMatch,
+            let plan = findSeamJump(tail: tail, end: bestEnd, depth: limit),
+            let spliced = splicedTokens(first: first, depth: limit, plan: plan),
+            spliced.count >= Self.minimumCopy
+        {
+            if openingAcceptedEnd == nil {
+                pendingJump = (
+                    targetPos: tail + 1 + (plan.at - first),
+                    expectedSource: plan.at,
+                    skip: plan.skip,
+                    ownSeam: plan.ownSeam)
+            }
+            return (spliced.map(Int.init), bestLength)
+        }
+        if openingAcceptedEnd == nil { pendingJump = nil }
         let last = min(tokens.count, first + limit)
         guard last - first >= Self.minimumCopy else { return ([], 0) }
         return (tokens[first ..< last].map(Int.init), bestLength)
@@ -710,30 +1502,30 @@ final class Qwen4ExpMTPContextCopy {
             tokens.count > minimumMatch
         else { return nil }
         let tail = tokens.count - 1
-        guard tail >= 2,
-            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
+        guard tail >= 2 else { return nil }
         var bestEnd = -1
         var bestLength = 0
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var raw = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
-                raw += 1
-            }
-            if raw >= Self.resumeMinimum {
-                updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
-            }
-            let length = carried(length: raw, end: end, tail: tail)
-            if length > bestLength {
-                bestEnd = end
-                bestLength = length
-                if length == Self.maximumMatch { break }
+        if let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] {
+            var examined = 0
+            for rawEnd in ends.reversed() {
+                let end = Int(rawEnd)
+                if end >= tail { continue }
+                examined += 1
+                if examined > Self.candidates { break }
+                var raw = 3
+                let cap = min(Self.maximumMatch, end + 1)
+                while raw < cap && tokens[end - raw] == tokens[tail - raw] {
+                    raw += 1
+                }
+                if raw >= Self.resumeMinimum {
+                    updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
+                }
+                let length = carried(length: raw, end: end, tail: tail)
+                if length > bestLength {
+                    bestEnd = end
+                    bestLength = length
+                    if length == Self.maximumMatch { break }
+                }
             }
         }
         // A tight realignment has no 3-gram at its alignment yet: use the resume's.
@@ -743,6 +1535,10 @@ final class Qwen4ExpMTPContextCopy {
         {
             bestEnd = tail - r.delta
             bestLength = min(Self.maximumMatch, r.carry + tokens.count - r.start)
+        }
+        if bestLength < Self.maximumMatch, let j = jumpedAnchor(tail: tail) {
+            bestEnd = j.sourceEnd
+            bestLength = Self.maximumMatch
         }
         guard bestLength >= minimumMatch else { return nil }
         let currentFirst = bestEnd + 1
@@ -820,6 +1616,9 @@ final class Qwen4ExpMTPContextCopy {
 
     /// Outcome of a round that drafted a copy: `accepted` of its drafts.
     func observe(accepted: Int, short: Bool = false) {
+        if openingAcceptedEnd == nil {
+            openingAcceptedEnd = tokens.count + accepted
+        }
         if short {
             if accepted > 0 {
                 shortMisses = 0
