@@ -2611,7 +2611,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM` (default on; `0/off/false/no`: the
     /// eight-window rule alone): a request that has held no copy window yet
     /// may open with a 32-row copied round when the source has
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH` (default 128) more tokens, and
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH` (default two full windows) more tokens, and
     /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN` (default 4) beyond them, before
     /// it reaches the start of the copy itself
     /// (`Qwen4ExpMTPContextCopy.seamSource`); while every window it has held
@@ -2619,8 +2619,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// drafts and the margin. Any other state: the eight-window rule.
     /// Proposals/width only; the target verifies every committed token.
     static let wideSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_SEAM")
+    static let pairLeadSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SEAM")
     static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 4)
-    static let wideSeamReach: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 128)
+    static let wideSeamReach: Int = wideSeamCount(
+        "DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 2 * CBv2CopiedWide.maximumWidth)
     private static func wideSeamCount(_ key: String, _ fallback: Int) -> Int {
         guard
             let raw = Qwen4ExpEnvironment.snapshot[key]?
@@ -4344,7 +4346,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             return nil
         }
         return copy.predictNextLongCopyWindow(
-            currentDrafts: state.roundCopy, depth: depth, ahead: ahead)
+            currentDrafts: state.roundCopy, depth: depth, ahead: ahead,
+            checkPairSeam: ahead >= 2 && depth == 3 && Self.wideSeam && Self.pairLeadSeam
+                && state.copySpansBroken == 0 && copy.count == state.committedHostEnd)
     }
 
     package func roundCopiedHostDrafts(

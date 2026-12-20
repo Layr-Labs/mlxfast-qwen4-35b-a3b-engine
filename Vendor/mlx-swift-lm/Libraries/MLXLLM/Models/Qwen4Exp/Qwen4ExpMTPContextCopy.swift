@@ -205,15 +205,20 @@ final class Qwen4ExpMTPContextCopy {
             if end >= tail { continue }
             examined += 1
             if examined > Self.candidates { break }
-            var matched = 3
-            while matched <= end && tokens[end - matched] == tokens[tail - matched] {
-                matched += 1
-            }
+            let matched = extendMatch(tail: tail, end: end, known: 3)
             guard matched >= Self.maximumMatch else { continue }
             guard (tail - end) - matched - 2 >= depth + margin else { return nil }
             return tokens[(end + 1)...(end + depth)]
         }
         return nil
+    }
+
+    private func extendMatch(tail: Int, end: Int, known: Int) -> Int {
+        var matched = known
+        while matched <= end && tokens[end - matched] == tokens[tail - matched] {
+            matched += 1
+        }
+        return matched
     }
 
     /// A realigned copy whose match may count from before the break. Target
@@ -660,6 +665,7 @@ final class Qwen4ExpMTPContextCopy {
         currentDrafts: [Int],
         depth: Int,
         ahead: Int = 1,
+        checkPairSeam: Bool = false,
         minimumMatch: Int = Qwen4ExpMTPContextCopy.enterMatch
     ) -> [Int]? {
         guard ahead >= 1, quiet == 0, misses == 0 || resumesCopy, depth >= Self.minimumCopy,
@@ -672,6 +678,7 @@ final class Qwen4ExpMTPContextCopy {
         else { return nil }
         var bestEnd = -1
         var bestLength = 0
+        var fullRaw = false
         var examined = 0
         for rawEnd in ends.reversed() {
             let end = Int(rawEnd)
@@ -690,7 +697,10 @@ final class Qwen4ExpMTPContextCopy {
             if length > bestLength {
                 bestEnd = end
                 bestLength = length
-                if length == Self.maximumMatch { break }
+                if length == Self.maximumMatch {
+                    fullRaw = raw == length
+                    break
+                }
             }
         }
         // A tight realignment has no 3-gram at its alignment yet: use the resume's.
@@ -708,6 +718,12 @@ final class Qwen4ExpMTPContextCopy {
         guard nextLast <= tokens.count else { return nil }
         for i in 0 ..< depth {
             if Int(tokens[currentFirst + i]) != currentDrafts[i] { return nil }
+        }
+        // The next pair starts after two windows. Reuse the winning raw match, never resume credit.
+        if ahead >= 2, checkPairSeam, fullRaw {
+            let matched = extendMatch(tail: tail, end: bestEnd, known: Self.maximumMatch)
+            let left = tail - bestEnd - matched - 2
+            if (0 ..< 2 * (1 + depth)).contains(left) { return nil }
         }
         // A pair lead's windows: its depth may follow the match length.
         if ahead >= 2 { Qwen4ExpCopyPrefix.noteLeadMatch(bestLength) }
