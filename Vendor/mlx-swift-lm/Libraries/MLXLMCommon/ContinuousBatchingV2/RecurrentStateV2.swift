@@ -1156,6 +1156,20 @@ public protocol CBv2PositionedRecurrentLanguageModelForwardable:
     ) -> MLXArray
 }
 
+/// Optional refinement: the caller reads only the last position's logits row
+/// (`L - 1`) and says so explicitly. Models that conform may return only that
+/// row (`[B, 1, vocab]`), with the same bits as the full forward's row L-1, and
+/// skip work on rows `0 ..< L-1` that no caller observes.
+public protocol CBv2PositionedRecurrentLastPositionForwardable:
+    CBv2PositionedRecurrentLanguageModelForwardable
+{
+    func cbv2Forward(
+        _ tokens: MLXArray, caches: [KVCache],
+        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
+        lastPositionLogits: Bool
+    ) -> MLXArray
+}
+
 /// Engine-facing optional refinement. The optional spec keeps the generic
 /// language-model adapter source-compatible for attention-only models.
 public protocol CBv2RecurrentSteppableModel: CBv2SteppableModel, CBv2ModelCapabilityProviding {

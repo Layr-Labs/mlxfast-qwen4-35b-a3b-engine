@@ -460,13 +460,38 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         return (headLogits(output.mixed), output.residual)
     }
 
+    func unmaskedHeadLogits(_ mixed: MLXArray) -> MLXArray {
+        if target.configuration.tieWordEmbeddings {
+            return target.model.embedTokens.asLinear(mixed)
+        }
+        return target.lmHead!(mixed)
+    }
+
     func headLogits(_ mixed: MLXArray) -> MLXArray {
         // Draft rows see the target's reserved-token mask, so a draft never
         // proposes a token the verifier can't sample.
-        if target.configuration.tieWordEmbeddings {
-            return target.maskReserved(target.model.embedTokens.asLinear(mixed))
+        target.maskReserved(unmaskedHeadLogits(mixed))
+    }
+
+    /// Greedy draft token of `hidden`'s last row. When the target masks its
+    /// reserved tail and the pick kernel is available, scan only the valid
+    /// vocabulary (`CBv2ParallelArgMax.pick(validVocab:)`) instead of copying
+    /// the full-vocabulary masked row first; otherwise keep the masked path.
+    private func draftHeadProposal(
+        _ hidden: MLXArray, captureConfidence: Bool
+    ) -> DraftProposal {
+        let raw = unmaskedHeadLogits(hidden)
+        if !captureConfidence, target.masksReservedTokens, raw.ndim >= 3,
+            raw.dim(-1) == Qwen4ExpReservedTokenMask.vocabularySize,
+            Qwen4ExpReservedTokenMask.lowestFinite(raw.dtype) != nil,
+            let token = Self.deferredDraftPick(
+                raw[0..., -1, 0...],
+                validVocab: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+        {
+            return (token, nil)
         }
-        return target.maskReserved(target.lmHead!(mixed))
+        let row = target.maskReserved(raw)[0..., -1, 0...]
+        return (Self.draftPick(row), captureConfidence ? Self.draftConfidence(row) : nil)
     }
 
     func moduleForwardLast(
@@ -1095,12 +1120,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     && copiedTokensHeld + 3 * ahead >= 24
             }
             guard copySpansBroken == 1 else { return false }
-            if Qwen4ExpInlineMTPAssistant.wideRearmImmediate,
-                copyWindowsBroken == 1, postBreakBurstsCompleted == 0, postBreakWideBurst == 0,
-                copiedTokensHeld + 3 * ahead >= 18
-            {
-                return true
-            }
             let needed =
                 postBreakBurstsCompleted == 0
                 ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
@@ -1118,8 +1137,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// to be outweighed by about four that held. `ahead`: windows in
         /// flight that are taken to hold.
         func pairPays(ahead: Int = 0) -> Bool {
-            let partialCredit = copyWindowsBroken == 1 && copiedTokensHeld >= 18 ? 2 : 0
-            return 2 * (copyWindowsHeld + partialCredit + ahead) + 5 >= 8 * copyWindowsBroken
+            2 * (copyWindowsHeld + ahead) + 5 >= 8 * copyWindowsBroken
         }
         /// Pairing (and the head work it defers) runs only inside a run of
         /// confirmed full copies, and much later again after a paired miss.
@@ -2610,18 +2628,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64, 96 or 104; default 104): the widest
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64 or 96; default 96): the widest
     /// round of the first burst after a break. A round counts as width / 32.
     static let postBreakMaximumWidth: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), [32, 64, 96, 104].contains(value) else { return 104 }
+        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE` (default on; `0/off/false/no` disables):
-    /// after one broken span that already held at least 18 copied drafts, allow immediate
-    /// wide re-entry when a full non-short copy proposal (such as a tight realignment) is ready.
-    static let wideRearmImmediate = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE")
     static let wideRearmReprobeWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_REPROBE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2696,8 +2710,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Every held window was a full copied round of some ladder width.
         let n = state.copyWindowsHeld
         let extra = state.copiedTokensHeld - 31 * n
-        let maxExtra = max(64, CBv2CopiedWide.maximumWidth - 32)
-        guard entering || (n > 0 && extra >= 0 && extra % 8 == 0 && extra <= maxExtra * n)
+        guard entering || (n > 0 && extra >= 0 && extra % 32 == 0 && extra <= 64 * n)
         else { return false }
         let depth = ahead + (entering ? max(drafts, wideSeamReach) : drafts)
         return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil
@@ -3071,7 +3084,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let mixed =
                 headRows.count == rows
                 ? output.mixed : concatenated(headRows.map { output.mixed[$0 ..< $0 + 1] }, axis: 0)
-            let ids = argMax(headLogits(mixed)[0..., -1, 0...], axis: -1).asType(.int32)
+            let rawHead = unmaskedHeadLogits(mixed)
+            let ids: MLXArray
+            if target.masksReservedTokens, rawHead.ndim >= 3,
+                rawHead.dim(-1) == Qwen4ExpReservedTokenMask.vocabularySize,
+                Qwen4ExpReservedTokenMask.lowestFinite(rawHead.dtype) != nil,
+                let picked = Self.deferredDraftPick(
+                    rawHead[0..., -1, 0...],
+                    validVocab: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+            {
+                ids = picked
+            } else {
+                ids = argMax(
+                    target.maskReserved(rawHead)[0..., -1, 0...], axis: -1
+                ).asType(.int32)
+            }
             for (index, row) in headRows.enumerated() { drafts[row] = ids[index ..< index + 1] }
         }
         var residuals: [MLXArray] = []
@@ -3262,8 +3289,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 )
             }
         }
-        let row = headLogits(hidden)[0..., -1, 0...]
-        return (Self.draftPick(row), captureConfidence ? Self.draftConfidence(row) : nil)
+        return draftHeadProposal(hidden, captureConfidence: captureConfidence)
     }
 
     /// `argMax(rows, axis: -1)` as int32 for draft logits `[B, V]`, split over
@@ -3275,6 +3301,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return picked.tokens
         }
         return argMax(rows, axis: -1).asType(.int32)
+    }
+
+    /// `draftPick` on raw logits with a valid-vocabulary bound, or nil when
+    /// the pick kernel is unavailable (the caller then masks and retries).
+    static func deferredDraftPick(_ rows: MLXArray, validVocab: Int) -> MLXArray? {
+        guard draftPickEnabled,
+            let picked = CBv2ParallelArgMax.pick(rows, validVocab: validVocab)
+        else { return nil }
+        return picked.tokens
     }
 
     static let draftPickEnabled: Bool =
@@ -3840,7 +3875,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
         let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
         let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-        let draft = argMax(headLogits(lastMixed)[0..., -1, 0...], axis: -1).asType(.int32)
+        let draft: MLXArray
+        if target.masksReservedTokens,
+            let picked = Self.deferredDraftPick(
+                unmaskedHeadLogits(lastMixed)[0..., -1, 0...],
+                validVocab: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+        {
+            draft = picked
+        } else {
+            draft = argMax(headLogits(lastMixed)[0..., -1, 0...], axis: -1).asType(.int32)
+        }
         state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
         state.roundDraftSteps = 1
         state.roundValidHistoryOffset = state.cacheOffset

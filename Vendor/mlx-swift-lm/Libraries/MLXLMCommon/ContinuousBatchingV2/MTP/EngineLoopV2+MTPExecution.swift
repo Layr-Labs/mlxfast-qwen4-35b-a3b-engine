@@ -72,21 +72,19 @@ package enum CBv2CopiedWide {
         guard let value = Int(raw), value == 8 else { return 0 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_MAX` (default 104: the 104/96/64/32 ladder; 32 the single
-    /// 32-row width, 64 the 64/32 ladder, 96 the 96/64/32 ladder): the widest copied-verify round.
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_MAX` (default 96: the 96/64/32 ladder; 32 the single
+    /// 32-row width, 64 the 64/32 ladder): the widest copied-verify round.
     /// Wider rounds form a ladder down to 32 (`widths`, widest first). Read once.
     package static let maximumWidth: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_MAX"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), [32, 64, 96, 104].contains(value) else { return 104 }
+        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
         return value
     }()
     package static let depth: Int = windows == 0 ? 0 : max(4 * windows, maximumWidth) - 1
     // 32 and up only: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
-    package static let widths: [Int] = {
-        guard depth >= 31 else { return [] }
-        return [104, 96, 64, 32].filter { $0 <= maximumWidth }
-    }()
+    package static let widths: [Int] =
+        depth < 31 ? [] : (maximumWidth == 96 ? [96, 64, 32] : (maximumWidth == 64 ? [64, 32] : [32]))
     /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN` (default 128; 0 off): a round wider than
     /// 32 never runs past the end of the current block of this many tokens
     /// (counting the first, seeded token), so it does not straddle a block
