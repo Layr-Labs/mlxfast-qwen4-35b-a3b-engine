@@ -1058,6 +1058,9 @@ extension Qwen4ExpPairExperts {
             if ok {
                 // Bit-check & cold-race separate 32-row route + precomputed sums front on 12 cold layers.
                 var bestFront = baseFront
+                var priorFront: Launch? = nil
+                var priorSums: Launch? = nil
+                var priorSharedFour: Launch? = nil
                 var bestRoute: Launch? = nil
                 var bestSums: Launch? = nil
                 var bestSharedFour: Launch? = nil
@@ -1100,7 +1103,7 @@ extension Qwen4ExpPairExperts {
                                 frontCands.append(("sep_route_sums_sh4", fRS, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows), sh4))
                             }
                         }
-                        for c in frontCands {
+                        func consider(_ c: (label: String, front: Launch, route: Launch, sums: Launch?, sharedFour: Launch?)) {
                             let exact = attempt { () -> Bool? in
                                 for item in raceInputs.prefix(3) {
                                     guard let got = runWideFront(c.front, route: c.route, sums: c.sums, sharedFour: c.sharedFour, banks: item.banks, x: item.x, logits: item.logits),
@@ -1109,7 +1112,7 @@ extension Qwen4ExpPairExperts {
                                 }
                                 return true
                             } == true
-                            guard exact else { continue }
+                            guard exact else { return }
                             let won = attempt {
                                 try Qwen4ExpKernelChoice.preferAlternative(
                                     "wide32 front \(c.label) vs \(bestFrontLbl)", outputs: perStep * 5,
@@ -1129,6 +1132,28 @@ extension Qwen4ExpPairExperts {
                             } == true
                             if won { bestFront = c.front; bestRoute = c.route; bestSums = c.sums; bestSharedFour = c.sharedFour; bestFrontLbl = c.label }
                         }
+                        for c in frontCands { consider(c) }
+                        if rows == 32, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_OPENING_GROUPS") {
+                            let old = bestFront, sums = bestSums, sh4 = bestSharedFour
+                            let fold = bestFrontLbl.hasSuffix("_shared8")
+                            for group in [Qwen4ExpExpertFront.OpeningGroup.ranks, .rows] {
+                                if let sh4 {
+                                    guard let f = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(
+                                        rows: rows, precomputedSums: sums != nil, group: group)
+                                    else { continue }
+                                    consider(("opening_sh4_\(group)", f, wRoute, sums, sh4))
+                                } else {
+                                    guard let f = Qwen4ExpExpertFront.wideWindowsLaunch(
+                                        rows: rows, routeFirst: true, precomputedSums: sums != nil,
+                                        sharedFold: fold, group: group)
+                                    else { continue }
+                                    consider(("opening_\(group)", f, wRoute, sums, nil))
+                                }
+                            }
+                            if old !== bestFront && old !== baseFront {
+                                priorFront = old; priorSums = sums; priorSharedFour = sh4
+                            }
+                        }
                         FileHandle.standardError.write(Data("[qwen4-wide-moe-opt] W=\(rows) front=\(bestFrontLbl)\n".utf8))
                     }
                 }
@@ -1137,7 +1162,13 @@ extension Qwen4ExpPairExperts {
                     wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums, bestSharedFour) }
                     if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
-                        wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
+                        if let priorFront {
+                            wideLock.withLock { wideSelected[n] = (priorFront, tail, useSB, tailSB20, bestRoute, priorSums, priorSharedFour) }
+                        }
+                        if priorFront == nil || attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+                            if priorFront != nil { for l in model.layers { l.wideExperts.reset(windows: n) } }
+                            wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil, nil) }
+                        }
                     }
                 }
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
@@ -1177,6 +1208,11 @@ extension Qwen4ExpPairExperts {
                             _ = Qwen4ExpWideGroupFront.drop(rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }
                             _ = attempt { try wideMatches(layers, windows: n) ? true : nil }
+                        } else if rows > 32 {
+                            Qwen4ExpWideGroupFront.prepareLayout(model.layers.map(\.mlp), rows: rows) {
+                                for l in model.layers { l.wideExperts.reset(windows: n) }
+                                return attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                            }
                         }
                     }
                 }

@@ -73,9 +73,7 @@ enum Qwen4ExpWideGroupFront {
             header: header, ensureRowContiguous: true)
     }()
 
-    private static let prepKernel = MLXFast.metalKernel(
-        name: "qwen4_wide_group_front_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
-        source: """
+    private static let prepSource = """
             const size_t at = size_t(thread_position_in_grid.y) * 2048u
                 + thread_position_in_grid.x * 16u;
             float sum = 0.0f;
@@ -87,7 +85,10 @@ enum Qwen4ExpWideGroupFront {
                   vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
             }
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
-            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+            """
+    private static let prepKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
+        source: prepSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
     static func launches(rows: Int, shared: Launch) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
@@ -322,6 +323,187 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         return true
+    }
+
+    // MARK: - Coalesced reads of the prepared activations
+
+    private static let stripedEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_STRIPED")
+
+    private static let tiledEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_STRIPED_TILES")
+
+    private static let interleaveEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FRONT_INTERLEAVE")
+
+    private enum Layout: String, CaseIterable {
+        case loop, direct, broadcast, tiled, tiledDirect, packetQuad, stripedQuad
+
+        var interleaved: Bool { self == .packetQuad || self == .stripedQuad }
+        var tiledGroups: Bool { self == .tiled || self == .tiledDirect || interleaved }
+    }
+
+    // Within each 512-column step transpose [32 lanes, 4 groups, 4 values]
+    // to [4 groups, 32 lanes, 4 values]. One float4 conversion now reads
+    // consecutive 8-byte vectors across the SIMD group. No extra dispatch.
+    private static func striped(_ original: Launches, layout: Layout) -> Launches? {
+        let rows = original.rows
+        guard rows > 32, let base = Qwen4ExpExpertFront.wideGroupedHeader(),
+            let prepText = Qwen4ExpWideWindows.edited(prepSource, [
+                ("xs + at + h * 4u",
+                 "xs + (at / 512u) * 512u + h * 128u + (thread_position_in_grid.x & 31u) * 4u")
+            ]),
+            var packet = Qwen4ExpWideWindows.edited(packetHeader, [
+                ("K + k + lane * 16u + widx * 8u", "K + k + widx * 256u + lane * 4u"),
+                ("xs + bx + 4u", "xs + bx + 128u")
+            ])
+        else { return nil }
+
+        // A row has exactly 32 scale/bias pairs. Optionally keep one in
+        // each lane for all four steps, broadcasting the same BF16 bits.
+        if layout == .broadcast {
+            guard let edited = Qwen4ExpWideWindows.edited(packet, [
+                ("float acc[4 * C] = {};", """
+                uint sb_words[4];
+                _Pragma("clang loop unroll(full)")
+                for (uint a = 0; a < 4u; ++a) {
+                  const uint r = base + (a & 1u) + (a >> 1) * N;
+                  const uint i = r * 32u + lane;
+                  sb_words[a] = as_type<uint>(ushort2(as_type<ushort>(s_r[i]), as_type<ushort>(b_r[i])));
+                }
+                float acc[4 * C] = {};
+                """),
+                ("const float sc = float(s_r[g]), bi = float(b_r[g]);", """
+                const ushort2 sb = as_type<ushort2>(simd_shuffle(sb_words[a], ushort(g & 31u)));
+                const float sc = float(as_type<T>(sb.x)), bi = float(as_type<T>(sb.y));
+                """)
+            ]) else { return nil }
+            packet = edited
+        }
+        let projText: String
+        // Group 16 successive projection tiles of the same packet, as in
+        // akki-rock05 f2335a8e, combined with the coalesced layout and direct grid.
+        let groups = layout.tiledGroups ? 16 : 1
+        let strideJobs = layout.tiledGroups ? min(112, 2 * rows) : 2 * rows
+        let direct = layout == .direct || layout == .broadcast || layout == .tiledDirect
+        if direct {
+            // One SIMD group per (packet, tile), including a guard for
+            // empty grid slots above the device-produced packet count.
+            let tile = layout.tiledGroups
+                ? "(threadgroup_position_in_grid.y * 16u + uint(simdgroup_index_in_threadgroup))"
+                : "threadgroup_position_in_grid.y"
+            guard let text = Qwen4ExpWideWindows.edited(projSource, [
+                ("const uint z = threadgroup_position_in_grid.z * uint(SG) + simdgroup_index_in_threadgroup;",
+                 "const uint z = threadgroup_position_in_grid.z * 256u + " + tile + ";"),
+                (", packed_slots = slots[job];",
+                 "; const uint2 packed_slots = uint2(slots[2u * job], slots[2u * job + 1u]);"),
+                ("(packed_slots >> (8u * j)) & 255u",
+                 "(packed_slots[j >> 1] >> (16u * (j & 1u))) & 65535u")
+            ]) else { return nil }
+            projText = text
+        } else {
+            guard let text = Qwen4ExpWideGroupTail.tallSource(
+                projSource, count: "tiles", z: "z") else { return nil }
+            projText = text
+        }
+        let prep = MLXFast.metalKernel(
+            name: "qwen4_wide_front_striped_prep", inputNames: ["x"], outputNames: ["xs", "sums"],
+            source: prepText, header: "using namespace metal;\n", ensureRowContiguous: true)
+        let scheduled: String
+        if layout.interleaved {
+            // The route emits an expert's packets consecutively. Place
+            // four packets x four tiles together so repeated experts
+            // can share the same weight tile within one threadgroup.
+            guard strideJobs % 4 == 0,
+                let interleaved = Qwen4ExpWideWindows.edited(projText, [
+                    ("const uint tile = z % tiles;", "const uint tile = (z >> 2) % tiles;"),
+                    ("for (uint job = z / tiles;",
+                     "for (uint job = (z / (4u * tiles)) * 4u + (z & 3u);")
+                ])
+            else { return nil }
+            scheduled = interleaved
+        } else {
+            scheduled = projText
+        }
+        // Race the same job order on both the stock and striped inputs.
+        if layout == .packetQuad { packet = packetHeader }
+        let proj = MLXFast.metalKernel(
+            name: "qwen4_wide_front_striped_" + layout.rawValue,
+            inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
+            outputNames: ["yr"], source: scheduled,
+            header: base + "\n" + Qwen4ExpLaneSums.header + "\n" + packet, ensureRowContiguous: true)
+        let maxJobs = (8 * rows + 3 * 256) / 4
+        return Launches(
+            router: original.router, route: original.route, shared: original.shared,
+            sharedFour: original.sharedFour,
+            prep: layout == .packetQuad ? original.prep : prep.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (128, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
+            proj: proj.prepare(
+                template: [("T", DType.bfloat16)] + (direct ? [] : [("SG", groups), ("JG", strideJobs)]),
+                grid: direct ? (32, 256, maxJobs) : (32, groups, (256 / groups) * strideJobs),
+                threadGroup: (32, groups, 1),
+                outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
+            rows: rows)
+    }
+
+    /// Called after the grouped front and its compiled traces have qualified.
+    /// A failed integration check rebuilds those traces with the original front.
+    static func prepareLayout(
+        _ blocks: [Qwen35SparseMoeBlock], rows: Int, validate: () -> Bool
+    ) {
+        guard rows > 32, stripedEnabled, blocks.count >= 3,
+            let original = served(rows: rows)
+        else { return }
+        let banks = [blocks[0], blocks[blocks.count / 2], blocks[blocks.count - 1]].compactMap { bankInputs($0) }
+        guard banks.count == 3 else { return }
+        let cases = (0 ..< 3).map { i in
+            frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
+        }
+        var best = original
+        // Time just prep + projection. Feed the same packet lists to
+        // both variants and keep shared-expert scheduling out of the race.
+        guard let packets = try? withError({ _ -> [[MLXArray]] in
+            var lists = [[MLXArray]]()
+            for a in cases {
+                let rs = original.router([a[13]])
+                guard rs.count == 2 else { return [] }
+                let p = original.route([rs[0]])
+                guard p.count == 3 else { return [] }
+                try checkedEval([a[0]] + p)
+                lists.append(p)
+            }
+            return lists
+        }), packets.count == 3 else { return }
+
+        for layout in Layout.allCases where !layout.tiledGroups || tiledEnabled {
+            if layout.interleaved && !interleaveEnabled { continue }
+            let winner = try? withError { error -> Launches? in
+                guard let candidate = striped(original, layout: layout),
+                    try matches(candidate, { run(original, $0) ?? [] }, banks, rows: rows)
+                else { return nil }
+                try error.check()
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide striped front \(rows) \(layout.rawValue)", outputs: 1,
+                    timeGraphConstruction: false, trials: 10, cutoff: 0.98
+                ) { alt, i in
+                    let l = alt ? candidate : best
+                    let a = cases[i], scaled = l.prep([a[0]])
+                    guard scaled.count == 2 else { return [] }
+                    return l.proj(scaled + [a[10], a[11], a[12]] + packets[i])
+                }
+                return faster ? candidate : nil
+            }
+            if let winner {
+                best = winner
+                report(rows, "striped \(layout.rawValue) bit-exact, selected")
+            }
+        }
+        guard best.proj !== original.proj else { return }
+        lock.withLock { selected[rows] = best }
+        if !validate() {
+            lock.withLock { selected[rows] = original }
+            _ = validate()
+            report(rows, "striped trace failed, restored original")
+        }
     }
 
     // MARK: - Shared expert, four tokens per weight read

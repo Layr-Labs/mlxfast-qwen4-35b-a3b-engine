@@ -562,8 +562,11 @@ extension Qwen4ExpExpertFront {
         return text
     }
 
+    enum OpeningGroup: Int { case single = 1, ranks = 8, rows = 16 }
+
     static func wideWindowsLaunch(
-        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, sharedFold: Bool = false
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, sharedFold: Bool = false,
+        group: OpeningGroup = .single
     ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = routeFirst
@@ -589,8 +592,31 @@ extension Qwen4ExpExpertFront {
         let tiles = tall ? 128 : 256
         let folded = sharedFold ? (tall ? foldShared(text4, rows: rows) : nil) : text4
         guard let folded else { return nil }
+        let slices = sharedFold ? sharedSlices(rows) : tiles + 1
+        var source = tall ? folded : text
+        if group != .single {
+            guard rows == 32, routeFirst, tall, pairBand == 1 else { return nil }
+            let coordinates = group == .ranks ? """
+                const uint slice = threadgroup_position_in_grid.z;
+                const uint member = uint(simdgroup_index_in_threadgroup);
+                const bool routed = slice >= \(slices)u;
+                const uint rowOffset = routed ? ((slice - \(slices)u) & 7u) : member;
+                const uint n_tile = slice + member - rowOffset;
+                const uint b_idx = threadgroup_position_in_grid.y * 8u + rowOffset;
+                """ : """
+                const uint n_tile = threadgroup_position_in_grid.z;
+                const uint b_idx = threadgroup_position_in_grid.y * 16u + uint(simdgroup_index_in_threadgroup);
+                """
+            guard let scheduled = Qwen4ExpWideWindows.edited(source, [(
+                """
+                const uint n_tile = threadgroup_position_in_grid.z;
+                const uint b_idx = threadgroup_position_in_grid.y;
+                """, coordinates
+            )]) else { return nil }
+            source = scheduled
+        }
         let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
-            + (sharedFold ? "_sh\(rows)" : "")
+            + (sharedFold ? "_sh\(rows)" : "") + (group == .single ? "" : "_sg\(group.rawValue)")
         let inputNames = lanesInputs
             + [routeFirst ? "ids" : "logits"]
             + (precomputedSums ? ["sums"] : [])
@@ -599,13 +625,13 @@ extension Qwen4ExpExpertFront {
             name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
             inputNames: inputNames,
             outputNames: outputNames,
-            source: tall ? folded : text,
+            source: source,
             header: oneGroupKernelSpec.header, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, rows, (sharedFold ? sharedSlices(rows) : tiles + 1) + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, slices + 8 * tiles), threadGroup: (32, group.rawValue, 1),
             outputShapes: routeFirst
                 ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
                 : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
@@ -617,7 +643,7 @@ extension Qwen4ExpExpertFront {
     /// Routed-only tiles of `wideWindowsLaunch(routeFirst: true)` for `W=32`
     /// when the shared expert runs separately via `gf_shared_four`.
     static func wideRoutedOnlyLaunch(
-        rows: Int, precomputedSums: Bool = false
+        rows: Int, precomputedSums: Bool = false, group: OpeningGroup = .single
     ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = "const uint expert = ids[slot];"
@@ -655,17 +681,39 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
-        let suffix = precomputedSums ? "_routed_sums" : "_routed"
+        var source = tall ? text4 : text
+        if group != .single {
+            guard rows == 32, tall, pairBand == 1 else { return nil }
+            let coordinates = group == .ranks ? """
+                const uint slice = threadgroup_position_in_grid.z;
+                const uint member = uint(simdgroup_index_in_threadgroup);
+                const uint rowOffset = slice & 7u;
+                const uint n_tile = slice + member - rowOffset;
+                const uint b_idx = threadgroup_position_in_grid.y * 8u + rowOffset;
+                """ : """
+                const uint n_tile = threadgroup_position_in_grid.z;
+                const uint b_idx = threadgroup_position_in_grid.y * 16u + uint(simdgroup_index_in_threadgroup);
+                """
+            guard let scheduled = Qwen4ExpWideWindows.edited(source, [(
+                """
+                const uint n_tile = threadgroup_position_in_grid.z;
+                const uint b_idx = threadgroup_position_in_grid.y;
+                """, coordinates
+            )]) else { return nil }
+            source = scheduled
+        }
+        let suffix = (precomputedSums ? "_routed_sums" : "_routed")
+            + (group == .single ? "" : "_sg\(group.rawValue)")
         let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : [])
         let kernel = MLXFast.metalKernel(
             name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
             inputNames: inputNames,
             outputNames: ["yr"],
-            source: tall ? text4 : text,
+            source: source,
             header: oneGroupKernelSpec.header, ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand)],
-            grid: (32, rows, 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, 8 * tiles), threadGroup: (32, group.rawValue, 1),
             outputShapes: [[8 * rows, 512]],
             outputDTypes: [.bfloat16])
     }

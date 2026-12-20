@@ -984,7 +984,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
     }
 
-    final class RequestState: CBv2MTPCopyWindowState, CBv2MTPRequestResidencyReporting {
+    final class RequestState: CBv2MTPHostCopyWindowState, CBv2MTPRequestResidencyReporting {
         let owner: ObjectIdentifier
         var caches: [any KVCache]
         var backlogHidden: [MLXArray] = []
@@ -1044,6 +1044,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// Equivalent to the copied branch of draftStep for steps 2...depth.
+        /// The hidden row is passed through unchanged. Those steps produce
+        /// only host scalars and cannot narrow a complete copy.
+        func finishHostCopy(seed: Int32, depth: Int) throws -> MLXArray? {
+            guard !isReleased, roundInFlight, roundDraftSteps == 1, roundStepCopied,
+                singleRequestCopyDepth == depth, copiesFullLongWindow, roundCopy.count == depth,
+                CBv2CopiedWide.widths.contains(depth + 1),
+                Qwen4ExpInlineMTPAssistant.copyStepDirect,
+                !Qwen4ExpInlineMTPAssistant.forceDoubleForward,
+                !Qwen4ExpInlineMTPAssistant.roundLog
+            else { return nil }
+            var ids = [seed]
+            ids.reserveCapacity(depth + 1)
+            for token in roundCopy {
+                guard let id = Int32(exactly: token) else { return nil }
+                ids.append(id)
+            }
+            let window = try withError { MLXArray(ids, [1, depth + 1]) }
+            guard window.dtype == .int32, window.shape == [1, depth + 1] else { return nil }
+            roundDraftSteps = depth
+            return window
+        }
         /// A wide lead was staged and not yet adopted: none is staged again.
         var wideLeadOutstanding = false
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
@@ -2643,6 +2665,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_SEAM")
     static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 4)
     static let wideSeamReach: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 64)
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_JOIN` (default 16 with `wideJumpEnabled`,
+    /// 20 with `seamJumpEnabled` alone, 0 when `seamJumpEnabled` is off): no
+    /// 32-row seam-rule round while a joiner lies within this many tokens
+    /// (`Qwen4ExpMTPContextCopy.seamSource`); rounds wider than 32 check their
+    /// full depth while active. Proposals/width only.
+    static let wideSeamJoin: Int = wideSeamCount(
+        "DARKBLOOM_QWEN4_MTP_WIDE_SEAM_JOIN",
+        Qwen4ExpMTPContextCopy.seamJumpEnabled
+            ? (Qwen4ExpMTPContextCopy.wideJumpEnabled ? 16 : 20) : 0)
+    private static func wideSeamJoinReach(width: Int, depth: Int, ahead: Int = 0) -> Int {
+        guard wideSeamJoin > 0 else { return 0 }
+        return width > 32 ? depth : ahead + wideSeamJoin
+    }
     private static func wideSeamCount(_ key: String, _ fallback: Int) -> Int {
         guard
             let raw = Qwen4ExpEnvironment.snapshot[key]?
@@ -2669,9 +2704,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     private static func seamContinues(
         _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, ahead: Int = 0, width: Int
     ) -> Bool {
-        wideSeam && wideSeamVeto && width == 32 && state.copySpansBroken == 1
+        let depth = ahead + width - 1
+        return wideSeam && wideSeamVeto && width == 32 && state.copySpansBroken == 1
             && state.postBreakBurstsCompleted > 0 && state.fullCopyStreak > 0
-            && copy.seamSource(depth: ahead + width - 1, margin: wideSeamMargin) != nil
+            && copy.seamSource(
+                depth: depth, margin: wideSeamMargin,
+                joinReach: wideSeamJoinReach(width: width, depth: depth, ahead: ahead)) != nil
     }
 
     /// Only risk a longer proposal after the target accepted an entire
@@ -2701,7 +2739,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard entering || (n > 0 && extra >= 0 && extra % 8 == 0 && extra <= maxExtra * n)
         else { return false }
         let depth = ahead + (entering ? max(drafts, wideSeamReach) : drafts)
-        return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil
+        return copy.seamSource(
+            depth: depth, margin: wideSeamMargin,
+            joinReach: wideSeamJoinReach(width: width, depth: depth, ahead: ahead)) != nil
     }
 
     static func wideWidthPays(
@@ -2776,7 +2816,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Admitted by the seam rule alone: the proposal must be that very source.
         if seamOnly {
             guard copy.count == state.committedHostEnd,
-                let source = copy.seamSource(depth: depth, margin: Self.wideSeamMargin),
+                let source = copy.seamSource(
+                    depth: depth, margin: Self.wideSeamMargin,
+                    joinReach: Self.wideSeamJoinReach(width: depth + 1, depth: depth)),
                 source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
             else { return nil }
         }
