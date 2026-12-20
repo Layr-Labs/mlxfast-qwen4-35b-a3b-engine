@@ -1775,7 +1775,7 @@ inline T tail_routed4_dot_half(
 }
 template <typename T, int R>
 inline void tail_shared8_blk(
-    const device T* xp, const thread half4* lo, const thread half4* hi,
+    const device T* xp, const thread float4* lo, const thread float4* hi,
     const thread T* sc, const thread T* bs, thread float* acc) {
   const device packed_ushort4* xa = (const device packed_ushort4*)xp;
   const float4 v0 = float4(as_type<vec<T, 4>>(ushort4(xa[0]))), v1 = float4(as_type<vec<T, 4>>(ushort4(xa[1])));
@@ -1786,9 +1786,9 @@ inline void tail_shared8_blk(
   for (int r = 0; r < R; ++r) {
     float d = 0.0f;
     _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 4; ++i) d += v0[i] * float(lo[r][i]);
+    for (int i = 0; i < 4; ++i) d += v0[i] * lo[r][i];
     _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 4; ++i) d += v1[i] * float(hi[r][i]);
+    for (int i = 0; i < 4; ++i) d += v1[i] * hi[r][i];
     acc[r] += float(sc[r]) * d + sum * float(bs[r]);
   }
 }
@@ -1796,14 +1796,14 @@ template <typename T, int R, int W>
 inline void tail_shared8_unpack_once(
     const device T* xs, const device uint* w_s, const device T* s_s, const device T* b_s,
     uint row0, uint lane, threadgroup T* shared_val) {
-  half4 lo0[R], hi0[R], lo1[R], hi1[R];
+  float4 lo0[R], hi0[R], lo1[R], hi1[R];
   T s0[R], b0[R], s1[R], b1[R];
   _Pragma("clang loop unroll(full)")
   for (int r = 0; r < R; ++r) {
     const uint row = row0 + uint(r), p0 = row * 128u + lane * 2u, g0 = row * 4u + (lane >> 4);
     const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0)), pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
-    lo0[r] = half4(as_type<uchar4>(pw0.x)); hi0[r] = half4(as_type<uchar4>(pw0.y));
-    lo1[r] = half4(as_type<uchar4>(pw1.x)); hi1[r] = half4(as_type<uchar4>(pw1.y));
+    lo0[r] = float4(half4(as_type<uchar4>(pw0.x))); hi0[r] = float4(half4(as_type<uchar4>(pw0.y)));
+    lo1[r] = float4(half4(as_type<uchar4>(pw1.x))); hi1[r] = float4(half4(as_type<uchar4>(pw1.y)));
     s0[r] = s_s[g0]; b0[r] = b_s[g0]; s1[r] = s_s[g0 + 2u]; b1[r] = b_s[g0 + 2u];
   }
   #pragma clang loop unroll(disable)
