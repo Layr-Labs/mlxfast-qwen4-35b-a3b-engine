@@ -775,7 +775,7 @@ enum Qwen4ExpWideGroupTail {
         #pragma clang loop unroll(disable)
         for (uint i = 0; i < NR; ++i) {
           const uint n0 = nb + i * R;
-          float acc[ST][R];
+          float acc[ST * R];
           _Pragma("clang loop unroll(full)")
           for (uint r = 0; r < R; ++r) {
             const uint p0 = (n0 + r) * 128u + lane * 2u;
@@ -801,14 +801,21 @@ enum Qwen4ExpWideGroupTail {
               float v = 0.0f;
               v += sc0 * q0 + sum0[j] * bi0;
               v += sc1 * q1 + sum1[j] * bi1;
-              acc[j][r] = v;
+              acc[j * R + r] = v;
             }
           }
+          // Lanes 2j and 2j+1 own both output rows of token j. The same
+          // butterfly folds all eight values together while dropping replicas.
+        #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLD8") ? 1 : 0)
+          const T value = T(qwen4_lane_sum<ST * R>(acc, lane));
+          if (lane < ST * R) ys[(t0 + lane / R) * 2048u + n0 + lane % R] = value;
+        #else
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < ST; ++j) {
-            const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+            const T value = T(qwen4_lane_sum<R>(acc + j * R, lane));
             if (lane < R) ys[(t0 + j) * 2048u + n0 + lane] = value;
           }
+        #endif
         }
         """
 
