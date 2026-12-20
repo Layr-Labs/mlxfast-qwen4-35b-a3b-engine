@@ -2599,9 +2599,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmSecondWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let raw, !raw.isEmpty else { return 2 }
+        guard let raw, !raw.isEmpty else { return 4 }
         if ["0", "off", "false", "no"].contains(raw) { return 0 }
-        guard let value = Int(raw), value >= 2 else { return 2 }
+        guard let value = Int(raw), value >= 2 else { return 4 }
         return value
     }()
     static let wideRearmBurst: Int = {
