@@ -248,6 +248,9 @@ extension Qwen4ExpGDNDeferred {
                 }
                 return true
             }) ?? false
+            if split, ok {
+                Qwen4ExpGDNWideSplit.tuneRecurrence(gdn, width: rows)
+            }
             // Bit-exact is not enough: race it per width (32c: slower at W32). A width above 32 that is
             // not a multiple of it has no stock wide step to race, so its check alone decides.
             let c = raceCase, faster = !split || !ok || alone ? ok : ((try? withError { _ in try Qwen4ExpKernelChoice.preferAlternative(
@@ -291,6 +294,10 @@ enum Qwen4ExpGDNWideSplit {
         name: "qwen4_gdn_wide_split_state", inputNames: ["state_in", "tape", "tape_gb"],
         outputNames: ["y", "state_final"], source: recurrenceSource, header: header,
         ensureRowContiguous: true)
+    private static let recurrenceSG = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_split_state_sg", inputNames: ["state_in", "tape", "tape_gb"],
+        outputNames: ["y", "state_final"], source: recurrenceSGSource, header: header,
+        ensureRowContiguous: true)
     private static let norm = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_norm", inputNames: ["yr", "zg", "nw", "eps"],
         outputNames: ["y", "y_sums"], source: normSource, header: header,
@@ -317,6 +324,77 @@ enum Qwen4ExpGDNWideSplit {
             launches[w] = c
             return c
         }
+    }
+
+    static func tuneRecurrence(_ gdn: Qwen35GatedDeltaNet, width w: Int) {
+        guard enabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_TUNE") else { return }
+        let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k.reshaped([1])
+        let cw = gdn.conv1d.weight, alog = gdn.aLog, dtb = gdn.dtBias
+        let cur = launch(w)
+        let probes: [(MLXArray, MLXArray, MLXArray)] = (0 ..< 16).compactMap { i in
+            func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
+                MLXRandom.normal(sh, key: MLXRandom.key(UInt64(0x5755_0000 + w * 256 + i * 16 + k))) * f
+            }
+            let qkv = rnd([1, w, 8192], 1, 1.0).asType(.bfloat16)
+            let a = rnd([1, w, 32], 2, 1.0).asType(.bfloat16)
+            let b = rnd([1, w, 32], 3, 1.0).asType(.bfloat16)
+            let cv = rnd([1, 3, 8192], 4, 1.0).asType(.bfloat16)
+            let st = rnd([1, 32, 128, 128], 5, 0.1).asType(.float32)
+            let o = cur.0([qkv, a, b, cv, cw, alog, dtb, qS])
+            guard o.count == 3 else { return nil }
+            eval([st, o[1], o[2]])
+            return (st, o[1], o[2])
+        }
+        guard probes.count == 16 else { return }
+        func coldRatio(_ runA: () -> [MLXArray], _ runB: () -> [MLXArray]) -> Double {
+            eval(runA()); eval(runB())
+            var rs = [Double]()
+            for tr in 0 ..< 9 {
+                let bFirst = tr % 2 == 1
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                eval(bFirst ? runB() : runA())
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                eval(bFirst ? runA() : runB())
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                let dtA = Double(bFirst ? (t2 - t1) : (t1 - t0))
+                let dtB = Double(bFirst ? (t1 - t0) : (t2 - t1))
+                if dtA > 0 { rs.append(dtB / dtA) }
+            }
+            rs.sort()
+            return rs.isEmpty ? 1.0 : rs[rs.count / 2]
+        }
+        let t: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
+        var bestR = cur.1, bestRatio = 1.0, bestSG = 2
+        var tags = [String]()
+        for sg in [4, 8] {
+            let candR = recurrenceSG.prepare(
+                template: t + [("SG", sg)], grid: (32, 32, 32), threadGroup: (32, sg, 1),
+                outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+            let exact = (try? withError { _ in
+                for p in probes.prefix(3) {
+                    let a = cur.1([p.0, p.1, p.2]), b = candR([p.0, p.1, p.2])
+                    guard try Qwen4ExpWideWindows.bitEqual(a, b) else { return false }
+                }
+                return true
+            }) ?? false
+            if !exact {
+                tags.append("sg\(sg)=MISMATCH")
+                continue
+            }
+            let r = coldRatio(
+                { probes.flatMap { cur.1([$0.0, $0.1, $0.2]) } },
+                { probes.flatMap { candR([$0.0, $0.1, $0.2]) } })
+            tags.append(String(format: "sg%d=%.4f", sg, r))
+            if r < bestRatio && r < 0.98 {
+                bestRatio = r; bestR = candR; bestSG = sg
+            }
+        }
+        if bestSG > 2 {
+            lock.withLock { launches[w] = (cur.0, bestR, cur.2) }
+        }
+        Qwen4ExpWideWindows.report(
+            "gdn wide split rec \(w)",
+            "\(tags.joined(separator: " ")) -> sg\(bestSG)")
     }
 
     /// The caller has checked shapes and dtypes (`wideStep`).
@@ -393,6 +471,10 @@ enum Qwen4ExpGDNWideSplit {
         if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
         else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
         """
+    // Expose the independent rows while retaining the parent's time-loop prefetch.
+    private static let unroll =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_UNROLL")
+        ? #"_Pragma("clang loop unroll(full)")"# : ""
     private static let recurrenceSource = """
         constexpr int HV = 32;
         constexpr int D = 128; using V = metal::vec<T, 4>;
@@ -421,9 +503,11 @@ enum Qwen4ExpGDNWideSplit {
             nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
           }
           float kv_mem[4], out[4];
+          \(unroll)
           for (int r = 0; r < 4; ++r) {
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
+            \(unroll)
             for (int i = 0; i < 4; ++i) state[r][i] = state[r][i] * g_v;
             const float s0 = fma(state[r][0], k_vec[0], 0.0f);
             const float c1 = state[r][1] * k_vec[1];
@@ -435,9 +519,11 @@ enum Qwen4ExpGDNWideSplit {
             kv_mem[r] = s2 + (state[r][3] * k_vec[3] - e2);
           }
           qwen4_all_sum4(kv_mem + 0, lane);
+          \(unroll)
           for (int r = 0; r < 4; ++r) {
             const float delta = (static_cast<float>(v_vec0[r]) - kv_mem[0 + r]) * beta_v;
             float o_ = 0.0f;
+            \(unroll)
             for (int i = 0; i < 4; ++i) { state[0 + r][i] = state[0 + r][i] + k_vec[i] * delta; o_ += state[0 + r][i] * q_vec[i]; }
             out[0 + r] = o_;
           }
@@ -446,8 +532,14 @@ enum Qwen4ExpGDNWideSplit {
           yp += HV * D;
         }
         device float* so = state_final + (hv * D + row) * D;
+        \(unroll)
         for (int r = 0; r < 4; ++r) *(device float4*)(so + r * D + 4 * lane) = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
         """
+    private static let recurrenceSGSource: String = {
+        recurrenceSource.replacingOccurrences(
+            of: "const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 4u;",
+            with: "const uint row = (threadgroup_position_in_grid.y * uint(SG) + simdgroup_index_in_threadgroup) * 4u;")
+    }()
     private static let normSource = """
         using V = metal::vec<T, 4>;
         constexpr int HV = 32, D = 128;
