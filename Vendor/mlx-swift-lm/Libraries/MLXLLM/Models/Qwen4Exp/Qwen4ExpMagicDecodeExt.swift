@@ -41,9 +41,10 @@ enum Qwen4ExpMagicDecodeExt {
         "DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT", label: "prompt expert", defaultOn: true)
 
     /// Output rows a SIMD group in the shared-sum eight-row projections: 2 (the
-    /// record's) or 3.
+    /// record's) or 3. Two rows a SIMD group is the default; `=3` restores the
+    /// three-row shape.
     static let pairSumsRows: Int = {
-        let rows = raw("DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS") == "2" ? 2 : 3
+        let rows = raw("DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS") == "3" ? 3 : 2
         FileHandle.standardError.write(Data("[qwen4-magic-ext] pair sums rows \(rows)\n".utf8))
         return rows
     }()
