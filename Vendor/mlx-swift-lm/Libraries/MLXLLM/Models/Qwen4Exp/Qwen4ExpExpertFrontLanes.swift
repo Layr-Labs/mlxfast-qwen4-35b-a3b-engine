@@ -614,62 +614,6 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
-    /// Routed-only tiles of `wideWindowsLaunch(routeFirst: true)` for `W=32`
-    /// when the shared expert runs separately via `gf_shared_four`.
-    static func wideRoutedOnlyLaunch(
-        rows: Int, precomputedSums: Bool = false
-    ) -> MLXFast.MLXFastKernel.Launch? {
-        let baseSrc = oneGroupKernelSpec.source
-        let routeSource = "const uint expert = ids[slot];"
-        let routedBody = precomputedSums ? sumsRoutedPairSource : stockRoutedPairSource
-        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 128).contains(rows),
-            baseSrc.components(separatedBy: "/*EXPERT*/").count == 2,
-            let splitRange = baseSrc.range(of: "const int t = int(n_tile) - N_TILES - 1;")
-        else { return nil }
-        let prefix = """
-            constexpr int QR = 2;
-            constexpr int BITS = 8, GS = 128, BITS2 = 8, GS2 = 64, BITS_R = 4, GS_R = 64;
-            constexpr int K_SIZE = 2048, N_SIZE = 512, N2_SIZE = 1, I_SIZE = 512, TOPK = 8;
-            constexpr bool EARLY_RANKS = true;
-            const uint n_tile = threadgroup_position_in_grid.z;
-            const uint b_idx = threadgroup_position_in_grid.y;
-            const uint sg = 0;
-            const uint lane = thread_index_in_simdgroup;
-            const device T* x_row = x + int(b_idx) * K_SIZE;
-            float gate[QR] = {}; float up[QR] = {};
-            const int t = int(n_tile);
-            """
-        var tail = String(baseSrc[splitRange.upperBound...])
-        if let lastBrace = tail.lastIndex(of: "}") { tail = String(tail[..<lastBrace]) }
-        let text = (prefix + tail)
-            .replacingOccurrences(of: "/*EXPERT*/", with: routeSource)
-            .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: routedBody)
-        guard !text.contains("/*") else { return nil }
-        let tall = pairFrontRows == 4
-        let text4 = text
-            .replacingOccurrences(of: "constexpr int QR = 2;", with: "constexpr int QR = 4;")
-            .replacingOccurrences(
-                of: "float v4[4] = {gate[0], gate[1], up[0], up[1]};",
-                with: "float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};")
-            .replacingOccurrences(of: "qwen4_lane_sum<4>(v4, lane)", with: "qwen4_lane_sum<8>(v4, lane)")
-            .replacingOccurrences(
-                of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
-        let tiles = tall ? 128 : 256
-        let suffix = precomputedSums ? "_routed_sums" : "_routed"
-        let inputNames = ["x", "w_r", "s_r", "b_r", "ids"] + (precomputedSums ? ["sums"] : [])
-        let kernel = MLXFast.metalKernel(
-            name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
-            inputNames: inputNames,
-            outputNames: ["yr"],
-            source: tall ? text4 : text,
-            header: oneGroupKernelSpec.header, ensureRowContiguous: true)
-        return kernel.prepare(
-            template: [("T", DType.bfloat16), ("BAND", pairBand)],
-            grid: (32, rows, 8 * tiles), threadGroup: (32, 1, 1),
-            outputShapes: [[8 * rows, 512]],
-            outputDTypes: [.bfloat16])
-    }
-
     /// The shared-expert and router tiles of the wide front only (the routed
     /// tiles are served by `Qwen4ExpWideGroupFront`).
     static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
