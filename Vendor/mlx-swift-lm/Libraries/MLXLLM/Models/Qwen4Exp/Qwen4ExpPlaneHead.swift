@@ -319,14 +319,21 @@ lock.withLock { lastPair8 = nil; pair8Busy = 0; pair8Pause = 0 }
 func supportsWide(width: Int, limit: Int) -> Bool {
 lock.withLock {
 guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
+if bank.wide[width] != nil { return true }
 if width > 32, width % 32 == 0 { return bank.wide[32] != nil }
-return bank.wide[width] != nil
+return false
 }
 }
 func pickWide(
 _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
 ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
 let width = mixed.ndim == 3 ? mixed.dim(1) : 0
+guard let head = linear as? QuantizedLinear, let biases = head.biases,
+mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
+let bank = lock.withLock({ checked }), bank.limit == limit, bank.stream == .default,
+Self.identities([head.weight, head.scales, biases]) == bank.identities
+else { return nil }
+guard let wide = bank.wide[width] else {
 if width > 32, width % 32 == 0 {
 var toks = [MLXArray](), flags = [MLXArray]()
 for s in stride(from: 0, to: width, by: 32) {
@@ -335,12 +342,8 @@ toks.append(p.tokens); flags.append(p.nonFinite)
 }
 return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
 }
-guard let head = linear as? QuantizedLinear, let biases = head.biases,
-mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
-let bank = lock.withLock({ checked }), bank.limit == limit,
-let wide = bank.wide[width], bank.stream == .default,
-Self.identities([head.weight, head.scales, biases]) == bank.identities
-else { return nil }
+return nil
+}
 if let w32 = bank.split?.runWide32(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
 lock.withLock { lastPair8 = nil }
 return (w32[0], w32[1])
@@ -2450,7 +2453,7 @@ outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0)
 )
 }
 private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-guard rows == 32, let wideTermsSource else { return nil }
+guard [32, 64, 96].contains(rows), let wideTermsSource else { return nil }
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8
 let terms = MLXFast.metalKernel(
 name: "qwen4_plane_terms32", inputNames: ["x", "col_s"],
@@ -2499,7 +2502,7 @@ return [:]
 let pc = (limit + 63) / 64
 let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
 var out: [Int: Wide] = [:]
-for rows in [32] {
+for rows in [32] + CBv2CopiedWide.widths.filter({ $0 > 32 }).sorted() {
 let planes = rows / 8
 guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
 var groups = 0
@@ -2536,7 +2539,7 @@ groups += 1
 return groups > 0
 }) ?? false
 if ok {
-if let tuned = Self.chooseWideScanTile(wide, probes8: probes8, sources: sources, limit: limit) {
+if rows == 32, let tuned = Self.chooseWideScanTile(wide, probes8: probes8, sources: sources, limit: limit) {
 out[rows] = Wide(
 pair8: pair8, terms: wide.terms, scan: wide.scan, runScan: tuned.scan,
 runSeeds: tuned.seeds, rescue: tuned.rescue, merge: wide.merge, rows: rows)
