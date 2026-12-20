@@ -1,7 +1,7 @@
 // Qwen4ExpWideWindows.swift — Wide GDN deferred step (W=32, 24 KiB TGP) & helpers.
 import Foundation; import MLX; import MLXLMCommon; import MLXNN
 enum Qwen4ExpWideWindows {
-    static let widths = [32]
+    static let widths: [Int] = (CBv2CopiedWide.opening.map { [$0] } ?? []) + [32]
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
     static let foldWarmEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FOLD_WARM")
@@ -94,7 +94,7 @@ extension Qwen4ExpGDNDeferred {
     private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
         var out: [Int: MLXFast.MLXFastKernel] = [:]
         for rows in Qwen4ExpWideWindows.widths {
-            guard let source = wideSource(normLoop: rows > 31) else { continue }
+            guard let source = wideSource(normLoop: rows >= 24) else { continue }
             out[rows] = MLXFast.metalKernel(
                 name: "qwen4_gdn_window_step_deferred_wide\(rows)",
                 inputNames: ["qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs", "nw", "eps"],
@@ -194,8 +194,9 @@ extension Qwen4ExpGDNDeferred {
         let all = Qwen4ExpWideWindows.widths + CBv2CopiedWide.widths.filter({ $0 > 32 }).sorted()
         for (rows, split) in all.map({ ($0, false) }) + (Qwen4ExpGDNWideSplit.enabled ? all.map { ($0, true) } : []) {
             if rows > 32, !passed.contains(32) { continue }
-            if !split, rows % 32 != 0 { continue }
-            if split, rows % 32 == 0, !passed.contains(rows) { continue }
+            let alone = rows % 32 != 0 && (rows > 32 || (split && !passed.contains(rows)))
+            if !split, alone { continue }
+            if split, !alone, !passed.contains(rows) { continue }
             var raceCase: [MLXArray] = []
             let ok = (try? withError { error -> Bool in
                 for (i, sc) in [(Float(1), Float(0.1)), (4, 1), (0.05, 0)].enumerated() {
@@ -236,7 +237,7 @@ extension Qwen4ExpGDNDeferred {
                         got.append(fold(base: st, tape: wide.step.tape, tapeGB: wide.step.tapeGB, keep: keep, valueHeads: hv))
                     }
                     guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
-                    if i == 0, (!split || rows % 32 != 0), Qwen4ExpWideWindows.foldWarmEnabled {
+                    if i == 0, (!split || alone), Qwen4ExpWideWindows.foldWarmEnabled {
                         let warmed = Set(checkedKeeps)
                         for keep in 1 ..< rows where !warmed.contains(keep) {
                             try checkedEval([
@@ -247,9 +248,9 @@ extension Qwen4ExpGDNDeferred {
                 }
                 return true
             }) ?? false
-            // Bit-exact is not enough: race it per width (32c: slower at W32). A width that is not a
-            // multiple of 32 has no stock wide step to race, so its check alone decides.
-            let c = raceCase, faster = !split || !ok || rows % 32 != 0 ? ok : ((try? withError { _ in try Qwen4ExpKernelChoice.preferAlternative(
+            // Bit-exact is not enough: race it per width (32c: slower at W32). A width above 32 that is
+            // not a multiple of it has no stock wide step to race, so its check alone decides.
+            let c = raceCase, faster = !split || !ok || alone ? ok : ((try? withError { _ in try Qwen4ExpKernelChoice.preferAlternative(
                 "gdn wide split rows=\(rows)", outputs: 6, timeGraphConstruction: false, trials: 12, cutoff: 0.985) { alt, _ in
                 guard c.count == 6, let r = wideStep(gdn, qkv: c[0], z: c[1], a: c[2], b: c[3], convState: c[4], ssm: c[5],
                     checking: true, split: alt) else { return [] }
@@ -258,7 +259,7 @@ extension Qwen4ExpGDNDeferred {
             if faster {
                 if split {
                     splitPassed.insert(rows)
-                    if rows % 32 != 0 { passed.insert(rows) }
+                    if alone { passed.insert(rows) }
                 } else {
                     passed.insert(rows)
                 }

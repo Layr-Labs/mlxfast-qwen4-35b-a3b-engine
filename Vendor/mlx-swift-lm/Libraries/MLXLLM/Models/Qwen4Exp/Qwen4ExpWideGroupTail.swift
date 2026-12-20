@@ -124,7 +124,7 @@ enum Qwen4ExpWideGroupTail {
         }
         let suffix = ["", "_sb", "_sb20i"][form]
         let tall = rows > 32
-        let shSG = rows % 52 == 0 ? 13 : (rows % 48 == 0 ? 12 : (rows % 32 == 0 ? 8 : 4))
+        let shSG = rows % 52 == 0 ? 13 : (rows % 48 == 0 ? 12 : (rows % 32 == 0 ? 8 : (rows % 24 == 0 ? 6 : 4)))
         guard rows % (4 * shSG) == 0 else { return nil }
         let shTiles = 2048 / 32, shGroups = rows / (4 * shSG)
         let sharedKernel = MLXFast.metalKernel(

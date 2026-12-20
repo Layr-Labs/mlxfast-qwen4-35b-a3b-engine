@@ -98,10 +98,10 @@ enum Qwen4ExpWideGroupFront {
         // Assign adjacent gate/up row pairs to independent SIMD groups.
         // Keep the job loop for long windows: there are no empty tail packets
         // unless the route produces fewer packets than the stride.
-        let compact = rows == 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+        let compact = rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
         let tiled = (tall || compact) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
         let sg = tiled ? (rows > 64 ? 32 : 16) : 1
-        let stride = compact ? 96 : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
+        let stride = compact ? 3 * rows : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
         let projText: String
         if tall || compact {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
@@ -211,8 +211,8 @@ enum Qwen4ExpWideGroupFront {
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
-                rows == 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
-                    ? "compact grouped vs stock front 32" : "wide grouped vs stock front \(rows)", outputs: 5,
+                rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+                    ? "compact grouped vs stock front \(rows)" : "wide grouped vs stock front \(rows)", outputs: 5,
                 timeGraphConstruction: false, trials: 10, cutoff: 0.97
             ) { alt, i in
                 let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])

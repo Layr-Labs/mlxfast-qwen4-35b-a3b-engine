@@ -1080,6 +1080,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var copyBreakCounted = false
         var copiedTokensHeld = 0
         var copySpansBroken = 0
+        /// The copy opened with `CBv2CopiedWide.opening` rows: the tokens it holds less than 32.
+        var openingShortfall = 0
+        /// The source's token after a held opening, and its position, until the target's own
+        /// token there is committed (`settleOpening`).
+        var openingNext: (position: Int, token: Int32)?
+
+        /// An opening holds only if the target's token after its drafts is the source's too.
+        /// Else the copy broke there: counted once, as a break inside a longer window is.
+        func settleOpening(_ tokens: ArraySlice<Int>, startingAt start: Int) {
+            guard let next = openingNext, start + tokens.count > next.position else { return }
+            openingNext = nil
+            guard next.position >= start else { return }
+            let index: Int = tokens.startIndex + (next.position - start)
+            guard tokens[index] != Int(next.token), copySpansBroken == 0 else { return }
+            copyWindowsHeld = max(0, copyWindowsHeld - 1)
+            copyWindowsBroken += 1
+            copySpansBroken += 1
+            copyBreakCounted = true
+            fullCopyStreak = 0
+            nonCopyRounds += 1
+        }
         /// Post-break wide re-admission state (`wideRearmWindows`): consecutive
         /// full narrow copy windows since the last break (or last burst end),
         /// wide rounds completed in the current burst, and completed bursts.
@@ -1326,6 +1347,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             copyBreakCounted = false
             copiedTokensHeld = 0
             copySpansBroken = 0
+            openingShortfall = 0
+            openingNext = nil
             postBreakCleanWindows = 0
             postBreakWideBurst = 0
             postBreakBurstsCompleted = 0
@@ -2460,6 +2483,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
         }
         state.contextCopy?.record(tokens, startingAt: start)
+        state.settleOpening(tokens, startingAt: start)
         state.cachedCopyProposal = nil
     }
 
@@ -2697,7 +2721,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     private static func canExtendWide(_ state: RequestState) -> Bool {
         state.copySpansBroken == 0 && state.copyWindowsBroken == 0
             && state.nonCopyRounds == 0 && state.fullCopyStreak > 0
-            && state.copyWindowsHeld > 0 && state.copiedTokensHeld >= 31 * state.copyWindowsHeld
+            && state.copyWindowsHeld > 0
+            && state.copiedTokensHeld + state.openingShortfall >= 31 * state.copyWindowsHeld
     }
 
     /// The seam rule for a wide round whose drafts start `ahead` source
@@ -2707,14 +2732,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         width: Int = CBv2CopiedWide.maximumWidth
     ) -> Bool {
         guard wideSeam, state.copySpansBroken == 0, ahead >= 0,
-            width == 32 || canExtendWide(state),
+            width <= 32 || canExtendWide(state),
             CBv2CopiedWide.widths.contains(width)
         else { return false }
         let drafts = width - 1
         let entering = state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0
+        if width < 32, !entering { return false }
         // Every held window was a full copied round of some ladder width.
         let n = state.copyWindowsHeld
-        let extra = state.copiedTokensHeld - 31 * n
+        let extra = state.copiedTokensHeld + state.openingShortfall - 31 * n
         let maxExtra = max(64, CBv2CopiedWide.maximumWidth - 32)
         guard entering || (n > 0 && extra >= 0 && extra % 8 == 0 && extra <= maxExtra * n)
         else { return false }
@@ -2776,6 +2802,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         if Self.seamForbids(copy, width: width) { return nil }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
+        // The short opening replaces the 32-row one wherever the target serves it.
+        if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
+            state.copiedTokensHeld == 0,
+            target.cbv2ServesWideVerify(width: opening, position: copy.count - 1)
+        { return nil }
         guard
             Self.wideSeamAdmits(state: state, copy: copy, width: width)
                 || Self.seamContinues(state, copy, width: width)
@@ -3942,6 +3973,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if !fullLongCopy { state.nonCopyRounds += 1 }
         state.copyBreakCounted = false
         if fullLongCopy {
+            if let opening = CBv2CopiedWide.opening, committedDraftCount == opening - 1,
+                let copy = state.contextCopy
+            {
+                state.openingShortfall = 32 - opening
+                if let source = copy.seamSource(depth: opening, margin: 0), let next = source.last {
+                    state.openingNext = (copy.count + opening - 1, next)
+                }
+            }
             state.copyWindowsHeld += 1
             state.copiedTokensHeld += committedDraftCount
             if state.copySpansBroken > 0 {
@@ -4387,7 +4426,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             !state.isReleased, state.roundInFlight, state.singleRequestCopyDepth == planned,
             state.roundCopy.count < planned, drafted >= max(1, state.roundCopy.count)
         {
-            return CBv2CopiedWide.widths.first { $0 - 1 <= drafted }.map { $0 - 1 }
+            return CBv2CopiedWide.widths.first { $0 >= 32 && $0 - 1 <= drafted }.map { $0 - 1 }
                 ?? min(drafted, Self.qwen4MoEMaximumDraftTokens)
         }
         guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,

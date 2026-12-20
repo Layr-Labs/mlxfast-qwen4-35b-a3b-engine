@@ -483,7 +483,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // Trade an output row for token reuse when the width admits
         // six-token tiles. The other shapes use complete quartets.
         let t = w == 96 ? 6 : 4
-        let r = t == 6 ? 5 : (w == 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
+        let r = t == 6 ? 5 : (w <= 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
         let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
         guard w % (sg * t) == 0 else { return nil }
         let tiles = (n + r - 1) / r
@@ -536,7 +536,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil) -> MLXArray? {
         let w = x.dim(1)
-        guard plain, w >= 32, w % 8 == 0, x.dtype == .bfloat16,
+        guard plain, w >= 24, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(32, k, n)] }) else { return nil }
         if let pair = stateLock.withLock({ q8WithSums[q8Key(w, k, n)] }) {
@@ -548,11 +548,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             }
             if y.count == 1 { return y[0] }
         }
-        if w > 32, let combined = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) {
+        if w != 32, let combined = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) {
             let out = combined([x, q.weight, q.scales, qb])
             if out.count == 1 { return out[0] }
         }
-        if w > 32 {
+        if w != 32 {
             guard w % 32 == 0 else { return nil }
             var parts = [MLXArray]()
             for start in stride(from: 0, to: w, by: 32) {
@@ -773,28 +773,28 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     }
                     FileHandle.standardError.write(Data("[qwen4-triplet] \(k)x\(n) banks=\(all.count) checked=\(checked)\n".utf8))
                 }
-                if CBv2CopiedWide.widths.contains(104) {
+                for w in [24, 104] where CBv2CopiedWide.widths.contains(w) {
                     var cands: [(String, MLXFast.MLXFastKernel.Launch)] = [
-                        ("single4_26sg", makeWideQ8(104, r: 4, f32x: 1)),
+                        ("single4", makeWideQ8(w, r: 4, f32x: 1)),
                     ]
                     if n >= 2048, n % 8 == 0 {
-                        cands.append(("single8_f32x", makeWideQ8(104, r: 8, f32x: 1)))
-                        cands.append(("single8_bf16", makeWideQ8(104, r: 8, f32x: 0)))
+                        cands.append(("single8_f32x", makeWideQ8(w, r: 8, f32x: 1)))
+                        cands.append(("single8_bf16", makeWideQ8(w, r: 8, f32x: 0)))
                         if stripedQ8 {
-                            cands.append(("stripe8", makeWideQ8(104, r: 8, f32x: 1, parts: k == 2048 ? 13 : 2)))
+                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: w == 24 ? 3 : (k == 2048 ? 13 : 2))))
                         }
                     }
-                    let exact = cands.filter { identicalRows(104, $0.1) }
+                    let exact = cands.filter { identicalRows(w, $0.1) }
                     if var best = exact.first {
                         let xs = (0 ..< 3).map { i in
-                            (MLXRandom.normal([1, 104, k], key: MLXRandom.key(
+                            (MLXRandom.normal([1, w, k], key: MLXRandom.key(
                                 UInt64(0x5751_F000 + k + n + i))) * 0.25).asType(.bfloat16)
                         }
                         for (label, cand) in exact.dropFirst() {
                             let incumbent = best.1
                             let wins = (try? withError { _ in
                                 try Qwen4ExpKernelChoice.preferAlternative(
-                                    "wide Q8 104 \(k)x\(n) \(label)", outputs: 1,
+                                    "wide Q8 \(w) \(k)x\(n) \(label)", outputs: 1,
                                     timeGraphConstruction: false, trials: 10, cutoff: 0.985
                                 ) { alt, i in
                                     let b = all[(i * 7) % all.count]
@@ -803,8 +803,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                             }) ?? false
                             if wins { best = (label, cand) }
                         }
-                        kept[q8Key(104, k, n)] = best.1
-                        FileHandle.standardError.write(Data("[qwen4-wide104-q8] \(k)x\(n) banks=\(all.count) winner=\(best.0)\n".utf8))
+                        kept[q8Key(w, k, n)] = best.1
+                        FileHandle.standardError.write(Data("[qwen4-wide\(w)-q8] \(k)x\(n) banks=\(all.count) winner=\(best.0)\n".utf8))
                     }
                 }
                 // The single-read launches below race the pick above at 64 and 96 rows and
@@ -819,7 +819,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         }
                     }
                 }
-                for w in [64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
                     summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent)
@@ -879,6 +879,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {
@@ -1207,6 +1209,13 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             if ok { passed.insert(w) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] W=%d: %.3f vs w8 %.3f ms/tok (ratio=%.3f, cut=%.2f) -> %@\n", w, wPerTok, w8PerTok, ratio, raceCutoff, ok ? "ENABLED" : "REJECTED").utf8))
         }
+        // The short opening must save most of its eight rows, else the 32-row one is better.
+        if let short = CBv2CopiedWide.opening, passed.contains(short), passed.contains(32) {
+            let cost = [short, 32].map { (tot[$0] ?? 0) * 0.5 + (sdpaAdd[$0] ?? 0) }
+            let ratio: Double = cost[1] > 0 ? cost[0] / cost[1] : 9.9
+            if ratio > 0.9 { passed.remove(short) }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.9 ? "32" : "used").utf8))
+        }
         stateLock.withLock { racedOK = passed }
         planeHead.resetPair8State()
     }
@@ -1233,7 +1242,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
-        guard rows >= 32, CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
+        guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
         return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
     }
 }

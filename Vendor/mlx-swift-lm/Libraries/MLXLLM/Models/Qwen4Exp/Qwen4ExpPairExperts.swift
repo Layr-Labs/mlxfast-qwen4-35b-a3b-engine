@@ -994,7 +994,7 @@ extension Qwen4ExpPairExperts {
     /// path is published only after checking scores and expert outputs.
     static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
         let rows = x.ndim == 3 ? x.dim(1) : 0
-        guard live, rows >= 32, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
+        guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[rows / 4] }),
             let banks = ExpertBanks(block),
             let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
@@ -1042,7 +1042,7 @@ extension Qwen4ExpPairExperts {
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
-        for n in [8, 16, 24, 26] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
+        for n in [6, 8, 16, 24, 26] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
@@ -1092,7 +1092,7 @@ extension Qwen4ExpPairExperts {
                                 frontCands.append((c.label + "_shared8", f, c.route, c.sums, nil))
                             }
                         }
-                        if rows == 32, let sh4 = Qwen4ExpWideGroupFront.standaloneSharedFourLaunch(rows: rows) {
+                        if rows <= 32, let sh4 = Qwen4ExpWideGroupFront.standaloneSharedFourLaunch(rows: rows) {
                             if let fR = Qwen4ExpExpertFront.wideRoutedOnlyLaunch(rows: rows, precomputedSums: false) {
                                 frontCands.append(("sep_route_sh4", fR, wRoute, nil, sh4))
                             }
@@ -1239,7 +1239,7 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
     private var compiled: [Int: @Sendable ([MLXArray]) -> [MLXArray]] = [:]
     func run(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
         let n = x.ndim == 3 ? x.dim(1) / 4 : 0
-        guard n >= 8, Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
+        guard n >= 6, Qwen4ExpPairExperts.wideIsServed(windows: n), Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled,
             SwitchGLUSortScope.minimumAssignments == nil || Qwen4ExpWideWindow.rows == 4 * n,
             !CBv2ForwardShapeObservation.isActive, x.shape == [1, 4 * n, 2048], x.dtype == .bfloat16
         else { return nil }

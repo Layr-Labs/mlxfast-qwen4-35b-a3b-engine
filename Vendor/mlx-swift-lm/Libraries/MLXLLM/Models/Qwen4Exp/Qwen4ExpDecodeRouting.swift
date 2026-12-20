@@ -495,7 +495,7 @@ enum Qwen4ExpRouterGEMV {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, linear.weight.dtype == .bfloat16,
-            linear.weight.shape == [256, 2048], x.ndim == 3, x.dim(1) >= 32, x.dim(1) % 8 == 0,
+            linear.weight.shape == [256, 2048], x.ndim == 3, x.dim(1) >= 24, x.dim(1) % 8 == 0,
             x.shape == [1, x.dim(1), 2048], x.dtype == .bfloat16
         else { return nil }
         let rows = x.dim(1)

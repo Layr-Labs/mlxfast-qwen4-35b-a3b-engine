@@ -2494,7 +2494,7 @@ outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0)
 /// slices at load. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT=0`.
 static let wideExtEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT")
 private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-guard rows == 32 || (wideExtEnabled && (rows == 64 || rows == 96 || (rows == 104 && wideSingleEnabled))),
+guard rows == 32 || rows == CBv2CopiedWide.opening || (wideExtEnabled && (rows == 64 || rows == 96 || (rows == 104 && wideSingleEnabled))),
 let wideTermsSource else { return nil }
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8
 let terms = MLXFast.metalKernel(
@@ -2578,7 +2578,7 @@ var out: [Int: Wide] = [:]
 let allWidths = wideExtEnabled
 ? [32] + CBv2CopiedWide.widths.filter { $0 == 64 || $0 == 96 || ($0 == 104 && wideSingleEnabled) }.sorted()
 : [32]
-for rows in Array(Set(allWidths)).sorted() {
+for rows in Array(Set(allWidths + (CBv2CopiedWide.opening.map { [$0] } ?? []))).sorted() {
 let planes = rows / 8
 guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
 var groups = 0
@@ -2622,7 +2622,7 @@ return groups > 0
 }) ?? false
 if ok {
 // The tiled-scan race stays at 32 rows; 64 and 96 keep their checked scan.
-if rows == 32, let tuned = Self.chooseWideScanTile(wide, probes8: probes8, sources: sources, limit: limit) {
+if rows <= 32, let tuned = Self.chooseWideScanTile(wide, probes8: probes8, sources: sources, limit: limit) {
 out[rows] = Wide(
 pair8: pair8, terms: wide.terms, scan: wide.scan, runScan: tuned.scan,
 runSeeds: tuned.seeds, rescue: tuned.rescue, merge: wide.merge, rows: rows)

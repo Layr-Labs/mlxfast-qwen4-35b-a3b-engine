@@ -4238,7 +4238,7 @@ static __attribute__((always_inline)) inline void hc_lane_project(
     // Visit the entire mixer for one quartet first. Longer windows can
     // cover eight output rows, leaving one result with every SIMD lane.
     private static func wideLaneSource(width w: Int) -> String {
-        let r = w == 32 ? 4 : 8
+        let r = w <= 32 ? 4 : 8
         return """
 const uint g = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
 if (g < \(w / 4)u) hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, act, 0u, g * 4u, lane);
@@ -4270,7 +4270,7 @@ else {
             .replacingOccurrences(of: "tg == 512u", with: "tg == 128u")
             .replacingOccurrences(of: "column = tg * 4u + sg", with: "column = tg * 16u + sg")
         // Consecutive groups reuse the same columns on each token chunk.
-        guard w == 32 || w == 96 else { return chunk }
+        guard w <= 32 || w == 96 else { return chunk }
         return chunk
             .replacingOccurrences(of: "threadgroup_position_in_grid.z",
                 with: "(threadgroup_position_in_grid.y % \(parts)u)")
@@ -4301,7 +4301,7 @@ else {
             return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
                     concatenated(parts.map(\.2), axis: 1))
         }
-        guard w >= 32, w % 8 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        guard w >= 24, w % 8 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...], injection: injection), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
@@ -4368,9 +4368,9 @@ else {
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let linear = w == 32 || w == 96
+                let linear = w <= 32 || w == 96
                 let up2 = uK2.prepare(template: [("T", DType.bfloat16)],
-                    grid: (32, 16 * 129 * (linear ? 4 : 1), linear ? 1 : w / 8),
+                    grid: (32, 16 * 129 * (linear ? (w == 24 ? 3 : 4) : 1), linear ? 1 : w / 8),
                     threadGroup: (32, 16, 1),
                     outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
                 cands.append((name: "split", set: (
@@ -4379,11 +4379,11 @@ else {
                     up: up2)))
                 if wideLanesEnabled {
                     let pK3 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_lanes_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-                        outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w == 32
+                        outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w <= 32
                             ? wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")
                             : wideLaneHeader, ensureRowContiguous: true)
                     cands.append((name: "lanes", set: (
-                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w == 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
+                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w <= 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
                             outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                         up: up2)))
                 }
@@ -4398,14 +4398,19 @@ else {
                 var checks = 0
                 for (i, s) in samples.enumerated() {
                     for res in [false, true] {
-                        guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: set),
-                              let ps = ref4(cold[i], s, w, res) else { return nil }
-                        let r = (concatenated(ps.map(\.0), axis: 1), concatenated(ps.map(\.1), axis: 1), concatenated(ps.map(\.2), axis: 1))
-                        let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
-                                  arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
-                                  arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
-                        eval(eq)
-                        guard eq.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+                        // A launch the device cannot run drops the candidate here.
+                        let same: Bool? = try? withError { fault -> Bool in
+                            guard let g = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: set),
+                                  let ps = ref4(cold[i], s, w, res) else { return false }
+                            let r = (concatenated(ps.map(\.0), axis: 1), concatenated(ps.map(\.1), axis: 1), concatenated(ps.map(\.2), axis: 1))
+                            let eq: [MLXArray] = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
+                                      arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
+                                      arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
+                            try checkedEval(eq)
+                            try fault.check()
+                            return eq.allSatisfy { $0.item(Bool.self) }
+                        }
+                        guard same == true else { return nil }
                         checks += 1
                     }
                 }

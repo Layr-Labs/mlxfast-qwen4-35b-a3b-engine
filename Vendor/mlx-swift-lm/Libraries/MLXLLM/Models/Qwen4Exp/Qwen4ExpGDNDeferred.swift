@@ -1526,7 +1526,7 @@ extension Qwen35GatedDeltaNet {
         }
         // wideStep has already checked these groups of eight values against
         // referenceLaneSums when qualifying this width.
-        if let wideSums, S >= 32, B == 1, Qwen4ExpWideWindow.rows >= 16,
+        if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,
             let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums)
         { return y }
         return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
