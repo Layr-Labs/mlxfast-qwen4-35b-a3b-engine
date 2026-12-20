@@ -1,7 +1,7 @@
-// Qwen4ExpWideWindows.swift — Wide GDN deferred step (W=32, 24 KiB TGP) & helpers.
+// Qwen4ExpWideWindows.swift — Wide GDN deferred step (W=32/64, 24 KiB TGP) & helpers.
 import Foundation; import MLX; import MLXLMCommon; import MLXNN
 enum Qwen4ExpWideWindows {
-    static let widths = [32]
+    static let widths: [Int] = CBv2CopiedWide.widths.sorted()
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
     static let foldWarmEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FOLD_WARM")
@@ -93,7 +93,7 @@ extension Qwen4ExpGDNDeferred {
 
     private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
         var out: [Int: MLXFast.MLXFastKernel] = [:]
-        for rows in Qwen4ExpWideWindows.widths {
+        for rows in Qwen4ExpWideWindows.widths where rows <= 32 {
             guard let source = wideSource(normLoop: rows > 31) else { continue }
             out[rows] = MLXFast.metalKernel(
                 name: "qwen4_gdn_window_step_deferred_wide\(rows)",
@@ -130,6 +130,25 @@ extension Qwen4ExpGDNDeferred {
         let rows = qkv.ndim == 3 ? qkv.dim(1) : 0, hk = gdn.numKHeads, hv = gdn.numVHeads
         let ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+        if rows == 64 {
+            guard Qwen4ExpWideWindows.widths.contains(64),
+                checking || (wideVerifiedRows.contains(64) && wideVerifiedRows.contains(32)),
+                let s0 = wideStep(gdn, qkv: qkv[0..., 0 ..< 32], z: z[0..., 0 ..< 32],
+                                  a: a[0..., 0 ..< 32], b: b[0..., 0 ..< 32],
+                                  convState: convState, ssm: ssm, checking: checking),
+                let s1 = wideStep(gdn, qkv: qkv[0..., 32 ..< 64], z: z[0..., 32 ..< 64],
+                                  a: a[0..., 32 ..< 64], b: b[0..., 32 ..< 64],
+                                  convState: s0.step.convStack.reshaped(32, 3, ch)[31 ..< 32],
+                                  ssm: s0.step.stateFinal, checking: checking)
+            else { return nil }
+            let joined = Step(
+                normed: concatenated([s0.step.normed, s1.step.normed], axis: 1),
+                convStack: concatenated([s0.step.convStack, s1.step.convStack], axis: 1),
+                stateFinal: s1.step.stateFinal,
+                tape: concatenated([s0.step.tape, s1.step.tape], axis: 1),
+                tapeGB: concatenated([s0.step.tapeGB, s1.step.tapeGB], axis: 1))
+            return (joined, concatenated([s0.normedSums, s1.normedSums], axis: 0))
+        }
         guard Qwen4ExpWideWindows.widths.contains(rows), checking || wideVerifiedRows.contains(rows),
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps), qkv.shape == [1, rows, ch],
             convState.shape == [1, 3, ch], convState.dtype == .bfloat16, ssm.shape == [1, hv, 128, 128],
@@ -184,14 +203,16 @@ extension Qwen4ExpGDNDeferred {
                         sums.append(ref)
                     }
                     want.append(concatenated(sums, axis: 0)); got.append(wide.normedSums)
-                    let checkedKeeps = [1, 3, 4, 5, 8, 11, rows - 4, rows - 1]
+                    let checkedKeeps = rows > 32
+                        ? [1, 3, 4, 8, 17, 32, 33, 47, rows - 4, rows - 1]
+                        : [1, 3, 4, 5, 8, 11, rows - 4, rows - 1]
                     for keep in checkedKeeps {
                         let w = keep / 4
                         want.append(keep % 4 == 0 ? starts[w] : fold(base: starts[w], tape: chained[w].tape, tapeGB: chained[w].tapeGB, keep: keep % 4, valueHeads: hv))
                         got.append(fold(base: st, tape: wide.step.tape, tapeGB: wide.step.tapeGB, keep: keep, valueHeads: hv))
                     }
                     guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
-                    if i == 0, Qwen4ExpWideWindows.foldWarmEnabled {
+                    if i == 0, Qwen4ExpWideWindows.foldWarmEnabled, rows <= 32 {
                         let warmed = Set(checkedKeeps)
                         for keep in 1 ..< rows where !warmed.contains(keep) {
                             try checkedEval([

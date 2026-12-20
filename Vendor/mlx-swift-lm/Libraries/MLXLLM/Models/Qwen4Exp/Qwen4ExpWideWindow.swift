@@ -1,5 +1,5 @@
 // Qwen4ExpWideWindow.swift
-// Wide copied verify windows (W=32): scope, 1x-read Q8 dense, cold race.
+// Wide copied verify windows (W=32/64): scope, 1x-read Q8 dense, cold race.
 
 import Foundation
 import MLX
@@ -108,12 +108,12 @@ enum Qwen4ExpWideWindow {
         }, axis: 1)
     }
 
-    // MARK: Wide Q8 dense (W=32: 1x weight read, 76/77 GPR, 0B spill, 0B TGP)
+    // MARK: Wide Q8 dense (W=32/64: 1x weight read, 76/77 GPR, 0B spill, 0B TGP)
     private static let wideQ8Kernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
-constexpr int TPG=W/8;
+static_assert(W%32==0&&W>=32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
+constexpr int TPG=4;
 uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
 float acc[TPG][4]={};
 #pragma clang loop unroll(disable)
@@ -282,13 +282,13 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
     private static let wideQ8PairKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert(W == 32, "w");
+static_assert(W % 32 == 0 && W >= 32, "w");
 wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
-        guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
+        guard plain, CBv2CopiedWide.widths.contains(w), x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) else { return nil }
         let out = fn([x, q.weight, q.scales, qb])
         return out.count == 1 ? out[0] : nil
@@ -325,8 +325,9 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             let (k, n) = (shape[0], shape[1])
             let banks = all.count > 24 ? (0 ..< 24).map { all[$0 * (all.count - 1) / 23] } : all
             for w in CBv2CopiedWide.widths {
+                let sgs = w / 4
                 let fn = wideQ8Kernel.prepare(template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
-                    grid: (32, 8 * (n / 4), 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+                    grid: (32, sgs * (n / 4), 1), threadGroup: (32, sgs, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
                 var ok = true
                 for i in 0 ..< min(3, banks.count) where ok {
                     let (q, qb) = banks[i]
@@ -443,7 +444,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
                 specs.append(("pair8_t2_h1", 8, 2, 1, 1))
             }
         }
-        for sp in specs {
+        for sp in specs where w / sp.tpg <= 16 {
             let sgs = w / sp.tpg
             let f = wideQ8PairKernel.prepare(
                 template: [
@@ -638,7 +639,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
     }
 
     static func serves(width: Int, position: Int, tokenBudget: Int) -> Bool {
-        guard width == 32, CBv2CopiedWide.widths.contains(width), position >= 0,
+        guard CBv2CopiedWide.widths.contains(width), position >= 0,
             stateLock.withLock({ racedOK.contains(width) }),
             Qwen4ExpGDNDeferred.active(positions: width),
             Qwen4ExpPairExperts.wideIsServed(windows: width / 4),
@@ -649,16 +650,17 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
     }
 
     static func width(of tokens: MLXArray) -> Int {
-        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) == 32,
-            CBv2CopiedWide.widths.contains(32) else { return 0 }
-        if logServed && stateLock.withLock({ loggedWidths.insert(32).inserted }) {
-            FileHandle.standardError.write(Data("[qwen4-wide] served W=32\n".utf8))
+        guard tokens.ndim == 2, tokens.dim(0) == 1 else { return 0 }
+        let w = tokens.dim(1)
+        guard CBv2CopiedWide.widths.contains(w) else { return 0 }
+        if logServed && stateLock.withLock({ loggedWidths.insert(w).inserted }) {
+            FileHandle.standardError.write(Data("[qwen4-wide] served W=\(w)\n".utf8))
         }
-        return 32
+        return w
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
-        guard rows == 32, x.shape == [1, rows, 2048] else { return nil }
+        guard CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
         return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
     }
 }

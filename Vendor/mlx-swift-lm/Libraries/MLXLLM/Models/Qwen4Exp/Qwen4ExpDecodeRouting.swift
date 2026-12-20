@@ -495,13 +495,15 @@ enum Qwen4ExpRouterGEMV {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, linear.weight.dtype == .bfloat16,
-            linear.weight.shape == [256, 2048], x.shape == [1, 32, 2048],
+            linear.weight.shape == [256, 2048], x.ndim == 3, x.dim(0) == 1,
+            x.dim(2) == 2048, x.dim(1) % 8 == 0, (32 ... 64).contains(x.dim(1)),
             x.dtype == .bfloat16
         else { return nil }
+        let rows = x.dim(1)
         let launch = wideRouter.prepare(
             template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-            grid: (32, 256, 4), threadGroup: (32, 2, 1),
-            outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
+            grid: (32, 256, rows / 8), threadGroup: (32, 2, 1),
+            outputShapes: [[rows, 256]], outputDTypes: [.bfloat16])
         return launch([x, linear.weight]).first
     }
 

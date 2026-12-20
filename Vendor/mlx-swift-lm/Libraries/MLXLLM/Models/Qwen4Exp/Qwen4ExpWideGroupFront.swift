@@ -64,7 +64,7 @@ enum Qwen4ExpWideGroupFront {
     }()
 
     static func launches(rows: Int, r: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), r == 2 || r == 4,
+        guard enabled, rows % 4 == 0, (16 ... 64).contains(rows), r == 2 || r == 4,
             let routerKernel, let header = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
         let route = MLXFast.metalKernel(
@@ -83,11 +83,11 @@ enum Qwen4ExpWideGroupFront {
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
             route: route.prepare(
                 template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+                outputShapes: [[8 * rows], [8 * rows, 2], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
             shared: shared,
             proj: proj.prepare(
                 template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r)],
-                grid: (32, 1, tiles * 256), threadGroup: (32, 1, 1),
+                grid: (32, 1, tiles * (8 * rows)), threadGroup: (32, 1, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows, r: r)
     }
@@ -205,7 +205,12 @@ enum Qwen4ExpWideGroupFront {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
+            var rem = 8 * rows
+            while rem > 0 {
+                let take = min(256, rem)
+                out += sample(Array(0 ..< 256), take)
+                rem -= take
+            }
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
@@ -269,7 +274,8 @@ enum Qwen4ExpWideGroupFront {
         const uint tiles = uint(N) / uint(R);
         const uint job = z / tiles, tile = z % tiles;
         if (job >= job_count[0]) return;
-        const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+        const uint info = jobs[job], cnt = info & 255u;
+        const uint pk0 = slots[job * 2u], pk1 = slots[job * 2u + 1u];
         const uint expert = info >> 8;
         const uint out_row = tile * uint(R);
         const uint base = expert * (2u * uint(N));
@@ -277,8 +283,10 @@ enum Qwen4ExpWideGroupFront {
         const device T* se = s_r + size_t(base) * 32u;
         const device T* be = b_r + size_t(base) * 32u;
         uint sl[4];
-        _Pragma("clang loop unroll(full)")
-        for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
+        sl[0] = pk0 & 0xFFFFu;
+        sl[1] = pk0 >> 16u;
+        sl[2] = pk1 & 0xFFFFu;
+        sl[3] = pk1 >> 16u;
         float gate[4][R], up[4][R];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) {

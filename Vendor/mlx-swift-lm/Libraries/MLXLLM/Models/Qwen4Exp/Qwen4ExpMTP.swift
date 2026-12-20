@@ -2648,8 +2648,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
-        guard width == 32, let state = state as? RequestState else { return false }
-        return state.wideCopyReady(ahead: 2 * projectedPairs)
+        guard let state = state as? RequestState else { return false }
+        if width == 32 {
+            if state.copySpansBroken == 0 && state.copiedTokensHeld >= 63 { return true }
+            return state.wideCopyReady(ahead: 2 * projectedPairs)
+        }
+        // Pair-2-safe W=64: strictly zero broken copy spans ever, after 8 clean windows.
+        if width == 64 {
+            return state.copySpansBroken == 0 && state.wideCopyReady(ahead: 2 * projectedPairs)
+        }
+        return false
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2658,15 +2666,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     package func expectsWideCopyAfterPair(
         requestState: any CBv2MTPRequestState, remaining: Int, stopTokens: Set<Int>
     ) -> Bool {
-        guard remaining >= 32, Self.wideWidthPays(state: requestState, width: 32, projectedPairs: 1),
-            let state = requestState as? RequestState, state.singleRequestCopyDepth == 3,
+        guard let state = requestState as? RequestState, state.singleRequestCopyDepth == 3,
             state.roundDraftSteps == 3, state.copiesFullLongWindow,
-            state.copyPrefixMissCooldown == 0, let copy = state.contextCopy,
-            target.cbv2ServesWideVerify(width: 32, position: copy.count - 1 + 8)
+            state.copyPrefixMissCooldown == 0, let copy = state.contextCopy
         else { return false }
-        return copy.hasWideContinuation(
-            after: state.roundCopy, stopTokens: stopTokens,
-            allowResumed: state.copySpansBroken > 0 && Self.wideRearmWindows > 0)
+        for w in CBv2CopiedWide.widths where remaining >= w {
+            if Self.wideWidthPays(state: requestState, width: w, projectedPairs: 1),
+                target.cbv2ServesWideVerify(width: w, position: copy.count - 1 + 8)
+            {
+                return copy.hasWideContinuation(
+                    after: state.roundCopy, stopTokens: stopTokens,
+                    allowResumed: w == 32 && state.copySpansBroken > 0 && Self.wideRearmWindows > 0)
+            }
+        }
+        return false
     }
 
     public func canTryWideCopy(requestState: any CBv2MTPRequestState, width: Int) -> Bool {
