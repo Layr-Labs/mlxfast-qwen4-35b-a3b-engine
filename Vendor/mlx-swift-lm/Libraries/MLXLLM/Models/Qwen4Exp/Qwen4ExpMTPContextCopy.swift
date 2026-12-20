@@ -195,23 +195,53 @@ final class Qwen4ExpMTPContextCopy {
     /// takes) when they and `margin` more end before the seam; nil otherwise.
     /// Reads the tokens and the index only: no anchor, resume or counter moves.
     func seamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
+        guard depth > 0, margin >= 0, quiet == 0, let seam = seam(),
+            seam.left >= depth + margin
+        else { return nil }
+        return tokens[(seam.end + 1)...(seam.end + depth)]
+    }
+
+    /// Source tokens left before the seam of the copy the newest tokens
+    /// continue; negative once past it, nil when no such copy is known.
+    func seamRemaining() -> Int? { seam()?.left }
+
+    /// The seam also counts through a one-token realignment
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REALIGN=0/off`: verbatim matches only).
+    /// A repeat often drops, adds or swaps one token where it starts, which
+    /// restarts the verbatim match while the copy itself goes on. With at least
+    /// `enterMatch` tokens matched since, and a verbatim stretch of at least
+    /// `maximumMatch` before the one token, the copy began where that earlier
+    /// stretch began.
+    static let seamRealign = !off("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REALIGN")
+
+    private func seam() -> (end: Int, left: Int)? {
         let tail = tokens.count - 1
-        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+        guard tail >= Self.maximumMatch,
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return nil }
+        // Equal tokens ending at source `e` and target `t`.
+        func run(_ e: Int, _ t: Int) -> Int {
+            var n = 0
+            while n <= e && tokens[e - n] == tokens[t - n] { n += 1 }
+            return n
+        }
         var examined = 0
         for rawEnd in ends.reversed() {
             let end = Int(rawEnd)
             if end >= tail { continue }
             examined += 1
             if examined > Self.candidates { break }
-            var matched = 3
-            while matched <= end && tokens[end - matched] == tokens[tail - matched] {
-                matched += 1
+            let matched = run(end, tail)
+            if matched >= Self.maximumMatch { return (end, (tail - end) - matched - 2) }
+            guard Self.seamRealign, matched >= Self.enterMatch else { continue }
+            var best = 0, left = 0
+            for (dt, ds) in [(1, 1), (0, 1), (1, 0)] {
+                let t = tail - matched - dt, e = end - matched - ds
+                guard e >= 0, t > e else { continue }
+                let before = run(e, t)
+                if before > best { best = before; left = (t - before + 1) - end - 3 }
             }
-            guard matched >= Self.maximumMatch else { continue }
-            guard (tail - end) - matched - 2 >= depth + margin else { return nil }
-            return tokens[(end + 1)...(end + depth)]
+            if best >= Self.maximumMatch { return (end, left) }
         }
         return nil
     }

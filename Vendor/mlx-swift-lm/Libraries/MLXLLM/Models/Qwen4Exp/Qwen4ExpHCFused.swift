@@ -3998,8 +3998,8 @@ for (int h = 0; h < W / 4; ++h) {
 """
     }
     // Same per-output statements with the serial token loops spread over threadgroups: the projection
-    // runs one 8-token chunk per threadgroup (W/8 times the threadgroups) and the up mix runs W/16 of
-    // the W/4 four-token groups per grid z slice (4 slices). Each output value's arithmetic and order
+    // runs one 8-token chunk per threadgroup (W/8 times the threadgroups) and the up mix runs two of
+    // the W/4 four-token groups per grid z slice (W/8 slices). Each output value's arithmetic and order
     // are unchanged; the shorter per-threadgroup chains cut the latency of a dependent mixer chain.
     private static func wideProjSplitSource(width w: Int) -> String {
         """
@@ -4011,11 +4011,98 @@ if (tg < 4u) hc_wide_project<T, 4, 1, 8>(xc, inject_w, inject_s, inject_b, cc, a
 else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u * (tg - 4u), sg, lane);
 """
     }
+    /// The projection with one SIMD group for each four rows and four tokens: every lane reads
+    /// its own columns, so there is no threadgroup memory and no barrier. The block sums, their
+    /// order and the closing lane sum are those of `hc_wide_project`.
+    private static let wideLanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_LANES")
+    private static let wideLaneHeader = qwen4HCActHeader + """
+template <int M, int STRIDE>
+struct HCLaneHalve {
+  static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
+    const bool upper = (lane & uint(STRIDE)) != 0u;
+    float next[M / 2];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < M / 2; ++i) {
+      const float va = v[2 * i], vb = v[2 * i + 1];
+      next[i] = select(va, vb, upper) + simd_shuffle_xor(select(vb, va, upper), ushort(STRIDE));
+    }
+    return HCLaneHalve<M / 2, 2 * STRIDE>::run(next, lane);
+  }
+};
+template <int STRIDE>
+struct HCLaneHalve<1, STRIDE> {
+  static __attribute__((always_inline)) inline float run(const thread float* v, uint) {
+    float x = v[0];
+    _Pragma("clang loop unroll(full)")
+    for (int s = STRIDE; s < 32; s *= 2) x = x + simd_shuffle_xor(x, ushort(s));
+    return x;
+  }
+};
+// One SIMD group: R mixer rows for TPG tokens, every lane N columns of each 32*N block.
+template <typename T, int N, int OUT, int R, int TPG>
+static __attribute__((always_inline)) inline void hc_lane_project(
+    const device T* x, const device uint* w, const device T* scales, const device T* biases,
+    device T* combined, device T* act, uint r0, uint t0, uint lane) {
+  float acc[TPG][R] = {};
+  #pragma clang loop unroll(disable)
+  for (uint k = 0u; k < 8192u; k += 32u * uint(N)) {
+    const uint col = k + lane * uint(N), grp = col >> 6u, wi = col >> 2u;
+    float4 a[TPG][N / 4]; float sm[TPG];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+      float s = 0.0f;
+      const device packed_ushort4* p = (const device packed_ushort4*)(x + (t0 + uint(t)) * 8192u + col);
+      _Pragma("clang loop unroll(full)") for (int j = 0; j < N / 4; ++j) {
+        a[t][j] = float4(as_type<vec<T, 4>>(ushort4(p[j])));
+        for (int i = 0; i < 4; ++i) s += a[t][j][i];
+      }
+      sm[t] = s;
+    }
+    _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
+      const uint rr = r0 + uint(r);
+      half4 c[N / 4];
+      if (N == 8) {
+        const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * 2048u + wi));
+        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        c[0] = half4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = half4(ev.z, od.z, ev.w, od.w);
+      } else {
+        c[0] = half4(as_type<uchar4>(w[rr * 2048u + wi]));
+      }
+      const float sc = float(scales[rr * 128u + grp]), bi = float(biases[rr * 128u + grp]);
+      _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+        float q = 0.0f;
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < N / 4; ++j)
+          for (int i = 0; i < 4; ++i) q += a[t][j][i] * float(c[j][i]);
+        acc[t][r] += sc * q + sm[t] * bi;
+      }
+    }
+  }
+  float flat[TPG * R];
+  _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t)
+    _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
+  const T v = T(HCLaneHalve<TPG * R, 1>::run(flat, lane));
+  if (lane < uint(TPG * R)) {
+    const uint tok = t0 + lane / uint(R), row = r0 + lane % uint(R);
+    combined[tok * 260u + uint(OUT) + row] = v;
+    if (N == 8) act[tok * 256u + row] = hca_activate(v);
+  }
+}
+"""
+    private static func wideLaneSource(width w: Int) -> String {
+        """
+const uint g = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
+if (g < \(w / 4)u) hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, act, 0u, g * 4u, lane);
+else {
+ const uint d = g - \(w / 4)u;
+ hc_lane_project<T, 8, 0, 4, 4>(x, down_w, down_s, down_b, combined, act, (d / \(w / 4)u) * 4u, (d % \(w / 4)u) * 4u, lane);
+}
+"""
+    }
     private static func wideUpSplitSource(width w: Int) -> String? {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 16 == 0 else { return nil }
-        let hpz = w / 16
+        let hpz = 2
         return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
     }
@@ -4024,7 +4111,24 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
-        guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        // Wider windows without a set of their own: the checked 32-row set on each
+        // 32-row slice (rows are independent).
+        if w > 32, w % 32 == 0, override == nil, hyper.dim(0) == 1,
+            launchCacheLock.withLock({ wideHCSets[32] != nil && wideHCSets[w] == nil })
+        {
+            var parts = [(MLXArray, MLXArray, MLXArray)]()
+            for s in stride(from: 0, to: w, by: 32) {
+                let r = s ..< (s + 32)
+                guard let p = applyWide(
+                    mixer, hyper: hyper[0..., r, 0...],
+                    pending: pending.map { (branch: $0.branch[0..., r, 0...], inject: $0.inject[0..., r, 0...]) })
+                else { return nil }
+                parts.append(p)
+            }
+            return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
+                    concatenated(parts.map(\.2), axis: 1))
+        }
+        guard w >= 32, w % 32 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
@@ -4074,7 +4178,9 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() {
+        for w in CBv2CopiedWide.widths.sorted() where w % 32 == 0 {
+            // Above 32 rows the incumbent is the sliced 32-row set: no set, no wider one.
+            if w > 32, launchCacheLock.withLock({ wideHCSets[32] }) == nil { continue }
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 outputNames: ["combined", "act"], source: wideProjSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
             let uK = MLXFast.metalKernel(name: "qwen4_hc_wide_up_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
@@ -4089,17 +4195,26 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
+                let up2 = uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, w / 8), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
                 cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                    up: uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
-                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+                    up: up2)))
+                if wideLanesEnabled {
+                    let pK3 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_lanes_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+                        outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: wideLaneHeader, ensureRowContiguous: true)
+                    cands.append((name: "lanes", set: (
+                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * 65, 1), threadGroup: (32, 1, 1),
+                            outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
+                        up: up2)))
+                }
             }
-            cands.append((name: "fused", set: (
+            if w == 32 { cands.append((name: "fused", set: (
                 proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
                     outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                 up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])))) }
             let samples = mk(w, min(6, cold.count), 0x5748_4300)
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
@@ -4134,12 +4249,15 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                     for (idx, m) in cold.enumerated() {
                         let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
                         if let set, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: set) { eval(g.0, g.1, g.2) }
-                        else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
+                        else if w > 32 {
+                            if let g = applyWide(m, hyper: s.0, pending: (s.1, s.2)) { eval(g.0, g.1, g.2) }
+                        } else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
                         ns += DispatchTime.now().uptimeNanoseconds - t0
                     }
                     return Double(ns) / 1e6
                 }
-                // Each candidate is timed against the 4-row reference in alternating order.
+                // Each candidate is timed against the incumbent (the 4-row reference, or the
+                // 32-row slices above 32 rows) in alternating order.
                 func race() -> [Double] {
                     _ = sweep(nil); for c in passed { _ = sweep(c.set) }
                     var bt = 0.0, ft = [Double](repeating: 0, count: passed.count)
