@@ -984,7 +984,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
     }
 
-    final class RequestState: CBv2MTPCopyWindowState, CBv2MTPRequestResidencyReporting {
+    final class RequestState: CBv2MTPHostCopyWindowState, CBv2MTPRequestResidencyReporting {
         let owner: ObjectIdentifier
         var caches: [any KVCache]
         var backlogHidden: [MLXArray] = []
@@ -1044,6 +1044,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// Equivalent to the copied branch of draftStep for steps 2...depth.
+        /// The hidden row is passed through unchanged. Those steps produce
+        /// only host scalars and cannot narrow a complete copy.
+        func finishHostCopy(seed: Int32, depth: Int) throws -> MLXArray? {
+            guard !isReleased, roundInFlight, roundDraftSteps == 1, roundStepCopied,
+                singleRequestCopyDepth == depth, copiesFullLongWindow, roundCopy.count == depth,
+                CBv2CopiedWide.widths.contains(depth + 1),
+                Qwen4ExpInlineMTPAssistant.copyStepDirect,
+                !Qwen4ExpInlineMTPAssistant.forceDoubleForward,
+                !Qwen4ExpInlineMTPAssistant.roundLog
+            else { return nil }
+            var ids = [seed]
+            ids.reserveCapacity(depth + 1)
+            for token in roundCopy {
+                guard let id = Int32(exactly: token) else { return nil }
+                ids.append(id)
+            }
+            let window = try withError { MLXArray(ids, [1, depth + 1]) }
+            guard window.dtype == .int32, window.shape == [1, depth + 1] else { return nil }
+            roundDraftSteps = depth
+            return window
+        }
         /// A wide lead was staged and not yet adopted: none is staged again.
         var wideLeadOutstanding = false
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements

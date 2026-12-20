@@ -13,11 +13,23 @@ package protocol CBv2MTPCopyWindowState: CBv2MTPRequestState {
     var singleRequestCopyDepth: Int? { get set }
 }
 
+/// Opt-in only. After one direct draft, finish the rest of a host-only
+/// copy without adding any device roots or changing assistant cache state.
+/// Nil must leave the ordinary draft loop ready for the second step.
+package protocol CBv2MTPHostCopyWindowState: CBv2MTPCopyWindowState {
+    func finishHostCopy(seed: Int32, depth: Int) throws -> MLXArray?
+}
+
 /// Only the exact, already-built singleton window can opt into an earlier
 /// first layer. No token, request or MLX object survives the synchronous call.
 package enum CBv2CopiedVerify {
     static let enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_PACK", default: "1"] == "1"
+    static let bulkCopy: Bool = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_BULK_COPY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(value ?? "")
+    }()
     private static let earlyMixer =
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT", default: "1"] == "1"
@@ -998,6 +1010,20 @@ extension EngineLoopV2 {
                 seedColumn[$0 ..< $0 + 1, 0...]
             }
             var currentHidden = carryHiddens
+            func packableCopyState() -> (any CBv2MTPCopyWindowState)? {
+                guard CBv2CopiedVerify.enabled,
+                    let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,
+                    state.singleRequestCopyDepth == plannedDepth, stateful.roundUsesCopiedDrafts(state),
+                    !verifyRows[0].rec.cancelRequested, !verifyRows[0].rec.isPaused,
+                    scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                    nativeShutdownState == nil, CBv2NativePagedMTPWork.current == nil,
+                    attentionPacket == nil, attentionMetadata == nil, buildingForwardShapes == nil,
+                    CBv2DeferredHostFill.current == nil, let pool = (backend as? PagedKVBackend)?.pool,
+                    !pool.usesStepOwnedAttention, pool.nativeModelBinding == nil,
+                    !pool.writeValidation.isFaulted, Device.defaultDevice().deviceType == .gpu
+                else { return nil }
+                return state
+            }
             var allDirect = singleton && batch == 1
             for draftIndex in 0 ..< k {
                 var nextRows: [MLXArray] = []
@@ -1094,17 +1120,23 @@ extension EngineLoopV2 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
                 }
+                // The first step has collected every independent assistant
+                // root. A host-only suffix adds just copied Int32 values.
+                // Avoid accumulating all earlier roots again for each draft.
+                if draftIndex == 0, allDirect, CBv2CopiedWide.widths.contains(plannedDepth + 1),
+                    CBv2CopiedVerify.bulkCopy,
+                    let state = packableCopyState() as? any CBv2MTPHostCopyWindowState,
+                    let window = try state.finishHostCopy(seed: seedTokens[0], depth: plannedDepth)
+                {
+                    // Keep real columns for a serial fallback. The rectangular
+                    // verifier consumes the packed window directly.
+                    draftSteps = Array(window.split(parts: plannedDepth + 1, axis: 1).dropFirst())
+                    copiedWindow = window
+                    break
+                }
             }
-            if allDirect, draftSteps.count == plannedDepth, CBv2CopiedVerify.enabled,
-                let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,
-                state.singleRequestCopyDepth == plannedDepth, stateful.roundUsesCopiedDrafts(state),
-                !verifyRows[0].rec.cancelRequested, !verifyRows[0].rec.isPaused,
-                scheduler.runningCount == 1, scheduler.waitingCount == 0,
-                nativeShutdownState == nil, CBv2NativePagedMTPWork.current == nil,
-                attentionPacket == nil, attentionMetadata == nil, buildingForwardShapes == nil,
-                CBv2DeferredHostFill.current == nil, let pool = (backend as? PagedKVBackend)?.pool,
-                !pool.usesStepOwnedAttention, pool.nativeModelBinding == nil,
-                !pool.writeValidation.isFaulted, Device.defaultDevice().deviceType == .gpu
+            if copiedWindow == nil, allDirect, draftSteps.count == plannedDepth,
+                packableCopyState() != nil
             {
                 copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
             }
