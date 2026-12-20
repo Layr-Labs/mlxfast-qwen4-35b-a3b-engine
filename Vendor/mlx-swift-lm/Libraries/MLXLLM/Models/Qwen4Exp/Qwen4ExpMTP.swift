@@ -1095,11 +1095,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     && copiedTokensHeld + 3 * ahead >= 24
             }
             guard copySpansBroken == 1 else { return false }
-            let needed =
-                postBreakBurstsCompleted == 0
-                ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
+            let first = postBreakBurstsCompleted == 0
+            let needed = first ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
+            let drafts = first && Qwen4ExpInlineMTPAssistant.wideRearmEarly ? 18 : 24
             return postBreakCleanWindows + ahead >= needed
-                && copiedTokensHeld + 3 * ahead >= 24
+                && copiedTokensHeld + 3 * ahead >= drafts
         }
         /// Whether a paired window is expected to pay (`pairRate`). A pair
         /// saves time when the next four tokens follow the copy and wastes up
@@ -2568,10 +2568,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM` (default 4; `0/off/false/no` disables):
-    /// after one broken copy span, re-admit 32-row copied verification once
-    /// this many consecutive full four-row copy windows hold (with at least 24
-    /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM` (default 2; `0/off/false/no` disables):
+    /// after one broken copy span, re-admit wide copied verification once
+    /// this many consecutive full four-row copy windows hold. Count the
+    /// `wideRearmBurst` budget in 32-row units, with successive bursts
     /// separated by `wideRearmReprobeWindows` narrow windows
     /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
     /// wide round per burst). Proposals/width
@@ -2584,6 +2584,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 2 }
         return value
     }()
+    /// One pair earlier: require 18 held drafts for the first burst after one break.
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_EARLY=0` keeps the 24-draft test throughout.
+    static let wideRearmEarly = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_EARLY")
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND` (default 2; `0/off/false/no`
     /// disables): after a second broken copy span, re-admit one 32-row copied
     /// verification once this many consecutive full four-row copy windows hold,
