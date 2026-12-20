@@ -1275,6 +1275,42 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var down: Panel?
     }
 
+    /// `DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX` (default 8; 2/4/16/64 allowed; `32`/`0` off): grid width tried
+    /// for the forced bn64 up panel. Grid order only; bit-checked, then raced against gx 32.
+    private static let panelUpGX: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return 8 }
+        return [2, 4, 8, 16, 64].contains(Int(raw) ?? 0) ? Int(raw)! : 32
+    }()
+
+    /// The forced up panel with `panelUpGX`: kept only when bit-exact on every probe, a negative
+    /// control differs, and it wins a cold race.
+    private static func narrowGrid(
+        _ c: Panel, _ probes: [RaceProbe], _ reference: [MLXArray], _ timed: [RaceProbe]
+    ) throws -> Panel? {
+        guard c.gateUp, !c.bn256, panelUpGX != c.gx, probes.count >= 2 else { return nil }
+        let v = Panel(bank: c.bank, data: c.data, meta: c.meta, gateUp: true, ahead: c.ahead,
+                      bytePairs: c.bytePairs, bn256: false, gx: panelUpGX)
+        var outs = [MLXArray]()
+        for (p, want) in zip(probes, reference) {
+            let got = v.project(p.x, p.sorted, p.rowMap)
+            try checkedEval(got)
+            guard Qwen4ExpPrefillMoE.sameBits(want, got) else { log("panels gx\(panelUpGX) mismatch"); return nil }
+            outs.append(got)
+        }
+        // Negative control on two same-shape probes: one's output must differ from the other's reference.
+        let same = probes.indices.filter { probes[$0].sorted.ids.size == 512 * 8 }
+        guard same.count >= 2, !Qwen4ExpPrefillMoE.sameBits(reference[same[1]], outs[same[0]]) else {
+            log("panels gx\(panelUpGX) negative control failed"); return nil
+        }
+        let r = try coldRace(pairs: 24, cutoff: 0.99) { alt in
+            timed.map { p in (alt ? v : c).project(p.x, p.sorted, p.rowMap) }
+        }
+        log(String(format: "panels up gx%d vs gx%d ratio=%.4f %@", panelUpGX, c.gx, r.ratio, r.won ? "selected" : "kept"))
+        return r.won ? v : nil
+    }
+
     private static let panelsMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
@@ -1405,7 +1441,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     }
                     if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
-                        return candidate
+                        return try narrowGrid(candidate, probes, reference, timed) ?? candidate
                     }
                     let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
                         timed.map { p in (alt ? candidate : best)?.project(p.x, p.sorted, p.rowMap) ?? original(p) }
