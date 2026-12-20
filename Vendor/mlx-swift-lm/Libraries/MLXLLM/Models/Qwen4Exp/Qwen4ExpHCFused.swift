@@ -33,6 +33,15 @@
 
 import Foundation
 import MLX
+
+private let hcFloatWeights = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_FLOAT_WEIGHTS")
+private let hcWType = hcFloatWeights ? "float4" : "half4"
+private let hcWLo =
+    hcFloatWeights
+    ? "float4(float(ev.x), float(od.x), float(ev.y), float(od.y))" : "half4(ev.x, od.x, ev.y, od.y)"
+private let hcWHi =
+    hcFloatWeights
+    ? "float4(float(ev.z), float(od.z), float(ev.w), float(od.w))" : "half4(ev.z, od.z, ev.w, od.w)"
 import MLXLMCommon
 import MLXNN
 
@@ -2696,7 +2705,7 @@ private let readsFirstUpmixSource = """
     const uint lt = (lane / 4) % 4;
     const uint ls = lane % 4;
     // Every read first.
-    half4 lo[4], hi[4];
+    \(hcWType) lo[4], hi[4];
     float scale[4], bias[4];
     _Pragma("clang loop unroll(full)")
     for (int s = 0; s < 4; ++s) {
@@ -2704,8 +2713,8 @@ private let readsFirstUpmixSource = """
         const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
         const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        lo[s] = half4(ev.x, od.x, ev.y, od.y);
-        hi[s] = half4(ev.z, od.z, ev.w, od.w);
+        lo[s] = \(hcWLo);
+        hi[s] = \(hcWHi);
         scale[s] = float(scales[row * 4 + lane / 8]);
         bias[s] = float(biases[row * 4 + lane / 8]);
     }
@@ -3875,7 +3884,7 @@ extension Qwen4ExpHCFused {
         const uint column = tg * 4u + sg;
         const uint lt = (lane / 4u) % 4u;
         const uint ls = lane % 4u;
-        half4 lo[4], hi[4];
+        \(hcWType) lo[4], hi[4];
         float scale[4], bias[4];
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 4; ++s) {
@@ -3883,8 +3892,8 @@ extension Qwen4ExpHCFused {
             const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
             const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
             const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            lo[s] = half4(ev.x, od.x, ev.y, od.y);
-            hi[s] = half4(ev.z, od.z, ev.w, od.w);
+            lo[s] = \(hcWLo);
+            hi[s] = \(hcWHi);
             scale[s] = float(scales[row * 4u + lane / 8u]);
             bias[s] = float(biases[row * 4u + lane / 8u]);
         }
@@ -4106,14 +4115,15 @@ if (tg == 512u) {
  return;
 }
 const uint column = tg * 4u + sg, lt = (lane / 4u) % 4u, ls = lane % 4u;
-half4 lo[4], hi[4]; float scale[4], bias[4];
+\(hcWType) lo[4], hi[4]; float scale[4], bias[4];
 _Pragma("clang loop unroll(full)")
 for (int s = 0; s < 4; ++s) {
  const uint row = column + uint(s) * 2048u;
  const uint2 ws = uint2(*(const device packed_uint2*)(w + row * 64u + lane * 2u));
  const half4 ev = as_type<half4>((ws & 0x00ff00ffu) | 0x64006400u) - half(1024);
  const half4 od = as_type<half4>(((ws >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
- lo[s] = half4(ev.x, od.x, ev.y, od.y); hi[s] = half4(ev.z, od.z, ev.w, od.w);
+ lo[s] = \(hcWLo);
+ hi[s] = \(hcWHi);
  scale[s] = float(scales[row * 4u + lane / 8u]); bias[s] = float(biases[row * 4u + lane / 8u]);
 }
 #pragma clang loop unroll(disable)

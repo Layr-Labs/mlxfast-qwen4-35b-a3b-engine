@@ -609,10 +609,9 @@ enum Qwen4ExpGDNDeferred {
     /// KEEP buckets whose split won its load race on this machine.
     nonisolated(unsafe) static var foldSplitBuckets = Set<Int>()
 
-    /// KEEP buckets: 0 = 1...3 (4 threadgroups a head), 1 = 4...8 and 2 = 9...16
-    /// (2 threadgroups a head); -1 keeps the stock grid. 32-core oracle:
-    /// 0.79-0.81 / 0.94-0.97 / 0.99 of the vector fold.
-    private static func foldBucket(keep: Int) -> Int { keep <= 3 ? 0 : (keep <= 8 ? 1 : (keep <= 16 ? 2 : -1)) }
+    /// KEEP buckets: 0 = 1...3 (4 threadgroups a head), 1 = 4...8, 2 = 9...16,
+    /// and 3 = 17+ (2 threadgroups a head).
+    private static func foldBucket(keep: Int) -> Int { keep <= 3 ? 0 : (keep <= 8 ? 1 : (keep <= 16 ? 2 : 3)) }
     private static func foldSplitWays(keep: Int) -> Int { foldBucket(keep: keep) == 0 ? 4 : 2 }
     private static func foldSplit(keep: Int) -> Int {
         let bucket = foldBucket(keep: keep)
@@ -737,7 +736,7 @@ enum Qwen4ExpGDNDeferred {
         foldSplitBuckets = []
         guard foldSplitEnabled, foldVecEnabled, foldRPS == 8 else { return }
         var ok = true
-        for keep in [1, 2, 3, 4, 8, 16] where ok {
+        for keep in [1, 2, 3, 4, 8, 16, 48] where ok {
             let p = foldProbe(keep: keep, valueHeads: hv, seed: keep)
             let stock = fold(base: p.base, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: hv)
             let split = splitFold(
@@ -750,7 +749,7 @@ enum Qwen4ExpGDNDeferred {
             return
         }
         var picks = [String]()
-        for (bucket, keep, name) in [(0, 2, "k1-3/s4"), (1, 4, "k4-8/s2"), (2, 16, "k9-16/s2")] {
+        for (bucket, keep, name) in [(0, 2, "k1-3/s4"), (1, 4, "k4-8/s2"), (2, 16, "k9-16/s2"), (3, 48, "k17+/s2")] {
             let probes = (0 ..< 3).map { foldProbe(keep: keep, valueHeads: hv, seed: 100 * keep + $0) }
             try? checkedEval(probes.flatMap { [$0.base, $0.tape, $0.gb] })
             let wins = (try? withError { _ in
@@ -775,7 +774,7 @@ enum Qwen4ExpGDNDeferred {
         }
         foldSplitVerified = !foldSplitBuckets.isEmpty
         FileHandle.standardError.write(Data(
-            "[qwen4-gdn-fold-split] bit-exact at KEEP 1/2/3/4/8/16; \(picks.joined(separator: " ")) (ratios: qwen4-kernel-choice gdn fold split lines)\n".utf8))
+            "[qwen4-gdn-fold-split] bit-exact at KEEP 1/2/3/4/8/16/48; \(picks.joined(separator: " ")) (ratios: qwen4-kernel-choice gdn fold split lines)\n".utf8))
     }
 
     /// The state after the first `keep` window positions, from the base state

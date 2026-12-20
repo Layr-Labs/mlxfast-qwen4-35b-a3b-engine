@@ -3165,9 +3165,9 @@ enum PagedDirectVectorSDPA {
                 // Up to 16 KiB of scratch for the lane transpose. Four
                 // components per step halve the number of barrier pairs.
                 let regSpecs: [(name: String, hpt: Int, qMode: Int, block: Int)] = [
-                    ("h4_bf", 4, 2, 2), ("h2_f32", 2, 1, 2),
+                    ("h4_bf", 4, 2, 2), ("h2_f32", 2, 1, 2), ("h4_f32", 4, 1, 2),
                     ("h2_bf", 2, 2, 2), ("h1_f32", 1, 1, 2),
-                    ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4),
+                    ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4), ("h4_f32_r4", 4, 1, 4),
                     ("h1_f32_r4", 1, 1, 4),
                 ]
                 var verified = [(name: String, launch: MLXFast.MLXFastKernel.Launch)]()
