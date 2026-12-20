@@ -328,6 +328,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         lock.withLock {
             guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
             if width > 32, width % 32 == 0 { return bank.wide[32] != nil }
+            // Ragged: 32-row slices and the paired 8-row route for the tail.
+            if width > 32, width == CBv2CopiedWide.raggedWidth, width % 32 == 8 {
+                return bank.wide[32] != nil && (bank.pair8 != nil || bank.split != nil)
+            }
             return bank.wide[width] != nil
         }
     }
@@ -347,6 +351,22 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 toks.append(p.tokens); flags.append(p.nonFinite)
             }
             return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
+        }
+        // Ragged: the same slices, then the last eight rows as two four-row
+        // windows through the paired route (planes are independent).
+        if width > 32, width == CBv2CopiedWide.raggedWidth, width % 32 == 8 {
+            let whole = width - 8
+            guard let lead = pickWide(
+                    linear, mixed: mixed[0..., 0 ..< whole, 0...], limit: limit,
+                    seedTokens: seedTokens?[0 ..< whole]),
+                let tail = pickPair8(
+                    linear, a: contiguous(mixed[0..., whole ..< (whole + 4), 0...]),
+                    b: contiguous(mixed[0..., (whole + 4) ..< width, 0...]), limit: limit,
+                    seedTokens: seedTokens?[whole ..< width])
+            else { return nil }
+            return (
+                concatenated([lead.tokens, tail.a.tokens, tail.b.tokens], axis: 0),
+                concatenated([lead.nonFinite, tail.a.nonFinite, tail.b.nonFinite], axis: 0))
         }
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,

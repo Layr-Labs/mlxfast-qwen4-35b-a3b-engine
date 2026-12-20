@@ -50,7 +50,7 @@ enum Qwen4ExpWideGroupTail {
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
     static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 96).contains(rows), (0 ... 2).contains(form),
+        guard enabled, rows % 4 == 0, (16 ... max(96, CBv2CopiedWide.raggedWidth)).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }

@@ -4101,7 +4101,8 @@ else {
     private static func wideUpSplitSource(width w: Int) -> String? {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
-        guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 16 == 0 else { return nil }
+        guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2,
+            w % 16 == 0 || (w % 8 == 0 && w == CBv2CopiedWide.raggedWidth) else { return nil }
         let hpz = 2
         return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
@@ -4128,7 +4129,7 @@ else {
             return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
                     concatenated(parts.map(\.2), axis: 1))
         }
-        guard w >= 32, w % 32 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        guard w >= 32, w % 32 == 0 || w == CBv2CopiedWide.raggedWidth, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
@@ -4150,6 +4151,7 @@ else {
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
+    static func hasWideSet(width: Int) -> Bool { launchCacheLock.withLock { wideHCSets[width] != nil } }
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
@@ -4178,7 +4180,9 @@ else {
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() where w % 32 == 0 {
+        var chosenNames = [Int: String]()
+        for w in CBv2CopiedWide.widths.sorted() where w % 32 == 0 || w == CBv2CopiedWide.raggedWidth {
+            let ragged = CBv2CopiedWide.isRagged(w)
             // Above 32 rows the incumbent is the sliced 32-row set: no set, no wider one.
             if w > 32, launchCacheLock.withLock({ wideHCSets[32] }) == nil { continue }
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
@@ -4189,7 +4193,7 @@ else {
             var cands: [(name: String, set: WideSet)] = []
             // The split set goes first: it is checked and raced against the 4-row reference on its own,
             // so it no longer depends on the unsplit set passing its race.
-            if wideHCSplit, w % 16 == 0, let upSplit = wideUpSplitSource(width: w) {
+            if wideHCSplit, w % 16 == 0 || ragged, let upSplit = wideUpSplitSource(width: w) {
                 let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                     outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
@@ -4240,7 +4244,12 @@ else {
                 return n != nil
             }
             var chosen: (name: String, set: WideSet)? = nil
-            if wideHCMode == "force" {
+            if ragged {
+                // No sliced incumbent to race at this width: the form the widest ladder
+                // width chose where it is exact here, else the first exact one.
+                let liked = chosenNames[96] ?? chosenNames[64] ?? chosenNames[32]
+                chosen = passed.first(where: { $0.name == liked }) ?? passed.first
+            } else if wideHCMode == "force" {
                 chosen = passed.first
             } else if !passed.isEmpty {
                 let xs = mk(w, 2, 0x5748_5000)
@@ -4276,6 +4285,7 @@ else {
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
+            if let chosen { chosenNames[w] = chosen.name }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
         }
     }

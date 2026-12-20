@@ -43,6 +43,7 @@ enum Qwen4ExpWideWindow {
     nonisolated(unsafe) private static var racedOK = Set<Int>()
     nonisolated(unsafe) private static var wideQ8Sets = [Int: MLXFast.MLXFastKernel.Launch]()
     nonisolated(unsafe) private static var loggedWidths = Set<Int>()
+    nonisolated(unsafe) private static var raggedQ8Ready = false
     static let multiTokenCandidates = [[2048, 8192]]
     static let logServed = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"] == "1"
 
@@ -282,7 +283,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
     private static let wideQ8PairKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert(W % 32 == 0 && W <= 96, "w");
+static_assert(W % 8 == 0 && W <= 128, "w");
 wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
@@ -299,9 +300,15 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
-        guard plain, w >= 32, w % 32 == 0, x.dtype == .bfloat16,
+        guard plain, w >= 32, w % 32 == 0 || w == CBv2CopiedWide.raggedWidth, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(32, k, n)] }) else { return nil }
+        if CBv2CopiedWide.isRagged(w) {
+            // One launch over every row, checked at load against the 32-row launch.
+            guard let ragged = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) else { return nil }
+            let out = ragged([x, q.weight, q.scales, qb])
+            return out.count == 1 ? out[0] : nil
+        }
         if w == 96, let combined = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) {
             let out = combined([x, q.weight, q.scales, qb])
             if out.count == 1 { return out[0] }
@@ -321,7 +328,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
     }
 
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
-        stateLock.withLock { wideQ8Sets.removeAll() }
+        stateLock.withLock { wideQ8Sets.removeAll(); raggedQ8Ready = false }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -450,8 +457,81 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                 }
                 FileHandle.standardError.write(Data("[qwen4-triplet] \(k)x\(n) banks=\(all.count) checked=\(checked)\n".utf8))
             }
+            // The ragged width: every row in one threadgroup of `w / 4` SIMD groups
+            // (four tokens each), four or eight outputs. Each output's arithmetic is
+            // that of the pair kernel; the reference is the 32-row launch on the
+            // three whole slices and on the tail padded to 32 rows.
+            let rw = CBv2CopiedWide.raggedWidth
+            if rw > 0, wideQ8PairMode != "off", let reference = kept[q8Key(32, k, n)] {
+                func form(_ r: Int) -> MLXFast.MLXFastKernel.Launch {
+                    wideQ8PairKernel.prepare(
+                        template: [
+                            ("T", DType.bfloat16), ("W", rw), ("K", k), ("N", n),
+                            ("R", r), ("TPG", 4), ("HOIST", 0), ("F32X", 1),
+                        ],
+                        grid: (32, (rw / 4) * (n / r), 1), threadGroup: (32, rw / 4, 1),
+                        outputShapes: [[1, rw, n]], outputDTypes: [.bfloat16])
+                }
+                func identical(_ f: MLXFast.MLXFastKernel.Launch) -> Bool { (try? withError { fault -> Bool in
+                    for (i, bank) in all.enumerated() {
+                        let x = (MLXRandom.normal([1, rw, k], key: MLXRandom.key(
+                            UInt64(0x5751_F000 + k + n + i))) * (i % 2 == 0 ? 0.25 : 2.0)).asType(.bfloat16)
+                        let (q, qb) = bank
+                        let y = f([x, q.weight, q.scales, qb])
+                        guard y.count == 1 else { return false }
+                        var parts = [MLXArray]()
+                        for r in stride(from: 0, to: rw, by: 32) {
+                            let have = min(32, rw - r)
+                            var xs = x[0..., r ..< (r + have), 0...]
+                            if have < 32 {
+                                xs = concatenated([xs, MLXArray.zeros([1, 32 - have, k], dtype: .bfloat16)], axis: 1)
+                            }
+                            let part = reference([contiguous(xs), q.weight, q.scales, qb])
+                            guard part.count == 1 else { return false }
+                            parts.append(have < 32 ? part[0][0..., 0 ..< have, 0...] : part[0])
+                        }
+                        let eq = arrayEqual(y[0].view(dtype: .uint16),
+                            concatenated(parts, axis: 1).view(dtype: .uint16))
+                        try checkedEval(eq)
+                        try fault.check()
+                        if !eq.item(Bool.self) { return false }
+                    }
+                    return true
+                }) ?? false }
+                var name = "off"
+                let four = form(4)
+                if identical(four) {
+                    kept[q8Key(rw, k, n)] = four; name = "4 outputs"
+                    if n >= 2048, n % 8 == 0 {
+                        let eight = form(8)
+                        if identical(eight) {
+                            let xs = (0 ..< 3).map { i in
+                                (MLXRandom.normal([1, rw, k], key: MLXRandom.key(
+                                    UInt64(0x5751_F800 + k + n + i))) * 0.25).asType(.bfloat16)
+                            }
+                            let wins = (try? withError { _ in
+                                try Qwen4ExpKernelChoice.preferAlternative(
+                                    "wide Q8 \(rw) \(k)x\(n) eight outputs", outputs: 1,
+                                    timeGraphConstruction: false, trials: 10, cutoff: 0.985
+                                ) { alt, i in
+                                    let b = all[(i * 7) % all.count]
+                                    return (alt ? eight : four)([xs[i], b.0.weight, b.0.scales, b.1])
+                                }
+                            }) ?? false
+                            if wins { kept[q8Key(rw, k, n)] = eight; name = "8 outputs" }
+                        }
+                    }
+                }
+                FileHandle.standardError.write(Data("[qwen4-wide-q8-ragged] W=\(rw) \(k)x\(n) banks=\(all.count) -> \(name)\n".utf8))
+            }
         }
-        stateLock.withLock { wideQ8Sets = kept }
+        // The ragged width is served only with its own launch for every shape the
+        // 32-row launches serve (the chunked path would cost more than the rounds it replaces).
+        let rw = CBv2CopiedWide.raggedWidth
+        let whole = rw > 0 && !kept.isEmpty && byShape.keys.allSatisfy {
+            kept[q8Key(32, $0[0], $0[1])] == nil || kept[q8Key(rw, $0[0], $0[1])] != nil
+        }
+        stateLock.withLock { wideQ8Sets = kept; raggedQ8Ready = whole }
     }
 
     private enum PairPick { case chunks, kernel(MLXFast.MLXFastKernel.Launch) }
@@ -731,6 +811,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
             PagedLayerCache.qwen4WideSDPAActive(.bfloat16, width: width),
             Qwen4ExpCompiledMoE.isEnabled, Qwen4ExpFusions.isEnabled
         else { return false }
+        if CBv2CopiedWide.isRagged(width) {
+            guard stateLock.withLock({ raggedQ8Ready }), Qwen4ExpHCFused.hasWideSet(width: width),
+                Qwen4ExpWideGroupFront.served(rows: width) != nil,
+                Qwen4ExpWideGroupTail.served(rows: width) != nil
+            else { return false }
+        }
         return position + width <= tokenBudget
     }
 

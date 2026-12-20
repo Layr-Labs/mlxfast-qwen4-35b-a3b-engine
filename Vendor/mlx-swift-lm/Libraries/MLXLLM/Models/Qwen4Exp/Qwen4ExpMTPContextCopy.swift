@@ -169,7 +169,7 @@ final class Qwen4ExpMTPContextCopy {
     /// The newest verified raw (un-carried) verbatim copy of at least
     /// `resumeMinimum` tokens: `targetEnd` matched `sourceEnd` over `length`
     /// consecutive tokens.
-    private struct Anchor {
+    fileprivate struct Anchor {
         let targetEnd: Int
         let sourceEnd: Int
         let length: Int
@@ -252,13 +252,49 @@ final class Qwen4ExpMTPContextCopy {
     /// (verified by the target) and equal to the source, and only while the
     /// backward match at that alignment still reaches back to `start`; any
     /// later break ends it for good.
-    private struct Resume {
+    fileprivate struct Resume {
         let start: Int
         let delta: Int
         let confirm: Int
         let carry: Int
     }
     private var resume: Resume?
+    /// The newest realigned proposal with two-token evidence: the target
+    /// position of its first draft and that draft's source position.
+    private var strongRealign: (start: Int, source: Int)?
+    /// Everything a proposal may write (`proposeRound`), so that a ragged wide
+    /// round's probe that is not adopted leaves the narrow rounds' state as it
+    /// was (a realignment notes its confirmation count from the asked depth).
+    struct ProbeState {
+        fileprivate let misses: Int, quiet: Int, shortMisses: Int, shortQuiet: Int
+        fileprivate let lastLongAnchor: Anchor?
+        fileprivate let lastConfirmedResumeStart: Int, lastResumeStart: Int
+        fileprivate let resume: Resume?
+        fileprivate let strongRealign: (start: Int, source: Int)?
+    }
+    func probeState() -> ProbeState {
+        ProbeState(
+            misses: misses, quiet: quiet, shortMisses: shortMisses, shortQuiet: shortQuiet,
+            lastLongAnchor: lastLongAnchor, lastConfirmedResumeStart: lastConfirmedResumeStart,
+            lastResumeStart: lastResumeStart, resume: resume, strongRealign: strongRealign)
+    }
+    func restore(_ s: ProbeState) {
+        misses = s.misses; quiet = s.quiet; shortMisses = s.shortMisses; shortQuiet = s.shortQuiet
+        lastLongAnchor = s.lastLongAnchor
+        lastConfirmedResumeStart = s.lastConfirmedResumeStart
+        lastResumeStart = s.lastResumeStart
+        resume = s.resume
+        strongRealign = s.strongRealign
+    }
+    /// The `depth` source tokens a ragged wide round may propose: only at the
+    /// very position such a realignment was read, and only where the source
+    /// has them all before the target. Reads only.
+    func strongRealignSource(depth: Int) -> ArraySlice<Int32>? {
+        guard let r = strongRealign, r.start == tokens.count, depth > 0, r.source >= 1,
+            r.source + depth <= r.start
+        else { return nil }
+        return tokens[r.source ..< (r.source + depth)]
+    }
     private var lastResumeStart = Int.min / 2
 
     /// Pair at once after a confirmed realignment (`resumesCopy`), on by default
@@ -608,6 +644,13 @@ final class Qwen4ExpMTPContextCopy {
         let hasEvidence = Self.realignLongContiguousEvidence
             ? (bestBack >= 1 || (hit.since == 0 && bestKey.1 == 0))
             : (bestKey.1 == 0 || bestBack >= 1)
+        // `strongRealignSource`: the committed token after a verbatim stretch of at
+        // least `realignLongMinMatch` is the source's next but one, and the head's
+        // first draft is the token after it (two tokens, contiguous, one edit).
+        strongRealign =
+            hit.since == 0 && bestKey.1 == 0 && bestBack == 0 && abs(bestStart - nominal) <= 1
+            && hit.length >= Self.realignLongMinMatch
+            ? (tokens.count, bestStart) : nil
         noteRealigned(
             start: tokens.count, source: bestStart, drafts: last - bestStart,
             before: hit.length,

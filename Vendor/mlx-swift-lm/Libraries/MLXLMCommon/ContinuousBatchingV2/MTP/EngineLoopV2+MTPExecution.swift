@@ -81,10 +81,31 @@ package enum CBv2CopiedWide {
         guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
         return value
     }()
-    package static let depth: Int = windows == 0 ? 0 : max(4 * windows, maximumWidth) - 1
+    /// The ragged width when `DARKBLOOM_QWEN4_MTP_WIDE_RAGGED` is unset (0: none).
+    package static let raggedDefaultWidth = 104
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_RAGGED` (`104`; `0/off`: none; unset:
+    /// `raggedDefaultWidth`): one more
+    /// copied-verify width that is not a whole number of 32-row slices (three
+    /// slices and an 8-row tail). It needs the 96-row ladder, and a round of it
+    /// runs only where it covers every token left in the current `alignBlock`
+    /// and no ladder width does (`fits`), straight after a copy span broke
+    /// (`Qwen4ExpInlineMTPAssistant.raggedOpens`). Width only; every kernel
+    /// form of it is bit-checked at load or the width is not served. Read once.
+    package static let raggedWidth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_RAGGED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = raw.flatMap { $0.isEmpty ? nil : (Int($0) ?? 0) } ?? raggedDefaultWidth
+        guard value == 104, windows != 0, maximumWidth == 96, alignBlock > 0 else { return 0 }
+        return value
+    }()
+    package static func isRagged(_ width: Int) -> Bool { width > 32 && width % 32 != 0 }
+    package static let depth: Int =
+        windows == 0 ? 0 : max(4 * windows, maximumWidth, raggedWidth) - 1
     // 32 and up only: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
     package static let widths: [Int] =
-        depth < 31 ? [] : (maximumWidth == 96 ? [96, 64, 32] : (maximumWidth == 64 ? [64, 32] : [32]))
+        depth < 31 ? []
+        : (raggedWidth > 0 ? [raggedWidth] : [])
+            + (maximumWidth == 96 ? [96, 64, 32] : (maximumWidth == 64 ? [64, 32] : [32]))
     /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN` (default 128; 0 off): a round wider than
     /// 32 never runs past the end of the current block of this many tokens
     /// (counting the first, seeded token), so it does not straddle a block
@@ -101,8 +122,18 @@ package enum CBv2CopiedWide {
         guard width <= remaining else { return false }
         guard width > 32, alignBlock > 0 else { return true }
         let end = alignBlock * ((max(generated, 1) - 1) / alignBlock + 1) + 1
-        return generated + width <= end
+        // A ragged round only as the block's last one, where 96 rows fall short.
+        if isRagged(width) { return end - generated <= width && end - generated > 96 }
+        return generated + width <= end + alignSlack
     }
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK` (default 8; `0` strict): tokens a
+    /// round wider than 32 may run past the block end. Width only. Read once.
+    package static let alignSlack: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), (0 ... 32).contains(value) else { return 8 }
+        return value
+    }()
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
     }
