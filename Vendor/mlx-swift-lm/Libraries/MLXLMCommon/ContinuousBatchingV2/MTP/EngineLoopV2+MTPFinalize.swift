@@ -111,6 +111,23 @@ extension EngineLoopV2 {
         }
     }
 
+    /// While a lone row's first-token step runs, warm the buffer cache for the opening wide round.
+    func mtpPrewarmOpening(_ step: CBv2InFlightStep, while pending: MLXArray) {
+        guard let mtp, let round = step.mtpRound, round.verify == nil,
+            round.seedRows.count + round.prefillCarries.count == 1,
+            let id = round.seedRows.first?.id ?? round.prefillCarries.first?.id,
+            let server = mtp.model as? any CBv2MTPWideVerifyServing,
+            let record = scheduler.record(for: id),
+            let width = CBv2WidePrewarm.claimOpening(
+                id: id, generated: record.generatedTokenCount,
+                maxTokens: record.request.maxTokens)
+        else { return }
+        server.cbv2PrewarmWideVerify(width: width) {
+            var ready = false
+            return _mlx_array_is_available(&ready, pending.ctx) == 0 && !ready
+        }
+    }
+
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.
     func finalizeMTPRound(_ step: CBv2InFlightStep) {
@@ -252,9 +269,26 @@ extension EngineLoopV2 {
                     seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
             }
         }
+        // While the GPU runs a wide round, warm the buffer cache for the wide round after it.
+        if CBv2CopiedWide.widths.contains(k + 1), verify.rows.count == 1,
+            let server = mtp.model as? any CBv2MTPWideVerifyServing,
+            let record = scheduler.record(for: verify.rows[0].id),
+            let next = CBv2WidePrewarm.claim(
+                id: verify.rows[0].id, after: k + 1, generated: record.generatedTokenCount,
+                maxTokens: record.request.maxTokens)
+        {
+            let packet = verify.acceptancePacket
+            server.cbv2PrewarmWideVerify(width: next) {
+                var ready = false
+                return _mlx_array_is_available(&ready, packet.ctx) == 0 && !ready
+            }
+        }
         guard
             completedNativeReadback({
-                CBv2ReadbackSpin.spinUntilAvailable([verify.acceptancePacket])
+                CBv2ReadbackSpin.spinUntilAvailable(
+                    [verify.acceptancePacket],
+                    budget: CBv2CopiedWide.widths.contains(k + 1)
+                        ? CBv2ReadbackSpin.wideBudget : CBv2ReadbackSpin.budget)
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2EngineWorkInterval.shared?.restartPeriod()
                 CBv2CoreInstrumentation.recordHostSync()
@@ -281,6 +315,43 @@ extension EngineLoopV2 {
                 "v2.mtp.acceptance.readback", seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
         }
         if policyTopTwoHost != nil { CBv2CoreInstrumentation.recordHostSync() }
+        // Outside the native commit lock. This is the exact single-row path
+        // only. Check the packet already on the host, without a second fence.
+        if let lead = step.openingLead {
+            step.openingLead = nil
+            if verify.rows.count == 1, k + 1 == CBv2CopiedWide.opening,
+                let row = verify.rows.first, lead.requestID == row.id,
+                pendingMTPCopyPrefix == nil, !step.discard.contains(row.id),
+                mtp.config.acceptance == .exact, !verify.hasAcceptMask,
+                let record = scheduler.record(for: row.id), !record.cancelRequested, !record.isPaused,
+                let state = row.assistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let kv = kvStates[row.id], Self.positionOffset(kv) == lead.expectedPosition,
+                host.count >= 2 * k + 1, lead.expectedTokens.first == Int(host[2 * k]),
+                host.prefix(k).elementsEqual(host[k ..< 2 * k]),
+                !host[k ... 2 * k].contains(where: {
+                    $0 < 0 || record.request.stopTokens.contains(Int($0))
+                }),
+                (try? requireNativeWork()) != nil
+            {
+                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(lead.evaluationRoots)
+                        try fault.check()
+                    }
+                    try nativeWorkSubmitted()
+                    // The later target still checks every token, position, width,
+                    // state identity and stream before it can adopt this layer.
+                    pendingMTPCopyPrefix = lead
+                    predictor.noteWideLeadStaged(requestState: state)
+                } catch {
+                    // No prefix published. Run the next round from layer zero.
+                }
+            }
+        }
         if let tracking = nativeShutdownState {
             guard tracking.beginCommit() else { return }
             nativeCommitHeld = true

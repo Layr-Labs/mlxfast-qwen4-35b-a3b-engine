@@ -506,19 +506,27 @@ extension EngineLoopV2 {
                         drafter: mtp.drafter.verifySortMinimumAssignments),
                     after: verify.targetTokens)
             {
-                if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
-                    step.nativeRootIDs.append(handle)
-                }
-                do {
-                    try withError { fault in
-                        asyncEval(prefix.evaluationRoots)
-                        try fault.check()
+                if verify.k + 1 == CBv2CopiedWide.opening, width == CBv2CopiedWide.maximumWidth,
+                    targetProvider.cbv2MTPWideLeadLayers == 1
+                {
+                    // The next input starts at the bonus. A correct draft
+                    // prefix alone does not imply this token will match.
+                    step.openingLead = prefix
+                } else {
+                    if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
+                        step.nativeRootIDs.append(handle)
                     }
-                    _ = try? nativeWorkSubmitted()
-                    pendingMTPCopyPrefix = prefix
-                    predictor.noteWideLeadStaged(requestState: assistantState)
-                } catch {
-                    // Not staged: the next round runs from layer 0.
+                    do {
+                        try withError { fault in
+                            asyncEval(prefix.evaluationRoots)
+                            try fault.check()
+                        }
+                        _ = try? nativeWorkSubmitted()
+                        pendingMTPCopyPrefix = prefix
+                        predictor.noteWideLeadStaged(requestState: assistantState)
+                    } catch {
+                        // Not staged: the next round runs from layer 0.
+                    }
                 }
             }
             shapes?.attach()
