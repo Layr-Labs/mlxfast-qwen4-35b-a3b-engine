@@ -89,7 +89,7 @@ enum Qwen4ExpWideGroupFront {
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    static func launches(rows: Int, shared: Launch) -> Launches? {
+    static func launches(rows: Int, shared: Launch, narrow: Bool) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
@@ -100,7 +100,8 @@ enum Qwen4ExpWideGroupFront {
         // unless the route produces fewer packets than the stride.
         let compact = rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
         let tiled = (tall || compact) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
-        let sg = tiled ? (rows > 64 ? 32 : 16) : 1
+        guard tiled || !narrow else { return nil }
+        let sg = narrow ? 8 : (tiled ? (rows > 64 ? 32 : 16) : 1)
         let stride = compact ? 3 * rows : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
         let projText: String
         if tall || compact {
@@ -191,36 +192,43 @@ enum Qwen4ExpWideGroupFront {
         guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
-        guard var l = launches(rows: rows, shared: shared) else {
-            report(rows, "off: launches unavailable"); return
-        }
-        if l.sharedFour != nil {
-            let same = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
-            report(rows, "shared expert, four tokens per read: \(same ? "bit-exact" : "MISMATCH, off")")
-            if !same { l.sharedFour = nil }
-        }
-        do {
-            guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
-                report(rows, "MISMATCH"); return
-            }
-        } catch {
-            report(rows, "error: \(String(describing: error).prefix(300))"); return
-        }
         let cases = (0 ..< 3).map { i in
             frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
         }
-        let wins = (try? withError { _ in
-            try Qwen4ExpKernelChoice.preferAlternative(
-                rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
-                    ? "compact grouped vs stock front \(rows)" : "wide grouped vs stock front \(rows)", outputs: 5,
-                timeGraphConstruction: false, trials: 10, cutoff: 0.97
-            ) { alt, i in
-                let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
-                return y ?? []
+        let compact = rows <= 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+        let original = compact ? "compact grouped vs stock front \(rows)" : "wide grouped vs stock front \(rows)"
+        var best: Launches?
+        for narrow in [false, true] {
+            guard var l = launches(rows: rows, shared: shared, narrow: narrow) else { continue }
+            let label = narrow ? "eight-group vs incumbent front \(rows)" : original
+            do {
+                if l.sharedFour != nil {
+                    let same = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
+                    if !same { l.sharedFour = nil }
+                }
+                if l.sharedFour == nil {
+                    guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
+                        report(rows, "\(label) MISMATCH"); continue
+                    }
+                }
+                let incumbent = best
+                let wins = try withError { _ in
+                    try Qwen4ExpKernelChoice.preferAlternative(
+                        label, outputs: 5, timeGraphConstruction: false, trials: 10,
+                        cutoff: incumbent == nil ? 0.97 : 0.985
+                    ) { alt, i in
+                        if alt { return run(l, cases[i]) ?? [] }
+                        if let incumbent { return run(incumbent, cases[i]) ?? [] }
+                        return stock(cases[i])
+                    }
+                }
+                if wins { best = l }
+                report(rows, "\(label) bit-exact \(wins ? "selected" : "slower")")
+            } catch {
+                report(rows, "\(label) error: \(String(describing: error).prefix(300))")
             }
-        }) ?? false
-        if wins { lock.withLock { selected[rows] = l } }
-        report(rows, "bit-exact \(wins ? "selected" : "slower")")
+        }
+        if let best { lock.withLock { selected[rows] = best } }
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -508,9 +516,8 @@ enum Qwen4ExpWideGroupFront {
 
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
-        // Swizzle full groups only. Walk four row tiles from a packet,
-        // then visit the next packet before crossing to the next half.
-        constexpr uint B = SG == 32 && JG == 128 ? 32u : 1u;
+        // A partial block would leave holes in the packet grid.
+        constexpr uint B = SG == 8 && JG % 16 == 0 ? 16u : (SG == 32 && JG == 128 ? 32u : 1u);
         constexpr uint TILES = 256u / uint(SG), F = 4u;
         const uint tid = threadgroup_position_in_grid.z;
         const uint p = (tid / (B * TILES)) * B + (tid / F) % B;
