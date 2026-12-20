@@ -1438,19 +1438,35 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                 }
                                 return true
                             }
-                            for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
+                            var screened = [(panel: Panel, ratio: Double)]()
+                            for gx in [1, 2, 4, 8, 16] where gx != candidate.gx {
                                 let alt = Panel(
                                     bank: bank, data: data, meta: meta, gateUp: gateUp,
-                                    ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
+                                    ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
                                 if try checkExact(alt) {
                                     let r = try coldRace(cutoff: 0.99) { useAlt in
-                                        let p = useAlt ? alt : winner
+                                        let p = useAlt ? alt : candidate
                                         return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
                                     }
                                     log(String(
                                         format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
-                                        alt.label, alt.gx, winner.gx, "\(gateUp)", r.ratio))
-                                    if r.won { winner = alt }
+                                        alt.label, alt.gx, candidate.gx, "\(gateUp)", r.ratio))
+                                    screened.append((alt, r.ratio))
+                                }
+                            }
+                            screened.sort { $0.ratio < $1.ratio }
+                            if let first = screened.first, first.ratio < 0.995 {
+                                winner = first.panel
+                                if screened.count >= 2, screened[1].ratio < 1.005 {
+                                    let second = screened[1].panel
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? second : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels finalist %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
+                                        second.label, second.gx, winner.gx, "\(gateUp)", r.ratio))
+                                    if r.won { winner = second }
                                 }
                             }
                             for ahead in [2] where ahead != winner.ahead {

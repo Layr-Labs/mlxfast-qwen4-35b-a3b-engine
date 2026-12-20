@@ -200,6 +200,30 @@ final class Qwen4ExpMTPContextCopy {
         return tokens[(seam.end + 1)...(seam.end + depth)]
     }
 
+    /// Strict verbatim seam source (`matched >= maximumMatch`, no realignment-only fallback).
+    func verbatimSeamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
+        guard depth > 0, margin >= 0, quiet == 0 else { return nil }
+        let tail = tokens.count - 1
+        guard tail >= Self.maximumMatch,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            var n = 0
+            while n <= end && tokens[end - n] == tokens[tail - n] { n += 1 }
+            if n >= Self.maximumMatch {
+                let left = (tail - end) - n - 2
+                guard left >= depth + margin else { return nil }
+                return tokens[(end + 1)...(end + depth)]
+            }
+        }
+        return nil
+    }
+
     /// Source tokens left before the seam of the copy the newest tokens
     /// continue; negative once past it, nil when no such copy is known.
     func seamRemaining() -> Int? { seam()?.left }

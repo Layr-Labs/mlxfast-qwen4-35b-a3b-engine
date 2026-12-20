@@ -383,7 +383,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     private static let wideQ8SingleKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert((W == 64 || W == 96 || W == 104) && W % TPG == 0, "w");
+static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
 
@@ -483,8 +483,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         // Trade an output row for token reuse when the width admits
         // six-token tiles. The other shapes use complete quartets.
         let t = w == 96 ? 6 : 4
-        let r = t == 6 ? 5 : (w <= 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
-        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
+        let r = t == 6 ? 5 : (w <= 32 && k == 4096 ? 4 : (((w == 104 && k == 2048) || w == 128) ? 8 : 7))
+        let sg = t == 6 ? 4 : ((w == 64 || w == 128) ? 8 : 2)
         guard w % (sg * t) == 0 else { return nil }
         let tiles = (n + r - 1) / r
         let pair = SumPair(
@@ -773,7 +773,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     }
                     FileHandle.standardError.write(Data("[qwen4-triplet] \(k)x\(n) banks=\(all.count) checked=\(checked)\n".utf8))
                 }
-                for w in [24, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     var cands: [(String, MLXFast.MLXFastKernel.Launch)] = [
                         ("single4", makeWideQ8(w, r: 4, f32x: 1)),
                     ]
@@ -781,7 +781,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         cands.append(("single8_f32x", makeWideQ8(w, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(w, r: 8, f32x: 0)))
                         if stripedQ8 {
-                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: w == 24 ? 3 : (k == 2048 ? 13 : 2))))
+                            let sp = w == 24 ? 3 : (w == 128 ? (k == 4096 ? 2 : 4) : (k == 2048 ? 13 : 2))
+                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: sp)))
+                            if w == 128 {
+                                cands.append(("stripe8_p2", makeWideQ8(w, r: 8, f32x: 1, parts: 2)))
+                            }
                         }
                     }
                     let exact = cands.filter { identicalRows(w, $0.1) }
@@ -810,7 +814,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 // The single-read launches below race the pick above at 64 and 96 rows and
                 // serve a shape only where they are exact and faster.
                 if wideQ8SingleMode != "off" {
-                    for rows in [64, 96, 104] where CBv2CopiedWide.widths.contains(rows) {
+                    for rows in [64, 96, 104, 128] where CBv2CopiedWide.widths.contains(rows) {
                         if let pick = prepareWideQ8Single(
                             w: rows, k: k, n: n, all: all, reference: reference,
                             incumbent: kept[q8Key(rows, k, n)])
@@ -819,7 +823,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         }
                     }
                 }
-                for w in [24, 64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
                     summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent)
@@ -874,7 +878,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             } else {
                 specs.append(("r4_t4_f32", 4, 4, 1))
             }
-        } else if w == 104 {
+        } else if w == 104 || w == 128 {
             specs.append(("wf_r4_t8_f32", 4, 8, 1))
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {

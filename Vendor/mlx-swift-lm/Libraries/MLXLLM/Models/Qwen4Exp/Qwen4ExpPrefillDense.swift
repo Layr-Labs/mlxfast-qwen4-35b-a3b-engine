@@ -187,19 +187,31 @@ enum Qwen4ExpPrefillDense {
         var chosenVariant = [Kind: Variant]()
         for kind in Kind.allCases {
             guard let list = byKind[kind], !list.isEmpty else { continue }
-            let picked = selectVariant(kind: kind, banks: list)
-            chosenVariant[kind] = picked
+            var fallback = [(Linear, QuantizedLinear)]()
             for (linear, q) in list {
-                if verify(kind, linear, q, variant: picked) {
-                    let expanded = predecode(kind, q, linear: linear)
-                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded)
-                    same[kind, default: 0] += 1
-                } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
-                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil)
+                if let expanded = predecode(kind, q, linear: linear) {
+                    next[ObjectIdentifier(linear)] = (kind, q, .stock, expanded)
                     same[kind, default: 0] += 1
                 } else {
-                    different[kind, default: 0] += 1
+                    fallback.append((linear, q))
                 }
+            }
+            if !fallback.isEmpty {
+                let picked = selectVariant(kind: kind, banks: fallback)
+                chosenVariant[kind] = picked
+                for (linear, q) in fallback {
+                    if verify(kind, linear, q, variant: picked) {
+                        next[ObjectIdentifier(linear)] = (kind, q, picked, nil)
+                        same[kind, default: 0] += 1
+                    } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
+                        next[ObjectIdentifier(linear)] = (kind, q, .stock, nil)
+                        same[kind, default: 0] += 1
+                    } else {
+                        different[kind, default: 0] += 1
+                    }
+                }
+            } else {
+                chosenVariant[kind] = .stock
             }
         }
         lock.withLock { table = next }
