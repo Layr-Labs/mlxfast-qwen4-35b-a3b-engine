@@ -336,24 +336,27 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
         let width = mixed.ndim == 3 ? mixed.dim(1) : 0
-        // Wider windows: the checked 32-row planes on each 32-row slice (planes are independent).
-        if width > 32, width % 32 == 0 {
-            var toks = [MLXArray](), flags = [MLXArray]()
-            for s in stride(from: 0, to: width, by: 32) {
-                guard let p = pickWide(
-                    linear, mixed: mixed[0..., s ..< (s + 32), 0...], limit: limit,
-                    seedTokens: seedTokens?[s ..< (s + 32)])
-                else { return nil }
-                toks.append(p.tokens); flags.append(p.nonFinite)
-            }
-            return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
-        }
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
-            let wide = bank.wide[width], bank.stream == .default,
+            bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
+        guard let wide = bank.wide[width] else {
+            // Fallback for wider windows without a direct checked launch: 32-row slices.
+            if width > 32, width % 32 == 0 {
+                var toks = [MLXArray](), flags = [MLXArray]()
+                for s in stride(from: 0, to: width, by: 32) {
+                    guard let p = pickWide(
+                        linear, mixed: mixed[0..., s ..< (s + 32), 0...], limit: limit,
+                        seedTokens: seedTokens?[s ..< (s + 32)])
+                    else { return nil }
+                    toks.append(p.tokens); flags.append(p.nonFinite)
+                }
+                return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
+            }
+            return nil
+        }
         guard let screen = wide.screen(mixed) else { return nil }
         let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
         guard out.count == 3 else { return nil }
@@ -2450,14 +2453,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     ])
 
     private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-        guard rows == 32, let wideTermsSource else { return nil }
+        guard [32, 64, 96].contains(rows), let wideTermsSource else { return nil }
         let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
         let planes = rows / 8
         let seed = k2SeedWide ? seedV3WideSource : nil
         let split = k2RescueSplit ? rescueV3SplitSource : nil
         let nx = seed == nil ? 256 : 1024, ny = split == nil ? 1 : 4
         let terms = MLXFast.metalKernel(
-            name: "qwen4_plane_terms32", inputNames: ["x", "col_s"],
+            name: "qwen4_plane_terms\(rows)", inputNames: ["x", "col_s"],
             outputNames: ["terms", "scan_x", "meta"], source: wideTermsSource,
             header: headerV3, ensureRowContiguous: true)
         let plane = """
@@ -2466,7 +2469,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
             """
         let seeds = MLXFast.metalKernel(
-            name: "qwen4_plane_seeds32",
+            name: "qwen4_plane_seeds\(rows)",
             inputNames: ["all_terms", "best", "hints", "w", "scales", "biases"],
             outputNames: ["bars"],
             source: plane + """
@@ -2476,7 +2479,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
                 """ + (seed ?? seedV3Source), header: headerV3, ensureRowContiguous: true)
         let rescue = MLXFast.metalKernel(
-            name: "qwen4_plane_rescue32",
+            name: "qwen4_plane_rescue\(rows)",
             inputNames: ["all_terms", "bounds", "bars", "w", "scales", "biases"],
             outputNames: ["states"],
             source: plane + """
@@ -2487,7 +2490,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 """ + (split ?? rescueV3Source), header: headerV3, ensureRowContiguous: true,
             atomicOutputs: true)
         let merge = MLXFast.metalKernel(
-            name: "qwen4_plane_merge32", inputNames: ["states"], outputNames: ["tokens", "flags"],
+            name: "qwen4_plane_merge\(rows)", inputNames: ["states"], outputNames: ["tokens", "flags"],
             source: """
                 const uint i = thread_position_in_grid.x, t = i & 7u;
                 auto state = states + (i >> 3u) * 41u;
@@ -2537,7 +2540,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let pc = (limit + 63) / 64
         let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
         var out: [Int: Wide] = [:]
-        for rows in Qwen4ExpWideWindows.widths {
+        let allWidths = (Qwen4ExpWideWindows.widths + CBv2CopiedWide.widths.filter { $0 > 32 }).sorted()
+        for rows in allWidths {
             let planes = rows / 8
             guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
             var groups = 0
