@@ -620,6 +620,9 @@ final class CBv2InFlightStep {
     /// one sample per row, so `engineStep` guards on this before offering
     /// the step as a chain base.
     var mtpRound: CBv2MTPRoundInFlight?
+    /// A detached graph built while a copied opening is running. Submit only
+    /// if the existing readback validates all drafts and its predicted bonus.
+    var openingLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     /// Ordinary decode rows feeding persistent MTP history at finalize. Not
     /// an MTP round: the step still permits a chained successor.
     var mtpOrdinaryHistory: CBv2MTPOrdinaryDecodeHistory?

@@ -180,6 +180,16 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         checkpointBacking = nil
     }
 
+    /// Give an empty head the same initial room it would have had if
+    /// its prompt length were already known when the row was created.
+    /// This does not allocate or modify any live or restored storage.
+    public func reserveInitialPrompt(_ count: Int) {
+        guard keys == nil, values == nil, absoluteOffset == 0,
+            count > 0, count <= maxLength else { return }
+        let spare = min(Self.initialSlack, maxLength - count)
+        capacity = max(capacity, count + spare)
+    }
+
     public func flushDirectWriteFence() {
         if let f = directWriteFence { eval(f); directWriteFence = nil }
     }

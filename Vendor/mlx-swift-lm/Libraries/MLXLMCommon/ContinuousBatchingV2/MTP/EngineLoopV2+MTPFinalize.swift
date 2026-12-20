@@ -281,6 +281,43 @@ extension EngineLoopV2 {
                 "v2.mtp.acceptance.readback", seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
         }
         if policyTopTwoHost != nil { CBv2CoreInstrumentation.recordHostSync() }
+        // Outside the native commit lock. This is the exact single-row path
+        // only. Check the packet already on the host, without a second fence.
+        if let lead = step.openingLead {
+            step.openingLead = nil
+            if verify.rows.count == 1, k + 1 == CBv2CopiedWide.opening,
+                let row = verify.rows.first, lead.requestID == row.id,
+                pendingMTPCopyPrefix == nil, !step.discard.contains(row.id),
+                mtp.config.acceptance == .exact, !verify.hasAcceptMask,
+                let record = scheduler.record(for: row.id), !record.cancelRequested, !record.isPaused,
+                let state = row.assistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let kv = kvStates[row.id], Self.positionOffset(kv) == lead.expectedPosition,
+                host.count >= 2 * k + 1, lead.expectedTokens.first == Int(host[2 * k]),
+                host.prefix(k).elementsEqual(host[k ..< 2 * k]),
+                !host[k ... 2 * k].contains(where: {
+                    $0 < 0 || record.request.stopTokens.contains(Int($0))
+                }),
+                (try? requireNativeWork()) != nil
+            {
+                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        asyncEval(lead.evaluationRoots)
+                        try fault.check()
+                    }
+                    try nativeWorkSubmitted()
+                    // The later target still checks every token, position, width,
+                    // state identity and stream before it can adopt this layer.
+                    pendingMTPCopyPrefix = lead
+                    predictor.noteWideLeadStaged(requestState: state)
+                } catch {
+                    // No prefix published. Run the next round from layer zero.
+                }
+            }
+        }
         if let tracking = nativeShutdownState {
             guard tracking.beginCommit() else { return }
             nativeCommitHeld = true

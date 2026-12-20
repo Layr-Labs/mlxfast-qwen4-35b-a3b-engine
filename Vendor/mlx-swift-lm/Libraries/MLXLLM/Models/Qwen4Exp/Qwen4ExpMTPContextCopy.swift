@@ -193,6 +193,49 @@ final class Qwen4ExpMTPContextCopy {
     /// match of at least `maximumMatch` tokens (the one `proposalWithLength`
     /// takes) when they and `margin` more end before the seam; nil otherwise.
     /// Reads the tokens and the index only: no anchor, resume or counter moves.
+    /// A fallback only for the first opening. Do not extend past the
+    /// beginning of the repeat. Disagreeing raw matches are ambiguous.
+    func unambiguousOpening(minLength: Int, lookahead: Int, margin: Int) -> ArraySlice<Int32>? {
+        let tail = tokens.count - 1
+        guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
+            margin >= 0, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return nil }
+        var selected: ArraySlice<Int32>?
+        var seen = 0
+        for raw in ends.reversed() {
+            let end = Int(raw)
+            if end >= tail { continue }
+            seen += 1
+            if seen > Self.candidates { return nil }
+            var length = 3
+            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
+            guard length >= minLength else { continue }
+            guard (tail - end) - length - 2 >= lookahead + margin else { return nil }
+            let next = tokens[(end + 1)...(end + lookahead)]
+            if let selected, !selected.elementsEqual(next) { return nil }
+            selected = next
+        }
+        // A common start in repeated rows is weak evidence for extending.
+        guard let selected, selected.count >= 6 else { return nil }
+        let start = selected.startIndex
+        let key = Self.key(tokens[start], tokens[start + 1], tokens[start + 2])
+        if let matches = index[key], matches.count >= 3 {
+            if matches.count > Self.candidates { return nil }
+            var occurrences = 0
+            for raw in matches {
+                let end = Int(raw)
+                guard end + 3 < tokens.count else { continue }
+                if tokens[end + 1] == tokens[start + 3],
+                    tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
+                {
+                    occurrences += 1
+                    if occurrences >= 3 { return nil }
+                }
+            }
+        }
+        return selected
+    }
+
     func seamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
         guard depth > 0, margin >= 0, quiet == 0, let seam = seam(),
             seam.left >= depth + margin
