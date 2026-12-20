@@ -1070,6 +1070,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// `postBreakBurstsCompleted` when the second copy span broke
         /// (`wideRearmSecondWindows`).
         var firstSpanBursts = 0
+        /// Finalized rounds since the newest copy span broke (`raggedOpens`).
+        var roundsSinceBreak = 0
 
         /// A continuous run of eight accepted four-row windows covers
         /// one wide pass. Keep the accumulated evidence test for runs
@@ -1304,6 +1306,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             postBreakWideBurst = 0
             postBreakBurstsCompleted = 0
             firstSpanBursts = 0
+            roundsSinceBreak = 0
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
             draftListIDs.removeAll(keepingCapacity: false)
@@ -2573,7 +2576,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
     /// separated by `wideRearmReprobeWindows` narrow windows
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 3; `1` restores one
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
     /// wide round per burst). Proposals/width
     /// only; target verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
@@ -2600,17 +2603,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 3 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64 or 96; default 96): the widest
-    /// round of the first burst after a break. A round counts as width / 32.
-    static let postBreakMaximumWidth: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
-        return value
-    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_64=0/off`: 32-row rounds only after a break.
+    static let postBreakWide64 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_64")
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_96=0/off`: at most 64 rows after a break.
+    /// On: that first post-break round may be 96 rows where it fits the block
+    /// (`CBv2CopiedWide.alignSlack`). Width only.
+    static let postBreakWide96 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_96")
     static let wideRearmReprobeWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_REPROBE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2677,6 +2678,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         width: Int = CBv2CopiedWide.maximumWidth
     ) -> Bool {
         guard wideSeam, state.copySpansBroken == 0, ahead >= 0,
+            !CBv2CopiedWide.isRagged(width),
             width == 32 || canExtendWide(state),
             CBv2CopiedWide.widths.contains(width)
         else { return false }
@@ -2691,19 +2693,46 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil
     }
 
+    /// A ragged round (`CBv2CopiedWide.raggedWidth`) opens only as the very
+    /// next round after the request's first copy span broke: no clean narrow
+    /// window and no `pairPays` (the planner's `CBv2CopiedWide.fits` has it
+    /// cover the rest of the block; `wideCopySpan` asks for a one-token
+    /// realignment with two-token evidence whose source is the whole
+    /// proposal). Any other state keeps the ladder's rules. Proposals/width
+    /// only; the target verifies every committed token.
+    static func raggedOpens(_ state: RequestState, projected: Bool = false) -> Bool {
+        CBv2CopiedWide.raggedWidth > 0 && !projected && state.copySpansBroken == 1
+            && state.copyWindowsBroken == 1 && state.roundsSinceBreak == 0
+            && state.postBreakWideBurst == 0 && state.postBreakBurstsCompleted == 0
+            && state.postBreakCleanWindows == 0 && state.pairMisses == 0
+            && state.copiedTokensHeld >= raggedMinimumHeld
+    }
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_RAGGED_TRACE=1` (diagnostic, default off): one
+    /// stderr line per ragged proposal with the evidence its gate read. No ids.
+    static let raggedTrace: Bool =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_RAGGED_TRACE"] == "1"
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_RAGGED_HELD` (default 20): copied drafts the
+    /// broken round must have kept before a ragged round opens.
+    static let raggedMinimumHeld: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_RAGGED_HELD", 20)
+
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard let state = state as? RequestState else { return false }
+        if CBv2CopiedWide.isRagged(width) {
+            return width == CBv2CopiedWide.raggedWidth
+                && raggedOpens(state, projected: projectedPairs > 0)
+        }
         if width == 32 { return state.wideCopyReady(ahead: 2 * projectedPairs) }
         // Wider rounds (`CBv2CopiedWide.widths`) only inside one unbroken copy
         // span: a break wastes the whole window. Proposals/width only.
         guard width > 32, CBv2CopiedWide.widths.contains(width) else { return false }
-        // The first burst after a break: wider rounds over the tokens its
-        // 32-row rounds would cover (GordoAR, 1cf9a884).
+        // The first burst after a break: one 64-row round instead of its two
+        // 32-row rounds, over the same tokens (GordoAR, 1cf9a884).
         if state.copySpansBroken == 1 {
-            return width <= postBreakMaximumWidth && state.postBreakBurstsCompleted == 0
-                && state.postBreakWideBurst + width / 32 <= wideRearmBurst
+            return postBreakWide64 && (width == 64 || (width == 96 && postBreakWide96))
+                && wideRearmBurst == 2
+                && state.postBreakWideBurst == 0 && state.postBreakBurstsCompleted == 0
                 && state.wideCopyReady(ahead: 2 * projectedPairs)
         }
         guard canExtendWide(state) else { return false }
@@ -2741,8 +2770,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             !Self.forceDoubleForward,
             let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight,
             let copy = state.contextCopy, !copy.isPaused,
-            state.copyPrefixMissCooldown == 0, state.pairPays()
+            state.copyPrefixMissCooldown == 0
         else { return nil }
+        if CBv2CopiedWide.isRagged(width) {
+            return Self.wideWidthPays(state: requestState, width: width)
+                && !Self.seamForbids(copy, width: width) ? false : nil
+        }
+        guard state.pairPays() else { return nil }
         if Self.seamForbids(copy, width: width) { return nil }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
         guard
@@ -2758,8 +2792,38 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let state = requestState as? RequestState,
             let copy = state.contextCopy
         else { return nil }
+        let ragged = CBv2CopiedWide.isRagged(depth + 1)
+        let probe = ragged ? (copy.probeState(), state.cachedCopyProposal) : nil
         let proposal = gatedCopyProposal(state, copy: copy, limit: depth)
-        guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else { return nil }
+        // A ragged probe that is not adopted writes nothing the narrow rounds read.
+        func declined() -> [Int]? {
+            if let probe {
+                copy.restore(probe.0)
+                state.cachedCopyProposal = probe.1
+            }
+            return nil
+        }
+        if Self.raggedTrace, CBv2CopiedWide.isRagged(depth + 1) {
+            FileHandle.standardError.write(Data(
+                ("[qwen4-ragged] proposal depth=\(depth) drafts=\(proposal.drafts.count)"
+                    + " short=\(proposal.short) tiny=\(proposal.tiny)\n").utf8))
+        }
+        guard !proposal.short, !proposal.tiny, proposal.drafts.count == depth else {
+            return declined()
+        }
+        if CBv2CopiedWide.isRagged(depth + 1) {
+            // The whole round is the source after a one-token edit at the break,
+            // read at the newest committed token.
+            let source = copy.strongRealignSource(depth: depth)
+            let same = source?.elementsEqual(proposal.drafts, by: { Int($0) == $1 }) ?? false
+            if Self.raggedTrace {
+                FileHandle.standardError.write(Data(
+                    ("[qwen4-ragged] span depth=\(depth) raw=\(copy.count == state.committedHostEnd)"
+                        + " strong=\(source != nil) same=\(same) held=\(state.copiedTokensHeld)\n").utf8))
+            }
+            guard copy.count == state.committedHostEnd, same else { return declined() }
+            return proposal.drafts
+        }
         // Admitted by the seam rule alone: the proposal must be that very source.
         if seamOnly {
             guard copy.count == state.committedHostEnd,
@@ -3910,6 +3974,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
         if !fullLongCopy { state.nonCopyRounds += 1 }
         state.copyBreakCounted = false
+        state.roundsSinceBreak += 1
         if fullLongCopy {
             state.copyWindowsHeld += 1
             state.copiedTokensHeld += committedDraftCount
@@ -3938,6 +4003,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
                 state.copySpansBroken += 1
                 state.copyBreakCounted = true
+                state.roundsSinceBreak = 0
             }
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
@@ -3950,6 +4016,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
+        if Self.raggedTrace {
+            FileHandle.standardError.write(Data(
+                ("[qwen4-ragged] final t=\(DispatchTime.now().uptimeNanoseconds / 1000)us"
+                    + " steps=\(state.roundDraftSteps) kept=\(committedDraftCount)\n").utf8))
+        }
         state.coldPromptReplayEligible = false
         state.primedPrompt = nil
         state.clearRound()
@@ -4451,6 +4522,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.postBreakCleanWindows = 0
             state.postBreakWideBurst = 0
             state.copyBreakCounted = true
+            state.roundsSinceBreak = 0
         }
     }
 
@@ -4494,7 +4566,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         stopTokens: Set<Int>
     ) -> [Int]? {
         guard Qwen4ExpCopyPrefix.wideLeadLayers > 0 else { return nil }
-        guard CBv2CopiedWide.widths.contains(width), remaining >= width,
+        guard CBv2CopiedWide.widths.contains(width), !CBv2CopiedWide.isRagged(width),
+            remaining >= width,
             !Self.forceDoubleForward,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
             !state.wideLeadOutstanding,
