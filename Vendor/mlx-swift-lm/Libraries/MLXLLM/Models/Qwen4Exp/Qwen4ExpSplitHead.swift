@@ -67,7 +67,8 @@ return out.count == 3 ? out : nil
 /// Reuses this `197 MB` bank (`0` extra weight bytes) for `W=1..4` and `Wide32`.
 func withExtra(
 widths: [Int], wide32 hasW32: Bool, limit: Int, sources: [MLXArray],
-probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray
+probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray,
+incumbent32: ((MLXArray) -> [MLXArray])? = nil
 ) -> Qwen4ExpSplitHead {
 guard Self.mode != "pair8", Self.enabled, !probes8.isEmpty else { return self }
 var copy = self
@@ -108,7 +109,8 @@ merge: Self.mergeGenKernel.prepare(
 template: [("TC", tc)], grid: (tc, 1, 1), threadGroup: (tc, 1, 1),
 outputShapes: [[tc], [tc]], outputDTypes: [.int32, .int32]))
 }
-let targets = widths.filter { (1 ... 4).contains($0) }.sorted() + (hasW32 ? [32] : [])
+let allowW32 = hasW32 && !["0", "false", "off", "no"].contains(Self.w32Mode)
+let targets = widths.filter { (1 ... 4).contains($0) }.sorted() + (allowW32 ? [32] : [])
 for tc in targets {
 let ex = makePlan(tc)
 let groups = tc == 32 ? min(26, probes8.count / 4) : probes8.count
@@ -133,8 +135,30 @@ if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
 }
 return groups > 0
 }) ?? false
-logs.append("w\(tc)=\(ok ? "ON" : "MISMATCH")")
-if ok { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
+var accepted = ok
+if ok, tc == 32, let incumbent32, Self.w32Mode != "force", groups > 0 {
+let sampleCount = min(3, groups)
+let w32Inputs = (0 ..< sampleCount).map { g in
+concatenated(probes8[(g * 4) ..< (g * 4 + 4)], axis: 1)
+}
+let none = MLXArray([Int32](repeating: -1, count: 32))
+accepted = (try? withError { error -> Bool in
+let won = try Qwen4ExpKernelChoice.preferAlternative(
+"split head wide 32 vs plane head", outputs: 2, trials: 12, cutoff: 0.985
+) { alt, i in
+let x = w32Inputs[i % sampleCount]
+if alt {
+let got = copy.runExtra(ex, x, sources, seedTokens: none)
+return got.count == 3 ? [got[0], got[1]] : []
+}
+return incumbent32(x)
+}
+try error.check()
+return won
+}) ?? false
+}
+logs.append("w\(tc)=\(ok ? (accepted ? "ON" : "SLOWER") : "MISMATCH")")
+if accepted { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
 }
 FileHandle.standardError.write(
 Data("[qwen4-split-head-ext] shared 197MB bank [\(logs.joined(separator: " "))]\n".utf8))
@@ -160,6 +184,9 @@ return out.count == 4 ? out + [state] : []
 // MARK: - Load
 private static let mode: String =
 (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT"] ?? "")
+.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+private static let w32Mode: String =
+(Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SPLIT_HEAD_W32"] ?? "")
 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 static let enabled = !["0", "false", "off", "no"].contains(mode)
 private static let n = Qwen4ExpPlaneHead.n
@@ -487,13 +514,17 @@ uint at = 0u;
 if (lane == 0u) at = atomic_fetch_add_explicit(&list[0], count, memory_order_relaxed);
 at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(hit);
 if (hit != 0u) {
-if (WIDE) { atomic_store_explicit(&list[1u + at], row, memory_order_relaxed); open_mask[row] = open; }
+if (WIDE) {
+atomic_store_explicit(&list[1u + at], row, memory_order_relaxed);
+atomic_store_explicit(&open_mask[at], open, memory_order_relaxed);
+}
 else atomic_store_explicit(&list[1u + at], row | (open << 18u), memory_order_relaxed);
 }
 """
 private static let listGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_gen", inputNames: ["limits", "seeds"], outputNames: ["list"],
-source: listGenSource.replacingOccurrences(of: "open_mask[row] = open;", with: ""),
+source: listGenSource.replacingOccurrences(
+of: "atomic_store_explicit(&open_mask[at], open, memory_order_relaxed);", with: ""),
 ensureRowContiguous: true, atomicOutputs: true)
 private static let listWideKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_list_wide", inputNames: ["limits", "seeds"], outputNames: ["list", "open_mask"],
@@ -551,7 +582,7 @@ private static let refineWideKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_refine_wide",
 inputNames: ["terms", "scan_x", "meta", "limits", "seeds", "list", "open_mask", "r2", "rs", "w", "scales", "biases"],
 outputNames: ["state"],
-source: refineGenSource.replacingOccurrences(of: "OPEN_EXPR", with: "open_mask[row]"),
+source: refineGenSource.replacingOccurrences(of: "OPEN_EXPR", with: "open_mask[i]"),
 header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: true)
 private static let mergeGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],

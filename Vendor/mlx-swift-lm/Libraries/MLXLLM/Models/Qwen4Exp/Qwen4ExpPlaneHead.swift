@@ -659,10 +659,17 @@ made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
 let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+let inc32: ((MLXArray) -> [MLXArray])? = made.wide[32].map { w in
+{ x in
+guard let sc = w.screen(x, launch: w.runScan) else { return [] }
+let r = w.run(sc, sources, seedTokens: nil)
+return r.count == 3 ? [r[0], r[1]] : []
+}
+}
 made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+full: full, incumbent32: inc32)
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
 made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))
