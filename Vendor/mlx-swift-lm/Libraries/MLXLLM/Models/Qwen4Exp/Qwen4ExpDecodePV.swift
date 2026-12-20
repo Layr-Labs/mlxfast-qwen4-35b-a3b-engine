@@ -521,7 +521,7 @@ enum Qwen4ExpDecodePV {
             const int kv_head = int(tid.y);
 
             threadgroup int selected_pos[padded_tokens];
-            threadgroup T KVs[2][BK * LDV];
+            threadgroup T KVs[4][BK * LDV];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, TQ, TK> Stile;
@@ -577,101 +577,239 @@ enum Qwen4ExpDecodePV {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Iteration ktile stages tile ktile's value words (loaded one
-            // iteration earlier) and scores, then loads tile ktile + 1 before
-            // the barrier, so those loads overlap this tile's softmax and MMA.
-            uint4 vnext[VPT];
-            for (int ktile = -1; ktile < n_tiles; ++ktile) {
-                const int buf = ktile & 1;
-                const int topk_off = ktile * BK;
-                if (ktile >= 0) {
-                    STEEL_PRAGMA_UNROLL
-                    for (int i = 0; i < VPT; ++i) {
-                        const int elem = lane + i * tgp_size;
-                        if (elem < V_ELEMS) {
-                            const int k = elem / (DC / 8);
-                            const int d8 = elem - k * (DC / 8);
-                            *((threadgroup uint4*)(KVs[buf] + k * LDV) + d8) = vnext[i];
+            // Pair-tile pipeline: each barrier publishes KVs for TWO compute
+            // tiles (t0 = 2p, t1 = 2p+1), halving dynamic barrier count vs the
+            // one-tile loop. Per-tile math order is unchanged (bit-exact):
+            // scale -> neg_inf mask -> online-softmax rescale -> MMA.
+            // KVs[tile & 3] quad-buffers; the next pair overwrites banks only
+            // after the pair two iterations back has consumed them (the
+            // intervening pair barrier orders all reads before those writes).
+
+            uint4 vnextA[VPT];
+            uint4 vnextB[VPT];
+            // Prologue loads for tiles 0 and 1 (selected_pos is fully
+            // published; no barrier needed before these global reads).
+            {
+                const int base0 = 0;
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < VPT; ++i) {
+                    const int elem = lane + i * tgp_size;
+                    uint4 wordA = uint4(0);
+                    uint4 wordB = uint4(0);
+                    if (elem < V_ELEMS) {
+                        const int k = elem / (DC / 8);
+                        const int d8 = elem - k * (DC / 8);
+                        if (selected_pos[base0 + k] >= 0) {
+                            const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                                + size_t(base0 + k);
+                            wordA = *((const device uint4*)(v_base
+                                + physical_row * size_t(values_strides[2])
+                                + dbase) + d8);
+                        }
+                        if (selected_pos[base0 + BK + k] >= 0) {
+                            const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                                + size_t(base0 + BK + k);
+                            wordB = *((const device uint4*)(v_base
+                                + physical_row * size_t(values_strides[2])
+                                + dbase) + d8);
                         }
                     }
-                    STEEL_PRAGMA_UNROLL
-                    for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
-                        Stile.val_frags[i] = Snext.val_frags[i];
+                    vnextA[i] = wordA;
+                    vnextB[i] = wordB;
+                }
+                const device float* src = score_row;
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < TK; ++j) {
+                    Frag::load(Snext.frag_at(0, j), src + j * kFragSize, padded_tokens, 1);
+                }
+            }
+
+            for (int t0 = 0; t0 < n_tiles; t0 += 2) {
+                const int t1 = t0 + 1;
+                const bool has1 = t1 < n_tiles;
+                const int buf0 = t0 & 3;
+                const int buf1 = t1 & 3;
+                const int t2 = t0 + 2;
+                const int t3 = t1 + 2;
+
+                // Stage this pair's KVs and score tile t0.
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < VPT; ++i) {
+                    const int elem = lane + i * tgp_size;
+                    if (elem < V_ELEMS) {
+                        const int k = elem / (DC / 8);
+                        const int d8 = elem - k * (DC / 8);
+                        *((threadgroup uint4*)(KVs[buf0] + k * LDV) + d8) = vnextA[i];
                     }
                 }
-                if (ktile + 1 < n_tiles) {
-                    const int next_off = topk_off + BK;
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
+                    Stile.val_frags[i] = Snext.val_frags[i];
+                }
+                if (has1) {
                     STEEL_PRAGMA_UNROLL
                     for (int i = 0; i < VPT; ++i) {
                         const int elem = lane + i * tgp_size;
-                        uint4 word = uint4(0);
                         if (elem < V_ELEMS) {
                             const int k = elem / (DC / 8);
                             const int d8 = elem - k * (DC / 8);
-                            if (selected_pos[next_off + k] >= 0) {
+                            *((threadgroup uint4*)(KVs[buf1] + k * LDV) + d8) = vnextB[i];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // Prefetch the NEXT pair's value words first (largest loads),
+                // then tile t1's scores (covered by tile t0's compute).
+                if (t2 < n_tiles || t3 < n_tiles) {
+                    const int base2 = t2 * BK;
+                    STEEL_PRAGMA_UNROLL
+                    for (int i = 0; i < VPT; ++i) {
+                        const int elem = lane + i * tgp_size;
+                        uint4 wordA = uint4(0);
+                        uint4 wordB = uint4(0);
+                        if (elem < V_ELEMS) {
+                            const int k = elem / (DC / 8);
+                            const int d8 = elem - k * (DC / 8);
+                            if (t2 < n_tiles && selected_pos[base2 + k] >= 0) {
                                 const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
-                                    + size_t(next_off + k);
-                                word = *((const device uint4*)(v_base
+                                    + size_t(base2 + k);
+                                wordA = *((const device uint4*)(v_base
+                                    + physical_row * size_t(values_strides[2])
+                                    + dbase) + d8);
+                            }
+                            if (t3 < n_tiles && selected_pos[base2 + BK + k] >= 0) {
+                                const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                                    + size_t(base2 + BK + k);
+                                wordB = *((const device uint4*)(v_base
                                     + physical_row * size_t(values_strides[2])
                                     + dbase) + d8);
                             }
                         }
-                        vnext[i] = word;
+                        vnextA[i] = wordA;
+                        vnextB[i] = wordB;
                     }
-                    const device float* src = score_row + size_t(next_off);
+                }
+                if (has1) {
+                    const device float* src1 = score_row + size_t(t1 * BK);
                     STEEL_PRAGMA_UNROLL
                     for (short j = 0; j < TK; ++j) {
-                        Frag::load(Snext.frag_at(0, j), src + j * kFragSize, padded_tokens, 1);
+                        Frag::load(Snext.frag_at(0, j), src1 + j * kFragSize, padded_tokens, 1);
                     }
                 }
-                if (ktile < 0) {
-                    continue;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                STEEL_PRAGMA_UNROLL
-                for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
-                    Stile.elems()[i] *= scale;
-                }
+                // ---- compute tile t0 ----
                 {
-                    constexpr float neg_inf = float(-INFINITY);
+                    const int buf = buf0;
+                    const int topk_off = t0 * BK;
                     STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
-                        const short col_pos = sn + j * 8;
+                    for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+                        Stile.elems()[i] *= scale;
+                    }
+                    {
+                        constexpr float neg_inf = float(-INFINITY);
                         STEEL_PRAGMA_UNROLL
-                        for (short e = 0; e < 2; ++e) {
-                            if (selected_pos[topk_off + col_pos + e] < 0) {
-                                Stile.frag_at(0, j)[e] = neg_inf;
+                        for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
+                            const short col_pos = sn + j * 8;
+                            STEEL_PRAGMA_UNROLL
+                            for (short e = 0; e < 2; ++e) {
+                                if (selected_pos[topk_off + col_pos + e] < 0) {
+                                    Stile.frag_at(0, j)[e] = neg_inf;
+                                }
                             }
+                        }
+                    }
+
+                    float new_max[1];
+                    float factor[1];
+                    new_max[0] = max_score[0];
+                    Stile.template row_reduce<QsaMaxOp>(new_max);
+                    Stile.template row_bin_op<QsaExpSubOp>(new_max);
+                    factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
+                    max_score[0] = new_max[0];
+                    float sum_score_tmp[1] = {0};
+                    Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
+                    sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
+                    Otile.template row_bin_op<QsaMulOp>(factor);
+
+                    STEEL_PRAGMA_UNROLL
+                    for (short id = 0; id < TDC; ++id) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < TK; ++ik) {
+                            const short kk = ik * kFragSize;
+                            const short dd = id * kFragSize;
+                            Vtile.template load<T, 1, 1, LDV, 1>(
+                                &KVs[buf][Vs_offset + kk * LDV + dd]);
+                            Frag::mma(
+                                Otile.frag_at(0, id),
+                                Stile.frag_at(0, ik),
+                                Vtile.frag_at(0, 0),
+                                Otile.frag_at(0, id));
                         }
                     }
                 }
 
-                float new_max[1];
-                float factor[1];
-                new_max[0] = max_score[0];
-                Stile.template row_reduce<QsaMaxOp>(new_max);
-                Stile.template row_bin_op<QsaExpSubOp>(new_max);
-                factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
-                max_score[0] = new_max[0];
-                float sum_score_tmp[1] = {0};
-                Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
-                sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
-                Otile.template row_bin_op<QsaMulOp>(factor);
-
-                STEEL_PRAGMA_UNROLL
-                for (short id = 0; id < TDC; ++id) {
+                if (has1) {
+                    // ---- compute tile t1 ----
                     STEEL_PRAGMA_UNROLL
-                    for (short ik = 0; ik < TK; ++ik) {
-                        const short kk = ik * kFragSize;
-                        const short dd = id * kFragSize;
-                        Vtile.template load<T, 1, 1, LDV, 1>(
-                            &KVs[buf][Vs_offset + kk * LDV + dd]);
-                        Frag::mma(
-                            Otile.frag_at(0, id),
-                            Stile.frag_at(0, ik),
-                            Vtile.frag_at(0, 0),
-                            Otile.frag_at(0, id));
+                    for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
+                        Stile.val_frags[i] = Snext.val_frags[i];
+                    }
+                    const int buf = buf1;
+                    const int topk_off = t1 * BK;
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+                        Stile.elems()[i] *= scale;
+                    }
+                    {
+                        constexpr float neg_inf = float(-INFINITY);
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
+                            const short col_pos = sn + j * 8;
+                            STEEL_PRAGMA_UNROLL
+                            for (short e = 0; e < 2; ++e) {
+                                if (selected_pos[topk_off + col_pos + e] < 0) {
+                                    Stile.frag_at(0, j)[e] = neg_inf;
+                                }
+                            }
+                        }
+                    }
+
+                    float new_max[1];
+                    float factor[1];
+                    new_max[0] = max_score[0];
+                    Stile.template row_reduce<QsaMaxOp>(new_max);
+                    Stile.template row_bin_op<QsaExpSubOp>(new_max);
+                    factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
+                    max_score[0] = new_max[0];
+                    float sum_score_tmp[1] = {0};
+                    Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
+                    sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
+                    Otile.template row_bin_op<QsaMulOp>(factor);
+
+                    STEEL_PRAGMA_UNROLL
+                    for (short id = 0; id < TDC; ++id) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < TK; ++ik) {
+                            const short kk = ik * kFragSize;
+                            const short dd = id * kFragSize;
+                            Vtile.template load<T, 1, 1, LDV, 1>(
+                                &KVs[buf][Vs_offset + kk * LDV + dd]);
+                            Frag::mma(
+                                Otile.frag_at(0, id),
+                                Stile.frag_at(0, ik),
+                                Vtile.frag_at(0, 0),
+                                Otile.frag_at(0, id));
+                        }
+                    }
+                }
+
+                // Score tile t2 for the next iteration (Snext is free again).
+                if (t2 < n_tiles) {
+                    const device float* src2 = score_row + size_t(t2 * BK);
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < TK; ++j) {
+                        Frag::load(Snext.frag_at(0, j), src2 + j * kFragSize, padded_tokens, 1);
                     }
                 }
             }
@@ -687,7 +825,7 @@ enum Qwen4ExpDecodePV {
             if (rows_left > 0) {
                 Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
             }
-        """
+"""
     }
 
     /// Pipelined values kernel with double-buffered per-tile `selected_pos[2][BK]`
@@ -731,8 +869,8 @@ enum Qwen4ExpDecodePV {
             const int q_pos = int(tid.x);
             const int kv_head = int(tid.y);
 
-            threadgroup int selected_pos[2][BK];
-            threadgroup T KVs[2][BK * LDV];
+            threadgroup int selected_pos[4][BK];
+            threadgroup T KVs[4][BK * LDV];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, TQ, TK> Stile;
@@ -764,121 +902,287 @@ enum Qwen4ExpDecodePV {
                     * size_t(padded_tokens)
                 + size_t(sn);
 
-            uint4 vnext[VPT];
-            for (int ktile = -1; ktile < n_tiles; ++ktile) {
-                const int buf = ktile & 1;
-                const int next_buf = (ktile + 1) & 1;
-                const int topk_off = ktile * BK;
-                if (ktile >= 0) {
+            // Pair-tile pipeline: one barrier publishes KVs + selected_pos for
+            // TWO compute tiles; per-tile math order is unchanged (bit-exact).
+            // Banks: selected_pos[tile & 3] (4-deep), KVs[tile & 3] (4-deep).
+            // vnextA/vnextB hold the pair's two value-word sets; Snext carries
+            // the pair's first tile scores, the second tile's scores are
+            // re-loaded into Snext after the first compute covers the latency.
+
+            // Prologue: token positions for tiles 0 and 1.
+            for (int hh = 0; hh < 2; ++hh) {
+                const int slot = hh * BK + lane;
+                int k_pos = -1;
+                if (slot < kTopk * kCompressRatio) {
+                    const int block_slot = slot / kCompressRatio;
+                    if (block_slot < valid_blocks) {
+                        const uint raw_block = uint(selected[topk_row + size_t(block_slot)]);
+                        const ulong candidate = ulong(raw_block) * 4ul
+                            + ulong(slot % kCompressRatio);
+                        if (candidate < ulong(kL) && candidate <= ulong(q_abs)) {
+                            k_pos = int(candidate);
+                        }
+                    }
+                } else if (slot < selected_tokens) {
+                    const int candidate = complete_blocks * 4
+                        + (slot - kTopk * kCompressRatio);
+                    if (candidate < int(kL) && candidate <= q_abs) {
+                        k_pos = candidate;
+                    }
+                }
+                selected_pos[hh][lane] = k_pos;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint4 vnextA[VPT];
+            uint4 vnextB[VPT];
+            // Prologue loads for tiles 0 (vnextA + Snext) and 1 (vnextB).
+            STEEL_PRAGMA_UNROLL
+            for (int i = 0; i < VPT; ++i) {
+                const int elem = lane + i * tgp_size;
+                uint4 wordA = uint4(0);
+                uint4 wordB = uint4(0);
+                if (elem < V_ELEMS) {
+                    const int k = elem / (DC / 8);
+                    const int d8 = elem - k * (DC / 8);
+                    if (selected_pos[0][k] >= 0) {
+                        const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                            + size_t(k);
+                        wordA = *((const device uint4*)(v_base
+                            + physical_row * size_t(values_strides[2])
+                            + dbase) + d8);
+                    }
+                    if (selected_pos[1][k] >= 0) {
+                        const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                            + size_t(BK + k);
+                        wordB = *((const device uint4*)(v_base
+                            + physical_row * size_t(values_strides[2])
+                            + dbase) + d8);
+                    }
+                }
+                vnextA[i] = wordA;
+                vnextB[i] = wordB;
+            }
+            {
+                const device float* src = score_row;
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < TK; ++j) {
+                    Frag::load(Snext.frag_at(0, j), src + j * kFragSize, padded_tokens, 1);
+                }
+            }
+
+            for (int t0 = 0; t0 < n_tiles; t0 += 2) {
+                const int t1 = t0 + 1;
+                const bool has1 = t1 < n_tiles;
+                const int buf0 = t0 & 3;
+                const int buf1 = t1 & 3;
+                const int bank0 = t0 & 3;
+                const int bank1 = t1 & 3;
+                const int t2 = t0 + 2;
+                const int t3 = t1 + 2;
+
+                // Stage this pair's KVs and score tile t0.
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < VPT; ++i) {
+                    const int elem = lane + i * tgp_size;
+                    if (elem < V_ELEMS) {
+                        const int k = elem / (DC / 8);
+                        const int d8 = elem - k * (DC / 8);
+                        *((threadgroup uint4*)(KVs[buf0] + k * LDV) + d8) = vnextA[i];
+                    }
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
+                    Stile.val_frags[i] = Snext.val_frags[i];
+                }
+                if (has1) {
                     STEEL_PRAGMA_UNROLL
                     for (int i = 0; i < VPT; ++i) {
                         const int elem = lane + i * tgp_size;
                         if (elem < V_ELEMS) {
                             const int k = elem / (DC / 8);
                             const int d8 = elem - k * (DC / 8);
-                            *((threadgroup uint4*)(KVs[buf] + k * LDV) + d8) = vnext[i];
+                            *((threadgroup uint4*)(KVs[buf1] + k * LDV) + d8) = vnextB[i];
                         }
                     }
+                }
+                // Positions for the NEXT pair (tiles t2, t3) -> banks t2&3, t3&3.
+                for (int hh = 0; hh < 2; ++hh) {
+                    const int tile = hh == 0 ? t2 : t3;
+                    if (tile < n_tiles) {
+                        const int slot = tile * BK + lane;
+                        int k_pos = -1;
+                        if (slot < kTopk * kCompressRatio) {
+                            const int block_slot = slot / kCompressRatio;
+                            if (block_slot < valid_blocks) {
+                                const uint raw_block = uint(selected[topk_row + size_t(block_slot)]);
+                                const ulong candidate = ulong(raw_block) * 4ul
+                                    + ulong(slot % kCompressRatio);
+                                if (candidate < ulong(kL) && candidate <= ulong(q_abs)) {
+                                    k_pos = int(candidate);
+                                }
+                            }
+                        } else if (slot < selected_tokens) {
+                            const int candidate = complete_blocks * 4
+                                + (slot - kTopk * kCompressRatio);
+                            if (candidate < int(kL) && candidate <= q_abs) {
+                                k_pos = candidate;
+                            }
+                        }
+                        selected_pos[tile & 3][lane] = k_pos;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // Issue tile t1's score load early; tile t0's compute covers it.
+                if (has1) {
+                    const device float* src1 = score_row + size_t(t1 * BK);
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < TK; ++j) {
+                        Frag::load(Snext.frag_at(0, j), src1 + j * kFragSize, padded_tokens, 1);
+                    }
+                }
+
+                // ---- compute tile t0 (identical math to the original loop) ----
+                {
+                    const int buf = buf0;
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+                        Stile.elems()[i] *= scale;
+                    }
+                    {
+                        constexpr float neg_inf = float(-INFINITY);
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
+                            const short col_pos = sn + j * 8;
+                            STEEL_PRAGMA_UNROLL
+                            for (short e = 0; e < 2; ++e) {
+                                if (selected_pos[bank0][col_pos + e] < 0) {
+                                    Stile.frag_at(0, j)[e] = neg_inf;
+                                }
+                            }
+                        }
+                    }
+
+                    float new_max[1];
+                    float factor[1];
+                    new_max[0] = max_score[0];
+                    Stile.template row_reduce<QsaMaxOp>(new_max);
+                    Stile.template row_bin_op<QsaExpSubOp>(new_max);
+                    factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
+                    max_score[0] = new_max[0];
+                    float sum_score_tmp[1] = {0};
+                    Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
+                    sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
+                    Otile.template row_bin_op<QsaMulOp>(factor);
+
+                    STEEL_PRAGMA_UNROLL
+                    for (short id = 0; id < TDC; ++id) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < TK; ++ik) {
+                            const short kk = ik * kFragSize;
+                            const short dd = id * kFragSize;
+                            Vtile.template load<T, 1, 1, LDV, 1>(
+                                &KVs[buf][Vs_offset + kk * LDV + dd]);
+                            Frag::mma(
+                                Otile.frag_at(0, id),
+                                Stile.frag_at(0, ik),
+                                Vtile.frag_at(0, 0),
+                                Otile.frag_at(0, id));
+                        }
+                    }
+                }
+
+                if (has1) {
+                    // ---- compute tile t1 ----
                     STEEL_PRAGMA_UNROLL
                     for (short i = 0; i < decltype(Stile)::kNumFrags; ++i) {
                         Stile.val_frags[i] = Snext.val_frags[i];
                     }
-                }
-                if (ktile + 1 < n_tiles) {
-                    const int slot = topk_off + BK + lane;
-                    int k_pos = -1;
-                    if (slot < kTopk * kCompressRatio) {
-                        const int block_slot = slot / kCompressRatio;
-                        if (block_slot < valid_blocks) {
-                            const uint raw_block = uint(selected[topk_row + size_t(block_slot)]);
-                            const ulong candidate = ulong(raw_block) * 4ul
-                                + ulong(slot % kCompressRatio);
-                            if (candidate < ulong(kL) && candidate <= ulong(q_abs)) {
-                                k_pos = int(candidate);
+                    const int buf = buf1;
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+                        Stile.elems()[i] *= scale;
+                    }
+                    {
+                        constexpr float neg_inf = float(-INFINITY);
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
+                            const short col_pos = sn + j * 8;
+                            STEEL_PRAGMA_UNROLL
+                            for (short e = 0; e < 2; ++e) {
+                                if (selected_pos[bank1][col_pos + e] < 0) {
+                                    Stile.frag_at(0, j)[e] = neg_inf;
+                                }
                             }
                         }
-                    } else if (slot < selected_tokens) {
-                        const int candidate = complete_blocks * 4
-                            + (slot - kTopk * kCompressRatio);
-                        if (candidate < int(kL) && candidate <= q_abs) {
-                            k_pos = candidate;
+                    }
+
+                    float new_max[1];
+                    float factor[1];
+                    new_max[0] = max_score[0];
+                    Stile.template row_reduce<QsaMaxOp>(new_max);
+                    Stile.template row_bin_op<QsaExpSubOp>(new_max);
+                    factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
+                    max_score[0] = new_max[0];
+                    float sum_score_tmp[1] = {0};
+                    Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
+                    sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
+                    Otile.template row_bin_op<QsaMulOp>(factor);
+
+                    STEEL_PRAGMA_UNROLL
+                    for (short id = 0; id < TDC; ++id) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < TK; ++ik) {
+                            const short kk = ik * kFragSize;
+                            const short dd = id * kFragSize;
+                            Vtile.template load<T, 1, 1, LDV, 1>(
+                                &KVs[buf][Vs_offset + kk * LDV + dd]);
+                            Frag::mma(
+                                Otile.frag_at(0, id),
+                                Stile.frag_at(0, ik),
+                                Vtile.frag_at(0, 0),
+                                Otile.frag_at(0, id));
                         }
                     }
-                    selected_pos[next_buf][lane] = k_pos;
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (ktile + 1 < n_tiles) {
-                    const int next_off = topk_off + BK;
+
+                // Prefetch the NEXT pair: V words for t2/t3 and scores for t2
+                // (t3's scores are re-loaded inside the next iteration).
+                if (t2 < n_tiles || t3 < n_tiles) {
+                    const int base2 = t2 * BK;
                     STEEL_PRAGMA_UNROLL
                     for (int i = 0; i < VPT; ++i) {
                         const int elem = lane + i * tgp_size;
-                        uint4 word = uint4(0);
+                        uint4 wordA = uint4(0);
+                        uint4 wordB = uint4(0);
                         if (elem < V_ELEMS) {
                             const int k = elem / (DC / 8);
                             const int d8 = elem - k * (DC / 8);
-                            if (selected_pos[next_buf][k] >= 0) {
+                            if (t2 < n_tiles && selected_pos[t2 & 3][k] >= 0) {
                                 const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
-                                    + size_t(next_off + k);
-                                word = *((const device uint4*)(v_base
+                                    + size_t(base2 + k);
+                                wordA = *((const device uint4*)(v_base
+                                    + physical_row * size_t(values_strides[2])
+                                    + dbase) + d8);
+                            }
+                            if (t3 < n_tiles && selected_pos[t3 & 3][k] >= 0) {
+                                const size_t physical_row = size_t(q_pos) * size_t(selected_tokens)
+                                    + size_t(base2 + BK + k);
+                                wordB = *((const device uint4*)(v_base
                                     + physical_row * size_t(values_strides[2])
                                     + dbase) + d8);
                             }
                         }
-                        vnext[i] = word;
+                        vnextA[i] = wordA;
+                        vnextB[i] = wordB;
                     }
-                    const device float* src = score_row + size_t(next_off);
+                }
+                if (t2 < n_tiles) {
+                    const device float* src2 = score_row + size_t(t2 * BK);
                     STEEL_PRAGMA_UNROLL
                     for (short j = 0; j < TK; ++j) {
-                        Frag::load(Snext.frag_at(0, j), src + j * kFragSize, padded_tokens, 1);
-                    }
-                }
-                if (ktile < 0) {
-                    continue;
-                }
-
-                STEEL_PRAGMA_UNROLL
-                for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
-                    Stile.elems()[i] *= scale;
-                }
-                {
-                    constexpr float neg_inf = float(-INFINITY);
-                    STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < decltype(Stile)::kTileCols; ++j) {
-                        const short col_pos = sn + j * 8;
-                        STEEL_PRAGMA_UNROLL
-                        for (short e = 0; e < 2; ++e) {
-                            if (selected_pos[buf][col_pos + e] < 0) {
-                                Stile.frag_at(0, j)[e] = neg_inf;
-                            }
-                        }
-                    }
-                }
-
-                float new_max[1];
-                float factor[1];
-                new_max[0] = max_score[0];
-                Stile.template row_reduce<QsaMaxOp>(new_max);
-                Stile.template row_bin_op<QsaExpSubOp>(new_max);
-                factor[0] = metal::fast::exp2(max_score[0] - new_max[0]);
-                max_score[0] = new_max[0];
-                float sum_score_tmp[1] = {0};
-                Stile.template row_reduce<QsaSumOp>(sum_score_tmp);
-                sum_score[0] = sum_score[0] * factor[0] + sum_score_tmp[0];
-                Otile.template row_bin_op<QsaMulOp>(factor);
-
-                STEEL_PRAGMA_UNROLL
-                for (short id = 0; id < TDC; ++id) {
-                    STEEL_PRAGMA_UNROLL
-                    for (short ik = 0; ik < TK; ++ik) {
-                        const short kk = ik * kFragSize;
-                        const short dd = id * kFragSize;
-                        Vtile.template load<T, 1, 1, LDV, 1>(
-                            &KVs[buf][Vs_offset + kk * LDV + dd]);
-                        Frag::mma(
-                            Otile.frag_at(0, id),
-                            Stile.frag_at(0, ik),
-                            Vtile.frag_at(0, 0),
-                            Otile.frag_at(0, id));
+                        Frag::load(Snext.frag_at(0, j), src2 + j * kFragSize, padded_tokens, 1);
                     }
                 }
             }
@@ -894,6 +1198,6 @@ enum Qwen4ExpDecodePV {
             if (rows_left > 0) {
                 Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
             }
-        """
+"""
     }
 }
