@@ -1398,11 +1398,13 @@ extension Qwen35GatedDeltaNet {
         }
         // A replay guard miss must use the committed lazy fold for both step and commit.
         let pending = fused == nil ? nil : candidate
+        var wideSums: MLXArray?
         if fused == nil, vec,
             let wide = Qwen4ExpGDNDeferred.wideStep(
                 self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf())
         {
             fused = wide.step
+            wideSums = wide.normedSums
         }
         if fused == nil, S > 16 { return nil }
         if fused == nil {
@@ -1522,6 +1524,11 @@ extension Qwen35GatedDeltaNet {
         {
             return narrow
         }
+        // wideStep has already checked these groups of eight values against
+        // referenceLaneSums when qualifying this width.
+        if let wideSums, S >= 32, B == 1, Qwen4ExpWideWindow.rows >= 16,
+            let y = Qwen4ExpWideWindow.applyWideQ8(outProj, projectionOutInput, plain: true, sums: wideSums)
+        { return y }
         return Qwen4ExpAffineQMM.apply(outProj, projectionOutInput, tile: qwen4Tile ? true : nil)
     }
 }
