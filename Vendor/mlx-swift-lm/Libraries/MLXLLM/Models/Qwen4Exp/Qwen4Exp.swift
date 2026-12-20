@@ -7061,7 +7061,7 @@ enum Qwen4ExpCopyPrefix {
     static let pairLeadWeaveEvery: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
-        else { return pairLeadLayers == 21 ? 3 : 2 }
+        else { return 4 }
         return value
     }()
 
