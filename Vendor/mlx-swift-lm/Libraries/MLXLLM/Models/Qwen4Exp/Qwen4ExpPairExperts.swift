@@ -949,6 +949,31 @@ extension Qwen4ExpPairExperts {
         live && wideLock.withLock { wideSelected[windows] != nil }
     }
 
+    /// Width: the stock wide front without its shared tiles, and the launch that
+    /// serves them four tokens per weight read (`sharedFourLaunch`). 32 rows only, where it
+    /// is exact and wins its race. Kill: `DARKBLOOM_QWEN4_WIDE_SHARED_FOUR=0`.
+    nonisolated(unsafe) private static var wideSplitShared = [Int: (routed: Launch, shared: Launch)]()
+
+    private static func runWideSplitShared(
+        _ l: (routed: Launch, shared: Launch), route: Launch, sums: Launch?, banks: ExpertBanks,
+        x: MLXArray, logits: MLXArray
+    ) -> [MLXArray]? {
+        var inputs = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+        let r = route([logits])
+        let own = l.shared(inputs)
+        guard r.count == 2, own.count == 2 else { return nil }
+        let routed = banks.routed.gateUp
+        inputs += [routed.weight, routed.scales, routed.biases, r[0]]
+        if let sums {
+            guard let s = sums([x]).first else { return nil }
+            inputs.append(s)
+        }
+        let f = l.routed(inputs)
+        guard f.count == 3 else { return nil }
+        return [own[0], own[1], f[2], r[0], r[1]]
+    }
+
     private static func runWideFront(
         _ front: Launch, route: Launch?, sums: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
     ) -> [MLXArray]? {
@@ -992,6 +1017,11 @@ extension Qwen4ExpPairExperts {
             guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs) else { return nil }
             f = grouped.outputs
             packets = grouped.packets
+        } else if let split = wideLock.withLock({ wideSplitShared[rows] }), let route = sel.route {
+            guard let sf = runWideSplitShared(
+                split, route: route, sums: sel.sums, banks: banks, x: x, logits: logits)
+            else { return nil }
+            f = sf
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1044,6 +1074,8 @@ extension Qwen4ExpPairExperts {
                 var bestRoute: Launch? = nil
                 var bestSums: Launch? = nil
                 var bestFrontLbl = "fused"
+                var apart: (routed: Launch, shared: Launch)? = nil
+                wideLock.withLock { wideSplitShared[rows] = nil }
                 if let wRoute = Qwen4ExpExpertFront.wideRouteLaunch(rows: rows) {
                     let coldLayers = spread(model.layers, count: min(12, model.layers.count))
                     var raceInputs = [(banks: ExpertBanks, x: MLXArray, logits: MLXArray, frontOut: [MLXArray])]()
@@ -1103,6 +1135,42 @@ extension Qwen4ExpPairExperts {
                             } == true
                             if won { bestFront = c.front; bestRoute = c.route; bestSums = c.sums; bestFrontLbl = c.label }
                         }
+                        // The winner against the same routed tiles with the shared expert in a launch of its own.
+                        if rows == 32, let route = bestRoute,
+                            let own = Qwen4ExpWideGroupFront.sharedFourLaunch(rows: rows),
+                            let routed = Qwen4ExpExpertFront.wideWindowsLaunch(
+                                rows: rows, routeFirst: true, precomputedSums: bestSums != nil, routedOnly: true)
+                        {
+                            let pair = (routed: routed, shared: own), front = bestFront, sums = bestSums
+                            let exact = attempt { () -> Bool? in
+                                for item in raceInputs.prefix(3) {
+                                    guard let got = runWideSplitShared(pair, route: route, sums: sums, banks: item.banks, x: item.x, logits: item.logits),
+                                        try Qwen4ExpExpertFront.matches(item.frontOut, got)
+                                    else { return false }
+                                }
+                                return true
+                            } == true
+                            let won = exact && attempt {
+                                try Qwen4ExpKernelChoice.preferAlternative(
+                                    "wide32 front shared apart vs \(bestFrontLbl)", outputs: perStep * 5,
+                                    timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                                ) { alt, i in
+                                    var out = [MLXArray](); out.reserveCapacity(perStep * 5)
+                                    for step in 0 ..< perStep {
+                                        let it = raceInputs[(i * perStep + step) % nCold]
+                                        guard let r = alt
+                                            ? runWideSplitShared(pair, route: route, sums: sums, banks: it.banks, x: it.x, logits: it.logits)
+                                            : runWideFront(front, route: route, sums: sums, banks: it.banks, x: it.x, logits: it.logits)
+                                        else { return [] }
+                                        out += r
+                                    }
+                                    return out
+                                }
+                            } == true
+                            if won { apart = pair }
+                            FileHandle.standardError.write(Data(
+                                "[qwen4-wide-moe-opt] W=\(rows) shared expert apart: \(!exact ? "MISMATCH, off" : won ? "bit-exact, used" : "bit-exact, slower")\n".utf8))
+                        }
                         FileHandle.standardError.write(Data("[qwen4-wide-moe-opt] W=\(rows) front=\(bestFrontLbl)\n".utf8))
                     }
                 }
@@ -1112,6 +1180,15 @@ extension Qwen4ExpPairExperts {
                     if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
                         wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
+                        apart = nil
+                    }
+                }
+                if let pair = apart {
+                    for l in model.layers { l.wideExperts.reset(windows: n) }
+                    wideLock.withLock { wideSplitShared[rows] = pair }
+                    if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
+                        wideLock.withLock { wideSplitShared[rows] = nil }
                     }
                 }
                 if let sel = wideLock.withLock({ wideSelected[n] }) {

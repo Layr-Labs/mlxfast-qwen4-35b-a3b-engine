@@ -115,7 +115,7 @@ enum Qwen4ExpWideGroupFront {
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
             route: route,
             shared: shared,
-            sharedFour: sharedFourLaunch(rows: rows, header: header),
+            sharedFour: sharedFourLaunch(rows: rows),
             prep: prepKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
@@ -378,8 +378,9 @@ enum Qwen4ExpWideGroupFront {
         }
         """
 
-    private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
-        guard sharedFourEnabled, rows % 4 == 0 else { return nil }
+    static func sharedFourLaunch(rows: Int) -> Launch? {
+        guard sharedFourEnabled, rows % 4 == 0, let base = Qwen4ExpExpertFront.wideGroupedHeader()
+        else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         let kernel = MLXFast.metalKernel(
             name: "qwen4_wide_group_front_shared4",
@@ -401,7 +402,7 @@ enum Qwen4ExpWideGroupFront {
                   }
                 }
                 """,
-            header: header + sharedFourHeader, ensureRowContiguous: true)
+            header: base + "\n" + Qwen4ExpLaneSums.header + sharedFourHeader, ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("PPT2", logitPacks)],
             grid: (32, rows / 4, 129), threadGroup: (32, 1, 1),

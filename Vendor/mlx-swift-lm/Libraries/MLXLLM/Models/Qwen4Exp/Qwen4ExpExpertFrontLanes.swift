@@ -563,7 +563,8 @@ extension Qwen4ExpExpertFront {
     }
 
     static func wideWindowsLaunch(
-        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, sharedFold: Bool = false
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, sharedFold: Bool = false,
+        routedOnly: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = routeFirst
@@ -587,10 +588,18 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
-        let folded = sharedFold ? (tall ? foldShared(text4, rows: rows) : nil) : text4
+        var folded = sharedFold ? (tall ? foldShared(text4, rows: rows) : nil) : text4
+        if routedOnly {
+            // Routed tiles only; the shared expert has its own launch.
+            let position = "const uint n_tile = threadgroup_position_in_grid.z;"
+            guard tall, routeFirst, !sharedFold, text4.components(separatedBy: position).count == 2
+            else { return nil }
+            folded = text4.replacingOccurrences(
+                of: position, with: "const uint n_tile = threadgroup_position_in_grid.z + uint(N_TILES) + 1u;")
+        }
         guard let folded else { return nil }
         let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
-            + (sharedFold ? "_sh\(rows)" : "")
+            + (sharedFold ? "_sh\(rows)" : "") + (routedOnly ? "_routed" : "")
         let inputNames = lanesInputs
             + [routeFirst ? "ids" : "logits"]
             + (precomputedSums ? ["sums"] : [])
@@ -605,9 +614,9 @@ extension Qwen4ExpExpertFront {
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, rows, (sharedFold ? sharedSlices(rows) : tiles + 1) + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, (routedOnly ? 0 : sharedFold ? sharedSlices(rows) : tiles + 1) + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
-                ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
+                ? [[1, routedOnly ? 1 : rows, 512], [1, routedOnly ? 1 : rows, 1], [8 * rows, 512]]
                 : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
             outputDTypes: routeFirst
                 ? [.bfloat16, .bfloat16, .bfloat16]
