@@ -1084,14 +1084,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let rearm = Qwen4ExpInlineMTPAssistant.wideRearmWindows
             guard rearm > 0 else { return false }
             if copySpansBroken == 2 {
-                // One more wide round after the second break, only for a request
-                // whose first post-break wide round held and before it runs one
-                // in this span.
+                // One burst after the second break. If the earlier recovery
+                // burst never completed, require a full run of narrow copies.
                 let second = Qwen4ExpInlineMTPAssistant.wideRearmSecondWindows
-                guard second > 0, firstSpanBursts >= 1,
-                    postBreakBurstsCompleted == firstSpanBursts
-                else { return false }
-                return postBreakCleanWindows + ahead >= second
+                guard second > 0, postBreakBurstsCompleted == firstSpanBursts else { return false }
+                let needed: Int
+                if firstSpanBursts >= 1 {
+                    needed = second
+                } else {
+                    guard Qwen4ExpInlineMTPAssistant.wideRearmSecondStreak else { return false }
+                    needed = max(second, CBv2CopiedWide.defaultWindows)
+                }
+                return postBreakCleanWindows + ahead >= needed
                     && copiedTokensHeld + 3 * ahead >= 24
             }
             guard copySpansBroken == 1 else { return false }
@@ -2585,9 +2589,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return value
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND` (default 2; `0/off/false/no`
-    /// disables): after a second broken copy span, re-admit one 32-row copied
-    /// verification once this many consecutive full four-row copy windows hold,
-    /// only when a post-break wide round already held after the first break.
+    /// disables): after a second broken copy span, re-admit one burst once this
+    /// many clean narrow windows hold and a burst completed after the first
+    /// break. Without that burst, require at least eight clean narrow windows.
     /// Proposals/width only; target verifies every committed token. Read once.
     static let wideRearmSecondWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND"]?
@@ -2597,6 +2601,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 2 }
         return value
     }()
+    /// `0/off/false/no` requires a completed earlier burst as before.
+    static let wideRearmSecondStreak = enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND_STREAK")
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
