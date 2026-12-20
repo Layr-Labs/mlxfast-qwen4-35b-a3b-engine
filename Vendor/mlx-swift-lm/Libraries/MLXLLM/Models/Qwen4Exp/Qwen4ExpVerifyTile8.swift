@@ -266,30 +266,14 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                 }
             }
             if Self.pairSumsEnabled {
-                // `DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS=3`: three output rows a SIMD
-                // group, taken where they give the bits of the qualified launch; the
-                // two-row launches keep any shape where they do not.
-                let threeRows = Qwen4ExpMagicDecodeExt.pairSumsRows == 3
                 if let joined = four.pairedInput {
-                    four.inputSums =
-                        (threeRows
-                            ? Self.qualifySums(
-                                inputs, joined: joined, split: four.pairedInputSplit,
-                                k: 2048, n: 12_352, rows: 3) : nil)
-                        ?? Self.qualifySums(
-                            inputs, joined: joined, split: four.pairedInputSplit,
-                            k: 2048, n: 12_352)
+                    four.inputSums = Self.chooseSums(
+                        inputs, joined: joined, split: four.pairedInputSplit, k: 2048, n: 12_352)
                 }
                 if let joined = four.pairedOutput {
                     let outputs = probes.matching(k: 4096, n: 2048)
-                    four.outputSums =
-                        (threeRows
-                            ? Self.qualifySums(
-                                outputs, joined: joined, split: four.pairedOutputSplit,
-                                k: 4096, n: 2048, rows: 3) : nil)
-                        ?? Self.qualifySums(
-                            outputs, joined: joined, split: four.pairedOutputSplit,
-                            k: 4096, n: 2048)
+                    four.outputSums = Self.chooseSums(
+                        outputs, joined: joined, split: four.pairedOutputSplit, k: 4096, n: 2048)
                 }
                 let msg = "[qwen4-pair-q8-sums] eight-row q8 launches read lane sums from one launch: input=\(four.inputSums != nil) output=\(four.outputSums != nil) split=\(four.inputSums?.mainSplit != nil),\(four.outputSums?.mainSplit != nil)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
@@ -1163,15 +1147,12 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             name: "qwen4_verify_q8_packed_load_split_summed", inputs: ["x", "x2", "sums"])
     }()
 
-    /// `summedKernel` with three output rows in every SIMD group (two SIMD
-    /// groups, six rows a threadgroup): each token's loads and its lane sum
-    /// from `sums` serve three rows, not two. Every product, term and closing
-    /// sum is `source`'s, in its order; a SIMD group whose last rows would pass
-    /// the end of the bank starts back inside it and stores only the rows it
-    /// owns, and the twenty-four closing sums run in two rounds, as in
-    /// `Qwen4ExpVerifyFold8`. Compared with `joined` at load (`qualifySums`).
-    private static func threeRowSummed(
-        name: String, inputs: [String], token: String
+    /// Share each set of eight activations across three or four rows.
+    /// Three rows can have a partial strip at the end. Four rows always
+    /// fill the 32 lanes, with one output in each. Every shape must match
+    /// the qualified joined kernel and the split kernel where available.
+    private static func tileSummed(
+        name: String, inputs: [String], token: String, rows: Int
     ) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
             name: name, inputNames: inputs + ["sums", "w", "scales", "biases"],
@@ -1179,29 +1160,31 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             source: """
                 static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
                               "packed loads need only scalar alignment");
-                static_assert(K_SIZE % 256 == 0 && N_SIZE >= 3 && TC == 8, "whole strips, eight tokens");
+                constexpr int R = \(rows);
+                static_assert(K_SIZE % 256 == 0 && TC == 8 && N_SIZE >= R, "whole strips, eight tokens");
+                static_assert(R == 3 || (R == 4 && N_SIZE % 8 == 0), "three rows or full tiles");
                 const uint lane = thread_index_in_simdgroup;
                 const uint start =
-                    (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * 3;
+                    (threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup) * R;
                 if (start >= uint(N_SIZE)) return;
-                const uint base = min(start, uint(N_SIZE - 3));
-                float result[TC][3] = {};
+                const uint base = min(start, uint(N_SIZE - R));
+                float result[TC][R] = {};
                 for (uint k = 0; k < K_SIZE; k += 256) {
                   const uint col = k + lane * 8;
-                  uint2 pw[3];
-                  T sc_raw[3], bs_raw[3];
+                  uint2 pw[R];
+                  T sc_raw[R], bs_raw[R];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 3; ++r) {
+                  for (int r = 0; r < R; ++r) {
                     const uint wi = (base + r) * (K_SIZE / 4) + col / 4;
                     const uint gi = (base + r) * (K_SIZE / 64) + col / 64;
                     pw[r] = uint2(*(const device packed_uint2*)(w + wi));
                     sc_raw[r] = scales[gi];
                     bs_raw[r] = biases[gi];
                   }
-                  half4 lo[3], hi[3];
-                  float s[3], b[3];
+                  half4 lo[R], hi[R];
+                  float s[R], b[R];
                   _Pragma("clang loop unroll(full)")
-                  for (int r = 0; r < 3; ++r) {
+                  for (int r = 0; r < R; ++r) {
                     const half4 ev = as_type<half4>((pw[r] & 0x00ff00ffu) | 0x64006400u) - half(1024);
                     const half4 od = as_type<half4>(((pw[r] >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
                     lo[r] = half4(ev.x, od.x, ev.y, od.y);
@@ -1217,7 +1200,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
                     const float sum = sums[t * (K_SIZE / 8) + col / 8];
                     _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 3; ++r) {
+                    for (int r = 0; r < R; ++r) {
                       float dot8 = 0.0f;
                       for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
                       for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
@@ -1226,37 +1209,109 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     }
                   }
                 }
-                // Twenty-four closing sums in two rounds (`Qwen4ExpLaneSums`): lane i
-                // of the first round keeps value i, lane i of the second value 16 + i.
-                {
-                  float flat[16];
+                if constexpr (R == 4) {
+                  float flat[32];
                   _Pragma("clang loop unroll(full)")
-                  for (int i = 0; i < 16; ++i) flat[i] = result[i / 3][i % 3];
-                  const float value = qwen4_lane_sum<16>(flat, lane);
-                  if (lane < 16u) {
-                    const uint t = lane / 3u, r = lane % 3u;
-                    if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                  for (int i = 0; i < 32; ++i) flat[i] = result[i / 4][i % 4];
+                  const float value = qwen4_lane_sum<32>(flat, lane);
+                  y[(lane / 4u) * uint(N_SIZE) + base + lane % 4u] = T(value);
+                } else {
+                  // Twenty-four closing sums in two rounds (`Qwen4ExpLaneSums`): lane i
+                  // of the first round keeps value i, lane i of the second value 16 + i.
+                  {
+                    float flat[16];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 16; ++i) flat[i] = result[i / 3][i % 3];
+                    const float value = qwen4_lane_sum<16>(flat, lane);
+                    if (lane < 16u) {
+                      const uint t = lane / 3u, r = lane % 3u;
+                      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                    }
                   }
-                }
-                {
-                  float rest[8];
-                  _Pragma("clang loop unroll(full)")
-                  for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / 3][(16 + i) % 3];
-                  const float value = qwen4_lane_sum<8>(rest, lane);
-                  if (lane < 8u) {
-                    const uint t = (16u + lane) / 3u, r = (16u + lane) % 3u;
-                    if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                  {
+                    float rest[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 8; ++i) rest[i] = result[(16 + i) / 3][(16 + i) % 3];
+                    const float value = qwen4_lane_sum<8>(rest, lane);
+                    if (lane < 8u) {
+                      const uint t = (16u + lane) / 3u, r = (16u + lane) % 3u;
+                      if (base + r >= start) y[t * uint(N_SIZE) + base + r] = T(value);
+                    }
                   }
                 }
                 """,
             header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     }
 
-    private static let summedKernel3 = threeRowSummed(
-        name: "qwen4_verify_q8_packed_load_summed_r3", inputs: ["x"], token: "x + t * K_SIZE")
-    private static let summedSplitKernel3 = threeRowSummed(
+    private static let summedKernel3 = tileSummed(
+        name: "qwen4_verify_q8_packed_load_summed_r3", inputs: ["x"], token: "x + t * K_SIZE", rows: 3)
+    private static let summedSplitKernel3 = tileSummed(
         name: "qwen4_verify_q8_packed_load_split_summed_r3", inputs: ["x", "x2"],
-        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE")
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE", rows: 3)
+
+    private static let summedKernel4 = tileSummed(
+        name: "qwen4_verify_q8_packed_load_summed_r4", inputs: ["x"], token: "x + t * K_SIZE", rows: 4)
+    private static let summedSplitKernel4 = tileSummed(
+        name: "qwen4_verify_q8_packed_load_split_summed_r4", inputs: ["x", "x2"],
+        token: "(t < TC / 2 ? x : x2) + (t % (TC / 2)) * K_SIZE", rows: 4)
+
+    /// Two rows are a useful alternative on some machines. Compare
+    /// input and output independently, using their normal data layouts.
+    /// An explicit row setting retains the original fixed choice.
+    private static func chooseSums(
+        _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch,
+        split: MLXFast.MLXFastKernel.Launch?, k: Int, n: Int
+    ) -> PairSums? {
+        func plan(_ r: Int) -> PairSums? {
+            qualifySums(banks, joined: joined, split: split, k: k, n: n, rows: r)
+        }
+        let preferred = Qwen4ExpMagicDecodeExt.pairSumsRows
+        guard var best = plan(preferred) else { return preferred == 3 ? plan(2) : nil }
+        guard Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS"] == nil,
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_SUMS_RACE"),
+            banks.count >= 6
+        else { return best }
+        do {
+            return try withError { fault -> PairSums in
+                let a = MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(k + 704))).asType(.bfloat16)
+                let b = MLXRandom.normal([1, 4, k], key: MLXRandom.key(UInt64(k + 926))).asType(.bfloat16)
+                let x = concatenated([a, b], axis: 1)
+                guard let sums = best.sums([x]).first else { return best }
+                try checkedEval([a, b, x, sums])
+                var weights = [(MLXArray, MLXArray, MLXArray)]()
+                for i in 0 ..< 6 {
+                    let q = banks[i * banks.count / 6]
+                    guard let packed = packed(q, k: k, n: n) else { return best }
+                    weights.append(packed)
+                }
+                for rows in [2, 3, 4] where rows != preferred {
+                    guard let candidate = plan(rows) else { continue }
+                    let current = best
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "pair sums K=\(k) N=\(n) rows=\(rows)", outputs: 2,
+                        timeGraphConstruction: false, trials: 24, cutoff: 0.98
+                    ) { useCandidate, sample in
+                        let p = useCandidate ? candidate : current
+                        var outputs = [MLXArray]()
+                        for i in 0 ..< 2 {
+                            let (w, sc, bs) = weights[2 * sample + i]
+                            if k == 2048, let y = p.split(a, b, w, sc, bs) {
+                                outputs += y
+                            } else if k == 4096, fusedOutputSumsEnabled {
+                                outputs += p(x, precomputedSums: sums, w, sc, bs)
+                            } else {
+                                outputs += p(x, w, sc, bs)
+                            }
+                        }
+                        return outputs
+                    }
+                    try fault.check()
+                    if faster { best = candidate }
+                }
+                return best
+            }
+        } catch { return best }
+    }
 
     /// The summed launches for one shape where they give the bits of `joined`
     /// (and of a split launch where there is one) on every probe bank.
@@ -1264,9 +1319,11 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
         _ banks: [QuantizedLinear], joined: MLXFast.MLXFastKernel.Launch,
         split: MLXFast.MLXFastKernel.Launch?, k: Int, n: Int, rows: Int = 2
     ) -> PairSums? {
-        let mainKernel = rows == 3 ? summedKernel3 : summedKernel
+        guard rows != 4 || n % 8 == 0 else { return nil }
+        let mainKernel = rows == 4 ? summedKernel4 : (rows == 3 ? summedKernel3 : summedKernel)
         guard !banks.isEmpty, let mainKernel else { return nil }
-        let mainSplitKernel = split == nil ? nil : (rows == 3 ? summedSplitKernel3 : summedSplitKernel)
+        let splitKernel = rows == 4 ? summedSplitKernel4 : (rows == 3 ? summedSplitKernel3 : summedSplitKernel)
+        let mainSplitKernel = split == nil ? nil : splitKernel
         guard split == nil || mainSplitKernel != nil else { return nil }
         let qualified = try? withError { fault -> PairSums? in
             func sums(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
@@ -1278,7 +1335,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             func main(_ kernel: MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch {
                 kernel.prepare(
                     template: [("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", 8)],
-                    grid: (32, 2, rows == 3 ? (n + 5) / 6 : n / 4), threadGroup: (32, 2, 1),
+                    grid: (32, 2, (n + 2 * rows - 1) / (2 * rows)), threadGroup: (32, 2, 1),
                     outputShapes: [[1, 8, n]], outputDTypes: [.bfloat16])
             }
             let plan = PairSums(
@@ -1317,7 +1374,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             return plan
         }
         if rows == 3 {
-            let verdict = qualified == nil ? "DIFFERENT or failed: kept two rows" : "bit-exact, used"
+            let verdict = qualified == nil ? "DIFFERENT or failed: kept two rows" : "bit-exact, qualified"
             FileHandle.standardError.write(
                 Data("[qwen4-pair-q8-sums-rows3] K=\(k) N=\(n): \(verdict)\n".utf8))
         }
