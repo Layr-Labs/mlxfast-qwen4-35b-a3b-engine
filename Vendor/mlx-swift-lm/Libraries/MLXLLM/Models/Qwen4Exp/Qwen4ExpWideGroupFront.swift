@@ -27,18 +27,80 @@ enum Qwen4ExpWideGroupFront {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_FRONT")
+    static let groupedShared = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_SHARED")
+    static let frontSBEnabled: Bool = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FRONT_SB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(r ?? "")
+    }()
 
     struct Launches {
         let router: Launch
         let route: Launch
         let shared: Launch
+        let sharedGrouped: Bool
+        let packedSB: Bool
         let prep: Launch
         let proj: Launch
         let rows: Int
     }
 
+    private final class FrontSBBank: @unchecked Sendable {
+        let weight: MLXArray
+        let sb: MLXArray
+        init(weight: MLXArray, sb: MLXArray) { self.weight = weight; self.sb = sb }
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Launches]()
+    nonisolated(unsafe) private static var frontSBBanks = [ObjectIdentifier: FrontSBBank]()
+
+    private static let packFrontSBKernel = MLXFast.metalKernel(
+        name: "qwen4_pack_front_sb", inputNames: ["s", "b"], outputNames: ["sb"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const ushort4 sv = ushort4(*(const device packed_ushort4*)((const device ushort*)s + i * 4u));
+            const ushort4 bv = ushort4(*(const device packed_ushort4*)((const device ushort*)b + i * 4u));
+            const uint4 out = uint4(sv) | (uint4(bv) << 16u);
+            *(device packed_uint4*)(sb + i * 4u) = packed_uint4(out);
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static func frontSB(forWeight w: MLXArray) -> MLXArray? {
+        let hit = lock.withLock { frontSBBanks[ObjectIdentifier(w)] }
+        guard let hit, hit.weight === w else { return nil }
+        return hit.sb
+    }
+
+    private static func packFrontSB(_ blocks: [Qwen35SparseMoeBlock]) -> Bool {
+        guard frontSBEnabled, Device.defaultDevice().deviceType == .gpu else { return false }
+        let dummy = MLXArray.zeros([1, 8], dtype: .uint32)
+        var pending = [(w: MLXArray, sb: MLXArray)]()
+        func flush() {
+            guard !pending.isEmpty else { return }
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            eval(pending.map(\.sb))
+            lock.withLock {
+                for p in pending { frontSBBanks[ObjectIdentifier(p.w)] = FrontSBBank(weight: p.w, sb: p.sb) }
+            }
+            pending.removeAll(keepingCapacity: true)
+        }
+        for blk in blocks {
+            guard let b = blk.switchMLP.qwen4DecodeBanks(dummy)?.gateUp,
+                b.bits == 4, b.groupSize == 64, b.weight.dtype == .uint32,
+                b.scales.dtype == .bfloat16, b.biases.dtype == .bfloat16,
+                b.scales.shape == [256, 1024, 32], b.biases.shape == [256, 1024, 32]
+            else { return false }
+            if frontSB(forWeight: b.weight) != nil { continue }
+            guard let sb = packFrontSBKernel(
+                [b.scales, b.biases], grid: (256 * 1024 * 32 / 4, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[256, 1024, 32]], outputDTypes: [.uint32]).first
+            else { return false }
+            pending.append((b.weight, sb))
+            if pending.count >= 8 { flush() }
+        }
+        flush()
+        return true
+    }
 
     /// The grouped launches serving `rows` rows, if selected at load.
     static func served(rows: Int) -> Launches? { lock.withLock { selected[rows] } }
@@ -79,32 +141,53 @@ enum Qwen4ExpWideGroupFront {
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    static func launches(rows: Int, shared: Launch) -> Launches? {
+    static func launches(rows: Int, shared: Launch, useGroupedShared: Bool = false, usePackedSB: Bool = false) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
-        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n#define GF_SB \(usePackedSB ? 1 : 0)\n" + packetHeader
         let tall = rows > 32
+        let baseProjSource = usePackedSB
+            ? projSource.replacingOccurrences(of: "s_r, b_r,", with: "sb_r,")
+            : projSource
         let projText: String
         if tall {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
-                projSource, count: "tiles", z: "z") else { return nil }
+                baseProjSource, count: "tiles", z: "z") else { return nil }
             projText = text
         } else {
-            projText = projSource
+            projText = baseProjSource
         }
         let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_packets" + (tall ? "_tall" : ""),
-            inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
+            name: "qwen4_wide_group_front_packets" + (usePackedSB ? "_sb" : "") + (tall ? "_tall" : ""),
+            inputNames: ["xs", "sums", "w_r"] + (usePackedSB ? ["sb_r"] : ["s_r", "b_r"]) + ["jobs", "slots", "job_count"],
             outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
+        let sharedG = useGroupedShared && rows >= 24 && rows % 4 == 0 && rows <= 128
+        let sharedLaunch: Launch
+        if sharedG {
+            let sk = MLXFast.metalKernel(
+                name: "qwen4_wide_group_front_shared_g",
+                inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+                outputNames: ["y", "yl"], source: sharedGroupSource, header: header,
+                ensureRowContiguous: true)
+            sharedLaunch = sk.prepare(
+                template: [("T", DType.bfloat16), ("W", rows)],
+                grid: (32, 8, 129), threadGroup: (32, 8, 1),
+                outputShapes: [[1, rows, 512], [1, rows, 1]],
+                outputDTypes: [.bfloat16, .bfloat16])
+        } else {
+            sharedLaunch = shared
+        }
         return Launches(
             router: routerKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (32, rows, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
             route: route,
-            shared: shared,
+            shared: sharedLaunch,
+            sharedGrouped: sharedG,
+            packedSB: usePackedSB,
             prep: prepKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
@@ -135,13 +218,19 @@ enum Qwen4ExpWideGroupFront {
         let rs = l.router([logits])
         guard rs.count == 2 else { return nil }
         let ids = rs[0], scores = rs[1]
-        let shared = l.shared(a)
-        guard shared.count == 5 else { return nil }
+        let shared = l.sharedGrouped ? l.shared(Array(a[0 ..< 10])) : l.shared(a)
+        guard shared.count >= 2 else { return nil }
         let packets = l.route([ids])
         guard packets.count == 3 else { return nil }
         let scaled = l.prep([x])
         guard scaled.count == 2 else { return nil }
-        let p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
+        let p: [MLXArray]
+        if l.packedSB {
+            guard let sb = frontSB(forWeight: w_r) else { return nil }
+            p = l.proj([scaled[0], scaled[1], w_r, sb, packets[0], packets[1], packets[2]])
+        } else {
+            p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
+        }
         guard p.count == 1 else { return nil }
         return ([shared[0], shared[1], p[0], ids, scores], packets)
     }
@@ -164,15 +253,19 @@ enum Qwen4ExpWideGroupFront {
         guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
-        guard let l = launches(rows: rows, shared: shared) else {
-            report(rows, "off: launches unavailable"); return
+        let sbOK = frontSBEnabled && packFrontSB(blocks)
+        var chosen: Launches? = nil
+        var tag = ""
+        for (gs, sb) in [(groupedShared, sbOK), (false, sbOK), (false, false)] {
+            if chosen != nil { break }
+            if (gs && !groupedShared) || (sb && !sbOK) { continue }
+            guard let cand = launches(rows: rows, shared: shared, useGroupedShared: gs, usePackedSB: sb) else { continue }
+            let ok = (try? withError { _ in try matches(cand, stock, banks, rows: rows) }) ?? false
+            if ok { chosen = cand; tag = "(sharedG=\(gs),sb=\(sb))" }
+            else { report(rows, "MISMATCH (sharedG=\(gs),sb=\(sb))") }
         }
-        do {
-            guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
-                report(rows, "MISMATCH"); return
-            }
-        } catch {
-            report(rows, "error: \(String(describing: error).prefix(300))"); return
+        guard let l = chosen else {
+            report(rows, "MISMATCH"); return
         }
         let cases = (0 ..< 3).map { i in
             frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
@@ -187,7 +280,7 @@ enum Qwen4ExpWideGroupFront {
             }
         }) ?? false
         if wins { lock.withLock { selected[rows] = l } }
-        report(rows, "bit-exact \(wins ? "selected" : "slower")")
+        report(rows, "\(tag) bit-exact \(wins ? "selected" : "slower")")
     }
 
     private static func report(_ rows: Int, _ text: String) {
@@ -309,7 +402,12 @@ enum Qwen4ExpWideGroupFront {
         template <typename T, int C>
         __attribute__((always_inline)) inline void gf_packet(
             const device T* xs, const device float* sums, const device uint32_t* w_r,
-            const device T* s_r, const device T* b_r, const thread uint* sl, uint cnt,
+        #if GF_SB
+            const device uint32_t* sb_r,
+        #else
+            const device T* s_r, const device T* b_r,
+        #endif
+            const thread uint* sl, uint cnt,
             uint base, uint out_row, uint lane, device T* yr) {
           constexpr uint N = 512u, K = 2048u;
           float acc[4 * C] = {};
@@ -349,7 +447,12 @@ enum Qwen4ExpWideGroupFront {
             for (uint a = 0; a < 4u; ++a) {
               const uint row = base + (a & 1u) + (a >> 1) * N;
               const uint g = row * 32u + (lane >> 2) + (k >> 6);
+        #if GF_SB
+              const ushort2 pr = as_type<ushort2>(sb_r[g]);
+              const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
+        #else
               const float sc = float(s_r[g]), bi = float(b_r[g]);
+        #endif
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j)
                 acc[4u * j + a] += sc * q[4u * j + a] + sum[j] * bi;
@@ -367,6 +470,72 @@ enum Qwen4ExpWideGroupFront {
           }
         }
 
+        """
+
+    static let sharedGroupSource = """
+        const uint n_tile = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        if (n_tile < 128u) {
+          const int out_row = int(n_tile) * 4;
+          const device uint8_t* g8 = (const device uint8_t*)w_g + out_row * 2048 + int(lane) * 8;
+          const device uint8_t* u8 = (const device uint8_t*)w_u + out_row * 2048 + int(lane) * 8;
+          const int gi = out_row * 16 + int(lane) / 16;
+          for (uint base_t = 0u; base_t < uint(W); base_t += 32u) {
+            const uint t0 = base_t + sg * 4u;
+            if (t0 >= uint(W)) continue;
+            float gate[4][4] = {};
+            float up[4][4] = {};
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < 2048; k += 256) {
+              uint2 gw[4], uw[4];
+              T gs_r[4], gb_r[4], us_r[4], ub_r[4];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                const int o = r * 2048 + k, q = gi + r * 16 + k / 128;
+                gw[r] = uint2(*(const device packed_uint2*)(g8 + o));
+                uw[r] = uint2(*(const device packed_uint2*)(u8 + o));
+                gs_r[r] = s_g[q]; gb_r[r] = b_g[q];
+                us_r[r] = s_u[q]; ub_r[r] = b_u[q];
+              }
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < 4u; ++j) {
+                float xv[8];
+                const float sum = pair_load_vector8<T>(x + (t0 + j) * 2048u + lane * 8u + uint(k), xv);
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 4; ++r) {
+                  gate[j][r] += pair_qdot8(gw[r], xv, float(gs_r[r]), float(gb_r[r]), sum);
+                  up[j][r] += pair_qdot8(uw[r], xv, float(us_r[r]), float(ub_r[r]), sum);
+                }
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              float v8[8] = {
+                  gate[j][0], gate[j][1], gate[j][2], gate[j][3],
+                  up[j][0], up[j][1], up[j][2], up[j][3]};
+              const float s8 = qwen4_lane_sum<8>(v8, lane);
+              const T g = T(s8);
+              const T u = T(simd_shuffle_down(s8, ushort(4)));
+              if (lane < 4u) {
+                const T sv = Qwen4SharedSigmoid()(g);
+                y[(t0 + j) * 512u + uint(out_row) + lane] = (g * sv) * u;
+              }
+            }
+          }
+        } else {
+          for (uint base_t = 0u; base_t < uint(W); base_t += 32u) {
+            const uint t0 = base_t + sg * 4u;
+            if (t0 >= uint(W)) continue;
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4u; ++j) {
+              float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              qwen4_qmv_rows<T, 8, 64, 1, 2048, 1>(x + (t0 + j) * 2048u, w_l, s_l, b_l, 0, lane, logit);
+              const float r = simd_sum(logit[0]);
+              if (lane == 0u) yl[t0 + j] = T(r);
+            }
+          }
+        }
         """
 
     static let projSource = """
