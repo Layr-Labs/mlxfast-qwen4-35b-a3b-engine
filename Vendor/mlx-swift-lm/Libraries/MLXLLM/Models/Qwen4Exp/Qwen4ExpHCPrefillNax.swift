@@ -143,6 +143,293 @@ enum Qwen4ExpHCPrefillNax {
     /// Kill: `DARKBLOOM_QWEN4_HC_UP_WARM_RACE=0` restores one cold probe per bank.
     private static let warmProbeRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_WARM_RACE")
 
+    /// Pre-decode immutable 8-bit prefill HC weights (`down`, `inject`, `up`)
+    /// into resident BF16 at model load (0-ULP bit-checked + load-raced).
+    /// Off (`0`/`false`/`off`/`no`) allocates nothing and restores today's path.
+    static let residentEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static func residentMemoryFits(bytes: Int) -> Bool {
+        let phys: Int = Int(ProcessInfo.processInfo.physicalMemory)
+        let limit: Int = min(Memory.memoryLimit, phys)
+        let headroom: Int = 16 << 30
+        let needed: Int = Memory.activeMemory + bytes + headroom
+        return needed < limit
+    }
+
+    private struct ResidentUpEntry {
+        let bank: QuantizedLinear
+        let bf16: MLXArray
+    }
+    nonisolated(unsafe) private static var residentUpTable: [ObjectIdentifier: ResidentUpEntry] = [:]
+
+    private static func residentUpWeight(for up: QuantizedLinear) -> MLXArray? {
+        launchLock.withLock {
+            guard let entry = residentUpTable[ObjectIdentifier(up)], entry.bank === up else {
+                return nil
+            }
+            return entry.bf16
+        }
+    }
+
+    struct ResidentRaceAbort: Error {}
+
+    /// BF16 normal noise times `scale`, in typed steps for older Swift compilers.
+    static func residentProbe(_ shape: [Int], seed: UInt64, scale: Float) -> MLXArray {
+        let key: MLXArray = MLXRandom.key(seed)
+        let noise: MLXArray = MLXRandom.normal(shape, key: key)
+        let scaled: MLXArray = noise * scale
+        return scaled.asType(.bfloat16)
+    }
+
+    /// Warm both sides first, run `pairs` alternating A/B trials, take the
+    /// minimum time for each side, and require at least 1% faster (`cutoff`).
+    static func minRace(
+        pairs: Int = 8, warmup: Int = 2, cutoff: Double = 0.99,
+        run: (Bool) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double, minOldNs: UInt64, minNewNs: UInt64) {
+        for _ in 0 ..< warmup {
+            let a: [MLXArray] = try run(false)
+            guard !a.isEmpty else { throw ResidentRaceAbort() }
+            try checkedEval(a)
+            let b: [MLXArray] = try run(true)
+            guard !b.isEmpty else { throw ResidentRaceAbort() }
+            try checkedEval(b)
+        }
+        var minOld: UInt64 = UInt64.max
+        var minNew: UInt64 = UInt64.max
+        for p in 0 ..< pairs {
+            let order: [Bool] = (p & 1) == 0 ? [false, true] : [true, false]
+            for alt in order {
+                let t0: UInt64 = DispatchTime.now().uptimeNanoseconds
+                let outs: [MLXArray] = try run(alt)
+                guard !outs.isEmpty else { throw ResidentRaceAbort() }
+                try checkedEval(outs)
+                let dt: UInt64 = DispatchTime.now().uptimeNanoseconds &- t0
+                if alt {
+                    if dt < minNew { minNew = dt }
+                } else {
+                    if dt < minOld { minOld = dt }
+                }
+            }
+        }
+        guard minOld > 0, minNew < UInt64.max else { return (false, 1.0, minOld, minNew) }
+        let ratio: Double = Double(minNew) / Double(minOld)
+        return (ratio <= cutoff, ratio, minOld, minNew)
+    }
+
+    /// Expand an immutable 8-bit `groupSize=64` bank `[N, K/4]` uint32 into
+    /// resident BF16 `[N, K]` using the exact `T(float(s)*float(byte)+float(b))`
+    /// affine expression of `HcdLoad8` / `HcnStage8BCF`.
+    static func expandBytesG64(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, rows n: Int, cols k: Int
+    ) -> MLXArray? {
+        let totalWords: Int = n * (k / 4)
+        guard totalWords > 0, totalWords % 256 == 0 else { return nil }
+        let out = expandBytesG64Kernel(
+            [weight, scales, biases],
+            template: [("T", DType.bfloat16)],
+            grid: (totalWords, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[n, k]],
+            outputDTypes: [.bfloat16])
+        return out.first
+    }
+
+    private static func expandUpInterleaved(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray
+    ) -> MLXArray? {
+        let totalWords: Int = 8192 * 64
+        let out = expandUpInterleavedKernel(
+            [weight, scales, biases],
+            template: [("T", DType.bfloat16)],
+            grid: (totalWords, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[8192, 256]],
+            outputDTypes: [.bfloat16])
+        return out.first
+    }
+
+    private static func runDirectUp(
+        _ act: MLXArray, wBF16: MLXArray, normed: MLXArray, injectRaw: MLXArray,
+        tokens: Int, hidden: Int
+    ) -> [MLXArray] {
+        let gridX: Int = (hidden / 16) * 128
+        let gridY: Int = (tokens + 63) / 64
+        let tpl: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("R", 256), ("H", hidden), ("INJECT", true),
+        ]
+        return directUpKernel(
+            [
+                act.reshaped([tokens, 256]),
+                wBF16,
+                normed.reshaped([tokens, 4 * hidden]),
+                injectRaw.reshaped([tokens, 4]),
+            ],
+            template: tpl,
+            grid: (gridX, gridY, 1),
+            threadGroup: (128, 1, 1),
+            outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+            outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    /// Load-time pre-decode, 0-ULP bit check on every accepted row count
+    /// (`320` and `512`), and cold multi-bank timing race (`>= 1%` faster).
+    static func prepareResident(_ layers: [Qwen4ExpDecoderLayer]) {
+        launchLock.withLock { residentUpTable = [:] }
+        guard residentEnabled, isEnabled(), available, Qwen4ExpHCFused.isPrefillEnabled(),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+
+        var banks: [QuantizedLinear] = []
+        banks.reserveCapacity(layers.count * 2)
+        for layer in layers {
+            for mixer in [layer.attnHyperConnection, layer.mlpHyperConnection] {
+                guard mixer.useCombine, mixer.hcCount == 4, mixer.hcLowrank == 256,
+                    mixer.hiddenSize == 2048,
+                    let up = bank(
+                        mixer.inputMixWeightUp, tokens: 512, rows: 256, hidden: 2048, hcCount: 4),
+                    up.bits == 8, up.groupSize == 64, up.biases?.shape == up.scales.shape
+                else { continue }
+                banks.append(up)
+            }
+        }
+        guard !banks.isEmpty else { return }
+
+        let bankBytes: Int = 8192 * 256 * 2
+        let acceptedCounts: [Int] = [320, 512]
+        // Every bank: the prompt pass reads them all from memory, and a small
+        // cohort would stay in the cache, which favours the larger BF16 copy.
+        let raceCount: Int = banks.count
+
+        var installed: [ObjectIdentifier: ResidentUpEntry] = [:]
+        var raceSummary: String = "declined"
+        let ok: Bool = (try? withError { fault -> Bool in
+            // Prepare one fixed probe per accepted row count.
+            var probes: [(tokens: Int, act: MLXArray, normed: MLXArray, raw: MLXArray)] = []
+            for (idx, t) in acceptedCounts.enumerated() {
+                let seed: UInt64 = UInt64(8480 + idx * 10)
+                let a: MLXArray = residentProbe([1, t, 256], seed: seed, scale: 1.5)
+                let xn: MLXArray = residentProbe([1, t, 8192], seed: seed + 1, scale: 1.5)
+                let r: MLXArray = residentProbe([1, t, 4], seed: seed + 2, scale: 1.5)
+                try checkedEval(a, xn, r)
+                probes.append((t, a, xn, r))
+            }
+
+            func verifyBank(_ up: QuantizedLinear, _ wBF16: MLXArray, alsoPlain: Bool) throws -> Bool {
+                for p in probes {
+                    let got = runDirectUp(
+                        p.act, wBF16: wBF16, normed: p.normed, injectRaw: p.raw,
+                        tokens: p.tokens, hidden: 2048)
+                    let ref = upTailOutputs(
+                        p.act, up: up, normed: p.normed, injectRaw: p.raw, hidden: 2048)
+                    try fault.check()
+                    guard got.count == 2, ref.count == 2 else { return false }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(got + ref)
+                    if !Qwen4ExpPrefillMoE.sameBits(got[0], ref[0])
+                        || !Qwen4ExpPrefillMoE.sameBits(got[1], ref[1])
+                    {
+                        return false
+                    }
+                    if alsoPlain {
+                        let refPlain = upTailOutputs(
+                            p.act, up: up, normed: p.normed, injectRaw: p.raw, hidden: 2048,
+                            stagedMode: 0, late: false)
+                        try fault.check()
+                        guard refPlain.count == 2 else { return false }
+                        try checkedEval(refPlain)
+                        if !Qwen4ExpPrefillMoE.sameBits(got[0], refPlain[0])
+                            || !Qwen4ExpPrefillMoE.sameBits(got[1], refPlain[1])
+                        {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+
+            // Decode and verify the race cohort first so a losing race frees everything.
+            var raceBanks: [(QuantizedLinear, MLXArray)] = []
+            raceBanks.reserveCapacity(raceCount)
+            for idx in 0 ..< raceCount {
+                let up = banks[idx]
+                guard residentMemoryFits(bytes: bankBytes), let biases = up.biases,
+                    let wBF16 = expandUpInterleaved(weight: up.weight, scales: up.scales, biases: biases)
+                else { break }
+                try checkedEval(wBF16)
+                try fault.check()
+                // One mismatch means the kernel is not exact: install nothing.
+                guard try verifyBank(up, wBF16, alsoPlain: idx == 0) else {
+                    raceSummary = "bit-mismatch on bank \(idx)"
+                    return false
+                }
+                raceBanks.append((up, wBF16))
+            }
+            guard !raceBanks.isEmpty else {
+                raceSummary = "memory guard"
+                return false
+            }
+
+            let p512 = probes[probes.count - 1]
+            let r = try minRace(pairs: 8, warmup: 2, cutoff: 0.99) { alt in
+                var outs: [MLXArray] = []
+                outs.reserveCapacity(raceBanks.count * 2)
+                for (up, wBF16) in raceBanks {
+                    let pair: [MLXArray]
+                    if alt {
+                        pair = runDirectUp(
+                            p512.act, wBF16: wBF16, normed: p512.normed, injectRaw: p512.raw,
+                            tokens: 512, hidden: 2048)
+                    } else {
+                        pair = upTailOutputs(
+                            p512.act, up: up, normed: p512.normed, injectRaw: p512.raw,
+                            hidden: 2048)
+                    }
+                    guard pair.count == 2 else { throw ResidentRaceAbort() }
+                    outs.append(contentsOf: pair)
+                }
+                try fault.check()
+                return outs
+            }
+            let oldUs: Double = Double(r.minOldNs) / 1e3
+            let newUs: Double = Double(r.minNewNs) / 1e3
+            raceSummary = String(
+                format: "race min ratio=%.4f (old=%.0fus new=%.0fus across %d banks)",
+                r.ratio, oldUs, newUs, raceBanks.count)
+            guard r.won else { return false }
+
+            for (up, wBF16) in raceBanks {
+                installed[ObjectIdentifier(up)] = ResidentUpEntry(bank: up, bf16: wBF16)
+            }
+            if raceCount < banks.count {
+                for idx in raceCount ..< banks.count {
+                    let up = banks[idx]
+                    guard residentMemoryFits(bytes: bankBytes), let biases = up.biases,
+                        let wBF16 = expandUpInterleaved(
+                            weight: up.weight, scales: up.scales, biases: biases)
+                    else { break }
+                    try checkedEval(wBF16)
+                    try fault.check()
+                    if try verifyBank(up, wBF16, alsoPlain: false) {
+                        installed[ObjectIdentifier(up)] = ResidentUpEntry(bank: up, bf16: wBF16)
+                    }
+                }
+            }
+            return !installed.isEmpty
+        }) ?? false
+
+        if ok {
+            launchLock.withLock { residentUpTable = installed }
+        }
+        let count: Int = ok ? installed.count : 0
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-up-tail] resident BF16 \(count)/\(banks.count) (\(raceSummary))\n".utf8))
+    }
+
     /// Alternating multi-buffer cold race shared by prefill HC / QSA modules.
     static func coldRace(
         pairs: Int = 10, warmup: Int = 2, cutoff: Double = 0.985,
@@ -359,6 +646,15 @@ enum Qwen4ExpHCPrefillNax {
         let tokens = act.dim(1)
         let rows = act.dim(2)
         let hasInject = injectRaw != nil
+        if probe == nil, lateProbe == nil, bankOverride == nil, residentEnabled,
+            hasInject, rows == 256, hidden == 2048,
+            tokens == 512 || tokens == 320,
+            act.dtype == .bfloat16, normed.dtype == .bfloat16, injectRaw?.dtype == .bfloat16,
+            let wBF16 = residentUpWeight(for: up), let raw = injectRaw
+        {
+            return runDirectUp(
+                act, wBF16: wBF16, normed: normed, injectRaw: raw, tokens: tokens, hidden: hidden)
+        }
         let eligible = stagedEnabled && rows == 256 && hidden == 2048 && up.bits == 8
             && up.groupSize == 64 && tokens >= 64 && tokens.isMultiple(of: 64)
             && act.dtype == .bfloat16 && normed.dtype == .bfloat16 && injectRaw?.dtype == .bfloat16
@@ -393,6 +689,130 @@ enum Qwen4ExpHCPrefillNax {
             (injectRaw ?? normed).reshaped([tokens, -1]),
         ])
     }
+
+    private static let expandBytesG64Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_expand_bytes_g64",
+        inputNames: ["w", "s", "b"],
+        outputNames: ["d"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint total = uint(w_shape[0]) * uint(w_shape[1]);
+            if (i >= total) return;
+            const float scale = float(s[i >> 4u]);
+            const float bias = float(b[i >> 4u]);
+            const uchar4 bytes = as_type<uchar4>(w[i]);
+            device T* out = d + size_t(i) * 4u;
+            out[0] = static_cast<T>(scale * float(bytes[0]) + bias);
+            out[1] = static_cast<T>(scale * float(bytes[1]) + bias);
+            out[2] = static_cast<T>(scale * float(bytes[2]) + bias);
+            out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
+            """,
+        header: "using namespace metal;\n",
+        ensureRowContiguous: true)
+
+    // Pre-decode `[8192, 64]` uint32 (`[4*H, R]` bytes, H=2048, R=256) into
+    // stream-interleaved `[H/16, 4, 16, R]` BF16 so all 4 streams of a 16-col
+    // tile sit contiguously in one 32 KiB block (zero 1 MiB aliasing).
+    private static let expandUpInterleavedKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_expand_up_bf16",
+        inputNames: ["w", "s", "b"],
+        outputNames: ["d"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= 8192u * 64u) return;
+            const uint row = i >> 6u;
+            const uint wc = i & 63u;
+            const uint stream = row >> 11u;
+            const uint col = row & 2047u;
+            const uint hb = col >> 4u;
+            const uint r16 = col & 15u;
+            const uint dst_row = (hb * 4u + stream) * 16u + r16;
+            const float scale = float(s[i >> 4u]);
+            const float bias = float(b[i >> 4u]);
+            const uchar4 bytes = as_type<uchar4>(w[i]);
+            device T* out = d + size_t(dst_row) * 256u + size_t(wc) * 4u;
+            out[0] = static_cast<T>(scale * float(bytes[0]) + bias);
+            out[1] = static_cast<T>(scale * float(bytes[1]) + bias);
+            out[2] = static_cast<T>(scale * float(bytes[2]) + bias);
+            out[3] = static_cast<T>(scale * float(bytes[3]) + bias);
+            """,
+        header: "using namespace metal;\n",
+        ensureRowContiguous: true)
+
+    // Direct resident-BF16 up+tail: 0 B TGP, 0 barriers, ~58 live 32-bit GPRs.
+    private static let directUpKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_up_tail_nax_direct",
+        inputNames: ["act", "w", "xn", "raw"],
+        outputNames: ["mixed", "inj"],
+        source: directUpSource,
+        header: header,
+        ensureRowContiguous: true)
+
+    private static let directUpSource = #"""
+static_assert(R == 256 && H == 2048 && sizeof(T) == 2 && INJECT, "BF16 resident HC up+tail");
+const uint t = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+const int tg_x = int(threadgroup_position_in_grid.x);
+const int y = int(threadgroup_position_in_grid.y) * 64;
+const int h = tg_x * 16;
+const int m = y + int(sg) * 16;
+const device T* xa = act + size_t(m) * size_t(R);
+const device T* wb = w + size_t(tg_x * 64 + int(fc.y)) * size_t(R) + int(fc.x);
+hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+#pragma clang loop unroll_count(4)
+for (int k = 0; k < R; k += 16) {
+  const vec<T, 8> av = hcn_load_a<T, true>(xa + k, R, fc, 16);
+  vec<T, 8> b0, b1;
+  {
+    const device T* p0 = wb + k;
+    const device T* p1 = wb + size_t(16 * R) + k;
+    const vec<T, 4> u00 = *(const device vec<T, 4>*)(p0);
+    const vec<T, 4> u01 = *(const device vec<T, 4>*)(p0 + size_t(8 * R));
+    const vec<T, 4> u10 = *(const device vec<T, 4>*)(p1);
+    const vec<T, 4> u11 = *(const device vec<T, 4>*)(p1 + size_t(8 * R));
+    b0 = vec<T, 8>(u00[0], u00[1], u00[2], u00[3], u01[0], u01[1], u01[2], u01[3]);
+    b1 = vec<T, 8>(u10[0], u10[1], u10[2], u10[3], u11[0], u11[1], u11[2], u11[3]);
+  }
+  hcn_mma<T>(C[0], C[1], av, b0, b1);
+  {
+    const device T* p2 = wb + size_t(32 * R) + k;
+    const device T* p3 = wb + size_t(48 * R) + k;
+    const vec<T, 4> u20 = *(const device vec<T, 4>*)(p2);
+    const vec<T, 4> u21 = *(const device vec<T, 4>*)(p2 + size_t(8 * R));
+    const vec<T, 4> u30 = *(const device vec<T, 4>*)(p3);
+    const vec<T, 4> u31 = *(const device vec<T, 4>*)(p3 + size_t(8 * R));
+    b0 = vec<T, 8>(u20[0], u20[1], u20[2], u20[3], u21[0], u21[1], u21[2], u21[3]);
+    b1 = vec<T, 8>(u30[0], u30[1], u30[2], u30[3], u31[0], u31[1], u31[2], u31[3]);
+  }
+  hcn_mma<T>(C[2], C[3], av, b0, b1);
+}
+_Pragma("clang loop unroll(full)")
+for (short r = 0; r < 2; r++) {
+  const int outRow = m + int(fc.y) + int(r) * 8;
+  const device T* xr = xn + size_t(outRow) * size_t(4 * H) + h + int(fc.x);
+  vec<T, 4> total;
+  _Pragma("clang loop unroll(full)")
+  for (short s = 0; s < 4; s++) {
+    const vec<T, 4> xq = *(const device vec<T, 4>*)(xr + s * H);
+    _Pragma("clang loop unroll(full)")
+    for (short c = 0; c < 4; c++) {
+      T lifted = (hcn_sigmoid(static_cast<T>(C[s][r * 4 + c])) * xq[c]) + T(0);
+      total[c] = s == 0 ? lifted : lifted + total[c];
+    }
+  }
+  vec<T, 4> out;
+  _Pragma("clang loop unroll(full)")
+  for (short c = 0; c < 4; c++) out[c] = total[c] * T(0.25f);
+  *(device vec<T, 4>*)(mixed + size_t(outRow) * size_t(H) + h + int(fc.x)) = out;
+}
+if (tg_x == 0) {
+  for (int i = int(t); i < 64 * 4; i += 128) {
+    const size_t idx = size_t(y) * 4u + uint(i);
+    inj[idx] = T(2.0f) * hcn_sigmoid(raw[idx] / T(4.0f));
+  }
+}
+"""#
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_hc_up_tail_nax",

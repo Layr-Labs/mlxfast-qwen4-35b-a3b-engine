@@ -922,6 +922,33 @@ enum Qwen4ExpHCFused {
         FileHandle.standardError.write(Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
     }
 
+    private struct WideNormLaunchKey: Hashable {
+        let tokens: Int
+        let weight: DType
+        let residual: Bool
+    }
+
+    nonisolated(unsafe) private static var wideNormLaunches:
+        [WideNormLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func wideNormLaunch(tokens: Int, weight: DType, residual: Bool)
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        let key = WideNormLaunchKey(tokens: tokens, weight: weight, residual: residual)
+        return launchCacheLock.withLock {
+            if let cached = wideNormLaunches[key] { return cached }
+            let built = normKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("WT", weight), ("H", 2048), ("RESIDUAL", residual),
+                ],
+                grid: (512, 4, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if wideNormLaunches.count < launchCacheLimit { wideNormLaunches[key] = built }
+            return built
+        }
+    }
+
     /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
     /// the normed streams, averaged over the streams, and 2·σ(raw / hc) of
     /// the inject rows (`injectRaw` nil: ones, the final mixer's).
@@ -3058,6 +3085,112 @@ private let windowProjection4PSource = """
     }
     """
 
+// Barrier-free, 0 B-TGP narrow window projection: one 32-thread SIMD group
+// owns `R` mixer rows across all `W` tokens (`W = 2..4`), walking K in
+// increasing order and closing with `qwen4_lane_sum<NP>` (same butterfly XOR
+// order as `simd_sum`). Runs natively on both M1 and M5.
+// Live 32-bit GPRs: R=1 ~52/62/72 (W=2/3/4), R=2 ~54/65/76 (W=2/3/4), inject ~36/42/48.
+private let windowProjectionLanesHeader = """
+
+    template <typename T, int W, int N, int OUT, int R, int NP>
+    __attribute__((always_inline)) inline void hc_narrow_lane_project(
+        const device T* x, const device uint* w, const device T* scales,
+        const device T* biases, device T* combined, device T* act,
+        uint r0, uint lane) {
+        static_assert(W >= 2 && W <= 4 && (N == 4 || N == 8) && (R == 1 || R == 2), "narrow lane HC");
+        static_assert(W * R <= NP && (NP == 2 || NP == 4 || NP == 8), "narrow lane NP");
+        static_assert(alignof(packed_ushort4) == 2 && alignof(packed_uint2) == 4, "unaligned views");
+        float acc[W][R];
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < W; ++t) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) acc[t][r] = 0.0f;
+        }
+        #pragma clang loop unroll(disable)
+        for (uint k = 0u; k < 8192u; k += 32u * uint(N)) {
+            const uint col = k + lane * uint(N);
+            const uint grp = col >> 6u;
+            const uint wi = col >> 2u;
+            float4 a[W][N / 4];
+            float sm[W];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < W; ++t) {
+                float s = 0.0f;
+                const device packed_ushort4* p =
+                    (const device packed_ushort4*)(x + uint(t) * 8192u + col);
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < N / 4; ++j) {
+                    a[t][j] = float4(as_type<vec<T, 4>>(ushort4(p[j])));
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i) s += a[t][j][i];
+                }
+                sm[t] = s;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+                const uint rr = r0 + uint(r);
+                float4 c[N / 4];
+                if (N == 8) {
+                    const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * 2048u + wi));
+                    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    c[0] = float4(ev.x, od.x, ev.y, od.y);
+                    c[N / 4 - 1] = float4(ev.z, od.z, ev.w, od.w);
+                } else {
+                    const uint pw1 = w[rr * 2048u + wi];
+                    const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    c[0] = float4(ev.x, od.x, ev.y, od.y);
+                }
+                const float sc = float(scales[rr * 128u + grp]);
+                const float bi = float(biases[rr * 128u + grp]);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < W; ++t) {
+                    float q = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < N / 4; ++j) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < 4; ++i) q += a[t][j][i] * c[j][i];
+                    }
+                    const float term = sc * q + sm[t] * bi;
+                    {
+                        #pragma clang fp contract(off)
+                        #pragma clang fp reassociate(off)
+                        acc[t][r] = acc[t][r] + term;
+                    }
+                }
+            }
+        }
+        float flat[NP];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < NP; ++i) flat[i] = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < W; ++t) {
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
+        }
+        const T v = T(qwen4_lane_sum<NP>(flat, lane));
+        if (lane < uint(W * R)) {
+            const uint tok = lane / uint(R);
+            const uint row = r0 + lane % uint(R);
+            combined[tok * 260u + uint(OUT) + row] = v;
+            if (N == 8) act[tok * 256u + row] = hca_activate(v);
+        }
+    }
+    """
+
+private let windowProjectionLanesSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    if (tg < 4u) {
+        hc_narrow_lane_project<T, TOKENS, 4, 256, 1, INJ_NP>(
+            x, inject_w, inject_s, inject_b, combined, act, tg, lane);
+    } else {
+        hc_narrow_lane_project<T, TOKENS, 8, 0, DOWN_R, DOWN_NP>(
+            x, down_w, down_s, down_b, combined, act, uint(DOWN_R) * (tg - 4u), lane);
+    }
+    """
+
 private let windowProjectionSource = """
     const uint tg = threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -3239,12 +3372,83 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
     /// The 4-pass, 8-group window projection (`windowProjection4PHeader`), bit-checked against
     /// the folded launch and raced at load per width. Kill: `DARKBLOOM_QWEN4_HC_WINDOW_4P=0`.
     static let fourPassEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WINDOW_4P")
+    /// Barrier-free 0 B-TGP 32-thread lane-sum window projection (`R=1` and `R=2`),
+    /// bit-checked against `trial` and min-time raced at load per width (`W = 2..4`).
+    /// Allocates 0 extra weight bytes. Kill: `DARKBLOOM_QWEN4_HC_WINDOW_LANES=0`.
+    static let lanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WINDOW_LANES")
     private static let fourPassKernel = MLXFast.metalKernel(
         name: "qwen4_hc_window_projection_4p",
         inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
         outputNames: ["combined", "act"], source: windowProjection4PSource,
         header: qwen4HCActHeader + windowProjection4PHeader,
         ensureRowContiguous: true)
+
+    private static let lanesKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_lanes",
+        inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined", "act"],
+        source: windowProjectionLanesSource,
+        header: qwen4HCActHeader + "\nusing namespace metal;\n"
+            + Qwen4ExpLaneSums.header + windowProjectionLanesHeader,
+        ensureRowContiguous: true)
+
+    private struct LaneRaceAbort: Error {}
+
+    private static func laneProjection(tokens: Int, downRows: Int, shapes: [[Int]])
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        let injNP: Int = tokens <= 2 ? 2 : 4
+        let downOuts: Int = tokens * downRows
+        let downNP: Int = downOuts <= 2 ? 2 : (downOuts <= 4 ? 4 : 8)
+        let groupsY: Int = 4 + 256 / downRows
+        return lanesKernel.prepare(
+            template: [
+                ("T", DType.bfloat16), ("TOKENS", tokens), ("DOWN_R", downRows),
+                ("INJ_NP", injNP), ("DOWN_NP", downNP),
+            ],
+            grid: (32, groupsY, 1), threadGroup: (32, 1, 1),
+            outputShapes: shapes, outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static func minRace(
+        pairs: Int = 12, warmup: Int = 2, cutoff: Double = 0.99,
+        run: (Bool) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double, minOldNs: UInt64, minNewNs: UInt64) {
+        for _ in 0 ..< warmup {
+            let a: [MLXArray] = try run(false)
+            guard !a.isEmpty else { throw LaneRaceAbort() }
+            try checkedEval(a)
+            let b: [MLXArray] = try run(true)
+            guard !b.isEmpty else { throw LaneRaceAbort() }
+            try checkedEval(b)
+        }
+        var minOld: UInt64 = .max
+        var minNew: UInt64 = .max
+        for i in 0 ..< pairs {
+            let firstAlt: Bool = (i & 1) == 1
+            let t0: UInt64 = DispatchTime.now().uptimeNanoseconds
+            let outFirst: [MLXArray] = try run(firstAlt)
+            guard !outFirst.isEmpty else { throw LaneRaceAbort() }
+            try checkedEval(outFirst)
+            let t1: UInt64 = DispatchTime.now().uptimeNanoseconds
+            let outSecond: [MLXArray] = try run(!firstAlt)
+            guard !outSecond.isEmpty else { throw LaneRaceAbort() }
+            try checkedEval(outSecond)
+            let t2: UInt64 = DispatchTime.now().uptimeNanoseconds
+            let dtFirst: UInt64 = t1 &- t0
+            let dtSecond: UInt64 = t2 &- t1
+            if firstAlt {
+                if dtFirst < minNew { minNew = dtFirst }
+                if dtSecond < minOld { minOld = dtSecond }
+            } else {
+                if dtFirst < minOld { minOld = dtFirst }
+                if dtSecond < minNew { minNew = dtSecond }
+            }
+        }
+        guard minOld > 0, minNew < .max else { return (false, 1.0, minOld, minNew) }
+        let ratio: Double = Double(minNew) / Double(minOld)
+        return (ratio <= cutoff, ratio, minOld, minNew)
+    }
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_hc_window_projection",
@@ -3412,6 +3616,87 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 }
                 FileHandle.standardError.write(Data(
                     "[qwen4-hc-window-4p] rows=\(width) \(exact ? (won ? "bit-exact, selected" : "bit-exact, kept") : "DIFFERENT or failed, off")\n".utf8))
+            }
+            // Barrier-free 0 B-TGP 32-thread lane-sum projection (`R=1`, `R=2`),
+            // bit-checked against `trial` and min-time raced against incumbent.
+            if lanesEnabled,
+                Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(width)"] == nil
+            {
+                let incumbent: Window = chosen
+                var projInputs: [[MLXArray]] = []
+                let inputsOK: Bool = (try? withError { prepErr -> Bool in
+                    for (_, inp) in samples {
+                        let nOut: [MLXArray] = trial.norm([inp[0], inp[1], inp[2], inp[3], inp[4], inp[5]])
+                        try prepErr.check()
+                        guard nOut.count == 2 else { return false }
+                        try checkedEval(nOut[1])
+                        try prepErr.check()
+                        projInputs.append([nOut[1], inp[6], inp[7], inp[8], inp[9], inp[10], inp[11]])
+                    }
+                    return projInputs.count == samples.count
+                }) ?? false
+                var bestWindow: Window? = nil
+                var bestLabel: String = "incumbent"
+                var bestRatio: Double = 1.0
+                var notes: [String] = []
+                for downRows in [1, 2] {
+                    let candProj = laneProjection(
+                        tokens: width, downRows: downRows, shapes: [shapes[2], shapes[3]])
+                    let cand = Window(
+                        tokens: width, weightType: wt, norm: trial.norm, project: candProj)
+                    let exact: Bool = Qwen4ExpSmallRows.passes {
+                        for (_, inp) in samples {
+                            guard try Qwen4ExpSmallRows.same(cand(inp), trial(inp)) else {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                    guard exact else {
+                        notes.append("r\(downRows)=MISMATCH")
+                        continue
+                    }
+                    guard inputsOK else {
+                        notes.append("r\(downRows)=bit-exact(prep-err)")
+                        continue
+                    }
+                    let race = try? withError { raceErr -> (Bool, Double) in
+                        let r = try minRace(pairs: 12, warmup: 2, cutoff: 0.99) { alt in
+                            var outs: [MLXArray] = []
+                            outs.reserveCapacity(projInputs.count * 2)
+                            for pin in projInputs {
+                                let pair: [MLXArray] = alt ? cand.project(pin) : incumbent.project(pin)
+                                guard pair.count == 2 else { throw LaneRaceAbort() }
+                                outs.append(pair[0])
+                                outs.append(pair[1])
+                            }
+                            try raceErr.check()
+                            return outs
+                        }
+                        try raceErr.check()
+                        return (r.won, r.ratio)
+                    }
+                    if let (won, ratio) = race {
+                        notes.append(String(format: "r%d=%.4f", downRows, ratio))
+                        if won && ratio < bestRatio {
+                            bestRatio = ratio
+                            bestWindow = cand
+                            bestLabel = "r\(downRows)"
+                        }
+                    } else {
+                        notes.append("r\(downRows)=race-err")
+                    }
+                }
+                let installed: Int
+                if let winner = bestWindow {
+                    chosen = winner
+                    installed = 1
+                } else {
+                    installed = 0
+                }
+                let detail: String = notes.joined(separator: ", ")
+                let msg: String = "[qwen4-hc-window-lanes] rows=\(width) installed=\(installed)/1 selected=\(bestLabel) (\(detail))\n"
+                FileHandle.standardError.write(Data(msg.utf8))
             }
             if width == 4 {
                 // Its own error scope: a pair failure leaves the window on.
@@ -4311,11 +4596,11 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
-            [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
-            template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
-            grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        let normLaunch = wideNormLaunch(tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res)
+        let n = normLaunch([
+            hyper, pending?.branch ?? hyper, pending?.inject ?? hyper,
+            mixer.hcNorm.weight, eps, inv,
+        ])
         guard n.count == 2 else { return nil }
         let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
         guard p.count == 2 else { return nil }
