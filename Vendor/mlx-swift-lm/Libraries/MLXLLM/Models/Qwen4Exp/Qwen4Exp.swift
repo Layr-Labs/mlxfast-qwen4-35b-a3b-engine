@@ -16,12 +16,28 @@ import MLXNN
 /// model weights and KV slabs pinned in standing command-queue residency sets
 /// (up to 90% of `maxRecommendedWorkingSetSize`). `DARKBLOOM_QWEN4_WIRED_LIMIT=0`
 /// disables it.
+/// Renews MLX's wired residency sets while the GPU is idle.
+///
+/// MLX drops residency of wired allocations after the GPU has been idle
+/// (MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS); a 4000 ms interval keeps
+/// weights resident through benchmark cool-down gates without firing
+/// frequently during short decode legs.
+enum Qwen4ExpResidencyRefresh {
+    static let environmentKey = "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"
+    static let ensure: Void = {
+        if getenv(environmentKey) == nil {
+            setenv(environmentKey, "4000", 0)
+        }
+    }()
+}
+
 private enum Qwen4ExpWiredResidency {
     static let environmentKey = "DARKBLOOM_QWEN4_WIRED_LIMIT"
     private static let lock = NSLock()
     private nonisolated(unsafe) static var installed = false
 
     static func ensureInstalled(modelType: String?) {
+        _ = Qwen4ExpResidencyRefresh.ensure
         guard let modelType, modelType.hasPrefix("qwen4_moe") else { return }
         let raw = Qwen4ExpEnvironment.snapshot[environmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -142,6 +158,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public init() {}
 
     public init(from decoder: Decoder) throws {
+        _ = Qwen4ExpResidencyRefresh.ensure
         let container = try decoder.container(keyedBy: CodingKeys.self)
         modelType =
             try container.decodeIfPresent(String.self, forKey: .modelType) ?? "qwen4_exp_text"
