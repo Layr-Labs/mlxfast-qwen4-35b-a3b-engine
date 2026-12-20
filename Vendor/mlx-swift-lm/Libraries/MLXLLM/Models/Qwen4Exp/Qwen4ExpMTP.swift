@@ -2573,7 +2573,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
     /// separated by `wideRearmReprobeWindows` narrow windows
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 3; `1` restores one
     /// wide round per burst). Proposals/width
     /// only; target verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
@@ -2600,11 +2600,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_64=0/off`: 32-row rounds only after a break.
-    static let postBreakWide64 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_64")
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64 or 96; default 96): the widest
+    /// round of the first burst after a break. A round counts as width / 32.
+    static let postBreakMaximumWidth: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
+        return value
+    }()
     static let wideRearmReprobeWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_REPROBE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2693,11 +2699,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Wider rounds (`CBv2CopiedWide.widths`) only inside one unbroken copy
         // span: a break wastes the whole window. Proposals/width only.
         guard width > 32, CBv2CopiedWide.widths.contains(width) else { return false }
-        // The first burst after a break: one 64-row round instead of its two
-        // 32-row rounds, over the same tokens (GordoAR, 1cf9a884).
+        // The first burst after a break: wider rounds over the tokens its
+        // 32-row rounds would cover (GordoAR, 1cf9a884).
         if state.copySpansBroken == 1 {
-            return postBreakWide64 && width == 64 && wideRearmBurst == 2
-                && state.postBreakWideBurst == 0 && state.postBreakBurstsCompleted == 0
+            return width <= postBreakMaximumWidth && state.postBreakBurstsCompleted == 0
+                && state.postBreakWideBurst + width / 32 <= wideRearmBurst
                 && state.wideCopyReady(ahead: 2 * projectedPairs)
         }
         guard canExtendWide(state) else { return false }
