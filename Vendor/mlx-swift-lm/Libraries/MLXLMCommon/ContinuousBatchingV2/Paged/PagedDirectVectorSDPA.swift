@@ -167,11 +167,6 @@ enum PagedDirectVectorSDPA {
             && prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
     }
 
-    /// Query heads per threadgroup and keys per load batch of the fast launch.
-    static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
-        width >= 3 ? (2, 2) : (1, 1)
-    }
-
     /// Direct verify can use the current table for both reads and reserved
     /// writes, and publish the next RoPE offset alongside the write fence.
     private static let verifyPlanEnabled: Bool = {
@@ -564,7 +559,9 @@ enum PagedDirectVectorSDPA {
                 rotaryDim: rotaryDim, variant: want16K ? 1 : 0)
         ) {
             let gqa = qH / kvH
-            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+            // One head gives the 16 KiB launch 48 or 64 groups instead of 24 or 32.
+            let twoHeads = !want16K && qL >= 3 && (fast || gqa % 2 == 0)
+            let shape = (hpt: twoHeads ? 2 : 1, unr: fast && twoHeads ? 2 : 1)
             let outputShape = [1, qL, qH * headDim]
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype),
@@ -2200,10 +2197,9 @@ enum PagedDirectVectorSDPA {
             }
             """
 
-    // Exact 16.00 KiB TGP variant of `fastKernelSource`: XOR-swizzled 4-bank
-    // reduction (`outputs[4][32 * 32] = 16,384 B`, 0 bank conflicts, 0 lane
-    // permutation -> strict 0-ULP), aliasing `max_scores`/`sum_exp_scores` and
-    // `qrow`/`krow` into `outputs[0]` and removing `float x[HPT][8]`.
+    // Keep diagonal values in registers. Their slots hold the per-group softmax
+    // statistics. Alternating the transpose direction lets each thread overwrite
+    // only its own last read, with one publish barrier per four output channels.
     private static let fastKernelSource16K: String = {
         let oldDecl = """
             constexpr int BDP = BD + 1;
@@ -2226,7 +2222,7 @@ enum PagedDirectVectorSDPA {
             #define krow_el(w, d) krow_flat[(w) * D + (d)]
             #endif
             """
-        let marker = "            // Cross-simdgroup reduction in the reference order."
+        let marker = "// Cross-simdgroup reduction in the reference order."
         var s = fastKernelSource
             .replacingOccurrences(of: oldDecl, with: newDecl)
             .replacingOccurrences(
@@ -2237,53 +2233,45 @@ enum PagedDirectVectorSDPA {
             .replacingOccurrences(of: "krow[local_t][d0 + j]", with: "krow_el(local_t, d0 + j)")
         guard let cut = s.range(of: marker) else { return fastKernelSource }
         return String(s[..<cut.lowerBound]) + """
-            // Exact 16.00 KiB XOR-swizzled 4-bank reduction (0 bank conflicts,
-            // 0 lane permutation -> strict 0-ULP; max/sum aliased into outputs[0]).
+            static_assert(HPT == 1 || HPT == 2, "four banks hold up to two pairs of softmax statistics");
             const int out_d0 = int(simd_gid) * 8;
-            constexpr int NV = 8 * HPT;
-            constexpr int ROUNDS = (NV + RB - 1) / RB;
-            float acc_h[HPT];
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < HPT; ++h) acc_h[h] = 0.0f;
-            float factor[HPT];
-            float total_sum[HPT];
+            const uint col = (simd_gid + simd_lid) & 31u;
+            const uint a = simd_lid * BD + col;
+            const uint b = simd_gid * BD + col;
+            const bool diagonal = simd_gid == simd_lid;
+            float acc_h[HPT] = {};
+            float factor[HPT], total_sum[HPT];
             #ifdef CBV2_QK_PREWORK
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #endif
-            if (simd_lid == 0u) {
+            if (diagonal) {
               _Pragma("clang loop unroll(full)")
               for (int h = 0; h < HPT; ++h) {
-                outputs[0][h * BN + int(simd_gid)] = max_score[h];
-                outputs[0][(HPT + h) * BN + int(simd_gid)] = sum_exp_score[h];
+                outputs[2 * h][a] = max_score[h];
+                outputs[2 * h + 1][a] = sum_exp_score[h];
               }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < HPT; ++h) {
-              const float ms = outputs[0][h * BN + int(simd_lid)];
-              const float new_max = simd_max(ms);
-              factor[h] = metal::fast::exp(ms - new_max);
-              total_sum[h] = simd_sum(outputs[0][(HPT + h) * BN + int(simd_lid)] * factor[h]);
-            }
-            const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
-            const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < ROUNDS; ++r) {
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-              _Pragma("clang loop unroll(full)")
-              for (int b = 0; b < RB; ++b) {
-                const int f = r * RB + b;
-                if (f < NV) outputs[b][xw] = o[f / 8][f % 8];
+            for (int r = 0; r < 8 * HPT / RB; ++r) {
+              const uint dst = (r & 1) ? b : a;
+              const uint src = (r & 1) ? a : b;
+              const int h = r * RB / 8, j = r * RB % 8;
+              if (!diagonal) {
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < RB; ++i) outputs[i][dst] = o[h][j + i];
               }
               threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (j == 0) {
+                const uint diag = simd_lid * BD + ((2u * simd_lid) & 31u);
+                const float ms = outputs[2 * h][diag];
+                factor[h] = metal::fast::exp(ms - simd_max(ms));
+                total_sum[h] = simd_sum(outputs[2 * h + 1][diag] * factor[h]);
+              }
               _Pragma("clang loop unroll(full)")
-              for (int b = 0; b < RB; ++b) {
-                const int f = r * RB + b;
-                if (f < NV) {
-                  const int fh = f / 8, fj = f % 8;
-                  const float total = simd_sum(outputs[b][xr] * factor[fh]);
-                  acc_h[fh] = int(simd_lid & 7u) == fj ? total : acc_h[fh];
-                }
+              for (int i = 0; i < RB; ++i) {
+                const float value = diagonal ? o[h][j + i] : outputs[i][src];
+                const float total = simd_sum(value * factor[h]);
+                if (jl == j + i) acc_h[h] = total;
               }
             }
             _Pragma("clang loop unroll(full)")

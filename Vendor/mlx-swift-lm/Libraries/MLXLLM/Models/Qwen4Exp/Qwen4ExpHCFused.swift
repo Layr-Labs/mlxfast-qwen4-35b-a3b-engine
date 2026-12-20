@@ -1192,26 +1192,23 @@ private let normSource = """
     const uint nsimd = nthreads / 32;
     const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
     const size_t branch_base = size_t(tok) * H + lid * 4;
-    // Each thread also owns four adjacent gains. Make these independent
-    // reads visible before the threadgroup waits on the row reduction.
-    WT gamma[4];
-    for (int i = 0; i < 4; ++i) gamma[i] = weight[stream * H + lid * 4 + i];
-    float xs[4];
+    using V = vec<T, 4>;
+    const device WT *gain = &weight[stream * H + lid * 4];
+    const float4 gamma = sizeof(WT) == 2
+        ? float4(as_type<V>(ushort4(*(const device packed_ushort4*)gain)))
+        : float4(*(const device packed_float4*)gain);
+    V h = as_type<V>(ushort4(*(const device packed_ushort4*)(&hyper[base])));
+    if (RESIDUAL) {
+        const V b = as_type<V>(ushort4(*(const device packed_ushort4*)(&branch[branch_base])));
+        const V weighted = b * inject[tok * 4 + stream];
+        h = h + weighted;
+        *(device packed_ushort4*)(&hidden[base]) = packed_ushort4(as_type<ushort4>(h));
+    }
+    const float4 xs = float4(h);
     float total = 0.0f;
+    #pragma clang loop unroll(full)
     for (int i = 0; i < 4; ++i) {
-        T h;
-        if (RESIDUAL) {
-            T b = branch[branch_base + i];
-            T g = inject[tok * 4 + stream];
-            T weighted = b * g;
-            h = hyper[base + i] + weighted;
-            hidden[base + i] = h;
-        } else {
-            h = hyper[base + i];
-        }
-        float y = static_cast<float>(h);
-        xs[i] = y;
-        float sq = y * y;
+        float sq = xs[i] * xs[i];
         total = sq + total;
     }
     threadgroup float shared[32];
@@ -1227,12 +1224,9 @@ private let normSource = """
     float mean = sum * inv[0];
     float shifted = mean + eps[0];
     float r = metal::precise::rsqrt(shifted);
-    for (int i = 0; i < 4; ++i) {
-        float scaled = xs[i] * r;
-        float factor = 1.0f + static_cast<float>(gamma[i]);
-        float out = scaled * factor;
-        normed[base + i] = static_cast<T>(out);
-    }
+    const float4 scaled = xs * r;
+    const V result = V(scaled * (1.0f + gamma));
+    *(device packed_ushort4*)(&normed[base]) = packed_ushort4(as_type<ushort4>(result));
     """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
