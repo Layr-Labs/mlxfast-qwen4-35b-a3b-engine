@@ -571,7 +571,11 @@ METAL_FUNC void run_tile(
     const device uint32_t* row_map, device T* y, uint3 tg, uint sgid, uint lane,
     const device uint* meta = nullptr) {
   constexpr int col_blocks = N_C / BN;
-  const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+  // Round-robin the four quarters of a long panel strip. The expert
+  // descriptor, offsets within it, and the K order are unchanged.
+  constexpr bool interleave = PANEL && GX >= 64 && GX % 4 == 0;
+  const uint it = interleave ? (tg.x & 3u) * uint(GX / 4) + (tg.x >> 2u) : tg.x;
+  const int tile = int(tg.y / uint(col_blocks)) * GX + int(it);
   if (tile >= int(tc)) return;
   const int col_block = int(tg.y % uint(col_blocks));
   const uint4 desc = *((const device uint4*)tiles + tile);
@@ -1232,7 +1236,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             let s = sb20 ? "-s20" : ""
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1275,12 +1279,32 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         var down: Panel?
     }
 
+    // The panel layout is unchanged. Walk a larger cohort of expert
+    // tiles before stepping to the next set of 64 output columns.
+    private static func panelWidth(gateUp: Bool) -> Int {
+        let key = gateUp ? "DARKBLOOM_QWEN4_PANEL_GRID_UP" : "DARKBLOOM_QWEN4_PANEL_GRID_DOWN"
+        if let raw = Qwen4ExpEnvironment.snapshot[key], let value = Int(raw),
+            (1 ... 384).contains(value)
+        { return value }
+        return 384
+    }
+
     private static let panelsMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANELS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "force"
         if ["0", "false", "off", "no"].contains(r) { return "off" }
         return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
+
+    private static let panelUpGX: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let v = Int(raw), [8, 16, 32].contains(v) else { return 8 }
+        return v
+    }()
+
+    private static let panelTournament = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_PANEL_TOURNAMENT")
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
@@ -1386,7 +1410,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
                 } else {
                     for ahead in [1, 2, 3] {
-                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32))
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: panelWidth(gateUp: gateUp)))
                     }
                     for gx in [8, 32] {
                         cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
@@ -1404,6 +1428,85 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         continue
                     }
                     if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                        if panelsMode == "force", panelTournament, !candidate.bn256 {
+                            var winner = candidate
+                            func checkExact(_ p: Panel) throws -> Bool {
+                                for (pr, want) in zip(probes, reference) {
+                                    let got = p.project(pr.x, pr.sorted, pr.rowMap)
+                                    try checkedEval(got)
+                                    if !Qwen4ExpPrefillMoE.sameBits(want, got) { return false }
+                                }
+                                return true
+                            }
+                            for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs gx=%d gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.gx, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            for ahead in [2] where ahead != winner.ahead {
+                                let alt = Panel(
+                                    bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                    ahead: ahead, bytePairs: bytePairs, bn256: false, gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            if !winner.bytePairs,
+                                let bpData = try pack(bank, gateUp: gateUp, bytePairs: true)
+                            {
+                                let alt = Panel(
+                                    bank: bank, data: bpData, meta: nil, gateUp: gateUp,
+                                    ahead: winner.ahead, bytePairs: true, bn256: false,
+                                    gx: winner.gx)
+                                if try checkExact(alt) {
+                                    let r = try coldRace(cutoff: 0.99) { useAlt in
+                                        let p = useAlt ? alt : winner
+                                        return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                    }
+                                    log(String(
+                                        format: "panels %@ gx=%d vs %@ gateUp=%@ ratio=%.4f",
+                                        alt.label, alt.gx, winner.label, "\(gateUp)", r.ratio))
+                                    if r.won { winner = alt }
+                                }
+                            }
+                            log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
+                            return winner
+                        }
+                        if panelsMode == "force", gateUp, !candidate.bn256, candidate.gx != panelUpGX {
+                            let alt = Panel(
+                                bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: panelUpGX)
+                            var altExact = true
+                            for (p, want) in zip(probes, reference) {
+                                let got = alt.project(p.x, p.sorted, p.rowMap)
+                                try checkedEval(got)
+                                if !Qwen4ExpPrefillMoE.sameBits(want, got) { altExact = false; break }
+                            }
+                            if altExact {
+                                let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    timed.map { p in (useAlt ? alt : candidate).project(p.x, p.sorted, p.rowMap) }
+                                }
+                                log(String(format: "panels %@ gx=%d vs gx=%d ratio=%.4f", alt.label, alt.gx, candidate.gx, r.ratio))
+                                if r.won { return alt }
+                            }
+                        }
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
                         return candidate
                     }

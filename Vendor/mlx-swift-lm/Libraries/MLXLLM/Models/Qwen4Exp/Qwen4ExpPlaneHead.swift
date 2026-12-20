@@ -2517,8 +2517,9 @@ name: "qwen4_plane_merge\(rows)", inputNames: ["states"], outputNames: ["tokens"
                 tokens[i] = int(id);
                 flags[i] = int(state[32u + t]);
                 """, ensureRowContiguous: true)
-let sg8 = rows > 32 && wideSingleEnabled, threads = sg8 ? 256 : 128
-let baseScan = (sg8 ? scanWideSG8Kernel : (rows == 96 ? scanWide96Kernel : scanWideNAXFP4Kernel)).prepare(
+let sg4 = rows == 96 && wideSingleEnabled && compactScan96
+let sg8 = rows > 32 && wideSingleEnabled && !sg4, threads = sg8 ? 256 : 128
+let baseScan = (sg4 ? scanWideSG4Kernel : sg8 ? scanWideSG8Kernel : (rows == 96 ? scanWide96Kernel : scanWideNAXFP4Kernel)).prepare(
 template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
 ("WD", rows), ("LT", limTiles), ("PC", pc)],
 grid: (threads, 1, pc), threadGroup: (threads, 1, 1),
@@ -2926,7 +2927,7 @@ scanAtomEnabled ? (scanWideAtomKernel == nil ? "direct (atom96 anchors missing)"
 /// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_SINGLE=0`.
 static let wideSingleEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_SINGLE")
 private static func scanWideLabel(_ rows: Int) -> String {
-wideSingleEnabled ? "sg8" : (rows == 96 ? scanWide96Label : "direct")
+wideSingleEnabled ? (rows == 96 && compactScan96 ? "sg4" : "sg8") : (rows == 96 ? scanWide96Label : "direct")
 }
 /// The wide screen for `W=64/96/104` (default): the same keys as `scanWideNAXFP4Source`,
 /// from eight SIMD groups (256 threads) per 64 vocabulary rows. Each key goes
@@ -2995,6 +2996,18 @@ for (uint t = tid >> 4u; t < uint(WD); t += 16u) {
   if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
 }
 """
+// A 96 by 64 tile spreads evenly over four SIMD groups. Match both
+// the atomic initialisation and the final sixteen-lane sweeps to 128 threads.
+private static let compactScan96 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_SCAN4")
+private static let scanWideSG4Kernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_sg4",
+inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+outputNames: ["limits", "part_best"],
+source: scanWideSG8Source
+    .replacingOccurrences(of: "simdgroups<8>", with: "simdgroups<4>")
+    .replacingOccurrences(of: "z += 256u", with: "z += 128u")
+    .replacingOccurrences(of: "t += 16u", with: "t += 8u"),
+header: headerPair8NAX, ensureRowContiguous: true)
 private static let scanWideSG8Kernel = MLXFast.metalKernel(
 name: "qwen4_plane_head_scan_wide_sg8",
 inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
