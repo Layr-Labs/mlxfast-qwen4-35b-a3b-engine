@@ -195,8 +195,22 @@ final class Qwen4ExpMTPContextCopy {
     /// takes) when they and `margin` more end before the seam; nil otherwise.
     /// Reads the tokens and the index only: no anchor, resume or counter moves.
     func seamSource(depth: Int, margin: Int) -> ArraySlice<Int32>? {
+        guard depth > 0, margin >= 0, let seam = copySeam(),
+            depth <= seam.remaining, margin <= seam.remaining - depth
+        else { return nil }
+        return tokens[(seam.end + 1) ... (seam.end + depth)]
+    }
+
+    /// Keep a narrow check when less than half a wide window remains before the seam.
+    func nearSeam(ahead: Int, width: Int, minimum: Int = 0) -> Bool {
+        guard let seam = copySeam(), seam.remaining >= ahead else { return false }
+        let left = seam.remaining - ahead
+        return minimum <= left && left < width / 2
+    }
+
+    private func copySeam() -> (end: Int, remaining: Int)? {
         let tail = tokens.count - 1
-        guard depth > 0, margin >= 0, quiet == 0, tail >= Self.maximumMatch,
+        guard quiet == 0, tail >= Self.maximumMatch,
             let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
         else { return nil }
         var examined = 0
@@ -210,8 +224,7 @@ final class Qwen4ExpMTPContextCopy {
                 matched += 1
             }
             guard matched >= Self.maximumMatch else { continue }
-            guard (tail - end) - matched - 2 >= depth + margin else { return nil }
-            return tokens[(end + 1)...(end + depth)]
+            return (end, (tail - end) - matched - 2)
         }
         return nil
     }

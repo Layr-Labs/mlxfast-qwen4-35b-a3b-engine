@@ -129,6 +129,30 @@ extension Qwen4ExpGDNDeferred {
     ) -> (step: Step, normedSums: MLXArray)? {
         let rows = qkv.ndim == 3 ? qkv.dim(1) : 0, hk = gdn.numKHeads, hv = gdn.numVHeads
         let ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
+        // Wider windows: the 32-row step chained over 32-row slices (each slice
+        // starts from the previous slice's final conv and recurrent state). The
+        // tape covers every row, so a fold of any keep replays from `ssm`.
+        if rows > 32, rows % 32 == 0, CBv2CopiedWide.widths.contains(rows),
+            checking || wideVerifiedRows.contains(rows), qkv.shape == [1, rows, ch]
+        {
+            var c = convState, st = ssm
+            var steps = [Step](), sums = [MLXArray]()
+            for s in stride(from: 0, to: rows, by: 32) {
+                let r = s ..< (s + 32)
+                guard let h = wideStep(
+                    gdn, qkv: qkv[0..., r, 0...], z: z[0..., r, 0..., 0...], a: a[0..., r, 0...],
+                    b: b[0..., r, 0...], convState: c, ssm: st, checking: true)
+                else { return nil }
+                steps.append(h.step); sums.append(h.normedSums)
+                c = contiguous(h.step.convStack.reshaped(32, 3, ch)[31 ..< 32])
+                st = h.step.stateFinal
+            }
+            return (Step(normed: concatenated(steps.map(\.normed), axis: 1),
+                         convStack: concatenated(steps.map(\.convStack), axis: 1), stateFinal: st,
+                         tape: concatenated(steps.map(\.tape), axis: 1),
+                         tapeGB: concatenated(steps.map(\.tapeGB), axis: 1)),
+                    concatenated(sums, axis: 0))
+        }
         let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
         guard Qwen4ExpWideWindows.widths.contains(rows), checking || wideVerifiedRows.contains(rows),
             Qwen4ExpGDNPackedWindow.covers(hk: hk, hv: hv, rps: rps), qkv.shape == [1, rows, ch],
@@ -152,7 +176,8 @@ extension Qwen4ExpGDNDeferred {
         let hk = gdn.numKHeads, hv = gdn.numVHeads, ch = gdn.convDim
         let qS = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
         var passed = Set<Int>()
-        for rows in Qwen4ExpWideWindows.widths {
+        for rows in Qwen4ExpWideWindows.widths + CBv2CopiedWide.widths.filter({ $0 > 32 }).sorted() {
+            if rows > 32, !passed.contains(32) { continue }
             let ok = (try? withError { error -> Bool in
                 for (i, sc) in [(Float(1), Float(0.1)), (4, 1), (0.05, 0)].enumerated() {
                     func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
