@@ -166,7 +166,10 @@ public enum CBv2Qwen4CausalSoftmax {
 
     // `softmax_single_row<T, float, 4>` with each score read through the
     // causal mask: key j of query row r (r = gid % QL) is visible when
-    // r + KL - QL >= j, else it reads the fallback's `finfo(T).min`.
+    // r + KL - QL >= j, else it uses the fallback's `finfo(T).min`. Masked
+    // lanes take the constant without a global load, so the score tile's
+    // upper triangle is never read; the value written for every lane is
+    // bit-identical to the ternary select.
     private static let kernel = MLXFast.metalKernel(
         name: "cbv2_qwen4_causal_softmax_precise",
         inputNames: ["inp"],
@@ -191,13 +194,24 @@ public enum CBv2Qwen4CausalSoftmax {
             if (lid * N_READS + N_READS <= axis_size) {
               for (int i = 0; i < N_READS; i++) {
                 const int j = lid * N_READS + i;
-                ld[i] = float(q_pos >= j ? in[i] : masked);
+                if (q_pos >= j) {
+                  ld[i] = float(in[i]);
+                } else {
+                  ld[i] = float(masked);
+                }
               }
             } else {
               for (int i = 0; i < N_READS; i++) {
                 const int j = lid * N_READS + i;
-                ld[i] = (j < axis_size) ? float(q_pos >= j ? in[i] : masked)
-                                        : Limits<float>::min;
+                if (j < axis_size) {
+                  if (q_pos >= j) {
+                    ld[i] = float(in[i]);
+                  } else {
+                    ld[i] = float(masked);
+                  }
+                } else {
+                  ld[i] = Limits<float>::min;
+                }
               }
             }
             if (simd_group_id == 0) {
