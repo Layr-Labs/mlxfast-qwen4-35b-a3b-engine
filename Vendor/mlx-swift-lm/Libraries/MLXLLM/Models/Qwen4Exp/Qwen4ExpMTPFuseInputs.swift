@@ -557,8 +557,18 @@ inline float fc_qdot_raw(
     accum += ((c >> 8) & 0x03) * (xt[6] * 256.0f);
     accum += ((c >> 8) & 0xfc) * xt[7];
   } else if constexpr (bits == 8) {
+    // Four contiguous 8-bit weights per aligned 32-bit load: the exact same
+    // byte, half and float value, in the same accumulation order as w[i].
+    static_assert(N % 4 == 0, "8-bit fc_qdot_raw needs groups of four weights");
     _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < N; ++i) accum += xt[i] * float(half(ushort(w[i])));
+    for (int i = 0; i < N; i += 4) {
+      const device uint32_t* wp = (const device uint32_t*)(w + i);
+      const uint32_t word = wp[0];
+      accum += xt[i] * float(half(ushort(word & 0xffu)));
+      accum += xt[i + 1] * float(half(ushort((word >> 8) & 0xffu)));
+      accum += xt[i + 2] * float(half(ushort((word >> 16) & 0xffu)));
+      accum += xt[i + 3] * float(half(ushort((word >> 24) & 0xffu)));
+    }
   }
   return scale * accum + sum * bias;
 }
