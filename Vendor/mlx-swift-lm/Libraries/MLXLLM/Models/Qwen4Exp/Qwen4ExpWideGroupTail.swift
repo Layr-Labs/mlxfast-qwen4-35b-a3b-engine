@@ -109,13 +109,14 @@ enum Qwen4ExpWideGroupTail {
     }
 
     /// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
-    /// packet-specialized routed down (`C=1/2/4`, compact BF16 `xraw`, `R=4, NR=8`).
+    /// packet-specialized routed down (`C=1/2/4`, compact BF16 `xraw`, `R * NR=32`).
     static func splitLaunches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
         guard enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
-        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader + "\n" + splitPacketHeader
+        let header = base + "\n#define GT_FORM \(form)\n#define GT_PAIR_ROWS \(r == 2 ? 1 : 0)\n"
+            + groupHeader + "\n" + splitPacketHeader
         let routed: [String]
         switch form {
         case 0: routed = ["s_r", "b_r"]
@@ -223,7 +224,7 @@ enum Qwen4ExpWideGroupTail {
             if wins { best = l; break }
         }
         if splitEnabled {
-            let packetShapes = splitShapes + (loopPackets ? [(r: 4, s: 4, nr: 8)] : [])
+            let packetShapes = splitShapes + (loopPackets ? [(r: 4, s: 4, nr: 8), (r: 2, s: 4, nr: 16)] : [])
             for shape in packetShapes {
                 let label = "pkt_r\(shape.r)s\(shape.s)n\(shape.nr)"
                 guard let l = splitLaunches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
@@ -686,6 +687,13 @@ enum Qwen4ExpWideGroupTail {
             uint ebase, uint nb, uint lane, device T* yp) {
           ushort4 xraw[C][4];
           float xsum[C];
+        #if GT_PAIR_ROWS
+          const uint owner = lane / uint(R);
+          uint slot = sl[0];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 1; j < uint(C); ++j) slot = select(slot, sl[j], owner == j && j < cnt);
+          const float score = float(scores[slot]);
+        #endif
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
             if (j < cnt) {
@@ -723,12 +731,19 @@ enum Qwen4ExpWideGroupTail {
               _Pragma("clang loop unroll(full)")
               for (uint widx = 0u; widx < 2u; ++widx) {
                 const uint w = pw[widx];
+        #if GT_PAIR_ROWS
+                const half4 lo = half4(as_type<uchar4>(w & 0x0f0f0f0fu));
+                const half4 hi = half4(as_type<uchar4>((w >> 4) & 0x0f0f0f0fu));
+                const float4 wd0(lo.x, hi.x, lo.y, hi.y);
+                const float4 wd1(lo.z, hi.z, lo.w, hi.w);
+        #else
                 const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const half2 db = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const half2 dc = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const half2 dd = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
                 const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
+        #endif
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j) {
                   const vec<T, 4> vx0 = as_type<vec<T, 4>>(xraw[j][2u * widx]);
@@ -741,12 +756,15 @@ enum Qwen4ExpWideGroupTail {
               for (uint j = 0; j < uint(C); ++j) acc[j * R + r] = sc * q[j] + xsum[j] * bi;
             }
             // One butterfly per packet. Lane j*R+r writes row r of slot j.
-            // Re-read the selected scalar to avoid an array indexed by lane.
             const T value = T(qwen4_lane_sum<C * R>(acc, lane));
+        #if GT_PAIR_ROWS
+            if (owner < cnt) yp[slot * 2048u + n0 + lane % uint(R)] = T(float(value) * score);
+        #else
             if (lane < cnt * uint(R)) {
               const uint j = lane / uint(R);
               yp[sl[j] * 2048u + n0 + lane % uint(R)] = T(float(value) * float(scores[sl[j]]));
             }
+        #endif
           }
         }
         """

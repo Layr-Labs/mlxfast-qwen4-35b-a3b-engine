@@ -167,11 +167,6 @@ enum PagedDirectVectorSDPA {
             && prework.keyNorm.ndim == 1 && prework.keyNorm.dim(0) == headDim
     }
 
-    /// Query heads per threadgroup and keys per load batch of the fast launch.
-    static func fastShape(width: Int) -> (hpt: Int, unr: Int) {
-        width >= 3 ? (2, 2) : (1, 1)
-    }
-
     /// Direct verify can use the current table for both reads and reserved
     /// writes, and publish the next RoPE offset alongside the write fence.
     private static let verifyPlanEnabled: Bool = {
@@ -564,7 +559,9 @@ enum PagedDirectVectorSDPA {
                 rotaryDim: rotaryDim, variant: want16K ? 1 : 0)
         ) {
             let gqa = qH / kvH
-            let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+            // One head gives the 16 KiB launch 48 or 64 groups instead of 24 or 32.
+            let twoHeads = !want16K && qL >= 3 && (fast || gqa % 2 == 0)
+            let shape = (hpt: twoHeads ? 2 : 1, unr: fast && twoHeads ? 2 : 1)
             let outputShape = [1, qL, qH * headDim]
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype),
