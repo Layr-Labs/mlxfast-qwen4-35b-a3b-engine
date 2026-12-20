@@ -38,6 +38,25 @@ enum Qwen4ExpLayerSubmission {
     /// keeps the fixed cadence.
     static let coalesceFlag = "DARKBLOOM_QWEN4_VERIFY_COALESCE"
 
+    /// A wide round's first K submissions commit every N dispatches: the drained GPU starts while
+    /// the host encodes. `DARKBLOOM_QWEN4_WIDE_FIRST_SPLIT=0`: off; `_OPS` N (16), `_LAYERS` K (2).
+    static let firstSplit: (operations: Int, layers: Int) = {
+        let environment = Qwen4ExpEnvironment.snapshot
+        func value(_ key: String, _ fallback: Int) -> Int {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                let value = Int(raw)
+            else { return fallback }
+            return max(0, value)
+        }
+        guard environment["DARKBLOOM_QWEN4_WIDE_FIRST_SPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+        else { return (0, 0) }
+        return (
+            value("DARKBLOOM_QWEN4_WIDE_FIRST_SPLIT_OPS", 16),
+            value("DARKBLOOM_QWEN4_WIDE_FIRST_SPLIT_LAYERS", 2)
+        )
+    }()
+
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
     /// enqueue points move.
@@ -66,7 +85,8 @@ enum Qwen4ExpLayerSubmission {
             && CBv2DeferredHostFill.current == nil && Device.defaultDevice().deviceType == .gpu
         return Plan(
             batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
-            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0)
+            every: every(environment: environment), verifyLayers: coalesce ? verifyLayers : 0,
+            firstSplit: wide && Device.defaultDevice().deviceType == .gpu ? firstSplit : (0, 0))
     }
 
     final class Plan {
@@ -78,14 +98,18 @@ enum Qwen4ExpLayerSubmission {
 
         private var failed = false
         private var verifyLayersLeft: Int
+        private let splitOperations: Int
+        private var splitLayersLeft: Int
         private var recent: (MLXArray?, MLXArray?, MLXArray?, MLXArray?) = (nil, nil, nil, nil)
         private let sharedFaultCache: PagedLayerCache?
 
         init(
             batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1,
-            verifyLayers: Int = 0
+            verifyLayers: Int = 0, firstSplit: (operations: Int, layers: Int) = (0, 0)
         ) {
             self.batchSize = batchSize
+            self.splitOperations = firstSplit.operations
+            self.splitLayersLeft = firstSplit.operations > 0 ? firstSplit.layers : 0
             self.sequenceWidth = sequenceWidth
             self.caches = caches
             self.every = max(1, every)
@@ -133,15 +157,25 @@ enum Qwen4ExpLayerSubmission {
             // later layers can register more. Never submit a stale placeholder.
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             guard healthy else { return false }
+            let split = splitLayersLeft > 0 ? splitOperations : 0
+            splitLayersLeft = max(0, splitLayersLeft - 1)
             do {
                 try withError { error in
-                    if let paired, paired.ndim == 3, paired.shape3 == hidden.shape3,
-                        paired.dtype == hidden.dtype
-                    {
-                        // Both independent four-row MoEs enter the same command buffer.
-                        asyncEval([hidden, paired])
+                    func evaluate() {
+                        if let paired, paired.ndim == 3, paired.shape3 == hidden.shape3,
+                            paired.dtype == hidden.dtype
+                        {
+                            // Both independent four-row MoEs enter the same command buffer.
+                            asyncEval([hidden, paired])
+                        } else {
+                            asyncEval([hidden])
+                        }
+                    }
+                    if split > 0 {
+                        let limits = GPU.CommandBufferLimits(operations: split, megabytes: 1 << 20)
+                        GPU.withCommandBufferLimits(limits, evaluate)
                     } else {
-                        asyncEval([hidden])
+                        evaluate()
                     }
                     try error.check()
                 }
