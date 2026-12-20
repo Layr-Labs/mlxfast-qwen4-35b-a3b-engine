@@ -456,7 +456,7 @@ extension Qwen4ExpExpertFront {
     }
 
     static func wideRouteLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
-        guard pairScalarRoute, rows % 4 == 0, (16 ... 128).contains(rows) else { return nil }
+        guard pairScalarRoute, rows % 4 == 0, (16 ... 96).contains(rows) else { return nil }
         let source = """
             constexpr bool EARLY_RANKS = true;
             const uint b_idx = threadgroup_position_in_grid.y;
@@ -493,7 +493,7 @@ extension Qwen4ExpExpertFront {
             ? "const uint expert = ids[slot];"
             : (pairScalarRoute ? scalarLaneRoute : lanesRouteSource)
         let routedBody = precomputedSums ? sumsRoutedPairSource : stockRoutedPairSource
-        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 128).contains(rows),
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 96).contains(rows),
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
         let text = baseSrc
@@ -539,7 +539,7 @@ extension Qwen4ExpExpertFront {
     static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
-        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 128).contains(rows),
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 96).contains(rows),
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
         let text = baseSrc
