@@ -1042,7 +1042,7 @@ extension Qwen4ExpPairExperts {
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
-        for n in [6, 8, 16, 24, 26] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
+        for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)

@@ -506,7 +506,7 @@ extension EngineLoopV2 {
                         drafter: mtp.drafter.verifySortMinimumAssignments),
                     after: verify.targetTokens)
             {
-                if verify.k + 1 == CBv2CopiedWide.opening, width == CBv2CopiedWide.maximumWidth,
+                if verify.k + 1 == CBv2CopiedWide.opening, width == 104,
                     targetProvider.cbv2MTPWideLeadLayers == 1
                 {
                     // The next input starts at the bonus. A correct draft

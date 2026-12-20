@@ -77,13 +77,16 @@ enum Qwen4ExpPrefillDense {
     /// The whole window and its halves (`Qwen4ExpGDNPrefill`).
     private static let parts = [512, 256]
 
+    private typealias Bank = (
+        kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, panel: Panel?
+    )
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)] = [:]
+    nonisolated(unsafe) private static var table: [ObjectIdentifier: Bank] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
-    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)? {
+    private static func entry(for bank: AnyObject) -> Bank? {
         lock.withLock { table[ObjectIdentifier(bank)] }
     }
 
@@ -102,7 +105,7 @@ enum Qwen4ExpPrefillDense {
         else { return nil }
         let rows = x.dim(-2)
         guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded)
+        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, expanded: e.expanded, panel: e.panel)
             .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
@@ -111,15 +114,17 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded)
+        return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(
-        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock, expanded: MLXArray? = nil
+        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
+        expanded: MLXArray? = nil, panel: Panel? = nil
     ) -> MLXArray {
         let rows = x.dim(0)
         if let expanded {
+            if let panel { return project(panel, kind, x, expanded) }
             let sm = 32
             let sg = kind.k == 2048 ? 4 : 2
             if rows % (sm * sg) == 0 {
@@ -174,7 +179,7 @@ enum Qwen4ExpPrefillDense {
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
 
-        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?)]()
+        var next = [ObjectIdentifier: Bank]()
         var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
@@ -192,14 +197,18 @@ enum Qwen4ExpPrefillDense {
             for (linear, q) in list {
                 if verify(kind, linear, q, variant: picked) {
                     let expanded = predecode(kind, q, linear: linear)
-                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded)
+                    next[ObjectIdentifier(linear)] = (kind, q, picked, expanded, nil)
                     same[kind, default: 0] += 1
                 } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
-                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil)
+                    next[ObjectIdentifier(linear)] = (kind, q, .stock, nil, nil)
                     same[kind, default: 0] += 1
                 } else {
                     different[kind, default: 0] += 1
                 }
+            }
+            if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL") {
+                let ids = list.map { ObjectIdentifier($0.0) }
+                preparePanel(kind, ids: ids, table: &next)
             }
         }
         lock.withLock { table = next }
@@ -362,6 +371,164 @@ enum Qwen4ExpPrefillDense {
                   const uint base=(n0 + (j+l)*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
                   const vec<T,4> bv=*(const device vec<T,4>*)(w+base);
                   for(int t=0;t<4;t++)b[l][4*v+t]=bv[t];
+                }
+                _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
+                  BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});
+              }
+            }
+            tile.store(y+m0*N+n0,N);
+            """, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
+
+    // Pack each 16x16 BF16 fragment in SIMD lane order. Keep only
+    // one representation of a bank after the load-time comparison.
+    private enum Panel: Int, CaseIterable {
+        case short, square
+        var rows: Int { self == .short ? 16 : 32 }
+    }
+
+    private static func interleave(_ kind: Kind, _ w: MLXArray) -> MLXArray {
+        // lane = y[2], x[3], y[1:0], x[2]. The innermost eight
+        // elements are the two four-element slices separated by y[3].
+        contiguous(
+            w.reshaped([kind.n / 16, 2, 2, 4, kind.k / 16, 2, 2, 4])
+                .transposed(0, 4, 2, 5, 3, 6, 1, 7)
+        ).reshaped(kind.n, kind.k)
+    }
+
+    private static func project(
+        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray
+    ) -> MLXArray {
+        let m = x.dim(0)
+        return directPanel(
+            [x, w], template: [
+                ("T", x.dtype), ("K", kind.k), ("N", kind.n),
+                ("SM", panel.rows), ("SN", 32), ("SG", 1),
+            ], grid: (kind.n, m / panel.rows, 1),
+            threadGroup: (32, 1, 1), outputShapes: [[m, kind.n]],
+            outputDTypes: [x.dtype])[0]
+    }
+
+    private static func agrees(
+        _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ bank: Bank, _ packed: MLXArray
+    ) throws -> Bool {
+        guard let flat = bank.expanded else { return false }
+        let rows = [x, x[..<256], x[256...]]
+        let a = rows.map { project(panel, kind, $0, packed) }
+        let b = rows.map { run(kind, bank.bank, $0, expanded: flat) }
+        return try Qwen4ExpGDNPrefill.sameBits(a, b)
+    }
+
+    private static func choosePanel(
+        _ kind: Kind, _ banks: [Bank]
+    ) -> Panel? {
+        guard banks.count >= 3 else { return nil }
+        let n = min(banks.count, kind.n >= 8192 ? 3 : 6)
+        guard Memory.activeMemory + n * kind.k * kind.n * 2 + (16 << 30)
+            < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        else { return nil }
+        let sample = (0 ..< n).map { banks[$0 * banks.count / n] }
+        let x = (0 ..< n).map {
+            MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8570 + $0)))
+                .asType(.bfloat16)
+        }
+        let packed = sample.compactMap { bank in bank.expanded.map { interleave(kind, $0) } }
+        guard packed.count == n, (try? checkedEval(x + packed)) != nil else { return nil }
+        var best: Panel?
+        var limit = 0.985
+        // Check and time the two read geometries on the current GPU.
+        // The full panel and both half panels share a single layout.
+        for panel in Panel.allCases {
+            let result: Double? = try? withError { fault -> Double? in
+                for i in 0 ..< n {
+                    if try !agrees(panel, kind, x[i], sample[i], packed[i]) { return nil }
+                }
+                try fault.check()
+                let race = try Qwen4ExpHCPrefillNax.minRace(
+                    pairs: 10, warmup: 2, cutoff: limit
+                ) { alt in
+                    sample.indices.map { i in
+                        let b = sample[i]
+                        return alt ? project(panel, kind, x[i], packed[i])
+                            : run(kind, b.bank, x[i], expanded: b.expanded)
+                    }
+                }
+                try fault.check()
+                guard race.won else { return nil }
+                if kind == .gdnIn || kind == .gdnOut {
+                    let halves = x.map { $0[..<256] }
+                    let half = try Qwen4ExpHCPrefillNax.minRace(
+                        pairs: 8, warmup: 1, cutoff: 0.997
+                    ) { alt in
+                        sample.indices.map { i in
+                            let b = sample[i]
+                            return alt ? project(panel, kind, halves[i], packed[i])
+                                : run(kind, b.bank, halves[i], expanded: b.expanded)
+                        }
+                    }
+                    try fault.check()
+                    guard half.won else { return nil }
+                }
+                return race.ratio
+            }
+            if let result, result < limit {
+                best = panel
+                limit = result
+            }
+        }
+        return best
+    }
+
+    private static func preparePanel(
+        _ kind: Kind, ids: [ObjectIdentifier], table: inout [ObjectIdentifier: Bank]
+    ) {
+        guard let picked = choosePanel(
+            kind, ids.compactMap { table[$0] }.filter { $0.expanded != nil }
+        ) else { return }
+        for (i, id) in ids.enumerated() {
+            guard let bank = table[id], bank.panel == nil, let w = bank.expanded else { continue }
+            let checked: MLXArray? = try? withError { fault -> MLXArray? in
+                let packed = interleave(kind, w)
+                let x = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8600 + i)))
+                    * Float(24)).asType(.bfloat16)
+                let ok = try agrees(picked, kind, x, bank, packed)
+                try fault.check()
+                return ok ? packed : nil
+            }
+            if let checked {
+                table[id] = (kind, bank.bank, bank.variant, checked, picked)
+            }
+        }
+    }
+
+    private static let directPanel = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
+        source: """
+            using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
+            constexpr int BM=SM*SG;
+            const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
+            const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
+            const uint n0 = gx * SN;
+            const short2 co = BaseNAXFrag::get_coord();
+            NAXTile<float, SM / 16, SN / 16> tile;
+            tile.clear();
+            #pragma clang loop unroll_count(16)
+            for (uint off=0; off<uint(K); off+=16u) {
+              Frag a[SM/16];
+              _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++) {
+                _Pragma("clang loop unroll(full)") for(int v=0;v<2;v++){
+                  const uint base=(m0 + i*16u+uint(co.y)+v*8u)*K+off+uint(co.x);
+                  const vec<T,4> av=*(const device vec<T,4>*)(x+base);
+                  for(int t=0;t<4;t++)a[i][4*v+t]=av[t];
+                }
+              }
+              _Pragma("clang loop unroll(full)") for(int j=0;j<SN/16;j+=2) {
+                Frag b[2];
+                const uint lane = thread_index_in_simdgroup;
+                _Pragma("clang loop unroll(full)") for (int l=0; l<2; ++l) {
+                  const uint base=(n0+(j+l)*16u)*K+off*16u+lane*8u;
+                  const vec<T,8> bv=*(const device vec<T,8>*)(w+base);
+                  for (int t=0; t<8; ++t) b[l][t]=bv[t];
                 }
                 _Pragma("clang loop unroll(full)") for(int i=0;i<SM/16;i++)
                   BaseNAXFrag::mma(tile.frag_at(i,j),tile.frag_at(i,j+1),a[i], metal::bool_constant<false>{},b[0],b[1],metal::bool_constant<true>{});

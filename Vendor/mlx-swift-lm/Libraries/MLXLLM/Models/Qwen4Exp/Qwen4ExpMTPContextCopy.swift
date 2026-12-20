@@ -176,6 +176,41 @@ final class Qwen4ExpMTPContextCopy {
     private var lastLongAnchor: Anchor?
     private var lastConfirmedResumeStart = Int.min / 2
 
+    /// After a long verbatim copy, an edit can skip a short run in
+    /// the source. Require one match for the actual new carry within
+    /// the existing realignment window and an unambiguous source.
+    /// Do not extend the span past the beginning of the repeat. Never enter the
+    /// current copy or inspect anything beyond committed host history.
+    /// This is a proposal only. Do not change the normal resume state.
+    func continuationAfterOmission(depth: Int, margin: Int) -> [Int]? {
+        guard quiet == 0, depth >= Self.minimumCopy, margin >= 0,
+            Self.resumeEnabled, Self.generalResumeEnabled, Self.realignEnabled,
+            Self.realignLongEnabled,
+            let anchor = lastLongAnchor, anchor.length == Self.maximumMatch,
+            anchor.targetEnd == tokens.count - 2, anchor.sourceEnd >= Self.maximumMatch - 1
+        else { return nil }
+        let tail = tokens.count - 1
+        let first = anchor.sourceEnd + 1
+        let last = min(first + Self.realignWindow, tail - 1)
+        let token = tokens[tail]
+        guard first < last, tokens[first] != token,
+            let at = tokens[(first + 1)...last].firstIndex(of: token),
+            !tokens[(at + 1)..<tail].contains(token),
+            !tokens[..<at].contains(token)
+        else { return nil }
+        var source = anchor.sourceEnd
+        var target = anchor.targetEnd
+        while source >= 0, tokens[source] == tokens[target] {
+            source -= 1
+            target -= 1
+        }
+        let matched = anchor.targetEnd - target
+        guard matched >= Self.maximumMatch, matched >= Self.realignLongMinMatch,
+            depth <= target - at - 2 - margin
+        else { return nil }
+        return tokens[(at + 1)...(at + depth)].map(Int.init)
+    }
+
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
     func continuousSource(depth: Int) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
@@ -195,7 +230,9 @@ final class Qwen4ExpMTPContextCopy {
     /// Reads the tokens and the index only: no anchor, resume or counter moves.
     /// A fallback only for the first opening. Do not extend past the
     /// beginning of the repeat. Disagreeing raw matches are ambiguous.
-    func unambiguousOpening(minLength: Int, lookahead: Int, margin: Int) -> ArraySlice<Int32>? {
+    func unambiguousOpening(
+        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
+    ) -> ArraySlice<Int32>? {
         let tail = tokens.count - 1
         guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
             margin >= 0, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
@@ -210,7 +247,9 @@ final class Qwen4ExpMTPContextCopy {
             var length = 3
             while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
             guard length >= minLength else { continue }
-            guard (tail - end) - length - 2 >= lookahead + margin else { return nil }
+            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
+                return nil
+            }
             let next = tokens[(end + 1)...(end + lookahead)]
             if let selected, !selected.elementsEqual(next) { return nil }
             selected = next

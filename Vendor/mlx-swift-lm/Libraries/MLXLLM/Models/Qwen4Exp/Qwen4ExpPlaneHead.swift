@@ -2651,7 +2651,7 @@ outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0)
 /// slices at load. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT=0`.
 static let wideExtEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT")
 private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-guard rows == 32 || rows == CBv2CopiedWide.opening || (wideExtEnabled && (rows == 64 || rows == 96 || (rows == 104 && wideSingleEnabled))),
+guard rows == 32 || rows == CBv2CopiedWide.opening || (wideExtEnabled && (rows == 64 || rows == 96 || ((rows == 104 || rows == 128) && wideSingleEnabled))),
 let wideTermsSource else { return nil }
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8
 let terms = MLXFast.metalKernel(
@@ -2733,7 +2733,7 @@ let pc = (limit + 63) / 64
 let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
 var out: [Int: Wide] = [:]
 let allWidths = wideExtEnabled
-? [32] + CBv2CopiedWide.widths.filter { $0 == 64 || $0 == 96 || ($0 == 104 && wideSingleEnabled) }.sorted()
+? [32] + CBv2CopiedWide.widths.filter { $0 == 64 || $0 == 96 || (($0 == 104 || $0 == 128) && wideSingleEnabled) }.sorted()
 : [32]
 for rows in Array(Set(allWidths + (CBv2CopiedWide.opening.map { [$0] } ?? []))).sorted() {
 let planes = rows / 8

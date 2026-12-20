@@ -824,7 +824,7 @@ enum Qwen4ExpGDNDeferred {
         switch keep {
         case 4 ... 8: return 1
         case 9 ... 16: return 2
-        case 17 ... 104: return 4
+        case 17 ... 128: return 4
         default: return 0
         }
     }
