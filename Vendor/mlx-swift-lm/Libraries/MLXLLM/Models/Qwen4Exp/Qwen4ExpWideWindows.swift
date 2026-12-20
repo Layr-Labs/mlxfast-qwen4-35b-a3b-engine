@@ -194,7 +194,8 @@ extension Qwen4ExpGDNDeferred {
         let all = Qwen4ExpWideWindows.widths + CBv2CopiedWide.widths.filter({ $0 > 32 }).sorted()
         for (rows, split) in all.map({ ($0, false) }) + (Qwen4ExpGDNWideSplit.enabled ? all.map { ($0, true) } : []) {
             if rows > 32, !passed.contains(32) { continue }
-            if split, !passed.contains(rows) { continue }
+            if !split, rows % 32 != 0 { continue }
+            if split, rows % 32 == 0, !passed.contains(rows) { continue }
             let ok = (try? withError { error -> Bool in
                 for (i, sc) in [(Float(1), Float(0.1)), (4, 1), (0.05, 0)].enumerated() {
                     func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
@@ -233,7 +234,7 @@ extension Qwen4ExpGDNDeferred {
                         got.append(fold(base: st, tape: wide.step.tape, tapeGB: wide.step.tapeGB, keep: keep, valueHeads: hv))
                     }
                     guard try Qwen4ExpWideWindows.bitEqual(want, got) else { return false }
-                    if i == 0, !split, Qwen4ExpWideWindows.foldWarmEnabled {
+                    if i == 0, (!split || rows % 32 != 0), Qwen4ExpWideWindows.foldWarmEnabled {
                         let warmed = Set(checkedKeeps)
                         for keep in 1 ..< rows where !warmed.contains(keep) {
                             try checkedEval([
@@ -244,7 +245,14 @@ extension Qwen4ExpGDNDeferred {
                 }
                 return true
             }) ?? false
-            if ok { if split { splitPassed.insert(rows) } else { passed.insert(rows) } }
+            if ok {
+                if split {
+                    splitPassed.insert(rows)
+                    if rows % 32 != 0 { passed.insert(rows) }
+                } else {
+                    passed.insert(rows)
+                }
+            }
             Qwen4ExpWideWindows.report("gdn deferred wide \(rows)\(split ? " split" : "")", ok ? "bit-exact, used" : "MISMATCH, off")
         }
         wideLock.withLock { wideRows = passed }

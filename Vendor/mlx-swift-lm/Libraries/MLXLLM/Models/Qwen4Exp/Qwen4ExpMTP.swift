@@ -1095,6 +1095,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     && copiedTokensHeld + 3 * ahead >= 24
             }
             guard copySpansBroken == 1 else { return false }
+            if Qwen4ExpInlineMTPAssistant.wideRearmImmediate,
+                copyWindowsBroken == 1, postBreakBurstsCompleted == 0, postBreakWideBurst == 0,
+                copiedTokensHeld + 3 * ahead >= 18
+            {
+                return true
+            }
             let needed =
                 postBreakBurstsCompleted == 0
                 ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
@@ -1112,7 +1118,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// to be outweighed by about four that held. `ahead`: windows in
         /// flight that are taken to hold.
         func pairPays(ahead: Int = 0) -> Bool {
-            2 * (copyWindowsHeld + ahead) + 5 >= 8 * copyWindowsBroken
+            let partialCredit = copyWindowsBroken == 1 && copiedTokensHeld >= 18 ? 2 : 0
+            return 2 * (copyWindowsHeld + partialCredit + ahead) + 5 >= 8 * copyWindowsBroken
         }
         /// Pairing (and the head work it defers) runs only inside a run of
         /// confirmed full copies, and much later again after a paired miss.
@@ -2603,14 +2610,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64 or 96; default 96): the widest
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX` (32, 64, 96 or 104; default 104): the widest
     /// round of the first burst after a break. A round counts as width / 32.
     static let postBreakMaximumWidth: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), [32, 64, 96].contains(value) else { return 96 }
+        guard let raw, let value = Int(raw), [32, 64, 96, 104].contains(value) else { return 104 }
         return value
     }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE` (default on; `0/off/false/no` disables):
+    /// after one broken span that already held at least 18 copied drafts, allow immediate
+    /// wide re-entry when a full non-short copy proposal (such as a tight realignment) is ready.
+    static let wideRearmImmediate = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE")
     static let wideRearmReprobeWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_REPROBE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2685,7 +2696,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Every held window was a full copied round of some ladder width.
         let n = state.copyWindowsHeld
         let extra = state.copiedTokensHeld - 31 * n
-        guard entering || (n > 0 && extra >= 0 && extra % 32 == 0 && extra <= 64 * n)
+        let maxExtra = max(64, CBv2CopiedWide.maximumWidth - 32)
+        guard entering || (n > 0 && extra >= 0 && extra % 8 == 0 && extra <= maxExtra * n)
         else { return false }
         let depth = ahead + (entering ? max(drafts, wideSeamReach) : drafts)
         return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil

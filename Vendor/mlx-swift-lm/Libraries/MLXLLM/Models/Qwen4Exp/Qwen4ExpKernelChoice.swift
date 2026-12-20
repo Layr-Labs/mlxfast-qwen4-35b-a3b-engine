@@ -197,6 +197,7 @@ enum Qwen4ExpKernelChoice {
         // race times three layers at once and ranks the 96-row grouped front 1.5x
         // slower, but in decode it saves about 4 ms per 96-row round. At 32 rows the
         // packets are too short to pay for the extra launches.
+        "wide grouped vs stock front 104": true,
         "wide grouped vs stock front 96": true,
         "wide grouped vs stock front 64": true,
         "wide grouped vs stock front 32": false,

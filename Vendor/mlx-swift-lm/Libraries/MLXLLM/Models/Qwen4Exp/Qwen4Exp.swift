@@ -2416,32 +2416,13 @@ final class Qwen4ExpAttention: Module {
         let gate = qg[1]
         let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
         let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
-        let prework = Qwen4QKPrework(
-            rawQueries: qRaw, rawKeys: kRaw, queryNorm: qNorm.weight,
-            keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
-            rotaryDim: ropeDims)
-        let queries: MLXArray
-        let keys: MLXArray
-        if PagedLayerCache.qwen4Pair8QKActive(qsaType), ropeDims == 64,
-            qRaw.shape == [1, 8, 16, headDim], qRaw.dtype == qsaType,
-            kRaw.shape == [1, 8, 2, headDim], kRaw.dtype == qsaType,
-            qNorm.weight.shape == [headDim], qNorm.weight.dtype == qsaType,
-            kNorm.weight.shape == [headDim], kNorm.weight.dtype == qsaType
-        {
-            queries = qRaw.transposed(0, 2, 1, 3)
-            keys = kRaw.transposed(0, 2, 1, 3)
-        } else {
-            guard let qk = Qwen4ExpQSAQKKernel.apply(
+        guard
+            let qk = Qwen4ExpQSAQKKernel.apply(
                 q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
-                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase)
-            else { return nil }
-            queries = qk.queries
-            keys = qk.keys
-        }
-        guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
+            cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
-                prework: prework)
+                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -5890,25 +5871,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 "[qwen4-verify-sdpa] fused q/k load-time self-check: "
                 + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
-            FileHandle.standardError.write(Data(line.utf8))
-        }
-        let pairQKStart = DispatchTime.now().uptimeNanoseconds
-        let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
-            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
-            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
-            rotaryDim: attention.ropeDims
-        ) { rawQueries, rawKeys, offsets in
-            Qwen4ExpQSAQKKernel.apply(
-                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
-                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
-                rotaryDim: attention.ropeDims, base: attention.ropeBase)
-        }
-        if let pairQK {
-            let pairQKMs = Double(DispatchTime.now().uptimeNanoseconds - pairQKStart) / 1e6
-            let line =
-                "[qwen4-sdpa-pair8-qk] load-time self-check: "
-                + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
-                + ", \(String(format: "%.0f", pairQKMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
     }

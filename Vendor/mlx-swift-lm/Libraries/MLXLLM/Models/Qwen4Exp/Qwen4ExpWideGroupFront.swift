@@ -80,7 +80,7 @@ enum Qwen4ExpWideGroupFront {
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
     static func launches(rows: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 96).contains(rows),
+        guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
         let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
