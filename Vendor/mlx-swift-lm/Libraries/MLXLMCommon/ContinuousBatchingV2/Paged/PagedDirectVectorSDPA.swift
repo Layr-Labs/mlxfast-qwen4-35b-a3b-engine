@@ -3169,10 +3169,12 @@ enum PagedDirectVectorSDPA {
                 if dtype == .bfloat16,
                     ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_FOLD"] != "0"
                 {
-                    for form in 1 ... 2 {
-                        let l = wideRegLaunch(
-                            dtype: dtype, width: width, hpt: 2, qMode: 2, reduce: 4, foldMode: form)
-                        if verifyAll(l) { verified.append(("h2_bf_fold\(form)", l)) }
+                    for hpt in [2, 4] {
+                        for form in 1 ... 2 {
+                            let l = wideRegLaunch(
+                                dtype: dtype, width: width, hpt: hpt, qMode: 2, reduce: 4, foldMode: form)
+                            if verifyAll(l) { verified.append(("h\(hpt)_bf_fold\(form)", l)) }
+                        }
                     }
                 }
                 if !verified.isEmpty {

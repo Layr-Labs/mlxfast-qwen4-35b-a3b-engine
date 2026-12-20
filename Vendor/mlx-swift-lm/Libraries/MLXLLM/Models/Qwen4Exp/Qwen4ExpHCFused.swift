@@ -4253,7 +4253,7 @@ else {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
-        let hpz = w == 96 ? 3 : 1
+        let hpz = w == 128 ? 4 : (w == 96 ? 3 : (w == 64 ? 2 : 1))
         let parts = w / (8 * hpz)
         // All 32 lanes own a token/stream pair. The four streams in a quad
         // still produce one channel in the same order.
@@ -4270,7 +4270,7 @@ else {
             .replacingOccurrences(of: "tg == 512u", with: "tg == 128u")
             .replacingOccurrences(of: "column = tg * 4u + sg", with: "column = tg * 16u + sg")
         // Consecutive groups reuse the same columns on each token chunk.
-        guard w <= 32 || w == 96 else { return chunk }
+        guard w <= 32 || w == 64 || w == 96 || w == 128 else { return chunk }
         return chunk
             .replacingOccurrences(of: "threadgroup_position_in_grid.z",
                 with: "(threadgroup_position_in_grid.y % \(parts)u)")
@@ -4368,7 +4368,7 @@ else {
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let linear = w <= 32 || w == 96
+                let linear = w <= 32 || w == 64 || w == 96 || w == 128
                 let up2 = uK2.prepare(template: [("T", DType.bfloat16)],
                     grid: (32, 16 * 129 * (linear ? (w == 24 ? 3 : 4) : 1), linear ? 1 : w / 8),
                     threadGroup: (32, 16, 1),

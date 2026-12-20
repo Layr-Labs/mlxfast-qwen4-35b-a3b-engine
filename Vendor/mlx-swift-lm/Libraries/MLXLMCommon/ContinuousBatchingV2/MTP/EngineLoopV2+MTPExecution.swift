@@ -114,20 +114,20 @@ package enum CBv2CopiedWide {
     package static let maximumWidth: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_MAX"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), [32, 64, 96, 104].contains(value) else { return 104 }
+        guard let raw, let value = Int(raw), [32, 64, 96, 104, 128].contains(value) else { return 128 }
         return value
     }()
     package static let depth: Int = windows == 0 ? 0 : max(4 * windows, maximumWidth) - 1
     // 32 and up only: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
     package static let widths: [Int] = {
         guard depth >= 31 else { return [] }
-        return [104, 96, 64, 32].filter { $0 <= maximumWidth } + (opening.map { [$0] } ?? [])
+        return [128, 104, 96, 64, 32].filter { $0 <= maximumWidth } + (opening.map { [$0] } ?? [])
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_OPENING` (default 24; `0/32/off`: none): the round that opens a
     /// seam-backed copy, in place of 32 rows. Its 24 tokens leave room for 104 in a 128-token
     /// block. Opening only: no other round takes this width. Read once.
     package static let opening: Int? = {
-        guard maximumWidth == 104 else { return nil }
+        guard maximumWidth >= 104 else { return nil }
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_OPENING"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return raw == nil || raw == "24" ? 24 : nil
