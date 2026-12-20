@@ -2523,6 +2523,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             return hit.proposal
         }
+        copy.diagFirstWideBreak =
+            state.copySpansBroken == 1 && state.copyWindowsBroken == 1
+            && state.copyWindowsHeld == 0
+            && state.copiedTokensHeld >= 18 && state.copiedTokensHeld < 31
         let result: (drafts: [Int], short: Bool, tiny: Bool)
         if !Qwen4ExpMTPContextCopy.gatesOnHead {
             let p = copy.proposeRound(limit: limit)
