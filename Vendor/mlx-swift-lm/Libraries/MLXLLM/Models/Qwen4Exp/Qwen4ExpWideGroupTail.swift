@@ -48,6 +48,9 @@ enum Qwen4ExpWideGroupTail {
     /// Split packet-specialized routed shapes raced against the monolithic winner.
     static let splitShapes: [(r: Int, s: Int, nr: Int)] = [(4, 2, 8), (4, 1, 8)]
 
+    // Feed each threadgroup a strided sequence of packets on dense routes.
+    static let loopPackets = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_LOOP")
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Launches]()
 
@@ -138,7 +141,7 @@ enum Qwen4ExpWideGroupTail {
             name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
             outputNames: ["y"], source: reduceSource,
             header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
-        let maxJobs = tall ? (8 * rows + 768) / 4 : 256
+        let maxJobs = loopPackets && s >= 2 ? (s == 4 ? min(112, 3 * rows) : min(160, 2 * rows + 32)) : (tall ? (8 * rows + 768) / 4 : 256)
         let tiles = 2048 / (r * s * nr)
         return Launches(
             route: routeLaunch(rows: rows, name: "qwen4_wide_group_tail_route"),
@@ -149,7 +152,7 @@ enum Qwen4ExpWideGroupTail {
             proj: routedKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("R", r), ("S", s), ("NR", nr),
-                    ("TALL", tall ? 1 : 0),
+                    ("TALL", tall ? 1 : 0), ("JG", maxJobs),
                 ],
                 grid: (32, s, tiles * maxJobs), threadGroup: (32, s, 1),
                 outputShapes: [[8 * rows, 2048]], outputDTypes: [.bfloat16]),
@@ -220,7 +223,8 @@ enum Qwen4ExpWideGroupTail {
             if wins { best = l; break }
         }
         if splitEnabled {
-            for shape in splitShapes {
+            let packetShapes = splitShapes + (loopPackets ? [(r: 4, s: 4, nr: 8)] : [])
+            for shape in packetShapes {
                 let label = "pkt_r\(shape.r)s\(shape.s)n\(shape.nr)"
                 guard let l = splitLaunches(rows: rows, form: form, r: shape.r, s: shape.s, nr: shape.nr) else {
                     notes.append("\(label) unavailable"); continue
@@ -467,7 +471,7 @@ enum Qwen4ExpWideGroupTail {
     /// packets per pass of the grid. 8 * W slots make at least 2 * W = JG
     /// packets, so no threadgroup is empty; packet j + JG follows packet j in
     /// its threadgroup. The arithmetic is the source's own.
-    static func tallSource(_ source: String, count: String, z: String) -> String? {
+    static func tallSource(_ source: String, count: String, z: String, shortSlots: Bool = false) -> String? {
         let head = """
             const uint job = \(z) / \(count), tile = \(z) % \(count);
             if (job >= job_count[0]) return;
@@ -477,6 +481,8 @@ enum Qwen4ExpWideGroupTail {
         guard source.components(separatedBy: head).count == 2,
             source.components(separatedBy: slot).count == 2
         else { return nil }
+        let read = shortSlots ? "const uint packed_slots = slots[job];"
+            : "const uint2 packed_slots = uint2(slots[2u * job], slots[2u * job + 1u]);"
         return source
             .replacingOccurrences(
                 of: head,
@@ -484,9 +490,9 @@ enum Qwen4ExpWideGroupTail {
                     const uint tile = \(z) % \(count);
                     for (uint job = \(z) / \(count); job < job_count[0]; job += uint(JG)) {
                     const uint info = jobs[job], cnt = info & 255u;
-                    const uint2 packed_slots = uint2(slots[2u * job], slots[2u * job + 1u]);
+                    \(read)
                     """)
-            .replacingOccurrences(of: slot, with: "(packed_slots[j >> 1] >> (16u * (j & 1u))) & 65535u")
+            .replacingOccurrences(of: slot, with: shortSlots ? slot : "(packed_slots[j >> 1] >> (16u * (j & 1u))) & 65535u")
             + "\n}\n"
     }
 
@@ -679,14 +685,13 @@ enum Qwen4ExpWideGroupTail {
             const device T* scores, const thread uint* sl, uint cnt,
             uint ebase, uint nb, uint lane, device T* yp) {
           ushort4 xraw[C][4];
-          float xsum[C], sco[C];
+          float xsum[C];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
             if (j < cnt) {
               xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xraw[j]);
-              sco[j] = float(scores[sl[j]]);
             } else {
-              xsum[j] = 0.0f; sco[j] = 0.0f;
+              xsum[j] = 0.0f;
               _Pragma("clang loop unroll(full)")
               for (int h = 0; h < 4; ++h) xraw[j][h] = ushort4(0);
             }
@@ -700,7 +705,7 @@ enum Qwen4ExpWideGroupTail {
         #if GT_FORM == 2
             const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
         #endif
-            float acc[C][R];
+            float acc[C * R];
             _Pragma("clang loop unroll(full)")
             for (uint r = 0; r < uint(R); ++r) {
               const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u));
@@ -733,14 +738,14 @@ enum Qwen4ExpWideGroupTail {
                 }
               }
               _Pragma("clang loop unroll(full)")
-              for (uint j = 0; j < uint(C); ++j) acc[j][r] = sc * q[j] + xsum[j] * bi;
+              for (uint j = 0; j < uint(C); ++j) acc[j * R + r] = sc * q[j] + xsum[j] * bi;
             }
-            _Pragma("clang loop unroll(full)")
-            for (uint j = 0; j < uint(C); ++j) {
-              if (j < cnt) {
-                const T value = T(qwen4_lane_sum<R>(acc[j], lane));
-                if (lane < uint(R)) yp[sl[j] * 2048u + n0 + lane] = T(float(value) * sco[j]);
-              }
+            // One butterfly per packet. Lane j*R+r writes row r of slot j.
+            // Re-read the selected scalar to avoid an array indexed by lane.
+            const T value = T(qwen4_lane_sum<C * R>(acc, lane));
+            if (lane < cnt * uint(R)) {
+              const uint j = lane / uint(R);
+              yp[sl[j] * 2048u + n0 + lane % uint(R)] = T(float(value) * float(scores[sl[j]]));
             }
           }
         }
@@ -819,12 +824,12 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    // Dedicated packet-specialized routed down (direct grid.z = maxJobs * TILES, C=1/2/4).
+    // Dedicated packet-specialized routed down (grid.z = JG * TILES, C=1/2/4).
     static let splitRoutedSource = """
         constexpr uint TILES = uint(N) / uint(S * R * NR);
         const uint z = threadgroup_position_in_grid.z;
-        const uint job = z / TILES, tile = z % TILES;
-        if (job >= job_count[0]) return;
+        const uint tile = z % TILES;
+        for (uint job = z / TILES; job < job_count[0]; job += uint(JG)) {
         const uint info = jobs[job], cnt = info & 255u;
         uint sl[4];
         if constexpr (TALL != 0) {
@@ -854,6 +859,7 @@ enum Qwen4ExpWideGroupTail {
           gt_routed_packet<T, 1, R, NR>(GT_R_ARGS);
         }
         #undef GT_R_ARGS
+        }
         """
 
     // The stock combine: eight BF16 additions in rank order, then the gated

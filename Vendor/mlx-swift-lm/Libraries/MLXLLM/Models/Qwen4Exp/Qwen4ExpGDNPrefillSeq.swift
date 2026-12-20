@@ -79,13 +79,14 @@ enum Qwen4ExpGDNPrefillSeq {
     }
 
     enum FastKind: String, CaseIterable, Sendable {
-        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v
+        case p8v, p8g1, p8g2, p8g8, p8g16, p8d2, p8d4, p4v, p8i4, p8i8
+        var compact: Bool { self == .p8i4 || self == .p8i8 }
         var rowsPerSG: Int { self == .p4v ? 8 : 4 }
         var tgSG: Int {
             switch self {
             case .p8g1: 1
             case .p8g2: 2
-            case .p8g8: 8
+            case .p8g8, .p8i8: 8
             case .p8g16: 16
             default: 4
             }
@@ -244,6 +245,7 @@ enum Qwen4ExpGDNPrefillSeq {
         guard fast != nil || plan != nil else { return nil }
         if let fast, q.dtype == .bfloat16, q.dim(1) >= minT, q.dim(3) == keyHeadDim,
             v.dim(3) == keyHeadDim, q.dim(2) > 0, v.dim(2) % q.dim(2) == 0,
+            !fast.compact || max(q.size, v.size, state.size) <= Int(UInt32.max),
             Device.defaultDevice().deviceType == .gpu
         {
             let (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
@@ -711,7 +713,7 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
             for (int c = 0; c < 8; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
             """
     }
-    let stepBody = """
+    let plainStep = """
               const size_t tk = size_t(ts) * (Hk * Dk);
               const size_t tv = size_t(ts) * (Hv * Dv);
               const size_t tg = size_t(ts) * Hv;
@@ -751,6 +753,18 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
                 oc[c] = co;
               }
         """
+    // A four-term compensated sum starts with a product added to zero.
+    // This addition has zero correction for finite products. Preserve the
+    // positive-zero add (including its effect on the sign of a zero) and
+    // keep the remaining three iterations in their original order.
+    let stepBody = kind.compact ? plainStep
+        .replacingOccurrences(
+            of: "float cs = 0.0f, cp = 0.0f;",
+            with: "st[c][0] *= gt; float cs = 0.0f + st[c][0] * kf[0], cp = 0.0f;")
+        .replacingOccurrences(
+            of: "for (int i = 0; i < 4; ++i) { st[c][i]*=gt;",
+            with: "for (int i = 1; i < 4; ++i) { st[c][i]*=gt;")
+        : plainStep
     let delay = kind == .p8d4 ? 4 : (kind == .p8d2 ? 2 : 1)
     let tgSG = kind.tgSG
     let dvExpr = tgSG > 1 ? "(threadgroup_position_in_grid.y * \(tgSG)u + sg) * 4u + rg" : "threadgroup_position_in_grid.y * 4u + rg"
@@ -801,7 +815,7 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
             }
             """
     }
-    return """
+    let source = """
         const int T = q_shape[1];
         const uint n = threadgroup_position_in_grid.z, hv = n % Hv, hk = hv / (Hv / Hk), b_idx = n / Hv;
         const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -819,6 +833,7 @@ private func gdnPrefillFastSource(_ kind: Qwen4ExpGDNPrefillSeq.FastKind) -> Str
         #pragma clang loop unroll(full)
         for (int c = 0; c < 4; ++c) *(device float4*)(state_out + sb + c * 4) = st[c];
         """
+    return kind.compact ? source.replacingOccurrences(of: "size_t", with: "uint") : source
 }
 
 extension Qwen4ExpTextModel {

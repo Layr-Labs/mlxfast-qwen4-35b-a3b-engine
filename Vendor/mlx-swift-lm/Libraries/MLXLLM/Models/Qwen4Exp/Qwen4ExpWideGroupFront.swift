@@ -98,20 +98,21 @@ enum Qwen4ExpWideGroupFront {
         // Assign adjacent gate/up row pairs to independent SIMD groups.
         // Keep the job loop for long windows: there are no empty tail packets
         // unless the route produces fewer packets than the stride.
-        let tiled = tall && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
-        let sg = tiled ? 16 : 1
-        let stride = tiled ? min(112, 2 * rows) : 2 * rows
+        let compact = rows == 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+        let tiled = (tall || compact) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
+        let sg = tiled ? (rows > 64 ? 32 : 16) : 1
+        let stride = compact ? 96 : (tiled ? min(rows > 96 ? 128 : 112, 2 * rows) : 2 * rows)
         let projText: String
-        if tall {
+        if tall || compact {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
-                projSource, count: "tiles", z: "z") else { return nil }
+                projSource, count: "tiles", z: "z", shortSlots: compact) else { return nil }
             projText = text
         } else {
             projText = projSource
         }
         let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_packets" + (tiled ? "_tiled" : tall ? "_tall" : ""),
+            name: "qwen4_wide_group_front_packets" + (compact ? "_compact" : tiled ? "_tiled" : tall ? "_tall" : ""),
             inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
             outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
         return Launches(
@@ -127,8 +128,8 @@ enum Qwen4ExpWideGroupFront {
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("SG", sg)] + (tall ? [("JG", stride)] : []),
-                grid: (32, sg, (256 / sg) * (tall ? stride : 256)), threadGroup: (32, sg, 1),
+                template: [("T", DType.bfloat16), ("SG", sg)] + (tall || compact ? [("JG", stride)] : []),
+                grid: (32, sg, (256 / sg) * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows)
     }
@@ -210,7 +211,8 @@ enum Qwen4ExpWideGroupFront {
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
-                "wide grouped vs stock front \(rows)", outputs: 5,
+                rows == 32 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_COMPACT")
+                    ? "compact grouped vs stock front 32" : "wide grouped vs stock front \(rows)", outputs: 5,
                 timeGraphConstruction: false, trials: 10, cutoff: 0.97
             ) { alt, i in
                 let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
@@ -438,7 +440,10 @@ enum Qwen4ExpWideGroupFront {
             const device T* s_r, const device T* b_r, const thread uint* sl, uint cnt,
             uint base, uint out_row, uint lane, device T* yr) {
           constexpr uint N = 512u, K = 2048u;
-          float acc[4 * C] = {};
+          // A three-slot packet uses twelve dot products. Only the final
+          // butterfly is padded, keeping its lane order and first 12 owners.
+          constexpr int PAD = C == 3 ? 16 : 4 * C;
+          float acc[PAD] = {};
           #pragma clang loop unroll(disable)
           for (uint k = 0u; k < K; k += 512u) {
             float q[4 * C] = {}, sum[C];
@@ -488,7 +493,7 @@ enum Qwen4ExpWideGroupFront {
             }
           }
           // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
-          const float s = qwen4_lane_sum<4 * C>(acc, lane);
+          const float s = qwen4_lane_sum<PAD>(acc, lane);
           const T a = T(s);
           const T b = T(simd_shuffle_down(s, ushort(2)));
           const uint j = lane >> 2, o = lane & 3u;
@@ -512,8 +517,10 @@ enum Qwen4ExpWideGroupFront {
         uint sl[4];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
-        if (cnt > 2u) {
+        if (cnt == 4u) {
           gf_packet<T, 4>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
+        } else if (cnt == 3u) {
+          gf_packet<T, 3>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
         } else if (cnt == 2u) {
           gf_packet<T, 2>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
         } else {
