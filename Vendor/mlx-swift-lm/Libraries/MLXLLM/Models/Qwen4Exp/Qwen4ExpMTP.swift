@@ -2605,6 +2605,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_64=0/off`: 32-row rounds only after a break.
     static let postBreakWide64 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_64")
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_96=0/off`: at most 64 rows after a break.
+    /// On: that first post-break round may be 96 rows where it fits the block
+    /// (`CBv2CopiedWide.alignSlack`). Width only.
+    static let postBreakWide96 = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_REARM_96")
     static let wideRearmReprobeWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_REPROBE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2696,7 +2700,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // The first burst after a break: one 64-row round instead of its two
         // 32-row rounds, over the same tokens (GordoAR, 1cf9a884).
         if state.copySpansBroken == 1 {
-            return postBreakWide64 && width == 64 && wideRearmBurst == 2
+            return postBreakWide64 && (width == 64 || (width == 96 && postBreakWide96))
+                && wideRearmBurst == 2
                 && state.postBreakWideBurst == 0 && state.postBreakBurstsCompleted == 0
                 && state.wideCopyReady(ahead: 2 * projectedPairs)
         }

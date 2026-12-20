@@ -101,8 +101,16 @@ package enum CBv2CopiedWide {
         guard width <= remaining else { return false }
         guard width > 32, alignBlock > 0 else { return true }
         let end = alignBlock * ((max(generated, 1) - 1) / alignBlock + 1) + 1
-        return generated + width <= end
+        return generated + width <= end + alignSlack
     }
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK` (default 8; `0` strict): tokens a
+    /// round wider than 32 may run past the block end. Width only. Read once.
+    package static let alignSlack: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), (0 ... 32).contains(value) else { return 8 }
+        return value
+    }()
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
     }
