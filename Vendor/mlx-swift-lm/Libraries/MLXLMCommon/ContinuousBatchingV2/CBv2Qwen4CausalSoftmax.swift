@@ -200,12 +200,11 @@ public enum CBv2Qwen4CausalSoftmax {
                                         : Limits<float>::min;
               }
             }
-            if (simd_group_id == 0) {
-              local_max[simd_lane_id] = Limits<float>::min;
-              local_normalizer[simd_lane_id] = 0;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
+            // Lane i reads the partial belonging to SIMD group i.
+            // Each SIMD group finishes the identical second reduction.
+            // Pad the unused entries in registers, so there is no startup
+            // barrier or subsequent broadcast through threadgroup memory.
+            constexpr uint groups = (KL + 127u) / 128u;
             float maxval = Limits<float>::finite_min;
             for (int i = 0; i < N_READS; i++) {
               maxval = (maxval < ld[i]) ? ld[i] : maxval;
@@ -215,15 +214,7 @@ public enum CBv2Qwen4CausalSoftmax {
               local_max[simd_group_id] = maxval;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_group_id == 0) {
-              maxval = simd_max(local_max[simd_lane_id]);
-              if (simd_lane_id == 0) {
-                local_max[0] = maxval;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            maxval = local_max[0];
-
+            maxval = simd_max(simd_lane_id < groups ? local_max[simd_lane_id] : Limits<float>::min);
             float normalizer = 0;
             for (int i = 0; i < N_READS; i++) {
               float exp_x = fast::exp(ld[i] - maxval);
@@ -235,15 +226,7 @@ public enum CBv2Qwen4CausalSoftmax {
               local_normalizer[simd_group_id] = normalizer;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_group_id == 0) {
-              normalizer = simd_sum(local_normalizer[simd_lane_id]);
-              if (simd_lane_id == 0) {
-                local_normalizer[0] = normalizer;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            normalizer = 1 / local_normalizer[0];
-
+            normalizer = 1 / simd_sum(simd_lane_id < groups ? local_normalizer[simd_lane_id] : 0.0f);
             device T* o = out + gid * size_t(axis_size) + lid * N_READS;
             if (lid * N_READS + N_READS <= axis_size) {
               for (int i = 0; i < N_READS; i++) {

@@ -11,25 +11,49 @@ import MLX
 /// keeps the ordinary chain, including when a request joins a cohort.
 package protocol CBv2MTPCopyWindowState: CBv2MTPRequestState {
     var singleRequestCopyDepth: Int? { get set }
-}
 
-/// Opt-in only. After one direct draft, finish the rest of a host-only
-/// copy without adding any device roots or changing assistant cache state.
-/// Nil must leave the ordinary draft loop ready for the second step.
-package protocol CBv2MTPHostCopyWindowState: CBv2MTPCopyWindowState {
-    func finishHostCopy(seed: Int32, depth: Int) throws -> MLXArray?
+    /// Commit only after the entire copied window was built and its first draft
+    /// was checked against the round's concrete seed step. A nil result leaves
+    /// the ordinary loop at the same step and with the same roots.
+    func packRemainingDrafts(
+        depth: Int, _ build: ([Int]) throws -> MLXArray?
+    ) rethrows -> MLXArray?
 }
 
 /// Only the exact, already-built singleton window can opt into an earlier
 /// first layer. No token, request or MLX object survives the synchronous call.
 package enum CBv2CopiedVerify {
+    static let packedSuffix = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PACKED_SUFFIX"] != "0"
+
+    // Read the already available token from the real first step. Never force
+    // evaluation to qualify a window. The seed and every draft fit Int32.
+    static func checkedWindow(
+        _ drafts: [Int], seed: Int32, first: MLXArray
+    ) throws -> MLXArray? {
+        try withError { fault -> MLXArray? in
+            guard let head = drafts.first, first.dtype == .int32,
+                first.ndim == 1, first.dim(0) == 1,
+                let info = try first.evaluatedBufferInfo(), info.isRowContiguous,
+                info.dataOffset == 0, info.dataElements == 1, info.allocatedBytes >= 4,
+                let data = mlx_array_data_int32(first.ctx),
+                withExtendedLifetime(first, { Int(data.pointee) }) == head
+            else { return nil }
+            var words: [Int32] = []
+            words.reserveCapacity(drafts.count + 1)
+            words.append(seed)
+            for value in drafts {
+                guard let exact = Int32(exactly: value) else { return nil }
+                words.append(exact)
+            }
+            let window = MLXArray(words, [1, words.count])
+            try fault.check()
+            guard window.dtype == .int32, window.shape == [1, words.count] else { return nil }
+            return window
+        }
+    }
+
     static let enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_PACK", default: "1"] == "1"
-    static let bulkCopy: Bool = {
-        let value = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_BULK_COPY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(value ?? "")
-    }()
     private static let earlyMixer =
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT", default: "1"] == "1"
@@ -975,6 +999,7 @@ extension EngineLoopV2 {
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
         var copiedWindow: MLXArray?
+        var hostSuffix = false
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
@@ -1010,7 +1035,8 @@ extension EngineLoopV2 {
                 seedColumn[$0 ..< $0 + 1, 0...]
             }
             var currentHidden = carryHiddens
-            func packableCopyState() -> (any CBv2MTPCopyWindowState)? {
+            var allDirect = singleton && batch == 1
+            func packingState() -> (any CBv2MTPCopyWindowState)? {
                 guard CBv2CopiedVerify.enabled,
                     let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,
                     state.singleRequestCopyDepth == plannedDepth, stateful.roundUsesCopiedDrafts(state),
@@ -1024,7 +1050,6 @@ extension EngineLoopV2 {
                 else { return nil }
                 return state
             }
-            var allDirect = singleton && batch == 1
             for draftIndex in 0 ..< k {
                 var nextRows: [MLXArray] = []
                 var nextHiddens: [MLXArray] = []
@@ -1107,6 +1132,20 @@ extension EngineLoopV2 {
                     }
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                if draftIndex == 0, allDirect, CBv2CopiedVerify.packedSuffix,
+                    CBv2CopiedWide.widths.contains(plannedDepth + 1),
+                    seedColumn.dtype == .int32, seedColumn.shape == [1, 1],
+                    let first = nextRows.first, let state = packingState()
+                {
+                    let seed = seedTokens[0]
+                    if let full = try state.packRemainingDrafts(depth: plannedDepth, { ids in
+                        try CBv2CopiedVerify.checkedWindow(ids, seed: seed, first: first)
+                    }) {
+                        copiedWindow = full
+                        hostSuffix = true
+                        break
+                    }
+                }
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
@@ -1120,23 +1159,9 @@ extension EngineLoopV2 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
                 }
-                // The first step has collected every independent assistant
-                // root. A host-only suffix adds just copied Int32 values.
-                // Avoid accumulating all earlier roots again for each draft.
-                if draftIndex == 0, allDirect, CBv2CopiedWide.widths.contains(plannedDepth + 1),
-                    CBv2CopiedVerify.bulkCopy,
-                    let state = packableCopyState() as? any CBv2MTPHostCopyWindowState,
-                    let window = try state.finishHostCopy(seed: seedTokens[0], depth: plannedDepth)
-                {
-                    // Keep real columns for a serial fallback. The rectangular
-                    // verifier consumes the packed window directly.
-                    draftSteps = Array(window.split(parts: plannedDepth + 1, axis: 1).dropFirst())
-                    copiedWindow = window
-                    break
-                }
             }
             if copiedWindow == nil, allDirect, draftSteps.count == plannedDepth,
-                packableCopyState() != nil
+                packingState() != nil
             {
                 copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
             }
@@ -1173,7 +1198,7 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        if draftSteps.count < plannedDepth {
+        if !hostSuffix && draftSteps.count < plannedDepth {
             // A narrowed round: return the unused speculative tokens and keep
             // the round mark equal to the window's depth.
             k = draftSteps.count
@@ -1182,15 +1207,20 @@ extension EngineLoopV2 {
                 mtp.markRound(row.rec.id, k: k)
             }
         }
-        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+        let targetColumns: CBv2VerificationColumns
+        if hostSuffix, let copiedWindow {
+            targetColumns = .packed(copiedWindow)
+        } else {
+            targetColumns = .arrays([seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) })
+        }
         let canPackTokens =
             batch == 1 && !draftSteps.isEmpty && seedColumn.ndim == 2
             && seedColumn.dim(0) == 1 && seedColumn.dim(1) == 1
             && seedColumn.dtype == .int32 && draftSteps.allSatisfy { $0.dtype == .int32 }
         let packedTokens: MLXArray?
         let draftIDs: MLXArray
-        if canPackTokens {
-            let packed = copiedWindow ?? concatenated(targetColumns, axis: 1)
+        if hostSuffix || canPackTokens {
+            let packed = copiedWindow ?? concatenated(targetColumns.unpacked, axis: 1)
             packedTokens = packed
             draftIDs = packed[0..., 1...]
         } else {

@@ -4,6 +4,34 @@
 
 import MLX
 
+/// A packed verification round already has every token. A serial fallback
+/// still receives a genuine one-column view at each index. Keep the existing
+/// arrays available unchanged in all other modes.
+enum CBv2VerificationColumns: RandomAccessCollection {
+    case arrays([MLXArray])
+    case packed(MLXArray)
+
+    var startIndex: Int { 0 }
+    var endIndex: Int {
+        switch self {
+        case .arrays(let a): return a.count
+        case .packed(let x): return x.dim(1)
+        }
+    }
+    subscript(position: Int) -> MLXArray {
+        switch self {
+        case .arrays(let a): return a[position]
+        case .packed(let x): return x[0..., position ..< (position + 1)]
+        }
+    }
+    var unpacked: [MLXArray] {
+        switch self {
+        case .arrays(let a): return a
+        case .packed(let x): return x.split(parts: x.dim(1), axis: 1)
+        }
+    }
+}
+
 extension EngineLoopV2 {
 
     /// Serial mode is the chip-independent authority path: every column
@@ -37,7 +65,7 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
+        columns: CBv2VerificationColumns, rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
         packedTokens: MLXArray? = nil,
         hostVerifyTokens: [Int]? = nil,
         copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
@@ -420,7 +448,7 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularColumnsAsRows = false
                 }
             }
-            let tokens = packedTokens ?? concatenated(columns, axis: 1)
+            let tokens = packedTokens ?? concatenated(columns.unpacked, axis: 1)
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current

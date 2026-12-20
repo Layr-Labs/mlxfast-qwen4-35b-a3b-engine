@@ -128,7 +128,7 @@ enum Qwen4ExpWideGroupFront {
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("SG", sg)] + (tall || compact ? [("JG", stride)] : []),
+                template: [("T", DType.bfloat16), ("SG", sg), ("JG", stride)],
                 grid: (32, sg, (256 / sg) * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows)
@@ -508,7 +508,14 @@ enum Qwen4ExpWideGroupFront {
 
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
-        const uint z = threadgroup_position_in_grid.z * uint(SG) + simdgroup_index_in_threadgroup;
+        // Swizzle full groups only. Walk four row tiles from a packet,
+        // then visit the next packet before crossing to the next half.
+        constexpr uint B = SG == 32 && JG == 128 ? 32u : 1u;
+        constexpr uint TILES = 256u / uint(SG), F = 4u;
+        const uint tid = threadgroup_position_in_grid.z;
+        const uint p = (tid / (B * TILES)) * B + (tid / F) % B;
+        const uint v = ((tid / (B * F)) % (TILES / F)) * F + tid % F;
+        const uint z = p * 256u + v * uint(SG) + simdgroup_index_in_threadgroup;
         const uint tiles = 256u;
         const uint job = z / tiles, tile = z % tiles;
         if (job >= job_count[0]) return;

@@ -1153,7 +1153,7 @@ enum PagedDirectVectorSDPA {
         header: fastHeader)
 
     private static let wideRegKernelSource = """
-        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT, RB = 2;
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT, RB = REDUCE_BLOCK;
         threadgroup float outputs[RB][BN * BD];
         const int hg_idx = int(threadgroup_position_in_grid.x);
         const int tok = int(threadgroup_position_in_grid.y);
@@ -1309,21 +1309,48 @@ enum PagedDirectVectorSDPA {
           sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
-        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
+        const uint col = FOLD_MODE == 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
+        const uint xw = simd_lid * uint(BD) + col;
+        const uint xr = simd_gid * uint(BD) + col;
         #pragma clang loop unroll(full)
         for (int qi = 0; qi < NQ; ++qi) {
           const float fac = fac_all[qi], total_sum = sum_all[qi];
           float acc = 0.0f;
           _Pragma("clang loop unroll(full)")
           for (int c0 = 0; c0 < 8; c0 += RB) {
-            if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("clang loop unroll(full)") for (int b = 0; b < RB; ++b) outputs[b][xw] = o[qi][c0 + b];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("clang loop unroll(full)")
-            for (int b = 0; b < RB; ++b) {
-              const float total = simd_sum(outputs[b][xr] * fac);
-              acc = jl == (c0 + b) ? total : acc;
+            if constexpr (FOLD_MODE != 0) {
+              // Consecutive chunks transpose in opposite directions. A thread
+              // overwrites only its previous read address. Both mappings are
+              // one-to-one, so only the publication barrier is required.
+              static_assert(RB == 4, "The folded transpose uses four components");
+              const uint dst = c0 == 0 ? xw : xr;
+              const uint src = c0 == 0 ? xr : xw;
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < 4; ++b) outputs[b][dst] = o[qi][c0+b];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              // Each lane needs only component (lane mod 4). Follow the usual
+              // XOR butterfly, sharing exchanges across the four reductions.
+              const bool odd = (simd_lid & 1u) != 0u;
+              const bool high = (simd_lid & 2u) != 0u;
+              const float2 evens = float2(outputs[0][src], outputs[2][src]) * fac;
+              const float2 odds = float2(outputs[1][src], outputs[3][src]) * fac;
+              const float2 half_sums = (odd ? odds : evens)
+                + simd_shuffle_xor(odd ? evens : odds, ushort(1));
+              float val4 = (high ? half_sums.y : half_sums.x)
+                + simd_shuffle_xor(high ? half_sums.x : half_sums.y, ushort(2));
+              _Pragma("clang loop unroll(full)")
+              for (int bit = 4; bit < 32; bit *= 2)
+                val4 = val4 + simd_shuffle_xor(val4, ushort(bit));
+              if ((jl & 4) == c0) acc = val4;
+            } else {
+              if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)") for (int b = 0; b < RB; ++b) outputs[b][xw] = o[qi][c0 + b];
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              _Pragma("clang loop unroll(full)")
+              for (int b = 0; b < RB; ++b) {
+                const float total = simd_sum(outputs[b][xr] * fac);
+                acc = jl == (c0 + b) ? total : acc;
+              }
             }
           }
           const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
@@ -1351,16 +1378,16 @@ enum PagedDirectVectorSDPA {
         }
     }
 
-    private static func wideRegLaunch(dtype: DType, width: Int, hpt: Int, qMode: Int) -> MLXFast.MLXFastKernel.Launch {
+    private static func wideRegLaunch(dtype: DType, width: Int, hpt: Int, qMode: Int, reduce: Int = 2, foldMode: Int = 0) -> MLXFast.MLXFastKernel.Launch {
         cachedLaunch(
             for: LaunchKey(
                 dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
-                rotaryDim: 0, variant: 10 + hpt * 4 + qMode)
+                rotaryDim: 0, variant: 10 + hpt * 4 + qMode + 64 * reduce + 512 * foldMode)
         ) {
             wideRegKernel.prepare(
                 template: [
                     ("T", dtype), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8),
-                    ("HPT", hpt), ("QMODE", qMode),
+                    ("HPT", hpt), ("QMODE", qMode), ("REDUCE_BLOCK", reduce), ("FOLD_MODE", foldMode),
                 ],
                 grid: (1024 * (16 / hpt), width, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[1, width, 16 * headDim], [1], [1]],
@@ -3126,20 +3153,37 @@ enum PagedDirectVectorSDPA {
             var picked = stock
             var pickName = "stock"
             if same, wideRegMode != "off" {
-                let regSpecs: [(name: String, hpt: Int, qMode: Int)] = [
-                    ("h4_bf", 4, 2), ("h2_f32", 2, 1),
+                // Up to 16 KiB of scratch for the lane transpose. Four
+                // components per step halve the number of barrier pairs.
+                let regSpecs: [(name: String, hpt: Int, qMode: Int, block: Int)] = [
+                    ("h4_bf", 4, 2, 2), ("h2_f32", 2, 1, 2),
+                    ("h2_bf", 2, 2, 2), ("h1_f32", 1, 1, 2),
+                    ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4),
+                    ("h1_f32_r4", 1, 1, 4),
                 ]
                 var verified = [(name: String, launch: MLXFast.MLXFastKernel.Launch)]()
                 for sp in regSpecs {
-                    let l = wideRegLaunch(dtype: dtype, width: width, hpt: sp.hpt, qMode: sp.qMode)
+                    let l = wideRegLaunch(dtype: dtype, width: width, hpt: sp.hpt, qMode: sp.qMode, reduce: sp.block)
                     if verifyAll(l) { verified.append((sp.name, l)) }
+                }
+                if dtype == .bfloat16,
+                    ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_FOLD"] != "0"
+                {
+                    for form in 1 ... 2 {
+                        let l = wideRegLaunch(
+                            dtype: dtype, width: width, hpt: 2, qMode: 2, reduce: 4, foldMode: form)
+                        if verifyAll(l) { verified.append(("h2_bf_fold\(form)", l)) }
+                    }
                 }
                 if !verified.isEmpty {
                     if wideRegMode == "force" {
                         picked = verified[0].launch; pickName = verified[0].name
                     } else {
-                        // Race verified register-Q candidates against stock across 8 cold segments at F=2048.
-                        let frontier = 2048, segs = 8, kvH = 2, qH = 16
+                        // Keep the race inside the same page and shuffle
+                        // bounds as serving. A SIMD group sees at most 32
+                        // page broadcasts. Rotate through disjoint segments.
+                        let frontier = (maximumKeys - width) * 3 / 4
+                        let segs = 24, kvH = 2, qH = 16
                         let rp = (frontier + width + pageSize - 1) / pageSize, sp = rp + 3
                         let vo = sp * kvH * pageSize * headDim, b0 = 5
                         let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
@@ -3176,7 +3220,7 @@ enum PagedDirectVectorSDPA {
                             }
                         }
                         FileHandle.standardError.write(Data(
-                            "[qwen4-sdpa-wide] \(dtype) W=\(width) race(F=2048): \(raceNotes.joined(separator: ", ")) -> \(pickName)\n".utf8))
+                            "[qwen4-sdpa-wide] \(dtype) W=\(width) race(F=\(frontier)): \(raceNotes.joined(separator: ", ")) -> \(pickName)\n".utf8))
                     }
                 }
             }
