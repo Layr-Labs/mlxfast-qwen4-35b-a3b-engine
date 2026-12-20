@@ -486,19 +486,25 @@ extension Qwen4ExpExpertFront {
     }
 
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SINGLE_READ=0` keeps one read of the shared expert per row.
-    static let wideSharedFoldEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SINGLE_READ")
+    static let wideSharedFoldEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_WIDE_SHARED_SINGLE_READ")
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_ST4=0` restores 2x8 folded shared accumulators.
+    static let wideSharedSt4 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_ST4")
     /// Shared-expert output rows and window rows a threadgroup of `foldShared` takes.
-    private static let sharedR = 2, sharedT = 8
+    private static var sharedR: Int { wideSharedSt4 ? 1 : 2 }
+    private static var sharedT: Int { wideSharedSt4 ? 4 : 8 }
     /// Grid slices of the folded shared tiles and the router tiles of `rows` rows.
     private static func sharedSlices(_ rows: Int) -> Int {
         ((512 / sharedR + 1) * (rows / sharedT) + rows - 1) / rows
     }
 
-    /// The four-row front text with the shared expert read once per eight window rows, not once
-    /// per row. The units are packed into the first grid slices; each output keeps the stock
+    /// The four-row front text with the shared expert read once per `sharedT` window rows, not
+    /// once per row. The units are packed into the first grid slices; each output keeps the stock
     /// loads, products, order and sum. Nil where the text is not as expected.
     private static func foldShared(_ source: String, rows: Int) -> String? {
-        guard rows % sharedT == 0, source.contains("qwen4_lane_sum<8>(v4, lane)") else { return nil }
+        guard rows % sharedT == 0, source.contains("qwen4_lane_sum<8>(v4, lane)") else {
+            return nil
+        }
         let z = sharedSlices(rows)
         var text = source
         for (old, new) in [
@@ -521,14 +527,20 @@ extension Qwen4ExpExpertFront {
                   float ga[ST * SR] = {}, ua[ST * SR] = {};
                   #pragma clang loop unroll(disable)
                   for (int k = 0; k < K_SIZE; k += 256) {
-                    uint2 gw[SR], uw[SR];
+                    float4 glo[SR], ghi[SR], ulo[SR], uhi[SR];
                     float gs[SR], gb[SR], us[SR], ub[SR];
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < SR; ++r) {
                       const int o = (tile * SR + r) * K_SIZE + k + int(lane) * 8;
                       const int q = (tile * SR + r) * (K_SIZE / GS) + k / GS + int(lane) / (GS / 8);
-                      gw[r] = uint2(*(const device packed_uint2*)((const device uint8_t*)w_g + o));
-                      uw[r] = uint2(*(const device packed_uint2*)((const device uint8_t*)w_u + o));
+                      const device uint8_t* gp = (const device uint8_t*)w_g + o;
+                      const device uint8_t* up = (const device uint8_t*)w_u + o;
+                      const uint2 gw = uint2(*(const device packed_uint2*)gp);
+                      const uint2 uw = uint2(*(const device packed_uint2*)up);
+                      glo[r] = float4(half4(as_type<uchar4>(gw.x)));
+                      ghi[r] = float4(half4(as_type<uchar4>(gw.y)));
+                      ulo[r] = float4(half4(as_type<uchar4>(uw.x)));
+                      uhi[r] = float4(half4(as_type<uchar4>(uw.y)));
                       gs[r] = float(s_g[q]); gb[r] = float(b_g[q]); us[r] = float(s_u[q]); ub[r] = float(b_u[q]);
                     }
                     _Pragma("clang loop unroll(full)")
@@ -537,8 +549,19 @@ extension Qwen4ExpExpertFront {
                       const float sum = pair_load_vector8<T>(x + (t0 + i) * K_SIZE + k + int(lane) * 8, xv);
                       _Pragma("clang loop unroll(full)")
                       for (int r = 0; r < SR; ++r) {
-                        ga[i * SR + r] += pair_qdot8(gw[r], xv, gs[r], gb[r], sum);
-                        ua[i * SR + r] += pair_qdot8(uw[r], xv, us[r], ub[r], sum);
+                        float g_acc = 0.0f, u_acc = 0.0f;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; ++j) {
+                          g_acc += xv[j] * glo[r][j];
+                          u_acc += xv[j] * ulo[r][j];
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; ++j) {
+                          g_acc += xv[4 + j] * ghi[r][j];
+                          u_acc += xv[4 + j] * uhi[r][j];
+                        }
+                        ga[i * SR + r] += gs[r] * g_acc + sum * gb[r];
+                        ua[i * SR + r] += us[r] * u_acc + sum * ub[r];
                       }
                     }
                   }
@@ -710,7 +733,7 @@ extension Qwen4ExpExpertFront {
     /// Headers and route source the grouped wide front reuses.
     static func wideLanesHeader() -> String? { lanesHeader }
     static func wideGroupedHeader() -> String? { lanesHeader + "\n" + pairHeader }
-    static func wideScalarRouteSource() -> String? { pairScalarRoute ? scalarLaneRoute : nil }
+    static func wideScalarRouteSource() -> String? { pairScalarRoute ? wideAllRanksRoute : nil }
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
@@ -2473,8 +2496,9 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
         """
 
-    // One-group route. Rank information is distributed over output lanes.
-    private static let scalarLaneRoute = """
+    // BF16 route keys shared by the variable-rank and all-ranks paths.
+    // Start with the vector softmax from 04c19239, without the key offset.
+    private static let routeKeyPrefix = """
         // Each lane holds MLX softmax threads l and 32+l. Keep their sum
         // order. All lanes have both partial sums, so add them locally.
         uint expert;
@@ -2496,24 +2520,77 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           const float n0 = simd_sum(v0.x + v0.y + v0.z + v0.w);
           const float n1 = simd_sum(v1.x + v1.y + v1.z + v1.w);
           const float normalizer = 1 / (n0 + n1);
-          const uint4 ids = lane * 4u + uint4(1, 2, 3, 4);
+          // Expert IDs fit below the BF16 probability bits. Even on an
+          // all-zero row, the eighth-largest key is at least 248, so
+          // a zero can safely stand for an exhausted list.
+          const uint4 ids = lane * 4u + uint4(0, 1, 2, 3);
           const uint4 a = as_type<uint4>(float4(bfloat4(v0 * normalizer))) | ids;
           const uint4 b = as_type<uint4>(float4(bfloat4(v1 * normalizer))) | (ids + 128u);
-          // Each key includes a unique ID. The previous winner bounds all remaining keys.
-          uint own = 0u;
-          uint winner = ~0u;
+        """
+
+    private static let scalarLaneRoute = routeKeyPrefix + "\n" + """
+          // Routed tiles ask for different ranks. Compare four pair
+          // leaders and advance only the pair that supplied the winner.
+          const uint4 hi = max(a, b), lo = min(a, b);
+          uint4 best = hi;
+          uint own = 0u, winner;
           for (int output = 7; output >= k; --output) {
-            const uint4 best = max(select(uint4(0), a, a < winner), select(uint4(0), b, b < winner));
             const uint2 pair = max(best.xy, best.zw);
             winner = simd_max(max(pair.x, pair.y));
-            if (int(lane) == output) own = winner - 1u;
+            if (int(lane) == output) own = winner;
+            best = select(best, select(uint4(0u), lo, lo < winner), best == winner);
           }
-          expert = (winner - 1u) & 0xFFFFu;
+          expert = winner & 0xFFFFu;
           if (t == 0 && sg == 0) {
             const float prob = as_type<float>(own & 0xFFFF0000u);
             bfloat denominator = bfloat(0.0f);
-            for (int output=0; output<8; ++output) {
+            for (int output = 0; output < 8; ++output) {
               denominator = bfloat(float(denominator) + simd_shuffle(prob, ushort(output)));
+            }
+            if (lane < 8) {
+              ids_out[int(b_idx) * 8 + int(lane)] = own & 0xFFFFu;
+              scores_out[int(b_idx) * 8 + int(lane)] = bfloat(prob / float(denominator));
+            }
+          }
+        }
+        """
+
+    // The wide grouping launch always consumes all eight ranks. Save the
+    // selected probabilities before shifting to avoid eight more shuffles.
+    private static let wideAllRanksRoute = routeKeyPrefix + "\n" + """
+          // Sorting network in each lane. Lower keys can replace the
+          // local maximum only when this lane wins an iteration.
+          uint4 h = max(a, b), l = min(a, b);
+          uint4 x = max(h, h.zwxy), y = min(h, h.zwxy);
+          uint4 m = max(l, l.zwxy), n = min(l, l.zwxy);
+          // A, B, C, D are two descending four-element columns.
+          // Merge those columns with the odd-even merge network.
+          uint2 A = x.xy, B = max(y.xy, m.xy), C = min(y.xy, m.xy), D = n.xy;
+          uint p = max(A.x, A.y), ti = min(A.x, A.y);
+          uint q = max(B.x, B.y), u = min(B.x, B.y);
+          uint r = max(C.x, C.y), v = min(C.x, C.y);
+          uint z = max(D.x, D.y), w = min(D.x, D.y);
+          uint e = max(ti, r), g = min(ti, r);
+          uint j = max(u, z), f = min(u, z);
+          uint4 top = uint4(p, max(q, e), min(q, e), max(g, j));
+          uint4 low = uint4(min(g, j), max(v, f), min(v, f), w);
+          uint own = 0u, winner;
+          float picked[8];
+          _Pragma("clang loop unroll(full)")
+          for (int output = 7; output >= 0; --output) {
+            winner = simd_max(top.x);
+            bool hit = winner == top.x;
+            if (int(lane) == output) own = winner;
+            picked[output] = as_type<float>(winner & 0xFFFF0000u);
+            top = hit ? uint4(top.yzw, low.x) : top;
+            low = hit ? uint4(low.yzw, 0u) : low;
+          }
+          expert = winner & 0xFFFFu;
+          if (t == 0 && sg == 0) {
+            const float prob = as_type<float>(own & 0xFFFF0000u);
+            bfloat denominator = bfloat(0.0f);
+            for (int output = 0; output < 8; ++output) {
+              denominator = bfloat(float(denominator) + picked[output]);
             }
             if (lane < 8) {
               ids_out[int(b_idx) * 8 + int(lane)] = own & 0xFFFFu;
