@@ -3215,7 +3215,7 @@ enum PagedDirectVectorSDPA {
                             ratios.sort()
                             let med = ratios[ratios.count / 2]
                             raceNotes.append(String(format: "%@=%.4f", cand.name, med))
-                            if med < 0.97 && med < bestRatio {
+                            if med < 0.985 && med < bestRatio {
                                 bestRatio = med; picked = cand.launch; pickName = cand.name
                             }
                         }

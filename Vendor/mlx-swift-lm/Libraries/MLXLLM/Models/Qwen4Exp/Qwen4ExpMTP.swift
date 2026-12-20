@@ -2802,10 +2802,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         else { return nil }
         if Self.seamForbids(copy, width: width) { return nil }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
-        // The short opening replaces the 32-row one wherever the target serves it.
+        // The short opening replaces the 32-row one wherever the target serves it,
+        // unless the copy already sees an opening seam jump inside the first 22 drafts.
         if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
             state.copiedTokensHeld == 0,
-            target.cbv2ServesWideVerify(width: opening, position: copy.count - 1)
+            target.cbv2ServesWideVerify(width: opening, position: copy.count - 1),
+            copy.hasOpeningSeamJump(depth: 22)
         { return nil }
         guard
             Self.wideSeamAdmits(state: state, copy: copy, width: width)
@@ -3977,7 +3979,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 let copy = state.contextCopy
             {
                 state.openingShortfall = 32 - opening
-                if let source = copy.seamSource(depth: opening, margin: 0), let next = source.last {
+                if let source = copy.rawSeamSource(depth: opening, margin: 0), let next = source.last {
                     state.openingNext = (copy.count + opening - 1, next)
                 }
             }

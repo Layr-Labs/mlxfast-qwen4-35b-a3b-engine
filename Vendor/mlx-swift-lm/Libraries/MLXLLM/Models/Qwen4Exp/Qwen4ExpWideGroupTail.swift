@@ -213,7 +213,7 @@ enum Qwen4ExpWideGroupTail {
             let wins = (try? withError { _ in
                 try Qwen4ExpKernelChoice.preferAlternative(
                     "wide grouped vs stock tail \(rows)", outputs: 1, timeGraphConstruction: false,
-                    trials: 10, cutoff: 0.97
+                    trials: 10, cutoff: 0.985
                 ) { alt, i in
                     let y = alt ? run(l, cases[i]) : stock(cases[i]).first
                     return y.map { [$0] } ?? []
