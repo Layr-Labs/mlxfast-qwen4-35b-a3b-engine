@@ -450,13 +450,78 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
+    // The packet layout is shared by the grouped front and down projection.
+    // Order within an expert is free. Each original token/rank owns its result.
+    private static let packetOffsets = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PACKET_OFFSETS")
+    private static let packetRouteSource = """
+        constexpr uint SLOTS = uint(W) * 8u, PASSES = (SLOTS + 255u) / 256u;
+        constexpr uint ROOM = SLOTS + 3u * 256u;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tid = sg * 32u + lane;
+        threadgroup atomic_uint counts[256];
+        threadgroup uint base[256], totals[8];
+        // Each expert can leave at most three padding slots. Clear
+        // those slots too, including the last packet of a short bucket.
+        threadgroup ushort4 packet[ROOM / 4u];
+        for (uint k = tid; k < ROOM / 4u; k += 256u) packet[k] = ushort4(0);
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint expert[PASSES], pos[PASSES];
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0; q < PASSES; ++q) {
+          const uint at = tid + 256u * q;
+          if (at < SLOTS) {
+            const uint e = idx[at] & 255u;
+            expert[q] = e;
+            pos[q] = atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Count only whole packets. The dense slot offset is four times
+        // the packet offset, so we need only one prefix scan.
+        const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        const uint jobsHere = (count + 3u) / 4u;
+        const uint offset = simd_prefix_exclusive_sum(jobsHere);
+        if (lane == 31u) totals[sg] = offset + jobsHere;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Each SIMD group scans the eight totals without a second
+        // write to shared memory. Group zero publishes the final count.
+        const uint before = simd_prefix_exclusive_sum(lane < 8u ? totals[lane] : 0u);
+        const uint first = simd_broadcast(before, ushort(sg)) + offset;
+        if (tid == 8u) job_count[0] = before;
+        base[tid] = first * 4u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0; q < PASSES; ++q) {
+          const uint at = tid + 256u * q;
+          if (at < SLOTS) {
+            // Atomic ticket positions are unique within an expert.
+            const uint dest = base[expert[q]] + pos[q];
+            ((threadgroup ushort*)packet)[dest] = ushort(at);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < jobsHere; ++q) {
+          const uint n = min(4u, count - 4u * q);
+          const uint dst = first + q;
+          jobs[dst] = (tid << 8) | n;
+          const ushort4 group = packet[dst];
+          if constexpr (W <= 32) {
+            slots[dst] = as_type<uint>(uchar4(group));
+          } else {
+            ((device uint2*)slots)[dst] = as_type<uint2>(group);
+          }
+        }
+        """
+
     /// Expert packets over `rows` rows: `routeSource` up to 32 rows, else
     /// `tallRouteSource`, whose slot ids take 16 bits (two words per packet).
     static func routeLaunch(rows: Int, name: String) -> Launch {
         let tall = rows > 32
         let kernel = MLXFast.metalKernel(
-            name: name + (tall ? "_tall" : ""), inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: tall ? tallRouteSource : routeSource,
+            name: name + (packetOffsets ? "_packet_offsets" : (tall ? "_tall" : "")), inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"],
+            source: packetOffsets ? packetRouteSource : (tall ? tallRouteSource : routeSource),
             header: "using namespace metal;\n", ensureRowContiguous: true)
         // At most 256 experts hold 8 * rows slots, so ceil(c / 4) sums to at
         // most (8 * rows + 3 * 256) / 4.

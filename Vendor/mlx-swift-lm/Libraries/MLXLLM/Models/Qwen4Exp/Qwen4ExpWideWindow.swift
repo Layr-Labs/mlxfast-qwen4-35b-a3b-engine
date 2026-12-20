@@ -475,19 +475,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(val);
             """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    private static func sumCandidate(
-        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch
+    private static func makeSumPair(
+        w: Int, k: Int, n: Int, r: Int, t: Int, sg: Int
     ) -> SumPair? {
-        guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
-            k == 2048 || k == 4096 else { return nil }
-        // Trade an output row for token reuse when the width admits
-        // six-token tiles. The other shapes use complete quartets.
-        let t = w == 96 ? 6 : 4
-        let r = t == 6 ? 5 : (w == 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
-        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
         guard w % (sg * t) == 0 else { return nil }
         let tiles = (n + r - 1) / r
-        let pair = SumPair(
+        return SumPair(
             first: sum8.prepare(
                 template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[w, k / 8]], outputDTypes: [.float32]),
@@ -496,6 +489,13 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     ("ROWS", r), ("TOKENS", t), ("PARTS", w / (sg * t)), ("SG", sg)],
                 grid: (32, (w / t) * tiles, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
+    }
+
+    private static func sumCandidate(
+        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch
+    ) -> SumPair? {
+        guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
+            k == 2048 || k == 4096 else { return nil }
         // Keep scalar inference out of the overloaded MLX expression on Swift 6.3.
         let scales: [Float] = [0.125, 1.0, 4.0]
         var xs: [MLXArray] = []
@@ -510,28 +510,59 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             let b = all[i % all.count]
             return [xs[i % xs.count], b.0.weight, b.0.scales, b.1]
         }
-        let ok = (try? withError { fault -> Bool in
-            for i in all.indices {
-                let a = args(i)
-                let r = reference(a), y = pair(a)
-                guard r.count == 1, y.count == 1 else { return false }
-                let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
-                try checkedEval(same); try fault.check()
-                if !same.item(Bool.self) { return false }
-            }
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "wide Q8 sums\(w) \(k)x\(n)", outputs: 4,
-                timeGraphConstruction: false, trials: 12, cutoff: 0.99
-            ) { alt, i in
-                var ys = [MLXArray]()
-                for j in 0 ..< 4 {
-                    let a = args(i * 4 + j)
-                    ys += alt ? pair(a) : reference(a)
+        // Compare every tile to the original projection for correctness,
+        // and time against the best qualified implementation on this device.
+        func improves(_ pair: SumPair, over prior: SumPair?, label: String) -> Bool {
+            return (try? withError { fault -> Bool in
+                for i in all.indices {
+                    let a = args(i)
+                    let r = reference(a), y = pair(a)
+                    guard r.count == 1, y.count == 1 else { return false }
+                    let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
+                    try checkedEval(same); try fault.check()
+                    if !same.item(Bool.self) { return false }
                 }
-                return ys
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    label, outputs: 4,
+                    timeGraphConstruction: false, trials: 12, cutoff: prior == nil ? 0.99 : 0.985
+                ) { alt, i in
+                    var ys = [MLXArray]()
+                    for j in 0 ..< 4 {
+                        let a = args(i * 4 + j)
+                        if alt {
+                            ys += pair(a)
+                        } else if let prior {
+                            ys += prior(a)
+                        } else {
+                            ys += reference(a)
+                        }
+                    }
+                    return ys
+                }
+            }) ?? false
+        }
+        let t = w == 96 ? 6 : 4
+        let r = t == 6 ? 5 : (w == 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
+        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
+        let label = "wide Q8 sums\(w) \(k)x\(n)"
+        var best: SumPair?
+        if let p = makeSumPair(w: w, k: k, n: n, r: r, t: t, sg: sg),
+            improves(p, over: nil, label: label)
+        {
+            best = p
+        }
+        // Eight rows by four tokens uses every output lane. A shorter
+        // activation tile saves registers, at the cost of more weight reads
+        // than six tokens. Pick the balance per input and output width.
+        if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_FULL_TILE"), r != 8 {
+            let groups = w == 104 || (w == 32 && k == 4096) ? 2 : 8
+            if let p = makeSumPair(w: w, k: k, n: n, r: 8, t: 4, sg: groups),
+                improves(p, over: best, label: label + " 8x4")
+            {
+                best = p
             }
-        }) ?? false
-        return ok ? pair : nil
+        }
+        return best
     }
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil) -> MLXArray? {
@@ -879,6 +910,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {

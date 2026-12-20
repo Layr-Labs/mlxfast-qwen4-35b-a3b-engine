@@ -1422,6 +1422,17 @@ enum PagedDirectVectorSDPA {
             let name = form == 1 ? "f32" : "bf"
             made[form] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
         }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            // The ordinary pair8 check compares every output, both offsets
+            // and the entire updated cache before the launch is timed.
+            for mode in 1 ... 2 {
+                let name = "bf_fold\(mode)"
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+            }
+        }
         return made
     }()
 

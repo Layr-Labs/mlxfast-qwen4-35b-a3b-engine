@@ -208,7 +208,14 @@ extension Qwen4ExpGDNDeferred {
                     try checkedEval([p, cv, st])
                     let qkv = p[0..., 0..., 0 ..< ch], z = p[0..., 0..., ch ..< end].reshaped(1, rows, hv, 128)
                     let b = p[0..., 0..., end ..< (end + hv)], a = p[0..., 0..., (end + hv) ..< (end + 2 * hv)]
-                    if i == 0 { raceCase = [qkv, z, a, b, cv, st] }
+                    if i == 0 {
+                        raceCase = [qkv, z, a, b, cv, st]
+                        if split, hk == 16, hv == 32, ch == 8192 {
+                            Qwen4ExpGDNWideSplit.prepareRolling(rows, [
+                                qkv, a, b, cv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qS.reshaped([1]),
+                            ])
+                        }
+                    }
                     guard let wide = wideStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: cv, ssm: st, checking: true, split: split) else { return false }
                     var chained = [Step](), starts = [MLXArray](), c = cv, s = st
                     for w in 0 ..< rows / 4 {
@@ -277,7 +284,12 @@ enum Qwen4ExpGDNWideSplit {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var rows: Set<Int> = []
     static func covers(_ w: Int) -> Bool { lock.withLock { rows.contains(w) } }
-    static func publish(_ r: Set<Int>) { lock.withLock { rows = r } }
+    static func publish(_ r: Set<Int>) {
+        lock.withLock {
+            rows = r
+            if r.isEmpty { launches.removeAll() }
+        }
+    }
 
     private static let header = Qwen4ExpGDNPackedWindow.header
         + (Qwen4ExpLaneSums.on("gdn") ? "" : Qwen4ExpLaneSums.header)
@@ -286,26 +298,86 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["qkv", "ga", "gb", "st", "cw", "alog", "dtb", "qs"],
         outputNames: ["conv_stack", "tape", "tape_gb"], source: producerSource, header: header,
         ensureRowContiguous: false)
+    private static let rollingEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_ROLLING_ROWS")
+    private static let rolling = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_rolling_rows",
+        inputNames: ["qkv", "ga", "gb", "st", "cw", "alog", "dtb", "qs"],
+        outputNames: ["conv_stack", "tape", "tape_gb"], source: rollingSource, header: header,
+        ensureRowContiguous: false)
+    private static let quadDelta = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_QUAD_DELTA")
     private static let recurrence = MLXFast.metalKernel(
-        name: "qwen4_gdn_wide_split_state", inputNames: ["state_in", "tape", "tape_gb"],
-        outputNames: ["y", "state_final"], source: recurrenceSource, header: header,
+        name: quadDelta ? "qwen4_gdn_wide_split_quad_delta" : "qwen4_gdn_wide_split_state",
+        inputNames: ["state_in", "tape", "tape_gb"],
+        outputNames: ["y", "state_final"], source: recurrenceSource,
+        header: header + (quadDelta ? "\n#define QWEN4_QUAD_DELTA 1\n" : "\n#define QWEN4_QUAD_DELTA 0\n"),
         ensureRowContiguous: true)
     private static let norm = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_norm", inputNames: ["yr", "zg", "nw", "eps"],
         outputNames: ["y", "y_sums"], source: normSource, header: header,
         ensureRowContiguous: false)
     private typealias Launch = MLXFast.MLXFastKernel.Launch
-    nonisolated(unsafe) private static var launches: [Int: (Launch, Launch, Launch)] = [:]
+    private struct Produce {
+        let run: Launch
+        let width: Int
 
-    private static func launch(_ w: Int) -> (Launch, Launch, Launch) {
+        func callAsFunction(_ inputs: [MLXArray]) -> [MLXArray] {
+            let output = run(inputs)
+            guard width > 0, output.count == 3 else { return output }
+            // Consecutive convolution states share two of their three taps.
+            // The last window ends at (width + 2) * 8192, exactly the allocation.
+            // The overlapping view is read-only, including on a partial replay.
+            let stack = asStrided(
+                output[0], [1, width, 3, 8192], strides: [(width + 2) * 8192, 8192, 8192, 1])
+            return [stack, output[1], output[2]]
+        }
+    }
+    nonisolated(unsafe) private static var launches: [Int: (Produce, Launch, Launch)] = [:]
+
+    static func prepareRolling(_ w: Int, _ inputs: [MLXArray]) {
+        guard rollingEnabled, w >= 8, w % 8 == 0 else { return }
+        let (original, update, normalize) = launch(w)
+        // Only race the producer. The full split step is still checked against
+        // chained four-row steps, including recurrent state and partial keeps.
+        do {
+            let selected = try withError { error -> Produce in
+                let reference = original(inputs)
+                guard reference.count == 3 else { return original }
+                try checkedEval(reference)
+                var best = original
+                for chunk in [4, 8] {
+                    let candidate = Produce(run: rolling.prepare(
+                        template: [("T", DType.bfloat16), ("S", w), ("CHUNK", chunk)],
+                        grid: (32, 65, w / chunk), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, w + 2, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32]), width: w)
+                    let got = candidate(inputs)
+                    try error.check()
+                    guard try Qwen4ExpWideWindows.bitEqual(reference, got) else { continue }
+                    let prior = best
+                    let win = try Qwen4ExpKernelChoice.preferAlternative(
+                        "gdn rolling rows=\(w) chunk=\(chunk)", outputs: 3,
+                        timeGraphConstruction: true, trials: 16, cutoff: 0.975
+                    ) { alt, _ in (alt ? candidate : prior)(inputs) }
+                    try error.check()
+                    if win { best = candidate }
+                }
+                return best
+            }
+            lock.withLock { launches[w] = (selected, update, normalize) }
+        } catch {
+            Qwen4ExpWideWindows.report("gdn rolling rows=\(w)", "kept original")
+        }
+    }
+
+    private static func launch(_ w: Int) -> (Produce, Launch, Launch) {
         lock.withLock {
             if let c = launches[w] { return c }
             let t: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
             let c = (
-                producer.prepare(
+                Produce(run: producer.prepare(
                     template: t, grid: (32, 65, w), threadGroup: (32, 1, 1),
                     outputShapes: [[1, w, 3, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
-                    outputDTypes: [.bfloat16, .bfloat16, .float32]),
+                    outputDTypes: [.bfloat16, .bfloat16, .float32]), width: 0),
                 recurrence.prepare(
                     template: t, grid: (32, 32, 32), threadGroup: (32, 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32]),
@@ -392,6 +464,84 @@ enum Qwen4ExpGDNWideSplit {
         if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
         else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
         """
+    private static let rollingSource = """
+        constexpr int HK = 16, HV = 32, C = 8192;
+        constexpr int D = 128; constexpr int n_per_t = 4; using V = metal::vec<T, 4>;
+        const uint lane = thread_index_in_simdgroup;
+        const uint stream = threadgroup_position_in_grid.y;
+        // Reuse the filter and three overlapping rows in each lane.
+        const int first = int(threadgroup_position_in_grid.z) * CHUNK;
+        if (stream == 2 * HK + HV) {
+          const uint hv = lane;
+          for (int s = first; s < first + CHUNK; ++s) {
+            const T av = ga[s * ga_strides[1] + hv * ga_strides[2]];
+            const T bv = gb[s * gb_strides[1] + hv * gb_strides[2]];
+            const T sum = av + dtb[hv * dtb_strides[0]];
+            const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
+            const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
+            const float scaled = decay * static_cast<float>(sp);
+            const float g = metal::precise::exp(scaled);
+            const float beta = static_cast<float>(Qwen4StepSigmoid()(bv));
+            tape_gb[(s * HV + hv) * 2] = g;
+            tape_gb[(s * HV + hv) * 2 + 1] = beta;
+          }
+          return;
+        }
+        const uint which = stream < HK ? 0 : (stream < 2 * HK ? 1 : 2);
+        const uint channel = stream * D + 4 * lane;
+        V rows[4], weights[4];
+        for (int i = 0; i < 4; ++i) {
+          weights[i] = qwen4_gdn_read4(cw + (channel + uint(i)) * cw_strides[0], cw_strides[1]);
+        }
+        for (int j = 0; j < 3; ++j) {
+          const int from = first + j;
+          rows[j] = from < 3
+            ? qwen4_gdn_read4(st + from * st_strides[1] + channel * st_strides[2], st_strides[2])
+            : qwen4_gdn_read4(qkv + (from - 3) * qkv_strides[1] + channel * qkv_strides[2], qkv_strides[2]);
+        }
+        for (int s = first; s < first + CHUNK; ++s) {
+          rows[3] = qwen4_gdn_read4(qkv + s * qkv_strides[1] + channel * qkv_strides[2], qkv_strides[2]);
+          // Slots 0 and 1 are the last two entries of the input state.
+          // Each step writes only its new tap to the shared history.
+          if (s == 0) {
+            *(device V*)(conv_stack + channel) = rows[1];
+            *(device V*)(conv_stack + C + channel) = rows[2];
+          }
+          *(device V*)(conv_stack + (s + 2) * C + channel) = rows[3];
+          V x;
+          for (int i = 0; i < 4; ++i) {
+            const V w = weights[i];
+            float acc = 0.0;
+            for (int tap = 0; tap < 4; ++tap) {
+              acc += static_cast<float>(rows[tap][i]) * w[tap];
+            }
+            const T conv = static_cast<T>(acc);
+            const T sig = Qwen4StepConvSigmoid()(conv);
+            x[i] = conv * sig;
+          }
+          if (which != 2) {
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; ++i) {
+              const T squared = x[i] * x[i];
+              total = squared + total;
+            }
+            total = static_cast<T>(simd_sum(static_cast<float>(total)));
+            total = static_cast<T>(0) + total;
+            const T shifted = total + static_cast<T>(1e-6f);
+            const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+            const T scale = qs[0];
+            for (int i = 0; i < 4; ++i) {
+              T yv = x[i] * inv;
+              if (which == 0) yv = yv * scale;
+              x[i] = yv;
+            }
+          }
+          if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
+          else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
+          rows[0] = rows[1]; rows[1] = rows[2]; rows[2] = rows[3];
+        }
+        """
+
     private static let recurrenceSource = """
         constexpr int HV = 32;
         constexpr int D = 128; using V = metal::vec<T, 4>;
@@ -408,16 +558,30 @@ enum Qwen4ExpGDNWideSplit {
         const device T* vp = tape + (2 * HV + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + lane;
-        float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + HV * D)), nq = float4(*(const device V*)tp); V nv = *(const device V*)vp;
+        float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + HV * D)), nq = float4(*(const device V*)tp);
+        #if QWEN4_QUAD_DELTA
+        T nv = vp[lane & 3u];
+        #else
+        V nv = *(const device V*)vp;
+        #endif
         _Pragma("clang loop unroll_count(8)")
         for (int s = 0; s < S; ++s) {
           const float2 gb_ = ngb; const float g_v = gb_.x, beta_v = gb_.y;
           const float4 k_vec = nk, q_vec = nq;
+        #if QWEN4_QUAD_DELTA
+          const T v_here = nv;
+        #else
           const V v_vec0 = nv;
+        #endif
           if (s + 1 < S) {
             tp += 3 * HV * D; vp += 3 * HV * D; gp += HV;
             ngb = *gp; nk = float4(*(const device V*)(tp + HV * D));
-            nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
+            nq = float4(*(const device V*)tp);
+        #if QWEN4_QUAD_DELTA
+            nv = vp[lane & 3u];
+        #else
+            nv = *(const device V*)vp;
+        #endif
           }
           float kv_mem[4], out[4];
           for (int r = 0; r < 4; ++r) {
@@ -433,9 +597,23 @@ enum Qwen4ExpGDNWideSplit {
             const float e2 = (s2 - s1) - c2;
             kv_mem[r] = s2 + (state[r][3] * k_vec[3] - e2);
           }
+        #if QWEN4_QUAD_DELTA
+          // The original butterfly leaves lane l with row l mod 4.
+          // Compute the correction there. Only the final four scalars
+          // need to be shared within the quad, not the whole V vector.
+          const float reduced = qwen4_lane_sum<4>(kv_mem, lane);
+          const float own = (static_cast<float>(v_here) - reduced) * beta_v;
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 4; ++j) kv_mem[j] = quad_broadcast(own, ushort(j));
+        #else
           qwen4_all_sum4(kv_mem + 0, lane);
+        #endif
           for (int r = 0; r < 4; ++r) {
+        #if QWEN4_QUAD_DELTA
+            const float delta = kv_mem[r];
+        #else
             const float delta = (static_cast<float>(v_vec0[r]) - kv_mem[0 + r]) * beta_v;
+        #endif
             float o_ = 0.0f;
             for (int i = 0; i < 4; ++i) { state[0 + r][i] = state[0 + r][i] + k_vec[i] * delta; o_ += state[0 + r][i] * q_vec[i]; }
             out[0 + r] = o_;
