@@ -353,9 +353,53 @@ enum Qwen4ExpPairAttention {
             }) ?? false
             if preferWide { chosen = (wideShape, wide.plan, wide.summed) }
         }
+        // Direct per-lane factors at the chosen shape: bit-checked, then raced against it.
+        var direct = false
+        if directFactorsEnabled, chosen.summed, let sharedSums {
+            let tiles = attentionSizes.map { ($0 + chosen.shape.span - 1) / chosen.shape.span }
+            let main = attentionSummedDirectKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("TC", chosen.shape.tokens),
+                    ("ROWS", chosen.shape.rows), ("SGS", chosen.shape.groups),
+                    ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
+                    ("T3", tiles[0] + tiles[1] + tiles[2]),
+                ],
+                grid: (32, chosen.shape.groups, tiles.reduce(0, +)),
+                threadGroup: (32, chosen.shape.groups, 1),
+                outputShapes: attentionSizes.map { [1, 8, $0] },
+                outputDTypes: Array(repeating: DType.bfloat16, count: 4))
+            let plan = (sums: Optional(sharedSums), main: main)
+            let exact = passes {
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                for p in probeSet {
+                    guard let want = today(p.both),
+                        let got = run(plan, p.a, p.b, bankInputs),
+                        try same(got, want)
+                    else { return false }
+                }
+                return true
+            }
+            if exact {
+                let incumbent = chosen.plan
+                direct = (try? withError { fault -> Bool in
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "pair attention \(chosen.shape.name) direct factors vs shuffle", outputs: 4,
+                        trials: 16, cutoff: 0.99
+                    ) { alternative, i in
+                        let p = probeSet[i % probeSet.count]
+                        return run(alternative ? plan : incumbent, p.a, p.b, bankInputs) ?? []
+                    }
+                    try fault.check()
+                    return won
+                }) ?? false
+                if direct { chosen.plan = plan }
+            } else {
+                report("attention inputs \(chosen.shape.name) direct factors", "DIFFERENT or failed, shuffle kept")
+            }
+        }
         lock.withLock { attentionPlan = chosen.plan }
         report(
-            "attention inputs \(chosen.shape.name), two inputs\(chosen.summed ? " + pair sums" : "")",
+            "attention inputs \(chosen.shape.name), two inputs\(chosen.summed ? " + pair sums" : "")\(direct ? " + direct factors" : "")",
             "bit-exact, used")
     }
 
@@ -378,9 +422,10 @@ enum Qwen4ExpPairAttention {
             """,
         ensureRowContiguous: true)
 
-    private static func attentionSource(hasSums: Bool) -> String {
+    private static func attentionSource(hasSums: Bool, shuffle: Bool = true) -> String {
         let sumArg = hasSums ? "sums" : "nullptr"
         let flag = hasSums ? "true" : "false"
+        let shuf = shuffle ? "true" : "false"
         return """
             const uint sg = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
@@ -391,16 +436,16 @@ enum Qwen4ExpPairAttention {
             const device T* xa = second ? x2 : x;
             const uint token0 = second ? 4u : 0u;
             if (z < uint(T1)) {
-              er_project<T, 2048, TC, ROWS, true, \(flag)>(xa, x2, \(sumArg), w0, scales0, biases0, y0, 8192u,
+              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w0, scales0, biases0, y0, 8192u,
                   (z * per + own) * uint(ROWS), token0, lane);
             } else if (z < uint(T2)) {
-              er_project<T, 2048, TC, ROWS, true, \(flag)>(xa, x2, \(sumArg), w1, scales1, biases1, y1, 512u,
+              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w1, scales1, biases1, y1, 512u,
                   ((z - uint(T1)) * per + own) * uint(ROWS), token0, lane);
             } else if (z < uint(T3)) {
-              er_project<T, 2048, TC, ROWS, true, \(flag)>(xa, x2, \(sumArg), w2, scales2, biases2, y2, 512u,
+              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w2, scales2, biases2, y2, 512u,
                   ((z - uint(T2)) * per + own) * uint(ROWS), token0, lane);
             } else {
-              er_project<T, 2048, TC, ROWS, true, \(flag)>(xa, x2, \(sumArg), w3, scales3, biases3, y3, 128u,
+              er_project<T, 2048, TC, ROWS, \(shuf), \(flag)>(xa, x2, \(sumArg), w3, scales3, biases3, y3, 128u,
                   ((z - uint(T3)) * per + own) * uint(ROWS), token0, lane);
             }
             """
@@ -420,4 +465,22 @@ enum Qwen4ExpPairAttention {
         outputNames: ["y0", "y1", "y2", "y3"],
         source: attentionSource(hasSums: true),
         header: header, ensureRowContiguous: true)
+
+    /// `attentionSummedKernel` with each lane loading its own scale and bias every step
+    /// (`SHUF=false`) instead of a shuffle from the strip owner; same values, same sums.
+    private static let attentionSummedDirectKernel = MLXFast.metalKernel(
+        name: "qwen4_pair_attention_inputs_summed_direct",
+        inputNames: ["x", "x2", "sums"]
+            + (0 ..< 4).flatMap { ["w\($0)", "scales\($0)", "biases\($0)"] },
+        outputNames: ["y0", "y1", "y2", "y3"],
+        source: attentionSource(hasSums: true, shuffle: false),
+        header: header, ensureRowContiguous: true)
+
+    /// Race the direct-factor summed launch against the chosen one at load.
+    /// Kill: `DARKBLOOM_QWEN4_VERIFY_FOLD8_PAIR_SUMS=0`.
+    static let directFactorsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_VERIFY_FOLD8_PAIR_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 }

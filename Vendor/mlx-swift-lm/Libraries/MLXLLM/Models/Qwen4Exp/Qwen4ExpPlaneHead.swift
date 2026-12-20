@@ -323,7 +323,7 @@ if bank.wide[width] != nil { return true }
 if width > 32, width % 32 == 0 { return bank.wide[32] != nil }
 if width > 32, width % 8 == 0 {
 return (bank.wide[32] != nil || bank.wide[64] != nil || bank.wide[96] != nil)
-&& bank.pair8 != nil
+&& (bank.pair8 != nil || bank.split != nil)
 }
 return false
 }
@@ -334,40 +334,61 @@ _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
 let width = mixed.ndim == 3 ? mixed.dim(1) : 0
 guard let head = linear as? QuantizedLinear, let biases = head.biases,
 mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
-let bank = lock.withLock({ checked }), bank.limit == limit, bank.stream == .default,
-Self.identities([head.weight, head.scales, biases]) == bank.identities
+let bank = lock.withLock({ checked }), bank.limit == limit,
+bank.stream == .default,
+Self.identities([head.weight, head.scales, biases]) == bank.identities,
+let out = Self.serveWide(bank, mixed, seedTokens: seedTokens)
 else { return nil }
-guard let wide = bank.wide[width] else {
-guard width > 32, width % 8 == 0 else { return nil }
-var toks = [MLXArray](), flags = [MLXArray]()
+// Word 40 still counts survivors in the first eight rows (nil after the split head).
+lock.withLock { lastPair8 = out.state }
+return (out.tokens, out.nonFinite)
+}
+/// One checked wide window. Widths above 32 use their direct launch when it was checked and won
+/// its load race (`direct`), else 32-row slices; 32 rows try the split head first.
+private static func serveWide(
+_ bank: Bank, _ mixed: MLXArray, seedTokens: MLXArray?, direct: Bool = true
+) -> (tokens: MLXArray, nonFinite: MLXArray, state: MLXArray?)? {
+let width = mixed.dim(1)
+if width > 32, width % 32 == 0, !(direct && bank.wide[width] != nil) {
+var toks = [MLXArray](), flags = [MLXArray](), state: MLXArray?
+for s in stride(from: 0, to: width, by: 32) {
+guard let p = serveWide(bank, mixed[0..., s ..< (s + 32), 0...], seedTokens: seedTokens?[s ..< (s + 32)]) else { return nil }
+toks.append(p.tokens); flags.append(p.nonFinite); state = p.state
+}
+return (concatenated(toks, axis: 0), concatenated(flags, axis: 0), state)
+}
+// A width that is a multiple of 8 but not of 32 (104 rows): the widest served chunk first
+// ([96, 64, 32]), then 8-row pairs, unless its own direct launch was checked and won.
+if width > 32, width % 32 != 0, width % 8 == 0, !(direct && bank.wide[width] != nil) {
+var toks = [MLXArray](), flags = [MLXArray](), state: MLXArray?
 var s = 0
 while s < width {
 let rem = width - s
 if let chunk = [96, 64, 32].first(where: { $0 <= rem && bank.wide[$0] != nil }) {
-guard let p = pickWide(linear, mixed: contiguous(mixed[0..., s ..< (s + chunk), 0...]), limit: limit, seedTokens: seedTokens?[s ..< (s + chunk)]) else { return nil }
-toks.append(p.tokens); flags.append(p.nonFinite)
+guard let p = serveWide(bank, contiguous(mixed[0..., s ..< (s + chunk), 0...]), seedTokens: seedTokens?[s ..< (s + chunk)]) else { return nil }
+toks.append(p.tokens); flags.append(p.nonFinite); state = p.state
 s += chunk
 } else {
-guard rem >= 8,
-let p = pickPair8(linear, a: contiguous(mixed[0..., s ..< (s + 4), 0...]), b: contiguous(mixed[0..., (s + 4) ..< (s + 8), 0...]), limit: limit, seedTokens: seedTokens?[s ..< (s + 8)])
-else { return nil }
-toks += [p.a.tokens, p.b.tokens]
-flags += [p.a.nonFinite, p.b.nonFinite]
+guard rem >= 8 else { return nil }
+let a = contiguous(mixed[0..., s ..< (s + 4), 0...]), b = contiguous(mixed[0..., (s + 4) ..< (s + 8), 0...])
+let seeds = seedTokens?[s ..< (s + 8)]
+let out = bank.split?.run(a, b, bank.sources, seedTokens: Route.normalizedSeeds(seeds, rows: 8))
+?? bank.pair8?.run(a, b, bank.sources, seedTokens: seeds) ?? []
+guard out.count == 5 else { return nil }
+toks += [out[0], out[2]]; flags += [out[1], out[3]]; state = out[4]
 s += 8
 }
 }
-return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
+return (concatenated(toks, axis: 0), concatenated(flags, axis: 0), state)
 }
+guard let wide = bank.wide[width] else { return nil }
 if let w32 = bank.split?.runWide32(mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width)) {
-lock.withLock { lastPair8 = nil }
-return (w32[0], w32[1])
+return (w32[0], w32[1], nil)
 }
 guard let screen = wide.screen(mixed, launch: wide.runScan) else { return nil }
 let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
 guard out.count == 3 else { return nil }
-// Word 40 still counts survivors in the first eight rows.
-lock.withLock { lastPair8 = out[2] }
-return (out[0], out[1])
+return (out[0], out[1], out[2])
 }
 /// Looks at the last round's survivor count without waiting for it. Three
 /// busy rounds in a row give the next 32 rounds to the full head. This
@@ -642,6 +663,9 @@ made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
 full: full)
+}
+if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
+made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))
 }
 return made
 }
@@ -2466,15 +2490,19 @@ grid: (32, ny * planes, (limit + 127) / 128), threadGroup: (32, ny, 1),
 outputShapes: [[planes, 41]], outputDTypes: [.uint32], initValue: 0)
 )
 }
+/// Direct checked launches at 64 and 96 rows; they serve only where they also beat the 32-row
+/// slices at load. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT=0`.
+static let wideExtEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_EXT")
 private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-guard [32, 64, 96].contains(rows), let wideTermsSource else { return nil }
+guard rows == 32 || (wideExtEnabled && (rows == 64 || rows == 96 || (rows == 104 && wideSingleEnabled))),
+let wideTermsSource else { return nil }
 let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16), planes = rows / 8
 let terms = MLXFast.metalKernel(
-name: "qwen4_plane_terms32", inputNames: ["x", "col_s"],
+name: "qwen4_plane_terms\(rows)", inputNames: ["x", "col_s"],
 outputNames: ["terms", "scan_x", "meta"], source: wideTermsSource,
 header: headerV3, ensureRowContiguous: true)
 let merge = MLXFast.metalKernel(
-name: "qwen4_plane_merge32", inputNames: ["states"], outputNames: ["tokens", "flags"],
+name: "qwen4_plane_merge\(rows)", inputNames: ["states"], outputNames: ["tokens", "flags"],
             source: """
                 const uint i = thread_position_in_grid.x, t = i & 7u;
                 auto state = states + (i >> 3u) * 41u;
@@ -2489,10 +2517,11 @@ name: "qwen4_plane_merge32", inputNames: ["states"], outputNames: ["tokens", "fl
                 tokens[i] = int(id);
                 flags[i] = int(state[32u + t]);
                 """, ensureRowContiguous: true)
-let baseScan = scanWideNAXFP4Kernel.prepare(
+let sg8 = rows > 32 && wideSingleEnabled, threads = sg8 ? 256 : 128
+let baseScan = (sg8 ? scanWideSG8Kernel : (rows == 96 ? scanWide96Kernel : scanWideNAXFP4Kernel)).prepare(
 template: [("T", DType.bfloat16), ("LIMIT", limit), ("N_ROWS", Self.n),
 ("WD", rows), ("LT", limTiles), ("PC", pc)],
-grid: (128, 1, pc), threadGroup: (128, 1, 1),
+grid: (threads, 1, pc), threadGroup: (threads, 1, 1),
 outputShapes: [[planes, limTiles, 8], [planes, pc, 8]], outputDTypes: [.uint16, .uint32])
 let sr = wideSeedsRescueLaunches(rows: rows, limit: limit, pc: pc, limTiles: limTiles)
 return Wide(
@@ -2507,6 +2536,35 @@ grid: (rows, 1, 1), threadGroup: (rows, 1, 1),
 outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32]),
 rows: rows)
 }
+/// Keeps a checked direct 64/96/104-row launch only where it beats the slices that serve
+/// otherwise (split head where it serves 32 rows, else the plane head; 104 rows: the widest
+/// kept chunk, then 8-row pairs). Both are exact. Widths race in increasing order, so the
+/// 104-row slices use the 64/96-row decisions already made.
+private static func raceWideDirect(_ bank: Bank, probes8: [MLXArray]) -> [Int: Wide] {
+var wide = bank.wide
+for rows in wide.keys.sorted() where rows > 32 {
+let planes = rows / 8, groups = min(2, probes8.count / planes)
+let inputs = (0 ..< groups).map { g in
+concatenated(probes8[(g * planes) ..< ((g + 1) * planes)], axis: 1)
+}
+let current: Bank = { var b = bank; b.wide = wide; return b }()
+let faster = groups > 0 && ((try? withError { error -> Bool in
+let r = try Qwen4ExpKernelChoice.preferAlternative(
+"plane head wide \(rows) direct vs \(rows % 32 == 0 ? "32-row slices" : "chunks")", outputs: 2, trials: 12, cutoff: 0.985
+) { alt, i in
+guard let r = serveWide(current, inputs[i % groups], seedTokens: nil, direct: alt) else { return [] }
+return [r.tokens, r.nonFinite]
+}
+try error.check()
+return r
+}) ?? false)
+if !faster { wide[rows] = nil }
+let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
+Qwen4ExpWideWindows.report(
+"plane head wide \(rows) serve", faster ? "direct\(scanTag)" : "slices")
+}
+return wide
+}
 private static func prepareWide(_ pair8: Pair8, sources: [MLXArray], limit: Int) -> [Int: Wide] {
 guard Qwen4ExpWideWindows.headEnabled else { return [:] }
 guard scanWideNAXFP4Source != nil else {
@@ -2516,14 +2574,23 @@ return [:]
 let pc = (limit + 63) / 64
 let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
 var out: [Int: Wide] = [:]
-for rows in [32] + CBv2CopiedWide.widths.filter({ $0 > 32 }).sorted() {
+let allWidths = wideExtEnabled
+? [32] + CBv2CopiedWide.widths.filter { $0 == 64 || $0 == 96 || ($0 == 104 && wideSingleEnabled) }.sorted()
+: [32]
+for rows in Array(Set(allWidths)).sorted() {
 let planes = rows / 8
 guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
 var groups = 0
 let ok = (try? withError { error -> Bool in
-while (groups + 1) * planes <= probes8.count {
+// Whole groups of `planes` probes, then the last `planes` probes when the count is not a
+// multiple, so the final zero / non-finite probes are checked at every width.
+var slices = (0 ..< (probes8.count / planes)).map { ($0 * planes) ..< (($0 + 1) * planes) }
+if probes8.count % planes != 0, probes8.count >= planes {
+slices.append((probes8.count - planes) ..< probes8.count)
+}
+for range in slices {
 var windows: [MLXArray] = []
-for x in probes8[(groups * planes) ..< ((groups + 1) * planes)] {
+for x in probes8[range] {
 windows += [contiguous(x[0..., 0 ..< 4, 0...]), contiguous(x[0..., 4 ..< 8, 0...])]
 }
 let seeds: MLXArray? = groups % 3 == 1
@@ -2553,6 +2620,7 @@ groups += 1
 return groups > 0
 }) ?? false
 if ok {
+// The tiled-scan race stays at 32 rows; 64 and 96 keep their checked scan.
 if rows == 32, let tuned = Self.chooseWideScanTile(wide, probes8: probes8, sources: sources, limit: limit) {
 out[rows] = Wide(
 pair8: pair8, terms: wide.terms, scan: wide.scan, runScan: tuned.scan,
@@ -2561,8 +2629,9 @@ runSeeds: tuned.seeds, rescue: tuned.rescue, merge: wide.merge, rows: rows)
 out[rows] = wide
 }
 }
+let scanTag = rows > 32 ? " scan=\(scanWideLabel(rows))" : ""
 Qwen4ExpWideWindows.report(
-"plane head wide \(rows) (\(groups) groups)", ok ? "bit-exact, used" : "MISMATCH, off")
+"plane head wide \(rows) (\(groups) groups)\(scanTag)", ok ? "bit-exact, used" : "MISMATCH, off")
 }
 return out
 }
@@ -2824,6 +2893,113 @@ name: "qwen4_plane_head_scan_wide_nax_fp4",
 inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
 outputNames: ["limits", "part_best"],
 source: scanWideNAXFP4Source ?? scanPair8NAXFP4Source,
+header: headerPair8NAX, ensureRowContiguous: true)
+/// Rows == 96: the same matmul and per-element keys, staged as threadgroup atomic max over
+/// [96][16] tiles (12 KiB, not 24 KiB of ushort rows); max is order-free and the zero init is the
+/// same, so limits and part_best are bit-identical. Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_SCAN_ATOM=0`.
+static let scanAtomEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_SCAN_ATOM")
+private static let scanWideAtomKernel: MLXFast.MLXFastKernel? = scanWideNAXFP4Source.flatMap {
+Qwen4ExpWideWindows.edited($0, [
+("threadgroup ushort tg_key[WD][64];\nthreadgroup ushort tg_seed[WD][64];\nconst uint tid = thread_position_in_threadgroup.x;\nfor (uint z = tid; z < uint(WD) * 64u; z += 128u) {\n  tg_key[z >> 6u][z & 63u] = 0u;\n  tg_seed[z >> 6u][z & 63u] = 0u;\n}",
+"threadgroup atomic_uint tg_kt[WD][16];\nthreadgroup atomic_uint tg_st[WD][16];\nconst uint tid = thread_position_in_threadgroup.x;\nfor (uint z = tid; z < uint(WD) * 16u; z += 128u) {\n  atomic_store_explicit(&tg_kt[z >> 4u][z & 15u], 0u, memory_order_relaxed);\n  atomic_store_explicit(&tg_st[z >> 4u][z & 15u], 0u, memory_order_relaxed);\n}"),
+("      tg_key[m][n] = ushort(kr);\n      tg_seed[m][n] = ushort(sr);",
+"      atomic_fetch_max_explicit(&tg_kt[m][n >> 2u], kr & 0xffffu, memory_order_relaxed);\n      atomic_fetch_max_explicit(&tg_st[m][n >> 2u], sr & 0xffffu, memory_order_relaxed);"),
+("    const uint base_n = lt * 4u;\n    ushort k0 = metal::max(tg_key[t][base_n], tg_key[t][base_n + 1u]);\n    ushort k1 = metal::max(tg_key[t][base_n + 2u], tg_key[t][base_n + 3u]);\n    *lim = metal::max(k0, k1);",
+"    *lim = ushort(atomic_load_explicit(&tg_kt[t][lt], memory_order_relaxed));"),
+("      const uint base_n = lt * 4u;\n      uint s0 = metal::max(uint(tg_seed[t][base_n]), uint(tg_seed[t][base_n + 1u]));\n      uint s1 = metal::max(uint(tg_seed[t][base_n + 2u]), uint(tg_seed[t][base_n + 3u]));\n      uint sm = metal::max(s0, s1);",
+"      uint sm = atomic_load_explicit(&tg_st[t][lt], memory_order_relaxed);"),
+])
+}.map {
+MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_nax_fp4_atom",
+inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+outputNames: ["limits", "part_best"], source: $0, header: headerPair8NAX, ensureRowContiguous: true)
+}
+private static var scanWide96Kernel: MLXFast.MLXFastKernel {
+(scanAtomEnabled ? scanWideAtomKernel : nil) ?? scanWideNAXFP4Kernel
+}
+private static var scanWide96Label: String {
+scanAtomEnabled ? (scanWideAtomKernel == nil ? "direct (atom96 anchors missing)" : "atom96") : "direct"
+}
+/// Eight SIMD groups for the 64-, 96- and 104-row screens (104 only with them), else the
+/// four-group scans above.
+/// Kill: `DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_SINGLE=0`.
+static let wideSingleEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_WIDE_SINGLE")
+private static func scanWideLabel(_ rows: Int) -> String {
+wideSingleEnabled ? "sg8" : (rows == 96 ? scanWide96Label : "direct")
+}
+/// The wide screen for `W=64/96/104` (default): the same keys as `scanWideNAXFP4Source`,
+/// from eight SIMD groups (256 threads) per 64 vocabulary rows. Each key goes
+/// straight into its 4-row tile's maximum (`[WD][16]` threadgroup atomics, two
+/// arrays), so the tile memory stays at 8, 12 or 13 KiB, and sixteen lanes reduce
+/// a row's sixteen tiles with shuffles.
+private static let scanWideSG8Source = """
+const uint tg = threadgroup_position_in_grid.z, row0 = tg * 64u;
+constexpr auto desc = matmul2d_descriptor(
+    WD, 64, static_cast<int>(dynamic_extent), false, true, false,
+    matmul2d_descriptor::mode::multiply);
+matmul2d<desc, execution_simdgroups<8>> op;
+tensor<device half, dextents<int32_t, 2>, tensor_inline> X(
+    const_cast<device half*>(scan_x), dextents<int32_t, 2>(2048, WD));
+typedef extents<int32_t, 2048, dynamic_extent> wext;
+tensor<device metal_fp4_e2m1_format, wext, tensor_inline> W(
+    const_cast<device uchar*>(w_nax), wext(N_ROWS));
+auto mW = W.slice(0, int(row0));
+auto acc = op.template get_destination_cooperative_tensor<decltype(X), decltype(mW), float>();
+op.run(X, mW, acc);
+threadgroup atomic_uint tg_kt[WD][16], tg_st[WD][16];
+const uint tid = thread_position_in_threadgroup.x;
+for (uint z = tid; z < uint(WD) * 16u; z += 256u) {
+  atomic_store_explicit(&tg_kt[z >> 4u][z & 15u], 0u, memory_order_relaxed);
+  atomic_store_explicit(&tg_st[z >> 4u][z & 15u], 0u, memory_order_relaxed);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(full)")
+for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+  if (acc.is_valid_element(i)) {
+    auto idx = acc.get_multidimensional_index(i);
+    const uint n = uint(idx[0]), m = uint(idx[1]);
+    if (m < uint(WD) && (row0 + n) < uint(LIMIT)) {
+      const float rs = row_scale[row0 + n], val_hat = acc[i] * rs;
+      const device float* mt = meta + m * 16u;
+      const float norm_t = mt[8u];
+      uint kr = 0xffffu, sr = 0u;
+      if (isfinite(norm_t) && isfinite(rs) && isfinite(val_hat)) {
+        const device half4* bd4 = (const device half4*)(bounds + (row0 + n) * 8u);
+        const device float4* mt4 = (const device float4*)mt;
+        const float4 b0 = float4(bd4[0]), b1 = float4(bd4[1]), m0 = mt4[0], m1 = mt4[1];
+        float err = 0x1p-19f;
+        err += b0[0] * m0[0]; err += b0[1] * m0[1]; err += b0[2] * m0[2]; err += b0[3] * m0[3];
+        err += b1[0] * m1[0]; err += b1[1] * m1[1]; err += b1[2] * m1[2]; err += b1[3] * m1[3];
+        kr = plane_key(bfloat((val_hat + err) * norm_t));
+        sr = plane_key(bfloat(val_hat * norm_t));
+      }
+      atomic_fetch_max_explicit(&tg_kt[m][n >> 2u], kr & 0xffffu, memory_order_relaxed);
+      atomic_fetch_max_explicit(&tg_st[m][n >> 2u], sr & 0xffffu, memory_order_relaxed);
+    }
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint t = tid >> 4u; t < uint(WD); t += 16u) {
+  const uint lt = tid & 15u, tile = (row0 >> 2u) + lt;
+  device ushort* lim = limits + ((t >> 3u) * uint(LT) + tile) * 8u + (t & 7u);
+  uint best_w = 0u;
+  if (tile * 4u < uint(LIMIT)) {
+    *lim = ushort(atomic_load_explicit(&tg_kt[t][lt], memory_order_relaxed));
+    best_w = (atomic_load_explicit(&tg_st[t][lt], memory_order_relaxed) << 16) | (65535u - tile);
+  } else { *lim = 0; }
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 8));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 4));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 2));
+  best_w = metal::max(best_w, simd_shuffle_xor(best_w, 1));
+  if (lt == 0u) part_best[((t >> 3u) * uint(PC) + tg) * 8u + (t & 7u)] = best_w;
+}
+"""
+private static let scanWideSG8Kernel = MLXFast.metalKernel(
+name: "qwen4_plane_head_scan_wide_sg8",
+inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
+outputNames: ["limits", "part_best"],
+source: scanWideSG8Source,
 header: headerPair8NAX, ensureRowContiguous: true)
 private static func makeScanWideTiledSource(tileN: Int, simdgroups: Int) -> String? {
 let marker = "threadgroup_barrier(mem_flags::mem_threadgroup);\n{"

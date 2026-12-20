@@ -37,6 +37,13 @@ enum Qwen4ExpWideWindow {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
     }()
+    /// Single-read 0-spill W=64/W=96 Q8 candidates (`wf_r4_t6`, `r4_t4`, `r8_t4_bf16`).
+    /// `DARKBLOOM_QWEN4_WIDE_Q8_SINGLE=0/off` restores the sliced W=64 and W=96 set.
+    static let wideQ8SingleMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_SINGLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
 
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var multiTokenShapes = Set<[Int]>()
@@ -286,6 +293,87 @@ static_assert(W % 8 == 0 && W <= 128, "w");
 wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
+    // Zero-spill single-read W=64/W=96 dense Q8 kernel supporting TPG=4 (FLAT=16/32)
+    // and TPG=6 (FLAT=24 via exact WQ8LaneHalve<16> + WQ8LaneHalve<8>, 90 GPR, 0 B spill).
+    private static let wideQ8SingleHeader = wideQ8PairHeader + """
+template <typename T, int K, int N, int R, int TPG, int F32X>
+static __attribute__((always_inline)) inline void wq8_single_run(
+    const device T* x, const device uint* w, const device T* scales, const device T* biases,
+    device T* y, uint tg_y, uint sg, uint lane) {
+  static_assert(K % 256 == 0 && (R == 4 || R == 8) && N % R == 0 && alignof(packed_uint2) == 4, "s");
+  constexpr uint RSHIFT = (R == 4) ? 2u : 3u;
+  constexpr uint RMASK = uint(R - 1);
+  const uint r0 = tg_y * uint(R), t0 = sg * uint(TPG), WS = uint(K) / 4u, GS = uint(K) / 64u;
+  float acc[TPG][R] = {};
+  #pragma clang loop unroll(disable)
+  for (uint k = 0u; k < uint(K); k += 256u) {
+    const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
+    float4 uf[F32X ? TPG : 1], vf[F32X ? TPG : 1];
+    vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
+    float sm[TPG];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+      const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * uint(K) + col);
+      const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
+      float s = 0.0f;
+      if (F32X != 0) {
+        uf[t] = float4(u0); vf[t] = float4(v0);
+        for (int j = 0; j < 4; ++j) s += uf[t][j];
+        for (int j = 0; j < 4; ++j) s += vf[t][j];
+      } else {
+        ub[t] = u0; vb[t] = v0;
+        for (int j = 0; j < 4; ++j) s += float(u0[j]);
+        for (int j = 0; j < 4; ++j) s += float(v0[j]);
+      }
+      sm[t] = s;
+    }
+    _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
+      const uint rr = r0 + uint(r), gg = rr * GS + grp;
+      const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+      const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+      const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+      const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+      const float sc = float(scales[gg]), bi = float(biases[gg]);
+      _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
+        float q = 0.0f;
+        if (F32X != 0) {
+          for (int j = 0; j < 4; ++j) q += uf[t][j] * float(lo[j]);
+          for (int j = 0; j < 4; ++j) q += vf[t][j] * float(hi[j]);
+        } else {
+          for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * float(lo[j]);
+          for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * float(hi[j]);
+        }
+        acc[t][r] += sc * q + sm[t] * bi;
+      }
+    }
+  }
+  constexpr int FLAT = TPG * R;
+  if constexpr (FLAT == 16 || FLAT == 32) {
+    float flat[FLAT];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t)
+      _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
+    const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
+    if (FLAT == 32 || lane < uint(FLAT))
+      y[size_t(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
+  } else if constexpr (FLAT == 24) {
+    float f16[16], f8[8];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < 4; ++t)
+      _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f16[t * 4 + r] = acc[t][r];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < 2; ++t)
+      _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f8[t * 4 + r] = acc[4 + t][r];
+    const float v0 = WQ8LaneHalve<16, 1>::run(f16, lane);
+    const float v1 = WQ8LaneHalve<8, 1>::run(f8, lane);
+    if (lane < 16u) y[size_t(t0 + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v0);
+    if (lane < 8u)  y[size_t(t0 + 4u + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v1);
+  }
+}
+"""
+    private static let wideQ8SingleKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
+        source: """
+static_assert((W == 64 || W == 96) && W % TPG == 0, "w");
+wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+""", header: wideQ8SingleHeader, ensureRowContiguous: true)
+
     // A group still serves four columns of a 32-row tile. Adjacent groups
     // use the same weight rows in three different tiles of the activation.
     private static let wideQ8Triplet = MLXFast.metalKernel(
@@ -321,6 +409,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         return out.count == 1 ? out[0] : nil
     }
 
+    /// `DARKBLOOM_QWEN4_WIDE_QSA_KEY=0` keeps the index key projection in 16-row chunks.
+    static let wideQSAKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KEY")
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
         stateLock.withLock { wideQ8Sets.removeAll() }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
@@ -337,7 +427,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                 { add(f) } else { add(g.inProjQKV); add(g.inProjZ) }
                 add(g.outProj)
             }
-            if let a = l.selfAttn { [a.qProj, a.oProj, a.kProj, a.vProj, a.indexer.indexQKProj].forEach(add) }
+            if let a = l.selfAttn {
+                [a.qProj, a.oProj, a.kProj, a.vProj, a.indexer.indexQKProj].forEach(add)
+                // The key rows a dense window projects on their own, 2048 x 128.
+                if wideQSAKey, Qwen4ExpDenseIndexKeyOnly.isEnabled { add(a.indexer.denseKeyOnlyLinear()) }
+            }
         }
         func base(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray {
             let w = x.dim(1)
@@ -544,9 +638,110 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         FileHandle.standardError.write(Data("[qwen4-wide104-q8] \(k)x\(n) banks=\(all.count) winner=\(best.0)\n".utf8))
                     }
                 }
+                // The single-read launches below race the pick above at 64 and 96 rows and
+                // serve a shape only where they are exact and faster.
+                if wideQ8SingleMode != "off" {
+                    for rows in [64, 96] where CBv2CopiedWide.widths.contains(rows) {
+                        if let pick = prepareWideQ8Single(
+                            w: rows, k: k, n: n, all: all, reference: reference,
+                            incumbent: kept[q8Key(rows, k, n)])
+                        {
+                            kept[q8Key(rows, k, n)] = pick
+                        }
+                    }
+                }
             }
         }
         stateLock.withLock { wideQ8Sets = kept }
+    }
+
+    /// Bit-checks and cold-races 0-spill single-read W=64 and W=96 Q8 candidates against
+    /// `incumbent` (or sliced `reference` when `incumbent == nil`). Returns a new winner or nil.
+    private static func prepareWideQ8Single(
+        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)],
+        reference: MLXFast.MLXFastKernel.Launch, incumbent: MLXFast.MLXFastKernel.Launch?
+    ) -> MLXFast.MLXFastKernel.Launch? {
+        typealias Launch = MLXFast.MLXFastKernel.Launch
+        func slicedRef(_ x: MLXArray, _ q: QuantizedLinear, _ qb: MLXArray) -> MLXArray? {
+            var parts = [MLXArray]()
+            for r in stride(from: 0, to: w, by: 32) {
+                let xs = contiguous(x[0..., r ..< (r + 32), 0...])
+                let part = reference([xs, q.weight, q.scales, qb])
+                guard part.count == 1 else { return nil }
+                parts.append(part[0])
+            }
+            return concatenated(parts, axis: 1)
+        }
+        var specs = [(name: String, r: Int, tpg: Int, f32x: Int)]()
+        if w == 64 {
+            specs.append(("r4_t4_f32", 4, 4, 1))
+            specs.append(("r4_t4_bf16", 4, 4, 0))
+            if n >= 2048 && n % 8 == 0 {
+                specs.append(("r8_t4_bf16", 8, 4, 0))
+                specs.append(("r8_t4_f32", 8, 4, 1))
+            }
+        } else if w == 96 {
+            specs.append(("wf_r4_t6_f32", 4, 6, 1))
+            if n >= 2048 && n % 8 == 0 {
+                specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
+            }
+        }
+        func identical(_ cand: Launch) -> Bool {
+            (try? withError { fault -> Bool in
+                for (i, bank) in all.enumerated() {
+                    let x = (MLXRandom.normal([1, w, k], key: MLXRandom.key(
+                        UInt64(0x5753_0000 + w * 131 + k + n + i))) * (i % 2 == 0 ? 0.25 : 2.0)).asType(.bfloat16)
+                    let (q, qb) = bank
+                    let y = cand([x, q.weight, q.scales, qb])
+                    guard y.count == 1, let ref = slicedRef(x, q, qb) else { return false }
+                    let eq = arrayEqual(y[0].view(dtype: .uint16), ref.view(dtype: .uint16))
+                    try checkedEval(eq); try fault.check()
+                    if !eq.item(Bool.self) { return false }
+                }
+                return true
+            }) ?? false
+        }
+        let xs = (0 ..< 3).map { i in
+            (MLXRandom.normal([1, w, k], key: MLXRandom.key(
+                UInt64(0x5753_4000 + w * 131 + k + n + i))) * 0.25).asType(.bfloat16)
+        }
+        var best: Launch? = incumbent
+        var bestName = incumbent == nil ? "sliced\(w / 32)x32" : "incumbent\(w)"
+        var changed = false
+        for sp in specs {
+            let sgs = w / sp.tpg
+            let cand = wideQ8SingleKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
+                    ("R", sp.r), ("TPG", sp.tpg), ("F32X", sp.f32x),
+                ],
+                grid: (32, sgs * (n / sp.r), 1), threadGroup: (32, sgs, 1),
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+            guard identical(cand) else {
+                FileHandle.standardError.write(Data("[qwen4-wide-q8-single] W=\(w) \(k)x\(n) \(sp.name) MISMATCH\n".utf8))
+                continue
+            }
+            if wideQ8SingleMode == "force" {
+                best = cand; bestName = sp.name; changed = true; break
+            }
+            let cur = best
+            let wins = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide Q8 \(w) \(k)x\(n) \(sp.name) vs \(bestName)", outputs: 1,
+                    timeGraphConstruction: false, trials: 10, cutoff: 0.985
+                ) { alt, i in
+                    let b = all[(i * 7) % all.count]
+                    if alt { return cand([xs[i], b.0.weight, b.0.scales, b.1]) }
+                    if let cur { return cur([xs[i], b.0.weight, b.0.scales, b.1]) }
+                    return slicedRef(xs[i], b.0, b.1).map { [$0] } ?? []
+                }
+            }) ?? false
+            if wins { best = cand; bestName = sp.name; changed = true }
+        }
+        FileHandle.standardError.write(Data("[qwen4-wide-q8-single] W=\(w) \(k)x\(n) banks=\(all.count) winner=\(bestName)\n".utf8))
+        return changed ? best : nil
     }
 
     private enum PairPick { case chunks, kernel(MLXFast.MLXFastKernel.Launch) }

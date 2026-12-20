@@ -1023,6 +1023,7 @@ private struct PromptDelta {
 
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_XOR")
+    private static let ilpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PROMPT_ILP")
     private static let lock = NSLock()
     nonisolated(unsafe) private static var prepared: (Device, [Int: Launch])?
 
@@ -1085,14 +1086,45 @@ private struct PromptDelta {
                 try samples(layer, t, error)
             }), probes.count == 3 else { continue }
             var prior = "incumbent"
-            for lanes in [8, 16] {
-                do {
-                    let winner = try withError { error -> Launch? in
-                        let launch = kernel.prepare(
-                            template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", lanes)],
-                            grid: (32, 4 * lanes, 32), threadGroup: (32, 4, 1),
+            var candidates: [(label: String, launch: () throws -> Launch)] = [
+                ("8", {
+                    kernel.prepare(
+                        template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", 8)],
+                        grid: (32, 32, 32), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                        outputDTypes: [.bfloat16, .float32])
+                }),
+                ("16", {
+                    kernel.prepare(
+                        template: [("T", DType.bfloat16), ("STEPS", t), ("LANES", 16)],
+                        grid: (32, 64, 32), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
+                        outputDTypes: [.bfloat16, .float32])
+                }),
+            ]
+            if ilpEnabled {
+                for (tag, keepZero, tgY) in [
+                    ("ilp-k0-tg4", true, 4),
+                    ("ilp-k0-tg8", true, 8),
+                    ("ilp-n0-tg4", false, 4),
+                    ("ilp-n0-tg8", false, 8),
+                ] {
+                    candidates.append((tag, {
+                        ilpKernel.prepare(
+                            template: [
+                                ("T", DType.bfloat16), ("STEPS", t), ("KEEP_ZERO", keepZero),
+                            ],
+                            grid: (32, 32, 32), threadGroup: (32, tgY, 1),
                             outputShapes: [[1, t, 32, 128], [1, 32, 128, 128]],
                             outputDTypes: [.bfloat16, .float32])
+                    }))
+                }
+            }
+            for cand in candidates {
+                let lanes = cand.label
+                do {
+                    let winner = try withError { error -> Launch? in
+                        let launch = try cand.launch()
                         try error.check()
                         for (i, probe) in probes.enumerated() {
                             let got = probe.input.run(layer, launch)
@@ -1184,6 +1216,121 @@ private struct PromptDelta {
         outputNames: ["y", "state_out"], source: source,
         header: "#include <metal_stdlib>\nusing namespace metal;\n",
         ensureRowContiguous: true, mathMode: .safe)
+
+    private static let ilpKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_prompt_xor_ilp",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"], source: ilpSource,
+        header: ilpHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let ilpHeader = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        // 4-way interleaved algebraically simplified exact Kahan over 4 contiguous
+        // 4-element chains: eliminates dead j=0/j=1 zero compensations and final j=3
+        // compensation update while exposing 4x ILP across independent chains.
+        template <bool KEEP_ZERO_ADD>
+        METAL_FUNC float qwen4_kahan4x4_ilp(
+            thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
+            float gt, float4 kf0, float4 kf1, float4 kf2, float4 kf3) {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
+            float cs0 = KEEP_ZERO_ADD ? (0.0f + (s0.x * kf0.x)) : (s0.x * kf0.x);
+            float cs1 = KEEP_ZERO_ADD ? (0.0f + (s1.x * kf1.x)) : (s1.x * kf1.x);
+            float cs2 = KEEP_ZERO_ADD ? (0.0f + (s2.x * kf2.x)) : (s2.x * kf2.x);
+            float cs3 = KEEP_ZERO_ADD ? (0.0f + (s3.x * kf3.x)) : (s3.x * kf3.x);
+
+            float p0 = s0.y * kf0.y, p1 = s1.y * kf1.y, p2 = s2.y * kf2.y, p3 = s3.y * kf3.y;
+            float n0 = cs0 + p0, n1 = cs1 + p1, n2 = cs2 + p2, n3 = cs3 + p3;
+            float cp0 = (n0 - cs0) - p0, cp1 = (n1 - cs1) - p1, cp2 = (n2 - cs2) - p2, cp3 = (n3 - cs3) - p3;
+            cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
+
+            p0 = s0.z * kf0.z; p1 = s1.z * kf1.z; p2 = s2.z * kf2.z; p3 = s3.z * kf3.z;
+            float cr0 = p0 - cp0, cr1 = p1 - cp1, cr2 = p2 - cp2, cr3 = p3 - cp3;
+            n0 = cs0 + cr0; n1 = cs1 + cr1; n2 = cs2 + cr2; n3 = cs3 + cr3;
+            cp0 = (n0 - cs0) - cr0; cp1 = (n1 - cs1) - cr1; cp2 = (n2 - cs2) - cr2; cp3 = (n3 - cs3) - cr3;
+            cs0 = n0; cs1 = n1; cs2 = n2; cs3 = n3;
+
+            p0 = s0.w * kf0.w; p1 = s1.w * kf1.w; p2 = s2.w * kf2.w; p3 = s3.w * kf3.w;
+            cs0 = cs0 + (p0 - cp0);
+            cs1 = cs1 + (p1 - cp1);
+            cs2 = cs2 + (p2 - cp2);
+            cs3 = cs3 + (p3 - cp3);
+
+            return (cs0 + cs1) + (cs2 + cs3);
+        }
+
+        METAL_FUNC float qwen4_update_dot4x4_ilp(
+            thread float4& s0, thread float4& s1, thread float4& s2, thread float4& s3,
+            float4 kf0, float4 kf1, float4 kf2, float4 kf3,
+            float4 qf0, float4 qf1, float4 qf2, float4 qf3,
+            float delta) {
+            s0 += kf0 * delta; s1 += kf1 * delta; s2 += kf2 * delta; s3 += kf3 * delta;
+            float o0 = s0.x * qf0.x; float o1 = s1.x * qf1.x; float o2 = s2.x * qf2.x; float o3 = s3.x * qf3.x;
+            o0 += s0.y * qf0.y; o1 += s1.y * qf1.y; o2 += s2.y * qf2.y; o3 += s3.y * qf3.y;
+            o0 += s0.z * qf0.z; o1 += s1.z * qf1.z; o2 += s2.z * qf2.z; o3 += s3.z * qf3.z;
+            o0 += s0.w * qf0.w; o1 += s1.w * qf1.w; o2 += s2.w * qf2.w; o3 += s3.w * qf3.w;
+            float ret;
+            {
+                #pragma clang fp reassociate(off)
+                ret = (o0 + o1) + (o2 + o3);
+            }
+            return ret;
+        }
+        """
+
+    private static let ilpSource = """
+        static_assert(STEPS == 256 || STEPS == 512, "prompt geometry");
+        const uint lane = thread_index_in_simdgroup;
+        const uint hv = thread_position_in_grid.z;
+        const uint dv = thread_position_in_grid.y * 4u + (lane >> 3);
+        const uint lr = lane & 7u;
+        const uint d = lr * 16u;
+        const uint row = hv * 128u + dv;
+        const uint base = row * 128u + d;
+        const uint qk = (hv >> 1) * 128u + d;
+        float4 s0 = *(const device float4*)(state_in + base + 0);
+        float4 s1 = *(const device float4*)(state_in + base + 4);
+        float4 s2 = *(const device float4*)(state_in + base + 8);
+        float4 s3 = *(const device float4*)(state_in + base + 12);
+        float pending = 0.0f;
+        #pragma clang loop unroll_count(8)
+        for (uint t = 0; t < STEPS; ++t) {
+            const uint off = t * 2048u + qk;
+            const float gt = g[t * 32u + hv];
+            const float bt = beta[t * 32u + hv];
+            const float vt = float(v[t * 4096u + row]);
+            const uint4 kr0 = *(const device uint4*)(k + off);
+            const uint4 kr1 = *(const device uint4*)(k + off + 8);
+            const uint4 qr0 = *(const device uint4*)(q + off);
+            const uint4 qr1 = *(const device uint4*)(q + off + 8);
+            const float4 kf0 = float4(as_type<vec<T, 4>>(kr0.xy));
+            const float4 kf1 = float4(as_type<vec<T, 4>>(kr0.zw));
+            const float4 kf2 = float4(as_type<vec<T, 4>>(kr1.xy));
+            const float4 kf3 = float4(as_type<vec<T, 4>>(kr1.zw));
+            float mem = qwen4_kahan4x4_ilp<KEEP_ZERO>(s0, s1, s2, s3, gt, kf0, kf1, kf2, kf3);
+            mem += simd_shuffle_xor(mem, 1); pending += simd_shuffle_xor(pending, 1);
+            mem += simd_shuffle_xor(mem, 2); pending += simd_shuffle_xor(pending, 2);
+            mem += simd_shuffle_xor(mem, 4); pending += simd_shuffle_xor(pending, 4);
+            const float delta = (vt - mem) * bt;
+            if (t != 0 && lr == 0) y[(t - 1) * 4096u + row] = T(pending);
+            pending = qwen4_update_dot4x4_ilp(
+                s0, s1, s2, s3, kf0, kf1, kf2, kf3,
+                float4(as_type<vec<T, 4>>(qr0.xy)), float4(as_type<vec<T, 4>>(qr0.zw)),
+                float4(as_type<vec<T, 4>>(qr1.xy)), float4(as_type<vec<T, 4>>(qr1.zw)), delta);
+        }
+        pending += simd_shuffle_xor(pending, 1);
+        pending += simd_shuffle_xor(pending, 2);
+        pending += simd_shuffle_xor(pending, 4);
+        if (lr == 0) y[(STEPS - 1) * 4096u + row] = T(pending);
+        *(device float4*)(state_out + base + 0) = s0;
+        *(device float4*)(state_out + base + 4) = s1;
+        *(device float4*)(state_out + base + 8) = s2;
+        *(device float4*)(state_out + base + 12) = s3;
+        """
 
     // Two or four contiguous four-element Kahan chains per lane.
     // Carry only the prior local output dot. Its shuffle levels can issue

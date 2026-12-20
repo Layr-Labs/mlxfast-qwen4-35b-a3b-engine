@@ -485,8 +485,85 @@ extension Qwen4ExpExpertFront {
             outputShapes: [[rows, 4, 32]], outputDTypes: [.float32])
     }
 
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_SINGLE_READ=0` keeps one read of the shared expert per row.
+    static let wideSharedFoldEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SINGLE_READ")
+    /// Shared-expert output rows and window rows a threadgroup of `foldShared` takes.
+    private static let sharedR = 2, sharedT = 8
+    /// Grid slices of the folded shared tiles and the router tiles of `rows` rows.
+    private static func sharedSlices(_ rows: Int) -> Int {
+        ((512 / sharedR + 1) * (rows / sharedT) + rows - 1) / rows
+    }
+
+    /// The four-row front text with the shared expert read once per eight window rows, not once
+    /// per row. The units are packed into the first grid slices; each output keeps the stock
+    /// loads, products, order and sum. Nil where the text is not as expected.
+    private static func foldShared(_ source: String, rows: Int) -> String? {
+        guard rows % sharedT == 0, source.contains("qwen4_lane_sum<8>(v4, lane)") else { return nil }
+        let z = sharedSlices(rows)
+        var text = source
+        for (old, new) in [
+            (
+                "if (int(n_tile) < N_TILES) {",
+                """
+                if (int(n_tile) < \(z)) {
+                  constexpr int SR = \(sharedR), ST = \(sharedT), CH = \(rows / sharedT);
+                  const int unit = int(n_tile) * \(rows) + int(b_idx), tile = unit / CH, t0 = unit % CH * ST;
+                  if (tile > N_SIZE / SR) return;
+                  if (tile == N_SIZE / SR) {
+                    for (int t = t0; t < t0 + ST; ++t) {
+                      float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                      qwen4_qmv_rows<T, BITS2, GS2, PPT2, K_SIZE, N2_SIZE>(x + t * K_SIZE, w_l, s_l, b_l, 0, lane, logit);
+                      const float r = simd_sum(logit[0]);
+                      if (lane == 0) { yl[t] = T(r); }
+                    }
+                    return;
+                  }
+                  float ga[ST * SR] = {}, ua[ST * SR] = {};
+                  #pragma clang loop unroll(disable)
+                  for (int k = 0; k < K_SIZE; k += 256) {
+                    uint2 gw[SR], uw[SR];
+                    float gs[SR], gb[SR], us[SR], ub[SR];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < SR; ++r) {
+                      const int o = (tile * SR + r) * K_SIZE + k + int(lane) * 8;
+                      const int q = (tile * SR + r) * (K_SIZE / GS) + k / GS + int(lane) / (GS / 8);
+                      gw[r] = uint2(*(const device packed_uint2*)((const device uint8_t*)w_g + o));
+                      uw[r] = uint2(*(const device packed_uint2*)((const device uint8_t*)w_u + o));
+                      gs[r] = float(s_g[q]); gb[r] = float(b_g[q]); us[r] = float(s_u[q]); ub[r] = float(b_u[q]);
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < ST; ++i) {
+                      float xv[8];
+                      const float sum = pair_load_vector8<T>(x + (t0 + i) * K_SIZE + k + int(lane) * 8, xv);
+                      _Pragma("clang loop unroll(full)")
+                      for (int r = 0; r < SR; ++r) {
+                        ga[i * SR + r] += pair_qdot8(gw[r], xv, gs[r], gb[r], sum);
+                        ua[i * SR + r] += pair_qdot8(uw[r], xv, us[r], ub[r], sum);
+                      }
+                    }
+                  }
+                  const T g = T(qwen4_lane_sum<ST * SR>(ga, lane)), u = T(qwen4_lane_sum<ST * SR>(ua, lane));
+                  if (lane < uint(ST * SR)) {
+                    const T sv = Qwen4SharedSigmoid()(g);
+                    const T v = g * sv;
+                    y[(t0 + int(lane) / SR) * N_SIZE + tile * SR + int(lane) % SR] = v * u;
+                  }
+                  return;
+                }
+                if (false) {
+                """
+            ),
+            ("} else if (int(n_tile) == N_TILES) {", "} else if (false) {"),
+            ("const int t = int(n_tile) - N_TILES - 1;", "const int t = int(n_tile) - \(z);"),
+        ] {
+            guard text.components(separatedBy: old).count == 2 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }
+
     static func wideWindowsLaunch(
-        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, sharedFold: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = routeFirst
@@ -510,7 +587,10 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
+        let folded = sharedFold ? (tall ? foldShared(text4, rows: rows) : nil) : text4
+        guard let folded else { return nil }
         let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
+            + (sharedFold ? "_sh\(rows)" : "")
         let inputNames = lanesInputs
             + [routeFirst ? "ids" : "logits"]
             + (precomputedSums ? ["sums"] : [])
@@ -519,13 +599,13 @@ extension Qwen4ExpExpertFront {
             name: (tall ? "qwen4_moe_front_wide_windows_r4" : "qwen4_moe_front_wide_windows") + suffix,
             inputNames: inputNames,
             outputNames: outputNames,
-            source: tall ? text4 : text,
+            source: tall ? folded : text,
             header: oneGroupKernelSpec.header, ensureRowContiguous: true)
         let packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 512, bits: 8)
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, (sharedFold ? sharedSlices(rows) : tiles + 1) + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
                 ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
                 : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
