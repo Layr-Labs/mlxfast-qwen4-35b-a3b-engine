@@ -1108,16 +1108,21 @@ final class CBv2MTPRoundDriver {
         return min(copied, limit)
     }
 
-    func wideCopyDepth(for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int) -> Int? {
+    func wideCopyDepth(
+        for id: CBv2RequestID, stopTokens: Set<Int>, remaining: Int, generated: Int = 0
+    ) -> Int? {
         guard config.acceptance == .exact, config.verificationMode != .serialTarget,
             assistantStates.count == 1, let state = assistantStates[id], let carry = carries[id],
             let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
             let server = model as? any CBv2MTPWideVerifyServing
         else { return nil }
-        let widths = CBv2CopiedWide.widths.filter {
-            $0 <= remaining
-                && stateful.canTryWideCopy(requestState: state, width: $0)
-                && server.cbv2ServesWideVerify(width: $0, position: carry.kvOffset)
+        let align = CBv2CopiedWide.align
+        let cursor = max(0, generated - 1)
+        let widths = CBv2CopiedWide.widths.filter { width in
+            width <= remaining
+                && (align == 0 || width <= 32 || (cursor % align) + width <= align)
+                && stateful.canTryWideCopy(requestState: state, width: width)
+                && server.cbv2ServesWideVerify(width: width, position: carry.kvOffset)
         }
         guard !widths.isEmpty else { return nil }
         stateful.observeCommittedHostTokens(

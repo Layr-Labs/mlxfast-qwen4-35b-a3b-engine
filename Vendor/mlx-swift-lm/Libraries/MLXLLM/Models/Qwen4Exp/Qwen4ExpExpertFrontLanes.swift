@@ -486,8 +486,9 @@ extension Qwen4ExpExpertFront {
     }
 
     static func wideWindowsLaunch(
-        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false, prefix: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
+        guard !prefix || (!routeFirst && !precomputedSums && rows == 32 && pairFrontRows == 4 && pairScalarRoute) else { return nil }
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = routeFirst
             ? "const uint expert = ids[slot];"
@@ -510,7 +511,7 @@ extension Qwen4ExpExpertFront {
             .replacingOccurrences(
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
-        let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
+        let suffix = (prefix ? "_pfx" : "") + (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
         let inputNames = lanesInputs
             + [routeFirst ? "ids" : "logits"]
             + (precomputedSums ? ["sums"] : [])
@@ -525,7 +526,7 @@ extension Qwen4ExpExpertFront {
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, prefix ? tiles + 2 : tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
                 ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
                 : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
@@ -534,12 +535,84 @@ extension Qwen4ExpExpertFront {
                 : [.bfloat16, .bfloat16, .bfloat16, .uint32, .bfloat16])
     }
 
+    private static let wideAltDot = """
+        inline float pair_qdot4(
+            uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+          float accum = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            const uint w = pw[h];
+            const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+            const int i = 8 * h;
+            accum += (xt[i] * float(a.x) + xt[i+1] * float(b.x)
+                      + xt[i+2] * float(c.x) + xt[i+3] * float(d.x));
+            accum += (xt[i+4] * float(a.y) + xt[i+5] * float(b.y)
+                      + xt[i+6] * float(c.y) + xt[i+7] * float(d.y));
+          }
+          return scale * accum + sum * bias;
+        }
+        """
+
+    static func wideIndexedProjection(decode: String = "alt") -> MLXFast.MLXFastKernel.Launch? {
+        var header = oneGroupKernelSpec.header
+        guard pairFrontRows == 4, pairScalarRoute, frontVecEnabled,
+            oneGroupKernelSpec.source.contains("qwen4_lane_sum<4>")
+        else { return nil }
+        if decode == "alt" {
+            guard Qwen4ExpMagicDecode.enabled,
+                let start = header.range(of: "inline float pair_qdot4("),
+                let end = header.range(of: "inline float pair_qdot8("),
+                start.lowerBound < end.lowerBound
+            else { return nil }
+            header.replaceSubrange(start.lowerBound ..< end.lowerBound, with: wideAltDot + "\n")
+        }
+        let source = """
+            constexpr int QR = 4, K_SIZE = 2048, I_SIZE = 512, TOPK = 8;
+            constexpr int BITS_R = 4, GS_R = 64, BT = BAND * 4 / QR;
+            const uint b_idx = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const device T* x_row = x + int(b_idx) * K_SIZE;
+            const int t = int(threadgroup_position_in_grid.z);
+            const int in_band = t % (BT * TOPK);
+            const int k = in_band / BT;
+            const int out_row = (t / (BT * TOPK) * BT + in_band % BT) * QR;
+            const int slot = int(b_idx) * TOPK + k;
+            const size_t base = size_t(ids[slot]) * size_t(2 * I_SIZE);
+            const device uint32_t* we = w_r + base * 256;
+            const device T* se = s_r + base * 32;
+            const device T* be = b_r + base * 32;
+            float gate[QR] = {}; float up[QR] = {};
+            \(stockRoutedPairSource)
+            float v4[8] = {gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3]};
+            const float s4 = qwen4_lane_sum<8>(v4, lane);
+            const T g = T(s4);
+            const T u = T(simd_shuffle_down(s4, ushort(4)));
+            if (lane < QR) {
+              const T sv = Qwen4SharedSigmoid()(g);
+              const T v = g * sv;
+              yr[size_t(slot) * I_SIZE + out_row + int(lane)] = v * u;
+            }
+            """
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_wide_indexed_q4_\(decode)",
+            inputNames: ["x", "w_r", "s_r", "b_r", "ids"], outputNames: ["yr"],
+            source: source, header: header, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("BAND", pairBand)],
+            grid: (32, 32, 1024), threadGroup: (32, 1, 1),
+            outputShapes: [[256, 512]], outputDTypes: [.bfloat16])
+    }
+
     /// The shared-expert and router tiles of the wide front only (the routed
     /// tiles are served by `Qwen4ExpWideGroupFront`).
     static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
-        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 32).contains(rows),
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0,
+            (16 ... 32).contains(rows) || rows == 64 || rows == 96,
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
         let text = baseSrc
@@ -1551,8 +1624,8 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
 
             inline float pair_qdot4(
                 uint2 pw, const thread float* xt, float scale, float bias, float sum) {
-              const ushort4 ws = as_type<ushort4>(pw);
               float accum = 0.0f;
+              const ushort4 ws = as_type<ushort4>(pw);
               _Pragma("clang loop unroll(full)")
               for (int i = 0; i < 4; ++i) {
             #if QWEN4_MAGIC_DECODE

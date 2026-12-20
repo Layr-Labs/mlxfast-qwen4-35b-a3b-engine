@@ -94,6 +94,40 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
+    static let pair8QKEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_QK_FOLD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var pair8QKVerdicts: [DType: Bool] = [:]
+
+    static func pair8QKActive(_ dtype: DType) -> Bool {
+        pair8Active(dtype) && pair8QKEnabled && cacheLock.withLock { pair8QKVerdicts[dtype] == true }
+    }
+
+    static func pair8QKFits(_ prework: Qwen4QKPrework, dtype: DType, width: Int = 8) -> Bool {
+        prework.rotaryDim == 64
+            && prework.rawQueries.shape == [1, width, 16, headDim] && prework.rawQueries.dtype == dtype
+            && prework.rawKeys.shape == [1, width, 2, headDim] && prework.rawKeys.dtype == dtype
+            && prework.queryNorm.shape == [headDim] && prework.keyNorm.shape == [headDim]
+            && prework.queryNorm.dtype == dtype && prework.keyNorm.dtype == dtype
+    }
+
+    static let wideQKEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_QK_FOLD"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var wideQKVerdicts: [WideKey: Bool] = [:]
+    nonisolated(unsafe) private static var wideQKServed = Set<Int>()
+    static func wideQKActive(_ dtype: DType, width: Int) -> Bool {
+        if width == 64 || width == 96 {
+            return wideActive(dtype, width: width) && wideQKActive(dtype, width: 32)
+        }
+        return wideActive(dtype, width: width) && wideQKEnabled && wideQKKernels[width] != nil
+            && cacheLock.withLock { wideQKVerdicts[WideKey(dtype: dtype, width: width)] == true }
+    }
+
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -354,8 +388,9 @@ enum PagedDirectVectorSDPA {
         writeSlotsA: [Int32],
         writeSlotsB: [Int32],
         frontier: Int,
-        scale: Float
-    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray)? {
+        scale: Float,
+        prework: Qwen4QKPrework? = nil
+    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray, foldedQK: Bool)? {
         guard pair8Active(queries.dtype),
             Device.defaultDevice().deviceType == .gpu,
             group.key.quantization == nil,
@@ -397,9 +432,19 @@ enum PagedDirectVectorSDPA {
         let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
         let scaleArray = cachedScale(scale)
-        let pairLaunch = pair8Launch(dtype: queries.dtype)
-        guard let outputs = try? withError({
-            pairLaunch([
+        let folded = prework.flatMap {
+            pair8QKActive(queries.dtype) && pair8QKFits($0, dtype: queries.dtype) ? $0 : nil
+        }
+        guard let outputs = try? withError({ () -> [MLXArray] in
+            if let folded {
+                return pair8QKLaunch(dtype: queries.dtype)([
+                    folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
+                    plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
+                    folded.queryNorm, folded.keyNorm, cachedScale(folded.eps),
+                    cachedScale(folded.logBase),
+                ])
+            }
+            return pair8Launch(dtype: queries.dtype)([
                 queries, keys, values, gate, segment.storage,
                 plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
             ])
@@ -407,13 +452,32 @@ enum PagedDirectVectorSDPA {
 
         group.writeFence = outputs[1]
         record(width: 8)
-        return (outputs[0], outputs[2], outputs[3], outputs[4])
+        return (outputs[0], outputs[2], outputs[3], outputs[4], folded != nil)
+    }
+
+    private static func pair8QKLaunch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
+        cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 64)
+        ) {
+            pair8QKKernel.prepare(
+                template: [
+                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2), ("ROT", 64),
+                ],
+                grid: (1024 * 8, 4, 1),
+                threadGroup: (1024, 1, 1),
+                outputShapes: [
+                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
+                ],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+        }
     }
 
     static func writeAndAttendGatedWide(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray,
         group: PagedKVGroup, segment: PagedKVSegment, plan: PagedSelectedGather.Plan,
-        pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float
+        pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float,
+        prework: Qwen4QKPrework? = nil
     ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
         let width = queries.ndim == 4 ? queries.dim(2) : 0
         guard wideActive(queries.dtype, width: width),
@@ -429,9 +493,10 @@ enum PagedDirectVectorSDPA {
             gate.dtype == queries.dtype, group.dtype == queries.dtype,
             offsets.dtype == .int32, offsets.ndim == 1, offsets.dim(0) == 1,
             writeSlots.count == width, frontier >= 0, frontier + width <= maximumKeys,
-            plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size,
-            let launch = wideLaunch(dtype: queries.dtype, width: width)
+            plan.table.size * pageSize >= frontier + width, pages.count == plan.table.size
         else { return nil }
+        let useQK = prework.map { wideQKActive(queries.dtype, width: width) && pair8QKFits($0, dtype: queries.dtype, width: width) } ?? false
+        guard prework == nil || useQK else { return nil }
         let bound0 = Int32(segment.pages.lowerBound)
         let segPageCount = Int32(segment.pages.count)
         guard segPageCount <= fastMaximumPages else { return nil }
@@ -445,14 +510,50 @@ enum PagedDirectVectorSDPA {
                 pages[pos / pageSize] == physPage, pos % pageSize == Int(slot)
             else { return nil }
         }
+        if (width == 64 || width == 96), !wideDirectActive(queries.dtype, width: width) {
+            var outs = [MLXArray](), curOff = offsets
+            let prevFence = group.writeFence
+            for s in 0 ..< width / 32 {
+                let lo = 32 * s, hi = lo + 32
+                let subPre = prework.map {
+                    Qwen4QKPrework(
+                        rawQueries: contiguous($0.rawQueries[0..., lo ..< hi, 0..., 0...]),
+                        rawKeys: contiguous($0.rawKeys[0..., lo ..< hi, 0..., 0...]),
+                        queryNorm: $0.queryNorm, keyNorm: $0.keyNorm,
+                        eps: $0.eps, logBase: $0.logBase, rotaryDim: $0.rotaryDim)
+                }
+                guard let part = writeAndAttendGatedWide(
+                    queries: contiguous(queries[0..., 0..., lo ..< hi, 0...]),
+                    keys: contiguous(keys[0..., 0..., lo ..< hi, 0...]),
+                    values: contiguous(values[0..., 0..., lo ..< hi, 0...]),
+                    gate: contiguous(gate[0..., lo ..< hi, 0..., 0...]),
+                    group: group, segment: segment, plan: plan, pages: pages,
+                    offsets: curOff, writeSlots: Array(writeSlots[lo ..< hi]),
+                    frontier: frontier + lo, scale: scale, prework: subPre),
+                    let nextOff = part.nextOffsets
+                else {
+                    group.writeFence = prevFence
+                    return nil
+                }
+                outs.append(part.output)
+                curOff = nextOff
+            }
+            return (concatenated(outs, axis: 1), curOff)
+        }
+        guard let launch = useQK ? wideQKLaunch(dtype: queries.dtype, width: width) : wideLaunch(dtype: queries.dtype, width: width)
+        else { return nil }
         let meta = windowMeta(frontier: frontier, width: width, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
-        guard let outputs = try? withError({
-            launch([
-                queries, keys, values, gate, segment.storage,
-                plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
-            ])
-        }), outputs.count == 5 else { return nil }
+        let inputs: [MLXArray] = useQK
+            ? [prework!.rawQueries, prework!.rawKeys, values, gate, segment.storage,
+               plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
+               prework!.queryNorm, prework!.keyNorm, cachedScale(prework!.eps), cachedScale(prework!.logBase)]
+            : [queries, keys, values, gate, segment.storage,
+               plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale)]
+        guard let outputs = try? withError({ launch(inputs) }), outputs.count == 5 else { return nil }
+        if useQK && cacheLock.withLock({ wideQKServed.insert(width).inserted }) {
+            FileHandle.standardError.write(Data("[qwen4-sdpa-wide-qk] W=\(width) served (first use)\n".utf8))
+        }
         group.writeFence = outputs[1]
         record(width: width)
         return (outputs[0], outputs[3])
@@ -978,16 +1079,34 @@ enum PagedDirectVectorSDPA {
         source: pair8PipeKernelSource,
         header: fastHeader)
 
-    static let wideWidths: [Int] = [32]
+    static let wideWidths: [Int] = [32, 64, 96]
+    static let supportedWideWidths: [Int] = [32, 64, 96]
+    static var wide96Ready: Bool { wideActive(.bfloat16, width: 64) && wideActive(.bfloat16, width: 96) }
     static let wideEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    static let wideDirectEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_DIRECT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
     private struct WideKey: Hashable { let dtype: DType; let width: Int }
     nonisolated(unsafe) private static var wideVerdicts: [WideKey: Bool] = [:]
+    nonisolated(unsafe) private static var wideDirectVerdicts: [WideKey: Bool] = [:]
+    static func wideDirectActive(_ dtype: DType, width: Int) -> Bool {
+        isEnabled && wideEnabled && wideDirectEnabled && wideKernels[width] != nil
+            && cacheLock.withLock { wideDirectVerdicts[WideKey(dtype: dtype, width: width)] == true }
+    }
     static func wideActive(_ dtype: DType, width: Int) -> Bool {
-        isEnabled && wideEnabled && wideKernels[width] != nil
+        if width == 64 || width == 96 {
+            return isEnabled && wideEnabled
+                && (wideDirectActive(dtype, width: width)
+                    || (wideActive(dtype, width: 32)
+                        && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }))
+        }
+        return isEnabled && wideEnabled && wideKernels[width] != nil
             && cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] == true }
     }
 
@@ -995,7 +1114,7 @@ enum PagedDirectVectorSDPA {
         guard wideWidths.contains(width) else { return nil }
         var source = pair8PipeKernelSource
         let half = width / 2
-        let edits: [(String, String, Int)] = [
+        var edits: [(String, String, Int)] = [
             (
                 "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t >> 3, wt = row_t & 7;",
                 "const int vec_d = vidx & 31, row_t = vidx >> 5, wh = row_t / \(width), wt = row_t % \(width);",
@@ -1011,6 +1130,9 @@ enum PagedDirectVectorSDPA {
             ),
             ("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 3),
         ]
+        if width > 32 {
+            edits.append(("if (i < limit_b) {", "for (; i < limit_b; i += BN) {", 1))
+        }
         for (from, to, count) in edits {
             guard source.components(separatedBy: from).count == count + 1 else { return nil }
             source = source.replacingOccurrences(of: from, with: to)
@@ -1033,6 +1155,35 @@ enum PagedDirectVectorSDPA {
         return kernels
     }()
 
+    private static let wideQKKernels: [Int: MLXFast.MLXFastKernel] = {
+        var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+        for width in [32] {
+            let source = wideQKKernelSource(width: width)
+            guard !source.isEmpty else { continue }
+            kernels[width] = pageKernel(
+                name: "cbv2_paged_verify_sdpa_wide\(width)_qk",
+                inputNames: ["xq", "xk", "v", "gate", "segment", "table", "offsets", "meta", "vbase",
+                             "previous", "scale", "wq", "wk", "eps", "log_base"],
+                outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+                source: source,
+                header: fastHeader + "\n" + wideQKHeader + "\n")
+        }
+        return kernels
+    }()
+    private static func wideQKLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
+        guard let kernel = wideQKKernels[width] else { return nil }
+        return cachedLaunch(
+            for: LaunchKey(
+                dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+                rotaryDim: 64, variant: 3)
+        ) {
+            kernel.prepare(
+                template: [("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2)],
+                grid: (1024 * 8, width / 2, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1], [1], [width * 16 * (headDim / 8)]],
+                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
+        }
+    }
     private static func wideLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
         guard let kernel = wideKernels[width] else { return nil }
         return cachedLaunch(
@@ -1047,6 +1198,17 @@ enum PagedDirectVectorSDPA {
                 outputDTypes: [dtype, .int32, .int32, .int32, .float32])
         }
     }
+
+    private static let pair8QKKernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_pair8_qk_tg",
+        inputNames: [
+            "xq", "xk", "v", "gate", "segment",
+            "table", "offsets", "meta", "vbase",
+            "previous", "scale", "wq", "wk", "eps", "log_base",
+        ],
+        outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
+        source: pair8QKKernelSource,
+        header: fastHeader)
 
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
@@ -1315,8 +1477,12 @@ enum PagedDirectVectorSDPA {
           const int lt = i - frontier;
           const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
           const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
-          _Pragma("clang loop unroll(full)")
-          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+          if (k_s3 == 1 && ((reinterpret_cast<ulong>(k + kb) & 15ul) == 0ul)) {
+            paged_direct_unpack8<T>(*(const device uint4*)(k + kb), buf);
+          } else {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+          }
           float sc[NQ];
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {
@@ -1327,8 +1493,12 @@ enum PagedDirectVectorSDPA {
               sc[qi] = simd_sum(s);
             } else { sc[qi] = 0.0f; }
           }
-          _Pragma("clang loop unroll(full)")
-          for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          if (v_s3 == 1 && ((reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)) {
+            paged_direct_unpack8<T>(*(const device uint4*)(v + vb), buf);
+          } else {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+          }
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi)
             if (qi >= HPT || i < limit_a)
@@ -2345,6 +2515,142 @@ enum PagedDirectVectorSDPA {
         return (checked, failed)
     }
 
+    private static func checkPair8QK(
+        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float,
+        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool {
+        let kvH = 2, qH = 16, totalKeys = frontier + 8
+        let rowPages = (totalKeys + pageSize - 1) / pageSize
+        let segmentPages = rowPages + 3, bound0 = 5
+        let valueOffset = segmentPages * kvH * pageSize * headDim
+        let order = MLXRandom.randInt(
+            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
+        ).asArray(Int32.self)
+        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
+        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
+        func makeSegment() -> MLXArray {
+            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
+        }
+        let segmentRef = makeSegment(), segmentCand = makeSegment()
+        let rawQueries =
+            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let rawKeys =
+            (MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
+            .asType(dtype)
+        let values = MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 4))
+            .asType(dtype).transposed(0, 2, 1, 3)
+        let gate =
+            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
+            .asType(dtype)[0..., 0..., 0..., ..<headDim]
+        let offsets = MLXArray([Int32(frontier)])
+        let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
+        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
+        let previous = MLXArray([Int32(3)]), scale = MLXArray([Float(1.0 / 16.0)])
+        eval(segmentRef, segmentCand, table, rawQueries, rawKeys, values, gate)
+        guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
+        let reference = pair8Launch(dtype: dtype)([
+            prepared.queries, prepared.keys, values, gate, segmentRef, table, offsets, meta8,
+            vbase, previous, scale,
+        ])
+        let candidate = pair8QKLaunch(dtype: dtype)([
+            rawQueries, rawKeys, values, gate, segmentCand, table, offsets, meta8, vbase,
+            previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
+        ])
+        guard reference.count == 5, candidate.count == 5 else { return false }
+        eval(reference + candidate)
+        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+        func words(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+        return bits(reference[0]) == bits(candidate[0])
+            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
+            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
+            && reference[3].asArray(Int32.self) == candidate[3].asArray(Int32.self)
+            && words(reference[4]) == words(candidate[4])
+            && bits(segmentRef) == bits(segmentCand)
+    }
+
+    static func preCheckWideQK(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) {
+        guard wideQKEnabled, rotaryDim == 64,
+            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+        else { return }
+        for width in wideWidths where wideActive(dtype, width: width) && wideQKKernels[width] != nil {
+            guard let refL = wideLaunch(dtype: dtype, width: width),
+                let candL = wideQKLaunch(dtype: dtype, width: width)
+            else { continue }
+            let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - width]
+            var same = true, failNote = ""
+            for (idx, frontier) in frontiers.enumerated() where same {
+                for (seed, mag) in [(UInt64(91), Float(1)), (UInt64(93), Float(6))] where same {
+                    do {
+                        let ok = try withError { error -> Bool in
+                            let sd = seed + UInt64(32 * width + 16 * idx)
+                            let rowPages = (frontier + width + pageSize - 1) / pageSize
+                            let segPages = rowPages + 3, bound0 = 5
+                            let vOff = segPages * 2 * pageSize * headDim
+                            let order = MLXRandom.randInt(Int32(0) ..< Int32(1 << 30), [segPages - 1], key: MLXRandom.key(sd + 7)).asArray(Int32.self)
+                            let loc = (1 ..< segPages).sorted { order[$0 - 1] < order[$1 - 1] }
+                            let table = MLXArray(loc.prefix(rowPages).map { Int32($0 + bound0) })
+                            let segRef = MLXRandom.normal([2 * vOff], key: MLXRandom.key(sd + 1)).asType(dtype)
+                            let segCand = MLXRandom.normal([2 * vOff], key: MLXRandom.key(sd + 1)).asType(dtype)
+                            let rq = (MLXRandom.normal([1, width, 16, headDim], key: MLXRandom.key(sd + 2)) * mag).asType(dtype)
+                            let rk = (MLXRandom.normal([1, width, 2, headDim], key: MLXRandom.key(sd + 3)) * mag).asType(dtype)
+                            let val = MLXRandom.normal([1, 2, width, headDim], key: MLXRandom.key(sd + 4)).asType(dtype)
+                            let gate = (MLXRandom.normal([1, width, 16, 2 * headDim], key: MLXRandom.key(sd + 5)) * 2).asType(dtype)[0..., 0..., 0..., ..<headDim]
+                            let offs = MLXArray([Int32(frontier)]), meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
+                            let vb = cachedVBase(vOff), prev = MLXArray([Int32(3)]), sc = cachedScale(1.0 / 16.0)
+                            try checkedEval(segRef, segCand, table, rq, rk, val, gate, offs, meta, vb, prev)
+                            guard let qk = prepare(rq, rk, offs) else { failNote = "prepare"; return false }
+                            let r = refL([qk.queries, qk.keys, val, gate, segRef, table, offs, meta, vb, prev, sc])
+                            let c = candL([rq, rk, val, gate, segCand, table, offs, meta, vb, prev, sc, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase)])
+                            guard r.count == 5, c.count == 5 else { failNote = "count"; return false }
+                            try checkedEval(r + c + [segRef, segCand])
+                            try error.check()
+                            func b(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
+                            func wd(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
+                            let eq = b(r[0]) == b(c[0]) && r[1].asArray(Int32.self) == c[1].asArray(Int32.self)
+                                && r[2].asArray(Int32.self) == c[2].asArray(Int32.self) && r[3].asArray(Int32.self) == c[3].asArray(Int32.self)
+                                && wd(r[4]) == wd(c[4]) && b(segRef) == b(segCand)
+                            if !eq { failNote = "f=\(frontier) diff" }
+                            return eq
+                        }
+                        if !ok { same = false }
+                    } catch { failNote = "f=\(frontier) err=\(error)"; same = false }
+                }
+            }
+            cacheLock.withLock { wideQKVerdicts[WideKey(dtype: dtype, width: width)] = same }
+            FileHandle.standardError.write(Data("[qwen4-sdpa-wide-qk] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH (\(failNote)), off")\n".utf8))
+        }
+    }
+
+    static func preCheckPair8QK(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        guard pair8QKEnabled, pair8Active(dtype), rotaryDim == 64,
+            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
+            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
+        else { return nil }
+        let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
+        var same = true
+        for (index, frontier) in frontiers.enumerated() where same {
+            for (seed, magnitude) in [(UInt64(61), Float(1)), (UInt64(63), Float(6))] where same {
+                same = checkPair8QK(
+                    dtype: dtype, frontier: frontier, seed: seed + UInt64(16 * index),
+                    magnitude: magnitude, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps,
+                    logBase: logBase, prepare: prepare)
+            }
+        }
+        cacheLock.withLock { pair8QKVerdicts[dtype] = same }
+        return same
+    }
+
     /// Load-time self-check of the fast verify launch at every width it
     /// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
     /// that cross a page, the longest row, two input magnitudes. Returns
@@ -2378,7 +2684,7 @@ enum PagedDirectVectorSDPA {
     }
 
     private static func checkWide(
-        dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float
+        dtype: DType, width: Int, frontier: Int, seed: UInt64, magnitude: Float, direct: Bool = true
     ) -> Bool {
         let kvH = 2, qH = 16
         let rowPages = (frontier + width + pageSize - 1) / pageSize
@@ -2404,7 +2710,7 @@ enum PagedDirectVectorSDPA {
         let scale = MLXArray([Float(1.0 / 16.0)])
         return (try? withError { error -> Bool in
             try checkedEval(segRef, segCand, table, q, k, v, gate)
-            guard let wide = wideLaunch(dtype: dtype, width: width) else { return false }
+            guard let wide = wideLaunch(dtype: dtype, width: direct ? width : 32) else { return false }
             let refLaunch = launch(dtype: dtype, kvH: kvH, qH: qH, qL: 4, verifyPlan: true, fast: false)
             var refOuts: [MLXArray] = []
             var fence = prev, offsets = MLXArray([Int32(frontier)])
@@ -2420,7 +2726,24 @@ enum PagedDirectVectorSDPA {
                 refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
             }
             let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
-            let cand = wide([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+            let cand: [MLXArray]
+            if !direct && (width == 64 || width == 96) {
+                var cOuts = [MLXArray](), cSums = [MLXArray](), cFence = prev, cOff = MLXArray([Int32(frontier)])
+                for s in 0 ..< width / 32 {
+                    let lo = 32 * s, hi = lo + 32, subStart = frontier + lo
+                    let sm = MLXArray([Int32(subStart + 32), Int32(subStart), Int32(32), Int32(bound0)])
+                    let part = wide([
+                        contiguous(q[0..., 0..., lo ..< hi, 0...]), contiguous(k[0..., 0..., lo ..< hi, 0...]),
+                        contiguous(v[0..., 0..., lo ..< hi, 0...]), contiguous(gate[0..., lo ..< hi, 0..., 0...]),
+                        segCand, table, cOff, sm, vbase, cFence, scale,
+                    ])
+                    guard part.count == 5 else { return false }
+                    cOuts.append(part[0]); cFence = part[1]; cOff = part[3]; cSums.append(part[4])
+                }
+                cand = [concatenated(cOuts, axis: 1), cFence, cOff, cOff, concatenated(cSums, axis: 0)]
+            } else {
+                cand = wide([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+            }
             guard cand.count == 5 else { return false }
             let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
             try error.check()
@@ -2439,6 +2762,54 @@ enum PagedDirectVectorSDPA {
         }) ?? false
     }
 
+    private static func raceWideDirectVsSliced(dtype: DType, width: Int, frontier: Int = 1024, segs: Int = 8) -> Double {
+        guard let direct = wideLaunch(dtype: dtype, width: width),
+            let w32 = wideLaunch(dtype: dtype, width: 32)
+        else { return 9.9 }
+        let rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
+        let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
+        let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
+        let qs = (0 ..< segs).map { MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(UInt64(0x5345_0000 + $0))).asType(dtype) }
+        let ks = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5345_1000 + $0))).asType(dtype) }
+        let vs = (0 ..< segs).map { MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(UInt64(0x5345_2000 + $0))).asType(dtype) }
+        let gs = (0 ..< segs).map { MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(UInt64(0x5345_3000 + $0))).asType(dtype) }
+        let ss = (0 ..< segs).map { MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(0x5345_4000 + $0))).asType(dtype) }
+        let vb = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0]), prev = MLXArray([Int32(3)]), sc = MLXArray([Float(1.0 / 16.0)])
+        let dM = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(b0)]), o0 = MLXArray([Int32(frontier)])
+        let sM = (0 ..< width / 32).map { MLXArray([Int32(frontier + 32 * $0 + 32), Int32(frontier + 32 * $0), Int32(32), Int32(b0)]) }
+        let sIn = (0 ..< segs).map { i in (0 ..< width / 32).map { c -> [MLXArray] in
+            let r = (32 * c) ..< (32 * c + 32)
+            return [contiguous(qs[i][0..., 0..., r, 0...]), contiguous(ks[i][0..., 0..., r, 0...]),
+                    contiguous(vs[i][0..., 0..., r, 0...]), contiguous(gs[i][0..., r, 0..., 0...])]
+        }}
+        eval(qs + ks + vs + gs + ss + sIn.flatMap { $0.flatMap { $0 } } + [tab, vb, prev, sc, dM, o0] + sM)
+        func run(_ isDirect: Bool) -> Double {
+            var outs = [MLXArray]()
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for i in 0 ..< segs {
+                if isDirect {
+                    let o = direct([qs[i], ks[i], vs[i], gs[i], ss[i], tab, o0, dM, vb, prev, sc])
+                    if let y = o.first { outs.append(y) }
+                } else {
+                    var f = prev, off = o0
+                    for c in 0 ..< width / 32 {
+                        let o = w32(sIn[i][c] + [ss[i], tab, off, sM[c], vb, f, sc])
+                        if o.count > 3 { f = o[1]; off = o[3] }; if let y = o.first { outs.append(y) }
+                    }
+                }
+            }
+            eval(outs)
+            return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+        }
+        _ = run(false); _ = run(true)
+        var dt = 0.0, st = 0.0
+        for it in 0 ..< 4 {
+            if it % 2 == 0 { st += run(false); dt += run(true) }
+            else { dt += run(true); st += run(false) }
+        }
+        return st > 0 ? dt / st : 9.9
+    }
+
     private static func preCheckWide(dtype: DType) {
         guard wideEnabled else { return }
         for width in wideWidths {
@@ -2447,21 +2818,52 @@ enum PagedDirectVectorSDPA {
                 continue
             }
             let frontiers = [1, 13, 31, 33, 509, 512, 600, 640, maximumKeys - width]
-            var same = true
-            for (i, f) in frontiers.enumerated() where same {
-                for (m, mag) in [Float(0.05), 1, 6].enumerated() where same {
-                    same = checkWide(dtype: dtype, width: width, frontier: f,
-                                     seed: 701 + UInt64(64 * width + 8 * i + m), magnitude: mag)
+            var directOK = true
+            for (i, f) in frontiers.enumerated() where directOK {
+                for (m, mag) in [Float(0.05), 1, 6].enumerated() where directOK {
+                    directOK = checkWide(dtype: dtype, width: width, frontier: f,
+                                         seed: 701 + UInt64(64 * width + 8 * i + m), magnitude: mag, direct: true)
                 }
             }
-            cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = same }
-            FileHandle.standardError.write(Data(
-                "[qwen4-sdpa-wide] \(dtype) W=\(width): \(same ? "bit-exact, enabled" : "MISMATCH, off")\n".utf8))
+            if width == 32 {
+                cacheLock.withLock { wideVerdicts[WideKey(dtype: dtype, width: width)] = directOK }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-sdpa-wide] \(dtype) W=\(width): \(directOK ? "bit-exact, enabled" : "MISMATCH, off")\n".utf8))
+            } else {
+                var slicedOK = false
+                if !directOK || wideActive(dtype, width: 32) {
+                    slicedOK = true
+                    for (i, f) in [1, 31, 512, maximumKeys - width].enumerated() where slicedOK {
+                        for (m, mag) in [Float(0.05), 1, 6].enumerated() where slicedOK {
+                            slicedOK = checkWide(dtype: dtype, width: width, frontier: f,
+                                                 seed: 901 + UInt64(64 * width + 8 * i + m), magnitude: mag, direct: false)
+                        }
+                    }
+                }
+                var useDirect = false
+                var note = directOK ? "direct exact" : "direct MISMATCH"
+                if directOK && wideDirectEnabled {
+                    if !slicedOK {
+                        useDirect = true
+                    } else {
+                        let ratio = raceWideDirectVsSliced(dtype: dtype, width: width)
+                        useDirect = ratio < 0.99
+                        note += String(format: ", vs-sliced ratio=%.3f", ratio)
+                    }
+                }
+                cacheLock.withLock {
+                    wideDirectVerdicts[WideKey(dtype: dtype, width: width)] = useDirect
+                    wideVerdicts[WideKey(dtype: dtype, width: width)] = useDirect || slicedOK
+                }
+                let mode = useDirect ? "direct ENABLED" : (slicedOK ? "sliced" : "off")
+                FileHandle.standardError.write(Data(
+                    "[qwen4-sdpa-wide] \(dtype) W=\(width): \(note) -> \(mode)\n".utf8))
+            }
         }
     }
 
     static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
-        guard let wide = wideLaunch(dtype: .bfloat16, width: width) else { return nil }
+        guard supportedWideWidths.contains(width), let wide = wideLaunch(dtype: .bfloat16, width: 32) else { return nil }
         let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
         let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
         let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
@@ -2484,7 +2886,19 @@ enum PagedDirectVectorSDPA {
             var outs = [MLXArray]()
             let t0 = DispatchTime.now().uptimeNanoseconds
             for i in 0 ..< segs {
-                if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
+                if isW {
+                    var f = prev, off = wO
+                    for c in 0 ..< width / 32 {
+                        let lo = 32 * c, hi = lo + 32, sf = frontier + lo
+                        let sm = width == 32 ? wM : MLXArray([Int32(sf + 32), Int32(sf), Int32(32), Int32(b0)])
+                        let o = wide(width == 32
+                            ? [qs[i], ks[i], vs[i], gs[i], ss[i], tab, off, sm, vb, f, sc]
+                            : [contiguous(qs[i][0..., 0..., lo ..< hi, 0...]), contiguous(ks[i][0..., 0..., lo ..< hi, 0...]),
+                               contiguous(vs[i][0..., 0..., lo ..< hi, 0...]), contiguous(gs[i][0..., lo ..< hi, 0..., 0...]),
+                               ss[i], tab, off, sm, vb, f, sc])
+                        if o.count > 3 { f = o[1]; off = o[3] }; outs.append(o[0])
+                    }
+                }
                 else {
                     var f = prev
                     for c in 0 ..< width / 8 {
@@ -2552,6 +2966,26 @@ public enum Qwen4PagedVerifySDPA {
         prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
     ) -> Bool? {
         PagedDirectVectorSDPA.preCheckPrework(
+            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+            rotaryDim: rotaryDim, prepare: prepare)
+    }
+
+    public static func preCheckPair8QK(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) -> Bool? {
+        PagedDirectVectorSDPA.preCheckPair8QK(
+            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
+            rotaryDim: rotaryDim, prepare: prepare)
+    }
+
+    public static func preCheckWideQK(
+        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
+        rotaryDim: Int,
+        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
+    ) {
+        PagedDirectVectorSDPA.preCheckWideQK(
             dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
             rotaryDim: rotaryDim, prepare: prepare)
     }

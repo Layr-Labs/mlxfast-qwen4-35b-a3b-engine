@@ -72,10 +72,29 @@ package enum CBv2CopiedWide {
         guard let value = Int(raw), value == 8 else { return 0 }
         return value
     }()
-    package static let maximumWidth = 32
-    package static let depth: Int = windows == 0 ? 0 : min(4 * windows, maximumWidth) - 1
-    // Only 32: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
-    package static let widths: [Int] = depth >= 31 ? [32] : []
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_MAX`: widest copied-verify width (32, 64, or 96;
+    /// default 96). Read once.
+    package static let maxWidth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_MAX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return 96 }
+        guard let value = Int(raw), [32, 64, 96].contains(value) else { return 32 }
+        return value
+    }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN`: rounds wider than 32 never cross this
+    /// generated-token block boundary (default 128; 0 disables). Read once.
+    package static let align: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_ALIGN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return 128 }
+        guard let value = Int(raw), value >= 0 else { return 128 }
+        return value
+    }()
+    package static let maximumWidth = maxWidth
+    package static let depth: Int = windows == 0 ? 0 : maximumWidth - 1
+    // Widest first; never hijack W=8 pair-lead or trigger W=16 P2 regressions.
+    package static let widths: [Int] =
+        windows == 0 ? [] : [96, 64, 32].filter { $0 <= maximumWidth }
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
     }

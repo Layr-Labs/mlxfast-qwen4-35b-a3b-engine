@@ -52,6 +52,64 @@ enum Qwen4ExpFinalHCFused {
     nonisolated(unsafe) private static var verified: [ObjectIdentifier: Entry] = [:]
     nonisolated(unsafe) private static var mixedCacheMixers: Set<ObjectIdentifier> = []
     nonisolated(unsafe) private static var recentMixed: [ObjectIdentifier: [CachedMixed]] = [:]
+    /// Wide verify widths whose single wide launch set matched the chunked mix bit for bit.
+    nonisolated(unsafe) private static var wideWidths: [ObjectIdentifier: Set<Int>] = [:]
+
+    /// `DARKBLOOM_QWEN4_FINAL_HC_WIDE=0` keeps W=32/64/96 final mixes on 4-row chunks.
+    static let wideEnabledByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_FINAL_HC_WIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// The zero bank for `Qwen4ExpHCFused.applyWide` on a W=32/64/96 final mix,
+    /// where `prepareWide` matched it to the 4-row chunks; nil otherwise.
+    static func wideInject(for mixer: Qwen4ExpGatedResidual, width: Int) -> QuantizedLinear? {
+        guard wideEnabledByEnvironment,
+            lock.withLock({ wideWidths[ObjectIdentifier(mixer)]?.contains(width) == true })
+        else { return nil }
+        return verifiedInject(for: mixer)
+    }
+
+    /// Final mix of a wide verify window (`mix` under the window's scopes) through
+    /// the decoder mixers' wide launch set instead of W/4 four-row `apply` calls:
+    /// each width is checked bit for bit against the chunked mix it replaces.
+    static func prepareWide(_ mixer: Qwen4ExpGatedResidual, hc4: Qwen4ExpHCWindow.Window?) {
+        let id = ObjectIdentifier(mixer)
+        lock.withLock { wideWidths[id] = nil }
+        guard wideEnabledByEnvironment, Qwen4ExpWideWindow.hcChunks, hc4 != nil,
+            let zero = verifiedInject(for: mixer)
+        else { return }
+        let hidden = mixer.hcCount * mixer.hiddenSize
+        var report: [String] = []
+        for w in CBv2CopiedWide.widths.sorted() where Qwen4ExpWideWindows.isWideWidth(w) {
+            func scoped<R>(_ body: () -> R) -> R {
+                Qwen4ExpWideWindow.$hc4.withValue(hc4) { Qwen4ExpWideWindow.$rows.withValue(w) { body() } }
+            }
+            let xs = [Float(0.7), 2.5, 0.02, 1.1].enumerated().map { i, scale in
+                (MLXRandom.normal([1, w, hidden], key: MLXRandom.key(UInt64(0x4648_5700 + w * 8 + i))) * scale)
+                    .asType(.bfloat16)
+            }
+            eval(xs)
+            guard scoped({ Qwen4ExpHCFused.applyWide(mixer, hyper: xs[0], pending: nil, injection: zero) }) != nil else {
+                report.append("W=\(w) unavailable")
+                continue
+            }
+            let refs = xs.map { x in scoped { mixer.mix(x) } }
+            eval(refs)
+            lock.withLock { _ = wideWidths[id, default: []].insert(w) }
+            var ok = true
+            for (x, ref) in zip(xs, refs) where ok {
+                let got = scoped { mixer.mix(x) }
+                ok = got.shape == ref.shape
+                    && arrayEqual(got.view(dtype: .uint16), ref.view(dtype: .uint16)).item(Bool.self)
+            }
+            if !ok { lock.withLock { _ = wideWidths[id]?.remove(w) } }
+            report.append("W=\(w) " + (ok ? "\(xs.count) exact" : "mismatch (off)"))
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-final-hc-wide] \(report.joined(separator: ", "))\n".utf8))
+    }
 
     static func enableMixedCache(for mixer: Qwen4ExpGatedResidual) {
         guard reuseNextStateEnabled, !mixer.useCombine else { return }

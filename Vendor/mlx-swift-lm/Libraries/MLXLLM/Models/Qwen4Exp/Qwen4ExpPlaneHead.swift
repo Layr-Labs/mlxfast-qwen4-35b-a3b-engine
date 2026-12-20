@@ -207,8 +207,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let limit: Int
         let routes: [Int: Route]
         let pair8: Pair8?
-        /// Serves the 8-row window ahead of `pair8`, which stays for the wide windows.
-        let split: Qwen4ExpSplitHead?
+        /// Serves the 8-row and (if raced faster) wide-32 windows ahead of `pair8`/`wide`.
+        var split: Qwen4ExpSplitHead?
         let f16Factors: Bool
         var wide: [Int: Wide] = [:]
     }
@@ -326,8 +326,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
 
     func supportsWide(width: Int, limit: Int) -> Bool {
         lock.withLock {
-            guard let bank = checked, bank.limit == limit, bank.stream == .default else { return false }
-            return bank.wide[width] != nil
+            guard Qwen4ExpWideWindows.isWideWidth(width),
+                let bank = checked, bank.limit == limit, bank.stream == .default
+            else { return false }
+            return bank.wide[width] != nil || bank.wide[32] != nil
         }
     }
 
@@ -335,12 +337,33 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         _ linear: Linear?, mixed: MLXArray, limit: Int, seedTokens: MLXArray? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
         let width = mixed.ndim == 3 ? mixed.dim(1) : 0
+        if width == 64 || width == 96 {
+            let flatSeeds = seedTokens.flatMap {
+                $0.dtype == .int32 && $0.size == width ? $0.reshaped([width]) : nil
+            }
+            var toks = [MLXArray](), flags = [MLXArray]()
+            for s in 0 ..< width / 32 {
+                let r = (32 * s) ..< (32 * s + 32)
+                guard let part = pickWide(
+                    linear, mixed: contiguous(mixed[0..., r, 0...]), limit: limit,
+                    seedTokens: flatSeeds.map { $0[r] })
+                else { return nil }
+                toks.append(part.tokens); flags.append(part.nonFinite)
+            }
+            return (concatenated(toks, axis: 0), concatenated(flags, axis: 0))
+        }
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             mixed.shape == [1, width, 2048], mixed.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
             let wide = bank.wide[width], bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities
         else { return nil }
+        if width == 32,
+            let w32 = bank.split?.runWide32(
+                mixed, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: width))
+        {
+            return (w32[0], w32[1])
+        }
         guard let screen = wide.screen(mixed) else { return nil }
         let out = wide.run(screen, bank.sources, seedTokens: seedTokens)
         guard out.count == 3 else { return nil }
@@ -617,6 +640,16 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 split: splitHead, f16Factors: useF16Bank)
             if let pair8, !CBv2CopiedWide.widths.isEmpty {
                 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
+            }
+            if let s = made.split, let w = made.wide[32] {
+                made.split = s.withWide32(
+                    limit: limit, sources: sources,
+                    probes8: Self.probes(rows: 8, limit: limit, sources: sources),
+                    full: full
+                ) { x, hint in
+                    guard let screen = w.screen(x) else { return [] }
+                    return Array(w.run(screen, sources, seedTokens: hint).prefix(2))
+                }
             }
             return made
         }

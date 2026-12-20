@@ -480,13 +480,17 @@ extension EngineLoopV2 {
                 let kvState = kvStates[verify.rows[0].id],
                 let recurrentState = recurrentStates[verify.rows[0].id],
                 // Widest first, as the planner tries them.
-                case let (width, nextTokens)? = CBv2CopiedWide.widths.lazy.compactMap({ width in
-                    server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
-                        ? predictor.predictWideLeadWindow(
-                            requestState: assistantState, width: width,
-                            remaining: record.request.maxTokens - record.generatedTokenCount
-                                - (verify.k + 1),
-                            stopTokens: record.request.stopTokens).map { (width, $0) } : nil
+                case let (width, nextTokens)? = CBv2CopiedWide.widths.lazy.compactMap({ width -> (Int, [Int])? in
+                    let align = CBv2CopiedWide.align
+                    let nextCursor = max(0, record.generatedTokenCount - 1) + verify.k + 1
+                    guard align == 0 || width <= 32 || (nextCursor % align) + width <= align,
+                        server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
+                    else { return nil }
+                    return predictor.predictWideLeadWindow(
+                        requestState: assistantState, width: width,
+                        remaining: record.request.maxTokens - record.generatedTokenCount
+                            - (verify.k + 1),
+                        stopTokens: record.request.stopTokens).map { (width, $0) }
                 }).first,
                 nextTokens.count == width,
                 let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(

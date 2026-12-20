@@ -318,7 +318,9 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
                         let ids = MLXArray(window).reshaped(1, width)
                         try fault.check()
                         scope(ids) {
-                            let (p, i) = live(model, layer, gdn, ids)
+                            let (p, i) = Qwen4ExpWideWindow.width(of: ids) == 0 && width >= 32
+                                ? Qwen4ExpWideWindow.$rows.withValue(width) { live(model, layer, gdn, ids) }
+                                : live(model, layer, gdn, ids)
                             let t = table.rows(ids)
                             pending.append(logicalAnd(same(p, fused(t.projection)), same(i, t.inject)))
                         }
@@ -329,7 +331,7 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
                 }
                 var widths = Set<Int>()
                 var report: [String] = []
-                let wide = CBv2CopiedWide.widths
+                let wide = Array(Set(CBv2CopiedWide.widths + (CBv2CopiedWide.widths.isEmpty ? [] : [64, 96]))).sorted()
                 for width in [1, 2, 3, 4] + wide {
                     let (checked, failed) = try checkWindows(width, width > 8 ? 16 : 64)
                     report.append("w\(width) \(checked - failed)/\(checked)")

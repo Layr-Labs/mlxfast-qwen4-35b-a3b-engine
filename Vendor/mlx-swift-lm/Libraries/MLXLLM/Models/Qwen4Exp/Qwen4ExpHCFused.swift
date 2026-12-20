@@ -959,6 +959,20 @@ enum Qwen4ExpHCFused {
         header: "",
         ensureRowContiguous: true)
 
+    static let normReduceKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm_tail_reduce",
+        inputNames: ["hyper", "yp", "ys", "tgate", "inject", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: normReduceSource,
+        header: """
+            template <typename T>
+            inline T hcr_sigmoid(T x) {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+            }
+            """,
+        ensureRowContiguous: true)
+
     private static let sharedBranchKernel = MLXFast.metalKernel(
         name: "qwen4_hc_prefill_shared_branch",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
@@ -1232,6 +1246,74 @@ private let normSource = """
         float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
+    }
+    """
+
+// Same as `normSource` with `RESIDUAL=true`, fusing `WideGroupTail.reduce`
+// (`8` rank-order BF16 additions + gated shared value) in registers once per
+// token across all 4 streams (`grid: (512, 1, w)` — 1x `yp`/`ys` read).
+private let normReduceSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint nthreads = threads_per_threadgroup.x;
+    const uint tok = threadgroup_position_in_grid.z;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint nsimd = nthreads / 32;
+    const size_t tok_base = size_t(tok) * 4 * H + lid * 4;
+    const T ss = hcr_sigmoid(tgate[tok]);
+    T b[4];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) {
+        const size_t ch = size_t(lid) * 4 + size_t(i);
+        T acc_r = T(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint kr = 0; kr < 8u; ++kr) {
+            acc_r = T(float(acc_r) + float(yp[(size_t(tok) * 8u + kr) * H + ch]));
+        }
+        const T ws_r = ss * ys[size_t(tok) * H + ch];
+        b[i] = acc_r + ws_r;
+    }
+    float xs[4][4];
+    float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        const T g = inject[tok * 4 + s];
+        const size_t base = tok_base + size_t(s) * H;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) {
+            T weighted = b[i] * g;
+            T h = hyper[base + i] + weighted;
+            hidden[base + i] = h;
+            float y = static_cast<float>(h);
+            xs[s][i] = y;
+            float sq = y * y;
+            total[s] = sq + total[s];
+        }
+    }
+    threadgroup float shared[4][32];
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        float partial = simd_sum(total[s]);
+        if (lane == 0) {
+            shared[s][simd_gid] = partial;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < 4; ++s) {
+        float value = (lane < nsimd) ? shared[s][lane] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        float r = metal::precise::rsqrt(shifted);
+        const size_t base = tok_base + size_t(s) * H;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 4; ++i) {
+            float scaled = xs[s][i] * r;
+            float factor = 1.0f + static_cast<float>(weight[size_t(s) * H + lid * 4 + i]);
+            float out = scaled * factor;
+            normed[base + i] = static_cast<T>(out);
+        }
     }
     """
 
@@ -3882,7 +3964,15 @@ extension Qwen4ExpHCFused {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
-    nonisolated(unsafe) private static var wideHCSets: [Int: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)] = [:]
+    nonisolated(unsafe) private static var wideHCSets: [Int: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch, upSums: MLXFast.MLXFastKernel.Launch?)] = [:]
+    nonisolated(unsafe) private static var wideReduceEnabledWidths: Set<Int> = []
+    static var wideReduceReady: Bool { launchCacheLock.withLock { wideReduceEnabledWidths.contains(32) } }
+    static func wideReduceReady(width: Int) -> Bool { launchCacheLock.withLock { wideReduceEnabledWidths.contains(width) } }
+    static let hcZeroTGPMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_ZERO_TGP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
     static let wideHCSplit: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4001,6 +4091,72 @@ for (int h = 0; h < W / 4; ++h) {
     // runs one 8-token chunk per threadgroup (W/8 times the threadgroups) and the up mix runs W/16 of
     // the W/4 four-token groups per grid z slice (4 slices). Each output value's arithmetic and order
     // are unchanged; the shorter per-threadgroup chains cut the latency of a dependent mixer chain.
+    private static let wideProjZeroTGPHeader = qwen4HCActHeader + windowPairProjectionHeader + Qwen4ExpLaneSums.header + """
+template <typename T, int N, int R, int CH>
+inline void hc_wide_project_0tgp(
+ const device T* x, const device uint* wt, const device T* sc, const device T* bi,
+ device T* combined, device T* act, uint row0, uint tok0, uint lane) {
+ constexpr int PBLOCKS = (8192 / (32 * N)) / 4;
+ float acc[CH][8 * R];
+ _Pragma("clang loop unroll(full)")
+ for (int c = 0; c < CH; ++c) {
+  _Pragma("clang loop unroll(full)")
+  for (int o = 0; o < 8 * R; ++o) acc[c][o] = 0.0f;
+ }
+ #pragma clang loop unroll(disable)
+ for (int p = 0; p < 4; ++p) {
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < PBLOCKS; ++i) {
+   const uint col = (uint(p * PBLOCKS + i) * 32u + lane) * uint(N);
+   half4 q[R][N / 4]; float s[R], b[R];
+   hc_pair_load<T, N, R>(wt, sc, bi, row0, col, q, s, b);
+   _Pragma("clang loop unroll(full)")
+   for (int c = 0; c < CH; ++c) {
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < 8; ++t) {
+     const uint tok = tok0 + uint(c * 8 + t);
+     const device packed_ushort4* a = (const device packed_ushort4*)(x + tok * 8192u + col);
+     float4 xv[N / 4]; float sum = 0.0f;
+     _Pragma("clang loop unroll(full)")
+     for (int j = 0; j < N / 4; ++j) {
+      xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+      for (int k = 0; k < 4; ++k) sum += xv[j][k];
+     }
+     _Pragma("clang loop unroll(full)")
+     for (int r = 0; r < R; ++r) {
+      float dot = 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int j = 0; j < N / 4; ++j) for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(q[r][j][k]);
+      acc[c][t * R + r] += s[r] * dot + sum * b[r];
+     }
+    }
+   }
+  }
+ }
+ _Pragma("clang loop unroll(full)")
+ for (int c = 0; c < CH; ++c) {
+  const float red = qwen4_lane_sum<8 * R>(acc[c], lane);
+  if (lane < uint(8 * R)) {
+   const uint tok = tok0 + uint(c * 8) + lane / uint(R);
+   const uint row = row0 + lane % uint(R);
+   const T v = T(red);
+   combined[tok * 260u + (N == 8 ? 0u : 256u) + row] = v;
+   if (N == 8) act[tok * 256u + row] = hca_activate(v);
+  }
+ }
+}
+"""
+    private static func wideProjZeroTGPSource(width w: Int, ch: Int) -> String {
+        let chunks = w / (ch * 8)
+        return """
+const uint idx = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup;
+const uint ch_i = idx / 132u, tg = idx % 132u;
+if (ch_i >= \(chunks)u) return;
+const uint tok0 = ch_i * \(ch * 8)u, lane = thread_index_in_simdgroup;
+if (tg < 4u) hc_wide_project_0tgp<T, 4, 1, \(ch)>(x, inject_w, inject_s, inject_b, combined, act, tg, tok0, lane);
+else hc_wide_project_0tgp<T, 8, 2, \(ch)>(x, down_w, down_s, down_b, combined, act, 2u * (tg - 4u), tok0, lane);
+"""
+    }
     private static func wideProjSplitSource(width w: Int) -> String {
         """
 const uint tg0 = threadgroup_position_in_grid.y, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -4019,35 +4175,140 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
     }
+    private static let wideSumsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_WIDE_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if r == "force" { return "force" }
+        return ["0", "false", "off", "no"].contains(r ?? "") ? "off" : "race"
+    }()
+    private static func wideUpSumsSource(width w: Int, split: Bool) -> String? {
+        let base = split ? wideUpSplitSource(width: w) : wideUpSource(width: w)
+        guard let src = base else { return nil }
+        let a0 = "if (tg == 512u) {"
+        let a1 = "const uint column = tg * 4u + sg, lt = (lane / 4u) % 4u, ls = lane % 4u;"
+        let a2 = "if (ls == 0u && lane < 16u) mixed_p[lt * 2048u + column] = (((T(l3) + (T(l2) + (T(l1) + lifted))))) * T(0.25f);"
+        guard src.components(separatedBy: a0).count == 2,
+            src.components(separatedBy: a1).count == 2,
+            src.components(separatedBy: a2).count == 2
+        else { return nil }
+        return src
+            .replacingOccurrences(of: a0, with: "threadgroup float tg_m[2][4][8];\nif (tg == 256u) {")
+            .replacingOccurrences(of: a1, with: "const uint column = tg * 8u + sg, lt = (lane / 4u) % 4u, ls = lane % 4u;")
+            .replacingOccurrences(of: a2, with: """
+                const T out_v = (((T(l3) + (T(l2) + (T(l1) + lifted))))) * T(0.25f);
+                 if (ls == 0u && lane < 16u) { mixed_p[lt * 2048u + column] = out_v; tg_m[h & 1][lt][sg] = float(out_v); }
+                 threadgroup_barrier(mem_flags::mem_threadgroup);
+                 if (sg < 4u && lane == 0u) {
+                  float s_m = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (int j = 0; j < 8; ++j) s_m += tg_m[h & 1][sg][j];
+                  mixed_sums[(uint(h * 4) + sg) * 256u + tg] = s_m;
+                 }
+                """)
+    }
     static func applyWide(
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
+        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil,
+        tailReduce: Qwen4ExpWideGroupTail.PendingReduce? = nil,
+        injection: QuantizedLinear? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard let r = applyWideWithSums(
+            mixer, hyper: hyper, pending: pending,
+            using: override.map { ($0.proj, $0.up, nil) },
+            tailReduce: tailReduce, emitSums: false, injection: injection)
+        else { return nil }
+        return (r.0, r.1, r.2)
+    }
+    static func applyWideWithSums(
+        _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
+        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch, upSums: MLXFast.MLXFastKernel.Launch?)? = nil,
+        tailReduce: Qwen4ExpWideGroupTail.PendingReduce? = nil,
+        emitSums: Bool = false,
+        injection: QuantizedLinear? = nil
+    ) -> (MLXArray, MLXArray, MLXArray, MLXArray?)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
-        guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        if w == 64 || w == 96, override == nil, launchCacheLock.withLock({ wideHCSets[w] == nil }) {
+            guard hyper.dim(0) == 1, hyper.dtype == .bfloat16, override == nil, tailReduce == nil,
+                let set = launchCacheLock.withLock({ wideHCSets[32] })
+            else { return nil }
+            var o0 = [MLXArray](), o1 = [MLXArray](), o2 = [MLXArray](), o3 = [MLXArray]()
+            for s in 0 ..< w / 32 {
+                let r = (32 * s) ..< (32 * s + 32)
+                let subPending = pending.map { ($0.branch[0..., r, 0...], $0.inject[0..., r, 0...]) }
+                guard let part = applyWideWithSums(
+                    mixer, hyper: hyper[0..., r, 0...], pending: subPending,
+                    using: set, tailReduce: nil, emitSums: emitSums, injection: injection)
+                else { return nil }
+                o0.append(part.0); o1.append(part.1); o2.append(part.2)
+                if let sm = part.3 { o3.append(sm) }
+            }
+            let sumsOut = emitSums && o3.count == w / 32 ? concatenated(o3, axis: 0) : nil
+            return (concatenated(o0, axis: 1), concatenated(o1, axis: 1), concatenated(o2, axis: 1), sumsOut)
+        }
+        guard Qwen4ExpWideWindows.isWideWidth(w), hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
-            let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
+            // `injection`: the verified zero bank of a `useCombine == false` final mixer.
+            let injW = injection ?? (mixer.blockInjectWeight as? QuantizedLinear),
+            let plan = injection == nil ? mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]) : Self.plan(
+                hyper: hyper[0..., 0 ..< 4, 0...], norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                injection: injW, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount, hiddenSize: mixer.hiddenSize,
+                wideSplit: mixer.wideSplit, actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8),
+            plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
-            let injW = mixer.blockInjectWeight as? QuantizedLinear, let downW = mixer.inputMixWeightDown as? QuantizedLinear,
+            let downW = mixer.inputMixWeightDown as? QuantizedLinear,
             downW.bits == 8, downW.groupSize == 64, injW.bits == 8, injW.groupSize == 64,
             let db = downW.biases, let ib = injW.biases
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
-            [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
-            template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
-            grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        let deferred: Qwen4ExpWideGroupTail.PendingReduce?
+        if let tailReduce {
+            deferred = tailReduce
+        } else if let pending, override == nil, Qwen4ExpWideWindows.isWideWidth(w), wideReduceReady(width: w) {
+            deferred = Qwen4ExpWideGroupTail.takePending(for: pending.branch)
+        } else {
+            deferred = nil
+        }
+        let n: [MLXArray]
+        if let deferred, let inject = pending?.inject {
+            let fused = normReduceKernel(
+                [hyper, deferred.yp, deferred.ys, deferred.gate, inject, mixer.hcNorm.weight, eps, inv],
+                template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048)],
+                grid: (512, 1, w), threadGroup: (512, 1, 1),
+                outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+            if fused.count == 2 {
+                n = fused
+            } else {
+                guard let resolved = deferred.reduce([deferred.yp, deferred.ys, deferred.gate]).first else {
+                    return nil
+                }
+                n = normKernel(
+                    [hyper, resolved, inject, mixer.hcNorm.weight, eps, inv],
+                    template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", true)],
+                    grid: (512, 4, w), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+            }
+        } else {
+            n = normKernel(
+                [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
+                template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
+                grid: (512, 4, w), threadGroup: (512, 1, 1),
+                outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        }
         guard n.count == 2 else { return nil }
         let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
         guard p.count == 2 else { return nil }
+        if emitSums, let us = set.upSums {
+            let u = us([p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]])
+            guard u.count == 3 else { return nil }
+            return (res ? n[0] : hyper, u[0], u[1], u[2])
+        }
         let u = set.up([p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]])
         guard u.count == 2 else { return nil }
-        return (res ? n[0] : hyper, u[0], u[1])
+        return (res ? n[0] : hyper, u[0], u[1], nil)
     }
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
-        launchCacheLock.withLock { wideHCSets = [:] }
+        launchCacheLock.withLock { wideHCSets = [:]; wideReduceEnabledWidths = [] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
@@ -4074,7 +4335,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() {
+        for w in CBv2CopiedWide.widths.sorted() where w == 32 || w == 64 || w == 96 {
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 outputNames: ["combined", "act"], source: wideProjSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
             let uK = MLXFast.metalKernel(name: "qwen4_hc_wide_up_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
@@ -4083,23 +4344,45 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             var cands: [(name: String, set: WideSet)] = []
             // The split set goes first: it is checked and raced against the 4-row reference on its own,
             // so it no longer depends on the unsplit set passing its race.
+            let splitUpLaunch: MLXFast.MLXFastKernel.Launch?
             if wideHCSplit, w % 16 == 0, let upSplit = wideUpSplitSource(width: w) {
-                let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-                    outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
+                splitUpLaunch = uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+            } else {
+                splitUpLaunch = nil
+            }
+            let baseUpLaunch = uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+            if hcZeroTGPMode != "off", w % 8 == 0 {
+                let upFor0 = splitUpLaunch ?? baseUpLaunch
+                for ch in (w % 16 == 0 ? [1, 2] : [1]) {
+                    let chunks = w / (ch * 8)
+                    let tgCount = (132 * chunks + 3) / 4
+                    let p0K = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_0tgp_ch\(ch)_\(w)",
+                        inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+                        outputNames: ["combined", "act"], source: wideProjZeroTGPSource(width: w, ch: ch),
+                        header: wideProjZeroTGPHeader, ensureRowContiguous: true)
+                    cands.append((name: "0tgp-r2-ch\(ch)", set: (
+                        proj: p0K.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * tgCount, 1), threadGroup: (32, 4, 1),
+                            outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
+                        up: upFor0)))
+                }
+            }
+            if let splitUpLaunch {
+                let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+                    outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
                 cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                    up: uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
-                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+                    up: splitUpLaunch)))
             }
             cands.append((name: "fused", set: (
                 proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
                     outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+                up: baseUpLaunch)))
             let samples = mk(w, min(6, cold.count), 0x5748_4300)
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
@@ -4127,6 +4410,8 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             var chosen: (name: String, set: WideSet)? = nil
             if wideHCMode == "force" {
                 chosen = passed.first
+            } else if hcZeroTGPMode == "force", let z = passed.first(where: { $0.name.hasPrefix("0tgp-") }) {
+                chosen = z
             } else if !passed.isEmpty {
                 let xs = mk(w, 2, 0x5748_5000)
                 func sweep(_ set: WideSet?) -> Double {
@@ -4157,8 +4442,149 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
             }
-            launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
+            launchCacheLock.withLock {
+                wideHCSets[w] = chosen.map { ($0.set.proj, $0.set.up, nil) }
+            }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
+            if let pick = chosen, wideSumsMode != "off",
+                let usSrc = wideUpSumsSource(width: w, split: pick.name != "fused")
+            {
+                let zSlices = pick.name == "fused" ? 1 : 4
+                let usK = MLXFast.metalKernel(
+                    name: "qwen4_hc_wide_up_sums_\(w)",
+                    inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+                    outputNames: ["mixed", "injection", "mixed_sums"], source: usSrc,
+                    header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
+                    ensureRowContiguous: true)
+                let usLaunch = usK.prepare(
+                    template: [("T", DType.bfloat16)],
+                    grid: (32, 8 * 257, zSlices), threadGroup: (32, 8, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4], [w, 256]],
+                    outputDTypes: [.bfloat16, .bfloat16, .float32])
+                let testSet = (proj: pick.set.proj, up: pick.set.up, upSums: Optional(usLaunch))
+                var ok = !samples.isEmpty
+                var checks = 0
+                for (i, s) in samples.enumerated() where ok {
+                    for res in [false, true] where ok {
+                        guard let ref = applyWide(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: pick.set),
+                            let refSums = Qwen4ExpWideWindow.referenceLaneSums(ref.1),
+                            let got = applyWideWithSums(cold[i], hyper: s.0, pending: res ? (s.1, s.2) : nil, using: testSet, emitSums: true),
+                            let gs = got.3
+                        else { ok = false; break }
+                        let eq = [arrayEqual(got.0.view(dtype: .uint16), ref.0.view(dtype: .uint16)),
+                                  arrayEqual(got.1.view(dtype: .uint16), ref.1.view(dtype: .uint16)),
+                                  arrayEqual(got.2.view(dtype: .uint16), ref.2.view(dtype: .uint16)),
+                                  arrayEqual(gs.view(dtype: .uint32), refSums.view(dtype: .uint32))]
+                        eval(eq)
+                        ok = eq.allSatisfy { $0.item(Bool.self) }
+                        if ok { checks += 1 }
+                    }
+                }
+                var sMsg = ok ? "\(checks) checks exact" : "mismatch"
+                var sEnabled = false
+                if ok {
+                    if wideSumsMode == "force" {
+                        sEnabled = true
+                    } else {
+                        let sxs = mk(w, 2, 0x5753_5000)
+                        func sSweep(_ fused: Bool) -> Double {
+                            var ns: UInt64 = 0
+                            for (idx, m) in cold.enumerated() {
+                                let s = sxs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                                if fused, let g = applyWideWithSums(m, hyper: s.0, pending: (s.1, s.2), using: testSet, emitSums: true), let gs = g.3 {
+                                    eval(g.0, g.1, g.2, gs)
+                                } else if let r = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: pick.set),
+                                    let rs = Qwen4ExpWideWindow.referenceLaneSums(r.1)
+                                {
+                                    eval(r.0, r.1, r.2, rs)
+                                }
+                                ns += DispatchTime.now().uptimeNanoseconds - t0
+                            }
+                            return Double(ns) / 1e6
+                        }
+                        _ = sSweep(false); _ = sSweep(true)
+                        var bt = 0.0, ft = 0.0
+                        for it in 0 ..< 4 {
+                            if it % 2 == 0 { bt += sSweep(false); ft += sSweep(true) }
+                            else { ft += sSweep(true); bt += sSweep(false) }
+                        }
+                        let ratio = bt > 0 ? ft / bt : 9.9
+                        sMsg += String(format: ", ratio=%.4f", ratio)
+                        sEnabled = ratio < 0.99
+                    }
+                }
+                if sEnabled { launchCacheLock.withLock { wideHCSets[w] = testSet } }
+                FileHandle.standardError.write(Data("[qwen4-wide-hc-sums] W=\(w): \(sMsg) -> \(sEnabled ? "ENABLED" : "off")\n".utf8))
+            }
+            if let set = chosen?.set, Qwen4ExpWideGroupTail.reduceFusedEnabled,
+                let red = Qwen4ExpWideGroupTail.makeReduceLaunch(rows: w)
+            {
+                let rs = (0 ..< min(6, cold.count)).map { i -> (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray) in
+                    let k = 0x5752_4400 + UInt64(w * 16 + i)
+                    let h = (MLXRandom.normal([1, w, 8192], key: MLXRandom.key(k)) * 0.25).asType(.bfloat16)
+                    let yp = (MLXRandom.normal([8 * w, 2048], key: MLXRandom.key(k + 1)) * 0.25).asType(.bfloat16)
+                    let ys = (MLXRandom.normal([w, 2048], key: MLXRandom.key(k + 2)) * 0.25).asType(.bfloat16)
+                    let tg = (MLXRandom.normal([w], key: MLXRandom.key(k + 3)) * 1.5).asType(.bfloat16)
+                    let ij = (MLXRandom.normal([1, w, 4], key: MLXRandom.key(k + 4)) * 0.25).asType(.bfloat16)
+                    eval(h, yp, ys, tg, ij)
+                    return (h, yp, ys, tg, ij)
+                }
+                var ok = !rs.isEmpty
+                for (i, s) in rs.enumerated() where ok {
+                    let pr = Qwen4ExpWideGroupTail.PendingReduce(yp: s.1, ys: s.2, gate: s.3, reduce: red)
+                    guard let yRef = red([s.1, s.2, s.3]).first,
+                        let r = applyWide(cold[i], hyper: s.0, pending: (yRef.reshaped(1, w, 2048), s.4), using: set),
+                        let g = applyWide(cold[i], hyper: s.0, pending: (s.2.reshaped(1, w, 2048), s.4), using: set, tailReduce: pr)
+                    else { ok = false; break }
+                    let eq = [arrayEqual(g.0.view(dtype: .uint16), r.0.view(dtype: .uint16)),
+                              arrayEqual(g.1.view(dtype: .uint16), r.1.view(dtype: .uint16)),
+                              arrayEqual(g.2.view(dtype: .uint16), r.2.view(dtype: .uint16))]
+                    eval(eq)
+                    if !eq.allSatisfy({ $0.item(Bool.self) }) { ok = false }
+                }
+                var rMsg = ok ? "\(rs.count) checks exact" : "mismatch"
+                var rEnabled = false
+                if ok {
+                    if Qwen4ExpWideGroupTail.reduceFuseMode == "force" {
+                        rEnabled = true
+                    } else {
+                        let rxs = Array(rs.prefix(2))
+                        func rSweep(_ fused: Bool) -> Double {
+                            var ns: UInt64 = 0
+                            for (idx, m) in cold.enumerated() {
+                                let s = rxs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                                if fused {
+                                    let pr = Qwen4ExpWideGroupTail.PendingReduce(yp: s.1, ys: s.2, gate: s.3, reduce: red)
+                                    if let g = applyWide(m, hyper: s.0, pending: (s.2.reshaped(1, w, 2048), s.4), using: set, tailReduce: pr) {
+                                        eval(g.0, g.1, g.2)
+                                    }
+                                } else if let y = red([s.1, s.2, s.3]).first,
+                                    let g = applyWide(m, hyper: s.0, pending: (y.reshaped(1, w, 2048), s.4), using: set)
+                                {
+                                    eval(g.0, g.1, g.2)
+                                }
+                                ns += DispatchTime.now().uptimeNanoseconds - t0
+                            }
+                            return Double(ns) / 1e6
+                        }
+                        func rRace() -> Double {
+                            _ = rSweep(false); _ = rSweep(true)
+                            var bt = 0.0, ft = 0.0
+                            for it in 0 ..< 4 {
+                                if it % 2 == 0 { bt += rSweep(false); ft += rSweep(true) }
+                                else { ft += rSweep(true); bt += rSweep(false) }
+                            }
+                            return bt > 0 ? ft / bt : 9.9
+                        }
+                        var ratio = rRace()
+                        if ratio >= 0.99 && ratio < 1.15 { ratio = rRace(); rMsg += ", re-raced" }
+                        rMsg += String(format: ", ratio=%.4f", ratio)
+                        rEnabled = ratio < 0.99
+                    }
+                }
+                if rEnabled { launchCacheLock.withLock { _ = wideReduceEnabledWidths.insert(w) } }
+                FileHandle.standardError.write(Data("[qwen4-wide-hc-reduce] W=\(w): \(rMsg) -> \(rEnabled ? "ENABLED" : "off")\n".utf8))
+            }
         }
     }
 }
