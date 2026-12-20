@@ -134,7 +134,8 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         }
         let kvCaches = asKVCaches(caches)
         guard let pool = standalonePromptSubmissionPool(tokens: tokens, caches: caches) else {
-            return recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+            return recurrentForward(
+                recurrent, tokens: tokens, caches: kvCaches, recurrentState: recurrentState)
         }
         // A whole-prompt forward outside any engine step (the teacher-forced
         // stepper's timed prompt): submit at every attention layer boundary,
@@ -149,7 +150,9 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
                     mayEvaluate: { !pool.writeValidation.isFaulted },
                     afterFailedSubmission: { Stream.gpu.synchronize() }
                 ) {
-                    recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+                    recurrentForward(
+                        recurrent, tokens: tokens, caches: kvCaches,
+                        recurrentState: recurrentState)
                 }
             }
         }
@@ -158,8 +161,26 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             mayEvaluate: { !pool.writeValidation.isFaulted },
             afterFailedSubmission: { Stream.gpu.synchronize() }
         ) {
-            recurrent.cbv2Forward(tokens, caches: kvCaches, recurrentState: recurrentState)
+            recurrentForward(
+                recurrent, tokens: tokens, caches: kvCaches, recurrentState: recurrentState)
         }
+    }
+
+    /// A `CBv2SteppableModel` forward's logits are consumed only at the last
+    /// position (`L - 1`): decode has `L == 1`, prompt chunks keep the frontier
+    /// row, and the standalone stepper slices row L-1. When the model offers
+    /// the explicit last-position seam, pass that requirement through.
+    private func recurrentForward(
+        _ recurrent: any CBv2RecurrentLanguageModelForwardable,
+        tokens: MLXArray, caches: [KVCache],
+        recurrentState: [CBv2RecurrentStateEvaluation]
+    ) -> MLXArray {
+        if let lastPosition = recurrent as? any CBv2PositionedRecurrentLastPositionForwardable {
+            return lastPosition.cbv2Forward(
+                tokens, caches: caches, recurrentState: recurrentState,
+                positionIds: nil, lastPositionLogits: true)
+        }
+        return recurrent.cbv2Forward(tokens, caches: caches, recurrentState: recurrentState)
     }
 
     /// Prompt-width (more than `standalonePromptSubmissionMinimumTokens`
@@ -214,8 +235,14 @@ extension CBv2SteppableLanguageModelAdapter: CBv2PositionedRecurrentSteppableMod
             preconditionFailure(
                 "CBv2 positioned recurrent capability invariant violated after request validation")
         }
+        let kvCaches = asKVCaches(caches)
+        if let lastPosition = model as? any CBv2PositionedRecurrentLastPositionForwardable {
+            return lastPosition.cbv2Forward(
+                tokens, caches: kvCaches, recurrentState: recurrentState,
+                positionIds: positionIds, lastPositionLogits: true)
+        }
         return recurrent.cbv2Forward(
-            tokens, caches: asKVCaches(caches), recurrentState: recurrentState,
+            tokens, caches: kvCaches, recurrentState: recurrentState,
             positionIds: positionIds)
     }
 }
@@ -253,9 +280,15 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentPrefillSteppableModel 
         } else if let positioned = model
             as? any CBv2PositionedRecurrentLanguageModelForwardable
         {
-            logits = positioned.cbv2Forward(
-                tokens, caches: asKVCaches(caches), recurrentState: recurrentState,
-                positionIds: positionIds)
+            if let lastPosition = model as? any CBv2PositionedRecurrentLastPositionForwardable {
+                logits = lastPosition.cbv2Forward(
+                    tokens, caches: asKVCaches(caches), recurrentState: recurrentState,
+                    positionIds: positionIds, lastPositionLogits: true)
+            } else {
+                logits = positioned.cbv2Forward(
+                    tokens, caches: asKVCaches(caches), recurrentState: recurrentState,
+                    positionIds: positionIds)
+            }
         } else {
             // A model conforming only to the unpositioned recurrent protocol
             // keeps its pre-seam prefill path; explicit positions without
@@ -267,8 +300,9 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentPrefillSteppableModel 
                 preconditionFailure(
                     "CBv2 recurrent prefill reached an unsupported model")
             }
-            logits = recurrent.cbv2Forward(
-                tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+            logits = recurrentForward(
+                recurrent, tokens: tokens, caches: asKVCaches(caches),
+                recurrentState: recurrentState)
         }
         switch requirement {
         case .evaluationOnly: return logits[0..., -1, 0 ..< 1]

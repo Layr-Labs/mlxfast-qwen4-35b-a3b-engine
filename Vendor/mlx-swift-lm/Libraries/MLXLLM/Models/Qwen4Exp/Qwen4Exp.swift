@@ -6217,7 +6217,8 @@ extension Qwen4ExpTextModel: CBv2PositionAxisProviding {
 }
 
 extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
-    CBv2PositionedRecurrentEmbeddingForwardable
+    CBv2PositionedRecurrentEmbeddingForwardable,
+    CBv2PositionedRecurrentLastPositionForwardable
 {
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache],
@@ -6235,6 +6236,17 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
         positionedForward(
             tokens, inputEmbedding: nil, cache: caches,
             recurrentState: recurrentState, positionIds: positionIds)
+    }
+
+    public func cbv2Forward(
+        _ tokens: MLXArray, caches: [KVCache],
+        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
+        lastPositionLogits: Bool
+    ) -> MLXArray {
+        positionedForward(
+            tokens, inputEmbedding: nil, cache: caches,
+            recurrentState: recurrentState, positionIds: positionIds,
+            lastPositionLogits: lastPositionLogits)
     }
 
     public var supportsVisionSpanPrefill: Bool { false }
@@ -6261,7 +6273,8 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
 
     private func positionedForward(
         _ inputs: MLXArray, inputEmbedding: MLXArray?, cache: [KVCache]?,
-        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
+        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
+        lastPositionLogits: Bool = false
     ) -> MLXArray {
         let attending = (cache ?? []).map { cache -> any CBv2AttendingLayerCache in
             guard let attending = cache as? any CBv2AttendingLayerCache else {
@@ -6317,6 +6330,17 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             logits = maskReserved(
                 Qwen4ExpPromptTailHead.logits(
                     hidden, linear: lmHead as? QuantizedLinear, head: unmaskedHeadLogits))
+        } else if lastPositionLogits, Self.promptLastMaskEnabled, masksReservedTokens,
+            hidden.ndim == 3, hidden.dim(1) > 1,
+            hidden.dim(1) <= Qwen4ExpPromptTailHead.rows,
+            CBv2CertifiedTokenRequest.current == nil,
+            Qwen4ExpStageRepeat.spec == nil
+        {
+            // Short-prompt fallback for a caller that reads only row L-1:
+            // keep the same all-L head projection (same kernel width and
+            // rounding) and mask only the kept last row.
+            let raw = unmaskedHeadLogits(hidden)
+            logits = maskReserved(raw[0..., (hidden.dim(1) - 1)..., 0...])
         } else {
             logits = Qwen4ExpPromptTailHead.logits(hidden, head: headLogits)
         }
@@ -6377,7 +6401,8 @@ extension Qwen4ExpModel: CBv2PositionAxisProviding {
 }
 
 extension Qwen4ExpModel: CBv2PositionedRecurrentLanguageModelForwardable,
-    CBv2PositionedRecurrentEmbeddingForwardable
+    CBv2PositionedRecurrentEmbeddingForwardable,
+    CBv2PositionedRecurrentLastPositionForwardable
 {
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache],
@@ -6392,6 +6417,16 @@ extension Qwen4ExpModel: CBv2PositionedRecurrentLanguageModelForwardable,
     ) -> MLXArray {
         languageModel.cbv2Forward(
             tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds)
+    }
+
+    public func cbv2Forward(
+        _ tokens: MLXArray, caches: [KVCache],
+        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
+        lastPositionLogits: Bool
+    ) -> MLXArray {
+        languageModel.cbv2Forward(
+            tokens, caches: caches, recurrentState: recurrentState,
+            positionIds: positionIds, lastPositionLogits: lastPositionLogits)
     }
 
     public var supportsVisionSpanPrefill: Bool { languageModel.supportsVisionSpanPrefill }

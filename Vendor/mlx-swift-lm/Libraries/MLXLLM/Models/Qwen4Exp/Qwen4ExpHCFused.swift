@@ -4101,7 +4101,7 @@ else {
     private static func wideUpSplitSource(width w: Int) -> String? {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
-        guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
+        guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 16 == 0 else { return nil }
         let hpz = 2
         return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
@@ -4128,7 +4128,7 @@ else {
             return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
                     concatenated(parts.map(\.2), axis: 1))
         }
-        guard w >= 32, w % 8 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        guard w >= 32, w % 32 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
@@ -4178,7 +4178,7 @@ else {
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() where w % 8 == 0 {
+        for w in CBv2CopiedWide.widths.sorted() where w % 32 == 0 {
             // Above 32 rows the incumbent is the sliced 32-row set: no set, no wider one.
             if w > 32, launchCacheLock.withLock({ wideHCSets[32] }) == nil { continue }
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
@@ -4189,7 +4189,7 @@ else {
             var cands: [(name: String, set: WideSet)] = []
             // The split set goes first: it is checked and raced against the 4-row reference on its own,
             // so it no longer depends on the unsplit set passing its race.
-            if wideHCSplit, w % 8 == 0, let upSplit = wideUpSplitSource(width: w) {
+            if wideHCSplit, w % 16 == 0, let upSplit = wideUpSplitSource(width: w) {
                 let pK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_split_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                     outputNames: ["combined", "act"], source: wideProjSplitSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
@@ -4249,7 +4249,7 @@ else {
                     for (idx, m) in cold.enumerated() {
                         let s = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
                         if let set, let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: set) { eval(g.0, g.1, g.2) }
-                        else if w > 32, w % 32 == 0 {
+                        else if w > 32 {
                             if let g = applyWide(m, hyper: s.0, pending: (s.1, s.2)) { eval(g.0, g.1, g.2) }
                         } else if let ps = ref4(m, s, w, true) { eval(ps.flatMap { [$0.0, $0.1, $0.2] }) }
                         ns += DispatchTime.now().uptimeNanoseconds - t0

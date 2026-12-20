@@ -834,7 +834,7 @@ struct Qwen4ExpExpertTail {
     }
 
     static func wideOptTailLaunches(rows: Int) -> [(label: String, launch: MLXFast.MLXFastKernel.Launch)] {
-        guard allowed, rows % 4 == 0, (16 ... 128).contains(rows),
+        guard allowed, rows % 4 == 0, (16 ... 96).contains(rows),
             Qwen4ExpLaneSums.on("tail"), downSBMode.enabled,
             let sbPar = sbTailSource(parallelLaneSource)
         else { return [] }
@@ -903,7 +903,7 @@ struct Qwen4ExpExpertTail {
     static func wideWindowsLaunch(
         rows: Int, interleavedSB: Bool = false, compactSB: Bool = false, sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, rows % 4 == 0, (16 ... 128).contains(rows),
+        guard allowed, rows % 4 == 0, (16 ... 96).contains(rows),
             let method = lock.withLock({ selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
