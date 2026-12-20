@@ -94,25 +94,6 @@ enum PagedDirectVectorSDPA {
         isEnabled && pair8Enabled && cacheLock.withLock { pair8Verdicts[dtype] == true }
     }
 
-    static let pair8QKEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_QK_FOLD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
-    nonisolated(unsafe) private static var pair8QKVerdicts: [DType: Bool] = [:]
-
-    static func pair8QKActive(_ dtype: DType) -> Bool {
-        pair8Active(dtype) && pair8QKEnabled && cacheLock.withLock { pair8QKVerdicts[dtype] == true }
-    }
-
-    static func pair8QKFits(_ prework: Qwen4QKPrework, dtype: DType, width: Int = 8) -> Bool {
-        prework.rotaryDim == 64
-            && prework.rawQueries.shape == [1, width, 16, headDim] && prework.rawQueries.dtype == dtype
-            && prework.rawKeys.shape == [1, width, 2, headDim] && prework.rawKeys.dtype == dtype
-            && prework.queryNorm.shape == [headDim] && prework.keyNorm.shape == [headDim]
-            && prework.queryNorm.dtype == dtype && prework.keyNorm.dtype == dtype
-    }
-
     static let preworkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_QK_PREWORK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -373,9 +354,8 @@ enum PagedDirectVectorSDPA {
         writeSlotsA: [Int32],
         writeSlotsB: [Int32],
         frontier: Int,
-        scale: Float,
-        prework: Qwen4QKPrework? = nil
-    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray, foldedQK: Bool)? {
+        scale: Float
+    ) -> (output: MLXArray, nextOffsetsA: MLXArray, nextOffsetsB: MLXArray, sums: MLXArray)? {
         guard pair8Active(queries.dtype),
             Device.defaultDevice().deviceType == .gpu,
             group.key.quantization == nil,
@@ -417,19 +397,9 @@ enum PagedDirectVectorSDPA {
         let meta = windowMeta(frontier: frontier, width: 8, bound: bound0)
         let vbase = cachedVBase(segment.valueOffset)
         let scaleArray = cachedScale(scale)
-        let folded = prework.flatMap {
-            pair8QKActive(queries.dtype) && pair8QKFits($0, dtype: queries.dtype) ? $0 : nil
-        }
-        guard let outputs = try? withError({ () -> [MLXArray] in
-            if let folded {
-                return pair8QKLaunch(dtype: queries.dtype)([
-                    folded.rawQueries, folded.rawKeys, values, gate, segment.storage,
-                    plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
-                    folded.queryNorm, folded.keyNorm, cachedScale(folded.eps),
-                    cachedScale(folded.logBase),
-                ])
-            }
-            return pair8Launch(dtype: queries.dtype)([
+        let pairLaunch = pair8Launch(dtype: queries.dtype)
+        guard let outputs = try? withError({
+            pairLaunch([
                 queries, keys, values, gate, segment.storage,
                 plan.table, offsets, meta, vbase, group.writeFence, scaleArray,
             ])
@@ -437,25 +407,7 @@ enum PagedDirectVectorSDPA {
 
         group.writeFence = outputs[1]
         record(width: 8)
-        return (outputs[0], outputs[2], outputs[3], outputs[4], folded != nil)
-    }
-
-    private static func pair8QKLaunch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
-        cachedLaunch(
-            for: LaunchKey(
-                dtype: dtype, kvH: 2, qH: 16, qL: 8, verifyPlan: true, fast: true, rotaryDim: 64)
-        ) {
-            pair8QKKernel.prepare(
-                template: [
-                    ("T", dtype), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", 2), ("ROT", 64),
-                ],
-                grid: (1024 * 8, 4, 1),
-                threadGroup: (1024, 1, 1),
-                outputShapes: [
-                    [1, 8, 16 * headDim], [1], [1], [1], [8 * 16 * (headDim / 8)],
-                ],
-                outputDTypes: [dtype, .int32, .int32, .int32, .float32])
-        }
+        return (outputs[0], outputs[2], outputs[3], outputs[4])
     }
 
     static func writeAndAttendGatedWide(
@@ -1102,17 +1054,6 @@ enum PagedDirectVectorSDPA {
                 outputDTypes: [dtype, .int32, .int32, .int32, .float32])
         }
     }
-
-    private static let pair8QKKernel = pageKernel(
-        name: "cbv2_paged_verify_sdpa_pair8_qk_tg",
-        inputNames: [
-            "xq", "xk", "v", "gate", "segment",
-            "table", "offsets", "meta", "vbase",
-            "previous", "scale", "wq", "wk", "eps", "log_base",
-        ],
-        outputNames: ["out", "fence", "next_offsets_a", "next_offsets_b", "out_sums"],
-        source: pair8QKKernelSource,
-        header: fastHeader)
 
     private static let pair8KernelSource = """
         constexpr int BN = 32, BD = 32, BDP = BD + 1, D = 256, S = 16, NQ = 2 * HPT, RB = 3;
@@ -2411,84 +2352,6 @@ enum PagedDirectVectorSDPA {
         return (checked, failed)
     }
 
-    private static func checkPair8QK(
-        dtype: DType, frontier: Int, seed: UInt64, magnitude: Float,
-        queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool {
-        let kvH = 2, qH = 16, totalKeys = frontier + 8
-        let rowPages = (totalKeys + pageSize - 1) / pageSize
-        let segmentPages = rowPages + 3, bound0 = 5
-        let valueOffset = segmentPages * kvH * pageSize * headDim
-        let order = MLXRandom.randInt(
-            Int32(0) ..< Int32(1 << 30), [segmentPages - 1], key: MLXRandom.key(seed + 7)
-        ).asArray(Int32.self)
-        let localPages = (1 ..< segmentPages).sorted { order[$0 - 1] < order[$1 - 1] }
-        let table = MLXArray(localPages.prefix(rowPages).map { Int32($0 + bound0) })
-        func makeSegment() -> MLXArray {
-            MLXRandom.normal([2 * valueOffset], key: MLXRandom.key(seed + 1)).asType(dtype)
-        }
-        let segmentRef = makeSegment(), segmentCand = makeSegment()
-        let rawQueries =
-            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 2)) * magnitude)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let rawKeys =
-            (MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 3)) * 3)
-            .asType(dtype)
-        let values = MLXRandom.normal([1, 8, kvH, headDim], key: MLXRandom.key(seed + 4))
-            .asType(dtype).transposed(0, 2, 1, 3)
-        let gate =
-            (MLXRandom.normal([1, 8, qH, 2 * headDim], key: MLXRandom.key(seed + 5)) * 2)
-            .asType(dtype)[0..., 0..., 0..., ..<headDim]
-        let offsets = MLXArray([Int32(frontier)])
-        let meta8 = MLXArray([Int32(frontier + 8), Int32(frontier), Int32(8), Int32(bound0)])
-        let vbase = MLXArray([Int64(valueOffset), 0, 0, 0, 0, 0, 0, 0])
-        let previous = MLXArray([Int32(3)]), scale = MLXArray([Float(1.0 / 16.0)])
-        eval(segmentRef, segmentCand, table, rawQueries, rawKeys, values, gate)
-        guard let prepared = prepare(rawQueries, rawKeys, offsets) else { return false }
-        let reference = pair8Launch(dtype: dtype)([
-            prepared.queries, prepared.keys, values, gate, segmentRef, table, offsets, meta8,
-            vbase, previous, scale,
-        ])
-        let candidate = pair8QKLaunch(dtype: dtype)([
-            rawQueries, rawKeys, values, gate, segmentCand, table, offsets, meta8, vbase,
-            previous, scale, queryNorm, keyNorm, cachedScale(eps), cachedScale(logBase),
-        ])
-        guard reference.count == 5, candidate.count == 5 else { return false }
-        eval(reference + candidate)
-        func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
-        func words(_ x: MLXArray) -> [UInt32] { x.view(dtype: .uint32).asArray(UInt32.self) }
-        return bits(reference[0]) == bits(candidate[0])
-            && reference[1].asArray(Int32.self) == candidate[1].asArray(Int32.self)
-            && reference[2].asArray(Int32.self) == candidate[2].asArray(Int32.self)
-            && reference[3].asArray(Int32.self) == candidate[3].asArray(Int32.self)
-            && words(reference[4]) == words(candidate[4])
-            && bits(segmentRef) == bits(segmentCand)
-    }
-
-    static func preCheckPair8QK(
-        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
-        rotaryDim: Int,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool? {
-        guard pair8QKEnabled, pair8Active(dtype), rotaryDim == 64,
-            queryNorm.ndim == 1, queryNorm.dim(0) == headDim,
-            keyNorm.ndim == 1, keyNorm.dim(0) == headDim
-        else { return nil }
-        let frontiers = [0, 1, 13, 33, 509, 636, maximumKeys - 8]
-        var same = true
-        for (index, frontier) in frontiers.enumerated() where same {
-            for (seed, magnitude) in [(UInt64(61), Float(1)), (UInt64(63), Float(6))] where same {
-                same = checkPair8QK(
-                    dtype: dtype, frontier: frontier, seed: seed + UInt64(16 * index),
-                    magnitude: magnitude, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps,
-                    logBase: logBase, prepare: prepare)
-            }
-        }
-        cacheLock.withLock { pair8QKVerdicts[dtype] = same }
-        return same
-    }
-
     /// Load-time self-check of the fast verify launch at every width it
     /// serves (2 to 4 rows) for each of `dtypes`: short and long rows, windows
     /// that cross a page, the longest row, two input magnitudes. Returns
@@ -2696,16 +2559,6 @@ public enum Qwen4PagedVerifySDPA {
         prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
     ) -> Bool? {
         PagedDirectVectorSDPA.preCheckPrework(
-            dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
-            rotaryDim: rotaryDim, prepare: prepare)
-    }
-
-    public static func preCheckPair8QK(
-        dtype: DType, queryNorm: MLXArray, keyNorm: MLXArray, eps: Float, logBase: Float,
-        rotaryDim: Int,
-        prepare: (MLXArray, MLXArray, MLXArray) -> (queries: MLXArray, keys: MLXArray)?
-    ) -> Bool? {
-        PagedDirectVectorSDPA.preCheckPair8QK(
             dtype: dtype, queryNorm: queryNorm, keyNorm: keyNorm, eps: eps, logBase: logBase,
             rotaryDim: rotaryDim, prepare: prepare)
     }

@@ -2416,32 +2416,13 @@ final class Qwen4ExpAttention: Module {
         let gate = qg[1]
         let kRaw = joined[1].reshaped(1, 8, kvHeads, -1)
         let v = joined[2].reshaped(1, 8, kvHeads, -1).transposed(0, 2, 1, 3)
-        let prework = Qwen4QKPrework(
-            rawQueries: qRaw, rawKeys: kRaw, queryNorm: qNorm.weight,
-            keyNorm: kNorm.weight, eps: qNorm.eps, logBase: log2(ropeBase),
-            rotaryDim: ropeDims)
-        let queries: MLXArray
-        let keys: MLXArray
-        if PagedLayerCache.qwen4Pair8QKActive(qsaType), ropeDims == 64,
-            qRaw.shape == [1, 8, 16, headDim], qRaw.dtype == qsaType,
-            kRaw.shape == [1, 8, 2, headDim], kRaw.dtype == qsaType,
-            qNorm.weight.shape == [headDim], qNorm.weight.dtype == qsaType,
-            kNorm.weight.shape == [headDim], kNorm.weight.dtype == qsaType
-        {
-            queries = qRaw.transposed(0, 2, 1, 3)
-            keys = kRaw.transposed(0, 2, 1, 3)
-        } else {
-            guard let qk = Qwen4ExpQSAQKKernel.apply(
+        guard
+            let qk = Qwen4ExpQSAQKKernel.apply(
                 q: qRaw, k: kRaw, qWeight: qNorm.weight, kWeight: kNorm.weight,
-                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase)
-            else { return nil }
-            queries = qk.queries
-            keys = qk.keys
-        }
-        guard cache.qwen4ValidateProjectedKV(keys: keys, values: v),
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims, base: ropeBase),
+            cache.qwen4ValidateProjectedKV(keys: qk.keys, values: v),
             let res = cache.qwen4AttendDenseGatedPair8(
-                queries: queries, keys: keys, values: v, gate: gate, scale: scale,
-                prework: prework)
+                queries: qk.queries, keys: qk.keys, values: v, gate: gate, scale: scale)
         else { return nil }
         _ = updateIndexer(
             hidden: left, cache: cache, offset: frontier, positionIds: nil, textPositions: nil,
@@ -5496,7 +5477,7 @@ public class Qwen4ExpTextModel:
         return maskReserved(unmaskedHeadLogits(headInput))
     }
 
-    private func unmaskedHeadLogits(_ hidden: MLXArray) -> MLXArray {
+    func unmaskedHeadLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_HEAD"] == "0" {
                 return lmHead(hidden)
@@ -5890,25 +5871,6 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 "[qwen4-verify-sdpa] fused q/k load-time self-check: "
                 + (prework ? "ok" : "mismatched (the separate q/k launch stays)")
                 + ", \(String(format: "%.0f", preworkMs)) ms\n"
-            FileHandle.standardError.write(Data(line.utf8))
-        }
-        let pairQKStart = DispatchTime.now().uptimeNanoseconds
-        let pairQK = Qwen4PagedVerifySDPA.preCheckPair8QK(
-            dtype: dtype, queryNorm: attention.qNorm.weight, keyNorm: attention.kNorm.weight,
-            eps: attention.qNorm.eps, logBase: log2(attention.ropeBase),
-            rotaryDim: attention.ropeDims
-        ) { rawQueries, rawKeys, offsets in
-            Qwen4ExpQSAQKKernel.apply(
-                q: rawQueries, k: rawKeys, qWeight: attention.qNorm.weight,
-                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps, offsets: offsets,
-                rotaryDim: attention.ropeDims, base: attention.ropeBase)
-        }
-        if let pairQK {
-            let pairQKMs = Double(DispatchTime.now().uptimeNanoseconds - pairQKStart) / 1e6
-            let line =
-                "[qwen4-sdpa-pair8-qk] load-time self-check: "
-                + (pairQK ? "bit-exact, enabled" : "mismatched (the separate q/k launch stays)")
-                + ", \(String(format: "%.0f", pairQKMs)) ms\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
     }
@@ -6346,6 +6308,30 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                 width: inputs.dim(1), batch: inputs.dim(0)),
             decodePLE: inputs.dim(1) == 1 && inputEmbedding == nil)
+        // A certified greedy decode step only reduces its head row through
+        // `CBv2ParallelArgMax.pick`: let the kernel scan only the valid
+        // vocabulary and skip the full-vocabulary reserved-token `MLX.where`
+        // copy (`CBv2ParallelArgMax.pick(validVocab:)`).
+        if greedyPick, masksReservedTokens,
+            let request = CBv2CertifiedTokenRequest.current,
+            request.temperature == nil, request.noise == nil,
+            !request.greedy.contains(false),
+            request.vocabularySize == Qwen4ExpReservedTokenMask.vocabularySize,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpStageRepeat.spec == nil,
+            hidden.ndim == 3, hidden.dim(0) == request.rows, hidden.dim(1) == 1
+        {
+            let raw = unmaskedHeadLogits(hidden)
+            if raw.ndim == 3, raw.dim(0) == request.rows, raw.dim(1) == 1,
+                raw.dim(2) == Qwen4ExpReservedTokenMask.vocabularySize,
+                Qwen4ExpReservedTokenMask.lowestFinite(raw.dtype) != nil,
+                let placeholder = Qwen4ExpGreedyPick.fulfill(
+                    request, logits: raw,
+                    validVocab: Qwen4ExpReservedTokenMask.reservedIDs.lowerBound)
+            {
+                return placeholder
+            }
+        }
         let logits: MLXArray
         if Self.promptLastMaskEnabled, Qwen4ExpPromptTailHead.enabledInProcess,
             hidden.ndim == 3, hidden.dim(1) > Qwen4ExpPromptTailHead.rows,

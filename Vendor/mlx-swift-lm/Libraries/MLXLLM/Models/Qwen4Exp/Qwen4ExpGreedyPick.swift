@@ -52,20 +52,26 @@ enum Qwen4ExpGreedyPick {
     /// `(argMax(logits.asType(.float32), axis: -1).asType(.int32),
     /// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
     /// where not covered (`CBv2ParallelArgMax.pick`).
-    static func pick(_ logits: MLXArray) -> (tokens: MLXArray, nonFinite: MLXArray)? {
-        CBv2ParallelArgMax.pick(logits)
+    static func pick(
+        _ logits: MLXArray, validVocab: Int? = nil
+    ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
+        CBv2ParallelArgMax.pick(logits, validVocab: validVocab)
     }
 
     /// Fulfills `request` (this forward's certified-token offer) from
     /// `logits [B, 1, vocab]` when every row is greedy, and returns the
     /// placeholder logits the engine then ignores; nil (nothing fulfilled)
     /// otherwise.
-    static func fulfill(_ request: CBv2CertifiedTokenRequest?, logits: MLXArray) -> MLXArray? {
+    static func fulfill(
+        _ request: CBv2CertifiedTokenRequest?, logits: MLXArray, validVocab: Int? = nil
+    ) -> MLXArray? {
         guard let request, !request.isFulfilled, request.temperature == nil,
             request.noise == nil, !request.greedy.contains(false), request.rows >= 1,
             logits.ndim == 3, logits.dim(0) == request.rows, logits.dim(1) == 1,
             logits.dim(2) == request.vocabularySize,
-            let picked = pick(logits.reshaped([request.rows, request.vocabularySize]))
+            let picked = pick(
+                logits.reshaped([request.rows, request.vocabularySize]),
+                validVocab: validVocab)
         else { return nil }
         request.fulfill(
             tokens: picked.tokens, nonFinite: picked.nonFinite,
