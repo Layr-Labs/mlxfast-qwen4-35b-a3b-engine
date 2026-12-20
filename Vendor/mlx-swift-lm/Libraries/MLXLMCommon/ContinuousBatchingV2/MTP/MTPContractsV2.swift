@@ -1413,6 +1413,8 @@ package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
     /// the request (one strike); no other state changes.
     func noteWideLeadStaged(requestState: any CBv2MTPRequestState)
     func noteWideLeadAdopted(requestState: any CBv2MTPRequestState)
+    /// A staged wide lead that its round did not adopt.
+    func noteWideLeadDropped(requestState: any CBv2MTPRequestState)
 }
 
 extension CBv2MTPCopyPrefixPredicting {
@@ -1437,6 +1439,7 @@ extension CBv2MTPCopyPrefixPredicting {
     ) -> [Int]? { nil }
     package func noteWideLeadStaged(requestState: any CBv2MTPRequestState) {}
     package func noteWideLeadAdopted(requestState: any CBv2MTPRequestState) {}
+    package func noteWideLeadDropped(requestState: any CBv2MTPRequestState) {}
 }
 
 /// Task-local handoff carrying a candidate pre-computed copy verify prefix into

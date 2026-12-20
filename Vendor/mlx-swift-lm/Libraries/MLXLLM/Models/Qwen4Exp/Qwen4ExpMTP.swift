@@ -984,7 +984,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
     }
 
-    final class RequestState: CBv2MTPCopyWindowState, CBv2MTPRequestResidencyReporting {
+    final class RequestState: CBv2MTPHostCopyWindowState, CBv2MTPRequestResidencyReporting {
         let owner: ObjectIdentifier
         var caches: [any KVCache]
         var backlogHidden: [MLXArray] = []
@@ -1044,8 +1044,32 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         /// The round's newest draft step was a copy that ran no head row.
         var roundStepCopied = false
+        /// Equivalent to the copied branch of draftStep for steps 2...depth.
+        /// The hidden row is passed through unchanged. Those steps produce
+        /// only host scalars and cannot narrow a complete copy.
+        func finishHostCopy(seed: Int32, depth: Int) throws -> MLXArray? {
+            guard !isReleased, roundInFlight, roundDraftSteps == 1, roundStepCopied,
+                singleRequestCopyDepth == depth, copiesFullLongWindow, roundCopy.count == depth,
+                CBv2CopiedWide.widths.contains(depth + 1),
+                Qwen4ExpInlineMTPAssistant.copyStepDirect,
+                !Qwen4ExpInlineMTPAssistant.forceDoubleForward,
+                !Qwen4ExpInlineMTPAssistant.roundLog
+            else { return nil }
+            var ids = [seed]
+            ids.reserveCapacity(depth + 1)
+            for token in roundCopy {
+                guard let id = Int32(exactly: token) else { return nil }
+                ids.append(id)
+            }
+            let window = try withError { MLXArray(ids, [1, depth + 1]) }
+            guard window.dtype == .int32, window.shape == [1, depth + 1] else { return nil }
+            roundDraftSteps = depth
+            return window
+        }
         /// A wide lead was staged and not yet adopted: none is staged again.
         var wideLeadOutstanding = false
+        /// Full long-copy rounds in a row needed before the next wide lead (set when one was dropped).
+        var wideLeadResumeStreak = 0
         /// Adaptive cooldown after a speculative copy-prefix miss; decrements
         /// on a confirmed full-accept long-copy round.
         var copyPrefixMissCooldown = 0
@@ -4556,7 +4580,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         guard CBv2CopiedWide.widths.contains(width), remaining >= width,
             !Self.forceDoubleForward,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
-            !state.wideLeadOutstanding,
+            !state.wideLeadOutstanding, state.fullCopyStreak >= state.wideLeadResumeStreak,
             let depth = state.singleRequestCopyDepth, state.roundDraftSteps == depth,
             CBv2CopiedWide.widths.contains(depth + 1) || depth == Self.qwen4MoEMaximumDraftTokens,
             state.copiesFullLongWindow, !state.roundCopyTiny,
@@ -4612,6 +4636,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
 
     package func noteWideLeadAdopted(requestState: any CBv2MTPRequestState) {
         (requestState as? RequestState)?.wideLeadOutstanding = false
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_LEAD_RESUME` (default 4; `0`/off: none): after a wide
+    /// lead its round did not adopt, wide leads resume once the request has made this
+    /// many full long-copy rounds in a row. With `0` one unadopted lead ends wide leads
+    /// for the request. Scheduling only.
+    static let wideLeadResumeStreak: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD_RESUME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return 4 }
+        if ["off", "false", "no"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 0 else { return 4 }
+        return min(value, 64)
+    }()
+
+    package func noteWideLeadDropped(requestState: any CBv2MTPRequestState) {
+        guard Self.wideLeadResumeStreak > 0, let state = requestState as? RequestState else { return }
+        state.wideLeadOutstanding = false
+        state.wideLeadResumeStreak = Self.wideLeadResumeStreak
     }
 }
 

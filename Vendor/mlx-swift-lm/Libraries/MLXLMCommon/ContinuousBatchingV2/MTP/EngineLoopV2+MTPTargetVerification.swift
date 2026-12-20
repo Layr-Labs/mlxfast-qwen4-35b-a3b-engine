@@ -74,6 +74,12 @@ extension EngineLoopV2 {
             {
                 predictor.noteWideLeadAdopted(requestState: state)
             }
+            if wideLead, copyPrefixAdoption?.adopted != true,
+                let state = copyPrefixAssistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
+            {
+                predictor.noteWideLeadDropped(requestState: state)
+            }
             if stagedCopyPrefix != nil, !wideLead,
                 let state = copyPrefixAssistantState,
                 let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting
