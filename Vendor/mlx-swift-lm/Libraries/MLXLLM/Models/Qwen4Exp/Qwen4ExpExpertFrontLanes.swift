@@ -95,6 +95,7 @@ extension Qwen4ExpExpertFront {
     /// and paired-window one-group fronts). Bit-checked against the stock
     /// folded front at load. Kill: `DARKBLOOM_QWEN4_FRONT_VEC=0`.
     static let frontVecEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_VEC")
+    static let frontAltDotEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRONT_ALT_DOT")
 
     /// Four gate/up rows per SIMD group for single-window decode (rows 2..4),
     /// halving redundant `scalarLaneRoute` runs and `x` loads; bit-checked and
@@ -539,7 +540,7 @@ extension Qwen4ExpExpertFront {
     static func wideSharedLaunch(rows: Int) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = pairScalarRoute ? scalarLaneRoute : lanesRouteSource
-        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 96).contains(rows),
+        guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 32).contains(rows),
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
         let text = baseSrc
@@ -1551,6 +1552,37 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
 
             inline float pair_qdot4(
                 uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+            \(frontAltDotEnabled ? """
+            #if QWEN4_MAGIC_DECODE
+              float accum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const uint w = pw[h];
+                const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+                const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+                const int i = 8 * h;
+                accum += (xt[i] * float(a.x) + xt[i + 1] * float(b.x)
+                          + xt[i + 2] * float(c.x) + xt[i + 3] * float(d.x));
+                accum += (xt[i + 4] * float(a.y) + xt[i + 5] * float(b.y)
+                          + xt[i + 6] * float(c.y) + xt[i + 7] * float(d.y));
+              }
+              return scale * accum + sum * bias;
+            #else
+              const ushort4 ws = as_type<ushort4>(pw);
+              float accum = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int i = 0; i < 4; ++i) {
+                accum +=
+                    (xt[4 * i] * (ws[i] & 0x000f)
+                     + xt[4 * i + 1] * (ws[i] & 0x00f0)
+                     + xt[4 * i + 2] * (ws[i] & 0x0f00)
+                     + xt[4 * i + 3] * (ws[i] & 0xf000));
+              }
+              return scale * accum + sum * bias;
+            #endif
+            """ : """
               const ushort4 ws = as_type<ushort4>(pw);
               float accum = 0.0f;
               _Pragma("clang loop unroll(full)")
@@ -1570,10 +1602,21 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             #endif
               }
               return scale * accum + sum * bias;
+            """)
             }
 
             inline float pair_qdot8(
                 uint2 pw, const thread float* xt, float scale, float bias, float sum) {
+            \(frontAltDotEnabled ? """
+              const half4 ev = as_type<half4>((pw & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+              const half4 od = as_type<half4>(((pw >> 8u) & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+              float accum = 0.0f;
+              accum += xt[0] * float(ev.x); accum += xt[1] * float(od.x);
+              accum += xt[2] * float(ev.y); accum += xt[3] * float(od.y);
+              accum += xt[4] * float(ev.z); accum += xt[5] * float(od.z);
+              accum += xt[6] * float(ev.w); accum += xt[7] * float(od.w);
+              return scale * accum + sum * bias;
+            """ : """
               const half4 lo = half4(as_type<uchar4>(pw.x));
               const half4 hi = half4(as_type<uchar4>(pw.y));
               float accum = 0.0f;
@@ -1582,6 +1625,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
               _Pragma("clang loop unroll(full)")
               for (int j = 0; j < 4; ++j) accum += xt[4 + j] * float(hi[j]);
               return scale * accum + sum * bias;
+            """)
             }
 
             """

@@ -85,7 +85,12 @@ package enum CBv2CopiedWide {
     // 32 and up only: never hijack W=8 pair-lead or trigger W=16 P2 regressions.
     // 96 skips 64 (a 64-row round costs two 32-row rounds).
     package static let widths: [Int] =
-        depth < 31 ? [] : (maximumWidth == 96 ? [96, 32] : (maximumWidth == 64 ? [64, 32] : [32]))
+        depth < 31 ? [] : (maximumWidth == 96 ? (ladder64 ? [96, 64, 32] : [96, 32])
+            : (maximumWidth == 64 ? [64, 32] : [32]))
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_LADDER64` (default on; `0` off) puts a
+    /// 64-row width between 96 and 32 (for the post-break width experiments).
+    package static let ladder64: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_LADDER64"] != "0"
     /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN` (default 128; 0 off): a round wider than
     /// 32 never runs past the end of the current block of this many tokens
     /// (counting the first, seeded token), so it does not straddle a block
@@ -102,8 +107,16 @@ package enum CBv2CopiedWide {
         guard width <= remaining else { return false }
         guard width > 32, alignBlock > 0 else { return true }
         let end = alignBlock * ((max(generated, 1) - 1) / alignBlock + 1) + 1
-        return generated + width <= end
+        return generated + width <= end + alignSlack
     }
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK=<n>` (default 8; `0` strict) lets a
+    /// round wider than 32 run up to `n` tokens past its block end. Width only.
+    package static let alignSlack: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WIDE_ALIGN_SLACK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), (0 ... 32).contains(value) else { return 8 }
+        return value
+    }()
     package static func sortMinimumAssignments(rows: Int, width: Int, drafter: Int?) -> Int? {
         depth > 0 && rows == 1 && width > 4 ? Int.max : drafter
     }

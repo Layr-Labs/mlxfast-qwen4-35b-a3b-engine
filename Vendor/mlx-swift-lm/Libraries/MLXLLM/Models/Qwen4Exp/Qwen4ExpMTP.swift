@@ -627,6 +627,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             attention.projectionRows = .prepare(attention, assistant: true)
             attention.copyCache = .prepare(attention)
         }
+        assistant.warmWideFold()
         return assistant
     }
 
@@ -1051,6 +1052,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// Lockstep gate (`pairArmStreak`): confirmed full-depth long-copy
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
+        /// Finalized rounds that were not full-depth long copies (widths over 32 need none).
         var nonCopyRounds = 0
         var pairMisses = 0
         /// This request's full-depth long-copy windows that held, and those
@@ -1097,7 +1099,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             guard copySpansBroken == 1 else { return false }
             let needed =
                 postBreakBurstsCompleted == 0
-                ? rearm : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
+                ? (Qwen4ExpInlineMTPAssistant.wideRearmImmediate ? 0 : rearm)
+                : Qwen4ExpInlineMTPAssistant.wideRearmReprobeWindows
             return postBreakCleanWindows + ahead >= needed
                 && copiedTokensHeld + 3 * ahead >= 24
         }
@@ -2573,7 +2576,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
     /// separated by `wideRearmReprobeWindows` narrow windows
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 3; `1` restores one
     /// wide round per burst). Proposals/width
     /// only; target verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
@@ -2581,7 +2584,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let raw, !raw.isEmpty else { return 2 }
         if ["0", "off", "false", "no"].contains(raw) { return 0 }
-        guard let value = Int(raw), value >= 2 else { return 2 }
+        guard let value = Int(raw), value >= 1 else { return 2 }
         return value
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND` (default 2; `0/off/false/no`
@@ -2597,10 +2600,35 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let value = Int(raw), value >= 2 else { return 2 }
         return value
     }()
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND_PARTIAL` (default on; `0/off/false/no`
+    /// restores counting completed bursts only): a post-break burst that a second
+    /// break cuts short after at least one held wide round counts for
+    /// `wideRearmSecondWindows`. Proposals/width only.
+    static let wideRearmSecondPartial = enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND_PARTIAL")
+    /// Experiment switches, defaults unchanged. `DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX`
+    /// (32, 64 or 96; default 32): the widest round after a copy span broke, once
+    /// a post-break wide round has held in the current burst.
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_FIRST` (32, 64 or 96; default 96; `…_REARM_MAX` default 64): the widest
+    /// FIRST wide round of a post-break burst. `DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE=1`
+    /// (default off): the first re-admission after a break needs no clean
+    /// four-row window. Proposals/width only; the target verifies every token.
+    static let wideRearmMaxWidth: Int = rearmWidth("DARKBLOOM_QWEN4_MTP_WIDE_REARM_MAX", [32, 64, 96])
+    static let wideRearmFirstWidth: Int = rearmWidth(
+        "DARKBLOOM_QWEN4_MTP_WIDE_REARM_FIRST", [32, 64, 96], fallback: 96)
+    static let wideRearmImmediate: Bool =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_IMMEDIATE"] == "1"
+    private static func rearmWidth(_ key: String, _ allowed: [Int], fallback: Int = 64) -> Int {
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), allowed.contains(value)
+        else { return fallback }
+        return value
+    }
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
     static let wideRearmReprobeWindows: Int = {
@@ -2632,22 +2660,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return value
     }
 
-    /// Only risk a longer proposal after the target accepted an entire
-    /// wide opening. Small windows or any interruption disqualify the span.
-    private static func canExtendWide(_ state: RequestState) -> Bool {
-        state.copySpansBroken == 0 && state.copyWindowsBroken == 0
-            && state.nonCopyRounds == 0 && state.fullCopyStreak > 0
-            && state.copyWindowsHeld > 0 && state.copiedTokensHeld >= 31 * state.copyWindowsHeld
-    }
-
-    /// The seam rule for a wide round whose drafts start `ahead` source
+    /// The seam rule for a 32-row round whose drafts start `ahead` source
     /// tokens after the newest committed one. Reads only.
     private static func wideSeamAdmits(
         state: RequestState, copy: Qwen4ExpMTPContextCopy, ahead: Int = 0,
         width: Int = CBv2CopiedWide.maximumWidth
     ) -> Bool {
         guard wideSeam, state.copySpansBroken == 0, ahead >= 0,
-            width == 32 || canExtendWide(state),
             CBv2CopiedWide.widths.contains(width)
         else { return false }
         let drafts = width - 1
@@ -2655,7 +2674,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Every held window was a full copied round of some ladder width.
         let n = state.copyWindowsHeld
         let extra = state.copiedTokensHeld - 31 * n
-        guard entering || (n > 0 && extra >= 0 && extra % 32 == 0 && extra <= 64 * n)
+        // A request opens at the narrowest wide width; wider rounds need a held one first.
+        guard
+            entering
+                ? width == (CBv2CopiedWide.widths.last ?? width)
+                : (n > 0 && extra >= 0 && extra % 32 == 0 && extra <= 64 * n)
         else { return false }
         let depth = ahead + (entering ? max(drafts, wideSeamReach) : drafts)
         return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil
@@ -2668,9 +2691,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if width == 32 { return state.wideCopyReady(ahead: 2 * projectedPairs) }
         // Wider rounds (`CBv2CopiedWide.widths`) only inside one unbroken copy
         // span: a break wastes the whole window. Proposals/width only.
-        guard width > 32, CBv2CopiedWide.widths.contains(width),
-            canExtendWide(state)
-        else { return false }
+        guard width > 32, CBv2CopiedWide.widths.contains(width) else { return false }
+        if state.copySpansBroken > 0 {
+            // After a break: wider only by the experiment switches above.
+            let limit = state.postBreakWideBurst >= 1
+                ? max(wideRearmMaxWidth, wideRearmFirstWidth) : wideRearmFirstWidth
+            guard width <= limit else { return false }
+            return state.wideCopyReady(ahead: 2 * projectedPairs)
+        }
+        guard state.copyWindowsBroken == 0, state.nonCopyRounds == 0 else { return false }
         return state.wideCopyReady(ahead: 2 * projectedPairs)
     }
 
@@ -3882,6 +3911,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 }
             }
         } else {
+            let partialBurst = state.postBreakWideBurst > 0 && Self.wideRearmSecondPartial
             state.postBreakCleanWindows = 0
             state.postBreakWideBurst = 0
             if state.copiesFullLongWindow, state.roundDraftSteps > 0,
@@ -3890,6 +3920,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.copyWindowsBroken += 1
                 state.copiedTokensHeld += committedDraftCount
                 if state.copySpansBroken == 1 {
+                    // A burst cut short by this break still held a wide round.
+                    if partialBurst { state.postBreakBurstsCompleted += 1 }
                     state.firstSpanBursts = state.postBreakBurstsCompleted
                 }
                 state.copySpansBroken += 1
@@ -4052,6 +4084,61 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     static func resolvedPrefold(modelType: String, override: Bool?) -> Bool {
         override ?? isMoETarget(modelType: modelType)
+    }
+
+    /// Load-time warm of a copied verify window's fold through the head
+    /// (`prefoldSelectedVerifyWindow` at `CBv2CopiedWide.widths` rows). A
+    /// window of more than `Qwen4ExpHyperConnectionCompile.maxCompiledWidth`
+    /// rows takes the head layer's mixers through their prefill plan, whose
+    /// `qwen4_hc_tail` with the injection rows no load-time check and no
+    /// narrow round builds: the first wide round of a process built that
+    /// library and pipeline inside the round (33 ms on an M5 Max; with the
+    /// 6-bit product `Qwen4ExpFirstUse.fewRowProducts` now builds, 70 ms, paid
+    /// by the first request of a resident that holds a copied window). This
+    /// runs the same forward once per width on synthetic rows against a
+    /// request state of its own, released before it returns; its outputs are
+    /// dropped, so no token changes.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_WIDE_FOLD_WARM=0`.
+    func warmWideFold() {
+        guard Self.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_FOLD_WARM"),
+            Device.defaultDevice().deviceType == .gpu,
+            Self.isMoETarget(modelType: target.configuration.modelType),
+            mtp.layers.count == 1, !CBv2CopiedWide.widths.isEmpty
+        else { return }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let hiddenWidth = target.configuration.hcCount * target.configuration.hiddenSize
+        let dtype = Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens)
+        let handle = makeRequestState()
+        defer { releaseRequestState(handle) }
+        guard let state = handle as? RequestState else { return }
+        let widths = CBv2CopiedWide.widths.sorted()
+        let ok =
+            (try? withError { error -> Bool in
+                for (index, rows) in widths.enumerated() {
+                    let seed = UInt64(0x4D57_4600 + index * 2)
+                    let hidden =
+                        (MLXRandom.normal([1, rows, hiddenWidth], key: MLXRandom.key(seed)) * 0.5)
+                        .asType(dtype)
+                    let tokens = MLXArray((0 ..< rows).map { Int32(1_000 + $0) })
+                        .reshaped([1, rows])
+                    let (mixed, residual) = mtp.forwardMixedAndResidual(
+                        hidden: hidden, nextTokenIds: tokens,
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches),
+                        selectOutputRow: MLXArray([Int32(rows - 1)]))
+                    try error.check()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    eval([mixed, residual] + state.caches.flatMap { $0.innerState() })
+                    try error.check()
+                }
+                return true
+            }) ?? false
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-mtp-wide-warm] load-time wide fold rows \(widths): "
+                    + "\(ok ? "warmed" : "failed (kernels build at first use)"), "
+                    + "\(String(format: "%.0f", ms)) ms\n").utf8))
     }
 
     public func prefoldVerifyWindow(
@@ -4393,6 +4480,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             state.copyWindowsHeld = max(0, state.copyWindowsHeld - 1)
             state.copyWindowsBroken += 1
             if state.copySpansBroken == 1 {
+                if state.postBreakWideBurst > 0, Self.wideRearmSecondPartial {
+                    state.postBreakBurstsCompleted += 1
+                }
                 state.firstSpanBursts = state.postBreakBurstsCompleted
             }
             state.copySpansBroken += 1

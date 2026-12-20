@@ -242,7 +242,11 @@ enum Qwen4ExpFirstUse {
                     { out.append(y) }
                 }
             }
-            for bits in [4, 8] {
+            // 6 bits as well: a copied window's round runs MLX's eight-vector
+            // product at 6 bits (`affine_qmv_wide ... b_6_nv_8`), which no
+            // narrow round and no other load-time check builds; the first
+            // such round of a process built it inside the round (53 ms).
+            for bits in [4, 6, 8] {
                 let w = MLXArray.zeros([512, k * bits / 32], dtype: .uint32)
                 let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
                 let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)

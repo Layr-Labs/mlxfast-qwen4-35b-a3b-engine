@@ -983,7 +983,7 @@ extension Qwen4ExpPairExperts {
             let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
         let f: [MLXArray]
-        if let gf = Qwen4ExpWideGroupFront.served(rows: rows) {
+        if let gf = Qwen4ExpWideGroupFront.served(rows: 32) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
             let routed = banks.routed.gateUp
@@ -1011,8 +1011,11 @@ extension Qwen4ExpPairExperts {
             tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         tailInputs += [f[4], f[1]]
-        let out = Qwen4ExpWideGroupTail.served(rows: rows)
-            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs) }.map { [$0] } ?? sel.tail(tailInputs)
+        let out = (rows == 32 ? Qwen4ExpWideGroupTail.served(rows: 32) : nil)
+            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs) }.map { [$0] }
+            ?? Qwen4ExpWideGroupTail.servedSliced(rows: rows)
+            .flatMap { Qwen4ExpWideGroupTail.runSliced($0, tailInputs, rows: rows) }.map { [$0] }
+            ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
         return [out[0].reshaped(1, rows, 2048)]
     }
@@ -1028,11 +1031,20 @@ extension Qwen4ExpPairExperts {
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(rows) unavail"); continue }
-            Qwen4ExpWideGroupTail.prepare(
-                model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
+            if rows == 32 {
+                Qwen4ExpWideGroupTail.prepare(
+                    model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
+            } else {
+                Qwen4ExpWideGroupTail.prepareSliced(
+                    model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail)
+            }
             wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
-            if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
+            if !ok, rows > 32, Qwen4ExpWideGroupTail.dropSliced(rows: rows) {
+                for l in model.layers { l.wideExperts.reset() }
+                ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+            }
+            if !ok, rows == 32, Qwen4ExpWideGroupTail.drop(rows: rows) {
                 for l in model.layers { l.wideExperts.reset() }
                 ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             }
