@@ -1051,6 +1051,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// Lockstep gate (`pairArmStreak`): confirmed full-depth long-copy
         /// rounds in a row, and paired next windows this request discarded.
         var fullCopyStreak = 0
+        /// Finalized rounds that were not full-depth long copies (widths over 32 need none).
+        var nonCopyRounds = 0
         var pairMisses = 0
         /// This request's full-depth long-copy windows that held, and those
         /// that broke (`pairPays`). `copyBreakCounted`: the newest finalized
@@ -1292,6 +1294,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundStepCopied = false
             copyPrefixMissCooldown = 0
             fullCopyStreak = 0
+            nonCopyRounds = 0
             pairMisses = 0
             copyWindowsHeld = 0
             copyWindowsBroken = 0
@@ -2570,7 +2573,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// after one broken copy span, re-admit 32-row copied verification once
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
-    /// separated by `wideRearmReprobeWindows` narrow windows. Proposals/width
+    /// separated by `wideRearmReprobeWindows` narrow windows
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
+    /// wide round per burst). Proposals/width
     /// only; target verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM"]?
@@ -2596,7 +2601,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 1 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
         return value
     }()
     static let wideRearmReprobeWindows: Int = {
@@ -2631,15 +2636,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// The seam rule for a 32-row round whose drafts start `ahead` source
     /// tokens after the newest committed one. Reads only.
     private static func wideSeamAdmits(
-        state: RequestState, copy: Qwen4ExpMTPContextCopy, ahead: Int = 0
+        state: RequestState, copy: Qwen4ExpMTPContextCopy, ahead: Int = 0,
+        width: Int = CBv2CopiedWide.maximumWidth
     ) -> Bool {
-        guard wideSeam, state.copySpansBroken == 0, ahead >= 0 else { return false }
-        let drafts = CBv2CopiedWide.maximumWidth - 1
+        guard wideSeam, state.copySpansBroken == 0, ahead >= 0,
+            CBv2CopiedWide.widths.contains(width)
+        else { return false }
+        let drafts = width - 1
         let entering = state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0
+        // Every held window was a full copied round of some ladder width.
+        let n = state.copyWindowsHeld
+        let extra = state.copiedTokensHeld - 31 * n
+        // A request opens at the narrowest wide width; wider rounds need a held one first.
         guard
             entering
-                || (state.copyWindowsHeld > 0
-                    && state.copiedTokensHeld == drafts * state.copyWindowsHeld)
+                ? width == (CBv2CopiedWide.widths.last ?? width)
+                : (n > 0 && extra >= 0 && extra % 32 == 0 && extra <= 64 * n)
         else { return false }
         let depth = ahead + (entering ? max(drafts, wideSeamReach) : drafts)
         return copy.seamSource(depth: depth, margin: wideSeamMargin) != nil
@@ -2648,7 +2660,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static func wideWidthPays(
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
-        guard width == 32, let state = state as? RequestState else { return false }
+        guard let state = state as? RequestState else { return false }
+        if width == 32 { return state.wideCopyReady(ahead: 2 * projectedPairs) }
+        // Wider rounds (`CBv2CopiedWide.widths`) only inside one unbroken copy
+        // span: a break wastes the whole window. Proposals/width only.
+        guard width > 32, CBv2CopiedWide.widths.contains(width),
+            state.copySpansBroken == 0, state.copyWindowsBroken == 0, state.nonCopyRounds == 0
+        else { return false }
         return state.wideCopyReady(ahead: 2 * projectedPairs)
     }
 
@@ -2685,8 +2703,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copyPrefixMissCooldown == 0, state.pairPays()
         else { return nil }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
-        guard width == CBv2CopiedWide.maximumWidth, Self.wideSeamAdmits(state: state, copy: copy)
-        else { return nil }
+        guard Self.wideSeamAdmits(state: state, copy: copy, width: width) else { return nil }
         return true
     }
 
@@ -3843,6 +3860,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             && state.singleRequestCopyDepth == state.roundDraftSteps
             && committedDraftCount == state.roundDraftSteps
         state.fullCopyStreak = fullLongCopy ? state.fullCopyStreak + 1 : 0
+        if !fullLongCopy { state.nonCopyRounds += 1 }
         state.copyBreakCounted = false
         if fullLongCopy {
             state.copyWindowsHeld += 1
@@ -4452,8 +4470,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         }
         // The seam rule: this round's drafts, the next carry and its drafts.
         let seamOpens =
-            width == CBv2CopiedWide.maximumWidth && depth == width - 1
-            && Self.wideSeamAdmits(state: state, copy: copy, ahead: width)
+            CBv2CopiedWide.widths.contains(width) && CBv2CopiedWide.widths.contains(depth + 1)
+            && Self.wideSeamAdmits(state: state, copy: copy, ahead: depth + 1, width: width)
         let opens =
             (Self.wideWidthPays(state: state, width: width) || seamOpens)
             && state.copyPrefixMissCooldown == 0 && state.pairPays()

@@ -31,17 +31,19 @@ enum Qwen4ExpWideWindow {
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
     /// Paired byte unpack candidates (4 and 8 outputs). `DARKBLOOM_QWEN4_WIDE_Q8_PAIR`:
-    /// unset races them; `force` takes them after the bit checks; `0` keeps the stock choice.
+    /// unset races them; `force` takes them after the bit checks; `4` races the 4-output form only;
+    /// `0` keeps the stock choice.
     static let wideQ8PairMode: String = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_PAIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+        return r == "force" ? "force" : (r == "4" ? "4" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race"))
     }()
 
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var multiTokenShapes = Set<[Int]>()
     nonisolated(unsafe) private static var racedOK = Set<Int>()
     nonisolated(unsafe) private static var wideQ8Sets = [Int: MLXFast.MLXFastKernel.Launch]()
+    nonisolated(unsafe) private static var wideQ8Sums = [Int: (prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)]()
     nonisolated(unsafe) private static var loggedWidths = Set<Int>()
     static let multiTokenCandidates = [[2048, 8192]]
     static let logServed = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"] == "1"
@@ -133,10 +135,10 @@ for(uint k=0u;k<uint(K);k+=256u){
   }
  }
 }
-_Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t)_Pragma("clang loop unroll(full)") for(int r=0;r<4;++r){
- float val=simd_sum(acc[t][r]);if(lane==0u)y[size_t(t0+uint(t))*uint(N)+r0+uint(r)]=T(val);
-}
-""", header: "", ensureRowContiguous: true)
+float flat[16];_Pragma("clang loop unroll(full)") for(int i=0;i<16;++i)flat[i]=acc[i>>2][i&3];
+float val=qwen4_lane_sum<16>(flat,lane);
+if(lane<16u)y[size_t(t0+(lane>>2))*uint(N)+r0+(lane&3u)]=T(val);
+""", header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
 
     // Same per-output FP32 graph as `qwen4_wide_q8`: 0x64006400u paired half4 byte unpack,
     // WQ8LaneHalve<8/16/32> closing butterfly (4-5 shuffles vs 80-160), optional st+=2048
@@ -288,14 +290,31 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
         let w = x.dim(1)
-        guard plain, w == 32, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
-            let fn = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) else { return nil }
-        let out = fn([x, q.weight, q.scales, qb])
-        return out.count == 1 ? out[0] : nil
+        guard plain, w >= 32, w % 32 == 0, x.dtype == .bfloat16, let (q, qb, k, n) = asQ8(linear),
+            let fn = stateLock.withLock({ wideQ8Sets[q8Key(32, k, n)] }) else { return nil }
+        let ls = stateLock.withLock({ wideQ8Sums[q8Key(32, k, n)] })
+        // The checked 32-row launch (lane-sum form when it serves) on each 32-row slice.
+        func run32(_ xs: MLXArray) -> MLXArray? {
+            if let ls {
+                let sums = ls.prepass([xs])
+                guard sums.count == 1 else { return nil }
+                let out = ls.main([xs, q.weight, q.scales, qb, sums[0]])
+                return out.count == 1 ? out[0] : nil
+            }
+            let out = fn([xs, q.weight, q.scales, qb])
+            return out.count == 1 ? out[0] : nil
+        }
+        if w > 32 {
+            let parts = stride(from: 0, to: w, by: 32).compactMap { s -> MLXArray? in
+                run32(contiguous(x[0..., s ..< (s + 32), 0...]))
+            }
+            return parts.count == w / 32 ? concatenated(parts, axis: 1) : nil
+        }
+        return run32(x)
     }
 
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
-        stateLock.withLock { wideQ8Sets.removeAll() }
+        stateLock.withLock { wideQ8Sets.removeAll(); wideQ8Sums.removeAll() }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -321,10 +340,11 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             }
         }
         var kept = [Int: MLXFast.MLXFastKernel.Launch]()
+        var keptSums = [Int: (prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)]()
         for (shape, all) in byShape.sorted(by: { ($0.key[1], $0.key[0]) > ($1.key[1], $1.key[0]) }) {
             let (k, n) = (shape[0], shape[1])
             let banks = all.count > 24 ? (0 ..< 24).map { all[$0 * (all.count - 1) / 23] } : all
-            for w in CBv2CopiedWide.widths {
+            for w in CBv2CopiedWide.widths where w == 32 {
                 let fn = wideQ8Kernel.prepare(template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
                     grid: (32, 8 * (n / 4), 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
                 var ok = true
@@ -360,15 +380,65 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
                 if wideQ8PairMode != "off", ok {
                     switch pairCandidates(w: w, k: k, n: n, all: all, banks: banks, stock: fn, base: base) {
                     case .kernel(let pick): kept[q8Key(w, k, n)] = pick
+                    case .sums(let pick, let prepass, let main):
+                        kept[q8Key(w, k, n)] = pick; keptSums[q8Key(w, k, n)] = (prepass, main)
                     case .chunks: kept[q8Key(w, k, n)] = nil
                     }
                 }
             }
         }
-        stateLock.withLock { wideQ8Sets = kept }
+        stateLock.withLock { wideQ8Sets = kept; wideQ8Sums = keptSums }
     }
 
-    private enum PairPick { case chunks, kernel(MLXFast.MLXFastKernel.Launch) }
+    private enum PairPick {
+        case chunks, kernel(MLXFast.MLXFastKernel.Launch)
+        case sums(MLXFast.MLXFastKernel.Launch, prepass: MLXFast.MLXFastKernel.Launch, main: MLXFast.MLXFastKernel.Launch)
+    }
+    /// `DARKBLOOM_QWEN4_WIDE_Q8_LANE_SUMS`: unset = check and race; `force` = check only; `0` = off.
+    static let wideQ8SumsMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_LANE_SUMS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return r == "force" ? "force" : (["0", "off", "false", "no"].contains(r ?? "") ? "off" : "race")
+    }()
+    // Per token and 8-column chunk: the same eight sequential FP32 adds the Q8 kernels do in their k loop.
+    private static let wideQ8SumsPrepass = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_lane_sums", inputNames: ["x"], outputNames: ["sums"],
+        source: """
+uint c=thread_position_in_grid.x,t=thread_position_in_grid.y;
+uint4 pk=*(const device uint4*)(x+size_t(t)*uint(K)+c*8u);
+vec<T,4> u=as_type<vec<T,4>>(pk.xy),v=as_type<vec<T,4>>(pk.zw);float s=0.0f;
+for(int j=0;j<4;++j)s+=float(u[j]);for(int j=0;j<4;++j)s+=float(v[j]);
+sums[size_t(t)*(uint(K)/8u)+c]=s;
+""", header: "", ensureRowContiguous: true)
+    // `qwen4_wide_q8_pair` (four outputs) reading the prepass sums instead of adding them again.
+    private static let wideQ8PairSumsKernel = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_pair_ls", inputNames: ["x", "w", "scales", "biases", "sums"], outputNames: ["y"],
+        source: """
+static_assert(W==32&&K%256==0&&N%4==0&&alignof(packed_uint2)==4,"s");
+constexpr int TPG=W/8;
+uint r0=threadgroup_position_in_grid.y*4u,t0=simdgroup_index_in_threadgroup*uint(TPG),lane=thread_index_in_simdgroup,WS=uint(K)/4u,GS=uint(K)/64u;
+float acc[TPG][4]={};
+#pragma clang loop unroll(disable)
+for(uint k=0u;k<uint(K);k+=256u){
+ uint col=k+lane*8u,grp=col>>6,wi=col>>2;vec<T,4> u[TPG],v[TPG];float sm[TPG];
+ _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
+  uint4 pk=*(const device uint4*)(x+size_t(t0+uint(t))*uint(K)+col);
+  u[t]=as_type<vec<T,4>>(pk.xy);v[t]=as_type<vec<T,4>>(pk.zw);sm[t]=sums[size_t(t0+uint(t))*(uint(K)/8u)+(col>>3)];
+ }
+ _Pragma("clang loop unroll(full)") for(int r=0;r<4;++r){
+  uint rr=r0+uint(r),gg=rr*GS+grp;uint2 pw=uint2(*(const device packed_uint2*)(w+rr*WS+wi));
+  half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024);
+  half4 lo=half4(ev.x,od.x,ev.y,od.y),hi=half4(ev.z,od.z,ev.w,od.w);float sc=float(scales[gg]),bi=float(biases[gg]);
+  _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
+   float q=0.0f;for(int j=0;j<4;++j)q+=float(u[t][j])*float(lo[j]);for(int j=0;j<4;++j)q+=float(v[t][j])*float(hi[j]);
+   acc[t][r]+=sc*q+sm[t]*bi;
+  }
+ }
+}
+float flat[16];_Pragma("clang loop unroll(full)") for(int i=0;i<16;++i)flat[i]=acc[i>>2][i&3];
+float val=qwen4_lane_sum<16>(flat,lane);
+if(lane<16u)y[size_t(t0+(lane>>2))*uint(N)+r0+(lane&3u)]=T(val);
+""", header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
     private struct PairFault: Error {}
 
     /// Bit-checks the paired-unpack kernels against stock on every bank of the shape,
@@ -436,7 +506,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             specs.append(("pair4_h1", 4, 4, 1, 1))
             specs.append(("pair4_t2_h1", 4, 2, 1, 1))
         }
-        if n >= 2048 && n % 8 == 0 {
+        if n >= 2048 && n % 8 == 0 && wideQ8PairMode != "4" {
             specs.append(("pair8_h0", 8, 4, 0, 0))
             if k % 2048 == 0 {
                 specs.append(("pair8_h1", 8, 4, 1, 0))
@@ -462,7 +532,6 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
             }) ?? false
             if same { cands.append((sp.name, f)) } else { say("\(sp.name) bits DIFFER or failed -> off") }
         }
-        refs.removeAll()
         // Dependent chain over the real banks: each output feeds the next input.
         var chainBanks = banks
         while chainBanks.count < 8 { chainBanks += banks }
@@ -501,8 +570,73 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
                 ratio, chosen ? "selected" : "kept"))
             if chosen { serve = f; serveName = name }
         }
+        // Lane sums: only where the four-output paired kernel serves (never the eight-output form),
+        // only for the K=2048 shapes with N >= 8192 (in_proj, q). Bits vs the reference, then a race
+        // against that kernel with the prepass inside the timed chain.
+        var sums: (prepass: Launch, main: Launch)? = nil
+        if wideQ8SumsMode != "off", serveName.hasPrefix("pair"), k == 2048, n >= 8192 {
+            let pre = wideQ8SumsPrepass.prepare(
+                template: [("T", DType.bfloat16), ("K", k)], grid: (k / 8, w, 1), threadGroup: (64, 1, 1),
+                outputShapes: [[w, k / 8]], outputDTypes: [.float32])
+            let main = wideQ8PairSumsKernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", k), ("N", n)],
+                grid: (32, 8 * (n / 4), 1), threadGroup: (32, 8, 1), outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
+            func run(_ a: [MLXArray]) throws -> MLXArray {
+                let s = try one(pre, [a[0]])
+                let r = main(a + [s])
+                guard r.count == 1 else { throw PairFault() }
+                return r[0]
+            }
+            let same = (try? withError { fault -> Bool in
+                for (i, c) in cases.enumerated() {
+                    let eq = arrayEqual(try run(args(c)).view(dtype: .uint16), refs[i].view(dtype: .uint16))
+                    try checkedEval(eq); try fault.check()
+                    if !eq.item(Bool.self) { return false }
+                }
+                return true
+            }) ?? false
+            if !same { say("lane sums bits DIFFER or failed -> pair4") } else if wideQ8SumsMode == "force" {
+                say("lane sums bits=\(cases.count)/\(cases.count) same, forced -> selected"); sums = (pre, main)
+            } else {
+                // Served regime: wide rounds evaluate under the default commit limits, so both arms do too.
+                // Each sample: an untimed warm chain, then a >= 24-launch chain built first and evaluated
+                // in one call (its command buffers commit back to back); only that evaluation is timed.
+                var longBanks = chainBanks
+                while longBanks.count < 24 { longBanks += chainBanks }
+                func timed(_ step: (MLXArray, (QuantizedLinear, MLXArray)) throws -> MLXArray, _ fault: ErrorBox) throws -> Double {
+                    var warm = x0
+                    for b in chainBanks { warm = bridge(try one(serve, [warm, b.0.weight, b.0.scales, b.1])) }
+                    try checkedEval(warm)
+                    var x = x0
+                    for b in longBanks { x = bridge(try step(x, b)) }
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    try checkedEval(x); try fault.check()
+                    return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                }
+                let plain: (MLXArray, (QuantizedLinear, MLXArray)) throws -> MLXArray = { x, b in try one(serve, [x, b.0.weight, b.0.scales, b.1]) }
+                let withSums: (MLXArray, (QuantizedLinear, MLXArray)) throws -> MLXArray = { x, b in try run([x, b.0.weight, b.0.scales, b.1]) }
+                let ratio = try? withError { fault -> Double in
+                    _ = try timed(withSums, fault); _ = try timed(plain, fault)
+                    var rs = [Double]()
+                    for trial in 0 ..< 16 {
+                        let lsFirst = trial % 2 == 1
+                        let a = try timed(lsFirst ? withSums : plain, fault), b = try timed(lsFirst ? plain : withSums, fault)
+                        rs.append(lsFirst ? a / max(b, 1) : b / max(a, 1))
+                    }
+                    return rs.sorted()[rs.count / 2]
+                }
+                if let ratio {
+                    let chosen = ratio < 0.98
+                    say(String(format: "lane sums bits=%d/%d same, chain ratio vs pair4 %.4f (default commits, %d-launch warm chains, 16 pairs) -> %@",
+                        cases.count, cases.count, ratio, longBanks.count, chosen ? "selected" : "kept"))
+                    if chosen { sums = (pre, main) }
+                } else { say("lane sums race failed -> pair4") }
+            }
+        }
+        refs.removeAll()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
-        say(String(format: "serves %@ (%d banks, load %.1f ms)", serveName, all.count, ms))
+        say(String(format: "serves %@%@ (%d banks, load %.1f ms)", serveName, sums == nil ? "" : "+sums", all.count, ms))
+        if let sums { return .sums(serve, prepass: sums.prepass, main: sums.main) }
         return .kernel(serve)
     }
 
@@ -638,7 +772,7 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
     }
 
     static func serves(width: Int, position: Int, tokenBudget: Int) -> Bool {
-        guard width == 32, CBv2CopiedWide.widths.contains(width), position >= 0,
+        guard CBv2CopiedWide.widths.contains(width), position >= 0,
             stateLock.withLock({ racedOK.contains(width) }),
             Qwen4ExpGDNDeferred.active(positions: width),
             Qwen4ExpPairExperts.wideIsServed(windows: width / 4),
@@ -649,16 +783,17 @@ wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_
     }
 
     static func width(of tokens: MLXArray) -> Int {
-        guard tokens.ndim == 2, tokens.dim(0) == 1, tokens.dim(1) == 32,
-            CBv2CopiedWide.widths.contains(32) else { return 0 }
-        if logServed && stateLock.withLock({ loggedWidths.insert(32).inserted }) {
-            FileHandle.standardError.write(Data("[qwen4-wide] served W=32\n".utf8))
+        guard tokens.ndim == 2, tokens.dim(0) == 1, CBv2CopiedWide.widths.contains(tokens.dim(1))
+        else { return 0 }
+        let w = tokens.dim(1)
+        if logServed && stateLock.withLock({ loggedWidths.insert(w).inserted }) {
+            FileHandle.standardError.write(Data("[qwen4-wide] served W=\(w)\n".utf8))
         }
-        return 32
+        return w
     }
 
     static func experts(_ layer: Qwen4ExpDecoderLayer, _ x: MLXArray) -> MLXArray? {
-        guard rows == 32, x.shape == [1, rows, 2048] else { return nil }
+        guard rows >= 32, CBv2CopiedWide.widths.contains(rows), x.shape == [1, rows, 2048] else { return nil }
         return layer.wideExperts.run(layer.mlp, contiguous(x))?.first
     }
 }

@@ -3997,6 +3997,99 @@ for (int h = 0; h < W / 4; ++h) {
 }
 """
     }
+    // Wide projection with no threadgroup memory: each SIMD group owns whole (token, row) outputs and
+    // finishes them with one shared butterfly. The same products, sums, order and roundings as above.
+    // `DARKBLOOM_QWEN4_HC_ZERO_TGP`: `0` off, `race` (default) checked and raced at load, `force`
+    // takes the first exact one.
+    private static let zeroTGPMode: String = {
+        let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_ZERO_TGP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "no", "off"].contains(r) { return "off" }
+        return r == "force" ? "force" : "race"
+    }()
+
+    private static let zeroTGPHeader = qwen4HCActHeader + Qwen4ExpLaneSums.header + """
+        inline void hc_q8_pair(const uint2 pw, thread half4& lo, thread half4& hi) {
+          const half4 ev = as_type<half4>((pw & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+          const half4 od = as_type<half4>(((pw >> 8u) & 0x00FF00FFu) | 0x64006400u) - half4(1024.0h);
+          lo = half4(ev.x, od.x, ev.y, od.y);
+          hi = half4(ev.z, od.z, ev.w, od.w);
+        }
+        inline void hc_q8_one(const uint pw, thread half4& lo) {
+          const half2 ev = as_type<half2>((pw & 0x00FF00FFu) | 0x64006400u) - half2(1024.0h);
+          const half2 od = as_type<half2>(((pw >> 8u) & 0x00FF00FFu) | 0x64006400u) - half2(1024.0h);
+          lo = half4(ev.x, od.x, ev.y, od.y);
+        }
+        template <typename T, int N, int R, int TPG>
+        inline void hc_project_0tgp_wide(
+            const device T* x, const device uint* w,
+            const device T* scales, const device T* biases,
+            device T* combined, device T* act,
+            uint row0, uint tok0, uint lane) {
+          constexpr int BLOCKS = 8192 / (32 * N);
+          static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2, "align");
+          float acc[TPG][R];
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TPG; ++t) _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) acc[t][r] = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (uint b = 0; b < uint(BLOCKS); ++b) {
+            const uint col = (b * 32u + lane) * uint(N);
+            half4 lo[R], hi[R];
+            float sc[R], bi[R];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < R; ++r) {
+              const uint pos = (row0 + uint(r)) * 8192u + col;
+              if constexpr (N == 8) hc_q8_pair(uint2(*(const device packed_uint2*)(w + (pos >> 2u))), lo[r], hi[r]);
+              else hc_q8_one(w[pos >> 2u], lo[r]);
+              sc[r] = float(scales[pos >> 6u]);
+              bi[r] = float(biases[pos >> 6u]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < TPG; ++t) {
+              const uint tok = tok0 + uint(t);
+              const device packed_ushort4* a = (const device packed_ushort4*)(x + tok * 8192u + col);
+              const float4 x0 = float4(as_type<vec<T, 4>>(ushort4(a[0])));
+              float sum = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) sum += x0[k];
+              float4 x1 = float4(0.0f);
+              if constexpr (N == 8) {
+                x1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+                _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) sum += x1[k];
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < R; ++r) {
+                float dot = 0.0f;
+                _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) dot += x0[k] * float(lo[r][k]);
+                if constexpr (N == 8) {
+                  _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) dot += x1[k] * float(hi[r][k]);
+                }
+                acc[t][r] += sc[r] * dot + sum * bi[r];
+              }
+            }
+          }
+          constexpr int NV = TPG * R;
+          float flat[NV];
+          _Pragma("clang loop unroll(full)")
+          for (int i = 0; i < NV; ++i) flat[i] = acc[i / R][i % R];
+          const float red = qwen4_lane_sum<NV>(flat, lane);
+          if (lane < uint(NV)) {
+            const uint tok = tok0 + lane / uint(R);
+            const uint row = row0 + lane % uint(R);
+            const T value = T(red);
+            combined[tok * 260u + (N == 8 ? 0u : 256u) + row] = value;
+            if constexpr (N == 8) act[tok * 256u + row] = hca_activate(value);
+          }
+        }
+        """
+    private static func wideProjZeroTGPSource(tokens tpg: Int) -> String {
+        """
+const uint ch = threadgroup_position_in_grid.y / 132u, tg = threadgroup_position_in_grid.y % 132u;
+const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint tok0 = (ch * 8u + sg) * \(tpg)u;
+if (tg < 4u) hc_project_0tgp_wide<T, 4, 1, \(tpg)>(x, inject_w, inject_s, inject_b, combined, act, tg, tok0, lane);
+else hc_project_0tgp_wide<T, 8, 2, \(tpg)>(x, down_w, down_s, down_b, combined, act, 2u * (tg - 4u), tok0, lane);
+"""
+    }
     // Same per-output statements with the serial token loops spread over threadgroups: the projection
     // runs one 8-token chunk per threadgroup (W/8 times the threadgroups) and the up mix runs W/16 of
     // the W/4 four-token groups per grid z slice (4 slices). Each output value's arithmetic and order
@@ -4024,6 +4117,22 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
+        // Wider windows: the checked 32-row set on each 32-row slice (rows are independent).
+        if w > 32, w % 32 == 0, override == nil, hyper.dim(0) == 1,
+            launchCacheLock.withLock({ wideHCSets[32] }) != nil
+        {
+            var parts = [(MLXArray, MLXArray, MLXArray)]()
+            for s in stride(from: 0, to: w, by: 32) {
+                let r = s ..< (s + 32)
+                guard let p = applyWide(
+                    mixer, hyper: hyper[0..., r, 0...],
+                    pending: pending.map { (branch: $0.branch[0..., r, 0...], inject: $0.inject[0..., r, 0...]) })
+                else { return nil }
+                parts.append(p)
+            }
+            return (concatenated(parts.map(\.0), axis: 1), concatenated(parts.map(\.1), axis: 1),
+                    concatenated(parts.map(\.2), axis: 1))
+        }
         guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
@@ -4074,7 +4183,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
             }
         }
         typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
-        for w in CBv2CopiedWide.widths.sorted() {
+        for w in CBv2CopiedWide.widths.sorted() where w == 32 {
             let pK = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 outputNames: ["combined", "act"], source: wideProjSource(width: w), header: wideProjHeader, ensureRowContiguous: true)
             let uK = MLXFast.metalKernel(name: "qwen4_hc_wide_up_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
@@ -4089,11 +4198,23 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
+                let splitUp = uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
                 cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                    up: uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 4), threadGroup: (32, 4, 1),
-                        outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]))))
+                    up: splitUp)))
+                if zeroTGPMode != "off" {
+                    // (name, tokens per SIMD group, threadgroups per output row)
+                    for (name, tpg, chunks) in [("0tgp-r2-ch1", w / 8, 1), ("0tgp-r2-ch2", w / 16, 2)] {
+                        let p0 = MLXFast.metalKernel(name: "qwen4_hc_wide_0tgp_\(w)_\(tpg)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+                            outputNames: ["combined", "act"], source: wideProjZeroTGPSource(tokens: tpg), header: zeroTGPHeader, ensureRowContiguous: true)
+                        cands.append((name: name, set: (
+                            proj: p0.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * chunks, 1), threadGroup: (32, 8, 1),
+                                outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
+                            up: splitUp)))
+                    }
+                }
             }
             cands.append((name: "fused", set: (
                 proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
@@ -4125,7 +4246,9 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
                 return n != nil
             }
             var chosen: (name: String, set: WideSet)? = nil
-            if wideHCMode == "force" {
+            if zeroTGPMode == "force", let forced = passed.first(where: { $0.name.hasPrefix("0tgp") }) {
+                chosen = forced
+            } else if wideHCMode == "force" {
                 chosen = passed.first
             } else if !passed.isEmpty {
                 let xs = mk(w, 2, 0x5748_5000)
