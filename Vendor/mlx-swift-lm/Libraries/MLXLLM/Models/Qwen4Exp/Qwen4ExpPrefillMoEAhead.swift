@@ -1438,7 +1438,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                 }
                                 return true
                             }
-                            for gx in [1, 2, 4, 8, 16] where gx != winner.gx {
+                            for gx in [1, 2, 4, 8, 16, 32] where gx != winner.gx {
                                 let alt = Panel(
                                     bank: bank, data: data, meta: meta, gateUp: gateUp,
                                     ahead: winner.ahead, bytePairs: bytePairs, bn256: false, gx: gx)

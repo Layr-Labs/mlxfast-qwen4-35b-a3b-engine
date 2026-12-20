@@ -1422,6 +1422,17 @@ enum PagedDirectVectorSDPA {
             let name = form == 1 ? "f32" : "bf"
             made[form] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
         }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            // The ordinary pair8 check compares every output, both offsets
+            // and the entire updated cache before the launch is timed.
+            for mode in 1 ... 2 {
+                let name = "bf_fold\(mode)"
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+            }
+        }
         return made
     }()
 
@@ -3156,9 +3167,9 @@ enum PagedDirectVectorSDPA {
                 // Up to 16 KiB of scratch for the lane transpose. Four
                 // components per step halve the number of barrier pairs.
                 let regSpecs: [(name: String, hpt: Int, qMode: Int, block: Int)] = [
-                    ("h4_bf", 4, 2, 2), ("h2_f32", 2, 1, 2),
+                    ("h4_bf", 4, 2, 2), ("h2_f32", 2, 1, 2), ("h4_f32", 4, 1, 2),
                     ("h2_bf", 2, 2, 2), ("h1_f32", 1, 1, 2),
-                    ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4),
+                    ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4), ("h4_f32_r4", 4, 1, 4),
                     ("h1_f32_r4", 1, 1, 4),
                 ]
                 var verified = [(name: String, launch: MLXFast.MLXFastKernel.Launch)]()

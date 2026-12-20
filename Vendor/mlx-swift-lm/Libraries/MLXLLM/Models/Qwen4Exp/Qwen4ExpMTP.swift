@@ -2678,11 +2678,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH` (default 64) more tokens, and
     /// `DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN` (default 4) beyond them, before
     /// it reaches the start of the copy itself
-    /// (`Qwen4ExpMTPContextCopy.seamSource`); while every window it has held
-    /// was such a round and no copy span broke, the next one needs its own 31
-    /// drafts and the margin. Any other state: the eight-window rule.
+    /// (`Qwen4ExpMTPContextCopy.seamSource`). Two opening windows may merge
+    /// when the source cannot cover a third. While all held windows were full
+    /// wide rounds and no copy span broke, the next needs its drafts and the margin.
     /// Proposals/width only; the target verifies every committed token.
     static let wideSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_SEAM")
+    static let wideSeamContinueLadder = enabledUnlessOff(
+        "DARKBLOOM_QWEN4_MTP_WIDE_SEAM_CONTINUE_LADDER")
     static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 4)
     static let wideSeamReach: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 64)
     private static func wideSeamCount(_ key: String, _ fallback: Int) -> Int {
@@ -2706,12 +2708,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return left >= 0 && 4 * left < 3 * width
     }
 
-    /// After a post-break burst that held, the next 32-row round needs no
+    /// After a post-break burst that held, the next copied round needs no
     /// narrow windows while the seam is known to lie beyond it.
     private static func seamContinues(
         _ state: RequestState, _ copy: Qwen4ExpMTPContextCopy, ahead: Int = 0, width: Int
     ) -> Bool {
-        wideSeam && wideSeamVeto && width == 32 && state.copySpansBroken == 1
+        let limit = wideSeamContinueLadder ? postBreakMaximumWidth : 32
+        return wideSeam && wideSeamVeto && width <= limit && state.copySpansBroken == 1
             && state.postBreakBurstsCompleted > 0 && state.fullCopyStreak > 0
             && copy.seamSource(depth: ahead + width - 1, margin: wideSeamMargin) != nil
     }
