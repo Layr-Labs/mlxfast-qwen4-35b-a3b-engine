@@ -486,7 +486,8 @@ extension Qwen4ExpExpertFront {
     }
 
     static func wideWindowsLaunch(
-        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false
+        rows: Int, routeFirst: Bool = false, precomputedSums: Bool = false,
+        routedOnly: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         let baseSrc = oneGroupKernelSpec.source
         let routeSource = routeFirst
@@ -496,7 +497,15 @@ extension Qwen4ExpExpertFront {
         guard lanesEnabled, bandFolded, oneGroup, rows % 4 == 0, (16 ... 128).contains(rows),
             baseSrc.components(separatedBy: "/*EXPERT*/").count == 2
         else { return nil }
+        // Routed tiles only; the shared expert has its own launch.
+        let position = "const uint n_tile = threadgroup_position_in_grid.z;"
+        guard !routedOnly || (routeFirst && baseSrc.components(separatedBy: position).count == 2)
+        else { return nil }
         let text = baseSrc
+            .replacingOccurrences(
+                of: position,
+                with: routedOnly
+                    ? "const uint n_tile = threadgroup_position_in_grid.z + uint(N_TILES) + 1u;" : position)
             .replacingOccurrences(of: "/*EXPERT*/", with: routeSource)
             .replacingOccurrences(of: "/*ROUTED_PAIR*/", with: routedBody)
         guard !text.contains("/*") else { return nil }
@@ -511,6 +520,7 @@ extension Qwen4ExpExpertFront {
                 of: "simd_shuffle_down(s4, ushort(2))", with: "simd_shuffle_down(s4, ushort(4))")
         let tiles = tall ? 128 : 256
         let suffix = (routeFirst ? "_ids" : "") + (precomputedSums ? "_sums" : "")
+            + (routedOnly ? "_routed" : "")
         let inputNames = lanesInputs
             + [routeFirst ? "ids" : "logits"]
             + (precomputedSums ? ["sums"] : [])
@@ -525,9 +535,9 @@ extension Qwen4ExpExpertFront {
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("BAND", pairBand), ("PPT", packs), ("PPT2", logitPacks)],
-            grid: (32, rows, tiles + 1 + 8 * tiles), threadGroup: (32, 1, 1),
+            grid: (32, rows, (routedOnly ? 0 : tiles + 1) + 8 * tiles), threadGroup: (32, 1, 1),
             outputShapes: routeFirst
-                ? [[1, rows, 512], [1, rows, 1], [8 * rows, 512]]
+                ? [[1, routedOnly ? 1 : rows, 512], [1, routedOnly ? 1 : rows, 1], [8 * rows, 512]]
                 : [[1, rows, 512], [1, rows, 1], [8 * rows, 512], [rows, 8], [rows, 8]],
             outputDTypes: routeFirst
                 ? [.bfloat16, .bfloat16, .bfloat16]

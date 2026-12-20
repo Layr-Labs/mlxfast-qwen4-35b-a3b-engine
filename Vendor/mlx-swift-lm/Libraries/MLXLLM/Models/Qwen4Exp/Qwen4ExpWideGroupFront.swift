@@ -28,10 +28,16 @@ enum Qwen4ExpWideGroupFront {
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_FRONT")
 
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_FOUR=0`: the stock shared tiles, which read
+    /// the shared expert's weights once per token.
+    static let sharedFourEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_FOUR")
+
     struct Launches {
         let router: Launch
         let route: Launch
         let shared: Launch
+        /// `[y, yl]` with four tokens per weight read; nil: `shared`.
+        var sharedFour: Launch?
         let prep: Launch
         let proj: Launch
         let rows: Int
@@ -105,6 +111,7 @@ enum Qwen4ExpWideGroupFront {
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
             route: route,
             shared: shared,
+            sharedFour: sharedFourLaunch(rows: rows),
             prep: prepKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
@@ -135,8 +142,10 @@ enum Qwen4ExpWideGroupFront {
         let rs = l.router([logits])
         guard rs.count == 2 else { return nil }
         let ids = rs[0], scores = rs[1]
-        let shared = l.shared(a)
-        guard shared.count == 5 else { return nil }
+        let four = l.sharedFour
+        // Ahead of the packets: beside them it cost 12 ms per 96-row round.
+        let shared = four.map { $0(Array(a[0 ..< 10])) } ?? l.shared(a)
+        guard shared.count == (four == nil ? 5 : 2) else { return nil }
         let packets = l.route([ids])
         guard packets.count == 3 else { return nil }
         let scaled = l.prep([x])
@@ -164,8 +173,13 @@ enum Qwen4ExpWideGroupFront {
         guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
-        guard let l = launches(rows: rows, shared: shared) else {
+        guard var l = launches(rows: rows, shared: shared) else {
             report(rows, "off: launches unavailable"); return
+        }
+        if l.sharedFour != nil {
+            let same = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
+            report(rows, "shared expert, four tokens per read: \(same ? "bit-exact" : "MISMATCH, off")")
+            if !same { l.sharedFour = nil }
         }
         do {
             guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
@@ -291,6 +305,97 @@ enum Qwen4ExpWideGroupFront {
             }
         }
         return true
+    }
+
+    // MARK: - Shared expert, four tokens per weight read
+
+    // One SIMD group decodes four gate rows and four up rows once and applies
+    // them to four tokens. Its 32 sums end one per lane. Products, their order
+    // and the butterfly are the stock tile's. The last tile is the gate logit.
+    private static let sharedFourHeader = """
+
+        template <typename T>
+        __attribute__((always_inline)) inline void gf_shared_four(
+            const device T* x, const device uint* w_g, const device T* s_g, const device T* b_g,
+            const device uint* w_u, const device T* s_u, const device T* b_u,
+            device T* y, uint tile, uint t0, uint lane) {
+          const uint r0 = 4u * tile;
+          float acc[32] = {};
+          #pragma clang loop unroll(disable)
+          for (uint k = 0u; k < 2048u; k += 256u) {
+            const uint col = k + 8u * lane;
+            float4 u[4], v[4];
+            float sm[4];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 4; ++t) {
+              const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * 2048u + col);
+              u[t] = float4(as_type<vec<T, 4>>(pk.xy));
+              v[t] = float4(as_type<vec<T, 4>>(pk.zw));
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += u[t][j];
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += v[t][j];
+              sm[t] = s;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 8; ++r) {
+              const bool up = r >= 4;
+              const uint row = r0 + uint(r & 3), g = row * 16u + (col >> 7u);
+              const uint2 pw = uint2(*(const device packed_uint2*)(
+                  (up ? w_u : w_g) + row * 512u + (col >> 2u)));
+              const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+              const float sc = float((up ? s_u : s_g)[g]), bi = float((up ? b_u : b_g)[g]);
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < 4; ++t) {
+                float q = 0.0f;
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[t][j] * float(lo[j]);
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[t][j] * float(hi[j]);
+                acc[8 * t + r] += sc * q + sm[t] * bi;
+              }
+            }
+          }
+          const float own = Qwen4LaneHalve<32, 1>::run(acc, lane);
+          const float other = simd_shuffle_xor(own, ushort(4));
+          if ((lane & 4u) == 0u) {
+            const T g = T(own);
+            const T sv = Qwen4SharedSigmoid()(g);
+            const T gv = g * sv;
+            y[size_t(t0 + (lane >> 3u)) * 512u + r0 + (lane & 3u)] = gv * T(other);
+          }
+        }
+        """
+
+    static func sharedFourLaunch(rows: Int) -> Launch? {
+        guard sharedFourEnabled, rows % 4 == 0,
+            let base = Qwen4ExpExpertFront.wideGroupedHeader()
+        else { return nil }
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_wide_group_front_shared4",
+            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+            outputNames: ["y", "yl"],
+            source: """
+                const uint tile = threadgroup_position_in_grid.z;
+                const uint t0 = threadgroup_position_in_grid.y * 4u;
+                const uint lane = thread_index_in_simdgroup;
+                if (tile < 128u) {
+                  gf_shared_four<T>(x, w_g, s_g, b_g, w_u, s_u, b_u, y, tile, t0, lane);
+                } else {
+                  for (uint t = t0; t < t0 + 4u; ++t) {
+                    float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
+                        x + size_t(t) * 2048u, w_l, s_l, b_l, 0, lane, logit);
+                    const float r = simd_sum(logit[0]);
+                    if (lane == 0) { yl[t] = T(r); }
+                  }
+                }
+                """,
+            header: base + "\n" + Qwen4ExpLaneSums.header + sharedFourHeader, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT2", logitPacks)],
+            grid: (32, rows / 4, 129), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
     // MARK: - Kernel

@@ -2473,7 +2473,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
     ])
 
     private static func wideLaunches(_ pair8: Pair8, rows: Int, limit: Int) -> Wide? {
-        guard [32, 64, 96].contains(rows), let wideTermsSource else { return nil }
+        // 104 rows take 26 KiB of threadgroup memory in the scan; the limit is 32 KiB.
+        guard [32, 64, 96, 104].contains(rows), let wideTermsSource else { return nil }
         let pc = (limit + 63) / 64, limTiles = max(Self.tiles, pc * 16)
         let planes = rows / 8
         let seed = k2SeedWide ? seedV3WideSource : nil
@@ -2560,7 +2561,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let pc = (limit + 63) / 64
         let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
         var out: [Int: Wide] = [:]
-        for rows in [32, 64, 96] where CBv2CopiedWide.widths.contains(rows) {
+        for rows in [32, 64, 96, 104] where CBv2CopiedWide.widths.contains(rows) {
             let planes = rows / 8
             guard let wide = wideLaunches(pair8, rows: rows, limit: limit) else { continue }
             var groups = 0

@@ -949,6 +949,30 @@ extension Qwen4ExpPairExperts {
         live && wideLock.withLock { wideSelected[windows] != nil }
     }
 
+    /// Width: the stock wide front without its shared tiles, and the launch that
+    /// serves them four tokens per weight read (`sharedFourLaunch`).
+    nonisolated(unsafe) private static var wideSplitShared = [Int: (routed: Launch, shared: Launch)]()
+
+    private static func runWideSplitShared(
+        _ l: (routed: Launch, shared: Launch), route: Launch, sums: Launch?, banks: ExpertBanks,
+        x: MLXArray, logits: MLXArray
+    ) -> [MLXArray]? {
+        var inputs = [x]
+        for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
+        let r = route([logits])
+        let own = l.shared(inputs)
+        guard r.count == 2, own.count == 2 else { return nil }
+        let routed = banks.routed.gateUp
+        inputs += [routed.weight, routed.scales, routed.biases, r[0]]
+        if let sums {
+            guard let s = sums([x]).first else { return nil }
+            inputs.append(s)
+        }
+        let f = l.routed(inputs)
+        guard f.count == 3 else { return nil }
+        return [own[0], own[1], f[2], r[0], r[1]]
+    }
+
     private static func runWideFront(
         _ front: Launch, route: Launch?, sums: Launch?, banks: ExpertBanks, x: MLXArray, logits: MLXArray
     ) -> [MLXArray]? {
@@ -992,6 +1016,11 @@ extension Qwen4ExpPairExperts {
             guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs) else { return nil }
             f = grouped.outputs
             packets = grouped.packets
+        } else if let split = wideLock.withLock({ wideSplitShared[rows] }), let route = sel.route {
+            guard let sf = runWideSplitShared(
+                split, route: route, sums: sel.sums, banks: banks, x: x, logits: logits)
+            else { return nil }
+            f = sf
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1104,6 +1133,22 @@ extension Qwen4ExpPairExperts {
                         for l in model.layers { l.wideExperts.reset() }
                         wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
                     }
+                }
+                wideLock.withLock { wideSplitShared[rows] = nil }
+                if let sel = wideLock.withLock({ wideSelected[n] }), sel.route != nil,
+                    let own = Qwen4ExpWideGroupFront.sharedFourLaunch(rows: rows),
+                    let routed = Qwen4ExpExpertFront.wideWindowsLaunch(
+                        rows: rows, routeFirst: true, precomputedSums: sel.sums != nil, routedOnly: true)
+                {
+                    for l in model.layers { l.wideExperts.reset() }
+                    wideLock.withLock { wideSplitShared[rows] = (routed, own) }
+                    let same = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                    if !same {
+                        for l in model.layers { l.wideExperts.reset() }
+                        wideLock.withLock { wideSplitShared[rows] = nil }
+                    }
+                    FileHandle.standardError.write(Data(
+                        "[qwen4-wide-moe-opt] W=\(rows) shared expert apart: \(same ? "bit-exact" : "MISMATCH, off")\n".utf8))
                 }
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
                     let sf = sel.front, sr = sel.route, ss = sel.sums
