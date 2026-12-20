@@ -288,11 +288,20 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
     y[size_t(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
 }
 """
+    // Split the token dimension into adjacent groups, keeping every SIMD
+    // group's row, columns, K loop and lane order intact. Within a stripe
+    // the groups still read the same weight rows. Fewer simultaneous SIMD
+    // groups per threadgroup improves occupancy on long verification runs.
+    private static let stripedQ8 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_STRIPES")
     private static let wideQ8PairKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
 static_assert(W % 8 == 0 && W <= 128, "w");
-wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+static_assert(PARTS > 0 && W % (TPG * PARTS) == 0, "complete token stripes");
+constexpr uint perStripe = W / (TPG * PARTS);
+const uint group = threadgroup_position_in_grid.y;
+const uint tokenGroup = (group % PARTS) * perStripe + simdgroup_index_in_threadgroup;
+wq8_pair_run<T, K, N, R, TPG, HOIST, F32X>(x, w, scales, biases, y, group / PARTS, tokenGroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
     // Zero-spill single-read W=64/W=96 dense Q8 kernel supporting TPG=4 (FLAT=16/32)
@@ -526,14 +535,14 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         return true
                     }) ?? false
                 }
-                func makeWideQ8(_ w: Int, r: Int, f32x: Int) -> MLXFast.MLXFastKernel.Launch {
+                func makeWideQ8(_ w: Int, r: Int, f32x: Int, parts: Int = 1) -> MLXFast.MLXFastKernel.Launch {
                     let sg = w / 4
                     return wideQ8PairKernel.prepare(
                         template: [
                             ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
-                            ("R", r), ("TPG", 4), ("HOIST", 0), ("F32X", f32x),
+                            ("R", r), ("TPG", 4), ("HOIST", 0), ("F32X", f32x), ("PARTS", parts),
                         ],
-                        grid: (32, sg * (n / r), 1), threadGroup: (32, sg, 1),
+                        grid: (32, sg * (n / r), 1), threadGroup: (32, sg / parts, 1),
                         outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
                 }
                 if CBv2CopiedWide.widths.contains(64) {
@@ -543,6 +552,9 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                     if n >= 2048, n % 8 == 0 {
                         cands.append(("single8_f32x", makeWideQ8(64, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(64, r: 8, f32x: 0)))
+                        if stripedQ8 {
+                            cands.append(("stripe8", makeWideQ8(64, r: 8, f32x: 1, parts: 2)))
+                        }
                     }
                     let exact = cands.filter { identicalRows(64, $0.1) }
                     if !exact.isEmpty {
@@ -587,6 +599,9 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         if n >= 2048, n % 8 == 0 {
                             cands.append(("eight outputs", makeWideQ8(96, r: 8, f32x: 1)))
                             cands.append(("single8_bf16", makeWideQ8(96, r: 8, f32x: 0)))
+                            if stripedQ8 {
+                                cands.append(("stripe8", makeWideQ8(96, r: 8, f32x: 1, parts: 3)))
+                            }
                         }
                         let xs = (0 ..< 3).map { i in
                             (MLXRandom.normal([1, 96, k], key: MLXRandom.key(
@@ -617,6 +632,9 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                     if n >= 2048, n % 8 == 0 {
                         cands.append(("single8_f32x", makeWideQ8(104, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(104, r: 8, f32x: 0)))
+                        if stripedQ8 {
+                            cands.append(("stripe8", makeWideQ8(104, r: 8, f32x: 1, parts: 2)))
+                        }
                     }
                     let exact = cands.filter { identicalRows(104, $0.1) }
                     if var best = exact.first {
@@ -838,6 +856,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         }
         if n >= 2048 && n % 8 == 0 {
             specs.append(("pair8_h0", 8, 4, 0, 0))
+            if stripedQ8 && w == 32 { specs.append(("pair8_stripe", 8, 4, 0, 1)) }
             if k % 2048 == 0 {
                 specs.append(("pair8_h1", 8, 4, 1, 0))
                 specs.append(("pair8_t2_h1", 8, 2, 1, 1))
@@ -845,12 +864,13 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         }
         for sp in specs {
             let sgs = w / sp.tpg
+            let parts = sp.name == "pair8_stripe" ? 4 : 1
             let f = wideQ8PairKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
-                    ("R", sp.r), ("TPG", sp.tpg), ("HOIST", sp.hoist), ("F32X", sp.f32x),
+                    ("R", sp.r), ("TPG", sp.tpg), ("HOIST", sp.hoist), ("F32X", sp.f32x), ("PARTS", parts),
                 ],
-                grid: (32, sgs * (n / sp.r), 1), threadGroup: (32, sgs, 1),
+                grid: (32, sgs * (n / sp.r), 1), threadGroup: (32, sgs / parts, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
             let same = (try? withError { fault -> Bool in
                 for (i, c) in cases.enumerated() {

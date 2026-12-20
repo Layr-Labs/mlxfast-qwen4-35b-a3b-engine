@@ -95,6 +95,12 @@ enum Qwen4ExpWideGroupFront {
         else { return nil }
         let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
         let tall = rows > 32
+        // Assign adjacent gate/up row pairs to independent SIMD groups.
+        // Keep the job loop for long windows: there are no empty tail packets
+        // unless the route produces fewer packets than the stride.
+        let tiled = tall && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
+        let sg = tiled ? 16 : 1
+        let stride = tiled ? min(112, 2 * rows) : 2 * rows
         let projText: String
         if tall {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
@@ -105,7 +111,7 @@ enum Qwen4ExpWideGroupFront {
         }
         let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_packets" + (tall ? "_tall" : ""),
+            name: "qwen4_wide_group_front_packets" + (tiled ? "_tiled" : tall ? "_tall" : ""),
             inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
             outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
         return Launches(
@@ -121,8 +127,8 @@ enum Qwen4ExpWideGroupFront {
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
-                template: [("T", DType.bfloat16)] + (tall ? [("JG", 2 * rows)] : []),
-                grid: (32, 1, 256 * (tall ? 2 * rows : 256)), threadGroup: (32, 1, 1),
+                template: [("T", DType.bfloat16), ("SG", sg)] + (tall ? [("JG", stride)] : []),
+                grid: (32, sg, (256 / sg) * (tall ? stride : 256)), threadGroup: (32, sg, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows)
     }
@@ -378,6 +384,11 @@ enum Qwen4ExpWideGroupFront {
         }
         """
 
+    static func standaloneSharedFourLaunch(rows: Int) -> Launch? {
+        guard sharedFourEnabled, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header)
+    }
+
     private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
         guard sharedFourEnabled, rows % 4 == 0 else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
@@ -410,7 +421,7 @@ enum Qwen4ExpWideGroupFront {
 
     // MARK: - Kernel
 
-    // Each threadgroup (one SIMD group) owns one packet of at most four slots
+    // Each SIMD group owns one packet of at most four slots
     // of one expert, two gate rows and the matching two up rows. Packets of one,
     // two and up to four slots run their own code: a short packet pays for its
     // own slots only, and no slot is tested inside the loops. The weight words
@@ -436,7 +447,7 @@ enum Qwen4ExpWideGroupFront {
             for (uint a = 0; a < 4u; ++a) {
               const uint row = base + (a & 1u) + (a >> 1) * N;
               pw[a] = uint2(*(const device packed_uint2*)(
-                  w_r + size_t(row) * 256u + (k >> 3) + lane * 2u));
+                  w_r + uint(row) * 256u + (k >> 3) + lane * 2u));
             }
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < uint(C); ++j)
@@ -446,7 +457,7 @@ enum Qwen4ExpWideGroupFront {
               float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
-                const size_t bx = size_t(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
                 xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
                 xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
               }
@@ -455,7 +466,7 @@ enum Qwen4ExpWideGroupFront {
                 const uint w = pw[a][widx];
                 const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
                 const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-                const half2 dc = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+                const half2 dc = half2(as_type<ushort2>(w & 0x0f000f00u));
                 const half2 dd = half2(as_type<ushort2>(w & 0xf000f000u));
                 const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
                 const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
@@ -484,7 +495,7 @@ enum Qwen4ExpWideGroupFront {
           if (j < cnt && o < 2u) {
             const T sv = Qwen4SharedSigmoid()(a);
             const T v = a * sv;
-            yr[size_t(sl[j]) * N + out_row + o] = v * b;
+            yr[uint(sl[j]) * N + out_row + o] = v * b;
           }
         }
 
@@ -492,7 +503,7 @@ enum Qwen4ExpWideGroupFront {
 
     static let projSource = """
         const uint lane = thread_index_in_simdgroup;
-        const uint z = threadgroup_position_in_grid.z;
+        const uint z = threadgroup_position_in_grid.z * uint(SG) + simdgroup_index_in_threadgroup;
         const uint tiles = 256u;
         const uint job = z / tiles, tile = z % tiles;
         if (job >= job_count[0]) return;
