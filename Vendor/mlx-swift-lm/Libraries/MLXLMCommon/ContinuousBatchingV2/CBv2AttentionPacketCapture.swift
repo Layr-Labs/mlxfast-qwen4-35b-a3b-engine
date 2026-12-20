@@ -174,11 +174,29 @@ public enum CBv2ReadbackSpin {
 
     static let budget = budgetNanos(ProcessInfo.processInfo.environment[environmentKey])
 
+    /// Wide copied rounds outlast `budget`: spin through them instead of a blocking wait.
+    /// `DARKBLOOM_QWEN4_WIDE_SPIN_MS` (default 200; 0: `budget`); `..._WIDE_FIRST_SPLIT=0`: off.
+    static let wideBudget: UInt64 = {
+        let environment = ProcessInfo.processInfo.environment
+        guard budget > 0,
+            environment["DARKBLOOM_QWEN4_WIDE_FIRST_SPLIT"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+        else { return budget }
+        let raw = environment["DARKBLOOM_QWEN4_WIDE_SPIN_MS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let millis = raw.flatMap { UInt64($0) } ?? 200
+        return max(budget, millis &* 1_000_000)
+    }()
+
     /// Polls until every array of `arrays` is available or `budget` runs out.
     /// Only for arrays `asyncEval` already scheduled (an unscheduled array
     /// never becomes available here: it costs the budget, never a value), on
     /// the thread that owns them.
     public static func spinUntilAvailable(_ arrays: [MLXArray]) {
+        spinUntilAvailable(arrays, budget: budget)
+    }
+
+    static func spinUntilAvailable(_ arrays: [MLXArray], budget: UInt64) {
         guard budget > 0, !arrays.isEmpty else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         var next = 0

@@ -1251,9 +1251,64 @@ extension Qwen4ExpTextModel: CBv2MTPWideVerifyServing {
     package func cbv2ServesWideVerify(width: Int, position: Int) -> Bool {
         Qwen4ExpWideWindow.serves(width: width, position: position, tokenBudget: configuration.indexerBudget)
     }
+
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {
+        Qwen4ExpWidePrewarm.run(width: width, configuration: configuration, while: busy)
+    }
 }
 extension Qwen4ExpModel: CBv2MTPWideVerifyServing {
     package func cbv2ServesWideVerify(width: Int, position: Int) -> Bool {
         languageModel.cbv2ServesWideVerify(width: width, position: position)
+    }
+
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {
+        languageModel.cbv2PrewarmWideVerify(width: width, while: busy)
+    }
+}
+
+/// The buffers a wide round's first two layers allocate, as bytes per window row (35B-A3B shapes:
+/// GDN conv and capture buffers, the layer-0 table rows, expert rows). Exact sizes only.
+enum Qwen4ExpWidePrewarm {
+    static let layers: [(bytes: Int, extraRows: Int, count: Int)] = [
+        (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 0, 3), (8192, 0, 3),
+        (4096, 0, 6), (1024, 0, 1),
+        (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
+        (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
+    ]
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 24, the first layer; at most 50).
+    static let capBytes: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREWARM_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return min(50, max(0, raw.flatMap { Int($0) } ?? 24)) << 20
+    }()
+
+    static func run(width: Int, configuration: Qwen4ExpTextConfiguration, while busy: () -> Bool) {
+        guard width > 0, configuration.hiddenSize == 2048, configuration.linearConvKernelDim == 4,
+            configuration.linearNumKeyHeads * configuration.linearKeyHeadDim == 2048,
+            configuration.linearNumValueHeads * configuration.linearValueHeadDim == 4096
+        else { return }
+        var sizes: [Int] = []
+        var total = 0
+        fill: for entry in layers {
+            for _ in 0 ..< entry.count {
+                let bytes = (width + entry.extraRows) * entry.bytes
+                guard total + bytes <= capBytes else { break fill }
+                sizes.append(bytes)
+                total += bytes
+            }
+        }
+        // Skip when memory is tight.
+        guard Memory.activeMemory + total <= Memory.memoryLimit / 10 * 9,
+            let largest = sizes.max(), let source = calloc(largest, 1)
+        else { return }
+        defer { free(source) }
+        let bytes = source.assumingMemoryBound(to: UInt8.self)
+        var held: [MLXArray] = []
+        held.reserveCapacity(sizes.count)
+        for size in sizes {
+            guard busy() else { break }
+            held.append(MLXArray(UnsafeBufferPointer(start: bytes, count: size), [size]))
+        }
+        // `held` ends here: each buffer returns to the cache.
     }
 }
