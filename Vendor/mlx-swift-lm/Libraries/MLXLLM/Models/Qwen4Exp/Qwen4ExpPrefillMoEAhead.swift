@@ -1203,6 +1203,28 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    private static let panel128Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn128_nax",
+        inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 128, AHEAD, true, GX, true, BYTES>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panel128SB20Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_bn128_sb20_nax",
+        inputNames: ["x", "panels", "meta", "tiles", "tile_count", "row_map"], outputNames: ["y"],
+        source: """
+            qwen4_ahead::run_tile<T, ROW_MAP, EPI, N_C, K_C, 128, AHEAD, true, GX, true, BYTES, true>(
+                x, panels, nullptr, nullptr, tiles, tile_count[0], row_map, y,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, meta);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header,
+        ensureRowContiguous: true, mathMode: .safe)
+
     private static let panel256Kernel = MLXFast.metalKernel(
         name: "qwen4_pfmoe_panels_bn256_nax",
         inputNames: ["x", "panels", "tiles", "tile_count", "row_map"], outputNames: ["y"],
@@ -1225,14 +1247,24 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         let ahead: Int
         let bytePairs: Bool
         let bn256: Bool
+        let bn128: Bool
         let gx: Int
+
+        init(
+            bank: Bank, data: MLXArray, meta: MLXArray?, gateUp: Bool, ahead: Int,
+            bytePairs: Bool, bn256: Bool, bn128: Bool = false, gx: Int
+        ) {
+            self.bank = bank; self.data = data; self.meta = meta; self.gateUp = gateUp
+            self.ahead = ahead; self.bytePairs = bytePairs; self.bn256 = bn256
+            self.bn128 = bn128; self.gx = gx
+        }
 
         var sb20: Bool { meta != nil }
         var label: String {
             let s = sb20 ? "-s20" : ""
-            return bn256
-                ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
+            if bn256 { return "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)" }
+            if bn128 { return "bn128-a\(ahead)-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)" }
+            return "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1252,6 +1284,17 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         ("N_C", n), ("K_C", k), ("GX", gx), ("BYTES", bytePairs),
                     ],
                     grid: (gx * 32, groups * 8, 1), threadGroup: (32, 8, 1),
+                    outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+            }
+            if bn128 {
+                let groups = (sorted.maxTiles + gx - 1) / gx * (n / 128)
+                return (sb20 ? panel128SB20Kernel : panel128Kernel)(
+                    inputs,
+                    template: [
+                        ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                        ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("GX", gx), ("BYTES", bytePairs),
+                    ],
+                    grid: (gx * 32, groups * 4, 1), threadGroup: (32, 4, 1),
                     outputShapes: outShape, outputDTypes: [.bfloat16])[0]
             }
             let groups = (sorted.maxTiles + gx - 1) / gx * (n / 64)
@@ -1370,10 +1413,11 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         try checkedEval(reference)
         let timed = probes.filter { $0.sorted.ids.size == 512 * 8 }
         guard timed.count == 2 else { return nil }
-        let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "race" ? [false, true] : [false])
+        let formats: [Bool] = panelsMode == "sb20" ? [true] : (panelsMode == "bn256" ? [false] : [false, true])
+        let bytePairModes: [Bool] = panelsMode == "race" ? [false, true] : [false]
         var best: Panel?
         for sb20 in formats {
-            for bytePairs in [false, true] {
+            for bytePairs in bytePairModes {
                 let packedPair: (MLXArray, MLXArray?)?
                 if sb20 {
                     packedPair = try packSB20(bank, gateUp: gateUp, bytePairs: bytePairs).map { ($0.0, $0.1) }
@@ -1384,11 +1428,24 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                 var cands = [Panel]()
                 if panelsMode == "bn256" || panelsMode == "sb20" {
                     cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
+                } else if panelsMode == "force" {
+                    // Preserve 35cb89f's bn64-a1-b0 as guaranteed baseline, then race BN=128 + SB20 upgrades directly against it.
+                    cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: false, gx: 32))
+                    if sb20 {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 2, bytePairs: bytePairs, bn256: false, gx: 32))
+                    }
+                    for gx in [32, 8] {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: false, bn128: true, gx: gx))
+                    }
+                    if sb20 {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
+                    }
                 } else {
                     for ahead in [1, 2, 3] {
                         cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32))
                     }
                     for gx in [8, 32] {
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: false, bn128: true, gx: gx))
                         cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))
                     }
                 }
@@ -1403,9 +1460,15 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         log("panels \(candidate.label) gateUp=\(gateUp) mismatch")
                         continue
                     }
-                    if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                    if panelsMode == "bn256" || panelsMode == "sb20" {
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
                         return candidate
+                    }
+                    if panelsMode == "force", best == nil {
+                        // Lock 35cb89f's verified bn64-a1-b0 as floor before racing upgrades.
+                        best = candidate
+                        log("panels \(candidate.label) gateUp=\(gateUp) baseline")
+                        continue
                     }
                     let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
                         timed.map { p in (alt ? candidate : best)?.project(p.x, p.sorted, p.rowMap) ?? original(p) }
@@ -1442,10 +1505,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     panel = winner
                 } else if winner.sb20 {
                     guard let (data, meta) = try? withError({ try packSB20(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                    panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, bn128: winner.bn128, gx: winner.gx)
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
+                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, bn128: winner.bn128, gx: winner.gx)
                 }
                 if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
                 installed += 1

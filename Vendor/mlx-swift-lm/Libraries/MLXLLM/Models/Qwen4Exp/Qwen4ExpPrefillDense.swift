@@ -59,15 +59,16 @@ enum Qwen4ExpPrefillDense {
     }
 
     enum Kind: Int, CaseIterable {
-        case gdnIn, gdnOut, qsaQ, qsaO
+        case gdnIn, gdnOut, qsaQ, qsaO, sharedDown
 
-        var name: String { ["gdn_in", "gdn_out", "qsa_q", "qsa_o"][rawValue] }
-        var k: Int { [2048, 4096, 2048, 4096][rawValue] }
-        var n: Int { [12352, 2048, 8192, 2048][rawValue] }
+        var name: String { ["gdn_in", "gdn_out", "qsa_q", "qsa_o", "shared_down"][rawValue] }
+        var k: Int { [2048, 4096, 2048, 4096, 512][rawValue] }
+        var n: Int { [12352, 2048, 8192, 2048, 2048][rawValue] }
+        var gs: Int { self == .sharedDown ? 128 : 64 }
     }
     private static let kinds: Set<String> = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"]
-            ?? "gdn_in,gdn_out,qsa_q,qsa_o"
+            ?? "gdn_in,gdn_out,qsa_q,qsa_o,shared_down"
         let names = raw.lowercased().split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -123,8 +124,8 @@ enum Qwen4ExpPrefillDense {
             return kernelBCF(
                 [x, bank.weight, bank.scales, bank.biases!],
                 template: [
-                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
-                    ("DB", variant == .bcf16k),
+                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("GS", kind.gs),
+                    ("BAND", band), ("DB", variant == .bcf16k),
                 ],
                 grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
                 threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
@@ -142,7 +143,23 @@ enum Qwen4ExpPrefillDense {
 
     // MARK: Load
 
-    static func prepare(gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention]) {
+    private static func supportsSharedDown(_ linear: Linear) -> QuantizedLinear? {
+        guard let q = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
+            q.bias == nil, q.mode == .affine, q.bits == 8, q.groupSize == 128,
+            q.globalScale == nil, let biases = q.biases, q.weight.dtype == .uint32,
+            q.scales.dtype == .bfloat16, biases.dtype == .bfloat16, q.weight.ndim == 2,
+            q.weight.dim(0) == Kind.sharedDown.n, q.weight.dim(1) * 4 == Kind.sharedDown.k,
+            q.scales.shape == [Kind.sharedDown.n, Kind.sharedDown.k / 128],
+            biases.shape == q.scales.shape
+        else { return nil }
+        return q
+    }
+
+    static func prepare(
+        gdn: [Qwen35GatedDeltaNet], attention: [Qwen4ExpAttention],
+        sharedDown: [Linear] = []
+    ) {
         guard active else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         // The fused in-projection is private to its layer: a call of
@@ -160,14 +177,17 @@ enum Qwen4ExpPrefillDense {
         jobs += gdn.map { (.gdnOut, $0.outProj) }
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
+        jobs += sharedDown.map { (.sharedDown, $0) }
 
         var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant)]()
         var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
         for (kind, linear) in jobs where kinds.contains(kind.name) {
-            guard let q = Qwen4ExpGDNHalfOut.supports(linear), q.weight.dim(0) == kind.n,
-                q.weight.dim(1) * 4 == kind.k
+            let qOpt: QuantizedLinear? = kind == .sharedDown
+                ? supportsSharedDown(linear)
+                : Qwen4ExpGDNHalfOut.supports(linear)
+            guard let q = qOpt, q.weight.dim(0) == kind.n, q.weight.dim(1) * 4 == kind.k
             else { continue }
             byKind[kind, default: []].append((linear, q))
         }
@@ -175,12 +195,14 @@ enum Qwen4ExpPrefillDense {
         for kind in Kind.allCases {
             guard let list = byKind[kind], !list.isEmpty else { continue }
             let picked = selectVariant(kind: kind, banks: list)
+            // shared_down (GS=128) has no GS=64 stock staged kernel: only register if BCF won.
+            if kind == .sharedDown && picked == .stock { continue }
             chosenVariant[kind] = picked
             for (linear, q) in list {
                 if verify(kind, linear, q, variant: picked) {
                     next[ObjectIdentifier(linear)] = (kind, q, picked)
                     same[kind, default: 0] += 1
-                } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
+                } else if kind != .sharedDown, picked != .stock, verify(kind, linear, q, variant: .stock) {
                     next[ObjectIdentifier(linear)] = (kind, q, .stock)
                     same[kind, default: 0] += 1
                 } else {
@@ -227,18 +249,24 @@ enum Qwen4ExpPrefillDense {
             return verifiedCands[0]
         }
         // Cold-race across distinct layers (stride over up to 4 banks so 48 MB SLC stays cold).
-        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
-        let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount].1 }
+        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : (kind == .sharedDown ? 10 : 6))
+        let racePairs = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount] }
         let x512 = MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8400 + kind.rawValue)))
             .asType(.bfloat16)
+        let x512_3d = x512.reshaped([1, 512, kind.k])
         eval(x512)
         var best: Variant = .stock
         var bestRatio = 1.0
         for cand in verifiedCands {
             let outcome = try? withError { error -> (Bool, Double) in
                 let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
-                    let v: Variant = alt ? cand : .stock
-                    return raceBanks.map { run(kind, $0, x512, variant: v) }
+                    if alt {
+                        return racePairs.map { run(kind, $0.1, x512, variant: cand) }
+                    }
+                    if kind == .sharedDown {
+                        return racePairs.map { Qwen4ExpAffineQMM.apply($0.0, x512_3d).reshaped([512, kind.n]) }
+                    }
+                    return racePairs.map { run(kind, $0.1, x512, variant: .stock) }
                 }
                 try error.check()
                 return r
@@ -272,15 +300,20 @@ enum Qwen4ExpPrefillDense {
                     * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
                 let stock = Qwen4ExpAffineQMM.apply(linear, flat.reshaped([1, 512, kind.k]))
                     .reshaped([512, kind.n])
-                want += [stock, stock]
-                got += [
-                    run(kind, q, flat, variant: variant),
-                    concatenated(
-                        [
-                            run(kind, q, flat[..<h], variant: variant),
-                            run(kind, q, flat[h...], variant: variant),
-                        ], axis: 0),
-                ]
+                if kind == .sharedDown {
+                    want.append(stock)
+                    got.append(run(kind, q, flat, variant: variant))
+                } else {
+                    want += [stock, stock]
+                    got += [
+                        run(kind, q, flat, variant: variant),
+                        concatenated(
+                            [
+                                run(kind, q, flat[..<h], variant: variant),
+                                run(kind, q, flat[h...], variant: variant),
+                            ], axis: 0),
+                    ]
+                }
             }
             try error.check()
             return try Qwen4ExpGDNPrefill.sameBits(got, want)
@@ -343,7 +376,7 @@ enum Qwen4ExpPrefillDense {
             const device T* xa = x + size_t(m) * size_t(K);
             const int bi = int(t) >> 1, bj = int(t) & 1;
             const int row = n0 + bi;
-            const int g = row * (K / 64);
+            const int g = row * (K / GS);
             const device uint32_t* src = w + size_t(row) * size_t(K / 4) + bj * 8;
             const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
             threadgroup T* dst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
@@ -359,7 +392,7 @@ enum Qwen4ExpPrefillDense {
               threadgroup_barrier(mem_flags::mem_threadgroup);
               const int next = step + 1;
               const bool more = next < K / 64;
-              if (more) loader.fetch(src + next * 16, float(scales[g + next]), float(biases[g + next]));
+              if (more) loader.fetch(src + next * 16, float(scales[g + (next * 64) / GS]), float(biases[g + (next * 64) / GS]));
               const threadgroup T* wcur = Ws + (DB ? (step & 1) * tile : 0) + lane_off;
               _Pragma("clang loop unroll(disable)")
               for (short s = 0; s < 4; s++) {
@@ -400,6 +433,7 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpPrefillDense.active else { return }
         Qwen4ExpPrefillDense.prepare(
             gdn: model.layers.compactMap(\.linearAttn),
-            attention: model.layers.compactMap(\.selfAttn))
+            attention: model.layers.compactMap(\.selfAttn),
+            sharedDown: model.layers.map(\.mlp.sharedExpert.downProj))
     }
 }

@@ -209,6 +209,8 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         let pair8: Pair8?
         /// Serves the 8-row window ahead of `pair8`, which stays for the wide windows.
         let split: Qwen4ExpSplitHead?
+        /// Serves single 1..4-row windows using `split`'s resident rotated PCA bank (`-28.5%` DRAM).
+        var splitSingle: [Int: Qwen4ExpSplitHead.SingleRoute] = [:]
         let f16Factors: Bool
         var wide: [Int: Wide] = [:]
     }
@@ -255,13 +257,21 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         guard let head = linear as? QuantizedLinear, let biases = head.biases,
             x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16,
             let bank = lock.withLock({ checked }), bank.limit == limit,
-            let route = bank.routes[x.dim(1)], bank.stream == .default,
+            bank.stream == .default,
             Self.identities([head.weight, head.scales, biases]) == bank.identities,
             admitted()
         else { return nil }
-        let out = route.run(x, bank.planes, bank.sources, seedTokens: seedTokens)
+        let w = x.dim(1)
+        let out: [MLXArray]
+        if let single = bank.splitSingle[w] {
+            out = single.run(x, bank.sources, seedTokens: Route.normalizedSeeds(seedTokens, rows: w))
+        } else if let route = bank.routes[w] {
+            out = route.run(x, bank.planes, bank.sources, seedTokens: seedTokens)
+        } else {
+            return nil
+        }
         guard out.count == 3 else { return nil }
-        lock.withLock { last = (out[2], x.dim(1)) }
+        lock.withLock { last = (out[2], w) }
         return (out[0], out[1])
     }
 
@@ -615,6 +625,49 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 sources: sources, identities: ids, stream: .default,
                 planes: planes, limit: limit, routes: routes, pair8: pair8,
                 split: splitHead, f16Factors: useF16Bank)
+            if let splitHead, Qwen4ExpSplitHead.singleEnabled {
+                var selectedSingle = [Int]()
+                for rows in routes.keys.sorted() where (2 ... 4).contains(rows) {
+                    guard let route = routes[rows], let single = splitHead.makeSingleRoute(rows: rows)
+                    else { continue }
+                    let sProbes = Self.probes(rows: rows, limit: limit, sources: sources)
+                    let none = MLXArray([Int32](repeating: -1, count: rows))
+                    var ok = true
+                    for (pi, px) in sProbes.enumerated() where ok {
+                        guard let ref = CBv2ParallelArgMax.pick(
+                            full(px).reshaped([rows, Self.n]), validVocab: limit)
+                        else { ok = false; break }
+                        let got = single.run(px, sources, seedTokens: pi % 8 == 0 ? ref.tokens.asType(.int32) : none)
+                        guard got.count == 3 else { ok = false; break }
+                        let checks = [
+                            all(got[1] .== ref.nonFinite),
+                            all((got[0] .== ref.tokens) .|| (ref.nonFinite .!= 0)),
+                        ]
+                        try error.check()
+                        try checkedEval(checks)
+                        if !checks.allSatisfy({ $0.item(Bool.self) }) { ok = false }
+                    }
+                    guard ok else { continue }
+                    let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                        "plane head split single rows=\(rows)", outputs: 2, trials: 16, cutoff: 0.985
+                    ) { alt, i in
+                        let px = sProbes[i % 3]
+                        return Array(
+                            (alt
+                                ? single.run(px, sources, seedTokens: none)
+                                : route.run(px, planes, sources)).prefix(2))
+                    }
+                    try error.check()
+                    if faster {
+                        made.splitSingle[rows] = single
+                        selectedSingle.append(rows)
+                    }
+                }
+                if !selectedSingle.isEmpty {
+                    FileHandle.standardError.write(
+                        Data("[qwen4-plane-head-split] single-window widths selected: \(selectedSingle)\n".utf8))
+                }
+            }
             if let pair8, !CBv2CopiedWide.widths.isEmpty {
                 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
             }
@@ -806,7 +859,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         name: "qwen4_plane_head_rescue",
         inputNames: ["terms", "limits", "seeds", "bank"], outputNames: ["state"],
         source: rescueSource, header: header, ensureRowContiguous: true, atomicOutputs: true)
-    private static let mergeKernel = MLXFast.metalKernel(
+    static let mergeKernel = MLXFast.metalKernel(
         name: "qwen4_plane_head_merge",
         inputNames: ["state"], outputNames: ["tokens", "flags"],
         source: mergeSource, ensureRowContiguous: true)

@@ -122,9 +122,17 @@ enum Qwen4ExpPrefillShared {
     }
     static let fuses = on("DARKBLOOM_QWEN4_SHARED_GATE_UP_DIRECT")
     static let runsEarly = on("DARKBLOOM_QWEN4_SHARED_EARLY")
-    /// 64-row tiles for the fused gate/up instead of 32 (same per-element
-    /// arithmetic; checked at load). Opt in: DARKBLOOM_QWEN4_SHARED_GATE_UP_TM4=1.
-    static let tileRows = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_GATE_UP_TM4"] == "1" ? 64 : 32
+    /// 64-row (`TM=4`) vs 32-row (`TM=2`) tiles for fused shared gate/up:
+    /// `0/off`: 32, `1/force`: 64, unset/`auto`: 0-ULP checked & cold-raced at load.
+    private static let tm4Override: Bool? = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_GATE_UP_TM4"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return nil }
+        if ["0", "false", "no", "off"].contains(raw) { return false }
+        if ["1", "true", "yes", "on", "force"].contains(raw) { return true }
+        return nil
+    }()
+    nonisolated(unsafe) static var tileRows = tm4Override == true ? 64 : 32
     /// The early shared expert encoded beside the routed gate/up and down
     /// instead of the router (same kernels and bits). Read per window.
     /// `DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS`.
@@ -143,7 +151,7 @@ enum Qwen4ExpPrefillShared {
         return (q.weight, q.scales, biases)
     }
 
-    private static func fused(_ mlp: Qwen3NextMLP, _ x: MLXArray) -> MLXArray? {
+    private static func fused(_ mlp: Qwen3NextMLP, _ x: MLXArray, tileRows rowsTile: Int = tileRows) -> MLXArray? {
         guard x.ndim == 3, x.dim(0) == 1, x.dtype == .bfloat16 else { return nil }
         let (rows, inputs) = (x.dim(1), x.dim(2))
         guard (257 ... 512).contains(rows), inputs == 2048, Qwen4ExpHCPrefillNax.available,
@@ -159,7 +167,7 @@ enum Qwen4ExpPrefillShared {
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
             partitions: CBv2Qwen4SharedGateUp.partitions(
                 rows: rows, outputs: outputs, inputs: inputs, groupSize: 128),
-            tileRows: tileRows
+            tileRows: rowsTile
         )?.reshaped([1, rows, outputs])
     }
 
@@ -194,18 +202,43 @@ enum Qwen4ExpPrefillShared {
 
     static func preCheck(_ mlp: Qwen3NextMLP) {
         guard fuses else { return }
+        let startRows = tm4Override == true ? 64 : 32
+        tileRows = startRows
         check.qualify("qwen4-shared-gate-up") { fault in
             guard Qwen4ExpFusions.isEnabled, Qwen4ExpSharedSwiGLU.enabled() else { return false }
             for (seed, rows) in [257, 320, 384, 448, 512].enumerated() {
                 let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(301 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
                 try fault.check()
-                guard let got = fused(mlp, x) else { return false }
+                guard let got = fused(mlp, x, tileRows: startRows) else { return false }
                 try fault.check()
                 let want = graph(mlp, x)
                 try fault.check()
                 try checkedEval(got, want)
                 guard Qwen4ExpPrefillMoE.sameBits(got, want) else { return false }
+            }
+            if tm4Override == nil {
+                var tm4Exact = true
+                for (seed, rows) in [257, 320, 384, 448, 512].enumerated() {
+                    let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(301 + seed)))
+                        * Float(seed + 1)).asType(.bfloat16)
+                    guard let got = fused(mlp, x, tileRows: 64) else { tm4Exact = false; break }
+                    let want = graph(mlp, x)
+                    try checkedEval(got, want)
+                    if !Qwen4ExpPrefillMoE.sameBits(got, want) { tm4Exact = false; break }
+                }
+                if tm4Exact {
+                    let xs = (0 ..< 8).map { i in
+                        MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(UInt64(350 + i))).asType(.bfloat16)
+                    }
+                    try checkedEval(xs)
+                    let (won, ratio) = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                        xs.compactMap { fused(mlp, $0, tileRows: alt ? 64 : 32) }
+                    }
+                    if won { tileRows = 64 }
+                    FileHandle.standardError.write(
+                        Data(String(format: "[qwen4-shared-gate-up] TM=4 vs TM=2: ratio=%.4f (%@)\n", ratio, won ? "selected TM=4" : "kept TM=2").utf8))
+                }
             }
             return true
         }
