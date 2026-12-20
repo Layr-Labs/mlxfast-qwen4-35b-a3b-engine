@@ -978,7 +978,7 @@ enum PagedDirectVectorSDPA {
         source: pair8PipeKernelSource,
         header: fastHeader)
 
-    static let wideWidths: [Int] = [32]
+    static let wideWidths: [Int] = [32, 64]
     static let wideEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_WIDE_SDPA"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1009,7 +1009,9 @@ enum PagedDirectVectorSDPA {
                 "const int limit_a = frontier + q_pair_idx + 1, limit_b = frontier + q_pair_idx + \(half + 1);",
                 1
             ),
+            ("if (i < limit_b) {", "for (; i < limit_b; i += BN) {", 1),
             ("q_pair_idx + (qi / HPT) * 4", "q_pair_idx + (qi / HPT) * \(half)", 3),
+
         ]
         for (from, to, count) in edits {
             guard source.components(separatedBy: from).count == count + 1 else { return nil }

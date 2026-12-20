@@ -490,20 +490,29 @@ enum Qwen4ExpRouterGEMV {
         source: makeMultiTokenSource(unrollCount: 2, grouped: true),
         ensureRowContiguous: true)
 
-    /// Load-time wideMatches checks all 8192 scores against the four pairs.
+    private static let wideRouterLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [
+        32: wideRouter.prepare(
+            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+            grid: (32, 256, 4), threadGroup: (32, 2, 1),
+            outputShapes: [[32, 256]], outputDTypes: [.bfloat16]),
+        64: wideRouter.prepare(
+            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
+            grid: (32, 256, 8), threadGroup: (32, 2, 1),
+            outputShapes: [[64, 256]], outputDTypes: [.bfloat16]),
+    ]
+
+    /// Load-time wideMatches checks all scores against the four-row pairs.
     static func applyWide(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        let w = x.ndim == 3 ? x.dim(1) : 0
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
             ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
             linear.bias == nil, linear.weight.dtype == .bfloat16,
-            linear.weight.shape == [256, 2048], x.shape == [1, 32, 2048],
-            x.dtype == .bfloat16
+            linear.weight.shape == [256, 2048], x.shape == [1, w, 2048],
+            x.dtype == .bfloat16, let launch = wideRouterLaunches[w]
         else { return nil }
-        let launch = wideRouter.prepare(
-            template: [("T", DType.bfloat16), ("K", 2048), ("N", 256), ("R", 8)],
-            grid: (32, 256, 4), threadGroup: (32, 2, 1),
-            outputShapes: [[32, 256]], outputDTypes: [.bfloat16])
         return launch([x, linear.weight]).first
     }
+
 
     /// The router scores of two four-row windows `[1, 4, 2048]` from one
     /// launch of `pairKernel`, split by window, or nil. Unchecked here:

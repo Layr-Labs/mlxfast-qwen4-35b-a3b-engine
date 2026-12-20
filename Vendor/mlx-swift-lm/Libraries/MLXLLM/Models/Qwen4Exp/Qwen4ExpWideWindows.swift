@@ -1,7 +1,7 @@
 // Qwen4ExpWideWindows.swift — Wide GDN deferred step (W=32, 24 KiB TGP) & helpers.
 import Foundation; import MLX; import MLXLMCommon; import MLXNN
 enum Qwen4ExpWideWindows {
-    static let widths = [32]
+    static let widths = [32, 64]
     static let gdnEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GDN")
     static let headEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_HEAD")
     static let foldWarmEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_FOLD_WARM")
@@ -93,7 +93,7 @@ extension Qwen4ExpGDNDeferred {
 
     private static let wideKernels: [Int: MLXFast.MLXFastKernel] = {
         var out: [Int: MLXFast.MLXFastKernel] = [:]
-        for rows in Qwen4ExpWideWindows.widths {
+        for rows in Qwen4ExpWideWindows.widths where rows <= 32 {
             guard let source = wideSource(normLoop: rows > 31) else { continue }
             out[rows] = MLXFast.metalKernel(
                 name: "qwen4_gdn_window_step_deferred_wide\(rows)",
@@ -137,13 +137,38 @@ extension Qwen4ExpGDNDeferred {
             Qwen4ExpGDNFusedStep.eligible(
                 qkv: qkv, z: z, a: a, b: b, convWeight: gdn.conv1d.weight, aLog: gdn.aLog,
                 dtBias: gdn.dtBias, qScale: qS, normWeight: gdn.norm.weight, keyHeads: hk,
-                valueHeads: hv, wide: true),
-            let launch = wideLaunch(rows: rows, hk: hk, hv: hv, channels: ch, rps: rps)
+                valueHeads: hv, wide: true)
         else { return nil }
+        if rows == 64 {
+            guard let launch = wideLaunch(rows: 32, hk: hk, hv: hv, channels: ch, rps: rps) else { return nil }
+            let qs1 = qS.reshaped([1]), eps = ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)
+            let o1 = launch([
+                qkv[0..., 0 ..< 32], z[0..., 0 ..< 32], a[0..., 0 ..< 32], b[0..., 0 ..< 32],
+                convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias, qs1, gdn.norm.weight, eps,
+            ])
+            guard o1.count == 6 else { return nil }
+            let midConv = o1[1].reshaped(32, 3, ch)[31 ..< 32]
+            let o2 = launch([
+                qkv[0..., 32 ..< 64], z[0..., 32 ..< 64], a[0..., 32 ..< 64], b[0..., 32 ..< 64],
+                midConv, gdn.conv1d.weight, o1[2], gdn.aLog, gdn.dtBias, qs1, gdn.norm.weight, eps,
+            ])
+            guard o2.count == 6 else { return nil }
+            return (
+                Step(
+                    normed: concatenated([o1[0], o2[0]], axis: 1),
+                    convStack: concatenated([o1[1], o2[1]], axis: 1),
+                    stateFinal: o2[2],
+                    tape: concatenated([o1[3], o2[3]], axis: 1),
+                    tapeGB: concatenated([o1[4], o2[4]], axis: 1)),
+                concatenated([o1[5], o2[5]], axis: 0)
+            )
+        }
+        guard let launch = wideLaunch(rows: rows, hk: hk, hv: hv, channels: ch, rps: rps) else { return nil }
         let o = launch([qkv, z, a, b, convState, gdn.conv1d.weight, ssm, gdn.aLog, gdn.dtBias,
                         qS.reshaped([1]), gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
         guard o.count == 6 else { return nil }
         return (Step(normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4]), o[5])
+
     }
 
     static func prepareWide(_ gdn: Qwen35GatedDeltaNet, vectorState: Bool) {

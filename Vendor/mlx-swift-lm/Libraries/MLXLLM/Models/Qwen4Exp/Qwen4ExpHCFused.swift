@@ -4024,7 +4024,8 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
         using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
-        guard w == 32, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+        guard CBv2CopiedWide.widths.contains(w), hyper.dim(0) == 1, hyper.dtype == .bfloat16,
+
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
             let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,

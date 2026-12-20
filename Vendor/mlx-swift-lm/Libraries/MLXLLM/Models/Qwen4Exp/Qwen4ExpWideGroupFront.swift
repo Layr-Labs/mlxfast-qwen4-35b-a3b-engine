@@ -64,12 +64,15 @@ enum Qwen4ExpWideGroupFront {
     }()
 
     static func launches(rows: Int, r: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), r == 2 || r == 4,
+        guard enabled, rows % 4 == 0, (16 ... 64).contains(rows), r == 2 || r == 4,
             let routerKernel, let header = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
+        let is64 = rows > 32
         let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_route", inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: Qwen4ExpWideGroupTail.routeSource,
+            name: is64 ? "qwen4_wide_group_front_route64" : "qwen4_wide_group_front_route",
+            inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"],
+            source: is64 ? Qwen4ExpWideGroupTail.routeSource64 : Qwen4ExpWideGroupTail.routeSource,
             header: "using namespace metal;\n", ensureRowContiguous: true)
         let proj = MLXFast.metalKernel(
             name: "qwen4_wide_group_front_proj_r\(r)",
@@ -83,11 +86,12 @@ enum Qwen4ExpWideGroupFront {
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
             route: route.prepare(
                 template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+                outputShapes: is64 ? [[512], [1024], [1]] : [[256], [256], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32]),
             shared: shared,
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r)],
-                grid: (32, 1, tiles * 256), threadGroup: (32, 1, 1),
+                template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r), ("W", rows)],
+                grid: (32, 1, tiles * (8 * rows)), threadGroup: (32, 1, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows, r: r)
     }
@@ -205,7 +209,9 @@ enum Qwen4ExpWideGroupFront {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
+            while out.count < 8 * rows {
+                out += sample(Array(0 ..< 256), min(256, 8 * rows - out.count))
+            }
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
@@ -269,7 +275,7 @@ enum Qwen4ExpWideGroupFront {
         const uint tiles = uint(N) / uint(R);
         const uint job = z / tiles, tile = z % tiles;
         if (job >= job_count[0]) return;
-        const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+        const uint info = jobs[job], cnt = info & 255u;
         const uint expert = info >> 8;
         const uint out_row = tile * uint(R);
         const uint base = expert * (2u * uint(N));
@@ -278,7 +284,12 @@ enum Qwen4ExpWideGroupFront {
         const device T* be = b_r + size_t(base) * 32u;
         uint sl[4];
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
+        for (uint j = 0; j < 4u; ++j) {
+          sl[j] = (W > 32)
+              ? ((slots[job * 2u + (j >> 1u)] >> (16u * (j & 1u))) & 511u)
+              : ((slots[job] >> (8u * j)) & 255u);
+        }
+
         float gate[4][R], up[4][R];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) {

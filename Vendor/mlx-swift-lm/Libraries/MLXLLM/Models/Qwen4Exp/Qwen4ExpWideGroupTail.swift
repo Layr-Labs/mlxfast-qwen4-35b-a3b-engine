@@ -50,7 +50,7 @@ enum Qwen4ExpWideGroupTail {
     static func drop(rows: Int) -> Bool { lock.withLock { selected.removeValue(forKey: rows) != nil } }
 
     static func launches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), (0 ... 2).contains(form),
+        guard enabled, rows % 4 == 0, (16 ... 64).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
@@ -62,9 +62,12 @@ enum Qwen4ExpWideGroupTail {
         default: routed = ["pk_r", "mt_r"]
         }
         let suffix = ["", "_sb", "_sb20i"][form]
+        let is64 = rows > 32
         let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_route", inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: routeSource,
+            name: is64 ? "qwen4_wide_group_tail_route64" : "qwen4_wide_group_tail_route",
+            inputNames: ["idx"],
+            outputNames: ["jobs", "slots", "job_count"],
+            source: is64 ? routeSource64 : routeSource,
             header: "using namespace metal;\n", ensureRowContiguous: true)
         let proj = MLXFast.metalKernel(
             name: "qwen4_wide_group_tail_proj" + suffix,
@@ -80,7 +83,8 @@ enum Qwen4ExpWideGroupTail {
         return Launches(
             route: route.prepare(
                 template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+                outputShapes: is64 ? [[512], [1024], [1]] : [[256], [256], [1]],
+                outputDTypes: [.uint32, .uint32, .uint32]),
             proj: proj.prepare(
                 template: [
                     ("T", DType.bfloat16), ("N", 2048), ("W", rows), ("R", r), ("S", s), ("NR", nr),
@@ -191,7 +195,9 @@ enum Qwen4ExpWideGroupTail {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
+            while out.count < 8 * rows {
+                out += sample(Array(0 ..< 256), min(256, 8 * rows - out.count))
+            }
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
@@ -343,6 +349,52 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
+    static let routeSource64 = """
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tid = sg * 32u + lane;
+        threadgroup atomic_uint counts[256];
+        threadgroup uint ebase[256], sorted[512], sbase[8], jbase[8];
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint exp0 = idx[tid] & 255u;
+        const uint pos0 = atomic_fetch_add_explicit(&counts[exp0], 1u, memory_order_relaxed);
+        const uint exp1 = idx[tid + 256u] & 255u;
+        const uint pos1 = atomic_fetch_add_explicit(&counts[exp1], 1u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        const uint pk = (c + 3u) >> 2;
+        const uint soff = simd_prefix_exclusive_sum(c), joff = simd_prefix_exclusive_sum(pk);
+        if (lane == 31u) { sbase[sg] = soff + c; jbase[sg] = joff + pk; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+          const uint a = lane < 8u ? sbase[lane] : 0u, b = lane < 8u ? jbase[lane] : 0u;
+          const uint sa = simd_prefix_exclusive_sum(a), sb = simd_prefix_exclusive_sum(b);
+          if (lane < 8u) { sbase[lane] = sa; jbase[lane] = sb; }
+          if (lane == 8u) job_count[0] = sb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint s0 = sbase[sg] + soff;
+        ebase[tid] = s0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sorted[ebase[exp0] + pos0] = tid;
+        sorted[ebase[exp1] + pos1] = tid + 256u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint dst = jbase[sg] + joff;
+        for (uint p = 0; p < pk; ++p) {
+          const uint n = min(4u, c - 4u * p);
+          uint p0 = 0u, p1 = 0u;
+          for (uint j = 0; j < n; ++j) {
+            const uint sl = sorted[s0 + 4u * p + j];
+            if (j < 2u) p0 |= sl << (16u * j);
+            else p1 |= sl << (16u * (j - 2u));
+          }
+          jobs[dst] = (tid << 8) | n;
+          slots[dst * 2u] = p0;
+          slots[dst * 2u + 1u] = p1;
+          ++dst;
+        }
+        """
+
     // z < SHJ * TILES: shared packets of four tokens; then routed packets,
     // job-major. Each SIMD group keeps its packet's activations in registers
     // and walks `NR` steps of `R` rows; each weight word is decoded once.
@@ -392,14 +444,17 @@ enum Qwen4ExpWideGroupTail {
         const uint zr = z - SHJ * TILES;
         const uint job = zr / TILES, tile = zr % TILES;
         if (job >= job_count[0]) return;
-        const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
+        const uint info = jobs[job], cnt = info & 255u;
         const uint nb = (tile * uint(S) + sg) * uint(R * NR);
         const uint ebase = (info >> 8) * uint(N);
         float xt[4][16], xsum[4], sco[4];
         uint sl[4];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) {
-          sl[j] = (packed_slots >> (8u * j)) & 255u;
+          sl[j] = (W > 32)
+              ? ((slots[job * 2u + (j >> 1u)] >> (16u * (j & 1u))) & 511u)
+              : ((slots[job] >> (8u * j)) & 255u);
+
           if (j < cnt) {
             xsum[j] = tail_load_vector<T, 16, 4>(xr + sl[j] * 512u + lane * 16u, xt[j]);
             sco[j] = float(scores[sl[j]]);

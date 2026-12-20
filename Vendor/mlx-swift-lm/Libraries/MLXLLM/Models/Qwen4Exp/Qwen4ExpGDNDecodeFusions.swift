@@ -585,7 +585,8 @@ enum Qwen4ExpGDNFusedStep {
             GatedDeltaConvolution.isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            qkv.ndim == 3, wide ? qkv.dim(1) == 32 : (1 ... 16).contains(qkv.dim(1)),
+            qkv.ndim == 3, wide ? Qwen4ExpWideWindows.widths.contains(qkv.dim(1)) : (1 ... 16).contains(qkv.dim(1)),
+
             qkv.dtype == .bfloat16,
             convWeight.ndim == 3, convWeight.dim(1) == 4,
             convWeight.dim(2) == 1, convWeight.dim(0) == qkv.dim(2),
