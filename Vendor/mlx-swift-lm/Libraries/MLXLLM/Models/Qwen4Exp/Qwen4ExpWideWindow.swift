@@ -429,20 +429,22 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         source: """
             const uint group = threadgroup_position_in_grid.y;
             const uint sg = (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
-            // Four tokens per SIMD group. For a partial tile at the right
-            // boundary duplicate the last valid read and mask its stores.
+            // If the last row tile is partial,
+            // slide the entire read left and mask the overlapping stores.
+            // This avoids clamping every row in every iteration of K.
             constexpr uint R = uint(ROWS), PAD = R == 4u ? 16u : 32u;
-            static_assert(K % 256 == 0 && (ROWS == 4 || ROWS == 6 || ROWS == 7), "tile");
+            static_assert(K % 256 == 0 && ROWS * TOKENS <= PAD && ROWS > 0, "tile");
             const uint r0 = (group / uint(PARTS)) * R;
-            const uint t0 = sg * 4u, lane = thread_index_in_simdgroup;
+            const uint read0 = min(r0, uint(N) - R);
+            const uint t0 = sg * uint(TOKENS), lane = thread_index_in_simdgroup;
             float acc[PAD] = {};
             #pragma clang loop unroll(disable)
             for (uint k = 0; k < uint(K); k += 256u) {
               const uint col = k + lane * 8u;
-              float4 u[4], v[4];
-              float sm[4];
+              float4 u[TOKENS], v[TOKENS];
+              float sm[TOKENS];
               _Pragma("clang loop unroll(full)")
-              for (uint t = 0; t < 4u; ++t) {
+              for (uint t = 0; t < uint(TOKENS); ++t) {
                 const uint off = (t0 + t) * uint(K) + col;
                 const uint4 pk = *(const device uint4*)(x + off);
                 u[t] = float4(as_type<vec<T,4>>(pk.xy));
@@ -451,7 +453,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
               }
               _Pragma("clang loop unroll(full)")
               for (uint r = 0; r < R; ++r) {
-                const uint off = min(r0 + r, uint(N) - 1u) * uint(K) + col;
+                const uint off = (read0 + r) * uint(K) + col;
                 const uint2 pw = uint2(*(const device packed_uint2*)(w + (off >> 2u)));
                 const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
                 const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
@@ -459,7 +461,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
                 const float sc = float(scales[off >> 6u]), bi = float(biases[off >> 6u]);
                 _Pragma("clang loop unroll(full)")
-                for (uint t = 0; t < 4u; ++t) {
+                for (uint t = 0; t < uint(TOKENS); ++t) {
                   float q = 0;
                   for (int j = 0; j < 4; ++j) q += u[t][j] * lo[j];
                   for (int j = 0; j < 4; ++j) q += v[t][j] * hi[j];
@@ -469,8 +471,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             }
             // The unused suffix of the butterfly contains only zeros.
             const float val = WQ8LaneHalve<PAD, 1>::run(acc, lane);
-            const uint rr = r0 + lane % R;
-            if (lane < 4u * R && rr < uint(N)) y[(t0 + lane / R) * uint(N) + rr] = T(val);
+            const uint rr = read0 + lane % R;
+            if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(val);
             """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
     private static func sumCandidate(
@@ -478,9 +480,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
     ) -> SumPair? {
         guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
             k == 2048 || k == 4096 else { return nil }
-        let r = w == 32 ? 4 : (k == 4096 ? 6 : 7)
-        let sg = w == 32 || k == 4096 ? 2 : (w == 104 ? 13 : 8)
-        guard w % (sg * 4) == 0 else { return nil }
+        // Trade an output row for token reuse when the width admits
+        // six-token tiles. The other shapes use complete quartets.
+        let t = w == 96 ? 6 : 4
+        let r = t == 6 ? 5 : (w == 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
+        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
+        guard w % (sg * t) == 0 else { return nil }
         let tiles = (n + r - 1) / r
         let pair = SumPair(
             first: sum8.prepare(
@@ -488,8 +493,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 outputShapes: [[w, k / 8]], outputDTypes: [.float32]),
             second: useSum8.prepare(
                 template: [("T", DType.bfloat16), ("K", k), ("N", n),
-                    ("ROWS", r), ("PARTS", w / (sg * 4)), ("SG", sg)],
-                grid: (32, (w / 4) * tiles, 1), threadGroup: (32, sg, 1),
+                    ("ROWS", r), ("TOKENS", t), ("PARTS", w / (sg * t)), ("SG", sg)],
+                grid: (32, (w / t) * tiles, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
         // Keep scalar inference out of the overloaded MLX expression on Swift 6.3.
         let scales: [Float] = [0.125, 1.0, 4.0]
@@ -874,8 +879,6 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
-            } else {
-                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {

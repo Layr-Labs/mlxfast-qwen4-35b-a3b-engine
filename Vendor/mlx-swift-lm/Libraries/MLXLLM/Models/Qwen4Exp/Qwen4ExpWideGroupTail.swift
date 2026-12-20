@@ -103,7 +103,7 @@ enum Qwen4ExpWideGroupTail {
                 outputDTypes: [.bfloat16, .bfloat16]),
             reduce: reduce.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048)],
-                grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+                grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
             form: form, rows: rows)
     }
@@ -158,7 +158,7 @@ enum Qwen4ExpWideGroupTail {
                 outputShapes: [[8 * rows, 2048]], outputDTypes: [.bfloat16]),
             reduce: reduce.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048)],
-                grid: (rows * 512, 1, 1), threadGroup: (256, 1, 1),
+                grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
             form: form, rows: rows)
     }
@@ -827,9 +827,13 @@ enum Qwen4ExpWideGroupTail {
     // Dedicated packet-specialized routed down (grid.z = JG * TILES, C=1/2/4).
     static let splitRoutedSource = """
         constexpr uint TILES = uint(N) / uint(S * R * NR);
+        // Consecutive groups now share a row tile and walk eight packets.
+        // Neighboring packets of a popular expert can share its cached words.
+        constexpr uint B = JG % 8 == 0 && S >= 2 && TALL != 0 ? 8u : 1u;
         const uint z = threadgroup_position_in_grid.z;
-        const uint tile = z % TILES;
-        for (uint job = z / TILES; job < job_count[0]; job += uint(JG)) {
+        const uint tile = (z / B) % TILES;
+        const uint firstJob = (z / (B * TILES)) * B + z % B;
+        for (uint job = firstJob; job < job_count[0]; job += uint(JG)) {
         const uint info = jobs[job], cnt = info & 255u;
         uint sl[4];
         if constexpr (TALL != 0) {
@@ -865,17 +869,20 @@ enum Qwen4ExpWideGroupTail {
     // The stock combine: eight BF16 additions in rank order, then the gated
     // shared value.
     static let reduceSource = """
+        // Four adjacent channels per lane. Round to BF16 after each
+        // addition, in the original top-k order, including the first.
         const uint i = thread_position_in_grid.x;
-        const uint t = i / (uint(N) / 4u), c0 = (i % (uint(N) / 4u)) * 4u;
+        const uint stride = uint(N) / 4u, t = i / stride;
+        const uint base = t * 8u * stride + (i % stride);
         const T s = DedupSharedSigmoid()(gate[t]);
+        bfloat4 acc = bfloat4(bfloat(0.0f));
         _Pragma("clang loop unroll(full)")
-        for (uint c = 0; c < 4u; ++c) {
-          const uint ch = c0 + c;
-          T acc = T(0.0f);
-          _Pragma("clang loop unroll(full)")
-          for (uint k = 0; k < 8u; ++k) acc = T(float(acc) + float(yp[(t * 8u + k) * uint(N) + ch]));
-          const T weighted = s * ys[t * uint(N) + ch];
-          y[t * uint(N) + ch] = acc + weighted;
+        for (uint k = 0; k < 8u; ++k) {
+          const bfloat4 v = as_type<bfloat4>(((const device uint2*)yp)[base + k * stride]);
+          acc = bfloat4(float4(acc) + float4(v));
         }
+        const bfloat4 shared = as_type<bfloat4>(((const device uint2*)ys)[i]);
+        const bfloat4 weighted = bfloat4(s) * shared;
+        ((device uint2*)y)[i] = as_type<uint2>(acc + weighted);
         """
 }

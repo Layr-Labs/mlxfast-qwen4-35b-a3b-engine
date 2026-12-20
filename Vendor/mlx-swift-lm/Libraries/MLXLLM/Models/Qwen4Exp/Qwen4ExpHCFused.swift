@@ -4206,14 +4206,14 @@ static __attribute__((always_inline)) inline void hc_lane_project(
     }
     _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
       const uint rr = r0 + uint(r);
-      half4 c[N / 4];
+      float4 c[N / 4];
       if (N == 8) {
         const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * 2048u + wi));
         const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        c[0] = half4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = half4(ev.z, od.z, ev.w, od.w);
+        c[0] = float4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = float4(ev.z, od.z, ev.w, od.w);
       } else {
-        c[0] = half4(as_type<uchar4>(w[rr * 2048u + wi]));
+        c[0] = float4(half4(as_type<uchar4>(w[rr * 2048u + wi])));
       }
       const float sc = float(scales[rr * 128u + grp]), bi = float(biases[rr * 128u + grp]);
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
@@ -4235,13 +4235,17 @@ static __attribute__((always_inline)) inline void hc_lane_project(
   }
 }
 """
+    // Visit the entire mixer for one quartet first. Longer windows can
+    // cover eight output rows, leaving one result with every SIMD lane.
     private static func wideLaneSource(width w: Int) -> String {
-        """
+        let r = w == 32 ? 4 : 8
+        return """
 const uint g = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
 if (g < \(w / 4)u) hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, act, 0u, g * 4u, lane);
 else {
  const uint d = g - \(w / 4)u;
- hc_lane_project<T, 8, 0, 4, 4>(x, down_w, down_s, down_b, combined, act, (d / \(w / 4)u) * 4u, (d % \(w / 4)u) * 4u, lane);
+ hc_lane_project<T, 8, 0, \(r), 4>(x, down_w, down_s, down_b, combined, act,
+    (d % \(256 / r)u) * \(r)u, (d / \(256 / r)u) * 4u, lane);
 }
 """
     }
@@ -4249,9 +4253,29 @@ else {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
-        let hpz = 2
-        return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
+        let hpz = w == 96 ? 3 : 1
+        let parts = w / (8 * hpz)
+        // All 32 lanes own a token/stream pair. The four streams in a quad
+        // still produce one channel in the same order.
+        guard Qwen4ExpLaneSums.on("quad"), src.contains("qwen4_lane_sum<16>") else { return nil }
+        let octet = src
+            .replacingOccurrences(of: "lane < 16u", with: "lane < 32u")
+            .replacingOccurrences(of: "lt = (lane / 4u) % 4u", with: "lt = lane / 4u")
+            .replacingOccurrences(of: "uint(h * 4)", with: "uint(h * 8)")
+            .replacingOccurrences(of: "float v[16]", with: "float v[32]")
+            .replacingOccurrences(of: "t < 4;", with: "t < 8;")
+            .replacingOccurrences(of: "qwen4_lane_sum<16>", with: "qwen4_lane_sum<32>")
+        let chunk = octet.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
+            .replacingOccurrences(of: "tg == 512u", with: "tg == 128u")
+            .replacingOccurrences(of: "column = tg * 4u + sg", with: "column = tg * 16u + sg")
+        // Consecutive groups reuse the same columns on each token chunk.
+        guard w == 32 || w == 96 else { return chunk }
+        return chunk
+            .replacingOccurrences(of: "threadgroup_position_in_grid.z",
+                with: "(threadgroup_position_in_grid.y % \(parts)u)")
+            .replacingOccurrences(of: "tg = threadgroup_position_in_grid.y,",
+                with: "tg = threadgroup_position_in_grid.y / \(parts)u,")
     }
     static func applyWide(
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
@@ -4344,7 +4368,10 @@ else {
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let up2 = uK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, w / 8), threadGroup: (32, 4, 1),
+                let linear = w == 32 || w == 96
+                let up2 = uK2.prepare(template: [("T", DType.bfloat16)],
+                    grid: (32, 16 * 129 * (linear ? 4 : 1), linear ? 1 : w / 8),
+                    threadGroup: (32, 16, 1),
                     outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
                 cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
@@ -4352,9 +4379,11 @@ else {
                     up: up2)))
                 if wideLanesEnabled {
                     let pK3 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_lanes_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-                        outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: wideLaneHeader, ensureRowContiguous: true)
+                        outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w == 32
+                            ? wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")
+                            : wideLaneHeader, ensureRowContiguous: true)
                     cands.append((name: "lanes", set: (
-                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * 65, 1), threadGroup: (32, 1, 1),
+                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w == 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
                             outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                         up: up2)))
                 }

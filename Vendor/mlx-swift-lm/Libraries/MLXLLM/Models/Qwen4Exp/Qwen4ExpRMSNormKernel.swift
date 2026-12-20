@@ -197,23 +197,6 @@ enum Qwen4ExpRMSNormKernel {
         return outputs[0]
     }
 
-    /// One 4-element vector load when the row is contiguous (`step == 1`).
-    /// The 16-bit and 32-bit forms use the packed vector types (scalar
-    /// alignment only), so any view offset is safe. Each lane converts with
-    /// the same widening as `static_cast<float>(T)`; the caller keeps the
-    /// per-element order of the arithmetic.
-    private static let loadHeader = """
-        using namespace metal;
-        template <typename T>
-        inline float4 qwen4_norm_load4(const device T* p) {
-          if constexpr (sizeof(T) == 2) {
-            return float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)p)));
-          } else {
-            return float4(*(const device packed_float4*)p);
-          }
-        }
-        """
-
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_exp_rms_norm_rows",
         inputNames: ["x", "w", "eps"],
@@ -237,18 +220,9 @@ enum Qwen4ExpRMSNormKernel {
                 #pragma clang fp reassociate(off)
                 #pragma clang fp contract(off)
                 for (int blk = 0; blk < BLOCKS; ++blk) {
-                  const int idx0 = blk * TG * N_READS + t * N_READS;
-                  float xrow[N_READS];
-                  if (step == 1) {
-                    const float4 xv4 = qwen4_norm_load4<T>(x + base + idx0);
-                    for (int i = 0; i < N_READS; ++i) xrow[i] = xv4[i];
-                  } else {
-                    for (int i = 0; i < N_READS; ++i) {
-                      xrow[i] = static_cast<float>(x[base + (idx0 + i) * step]);
-                    }
-                  }
                   for (int i = 0; i < N_READS; ++i) {
-                    const float xv = xrow[i];
+                    const int idx = blk * TG * N_READS + t * N_READS + i;
+                    const float xv = static_cast<float>(x[base + idx * step]);
                     values[(v * BLOCKS + blk) * N_READS + i] = xv;
                     const float squared = xv * xv;
                     total = squared + total;
@@ -281,28 +255,17 @@ enum Qwen4ExpRMSNormKernel {
               for (int v = 0; v < NS; ++v) {
                 const int t = v * 32 + int(lane);
                 for (int blk = 0; blk < BLOCKS; ++blk) {
-                  const int idx0 = blk * TG * N_READS + t * N_READS;
-                  const int64_t w0 = int64_t((row % uint(G)) * D + idx0) * w_strides[0];
-                  float wrow[N_READS];
-                  if (w_strides[0] == 1) {
-                    const float4 wv4 = qwen4_norm_load4<T>(w + w0);
-                    for (int i = 0; i < N_READS; ++i) wrow[i] = wv4[i];
-                  } else {
-                    for (int i = 0; i < N_READS; ++i) {
-                      wrow[i] = static_cast<float>(w[w0 + int64_t(i) * w_strides[0]]);
-                    }
-                  }
                   for (int i = 0; i < N_READS; ++i) {
-                    const int idx = idx0 + i;
+                    const int idx = blk * TG * N_READS + t * N_READS + i;
                     const float normed = values[(v * BLOCKS + blk) * N_READS + i] * inv;
-                    const float scale = 1.0f + wrow[i];
+                    const float scale = 1.0f
+                        + static_cast<float>(w[((row % uint(G)) * D + idx) * w_strides[0]]);
                     y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
                   }
                 }
               }
             }
             """,
-        header: loadHeader,
         ensureRowContiguous: false)
 
     /// `kernel` on TG threads per row (NS = TG / 32 real SIMD groups): thread
@@ -332,18 +295,9 @@ enum Qwen4ExpRMSNormKernel {
               #pragma clang fp reassociate(off)
               #pragma clang fp contract(off)
               for (int blk = 0; blk < BLOCKS; ++blk) {
-                const int idx0 = blk * TG * N_READS + t * N_READS;
-                float xrow[N_READS];
-                if (step == 1) {
-                  const float4 xv4 = qwen4_norm_load4<T>(x + base + idx0);
-                  for (int i = 0; i < N_READS; ++i) xrow[i] = xv4[i];
-                } else {
-                  for (int i = 0; i < N_READS; ++i) {
-                    xrow[i] = static_cast<float>(x[base + (idx0 + i) * step]);
-                  }
-                }
                 for (int i = 0; i < N_READS; ++i) {
-                  const float xv = xrow[i];
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float xv = static_cast<float>(x[base + idx * step]);
                   values[blk * N_READS + i] = xv;
                   const float squared = xv * xv;
                   total = squared + total;
@@ -371,27 +325,16 @@ enum Qwen4ExpRMSNormKernel {
               #pragma clang fp reassociate(off)
               #pragma clang fp contract(off)
               for (int blk = 0; blk < BLOCKS; ++blk) {
-                const int idx0 = blk * TG * N_READS + t * N_READS;
-                const int64_t w0 = int64_t((row % uint(G)) * D + idx0) * w_strides[0];
-                float wrow[N_READS];
-                if (w_strides[0] == 1) {
-                  const float4 wv4 = qwen4_norm_load4<T>(w + w0);
-                  for (int i = 0; i < N_READS; ++i) wrow[i] = wv4[i];
-                } else {
-                  for (int i = 0; i < N_READS; ++i) {
-                    wrow[i] = static_cast<float>(w[w0 + int64_t(i) * w_strides[0]]);
-                  }
-                }
                 for (int i = 0; i < N_READS; ++i) {
-                  const int idx = idx0 + i;
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
                   const float normed = values[blk * N_READS + i] * inv;
-                  const float scale = 1.0f + wrow[i];
+                  const float scale = 1.0f
+                      + static_cast<float>(w[((row % uint(G)) * D + idx) * w_strides[0]]);
                   y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
                 }
               }
             }
             """,
-        header: loadHeader,
         ensureRowContiguous: false)
 }
 
