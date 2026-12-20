@@ -30,7 +30,13 @@ enum Qwen4ExpPrefillDense {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.flatMap { Int($0) }.flatMap { (0 ... 1024).contains($0) ? $0 : nil } ?? 2
     }()
-    /// False with `BAND=0`: the only cost of the hooks then.
+    static let bandExplicit: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BAND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw != nil && !raw!.isEmpty
+    }()
+    static let tailEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_TAIL")
+    static let bandRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PREFILL_DENSE_BAND_RACE")
     static let active = band > 0
 
     /// Slice `final_hc` in MTP prefill to the last 64 rows (exact BM=64 NAX tile
@@ -77,13 +83,20 @@ enum Qwen4ExpPrefillDense {
     /// The whole window and its halves (`Qwen4ExpGDNPrefill`).
     private static let parts = [512, 256]
 
+    private struct Entry {
+        let kind: Kind
+        let bank: QuantizedLinear
+        let variant: Variant
+        let band: Int
+        let minTailRows: Int
+    }
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant)] = [:]
+    nonisolated(unsafe) private static var table: [ObjectIdentifier: Entry] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
 
-    private static func entry(for bank: AnyObject) -> (kind: Kind, bank: QuantizedLinear, variant: Variant)? {
+    private static func entry(for bank: AnyObject) -> Entry? {
         lock.withLock { table[ObjectIdentifier(bank)] }
     }
 
@@ -101,9 +114,13 @@ enum Qwen4ExpPrefillDense {
             x.dim(-2) >= 64, let e = entry(for: linear), x.dim(-1) == e.kind.k
         else { return nil }
         let rows = x.dim(-2)
-        guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) else { return nil }
-        return run(e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant)
-            .reshaped(Array(x.shape.dropLast()) + [e.kind.n])
+        let okTail = rows >= e.minTailRows && rows < 512
+        guard rows == 512 || (e.kind == .gdnIn && parts.contains(rows)) || okTail else {
+            return nil
+        }
+        return run(
+            e.kind, e.bank, x.reshaped([rows, e.kind.k]), variant: e.variant, bandVal: e.band
+        ).reshaped(Array(x.shape.dropLast()) + [e.kind.n])
     }
 
     /// First statement of `Qwen4ExpGDNHalfOut.launch`: `x` `[rows, 4096]`.
@@ -111,19 +128,20 @@ enum Qwen4ExpPrefillDense {
         guard let e = entry(for: bank), e.kind == .gdnOut, x.dtype == .bfloat16, x.ndim == 2,
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
-        return run(e.kind, e.bank, x, variant: e.variant)
+        return run(e.kind, e.bank, x, variant: e.variant, bandVal: e.band)
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
     private static func run(
-        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock
+        _ kind: Kind, _ bank: QuantizedLinear, _ x: MLXArray, variant: Variant = .stock,
+        bandVal: Int = band
     ) -> MLXArray {
         let rows = x.dim(0)
         if variant != .stock {
             return kernelBCF(
                 [x, bank.weight, bank.scales, bank.biases!],
                 template: [
-                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                    ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", bandVal),
                     ("DB", variant == .bcf16k),
                 ],
                 grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
@@ -133,7 +151,7 @@ enum Qwen4ExpPrefillDense {
         return kernel(
             [x, bank.weight, bank.scales, bank.biases!],
             template: [
-                ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", band),
+                ("T", x.dtype), ("K", kind.k), ("N", kind.n), ("BAND", bandVal),
             ],
             grid: (kind.n / 64 * 128, (rows + 63) / 64, 1),
             threadGroup: (128, 1, 1), outputShapes: [[rows, kind.n]],
@@ -161,7 +179,7 @@ enum Qwen4ExpPrefillDense {
         jobs += attention.map { (.qsaQ, $0.qProj) }
         jobs += attention.map { (.qsaO, $0.oProj) }
 
-        var next = [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear, variant: Variant)]()
+        var next = [ObjectIdentifier: Entry]()
         var byKind = [Kind: [(Linear, QuantizedLinear)]]()
         var same = [Kind: Int]()
         var different = [Kind: Int]()
@@ -171,17 +189,24 @@ enum Qwen4ExpPrefillDense {
             else { continue }
             byKind[kind, default: []].append((linear, q))
         }
-        var chosenVariant = [Kind: Variant]()
+        var chosenMeta = [Kind: String]()
         for kind in Kind.allCases {
             guard let list = byKind[kind], !list.isEmpty else { continue }
             let picked = selectVariant(kind: kind, banks: list)
-            chosenVariant[kind] = picked
+            let bestBand = selectBand(kind: kind, banks: list, variant: picked)
+            let minTail = detectMinTailRows(
+                kind: kind, banks: list, variant: picked, bandVal: bestBand)
+            chosenMeta[kind] = "\(picked.label)/b\(bestBand)/t\(minTail)"
             for (linear, q) in list {
-                if verify(kind, linear, q, variant: picked) {
-                    next[ObjectIdentifier(linear)] = (kind, q, picked)
+                if verify(kind, linear, q, variant: picked, bandVal: bestBand) {
+                    next[ObjectIdentifier(linear)] = Entry(
+                        kind: kind, bank: q, variant: picked, band: bestBand, minTailRows: minTail)
                     same[kind, default: 0] += 1
-                } else if picked != .stock, verify(kind, linear, q, variant: .stock) {
-                    next[ObjectIdentifier(linear)] = (kind, q, .stock)
+                } else if picked != .stock,
+                    verify(kind, linear, q, variant: .stock, bandVal: band)
+                {
+                    next[ObjectIdentifier(linear)] = Entry(
+                        kind: kind, bank: q, variant: .stock, band: band, minTailRows: 513)
                     same[kind, default: 0] += 1
                 } else {
                     different[kind, default: 0] += 1
@@ -192,7 +217,7 @@ enum Qwen4ExpPrefillDense {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let list = Kind.allCases.map { kind -> String in
             let bad = different[kind] ?? 0
-            let v = chosenVariant[kind]?.label ?? "-"
+            let v = chosenMeta[kind] ?? "-"
             return "\(kind.name)[\(v)] \(same[kind] ?? 0) of \(jobs.filter { $0.0 == kind }.count)"
                 + (bad > 0 ? " (\(bad) DIFFERENT, stock)" : "")
         }
@@ -259,9 +284,73 @@ enum Qwen4ExpPrefillDense {
         return best
     }
 
+    private static func selectBand(
+        kind: Kind, banks: [(Linear, QuantizedLinear)], variant: Variant
+    ) -> Int {
+        guard bandRaceEnabled, !bandExplicit, let first = banks.first else { return band }
+        let raceCount = min(banks.count, kind.k * kind.n >= 16_000_000 ? 3 : 6)
+        let raceBanks = (0 ..< raceCount).map { banks[$0 * banks.count / raceCount].1 }
+        let x512 = MLXRandom.normal(
+            [512, kind.k], key: MLXRandom.key(UInt64(8450 + kind.rawValue))
+        ).asType(.bfloat16)
+        eval(x512)
+        var cur = band
+        for cand in [1, 4, 8] where cand != cur {
+            guard verify(kind, first.0, first.1, variant: variant, bandVal: cand) else { continue }
+            let outcome = try? withError { error -> (Bool, Double) in
+                let r = try Qwen4ExpHCPrefillNax.coldRace(
+                    pairs: 10, warmup: 2, cutoff: 0.985
+                ) { alt in
+                    let b = alt ? cand : cur
+                    return raceBanks.map { run(kind, $0, x512, variant: variant, bandVal: b) }
+                }
+                try error.check()
+                return r
+            }
+            if let (won, ratio) = outcome {
+                let msg = String(
+                    format: "[qwen4-prefill-dense-band] %@ b%d vs b%d: ratio=%.4f\n",
+                    kind.name, cand, cur, ratio)
+                FileHandle.standardError.write(Data(msg.utf8))
+                if won { cur = cand }
+            }
+        }
+        return cur
+    }
+
+    private static func detectMinTailRows(
+        kind: Kind, banks: [(Linear, QuantizedLinear)], variant: Variant, bandVal: Int
+    ) -> Int {
+        guard tailEnabled, let first = banks.first, let last = banks.last else { return 513 }
+        let checkBanks = first.1 === last.1 ? [first] : [first, last]
+        func tailMatches(_ rowsList: [Int]) -> Bool {
+            (try? withError { error -> Bool in
+                var want = [MLXArray](), got = [MLXArray]()
+                for (bi, pair) in checkBanks.enumerated() {
+                    let flat = MLXRandom.normal(
+                        [512, kind.k], key: MLXRandom.key(UInt64(8600 + kind.rawValue * 8 + bi))
+                    ).asType(.bfloat16)
+                    for r in rowsList {
+                        let sub = contiguous(flat[..<r])
+                        want.append(
+                            Qwen4ExpAffineQMM.apply(pair.0, sub.reshaped([1, r, kind.k]))
+                                .reshaped([r, kind.n]))
+                        got.append(run(kind, pair.1, sub, variant: variant, bandVal: bandVal))
+                    }
+                }
+                try error.check()
+                return try Qwen4ExpGDNPrefill.sameBits(got, want)
+            }) ?? false
+        }
+        guard tailMatches([377, 275]) else { return 513 }
+        guard tailMatches([193, 129]) else { return 257 }
+        return tailMatches([97, 65]) ? 65 : 129
+    }
+
     /// Today's path against this kernel, whole window and both parts.
     private static func verify(
-        _ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, variant: Variant = .stock
+        _ kind: Kind, _ linear: Linear, _ q: QuantizedLinear, variant: Variant = .stock,
+        bandVal: Int = band
     ) -> Bool {
         (try? withError { error -> Bool in
             var want = [MLXArray]()
@@ -274,11 +363,11 @@ enum Qwen4ExpPrefillDense {
                     .reshaped([512, kind.n])
                 want += [stock, stock]
                 got += [
-                    run(kind, q, flat, variant: variant),
+                    run(kind, q, flat, variant: variant, bandVal: bandVal),
                     concatenated(
                         [
-                            run(kind, q, flat[..<h], variant: variant),
-                            run(kind, q, flat[h...], variant: variant),
+                            run(kind, q, flat[..<h], variant: variant, bandVal: bandVal),
+                            run(kind, q, flat[h...], variant: variant, bandVal: bandVal),
                         ], axis: 0),
                 ]
             }

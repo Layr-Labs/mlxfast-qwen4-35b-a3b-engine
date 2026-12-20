@@ -655,6 +655,10 @@ enum Qwen4ExpWideGroupTail {
 
     // Split 0-spill shared down + packet-specialized routed down (C=1/2/4, compact BF16 xraw).
     // Bit-identical to `tail_load_vector` + `gt_decode4/8` + `gt_qdot4/8` across all GT_FORM modes.
+    // Pair independent output steps without duplicating the entire eight-step packet.
+    private static let packetLoop =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ROUTED_PACKET_UNROLL")
+        ? "unroll_count(2)" : "unroll(disable)"
     static let splitPacketHeader = """
         template <typename T>
         __attribute__((always_inline)) inline float gt_load_bf16(
@@ -699,7 +703,7 @@ enum Qwen4ExpWideGroupTail {
         #if GT_FORM == 2
           const uint lut = mt_r[lane];
         #endif
-          #pragma clang loop unroll(disable)
+          #pragma clang loop \(packetLoop)
           for (uint i = 0; i < uint(NR); ++i) {
             const uint n0 = nb + i * uint(R), first = ebase + n0;
         #if GT_FORM == 2
@@ -751,7 +755,10 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    // Dedicated 0-spill wide-amortized 8-bit shared down (ST=4, R=2, NR=16; SG=8/12 SGs share L1).
+    // Expose two independent row pairs at a time in the shared 8-bit projection.
+    private static let sharedLoop =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_DOWN_UNROLL")
+        ? "unroll_count(2)" : "unroll(disable)"
     static let splitSharedSource = """
         constexpr uint ST = 4u, R = 2u, NR = 16u, TILES = 2048u / (R * NR);
         const uint z = threadgroup_position_in_grid.z;
@@ -777,7 +784,7 @@ enum Qwen4ExpWideGroupTail {
           }
           sum0[j] = s0; sum1[j] = s1;
         }
-        #pragma clang loop unroll(disable)
+        #pragma clang loop \(sharedLoop)
         for (uint i = 0; i < NR; ++i) {
           const uint n0 = nb + i * R;
           float acc[ST * R];

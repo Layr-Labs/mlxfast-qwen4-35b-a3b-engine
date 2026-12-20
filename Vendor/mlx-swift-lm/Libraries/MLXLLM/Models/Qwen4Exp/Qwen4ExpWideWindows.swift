@@ -392,6 +392,10 @@ enum Qwen4ExpGDNWideSplit {
         if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
         else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
         """
+    // Expose the independent rows while retaining the parent's time-loop prefetch.
+    private static let unroll =
+        Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_UNROLL")
+        ? #"_Pragma("clang loop unroll(full)")"# : ""
     private static let recurrenceSource = """
         constexpr int HV = 32;
         constexpr int D = 128; using V = metal::vec<T, 4>;
@@ -420,9 +424,11 @@ enum Qwen4ExpGDNWideSplit {
             nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
           }
           float kv_mem[4], out[4];
+          \(unroll)
           for (int r = 0; r < 4; ++r) {
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
+            \(unroll)
             for (int i = 0; i < 4; ++i) state[r][i] = state[r][i] * g_v;
             const float s0 = fma(state[r][0], k_vec[0], 0.0f);
             const float c1 = state[r][1] * k_vec[1];
@@ -434,9 +440,11 @@ enum Qwen4ExpGDNWideSplit {
             kv_mem[r] = s2 + (state[r][3] * k_vec[3] - e2);
           }
           qwen4_all_sum4(kv_mem + 0, lane);
+          \(unroll)
           for (int r = 0; r < 4; ++r) {
             const float delta = (static_cast<float>(v_vec0[r]) - kv_mem[0 + r]) * beta_v;
             float o_ = 0.0f;
+            \(unroll)
             for (int i = 0; i < 4; ++i) { state[0 + r][i] = state[0 + r][i] + k_vec[i] * delta; o_ += state[0 + r][i] * q_vec[i]; }
             out[0 + r] = o_;
           }
@@ -445,6 +453,7 @@ enum Qwen4ExpGDNWideSplit {
           yp += HV * D;
         }
         device float* so = state_final + (hv * D + row) * D;
+        \(unroll)
         for (int r = 0; r < 4; ++r) *(device float4*)(so + r * D + 4 * lane) = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
         """
     private static let normSource = """
