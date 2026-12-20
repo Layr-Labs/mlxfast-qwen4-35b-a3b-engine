@@ -1859,7 +1859,7 @@ final class Qwen4ExpPLELayer: Module {
         // partial acceptance from the two input strips. Both convolution
         // forms have already been checked by the PLE preparation step.
         let context = tables.contextLen
-        if batch == 1, (2 ... 4).contains(width), context > 0, shortConvStateLen > 0,
+        if batch == 1, width >= 2, context > 0, shortConvStateLen > 0,
             Qwen4ExpGDNDeferred.active(positions: width),
             let fast = Qwen4ExpPLEConvKernel.applyForward(
                 hidden: hidden, gated: gated, normed: normed, convState: convState,
