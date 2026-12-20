@@ -1084,9 +1084,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             let rearm = Qwen4ExpInlineMTPAssistant.wideRearmWindows
             guard rearm > 0 else { return false }
             if copySpansBroken == 2 {
-                // One more wide round after the second break, only for a request
-                // whose first post-break wide round held and before it runs one
-                // in this span.
+                // After the second break, allow one more burst only if the
+                // previous span completed at least one.
                 let second = Qwen4ExpInlineMTPAssistant.wideRearmSecondWindows
                 guard second > 0, firstSpanBursts >= 1,
                     postBreakBurstsCompleted == firstSpanBursts
@@ -2568,14 +2567,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return maximumDraftTokens ?? Self.defaultMaximumDraftTokens
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM` (default 4; `0/off/false/no` disables):
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM` (default 2; `0/off/false/no` disables):
     /// after one broken copy span, re-admit 32-row copied verification once
     /// this many consecutive full four-row copy windows hold (with at least 24
     /// copied drafts held overall), in bursts of `wideRearmBurst` wide rounds
     /// separated by `wideRearmReprobeWindows` narrow windows
-    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 2; `1` restores one
-    /// wide round per burst). Proposals/width
-    /// only; target verifies every committed token. Read once.
+    /// (`DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST`, default 3; `2` restores the
+    /// two-round burst). Only the proposal width changes. The target still
+    /// verifies every committed token. Read once.
     static let wideRearmWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2585,9 +2584,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return value
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND` (default 2; `0/off/false/no`
-    /// disables): after a second broken copy span, re-admit one 32-row copied
-    /// verification once this many consecutive full four-row copy windows hold,
-    /// only when a post-break wide round already held after the first break.
+    /// disables): after a second broken copy span, allow one more burst after
+    /// this many clean four-row windows, only if at least one burst completed
+    /// between the first and second breaks.
     /// Proposals/width only; target verifies every committed token. Read once.
     static let wideRearmSecondWindows: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_SECOND"]?
@@ -2600,7 +2599,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
     static let wideRearmReprobeWindows: Int = {
@@ -2621,6 +2620,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// drafts and the margin. Any other state: the eight-window rule.
     /// Proposals/width only; the target verifies every committed token.
     static let wideSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_SEAM")
+    static let narrowAtSeam = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_NARROW_AT_SEAM")
     static let wideSeamMargin: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_MARGIN", 4)
     static let wideSeamReach: Int = wideSeamCount("DARKBLOOM_QWEN4_MTP_WIDE_SEAM_REACH", 128)
     private static func wideSeamCount(_ key: String, _ fallback: Int) -> Int {
@@ -2662,16 +2662,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     static func wideWidthPays(
-        state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
+        state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0, ahead: Int = 0
     ) -> Bool {
         guard let state = state as? RequestState else { return false }
-        if width == 32 { return state.wideCopyReady(ahead: 2 * projectedPairs) }
+        if width == 32 {
+            return state.wideCopyReady(ahead: 2 * projectedPairs)
+                && !narrowRepeat(state, ahead: ahead + 8 * projectedPairs)
+        }
         // Wider rounds (`CBv2CopiedWide.widths`) only inside one unbroken copy
         // span: a break wastes the whole window. Proposals/width only.
         guard width > 32, CBv2CopiedWide.widths.contains(width),
             canExtendWide(state)
         else { return false }
         return state.wideCopyReady(ahead: 2 * projectedPairs)
+    }
+
+    private static func narrowRepeat(_ state: RequestState, ahead: Int, minimum: Int = 0) -> Bool {
+        guard wideSeam, narrowAtSeam, state.copySpansBroken == 0,
+            let copy = state.contextCopy, copy.count == state.committedHostEnd
+        else { return false }
+        return copy.nearSeam(ahead: ahead, width: 32, minimum: minimum)
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -4359,7 +4369,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         // cannot adopt. Only suppress that lookahead on a capable target.
         // The planner still checks the actual proposal and all constraints.
         if ahead >= 2, depth == 3, state.wideCopyReady(ahead: 2),
-            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7)
+            target.cbv2ServesWideVerify(width: 32, position: copy.count + 7),
+            // Only restore the next pair's lead if all eight rows fit before the seam.
+            !Self.narrowRepeat(state, ahead: 8, minimum: 8)
         {
             return nil
         }
@@ -4477,7 +4489,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
             CBv2CopiedWide.widths.contains(width) && CBv2CopiedWide.widths.contains(depth + 1)
             && Self.wideSeamAdmits(state: state, copy: copy, ahead: depth + 1, width: width)
         let opens =
-            (Self.wideWidthPays(state: state, width: width) || seamOpens)
+            (Self.wideWidthPays(state: state, width: width, ahead: depth + 1) || seamOpens)
             && state.copyPrefixMissCooldown == 0 && state.pairPays()
         // Below 48 held drafts `wideCopySpan` also needs the post-commit raw anchor match, which is
         // not known yet: no lead there (an unadopted lead ends leads for the request).
