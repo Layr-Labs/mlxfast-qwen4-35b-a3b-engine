@@ -5789,6 +5789,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.prepareResident(model.layers)
+        Qwen4ExpPrefillShared.prepareResident(model.layers)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)

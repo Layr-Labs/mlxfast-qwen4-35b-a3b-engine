@@ -383,7 +383,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     private static let wideQ8SingleKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert((W == 64 || W == 96 || W == 104) && W % TPG == 0, "w");
+static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
 
@@ -571,8 +571,10 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
         // Share the activation and precomputed sums across row tiles.
         // Keep the existing choice unless the alternate traversal wins.
-        if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"), k == 2048, w == 24 || w == 64 || w == 104,
-            let p = makeSumPair(w: w, k: k, n: n, r: 8, t: 4, sg: w == 104 && n > 8192 ? 8 : 4, striped: true),
+        let rowGroups = (w == 128 && n >= 8192) || (w == 104 && n > 8192) ? 8 : 4
+        if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"),
+            w == 128 || (k == 2048 && (w == 24 || w == 64 || w == 104)),
+            let p = makeSumPair(w: w, k: k, n: n, r: 8, t: 4, sg: rowGroups, striped: true),
             improves(p, over: best, label: label + " row stripe")
         {
             best = p
@@ -919,7 +921,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     }
                     FileHandle.standardError.write(Data("[qwen4-triplet] \(k)x\(n) banks=\(all.count) checked=\(checked)\n".utf8))
                 }
-                for w in [24, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     var cands: [(String, MLXFast.MLXFastKernel.Launch)] = [
                         ("single4", makeWideQ8(w, r: 4, f32x: 1)),
                     ]
@@ -927,7 +929,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         cands.append(("single8_f32x", makeWideQ8(w, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(w, r: 8, f32x: 0)))
                         if stripedQ8 {
-                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: w == 24 ? 3 : (k == 2048 ? 13 : 2))))
+                            let parts = w == 24 ? 3 : (w == 128 ? 4 : (k == 2048 ? 13 : 2))
+                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: parts)))
+                            if w == 128 {
+                                cands.append(("stripe8_p2", makeWideQ8(w, r: 8, f32x: 1, parts: 2)))
+                            }
                         }
                     }
                     let exact = cands.filter { identicalRows(w, $0.1) }
@@ -956,7 +962,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 // The single-read launches below race the pick above at 64 and 96 rows and
                 // serve a shape only where they are exact and faster.
                 if wideQ8SingleMode != "off" {
-                    for rows in [64, 96, 104] where CBv2CopiedWide.widths.contains(rows) {
+                    for rows in [64, 96, 104, 128] where CBv2CopiedWide.widths.contains(rows) {
                         if let pick = prepareWideQ8Single(
                             w: rows, k: k, n: n, all: all, reference: reference,
                             incumbent: kept[q8Key(rows, k, n)])
@@ -965,7 +971,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         }
                     }
                 }
-                for w in [24, 64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
                     summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent)
@@ -1021,7 +1027,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             } else {
                 specs.append(("r4_t4_f32", 4, 4, 1))
             }
-        } else if w == 104 {
+        } else if w == 104 || w == 128 {
             specs.append(("wf_r4_t8_f32", 4, 8, 1))
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
@@ -1363,6 +1369,18 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             if ratio > 0.9 { passed.remove(short) }
             FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] opening %d vs 32 rows: ratio=%.3f -> %@\n", short, ratio, ratio > 0.9 ? "32" : "used").utf8))
         }
+        // A single wide pass has to beat the existing split on this
+        // device. Compare at the same total row count, including SDPA.
+        if passed.contains(128) {
+            let split = passed.contains(24) && passed.contains(104) ? [24, 104] : [32, 96]
+            func cost(_ w: Int) -> Double { (tot[w] ?? 0) * 0.5 + (sdpaAdd[w] ?? 0) }
+            let base = split.reduce(0.0) { $0 + cost($1) }
+            let ratio = base > 0 ? cost(128) / base : 9.9
+            if !split.allSatisfy({ passed.contains($0) }) || !(ratio > 0 && ratio < 0.955) {
+                passed.remove(128)
+            }
+            FileHandle.standardError.write(Data(String(format: "[qwen4-wide-race] 128 vs split %.4f -> %@\n", ratio, passed.contains(128) ? "used" : "split").utf8))
+        }
         stateLock.withLock { racedOK = passed }
         planeHead.resetPair8State()
     }
@@ -1398,9 +1416,64 @@ extension Qwen4ExpTextModel: CBv2MTPWideVerifyServing {
     package func cbv2ServesWideVerify(width: Int, position: Int) -> Bool {
         Qwen4ExpWideWindow.serves(width: width, position: position, tokenBudget: configuration.indexerBudget)
     }
+
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {
+        Qwen4ExpWidePrewarm.run(width: width, configuration: configuration, while: busy)
+    }
 }
 extension Qwen4ExpModel: CBv2MTPWideVerifyServing {
     package func cbv2ServesWideVerify(width: Int, position: Int) -> Bool {
         languageModel.cbv2ServesWideVerify(width: width, position: position)
+    }
+
+    package func cbv2PrewarmWideVerify(width: Int, while busy: () -> Bool) {
+        languageModel.cbv2PrewarmWideVerify(width: width, while: busy)
+    }
+}
+
+/// The buffers a wide round's first two layers allocate, as bytes per window row (35B-A3B shapes:
+/// GDN conv and capture buffers, the layer-0 table rows, expert rows). Exact sizes only.
+enum Qwen4ExpWidePrewarm {
+    static let layers: [(bytes: Int, extraRows: Int, count: Int)] = [
+        (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 0, 3), (8192, 0, 3),
+        (4096, 0, 6), (1024, 0, 1),
+        (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
+        (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
+    ]
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 24, the first layer; at most 50).
+    static let capBytes: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREWARM_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return min(50, max(0, raw.flatMap { Int($0) } ?? 24)) << 20
+    }()
+
+    static func run(width: Int, configuration: Qwen4ExpTextConfiguration, while busy: () -> Bool) {
+        guard width > 0, configuration.hiddenSize == 2048, configuration.linearConvKernelDim == 4,
+            configuration.linearNumKeyHeads * configuration.linearKeyHeadDim == 2048,
+            configuration.linearNumValueHeads * configuration.linearValueHeadDim == 4096
+        else { return }
+        var sizes: [Int] = []
+        var total = 0
+        fill: for entry in layers {
+            for _ in 0 ..< entry.count {
+                let bytes = (width + entry.extraRows) * entry.bytes
+                guard total + bytes <= capBytes else { break fill }
+                sizes.append(bytes)
+                total += bytes
+            }
+        }
+        // Skip when memory is tight.
+        guard Memory.activeMemory + total <= Memory.memoryLimit / 10 * 9,
+            let largest = sizes.max(), let source = calloc(largest, 1)
+        else { return }
+        defer { free(source) }
+        let bytes = source.assumingMemoryBound(to: UInt8.self)
+        var held: [MLXArray] = []
+        held.reserveCapacity(sizes.count)
+        for size in sizes {
+            guard busy() else { break }
+            held.append(MLXArray(UnsafeBufferPointer(start: bytes, count: size), [size]))
+        }
+        // `held` ends here: each buffer returns to the cache.
     }
 }

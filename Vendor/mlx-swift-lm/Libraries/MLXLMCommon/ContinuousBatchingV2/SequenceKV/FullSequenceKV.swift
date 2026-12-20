@@ -82,6 +82,12 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     /// don't immediately grow the buffer.
     static let initialSlack = 256
 
+    /// A first allocation past the initial capacity keeps `initialSlack` rows too, so the next
+    /// round's direct write needs no blocking regrow. `DARKBLOOM_CBV2_KV_DIRECT_SLACK=0`: exact.
+    static let directSlack =
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_KV_DIRECT_SLACK"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) == "0" ? 0 : initialSlack
+
     public private(set) var absoluteOffset: Int = 0
     public var retainedCount: Int { absoluteOffset }
 
@@ -205,7 +211,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
                 capacity = nc; directBackingRealized = false
             }
         } else {
-            capacity = min(maxLength, max(capacity, absoluteOffset + n))
+            capacity = min(maxLength, max(capacity, absoluteOffset + n + Self.directSlack))
             guard let zk = try? MLXArray.cbv2HostZeros([1, kvHeads, capacity, headDim], dtype: dtype),
                 let zv = try? MLXArray.cbv2HostZeros([1, kvHeads, capacity, valueHeadDim], dtype: dtype)
             else { return nil }
@@ -314,7 +320,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     private func ensureCapacity(_ needed: Int, keyTemplate: MLXArray, valueTemplate: MLXArray) {
         if keys == nil {
-            capacity = min(maxLength, max(capacity, needed))
+            capacity = min(maxLength, max(capacity, needed + Self.directSlack))
             keys = MLXArray.zeros(
                 [1, kvHeads, capacity, keyTemplate.dim(3)], dtype: keyTemplate.dtype)
             values = MLXArray.zeros(

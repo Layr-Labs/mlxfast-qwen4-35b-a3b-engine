@@ -984,7 +984,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
     }
 
+    /// A copied round never consumes its own head. Retain its inputs, not
+    /// predictions. If needed later, run the identical prime, single carry,
+    /// and rectangular folds in their original order, including rejected rows.
+    final class DelayedWindow {
+        let input: MLXArray
+        let hidden: MLXArray
+        let drafts: [Int]
+        var verify: (
+            hidden: MLXArray, tokens: MLXArray, drafts: MLXArray, selection: CBv2MTPPrefoldSelection?
+        )?
+        var accepted: (tokens: MLXArray, hidden: MLXArray)?
+        init(_ input: MLXArray, _ hidden: MLXArray, _ drafts: [Int]) {
+            self.input = input
+            self.hidden = hidden
+            self.drafts = drafts
+        }
+    }
+
     final class RequestState: CBv2MTPCopyWindowState, CBv2MTPRequestResidencyReporting {
+        var delayedPrime = false
+        var delayedWindows: [DelayedWindow] = []
+        var delayedCurrent: DelayedWindow?
+        var delayedRows = 0
         let owner: ObjectIdentifier
         var caches: [any KVCache]
         var backlogHidden: [MLXArray] = []
@@ -1233,7 +1255,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 committedCache)
             let (total, backlogOverflow) = withCache.addingReportingOverflow(
                 backlogInputCount)
-            return baseOverflow || cacheOverflow || backlogOverflow ? Int.max : total
+            let (withDelayed, delayedOverflow) = total.addingReportingOverflow(
+                delayedRows + (delayedCurrent == nil ? 0 : 1))
+            if delayedOverflow { return Int.max }
+            return baseOverflow || cacheOverflow || backlogOverflow ? Int.max : withDelayed
         }
 
         /// Also true before a round whose drafts will be copied from the
@@ -1275,7 +1300,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         // Priming and the gathered shortlist can also retain buffers beyond
         // the measured roots. Keep the partial-byte flag until release.
         var hasUnmeasuredResidency: Bool {
-            prefold?.cacheOnly == true || heldPrefold != nil || primedPrompt != nil
+            delayedPrime || !delayedWindows.isEmpty || delayedCurrent != nil
+                || prefold?.cacheOnly == true || heldPrefold != nil || primedPrompt != nil
                 || draftListRows != nil || draftListColumns != nil || !draftListCaches.isEmpty
         }
 
@@ -1323,6 +1349,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
 
         func clearAll() {
+            delayedPrime = false
+            delayedCurrent = nil
+            delayedWindows.removeAll()
+            delayedRows = 0
             prefold = nil
             heldPrefold = nil
             primedPrompt = nil
@@ -2411,6 +2441,76 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let primeAhead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_AHEAD")
     /// Shorter prompt histories stay with the first round.
     static let primeAheadMinimumTokens = 16
+    static let longOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LONG_OPENING")
+    static let omitCopyToken = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OMISSION")
+    /// Avoid computing unused head rows on a fresh long copy. Set to 0 for
+    /// the eager prime and eager verification folds.
+    static let delayWideHead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DELAY_WIDE_HEAD")
+
+    /// This is bounded to two consecutive wide copies over one fresh prompt.
+    /// A planning probe may ask for a draft after a realignment. In that case
+    /// materialize history before consulting the head, exactly as for a break.
+    private func settleDelayed(_ state: RequestState) {
+        guard state.delayedPrime, !state.roundInFlight else { return }
+        let replay = RequestState(
+            owner: state.owner, caches: state.caches, coldPromptReplayEligible: false)
+        replay.backlogTokens = state.backlogTokens
+        replay.backlogHidden = state.backlogHidden
+        replay.targetHiddenFrontier = state.targetHiddenFrontier
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        let initial = primeObservedPromptHistory(requestState: replay)
+        eval(initial)
+        state.delayedPrime = false
+        state.backlogTokens = replay.backlogTokens
+        state.backlogHidden = replay.backlogHidden
+        state.primedPrompt = state.delayedWindows.isEmpty ? replay.primedPrompt : nil
+        state.coldPromptReplayEligible = false
+        if let first = state.delayedWindows.first {
+            state.targetHiddenFrontier = nil
+            let output = moduleForwardLast(
+                hidden: first.hidden, tokens: first.input, cache: replay.caches)
+            eval([output.mixed, output.residual]
+                + replay.caches.flatMap { $0.innerState() } + replay.qwen4Sidecars)
+        }
+        for part in state.delayedWindows {
+            guard let accepted = part.accepted else {
+                preconditionFailure("Only committed copy windows can be replayed")
+            }
+            replay.prefold = nil
+            replay.roundValidHistoryOffset = replay.cacheOffset
+            replay.roundBaseOffset = replay.cacheOffset
+            replay.roundCopy = part.drafts
+            replay.roundDraftSteps = part.drafts.count
+            replay.singleRequestCopyDepth = part.drafts.count
+            replay.roundInFlight = true
+            if let (hidden, tokens, drafts, selection) = part.verify,
+                let roots = prefoldSelectedVerifyWindow(
+                    targetHidden: hidden, targetTokens: tokens, draftTokens: drafts,
+                    requestState: replay, selection: selection),
+                let folded = replay.prefold
+            {
+                eval(roots)
+                let kept = accepted.tokens.dim(1) + 1
+                trim(state: replay, to: folded.baseOffset + kept)
+                folded.keptRows = kept
+                if kept > 1 {
+                    folded.committedTokens = accepted.tokens
+                    folded.committedHidden = accepted.hidden
+                }
+            } else if accepted.tokens.dim(1) > 0 {
+                state.backlogTokens.append(accepted.tokens)
+                state.backlogHidden.append(accepted.hidden)
+            }
+            replay.clearRound()
+        }
+        // These are references to the live cache rows. All writes use the
+        // standard attention and trim paths, including the indexer sidecars.
+        state.prefold = replay.prefold
+        state.roundBaseOffset = state.cacheOffset
+        state.roundValidHistoryOffset = state.cacheOffset
+        state.delayedWindows.removeAll()
+        state.delayedRows = 0
+    }
     static let primeHeadRoom = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PRIME_HEADROOM")
 
     /// The final prompt chunk was observed: run the head over the queued
@@ -2439,6 +2539,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 backlog: state.backlogTokens, chunkTokens: primeChunkTokens),
             state.backlogInputCount >= Self.primeAheadMinimumTokens
         else { return [] }
+        if Self.delayWideHead, Self.wideSeam, Self.prefoldSkipsHeadOnCopy,
+            !Self.roundLog, compactsHistory, Self.shortlistSize == nil,
+            Self.resolvedPrefold(
+                modelType: target.configuration.modelType, override: Self.prefoldOverride),
+            prefoldStorage.forTesting == nil, mtp.layers.count == 1, !mtp.layers[0].hasPLE,
+            let attention = mtp.layers[0].selfAttn,
+            state.backlogInputCount < attention.indexer.tokenBudget - 2 * CBv2CopiedWide.maximumWidth,
+            let copy = state.contextCopy, !copy.isPaused,
+            copy.count == state.committedHostEnd,
+            copy.seamSource(depth: Self.wideSeamReach, margin: Self.wideSeamMargin) != nil
+        {
+            state.delayedPrime = true
+            return []
+        }
         let hidden =
             state.backlogHidden.count == 1
             ? state.backlogHidden[0] : concatenated(state.backlogHidden, axis: 1)
@@ -2557,7 +2671,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return hit.proposal
         }
         let result: (drafts: [Int], short: Bool, tiny: Bool)
-        if !Qwen4ExpMTPContextCopy.gatesOnHead {
+        if Self.omitCopyToken, state.delayedPrime, state.delayedWindows.count == 1,
+            state.copySpansBroken == 1, state.copyWindowsBroken == 1,
+            state.copyBreakCounted, state.copyPrefixMissCooldown == 0,
+            state.committedHostEnd == copy.count,
+            limit > Self.qwen4MoEMaximumDraftTokens,
+            CBv2CopiedWide.widths.contains(limit + 1),
+            let continuation = copy.continuationAfterOmission(
+                depth: limit, margin: Self.wideSeamMargin)
+        {
+            result = (continuation, false, false)
+        } else if !Qwen4ExpMTPContextCopy.gatesOnHead {
             let p = copy.proposeRound(limit: limit)
             result = (p.drafts, p.short, false)
         } else {
@@ -2582,6 +2706,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// scored twice and the width gate sees its confidence. The host waits for
     /// the result (the cost of this source).
     private func consultedHead(_ state: RequestState) -> (token: Int, probability: Float)? {
+        if !state.delayedWindows.isEmpty { settleDelayed(state) }
         guard let prefold = state.prefold, prefold.keptRows != nil else { return nil }
         if prefold.draft == nil {
             guard let mixed = prefold.mixed else { return nil }
@@ -2814,6 +2939,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.copyPrefixMissCooldown == 0, state.pairPays()
         else { return nil }
         if Self.seamForbids(copy, width: width) { return nil }
+        // When just one block fits before the repeat, require at least
+        // half that remaining span in exact consecutive history. A longer
+        // source still needs one whole block of evidence. Measure on the
+        // committed host view, then check again with the actual carry.
+        func openingRun(_ remaining: Int) -> Int {
+            guard remaining >= Self.wideSeamMargin else { return width }
+            let usable = remaining - Self.wideSeamMargin
+            guard usable >= width, usable < 2 * width else { return width }
+            return max(Qwen4ExpMTPContextCopy.maximumMatch, (usable + 1) / 2)
+        }
+        if width == 128, Self.longOpening, Self.wideSeam,
+            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
+            state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
+            copy.count == state.committedHostEnd,
+            let remaining = copy.seamRemaining(),
+            let raw = copy.unambiguousOpening(
+                minLength: Qwen4ExpMTPContextCopy.maximumMatch, lookahead: width - 1,
+                margin: Self.wideSeamMargin, requiredRun: openingRun(remaining)),
+            let seam = copy.seamSource(
+                depth: max(width - 1, Self.wideSeamReach), margin: Self.wideSeamMargin),
+            seam.prefix(width - 1).elementsEqual(raw)
+        { return true }
         if Self.wideWidthPays(state: requestState, width: width) { return false }
         // The short opening replaces the 32-row one wherever the target serves it.
         if width == 32, let opening = CBv2CopiedWide.opening, state.copyWindowsHeld == 0,
@@ -2959,6 +3106,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return (draft, hidden)
         }
         if isFirstStep { state.heldPrefold = nil }
+        // Only the engine's exact single-request path can set this depth.
+        // Draft proposals, target validation and prefix accounting stay eager.
+        if isFirstStep, state.delayedPrime {
+            if state.copiesFullLongWindow, !state.roundCopyTiny,
+                state.delayedWindows.count < 2,
+                let depth = state.singleRequestCopyDepth, state.roundCopy.count == depth,
+                CBv2CopiedWide.widths.contains(depth + 1)
+            {
+                let draft = MLXArray([Int32(state.roundCopy[0])])
+                state.delayedCurrent = DelayedWindow(tokens, hidden, state.roundCopy)
+                state.roundInFlight = true
+                state.roundRoots.append(draft)
+                state.roundStepCopied = true
+                state.roundDraftSteps = 1
+                return (draft, hidden)
+            }
+            settleDelayed(state)
+        }
         if isFirstStep, state.prefold != nil {
             if let consumed = consumePrefold(tokens: tokens, hidden: hidden, state: state) {
                 return consumed
@@ -3957,7 +4122,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let (logicalInputBase, overflow) = state.logicalInputBase
             .addingReportingOverflow(state.roundSkippedColdInputCount)
         precondition(!overflow, "Lightning MTP logical input frontier overflowed")
-        if let prefold = state.prefold, prefold.keptRows == nil,
+        var settleAfterCommit = false
+        if let part = state.delayedCurrent {
+            state.delayedCurrent = nil
+            part.accepted = (committedDraftTokens, committedTargetHidden)
+            state.delayedWindows.append(part)
+            state.delayedRows += committedDraftCount + 1
+            settleAfterCommit = part.verify == nil || committedDraftCount != part.drafts.count
+        } else if let prefold = state.prefold, prefold.keptRows == nil,
             committedDraftCount + 1 <= prefold.width,
             state.cacheOffset == prefold.baseOffset + prefold.width
         {
@@ -4037,6 +4209,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.primedPrompt = nil
         state.clearRound()
         state.logicalInputBase = logicalInputBase
+        if settleAfterCommit { settleDelayed(state) }
     }
 
     /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` (diagnostic, DEBUG builds only): one
@@ -4078,6 +4251,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             !state.isReleased, state.roundInFlight
         else { return }
         if Self.roundLog { logRound(state, kept: 0, outcome: "discard") }
+        if let part = state.delayedCurrent {
+            let opening = state.delayedWindows.isEmpty
+            state.delayedCurrent = nil
+            state.clearRound()
+            settleDelayed(state)
+            revertPrefold(state)
+            if opening { state.targetHiddenFrontier = nil }
+            state.backlogHidden.append(part.hidden)
+            state.backlogTokens.append(part.input)
+            return
+        }
 
         state.prefold = nil
         state.heldPrefold = nil
@@ -4265,6 +4449,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         let skipHead = Self.prefoldSkipsHeadOnCopy && !state.roundCopy.isEmpty
             && state.roundCopy.count >= width - 1
             && (!state.roundCopyShort || Self.prefoldSkipsShortCopies)
+        if let pending = state.delayedCurrent {
+            pending.verify = (targetHidden, targetTokens, draftTokens, selection)
+            Qwen4ExpFinalHCFused.discardCachedMixed(
+                for: target.model.hyperConnectionMixer, hyper: targetHidden)
+            return nil
+        }
         let cacheOnly = skipHead && canPrefoldCacheOnly(state, base: base, width: width)
         // This round's chained proposals' rows go; the window's target rows
         // take their place (the verification read them already).
@@ -4394,6 +4584,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// committed pairs return to the backlog, exactly the state an ordinary
     /// finalize leaves. A prefold still in its round is left to the round.
     func revertPrefold(_ state: RequestState) {
+        settleDelayed(state)
         guard let prefold = state.prefold, prefold.keptRows != nil, !state.roundInFlight else {
             return
         }
@@ -4635,7 +4826,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         else { return nil }
         let shortfall = state.openingShortfall
         let projectedOpening = Self.openingLead && depth + 1 == CBv2CopiedWide.opening
-            && width == CBv2CopiedWide.maximumWidth && state.roundCopy.count == depth
+            && width == 104 && state.roundCopy.count == depth
             && state.copyWindowsHeld == 0 && state.copiedTokensHeld == 0
             && state.copyWindowsBroken == 0 && state.copySpansBroken == 0
             && state.nonCopyRounds == 0 && copy.count == state.committedHostEnd
