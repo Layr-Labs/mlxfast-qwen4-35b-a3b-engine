@@ -645,6 +645,7 @@ final class Qwen4ExpGatedResidual: Module {
 
     func mix(_ hyperInput: MLXArray) -> MLXArray {
         if wideChunks(hyperInput) {
+            if let y = Qwen4ExpFinalHCFused.applyWide(self, hyperInput) { return y }
             if let f = Qwen4ExpHCFused.applyWide(self, hyper: hyperInput, pending: nil) { return f.1 }
             return concatenated(
                 overChunks(hyperInput.dim(1)) { mix(hyperInput[0..., $0, 0...]) }, axis: 1)
@@ -876,9 +877,11 @@ final class Qwen4ExpGatedResidual: Module {
 
     /// The three-launch mixer (`Qwen4ExpHCFused`) where it reproduces this
     /// mixer's compiled trace exactly.
-    func fusedPlan(_ hyper: MLXArray, foldedRows: Bool = false) -> Qwen4ExpHCFused.Plan? {
+    func fusedPlan(
+        _ hyper: MLXArray, foldedRows: Bool = false, injection: QuantizedLinear? = nil
+    ) -> Qwen4ExpHCFused.Plan? {
         Qwen4ExpHCFused.plan(
-            hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight,
+            hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: injection ?? blockInjectWeight,
             up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize,
             foldedRows: foldedRows, wideSplit: wideSplit, actOnce: hcActOnce, fold: hcFold,
             foldRPT8: hcFoldRPT8)

@@ -627,6 +627,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             attention.projectionRows = .prepare(attention, assistant: true)
             attention.copyCache = .prepare(attention)
         }
+        assistant.warmWideFold()
         return assistant
     }
 
@@ -4108,6 +4109,52 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     static func resolvedPrefold(modelType: String, override: Bool?) -> Bool {
         override ?? isMoETarget(modelType: modelType)
+    }
+
+    /// Load-time warm of a copied verify window's fold through the draft head
+    /// at every served wide width (`CBv2CopiedWide.widths`), so the wide
+    /// projections and mixer tail do not compile at first use.
+    /// Kill: `DARKBLOOM_QWEN4_MTP_WIDE_FOLD_WARM=0`.
+    func warmWideFold() {
+        guard Self.enabledUnlessOff("DARKBLOOM_QWEN4_MTP_WIDE_FOLD_WARM"),
+            Device.defaultDevice().deviceType == .gpu,
+            Self.isMoETarget(modelType: target.configuration.modelType),
+            mtp.layers.count == 1, !CBv2CopiedWide.widths.isEmpty
+        else { return }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let hiddenWidth = target.configuration.hcCount * target.configuration.hiddenSize
+        let dtype = Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens)
+        let handle = makeRequestState()
+        defer { releaseRequestState(handle) }
+        guard let state = handle as? RequestState else { return }
+        let widths = CBv2CopiedWide.widths.sorted()
+        let ok =
+            (try? withError { error -> Bool in
+                for (index, rows) in widths.enumerated() {
+                    let seed = UInt64(0x4D57_4600 + index * 2)
+                    let hidden =
+                        (MLXRandom.normal([1, rows, hiddenWidth], key: MLXRandom.key(seed)) * 0.5)
+                        .asType(dtype)
+                    let tokens = MLXArray((0 ..< rows).map { Int32(1_000 + $0) })
+                        .reshaped([1, rows])
+                    let (mixed, residual) = mtp.forwardMixedAndResidual(
+                        hidden: hidden, nextTokenIds: tokens,
+                        embedTokens: target.model.embedTokens,
+                        cache: attendingCaches(state.caches),
+                        selectOutputRow: MLXArray([Int32(rows - 1)]))
+                    try error.check()
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    eval([mixed, residual] + state.caches.flatMap { $0.innerState() })
+                    try error.check()
+                }
+                return true
+            }) ?? false
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-mtp-wide-warm] load-time wide fold rows \(widths): "
+                    + "\(ok ? "warmed" : "failed (kernels build at first use)"), "
+                    + "\(String(format: "%.0f", ms)) ms\n").utf8))
     }
 
     public func prefoldVerifyWindow(

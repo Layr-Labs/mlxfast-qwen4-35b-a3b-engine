@@ -1035,7 +1035,7 @@ extension Qwen4ExpPairExperts {
             wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
             var ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             if !ok, Qwen4ExpWideGroupTail.drop(rows: rows) {
-                for l in model.layers { l.wideExperts.reset() }
+                for l in model.layers { l.wideExperts.reset(windows: n) }
                 ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
             }
             if ok {
@@ -1064,6 +1064,15 @@ extension Qwen4ExpPairExperts {
                         }
                         if let fSepSums = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows, routeFirst: true, precomputedSums: true) {
                             frontCands.append(("sep_route_sums", fSepSums, wRoute, Qwen4ExpExpertFront.wideLaneSumsLaunch(rows: rows)))
+                        }
+                        // The same two fronts with the shared expert read once per eight rows.
+                        if Qwen4ExpExpertFront.wideSharedFoldEnabled {
+                            for c in frontCands {
+                                guard let f = Qwen4ExpExpertFront.wideWindowsLaunch(
+                                    rows: rows, routeFirst: true, precomputedSums: c.sums != nil, sharedFold: true)
+                                else { continue }
+                                frontCands.append((c.label + "_shared8", f, c.route, c.sums))
+                            }
                         }
                         for c in frontCands {
                             let exact = attempt { () -> Bool? in
@@ -1098,10 +1107,10 @@ extension Qwen4ExpPairExperts {
                     }
                 }
                 if bestRoute != nil {
-                    for l in model.layers { l.wideExperts.reset() }
+                    for l in model.layers { l.wideExperts.reset(windows: n) }
                     wideLock.withLock { wideSelected[n] = (bestFront, tail, useSB, tailSB20, bestRoute, bestSums) }
                     if attempt({ try wideMatches(layers, windows: n) ? true : nil }) != true {
-                        for l in model.layers { l.wideExperts.reset() }
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
                         wideLock.withLock { wideSelected[n] = (baseFront, tail, useSB, tailSB20, nil, nil) }
                     }
                 }
@@ -1122,10 +1131,11 @@ extension Qwen4ExpPairExperts {
                             return sf(a)
                         })
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
+                        for l in model.layers { l.wideExperts.reset(windows: n) }
                         let groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         if !groupedOK {
                             _ = Qwen4ExpWideGroupFront.drop(rows: rows)
-                            for l in model.layers { l.wideExperts.reset() }
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
                             _ = attempt { try wideMatches(layers, windows: n) ? true : nil }
                         }
                     }
@@ -1135,10 +1145,15 @@ extension Qwen4ExpPairExperts {
             } else {
                 _ = Qwen4ExpWideGroupFront.drop(rows: rows)
                 wideLock.withLock { wideSelected[n] = nil }
-                for l in model.layers { l.wideExperts.reset() }
+                for l in model.layers { l.wideExperts.reset(windows: n) }
             }
             report.append("\(rows) \(ok ? "bit-exact" : "off")")
         }
+        // Every served width must still hold all its traces: one lost here is rebuilt in the first timed round.
+        let traced = CBv2CopiedWide.widths.sorted().map { rows in
+            "\(rows) \(model.layers.filter { $0.wideExperts.traced(windows: rows / 4) }.count)/\(model.layers.count)"
+        }
+        FileHandle.standardError.write(Data("[qwen4-wide-experts] traces \(traced.joined(separator: ", "))\n".utf8))
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
     }
@@ -1192,7 +1207,11 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
         guard out.count == 1 else { return nil }
         Qwen4ExpPairExperts.wideServed += 1; return out
     }
-    func reset() { lock.withLock { compiled = [:] } }
+    /// Drops the traces of one width, or of all. The other widths' selections did not change.
+    func reset(windows n: Int? = nil) {
+        lock.withLock { if let n { compiled[n] = nil } else { compiled = [:] } }
+    }
+    func traced(windows n: Int) -> Bool { lock.withLock { compiled[n] != nil } }
     private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int) -> @Sendable ([MLXArray]) -> [MLXArray] {
         lock.withLock {
             if let f = compiled[n] { return f }

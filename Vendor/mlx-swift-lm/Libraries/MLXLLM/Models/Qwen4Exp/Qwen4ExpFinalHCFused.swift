@@ -40,6 +40,8 @@ enum Qwen4ExpFinalHCFused {
         let downPtr: UnsafeMutableRawPointer?
         let upPtr: UnsafeMutableRawPointer?
         let zeroInject: QuantizedLinear
+        /// Copied-window widths whose three-launch form matched on this mixer.
+        var wide: Set<Int> = []
     }
 
     private struct CachedMixed {
@@ -112,19 +114,78 @@ enum Qwen4ExpFinalHCFused {
                 plan, hyper: hyperInput, pending: nil, norm: mixer.hcNorm,
                 down: mixer.inputMixWeightDown, injection: zeroInject)
         else { return nil }
-        if reuseNextStateEnabled {
-            let id = ObjectIdentifier(mixer)
-            let ctx = hyperInput.ctx.ctx
-            lock.withLock {
-                guard mixedCacheMixers.contains(id) else { return }
-                var entries = recentMixed[id] ?? []
-                entries.removeAll { $0.hyper == nil || $0.hyperCtx == ctx }
-                entries.append(CachedMixed(hyper: hyperInput, hyperCtx: ctx, mixed: out.1))
-                if entries.count > 2 { entries.removeFirst(entries.count - 2) }
-                recentMixed[id] = entries
-            }
-        }
+        remember(mixer, hyperInput, mixed: out.1)
         return out.1
+    }
+
+    private static func remember(
+        _ mixer: Qwen4ExpGatedResidual, _ hyperInput: MLXArray, mixed: MLXArray
+    ) {
+        guard reuseNextStateEnabled else { return }
+        let id = ObjectIdentifier(mixer)
+        let ctx = hyperInput.ctx.ctx
+        lock.withLock {
+            guard mixedCacheMixers.contains(id) else { return }
+            var entries = recentMixed[id] ?? []
+            entries.removeAll { $0.hyper == nil || $0.hyperCtx == ctx }
+            entries.append(CachedMixed(hyper: hyperInput, hyperCtx: ctx, mixed: mixed))
+            if entries.count > 2 { entries.removeFirst(entries.count - 2) }
+            recentMixed[id] = entries
+        }
+    }
+
+    // MARK: - Copied windows (32, 64, 96 rows)
+
+    /// The whole window in the three launches of `Qwen4ExpHCFused.applyWide` (norm,
+    /// projection, up mix) instead of two per four rows. Its launch set is the one the
+    /// decoder mixers selected at load; `DARKBLOOM_QWEN4_FINAL_HC_WIDE=0` keeps the chunks.
+    static let wideEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FINAL_HC_WIDE")
+
+    static func applyWide(_ mixer: Qwen4ExpGatedResidual, _ hyperInput: MLXArray) -> MLXArray? {
+        guard wideEnabled, !mixer.useCombine, let zero = verifiedInject(for: mixer),
+            lock.withLock({ verified[ObjectIdentifier(mixer)]?.wide.contains(hyperInput.dim(1)) == true }),
+            let out = Qwen4ExpHCFused.applyWide(
+                mixer, hyper: hyperInput, pending: nil, injection: zero)
+        else { return nil }
+        remember(mixer, hyperInput, mixed: out.1)
+        return out.1
+    }
+
+    /// Compares each width with `projectCanonical` on the same rows, four at a time, bit for
+    /// bit at four input scales. Runs after `Qwen4ExpHCFused.prepareWideHC`; a width without a
+    /// selected launch set, or with any difference, keeps the chunks.
+    private static func prepareWide(_ mixer: Qwen4ExpGatedResidual) {
+        let id = ObjectIdentifier(mixer)
+        lock.withLock { verified[id]?.wide = [] }
+        guard wideEnabled, let zero = verifiedInject(for: mixer) else { return }
+        var served = Set<Int>(), notes = [String]()
+        for w in CBv2CopiedWide.widths.sorted() {
+            let same: Bool? = try? withError { error -> Bool? in
+                for (i, scale) in [Float(0.25), 2.5, 0.02, 40].enumerated() {
+                    let x = (MLXRandom.normal(
+                        [1, w, mixer.hcCount * mixer.hiddenSize],
+                        key: MLXRandom.key(UInt64(0x4648_5700 + 8 * w + i))) * scale).asType(.bfloat16)
+                    guard let got = Qwen4ExpHCFused.applyWide(
+                        mixer, hyper: x, pending: nil, injection: zero) else { return nil }
+                    let want = concatenated(
+                        stride(from: 0, to: w, by: 4).map {
+                            mixer.projectCanonical(x[0..., $0 ..< $0 + 4, 0...]).mixed
+                        }, axis: 1)
+                    let equal = arrayEqual(
+                        got.1.view(dtype: .uint16), want.view(dtype: .uint16))
+                    try checkedEval(equal)
+                    try error.check()
+                    if !equal.item(Bool.self) { return false }
+                }
+                return true
+            }
+            if same == true { served.insert(w) }
+            notes.append("\(w) \(same.map { $0 ? "bit-exact, served" : "MISMATCH, chunks" } ?? "unavailable")")
+        }
+        guard !notes.isEmpty else { return }
+        lock.withLock { verified[id]?.wide = served }
+        FileHandle.standardError.write(
+            Data("[qwen4-final-hc-wide] rows \(notes.joined(separator: "; "))\n".utf8))
     }
 
     @discardableResult
@@ -150,6 +211,7 @@ enum Qwen4ExpFinalHCFused {
             if let hit = verified[id], hit.downPtr == dPtr, hit.upPtr == uPtr { return true }
             return false
         }) {
+            prepareWide(mixer)
             return true
         }
 
@@ -207,6 +269,7 @@ enum Qwen4ExpFinalHCFused {
             lock.withLock {
                 verified[id] = Entry(downPtr: dPtr, upPtr: uPtr, zeroInject: zeroInject)
             }
+            prepareWide(mixer)
         }
         FileHandle.standardError.write(
             Data(

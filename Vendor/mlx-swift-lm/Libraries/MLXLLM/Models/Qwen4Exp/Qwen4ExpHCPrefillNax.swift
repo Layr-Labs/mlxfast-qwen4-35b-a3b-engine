@@ -136,6 +136,12 @@ enum Qwen4ExpHCPrefillNax {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
     nonisolated(unsafe) private static var stagedSelected = 0
+    /// Staged store as `metal::fma(s, q, b)` (modes 3/4 = 16k/8k), used only where it bit-matches
+    /// the reference; else modes 1/2. Kill: `DARKBLOOM_QWEN4_HC_UP_FMA=0`.
+    private static let stagedFMAEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_FMA")
+    /// The staged race drives its cold banks with one cache-warm activation probe.
+    /// Kill: `DARKBLOOM_QWEN4_HC_UP_WARM_RACE=0` restores one cold probe per bank.
+    private static let warmProbeRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_WARM_RACE")
 
     /// Alternating multi-buffer cold race shared by prefill HC / QSA modules.
     static func coldRace(
@@ -268,30 +274,47 @@ enum Qwen4ExpHCPrefillNax {
                     p.0, up: up, normed: p.1, injectRaw: p.2, hidden: mixer.hiddenSize,
                     stagedMode: mode, late: mode == 0 && useLate, bankOverride: ov)
             }
-            var modeOK: [Bool] = [true, true, true]
+            let withFMA = stagedFMAEnabled && stagedFMAKernel != nil
+            var modeOK: [Bool] = [true, true, true, withFMA, withFMA]
             for spec in [(512, Float(1), UInt64(8400)), (512, Float(4), UInt64(8410)), (64, Float(1.5), UInt64(8420))] {
                 let p = makeProbe(spec.0, spec.1, spec.2)
-                let ref = run(p, 0), g16 = run(p, 1), g8 = run(p, 2)
+                let ref = run(p, 0)
+                let modes = withFMA ? [1, 2, 3, 4] : [1, 2]
+                let got = modes.map { run(p, $0) }
                 try error.check()
-                guard ref.count == 2, g16.count == 2, g8.count == 2 else { return 0 }
+                guard ref.count == 2, got.allSatisfy({ $0.count == 2 }) else { return 0 }
                 CBv2DeferredHostFill.resolveBeforeEvaluation()
-                try checkedEval(ref, g16, g8)
-                for c in 0 ..< 2 {
-                    if !arrayEqual(ref[c].view(dtype: .uint16), g16[c].view(dtype: .uint16)).item(Bool.self) { modeOK[1] = false }
-                    if !arrayEqual(ref[c].view(dtype: .uint16), g8[c].view(dtype: .uint16)).item(Bool.self) { modeOK[2] = false }
+                try checkedEval(ref + got.flatMap { $0 })
+                for (m, g) in zip(modes, got) {
+                    for c in 0 ..< 2 where !arrayEqual(ref[c].view(dtype: .uint16), g[c].view(dtype: .uint16)).item(Bool.self) {
+                        modeOK[m] = false
+                    }
                 }
             }
-            if stagedRaceMode == .force16k { note = modeOK[1] ? "forced bcf16k" : "mismatch"; return modeOK[1] ? 1 : 0 }
-            if stagedRaceMode == .force8k { note = modeOK[2] ? "forced bcf8k" : "mismatch"; return modeOK[2] ? 2 : 0 }
-            guard modeOK[1] || modeOK[2] else { return 0 }
+            // Per tile size: the fused-store variant where it bit-matches, else the plain store.
+            let m16 = modeOK[3] ? 3 : 1, m8 = modeOK[4] ? 4 : 2
+            let fmaNote = withFMA ? " fma16=\(modeOK[3] ? "ok" : "mismatch") fma8=\(modeOK[4] ? "ok" : "mismatch")" : " fma off"
+            if stagedRaceMode == .force16k { note = modeOK[m16] ? "forced bcf16k" + fmaNote : "mismatch"; return modeOK[m16] ? m16 : 0 }
+            if stagedRaceMode == .force8k { note = modeOK[m8] ? "forced bcf8k" + fmaNote : "mismatch"; return modeOK[m8] ? m8 : 0 }
+            guard modeOK[m16] || modeOK[m8] else { return 0 }
             let coldCount = 16
             let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
             try checkedEval(zeroU, zeroB)
+            // Cold weight banks. With `warmProbeRaceEnabled`, one shared activation probe: in
+            // prefill `qwen4_hc_norm` writes `normed` just before this kernel, so it is cache-warm
+            // while `up.weight` is cold. Off: one cold probe per bank, as before.
             var coldBanks: [(MLXArray, MLXArray, MLXArray)] = [], coldProbes: [(MLXArray, MLXArray, MLXArray)] = []
             for idx in 0 ..< coldCount {
                 coldBanks.append(try cloneBank(up.weight, up.scales, up.biases!, zeroU: zeroU, zeroB: zeroB))
-                let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
-                try checkedEval(p.0, p.1, p.2); coldProbes.append(p)
+                if !warmProbeRaceEnabled {
+                    let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
+                    try checkedEval(p.0, p.1, p.2); coldProbes.append(p)
+                }
+            }
+            if warmProbeRaceEnabled {
+                let warmProbe = makeProbe(512, 1.0, UInt64(8430))
+                try checkedEval(warmProbe.0, warmProbe.1, warmProbe.2)
+                coldProbes = Array(repeating: warmProbe, count: coldCount)
             }
             func runCold(_ m: Int) -> [MLXArray] {
                 var outs: [MLXArray] = []
@@ -300,14 +323,14 @@ enum Qwen4ExpHCPrefillNax {
             }
             var best = 0
             var parts: [String] = []
-            for (m, lbl) in [(1, "16k"), (2, "8k")] where modeOK[m] {
+            for (m, lbl) in [(m16, m16 == 3 ? "16k-fma" : "16k"), (m8, m8 == 4 ? "8k-fma" : "8k")] where modeOK[m] {
                 let r = try coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in runCold(alt ? m : best) }
                 parts.append(String(format: "%@=%.4f", lbl, r.ratio))
                 if r.won { best = m }
             }
             try error.check()
-            let lbl = best == 1 ? "bcf16k" : (best == 2 ? "bcf8k" : (useLate ? "late" : "plain"))
-            note = "selected \(lbl) (cold16: \(parts.joined(separator: ", ")))"
+            let lbl = [1: "bcf16k", 2: "bcf8k", 3: "bcf16k-fma", 4: "bcf8k-fma"][best] ?? (useLate ? "late" : "plain")
+            note = "selected \(lbl) (cold16 warm-normed: \(parts.joined(separator: ", ")))" + fmaNote
             return best
         }) ?? 0
         launchLock.withLock { stagedSelected = picked }
@@ -351,8 +374,9 @@ enum Qwen4ExpHCPrefillNax {
             let baseTpl: [(String, any KernelTemplateArg)] = [
                 ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden), ("INJECT", hasInject),
             ]
-            let built = (sm != 0 ? stagedKernel : (late ? lateKernel! : kernel)).prepare(
-                template: sm != 0 ? baseTpl + [("DB", sm == 1)] : baseTpl,
+            let stagedFor = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
+            let built = (sm != 0 ? stagedFor : (late ? lateKernel! : kernel)).prepare(
+                template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3)] : baseTpl,
                 grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
             if launchCache.count < 64 {
@@ -408,6 +432,30 @@ enum Qwen4ExpHCPrefillNax {
         inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
         outputNames: ["mixed", "inj"],
         source: stagedSource, header: header + stagedHeader, ensureRowContiguous: true)
+
+    // `stagedKernel` with the HcnStage8BCF store as fused multiply-adds; nil if the text moved.
+    private static let stagedFMAKernel: MLXFast.MLXFastKernel? = {
+        let plain = """
+                  v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
+                  v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
+                  v[4] = static_cast<T>(s * float(ev.z) + b); v[5] = static_cast<T>(s * float(od.z) + b);
+                  v[6] = static_cast<T>(s * float(ev.w) + b); v[7] = static_cast<T>(s * float(od.w) + b);
+            """
+        let fused = """
+                  v[0] = static_cast<T>(metal::fma(s, float(ev.x), b)); v[1] = static_cast<T>(metal::fma(s, float(od.x), b));
+                  v[2] = static_cast<T>(metal::fma(s, float(ev.y), b)); v[3] = static_cast<T>(metal::fma(s, float(od.y), b));
+                  v[4] = static_cast<T>(metal::fma(s, float(ev.z), b)); v[5] = static_cast<T>(metal::fma(s, float(od.z), b));
+                  v[6] = static_cast<T>(metal::fma(s, float(ev.w), b)); v[7] = static_cast<T>(metal::fma(s, float(od.w), b));
+            """
+        guard stagedHeader.components(separatedBy: plain).count == 2 else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_up_tail_nax_staged_fma",
+            inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+            outputNames: ["mixed", "inj"],
+            source: stagedSource,
+            header: header + stagedHeader.replacingOccurrences(of: plain, with: fused),
+            ensureRowContiguous: true)
+    }()
 
     // Bank-conflict-free 4-panel `r4_xor` staging helpers (shared by HC / QSAIndexer).
     static let stagedHeader = #"""

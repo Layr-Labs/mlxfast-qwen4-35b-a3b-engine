@@ -2956,6 +2956,108 @@ private let windowProjectionStockHeader = """
     }
     """
 
+// `hc_window_project` over four left-to-right K passes with 8 SIMD groups and two down rows a
+// threadgroup (the pair launch's layout, one window): `W * 16 * 32` floats of staging instead of
+// `W * 62 * 32`. Each output adds the same block terms from zero in increasing K order.
+private let windowProjection4PHeader = """
+
+    using namespace metal;
+    template <typename T, int W, int N, int R>
+    inline void hc_window_project_4p(
+        const device T* x, const device uint* w, const device T* scales,
+        const device T* biases, device T* combined, device T* act,
+        threadgroup float* partial, uint row0, uint sg, uint lane) {
+        constexpr int PASSES = 4;
+        constexpr int blocks = 8192 / (32 * N);
+        constexpr int PBLOCKS = blocks / PASSES;
+        constexpr int STEP = PBLOCKS / 8;
+        constexpr int OUTS = W * R;
+        static_assert(STEP * 8 * PASSES == blocks && OUTS * PBLOCKS <= W * 16, "HC 4p staging");
+        static_assert(alignof(packed_ushort4) == 2 && alignof(packed_uint2) == 4, "unaligned views");
+        float acc[OUTS] = {};
+        for (int p = 0; p < PASSES; ++p) {
+            half4 qh[STEP][R][N / 4];
+            float sa[STEP][R], ba[STEP][R];
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < STEP; ++u) {
+                const uint col = (uint(p * PBLOCKS + int(sg) * STEP + u) * 32u + lane) * uint(N);
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < R; ++r) {
+                    const uint pos = (row0 + uint(r)) * 8192u + col;
+                    if (N == 8) {
+                        const uint2 pw = uint2(*(const device packed_uint2*)(w + (pos >> 2u)));
+                        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                        qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
+                        qh[u][r][N / 4 - 1] = half4(ev.z, od.z, ev.w, od.w);
+                    } else {
+                        const uint pw1 = w[pos >> 2u];
+                        const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                        const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                        qh[u][r][0] = half4(ev.x, od.x, ev.y, od.y);
+                    }
+                    sa[u][r] = float(scales[pos >> 6u]);
+                    ba[u][r] = float(biases[pos >> 6u]);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int u = 0; u < STEP; ++u) {
+                const uint lb = sg * uint(STEP) + uint(u);
+                const uint col = ((uint(p * PBLOCKS) + lb) * 32u + lane) * uint(N);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < W; ++t) {
+                    const device packed_ushort4* a = (const device packed_ushort4*)(x + t * 8192 + col);
+                    float4 xv[N / 4];
+                    float sum = 0.0f;
+                    for (int j = 0; j < N / 4; ++j) {
+                        xv[j] = float4(as_type<vec<T, 4>>(ushort4(a[j])));
+                        for (int k = 0; k < 4; ++k) sum += xv[j][k];
+                    }
+                    for (int r = 0; r < R; ++r) {
+                        float dot = 0.0f;
+                        for (int j = 0; j < N / 4; ++j) {
+                            for (int k = 0; k < 4; ++k) dot += xv[j][k] * float(qh[u][r][j][k]);
+                        }
+                        partial[(uint(t * R + r) * uint(PBLOCKS) + lb) * 32u + lane] =
+                            sa[u][r] * dot + sum * ba[u][r];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint out = sg; out < uint(OUTS); out += 8u) {
+                for (int i = 0; i < PBLOCKS; ++i) {
+                    acc[out] += partial[(out * uint(PBLOCKS) + uint(i)) * 32u + lane];
+                }
+            }
+            if (p + 1 < PASSES) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint out = sg; out < uint(OUTS); out += 8u) {
+            const float v = simd_sum(acc[out]);
+            if (lane == 0u) {
+                const uint token = out / uint(R);
+                const uint row = row0 + out % uint(R);
+                const T value = T(v);
+                combined[token * 260 + (N == 8 ? 0 : 256) + row] = value;
+                if (N == 8) act[token * 256 + row] = hca_activate(value);
+            }
+        }
+    }
+    """
+
+private let windowProjection4PSource = """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float partial[TOKENS * 16 * 32];
+    if (tg < 4) {
+        hc_window_project_4p<T, TOKENS, 4, 1>(x, inject_w, inject_s, inject_b,
+            combined, act, partial, tg, sg, lane);
+    } else {
+        hc_window_project_4p<T, TOKENS, 8, 2>(x, down_w, down_s, down_b,
+            combined, act, partial, 2 * (tg - 4), sg, lane);
+    }
+    """
+
 private let windowProjectionSource = """
     const uint tg = threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -3134,6 +3236,16 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
         }
     }
 
+    /// The 4-pass, 8-group window projection (`windowProjection4PHeader`), bit-checked against
+    /// the folded launch and raced at load per width. Kill: `DARKBLOOM_QWEN4_HC_WINDOW_4P=0`.
+    static let fourPassEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WINDOW_4P")
+    private static let fourPassKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_window_projection_4p",
+        inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
+        outputNames: ["combined", "act"], source: windowProjection4PSource,
+        header: qwen4HCActHeader + windowProjection4PHeader,
+        ensureRowContiguous: true)
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_hc_window_projection",
         inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
@@ -3265,6 +3377,41 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                 }
                 if same, let shaped { chosen = shaped }
                 Qwen4ExpSmallRows.report("mixer projection rows=\(width) \(downRows)", same)
+            }
+            // The 4-pass shape, unless a small-rows shape was set explicitly.
+            if fourPassEnabled,
+                Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SMALL_MIXER_\(width)"] == nil
+            {
+                let four = Window(
+                    tokens: width, weightType: wt, norm: trial.norm,
+                    project: fourPassKernel.prepare(
+                        template: [("T", DType.bfloat16), ("TOKENS", width)],
+                        grid: (256, 132, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [shapes[2], shapes[3]], outputDTypes: [.bfloat16, .bfloat16]))
+                let exact = Qwen4ExpSmallRows.passes {
+                    for (_, x) in samples {
+                        guard try Qwen4ExpSmallRows.same(four(x), trial(x)) else { return false }
+                    }
+                    return true
+                }
+                var won = false
+                if exact {
+                    let incumbent = chosen
+                    won = (try? withError { raceError -> Bool in
+                        let r = try Qwen4ExpKernelChoice.preferAlternative(
+                            "HC window 4p rows=\(width)", outputs: 4
+                        ) { alternative, i in
+                            let out = alternative ? four(samples[i].1) : incumbent(samples[i].1)
+                            try raceError.check()
+                            return out
+                        }
+                        try raceError.check()
+                        return r
+                    }) ?? false
+                    if won { chosen = four }
+                }
+                FileHandle.standardError.write(Data(
+                    "[qwen4-hc-window-4p] rows=\(width) \(exact ? (won ? "bit-exact, selected" : "bit-exact, kept") : "DIFFERENT or failed, off")\n".utf8))
             }
             if width == 4 {
                 // Its own error scope: a pair failure leaves the window on.
@@ -4108,7 +4255,8 @@ else {
     }
     static func applyWide(
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil
+        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil,
+        injection: QuantizedLinear? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
         // Wider windows without a set of their own: the checked 32-row set on each
@@ -4121,7 +4269,8 @@ else {
                 let r = s ..< (s + 32)
                 guard let p = applyWide(
                     mixer, hyper: hyper[0..., r, 0...],
-                    pending: pending.map { (branch: $0.branch[0..., r, 0...], inject: $0.inject[0..., r, 0...]) })
+                    pending: pending.map { (branch: $0.branch[0..., r, 0...], inject: $0.inject[0..., r, 0...]) },
+                    injection: injection)
                 else { return nil }
                 parts.append(p)
             }
@@ -4130,9 +4279,9 @@ else {
         }
         guard w >= 32, w % 8 == 0, hyper.dim(0) == 1, hyper.dtype == .bfloat16,
             let set = override ?? launchCacheLock.withLock({ wideHCSets[w] }),
-            let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...]), plan.hidden == 2048, plan.hcCount == 4,
+            let plan = mixer.fusedPlan(hyper[0..., 0 ..< 4, 0...], injection: injection), plan.hidden == 2048, plan.hcCount == 4,
             plan.rows == 256, plan.up.bits == 8, plan.up.groupSize == 64, let ub = plan.up.biases,
-            let injW = mixer.blockInjectWeight as? QuantizedLinear, let downW = mixer.inputMixWeightDown as? QuantizedLinear,
+            let injW = injection ?? (mixer.blockInjectWeight as? QuantizedLinear), let downW = mixer.inputMixWeightDown as? QuantizedLinear,
             downW.bits == 8, downW.groupSize == 64, injW.bits == 8, injW.groupSize == 64,
             let db = downW.biases, let ib = injW.biases
         else { return nil }

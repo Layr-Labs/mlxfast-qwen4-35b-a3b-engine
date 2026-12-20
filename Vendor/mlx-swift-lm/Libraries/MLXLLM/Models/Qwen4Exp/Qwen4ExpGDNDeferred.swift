@@ -592,12 +592,202 @@ enum Qwen4ExpGDNDeferred {
             """,
         ensureRowContiguous: true)
 
+    // MARK: split fold (all cores)
+
+    /// Kill: `DARKBLOOM_QWEN4_GDN_FOLD_SPLIT=0`. The fold's value rows are
+    /// independent (no threadgroup memory; one lane sum per row), so `SPLIT`
+    /// threadgroups of 16 SIMD groups share a head's 128 rows and every row runs
+    /// the vector fold's own operations in order. 32 heads fill only 32 cores in
+    /// the stock grid. Served only after `prepareFoldSplit` matched the vector
+    /// fold bit for bit.
+    static let foldSplitEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FOLD_SPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) static var foldSplitVerified = false
+    /// KEEP buckets whose split won its load race on this machine.
+    nonisolated(unsafe) static var foldSplitBuckets = Set<Int>()
+
+    /// KEEP buckets: 0 = 1...3 (4 threadgroups a head), 1 = 4...8 and 2 = 9...16
+    /// (2 threadgroups a head); -1 keeps the stock grid. 32-core oracle:
+    /// 0.79-0.81 / 0.94-0.97 / 0.99 of the vector fold.
+    private static func foldBucket(keep: Int) -> Int { keep <= 3 ? 0 : (keep <= 8 ? 1 : (keep <= 16 ? 2 : -1)) }
+    private static func foldSplitWays(keep: Int) -> Int { foldBucket(keep: keep) == 0 ? 4 : 2 }
+    private static func foldSplit(keep: Int) -> Int {
+        let bucket = foldBucket(keep: keep)
+        return bucket >= 0 && foldSplitBuckets.contains(bucket) ? foldSplitWays(keep: keep) : 1
+    }
+
+    private static let foldSplitKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_fold_split",
+        inputNames: ["base", "tape", "gb"],
+        outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            constexpr int n_per_t = D / 32;
+            constexpr uint NSG = 16u;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint hv = threadgroup_position_in_grid.z / uint(SPLIT);
+            const uint part = threadgroup_position_in_grid.z % uint(SPLIT);
+            const uint dk_idx = lane;
+            float state[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+              const device float* row = base + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(row) & 15ul) == 0) {
+                const float4 sv = *(const device float4*)row;
+                for (int i = 0; i < 4; ++i) state[r][i] = sv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) state[r][i] = row[i];
+              }
+            }
+            for (int s = 0; s < KEEP; ++s) {
+              const float g_v = gb[(size_t(s) * HV + hv) * 2];
+              const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
+              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
+              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* keys = k_ + 4 * dk_idx;
+              T k_reg[4];
+              if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
+                const metal::vec<T, 4> kv = *(const device metal::vec<T, 4>*)keys;
+                for (int i = 0; i < 4; ++i) k_reg[i] = kv[i];
+              } else {
+                for (int i = 0; i < 4; ++i) k_reg[i] = keys[i];
+              }
+              float kv_mem[RPS];
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    state[r][i] = state[r][i] * g_v;
+                    auto product = state[r][i] * k_reg[i];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem[r] + corrected;
+                    kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                    kv_mem[r] = next_sum;
+                  }
+                }
+              }
+              for (int r = 0; r < RPS; ++r) {
+                kv_mem[r] = simd_sum(kv_mem[r]);
+              }
+              for (int r = 0; r < RPS; ++r) {
+                const uint dv_idx = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+                auto delta = (v_[dv_idx] - kv_mem[r]) * beta_v;
+                for (int i = 0; i < n_per_t; ++i) {
+                  state[r][i] = state[r][i] + k_reg[i] * delta;
+                }
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = part * uint(128 / SPLIT) + sg + NSG * uint(r);
+              device float* dst = o + (size_t(hv) * D + dv_row) * D + 4 * dk_idx;
+              if ((reinterpret_cast<ulong>(dst) & 15ul) == 0) {
+                *(device float4*)dst = float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+              } else {
+                for (int i = 0; i < 4; ++i) dst[i] = state[r][i];
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static func splitFold(
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, split: Int
+    ) -> MLXArray {
+        let launch = cachedFoldLaunch(
+            for: FoldLaunchKey(
+                kernel: ObjectIdentifier(foldSplitKernel), valueHeads: valueHeads,
+                rowsPerSimdgroup: 8 / split, keep: keep)
+        ) {
+            foldSplitKernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", 8 / split),
+                    ("KEEP", keep), ("SPLIT", split),
+                ],
+                grid: (32, 16, valueHeads * split),
+                threadGroup: (32, 16, 1),
+                outputShapes: [[1, valueHeads, 128, 128]],
+                outputDTypes: [.float32])
+        }
+        return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
+    }
+
+    /// A normal-scale probe: random state, tape and gates in their live ranges.
+    private static func foldProbe(keep: Int, valueHeads hv: Int, seed: Int)
+        -> (base: MLXArray, tape: MLXArray, gb: MLXArray)
+    {
+        let ks = MLXRandom.split(key: MLXRandom.key(UInt64(0x4653_0000 + seed)), into: 4)
+        let base = MLXRandom.normal([hv, 128, 128], key: ks[0])
+        let tape = (MLXRandom.normal([1, keep, 3, hv, 128], key: ks[1]) * 0.3).asType(.bfloat16)
+        let g = MLXRandom.uniform(low: Float(0.85), high: Float(0.99), [1, keep, hv, 1], key: ks[2])
+        let b = MLXRandom.uniform(low: Float(0.1), high: Float(0.9), [1, keep, hv, 1], key: ks[3])
+        return (base, tape, concatenated([g, b], axis: 3))
+    }
+
+    /// Load time: the split fold against the vector fold, bit for bit, at KEEP
+    /// 1/2/3/4/8/16; then each KEEP bucket races its split against the stock
+    /// grid on a 30-layer chain of folds and keeps the split only if it wins.
+    static func prepareFoldSplit(valueHeads hv: Int) {
+        foldSplitVerified = false
+        foldSplitBuckets = []
+        guard foldSplitEnabled, foldVecEnabled, foldRPS == 8 else { return }
+        var ok = true
+        for keep in [1, 2, 3, 4, 8, 16] where ok {
+            let p = foldProbe(keep: keep, valueHeads: hv, seed: keep)
+            let stock = fold(base: p.base, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: hv)
+            let split = splitFold(
+                base: p.base, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: hv,
+                split: foldSplitWays(keep: keep))
+            ok = bitEqual([stock], [split])
+        }
+        guard ok else {
+            FileHandle.standardError.write(Data("[qwen4-gdn-fold-split] MISMATCH, stock fold serves\n".utf8))
+            return
+        }
+        var picks = [String]()
+        for (bucket, keep, name) in [(0, 2, "k1-3/s4"), (1, 4, "k4-8/s2"), (2, 16, "k9-16/s2")] {
+            let probes = (0 ..< 3).map { foldProbe(keep: keep, valueHeads: hv, seed: 100 * keep + $0) }
+            try? checkedEval(probes.flatMap { [$0.base, $0.tape, $0.gb] })
+            let wins = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "gdn fold split \(name)", outputs: 1, timeGraphConstruction: false,
+                    trials: 12, cutoff: 0.98
+                ) { alt, i in
+                    let p = probes[i]
+                    var state = p.base
+                    for _ in 0 ..< 30 {
+                        state = alt
+                            ? splitFold(
+                                base: state, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: hv,
+                                split: foldSplitWays(keep: keep))
+                            : fold(base: state, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: hv)
+                    }
+                    return [state]
+                }
+            }) ?? false
+            if wins { foldSplitBuckets.insert(bucket) }
+            picks.append("\(name)=\(wins ? "split" : "stock")")
+        }
+        foldSplitVerified = !foldSplitBuckets.isEmpty
+        FileHandle.standardError.write(Data(
+            "[qwen4-gdn-fold-split] bit-exact at KEEP 1/2/3/4/8/16; \(picks.joined(separator: " ")) (ratios: qwen4-kernel-choice gdn fold split lines)\n".utf8))
+    }
+
     /// The state after the first `keep` window positions, from the base state
     /// the window started from.
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
         let rps = foldRPS
+        if foldSplitVerified, foldVecEnabled, rps == 8, case let split = foldSplit(keep: keep), split > 1 {
+            return splitFold(
+                base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads, split: split)
+        }
         let k = foldVecEnabled ? foldVecKernel : foldKernel
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
@@ -1066,6 +1256,7 @@ extension Qwen4ExpTextModel {
             let gdn = layer.linearAttn
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
+        Qwen4ExpGDNDeferred.prepareFoldSplit(valueHeads: gdn.numVHeads)
         let result = Qwen4ExpGDNDeferred.selfCheck(gdn, vectorState: layer.vecGDNState)
         if !CBv2CopiedWide.widths.isEmpty {
             Qwen4ExpGDNDeferred.prepareWide(gdn, vectorState: layer.vecGDNState)

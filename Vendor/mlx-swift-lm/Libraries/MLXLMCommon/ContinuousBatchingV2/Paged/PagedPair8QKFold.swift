@@ -4,6 +4,26 @@
 // Kill: `DARKBLOOM_QWEN4_PAIR8_QK_FOLD=0`; the whole paired launch: `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA=0`.
 
 extension PagedDirectVectorSDPA {
+    /// `pair8QKKernelSource` with each thread's eight columns of the four queries held in
+    /// registers: the threadgroup copy is read once, after its barrier, not once per key.
+    /// `type`: `float`, or `T` (exact for the 1/16 scale). Nil where the text is not as expected.
+    static func pair8QKRegSource(_ type: String) -> String? {
+        var text = pair8QKKernelSource
+        for (old, new, count) in [
+            (
+                "float o[NQ][8], max_score[NQ], sum_exp_score[NQ];",
+                "float o[NQ][8], max_score[NQ], sum_exp_score[NQ];\n\(type) qv[NQ][8];\n"
+                    + "_Pragma(\"clang loop unroll(full)\") for (int qj = 0; qj < NQ * 8; ++qj)\n"
+                    + "  qv[qj >> 3][qj & 7] = \(type)(q_tg[(qj >> 3) * D + (qj & 7) * 32 + int(simd_lid)]);", 1
+            ),
+            ("q_tg[qi * D + j * 32 + int(simd_lid)] * buf[j]", "float(qv[qi][j]) * buf[j]", 2),
+        ] {
+            guard text.components(separatedBy: old).count == count + 1 else { return nil }
+            text = text.replacingOccurrences(of: old, with: new)
+        }
+        return text
+    }
+
     static let pair8QKKernelSource = """
         constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = 2 * HPT;
         threadgroup float outputs[4][BN * BD];
@@ -25,7 +45,7 @@ extension PagedDirectVectorSDPA {
         const float q_scale = scale[0];
         {
           constexpr int N_READS = 4, BLOCKS = D / (32 * N_READS), HALF = ROT / 2;
-          static_assert(HALF == 8 * N_READS, "a rope partner sits 8 lanes up");
+          static_assert(HALF == 8 * N_READS, "the other half of a rope pair sits 8 lanes up");
           const int sgp = int(simd_gid);
           const bool is_q = sgp < NQ;
           if (is_q || sgp < NQ + 8) {
@@ -85,10 +105,10 @@ extension PagedDirectVectorSDPA {
                 nrm[e] = static_cast<T>(n * wscale);
               }
             }
-            T partner[N_READS];
+            T mate[N_READS];
             _Pragma("clang loop unroll(full)")
             for (int i2 = 0; i2 < N_READS; ++i2)
-              partner[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
+              mate[i2] = simd_shuffle_down(nrm[i2], ushort(HALF / N_READS));
             if (is_q) {
               threadgroup float* qr = q_tg + sgp * D;
               _Pragma("clang loop unroll(full)")
@@ -99,7 +119,7 @@ extension PagedDirectVectorSDPA {
                   if (d >= ROT) {
                     qr[(d & 7) * 32 + (d >> 3)] = q_scale * static_cast<float>(nrm[blk * N_READS + i2]);
                   } else if (d < HALF) {
-                    const float x1 = static_cast<float>(nrm[i2]), x2 = static_cast<float>(partner[i2]);
+                    const float x1 = static_cast<float>(nrm[i2]), x2 = static_cast<float>(mate[i2]);
                     const float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
                     const float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
                     qr[(d & 7) * 32 + (d >> 3)] = q_scale * static_cast<float>(static_cast<T>(rx1));
@@ -118,7 +138,7 @@ extension PagedDirectVectorSDPA {
                   if (d >= ROT) {
                     row[d] = nrm[blk * N_READS + i2];
                   } else if (d < HALF) {
-                    const float x1 = static_cast<float>(nrm[i2]), x2 = static_cast<float>(partner[i2]);
+                    const float x1 = static_cast<float>(nrm[i2]), x2 = static_cast<float>(mate[i2]);
                     const float rx1 = x1 * costheta[i2] - x2 * sintheta[i2];
                     const float rx2 = x1 * sintheta[i2] + x2 * costheta[i2];
                     row[d] = static_cast<T>(rx1);

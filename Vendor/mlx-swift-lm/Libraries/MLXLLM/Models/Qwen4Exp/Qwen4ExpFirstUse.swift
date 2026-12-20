@@ -54,6 +54,7 @@ enum Qwen4ExpFirstUse {
             run("seed mixer tail") { seedMixerTail() }
             run("draft projections") { draftProjections() }
             run("block products") { blockProducts() }
+            run("draft four-bit rows") { draftFourBitRows() }
         }
         Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -247,11 +248,12 @@ enum Qwen4ExpFirstUse {
                     { out.append(y) }
                 }
             }
-            for bits in [4, 8] {
+            let wideVectors = [8] + CBv2CopiedWide.widths.sorted()
+            for bits in [4, 6, 8] {
                 let w = MLXArray.zeros([512, k * bits / 32], dtype: .uint32)
                 let s = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
                 let b = MLXArray.zeros([512, k / 64], dtype: .bfloat16)
-                for vectors in [8, 32] {
+                for vectors in wideVectors {
                     out.append(quantizedMM(
                         rows(vectors, k, 200 + vectors), w, scales: s, biases: b,
                         transpose: true, groupSize: 64, bits: bits))
@@ -283,7 +285,7 @@ enum Qwen4ExpFirstUse {
         return out
     }
 
-    /// `DARKBLOOM_QWEN4_FIRST_USE_DECODE=0` skips the three groups below.
+    /// `DARKBLOOM_QWEN4_FIRST_USE_DECODE=0` skips the four groups below.
     private static let decodeTail = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FIRST_USE_DECODE")
 
     /// The mixer tail that ends the seed rows, evaluated with the first round.
@@ -324,6 +326,26 @@ enum Qwen4ExpFirstUse {
                 out.append(matmul(q, k.swappedAxes(-1, -2)))
             }
         }
+        return out
+    }
+
+    /// The draft layer's 4-bit one-row products: `o` (4096 -> 2048) through the same call the
+    /// draft layer makes, with and without the tiled form, and `fc_embedding` (2048 -> 2048)
+    /// through MLX's one-vector product (its path when the fused inputs decline).
+    private static func draftFourBitRows() -> [MLXArray] {
+        func bank(_ inputs: Int, _ outputs: Int) -> QuantizedLinear {
+            QuantizedLinear(
+                weight: MLXArray.zeros([outputs, inputs * 4 / 32], dtype: .uint32), bias: nil,
+                scales: MLXArray.zeros([outputs, inputs / 64], dtype: .bfloat16),
+                biases: MLXArray.zeros([outputs, inputs / 64], dtype: .bfloat16),
+                groupSize: 64, bits: 4, mode: .affine)
+        }
+        let o = bank(4096, 2048), fc = bank(2048, 2048)
+        var out = [MLXArray]()
+        for tile in [nil, true] as [Bool?] {
+            out.append(Qwen4ExpAffineQMM.apply(o, rows(1, 4096, 65), tile: tile))
+        }
+        out.append(fc(rows(1, 2048, 66)))
         return out
     }
 }

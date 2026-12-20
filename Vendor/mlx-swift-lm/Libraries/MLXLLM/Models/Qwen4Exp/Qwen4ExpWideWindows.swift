@@ -154,7 +154,7 @@ extension Qwen4ExpGDNDeferred {
                 let r = s ..< (s + 32)
                 guard let h = wideStep(
                     gdn, qkv: qkv[0..., r, 0...], z: z[0..., r, 0..., 0...], a: a[0..., r, 0...],
-                    b: b[0..., r, 0...], convState: c, ssm: st, checking: true)
+                    b: b[0..., r, 0...], convState: c, ssm: st, checking: true, split: false)
                 else { return nil }
                 steps.append(h.step); sums.append(h.normedSums)
                 c = contiguous(h.step.convStack.reshaped(32, 3, ch)[31 ..< 32])
@@ -196,6 +196,7 @@ extension Qwen4ExpGDNDeferred {
             if rows > 32, !passed.contains(32) { continue }
             if !split, rows % 32 != 0 { continue }
             if split, rows % 32 == 0, !passed.contains(rows) { continue }
+            var raceCase: [MLXArray] = []
             let ok = (try? withError { error -> Bool in
                 for (i, sc) in [(Float(1), Float(0.1)), (4, 1), (0.05, 0)].enumerated() {
                     func rnd(_ sh: [Int], _ k: Int, _ f: Float) -> MLXArray {
@@ -207,6 +208,7 @@ extension Qwen4ExpGDNDeferred {
                     try checkedEval([p, cv, st])
                     let qkv = p[0..., 0..., 0 ..< ch], z = p[0..., 0..., ch ..< end].reshaped(1, rows, hv, 128)
                     let b = p[0..., 0..., end ..< (end + hv)], a = p[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                    if i == 0 { raceCase = [qkv, z, a, b, cv, st] }
                     guard let wide = wideStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: cv, ssm: st, checking: true, split: split) else { return false }
                     var chained = [Step](), starts = [MLXArray](), c = cv, s = st
                     for w in 0 ..< rows / 4 {
@@ -245,7 +247,15 @@ extension Qwen4ExpGDNDeferred {
                 }
                 return true
             }) ?? false
-            if ok {
+            // Bit-exact is not enough: race it per width (32c: slower at W32). A width that is not a
+            // multiple of 32 has no stock wide step to race, so its check alone decides.
+            let c = raceCase, faster = !split || !ok || rows % 32 != 0 ? ok : ((try? withError { _ in try Qwen4ExpKernelChoice.preferAlternative(
+                "gdn wide split rows=\(rows)", outputs: 6, timeGraphConstruction: false, trials: 12, cutoff: 0.985) { alt, _ in
+                guard c.count == 6, let r = wideStep(gdn, qkv: c[0], z: c[1], a: c[2], b: c[3], convState: c[4], ssm: c[5],
+                    checking: true, split: alt) else { return [] }
+                return [r.step.normed, r.step.convStack, r.step.stateFinal, r.step.tape, r.step.tapeGB, r.normedSums]
+            } }) ?? false)
+            if faster {
                 if split {
                     splitPassed.insert(rows)
                     if rows % 32 != 0 { passed.insert(rows) }
@@ -253,18 +263,15 @@ extension Qwen4ExpGDNDeferred {
                     passed.insert(rows)
                 }
             }
-            Qwen4ExpWideWindows.report("gdn deferred wide \(rows)\(split ? " split" : "")", ok ? "bit-exact, used" : "MISMATCH, off")
+            Qwen4ExpWideWindows.report("gdn deferred wide \(rows)\(split ? " split" : "")", !ok ? "MISMATCH, off" : (faster ? "bit-exact, used" : "slower, off"))
         }
         wideLock.withLock { wideRows = passed }
         Qwen4ExpGDNWideSplit.publish(splitPassed)
     }
 }
 
-/// The wide step as three launches: the conv, gate and tape rows; the
-/// recurrence, one SIMD group per four value rows, reading that tape; the
-/// output norm. No group waits at a barrier and the 1,024 recurrence groups
-/// spread over every core. Any width runs in one pass, without 32-row slices.
-/// Kill: `DARKBLOOM_QWEN4_GDN_WIDE_SPLIT=0`.
+/// PR #650 (@spariev): wide step in 3 launches, tape prefetched a step ahead; per width only if
+/// bit-exact and raced faster. Kill: `DARKBLOOM_QWEN4_GDN_WIDE_SPLIT=0`.
 enum Qwen4ExpGDNWideSplit {
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_SPLIT")
     private static let lock = NSLock()
@@ -399,12 +406,14 @@ enum Qwen4ExpGDNWideSplit {
         const device T* vp = tape + (2 * HV + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + lane;
-        _Pragma("clang loop unroll_count(2)")
+        float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + HV * D)), nq = float4(*(const device V*)tp); V nv = *(const device V*)vp;
+        _Pragma("clang loop unroll_count(4)")
         for (int s = 0; s < S; ++s) {
-          const float2 gb_ = *gp; const float g_v = gb_.x, beta_v = gb_.y;
-          const float4 k_vec = float4(*(const device V*)(tp + HV * D)), q_vec = float4(*(const device V*)tp);
-          const V v_vec0 = *(const device V*)(vp + 0);
-          tp += 3 * HV * D; vp += 3 * HV * D; gp += HV;
+          const float2 gb_ = ngb; const float g_v = gb_.x, beta_v = gb_.y;
+          const float4 k_vec = nk, q_vec = nq;
+          const V v_vec0 = nv;
+          if (s + 1 < S) { tp += 3 * HV * D; vp += 3 * HV * D; gp += HV; }
+          ngb = *gp; nk = float4(*(const device V*)(tp + HV * D)); nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
           float kv_mem[4], out[4];
           for (int r = 0; r < 4; ++r) {
         #pragma clang fp reassociate(off)
