@@ -1923,7 +1923,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             thread float& g_acc, thread float& u_acc) {
           const device packed_ushort4* xa = (const device packed_ushort4*)xp;
           float sum = 0.0f, ag = 0.0f, au = 0.0f;
-          #pragma clang loop unroll(disable)
+          #pragma clang loop unroll(full)
           for (int j = 0; j < 4; ++j) {
             const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
             sum += vx[0] + vx[1] + vx[2] + vx[3];
