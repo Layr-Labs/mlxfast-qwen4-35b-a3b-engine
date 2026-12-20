@@ -178,11 +178,39 @@ final class Qwen4ExpMTPContextCopy {
     private var lastConfirmedResumeStart = Int.min / 2
 
     /// Only a verbatim match ending at the current carry counts, never a resume's credit.
-    func continuousSource(depth: Int) -> ArraySlice<Int32>? {
+    /// `minLength`: the shortest raw anchor accepted (default `maximumMatch`, 64).
+    func continuousSource(depth: Int, minLength: Int = Qwen4ExpMTPContextCopy.maximumMatch) -> ArraySlice<Int32>? {
         guard let a = lastLongAnchor, a.targetEnd == tokens.count - 1,
-            a.length == Self.maximumMatch, depth > 0, depth <= a.targetEnd - a.sourceEnd
+            a.length >= minLength, depth > 0, depth <= a.targetEnd - a.sourceEnd
         else { return nil }
         return tokens[(a.sourceEnd + 1)...(a.sourceEnd + depth)]
+    }
+
+    /// Whether the newest committed tokens end in a verbatim match of at
+    /// least `minLength` tokens at an earlier occurrence that has at least
+    /// `depth` tokens of continuation (`tail - end >= depth`). Reads the
+    /// tokens and the index only: no anchor, resume or counter moves.
+    func verbatimSuffixMatch(minLength: Int, depth: Int) -> Bool {
+        let tail = tokens.count - 1
+        guard minLength >= 3, depth > 0, tail >= minLength,
+            let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
+        else { return false }
+        var examined = 0
+        for rawEnd in ends.reversed() {
+            let end = Int(rawEnd)
+            if end >= tail { continue }
+            examined += 1
+            if examined > Self.candidates { break }
+            guard tail - end >= depth else { continue }
+            var matched = 0
+            while matched < minLength && end - matched >= 0
+                && tokens[end - matched] == tokens[tail - matched]
+            {
+                matched += 1
+            }
+            if matched >= minLength { return true }
+        }
+        return false
     }
 
     /// The seam of a repeated passage. When the newest tokens repeat an earlier

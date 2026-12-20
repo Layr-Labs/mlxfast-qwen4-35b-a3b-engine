@@ -2630,6 +2630,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         return value
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_WIDE_PROMPT_MATCH` (default 24; `0/off/false/no`
+    /// disables): Round-0 verbatim-suffix admission. When no copy span has
+    /// broken yet and the committed tail already ends in a verbatim match of
+    /// at least this many tokens at an earlier occurrence with at least 31
+    /// tokens of continuation, a 32-row copied round is admitted immediately
+    /// instead of waiting for eight narrow copy windows. Proposals/width
+    /// only; the target verifies every committed token. Read once.
+    static let widePromptMatch: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_PROMPT_MATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw, !raw.isEmpty else { return 24 }
+        if ["0", "off", "false", "no"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 0 else { return 24 }
+        return value
+    }()
+
     /// The seam rule for a 32-row round whose drafts start `ahead` source
     /// tokens after the newest committed one. Reads only.
     private static func wideSeamAdmits(
@@ -2651,7 +2667,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state: any CBv2MTPRequestState, width: Int, projectedPairs: Int = 0
     ) -> Bool {
         guard width == 32, let state = state as? RequestState else { return false }
-        return state.wideCopyReady(ahead: 2 * projectedPairs)
+        if state.wideCopyReady(ahead: 2 * projectedPairs) { return true }
+        guard projectedPairs == 0, widePromptMatch > 0, state.copySpansBroken == 0,
+            let copy = state.contextCopy
+        else { return false }
+        return copy.verbatimSuffixMatch(minLength: widePromptMatch, depth: width - 1)
     }
 
     // Two accepted depth-three windows add six drafts. If the next
@@ -2709,8 +2729,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         // At the earlier handoff, require a full raw match, not a realignment's carried length.
         if state.copySpansBroken == 0, state.copiedTokensHeld < 48 {
+            let minLen =
+                Self.widePromptMatch > 0
+                ? min(Self.widePromptMatch, Qwen4ExpMTPContextCopy.maximumMatch)
+                : Qwen4ExpMTPContextCopy.maximumMatch
             guard copy.count == state.committedHostEnd,
-                let source = copy.continuousSource(depth: depth),
+                let source = copy.continuousSource(depth: depth, minLength: minLen),
                 source.elementsEqual(proposal.drafts, by: { Int($0) == $1 })
             else { return nil }
         }
