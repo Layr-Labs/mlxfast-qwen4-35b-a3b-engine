@@ -9,7 +9,7 @@
 // expert loads and decodes the expert's gate/up weight words once and applies
 // them to every slot of the packet. The shared expert and router tiles are the
 // stock wide front's own launches (`Qwen4ExpExpertFront.wideSharedLaunch`), and
-// the router is the stock `scalarLaneRoute`.
+// the router uses a fixed eight-rank merge for each complete row.
 //
 // Every per-lane expression, the dot product order and the lane-sum butterfly
 // are the stock ones, so the output is bit-identical; it is bit-checked against

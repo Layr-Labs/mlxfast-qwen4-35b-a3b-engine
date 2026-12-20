@@ -717,6 +717,134 @@ enum Qwen4ExpGDNDeferred {
         return launch([base.reshaped(valueHeads, 128, 128), tape, tapeGB])[0]
     }
 
+    // Recover a strict prefix in groups of four value rows. The four
+    // lanes of each quad own one correction apiece. The key and the
+    // incoming state retain their original four-channel accumulation
+    // order. A fully accepted round needs neither a record nor a replay.
+    private static let quadFoldKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_replay_quad",
+        inputNames: ["base", "tape", "gb"], outputNames: ["o"],
+        source: """
+            constexpr int D = 128;
+            using V = vec<T, 4>;
+            const uint lane = thread_index_in_simdgroup;
+            const uint hv = threadgroup_position_in_grid.z;
+            const uint row = (threadgroup_position_in_grid.y * uint(G) + simdgroup_index_in_threadgroup) * 4u;
+            const uint at = (hv * D + row) * D + 4u * lane;
+            float4 st[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r) {
+              const device float* p = base + at + r * D;
+              if ((reinterpret_cast<ulong>(p) & 15ul) == 0) st[r] = *(const device float4*)p;
+              else st[r] = float4(p[0], p[1], p[2], p[3]);
+            }
+            const device T* key = tape + (HV + hv) * D + 4u * lane;
+            const device T* val = tape + (2 * HV + hv) * D + row + (lane & 3u);
+
+            _Pragma("clang loop unroll_count(8)")
+            for (uint i = 0; i < uint(KEEP); ++i) {
+              const uint b = (i * HV + hv) * 2u;
+              const float2 gate = float2(gb[b], gb[b + 1u]);
+              const uint off = i * (3 * HV * D);
+              const float4 k = float4(key[off], key[off + 1u], key[off + 2u], key[off + 3u]);
+              const T v = val[off];
+
+              float parts[4];
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r) {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                st[r] *= gate.x;
+                const float a = st[r][0] * k.x;
+                const float b1 = st[r][1] * k.y;
+                const float ab = a + b1;
+                const float e1 = (ab - a) - b1;
+                const float c = st[r][2] * k.z - e1;
+                const float abc = ab + c;
+                const float e2 = (abc - ab) - c;
+                parts[r] = abc + (st[r][3] * k.w - e2);
+              }
+              const float total = qwen4_lane_sum<4>(parts, lane);
+              const float correction = (float(v) - total) * gate.y;
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < 4; ++r)
+                st[r] += k * quad_broadcast(correction, ushort(r));
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < 4; ++r)
+              *(device float4*)(o + at + r * D) = st[r];
+            """,
+        header: "using namespace metal;\n" + Qwen4ExpLaneSums.header,
+        ensureRowContiguous: true)
+
+    private static func quadFold(
+        base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int
+    ) -> MLXArray {
+        let launch = cachedFoldLaunch(
+            for: FoldLaunchKey(
+                kernel: ObjectIdentifier(quadFoldKernel), valueHeads: 32,
+                rowsPerSimdgroup: 4, keep: keep)
+        ) {
+            quadFoldKernel.prepare(
+                template: [("T", MLX.DType.bfloat16), ("HV", 32), ("KEEP", keep), ("G", 2)],
+                grid: (32, 32, 32), threadGroup: (32, 2, 1),
+                outputShapes: [[1, 32, 128, 128]], outputDTypes: [.float32])
+        }
+        return launch([base.reshaped(32, 128, 128), tape, tapeGB])[0]
+    }
+
+    nonisolated(unsafe) private static var quadFoldBuckets: UInt8 = 0
+    private static func quadFoldBit(_ keep: Int) -> UInt8 {
+        switch keep {
+        case 4 ... 8: return 1
+        case 9 ... 16: return 2
+        case 17 ... 104: return 4
+        default: return 0
+        }
+    }
+
+    /// Compare with the active implementation, including its split choice.
+    /// Collect the new choices locally so a probe never races itself.
+    static func prepareQuadFold(valueHeads: Int) {
+        guard valueHeads == 32, foldVecEnabled, foldRPS == 8,
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_QUAD_FOLD")
+        else { return }
+        var winners: UInt8 = 0
+        for keep in [4, 5, 6, 7, 8, 11, 16, 17, 24, 31, 64, 103] {
+            let p = foldProbe(keep: keep, valueHeads: 32, seed: 7100 + keep)
+            let reference = fold(
+                base: p.base, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: 32)
+            let proposed = quadFold(base: p.base, tape: p.tape, tapeGB: p.gb, keep: keep)
+            guard bitEqual([reference], [proposed]) else { return }
+        }
+        for keep in [6, 12, 24] {
+            let probes = (0 ..< 3).map {
+                foldProbe(keep: keep, valueHeads: 32, seed: 8000 + keep * 10 + $0)
+            }
+            let won = (try? withError { _ -> Bool in
+                try checkedEval(probes.flatMap { [$0.base, $0.tape, $0.gb] })
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "gdn quad fold \(keep)", outputs: 1, timeGraphConstruction: false,
+                    trials: 16, cutoff: 0.98
+                ) { alt, sample in
+                    let p = probes[sample]
+                    var state = p.base
+                    for _ in 0 ..< 16 {
+                        if alt {
+                            state = quadFold(base: state, tape: p.tape, tapeGB: p.gb, keep: keep)
+                        } else {
+                            state = fold(
+                                base: state, tape: p.tape, tapeGB: p.gb, keep: keep, valueHeads: 32)
+                        }
+                    }
+                    return [state]
+                }
+            }) ?? false
+            if won { winners |= quadFoldBit(keep) }
+        }
+        quadFoldBuckets = winners
+    }
+
     /// A normal-scale probe: random state, tape and gates in their live ranges.
     private static func foldProbe(keep: Int, valueHeads hv: Int, seed: Int)
         -> (base: MLXArray, tape: MLXArray, gb: MLXArray)
@@ -733,6 +861,7 @@ enum Qwen4ExpGDNDeferred {
     /// 1/2/3/4/8/16; then each KEEP bucket races its split against the stock
     /// grid on a 30-layer chain of folds and keeps the split only if it wins.
     static func prepareFoldSplit(valueHeads hv: Int) {
+        quadFoldBuckets = 0
         foldSplitVerified = false
         foldSplitBuckets = []
         guard foldSplitEnabled, foldVecEnabled, foldRPS == 8 else { return }
@@ -783,6 +912,9 @@ enum Qwen4ExpGDNDeferred {
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
+        if valueHeads == 32, quadFoldBuckets & quadFoldBit(keep) != 0 {
+            return quadFold(base: base, tape: tape, tapeGB: tapeGB, keep: keep)
+        }
         let rps = foldRPS
         if foldSplitVerified, foldVecEnabled, rps == 8, case let split = foldSplit(keep: keep), split > 1 {
             return splitFold(
@@ -1257,6 +1389,7 @@ extension Qwen4ExpTextModel {
         else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         Qwen4ExpGDNDeferred.prepareFoldSplit(valueHeads: gdn.numVHeads)
+        Qwen4ExpGDNDeferred.prepareQuadFold(valueHeads: gdn.numVHeads)
         let result = Qwen4ExpGDNDeferred.selfCheck(gdn, vectorState: layer.vecGDNState)
         if !CBv2CopiedWide.widths.isEmpty {
             Qwen4ExpGDNDeferred.prepareWide(gdn, vectorState: layer.vecGDNState)
