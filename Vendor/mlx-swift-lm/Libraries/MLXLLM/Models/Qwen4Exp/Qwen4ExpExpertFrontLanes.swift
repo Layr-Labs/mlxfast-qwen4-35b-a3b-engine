@@ -1336,27 +1336,42 @@ inline void sb20i_row_k(const device T* x_row, const device float* sums_row, con
   const uint2 gw = uint2(*(const device packed_uint2*)(g8 + (k >> 1))), uw = uint2(*(const device packed_uint2*)(u8 + (k >> 1)));
   const float2 sbg = sb20i_load_f(pk_r, mt_r, pg, lane >> 2, lut), sbu = sb20i_load_f(pk_r, mt_r, pg + du, lane >> 2, lut);
   float sum = (PREP == 0) ? 0.0f : sums_row[slot], ag = 0.0f, au = 0.0f;
-  _Pragma("clang loop unroll(disable)")
-  for (int j = 0; j < 4; ++j) {
-    float x0, x1, x2v, x3v;
-    if constexpr (PREP == 0) {
-      const float4 v = float4(as_type<vec<T, 4>>(ushort4(((const device packed_ushort4*)(x_row + int(lane) * 16 + k))[j])));
-      sum += v[0] + v[1] + v[2] + v[3]; x0 = v[0]; x1 = v[1] / 16.0f; x2v = v[2] / 256.0f; x3v = v[3] / 4096.0f;
-    } else if constexpr (PREP == 1) {
-      const device T* xk = x_row + int(lane) * 16 + k + j * 4;
-      x0 = xk[0]; x1 = xk[1] / 16.0f; x2v = xk[2] / 256.0f; x3v = xk[3] / 4096.0f;
-    } else {
-      const device float* pv = prep_row + slot * 16 + j * 4;
-      x0 = pv[0]; x1 = pv[1]; x2v = pv[2]; x3v = pv[3];
-    }
-    const uint sh = uint(j & 1) * 16u, gg = ((j < 2) ? gw.x : gw.y) >> sh, uu = ((j < 2) ? uw.x : uw.y) >> sh;
+  _Pragma("clang loop unroll(full)")
+  for (int h = 0; h < 2; ++h) {
 #if QWEN4_MAGIC_DECODE
-    ag += (x0 * qwen4_magic_u(gg & 0xfu) + x1 * qwen4_magic_u(gg & 0xf0u) + x2v * qwen4_magic_u(gg & 0xf00u) + x3v * qwen4_magic_u(gg & 0xf000u));
-    au += (x0 * qwen4_magic_u(uu & 0xfu) + x1 * qwen4_magic_u(uu & 0xf0u) + x2v * qwen4_magic_u(uu & 0xf00u) + x3v * qwen4_magic_u(uu & 0xf000u));
-#else
-    ag += (x0 * (gg & 0xfu) + x1 * (gg & 0xf0u) + x2v * (gg & 0xf00u) + x3v * (gg & 0xf000u));
-    au += (x0 * (uu & 0xfu) + x1 * (uu & 0xf0u) + x2v * (uu & 0xf00u) + x3v * (uu & 0xf000u));
+    const uint wg = gw[h], wu = uw[h];
+    const half2 ga_h = as_type<half2>((wg & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 gb_h = as_type<half2>((wg & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+    const half2 gc_h = as_type<half2>(((wg >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+    const half2 gd_h = half2(as_type<ushort2>(wg & 0xf000f000u));
+    const half2 ua_h = as_type<half2>((wu & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 ub_h = as_type<half2>((wu & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+    const half2 uc_h = as_type<half2>(((wu >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+    const half2 ud_h = half2(as_type<ushort2>(wu & 0xf000f000u));
 #endif
+    _Pragma("clang loop unroll(full)")
+    for (int sub = 0; sub < 2; ++sub) {
+      const int j = 2 * h + sub;
+      float x0, x1, x2v, x3v;
+      if constexpr (PREP == 0) {
+        const float4 v = float4(as_type<vec<T, 4>>(ushort4(((const device packed_ushort4*)(x_row + int(lane) * 16 + k))[j])));
+        sum += v[0] + v[1] + v[2] + v[3]; x0 = v[0]; x1 = v[1] / 16.0f; x2v = v[2] / 256.0f; x3v = v[3] / 4096.0f;
+      } else if constexpr (PREP == 1) {
+        const device T* xk = x_row + int(lane) * 16 + k + j * 4;
+        x0 = xk[0]; x1 = xk[1] / 16.0f; x2v = xk[2] / 256.0f; x3v = xk[3] / 4096.0f;
+      } else {
+        const device float* pv = prep_row + slot * 16 + j * 4;
+        x0 = pv[0]; x1 = pv[1]; x2v = pv[2]; x3v = pv[3];
+      }
+#if QWEN4_MAGIC_DECODE
+      ag += (x0 * float(ga_h[sub]) + x1 * float(gb_h[sub]) + x2v * float(gc_h[sub]) + x3v * float(gd_h[sub]));
+      au += (x0 * float(ua_h[sub]) + x1 * float(ub_h[sub]) + x2v * float(uc_h[sub]) + x3v * float(ud_h[sub]));
+#else
+      const uint sh = uint(sub) * 16u, gg = gw[h] >> sh, uu = uw[h] >> sh;
+      ag += (x0 * (gg & 0xfu) + x1 * (gg & 0xf0u) + x2v * (gg & 0xf00u) + x3v * (gg & 0xf000u));
+      au += (x0 * (uu & 0xfu) + x1 * (uu & 0xf0u) + x2v * (uu & 0xf00u) + x3v * (uu & 0xf000u));
+#endif
+    }
   }
   ga += sbg.x * ag + sum * sbg.y; ua += sbu.x * au + sum * sbu.y;
 }
@@ -1551,24 +1566,32 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
 
             inline float pair_qdot4(
                 uint2 pw, const thread float* xt, float scale, float bias, float sum) {
-              const ushort4 ws = as_type<ushort4>(pw);
               float accum = 0.0f;
+            #if QWEN4_MAGIC_DECODE
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h < 2; ++h) {
+                const uint w = pw[h];
+                const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+                const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
+                const int i = 8 * h;
+                accum += (xt[i] * float(a.x) + xt[i + 1] * float(b.x)
+                          + xt[i + 2] * float(c.x) + xt[i + 3] * float(d.x));
+                accum += (xt[i + 4] * float(a.y) + xt[i + 5] * float(b.y)
+                          + xt[i + 6] * float(c.y) + xt[i + 7] * float(d.y));
+              }
+            #else
+              const ushort4 ws = as_type<ushort4>(pw);
               _Pragma("clang loop unroll(full)")
               for (int i = 0; i < 4; ++i) {
-            #if QWEN4_MAGIC_DECODE
-                accum +=
-                    (xt[4 * i] * qwen4_magic_u(uint(ws[i]) & 0x000fu)
-                     + xt[4 * i + 1] * qwen4_magic_u(uint(ws[i]) & 0x00f0u)
-                     + xt[4 * i + 2] * qwen4_magic_u(uint(ws[i]) & 0x0f00u)
-                     + xt[4 * i + 3] * qwen4_magic_u(uint(ws[i]) & 0xf000u));
-            #else
                 accum +=
                     (xt[4 * i] * (ws[i] & 0x000f)
                      + xt[4 * i + 1] * (ws[i] & 0x00f0)
                      + xt[4 * i + 2] * (ws[i] & 0x0f00)
                      + xt[4 * i + 3] * (ws[i] & 0xf000));
-            #endif
               }
+            #endif
               return scale * accum + sum * bias;
             }
 
@@ -1923,23 +1946,33 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             thread float& g_acc, thread float& u_acc) {
           const device packed_ushort4* xa = (const device packed_ushort4*)xp;
           float sum = 0.0f, ag = 0.0f, au = 0.0f;
-          #pragma clang loop unroll(disable)
-          for (int j = 0; j < 4; ++j) {
-            const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[j])));
-            sum += vx[0] + vx[1] + vx[2] + vx[3];
-            const float x0 = vx[0], x1 = vx[1] / 16.0f, x2v = vx[2] / 256.0f, x3v = vx[3] / 4096.0f;
-            const uint sh = uint(j & 1) * 16u;
-            const uint wg = ((j < 2) ? gw.x : gw.y) >> sh;
-            const uint wu = ((j < 2) ? uw.x : uw.y) >> sh;
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
         #if QWEN4_MAGIC_DECODE
-            ag += (x0 * qwen4_magic_u(wg & 0x000fu) + x1 * qwen4_magic_u(wg & 0x00f0u)
-                 + x2v * qwen4_magic_u(wg & 0x0f00u) + x3v * qwen4_magic_u(wg & 0xf000u));
-            au += (x0 * qwen4_magic_u(wu & 0x000fu) + x1 * qwen4_magic_u(wu & 0x00f0u)
-                 + x2v * qwen4_magic_u(wu & 0x0f00u) + x3v * qwen4_magic_u(wu & 0xf000u));
-        #else
-            ag += (x0 * (wg & 0x000fu) + x1 * (wg & 0x00f0u) + x2v * (wg & 0x0f00u) + x3v * (wg & 0xf000u));
-            au += (x0 * (wu & 0x000fu) + x1 * (wu & 0x00f0u) + x2v * (wu & 0x0f00u) + x3v * (wu & 0xf000u));
+            const uint wg = gw[h], wu = uw[h];
+            const half2 ga_h = as_type<half2>((wg & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 gb_h = as_type<half2>((wg & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 gc_h = as_type<half2>(((wg >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 gd_h = half2(as_type<ushort2>(wg & 0xf000f000u));
+            const half2 ua_h = as_type<half2>((wu & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 ub_h = as_type<half2>((wu & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+            const half2 uc_h = as_type<half2>(((wu >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 ud_h = half2(as_type<ushort2>(wu & 0xf000f000u));
         #endif
+            _Pragma("clang loop unroll(full)")
+            for (int sub = 0; sub < 2; ++sub) {
+              const float4 vx = float4(as_type<vec<T, 4>>(ushort4(xa[2 * h + sub])));
+              sum += vx[0] + vx[1] + vx[2] + vx[3];
+              const float x0 = vx[0], x1 = vx[1] / 16.0f, x2v = vx[2] / 256.0f, x3v = vx[3] / 4096.0f;
+        #if QWEN4_MAGIC_DECODE
+              ag += (x0 * float(ga_h[sub]) + x1 * float(gb_h[sub]) + x2v * float(gc_h[sub]) + x3v * float(gd_h[sub]));
+              au += (x0 * float(ua_h[sub]) + x1 * float(ub_h[sub]) + x2v * float(uc_h[sub]) + x3v * float(ud_h[sub]));
+        #else
+              const uint sh = uint(sub) * 16u, wg = gw[h] >> sh, wu = uw[h] >> sh;
+              ag += (x0 * (wg & 0x000fu) + x1 * (wg & 0x00f0u) + x2v * (wg & 0x0f00u) + x3v * (wg & 0xf000u));
+              au += (x0 * (wu & 0x000fu) + x1 * (wu & 0x00f0u) + x2v * (wu & 0x0f00u) + x3v * (wu & 0xf000u));
+        #endif
+            }
           }
           g_acc += float(gs) * ag + sum * float(gb);
           u_acc += float(us) * au + sum * float(ub);

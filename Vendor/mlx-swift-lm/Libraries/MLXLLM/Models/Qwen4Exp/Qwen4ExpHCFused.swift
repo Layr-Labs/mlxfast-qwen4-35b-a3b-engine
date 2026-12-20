@@ -3747,7 +3747,7 @@ extension Qwen4ExpHCFused {
             stream_a = normed[soff];
             stream_b = normed2[soff];
         }
-        #pragma clang loop unroll(disable)
+        #pragma clang loop unroll(full)
         for (int half_idx = 0; half_idx < 2; ++half_idx) {
             const device T* act_p = half_idx == 0 ? act : act2;
             device T* mixed_p = half_idx == 0 ? mixed : mixed2;
@@ -4103,7 +4103,7 @@ else {
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
         let hpz = 2
-        return src.replacingOccurrences(of: a1, with: "for (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
+        return src.replacingOccurrences(of: "#pragma clang loop unroll(disable)\n" + a1, with: "#pragma clang loop unroll(full)\nfor (int h = int(threadgroup_position_in_grid.z) * \(hpz); h < int(threadgroup_position_in_grid.z + 1u) * \(hpz); ++h) {")
             .replacingOccurrences(of: a2, with: " if (sg == 0u && threadgroup_position_in_grid.z == 0u) for (uint l = lane;")
     }
     static func applyWide(

@@ -264,8 +264,8 @@ enum Qwen4ExpWideGroupTail {
             const uint w = packed[h];
             const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
-            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
             wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
             wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
             wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
@@ -300,6 +300,61 @@ enum Qwen4ExpWideGroupTail {
           _Pragma("clang loop unroll(full)")
           for (int i = 0; i < 4; ++i) accum += xt[4 + i] * wd[4 + i];
           return scale * accum + sum * bias;
+        }
+        template <typename T, int N, int R, int NR, int C>
+        __attribute__((always_inline)) inline void gt_routed_packet(
+            const device T* xr, const device uint32_t* w_r,
+        #if GT_FORM == 0
+            const device T* s_r, const device T* b_r,
+        #elif GT_FORM == 1
+            const device uint32_t* sb_r,
+        #else
+            const device uint32_t* pk_r, const device uint32_t* mt_r,
+        #endif
+            const device T* scores, const thread uint* sl,
+            uint ebase, uint nb, uint lane, device T* yp) {
+          float xt[C][16], xsum[C], sco[C];
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < uint(C); ++j) {
+            xsum[j] = tail_load_vector<T, 16, 4>(xr + sl[j] * 512u + lane * 16u, xt[j]);
+            sco[j] = float(scores[sl[j]]);
+          }
+        #if GT_FORM == 2
+          const uint lut = mt_r[lane];
+        #endif
+          #pragma clang loop unroll_count(4)
+          for (uint i = 0; i < uint(NR); ++i) {
+            const uint n0 = nb + i * uint(R), first = ebase + n0;
+        #if GT_FORM == 2
+            const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
+        #endif
+            float acc[C][R];
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0; r < uint(R); ++r) {
+              float wd[16];
+              gt_decode4(uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u)), wd);
+        #if GT_FORM == 0
+              const uint g = (first + r) * 8u + (lane >> 2);
+              const float sc = float(s_r[g]), bi = float(b_r[g]);
+        #elif GT_FORM == 1
+              const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
+              const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
+        #else
+              const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
+              const float sc = v.x, bi = v.y;
+        #endif
+              _Pragma("clang loop unroll(full)")
+              for (uint j = 0; j < uint(C); ++j) {
+                acc[j][r] = 0.0f;
+                acc[j][r] += gt_qdot4(wd, xt[j], sc, bi, xsum[j]);
+              }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < uint(C); ++j) {
+              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
+              if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
+            }
+          }
         }
         """
 
@@ -497,56 +552,26 @@ enum Qwen4ExpWideGroupTail {
         const uint info = jobs[job], cnt = info & 255u, packed_slots = slots[job];
         const uint nb = (tile * uint(S) + sg) * uint(R * NR);
         const uint ebase = (info >> 8) * uint(N);
-        float xt[4][16], xsum[4], sco[4];
         uint sl[4];
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0; j < 4u; ++j) {
-          sl[j] = (packed_slots >> (8u * j)) & 255u;
-          if (j < cnt) {
-            xsum[j] = tail_load_vector<T, 16, 4>(xr + sl[j] * 512u + lane * 16u, xt[j]);
-            sco[j] = float(scores[sl[j]]);
-          }
-        }
-        #if GT_FORM == 2
-        const uint lut = mt_r[lane];
+        for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
+        #if GT_FORM == 0
+        #define GT_R_ARGS s_r, b_r,
+        #elif GT_FORM == 1
+        #define GT_R_ARGS sb_r,
+        #else
+        #define GT_R_ARGS pk_r, mt_r,
         #endif
-        #pragma clang loop unroll_count(4)
-        for (uint i = 0; i < uint(NR); ++i) {
-          const uint n0 = nb + i * uint(R), first = ebase + n0;
-          #if GT_FORM == 2
-          const uint pw0 = lane < uint(R * 5) ? pk_r[(first + lane / 5u) * 5u + (lane % 5u)] : 0u;
-          #endif
-          float acc[4][R];
-          _Pragma("clang loop unroll(full)")
-          for (uint r = 0; r < uint(R); ++r) {
-            float wd[16];
-            gt_decode4(uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u)), wd);
-          #if GT_FORM == 0
-            const uint g = (first + r) * 8u + (lane >> 2);
-            const float sc = float(s_r[g]), bi = float(b_r[g]);
-          #elif GT_FORM == 1
-            const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
-            const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
-          #else
-            const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
-            const float sc = v.x, bi = v.y;
-          #endif
-            _Pragma("clang loop unroll(full)")
-            for (uint j = 0; j < 4u; ++j) {
-              if (j < cnt) {
-                acc[j][r] = 0.0f;
-                acc[j][r] += gt_qdot4(wd, xt[j], sc, bi, xsum[j]);
-              }
-            }
-          }
-          _Pragma("clang loop unroll(full)")
-          for (uint j = 0; j < 4u; ++j) {
-            if (j < cnt) {
-              const T value = T(qwen4_lane_sum<R>(acc[j], lane));
-              if (lane < uint(R)) yp[sl[j] * uint(N) + n0 + lane] = T(float(value) * sco[j]);
-            }
-          }
+        if (cnt == 4u) {
+          gt_routed_packet<T, N, R, NR, 4>(xr, w_r, GT_R_ARGS scores, sl, ebase, nb, lane, yp);
+        } else if (cnt == 3u) {
+          gt_routed_packet<T, N, R, NR, 3>(xr, w_r, GT_R_ARGS scores, sl, ebase, nb, lane, yp);
+        } else if (cnt == 2u) {
+          gt_routed_packet<T, N, R, NR, 2>(xr, w_r, GT_R_ARGS scores, sl, ebase, nb, lane, yp);
+        } else {
+          gt_routed_packet<T, N, R, NR, 1>(xr, w_r, GT_R_ARGS scores, sl, ebase, nb, lane, yp);
         }
+        #undef GT_R_ARGS
         """
 
     // The stock combine: eight BF16 additions in rank order, then the gated

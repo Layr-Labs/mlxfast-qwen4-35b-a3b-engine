@@ -327,22 +327,33 @@ enum Qwen4ExpWideGroupFront {
             for (uint j = 0; j < uint(C); ++j)
               sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
             _Pragma("clang loop unroll(full)")
-            for (uint h = 0; h < 4u; ++h) {
-              float4 xv[C];
-              _Pragma("clang loop unroll(full)")
-              for (uint j = 0; j < uint(C); ++j)
-                xv[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(
-                    xs + size_t(sl[j] >> 3u) * K + k + lane * 16u + h * 4u))));
+            for (uint h2 = 0; h2 < 2u; ++h2) {
+              half2 wa[4], wb[4], wc[4], wd_h[4];
               _Pragma("clang loop unroll(full)")
               for (uint a = 0; a < 4u; ++a) {
-                const uint ws = (h & 1u) ? pw[a][h >> 1] >> 16 : pw[a][h >> 1] & 0xffffu;
-                const float4 wd = float4(
-                    float(half(ushort(ws & 0xfu))), float(half(ushort(ws & 0xf0u))),
-                    float(half(ushort(ws & 0xf00u))), float(half(ushort(ws & 0xf000u))));
+                const uint w = pw[a][h2];
+                wa[a] = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                wb[a] = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                wc[a] = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half(16384);
+                wd_h[a] = half2(as_type<ushort2>(w & 0xf000f000u));
+              }
+              _Pragma("clang loop unroll(full)")
+              for (uint sub = 0; sub < 2u; ++sub) {
+                const uint h = h2 * 2u + sub;
+                float4 xv[C];
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j)
-                  q[4u * j + a] += (xv[j].x * wd.x + xv[j].y * wd.y
-                                    + xv[j].z * wd.z + xv[j].w * wd.w);
+                  xv[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(
+                      xs + size_t(sl[j] >> 3u) * K + k + lane * 16u + h * 4u))));
+                _Pragma("clang loop unroll(full)")
+                for (uint a = 0; a < 4u; ++a) {
+                  const float4 wd = float4(float(wa[a][sub]), float(wb[a][sub]),
+                                           float(wc[a][sub]), float(wd_h[a][sub]));
+                  _Pragma("clang loop unroll(full)")
+                  for (uint j = 0; j < uint(C); ++j)
+                    q[4u * j + a] += (xv[j].x * wd.x + xv[j].y * wd.y
+                                      + xv[j].z * wd.z + xv[j].w * wd.w);
+                }
               }
             }
             _Pragma("clang loop unroll(full)")
@@ -356,7 +367,11 @@ enum Qwen4ExpWideGroupFront {
             }
           }
           // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
-          const float s = qwen4_lane_sum<4 * C>(acc, lane);
+          constexpr int LS = (C == 3) ? 16 : (4 * C);
+          float a_ls[LS] = {};
+          _Pragma("clang loop unroll(full)")
+          for (uint i = 0; i < uint(4 * C); ++i) a_ls[i] = acc[i];
+          const float s = qwen4_lane_sum<LS>(a_ls, lane);
           const T a = T(s);
           const T b = T(simd_shuffle_down(s, ushort(2)));
           const uint j = lane >> 2, o = lane & 3u;
@@ -380,8 +395,10 @@ enum Qwen4ExpWideGroupFront {
         uint sl[4];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 4u; ++j) sl[j] = (packed_slots >> (8u * j)) & 255u;
-        if (cnt > 2u) {
+        if (cnt == 4u) {
           gf_packet<T, 4>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
+        } else if (cnt == 3u) {
+          gf_packet<T, 3>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
         } else if (cnt == 2u) {
           gf_packet<T, 2>(xs, sums, w_r, s_r, b_r, sl, cnt, base, out_row, lane, yr);
         } else {
