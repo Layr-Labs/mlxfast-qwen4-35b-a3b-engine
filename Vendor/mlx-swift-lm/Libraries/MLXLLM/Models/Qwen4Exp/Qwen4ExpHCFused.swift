@@ -1227,12 +1227,31 @@ private let normSource = """
     float mean = sum * inv[0];
     float shifted = mean + eps[0];
     float r = metal::precise::rsqrt(shifted);
+    #ifdef HC_WIDE_SUMS
+    vec<T, 4> rounded;
+    #endif
     for (int i = 0; i < 4; ++i) {
         float scaled = xs[i] * r;
         float factor = 1.0f + static_cast<float>(gamma[i]);
         float out = scaled * factor;
         normed[base + i] = static_cast<T>(out);
+    #ifdef HC_WIDE_SUMS
+        rounded[i] = T(out);
+    #endif
     }
+    #ifdef HC_WIDE_SUMS
+    // Two adjacent lanes supply the eight rounded inputs. Reproduce
+    // the affine projection's eight additions in channel order.
+    const uint2 pair = as_type<uint2>(rounded);
+    const uint2 other = simd_shuffle_xor(pair, ushort(1));
+    if ((lane & 1u) == 0u) {
+        const auto next = as_type<vec<T, 4>>(other);
+        float total8 = 0.0f;
+        for (int i = 0; i < 4; ++i) total8 += float(rounded[i]);
+        for (int i = 0; i < 4; ++i) total8 += float(next[i]);
+        norm_sums[base / 8u] = total8;
+    }
+    #endif
     """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
@@ -4029,7 +4048,15 @@ extension Qwen4ExpHCFused {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
-    nonisolated(unsafe) private static var wideHCSets: [Int: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)] = [:]
+    typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch, sums: Bool)
+    nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
+    private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
+    private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
+    private static let normWithSums = MLXFast.metalKernel(
+        name: "qwen4_hc_wide_norm_sums",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed", "norm_sums"],
+        source: normSource, header: sumsDefine, ensureRowContiguous: true)
     static let wideHCSplit: Bool = {
         let r = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_HC_SPLIT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4126,9 +4153,13 @@ for (int h = 0; h < W / 4; ++h) {
  for (int t = 0; t < 4; ++t) {
   const device packed_ushort4* a = (const device packed_ushort4*)(act_p + uint(t) * 256u + lane * 8u);
   const float4 a0 = float4(as_type<vec<T, 4>>(ushort4(a[0]))), a1 = float4(as_type<vec<T, 4>>(ushort4(a[1])));
+#ifdef HC_WIDE_SUMS
+  const float sum = act_sums[(uint(h * 8) + uint(t)) * 32u + lane];
+#else
   float sum = 0.0f;
   for (int i = 0; i < 4; ++i) sum += a0[i];
   for (int i = 0; i < 4; ++i) sum += a1[i];
+#endif
   _Pragma("clang loop unroll(full)")
   for (int s = 0; s < 4; ++s) {
    float acc = 0.0f;
@@ -4189,7 +4220,11 @@ struct HCLaneHalve<1, STRIDE> {
 template <typename T, int N, int OUT, int R, int TPG>
 static __attribute__((always_inline)) inline void hc_lane_project(
     const device T* x, const device uint* w, const device T* scales, const device T* biases,
-    device T* combined, device T* act, uint r0, uint t0, uint lane) {
+    device T* combined, device T* act,
+#ifdef HC_WIDE_SUMS
+    const device float* norm_sums, device float* act_sums,
+#endif
+    uint r0, uint t0, uint lane) {
   float acc[TPG][R] = {};
   #pragma clang loop unroll(disable)
   for (uint k = 0u; k < 8192u; k += 32u * uint(N)) {
@@ -4200,9 +4235,16 @@ static __attribute__((always_inline)) inline void hc_lane_project(
       const device packed_ushort4* p = (const device packed_ushort4*)(x + (t0 + uint(t)) * 8192u + col);
       _Pragma("clang loop unroll(full)") for (int j = 0; j < N / 4; ++j) {
         a[t][j] = float4(as_type<vec<T, 4>>(ushort4(p[j])));
+#ifdef HC_WIDE_SUMS
+        if (N == 4)
+#endif
         for (int i = 0; i < 4; ++i) s += a[t][j][i];
       }
+#ifdef HC_WIDE_SUMS
+      sm[t] = N == 8 ? norm_sums[(t0 + uint(t)) * 1024u + col / 8u] : s;
+#else
       sm[t] = s;
+#endif
     }
     _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
       const uint rr = r0 + uint(r);
@@ -4231,21 +4273,33 @@ static __attribute__((always_inline)) inline void hc_lane_project(
   if (lane < uint(TPG * R)) {
     const uint tok = t0 + lane / uint(R), row = r0 + lane % uint(R);
     combined[tok * 260u + uint(OUT) + row] = v;
-    if (N == 8) act[tok * 256u + row] = hca_activate(v);
+    if (N == 8) {
+      const T value = hca_activate(v);
+      act[tok * 256u + row] = value;
+#ifdef HC_WIDE_SUMS
+      // R is eight here. All 32 lanes contribute to four token sums.
+      float part = 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (uint j = 0; j < 8; ++j)
+        part += simd_shuffle(float(value), ushort((lane & 24u) + j));
+      if ((lane & 7u) == 0u) act_sums[tok * 32u + row / 8u] = part;
+#endif
+    }
   }
 }
 """
     // Visit the entire mixer for one quartet first. Longer windows can
     // cover eight output rows, leaving one result with every SIMD lane.
-    private static func wideLaneSource(width w: Int) -> String {
-        let r = w <= 32 ? 4 : 8
+    private static func wideLaneSource(width w: Int, sums: Bool = false) -> String {
+        let r = w <= 32 && !sums ? 4 : 8
+        let args = sums ? "norm_sums, act_sums, " : ""
         return """
 const uint g = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
-if (g < \(w / 4)u) hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, act, 0u, g * 4u, lane);
+if (g < \(w / 4)u) hc_lane_project<T, 4, 256, 4, 4>(x, inject_w, inject_s, inject_b, combined, act, \(args)0u, g * 4u, lane);
 else {
  const uint d = g - \(w / 4)u;
  hc_lane_project<T, 8, 0, \(r), 4>(x, down_w, down_s, down_b, combined, act,
-    (d % \(256 / r)u) * \(r)u, (d / \(256 / r)u) * 4u, lane);
+    \(args)(d % \(256 / r)u) * \(r)u, (d / \(256 / r)u) * 4u, lane);
 }
 """
     }
@@ -4253,7 +4307,7 @@ else {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
         guard src.components(separatedBy: a1).count == 2, src.components(separatedBy: a2).count == 2, w % 8 == 0 else { return nil }
-        let hpz = w == 96 ? 3 : 1
+        let hpz = w == 128 ? 4 : (w == 96 ? 3 : (w == 64 ? 2 : 1))
         let parts = w / (8 * hpz)
         // All 32 lanes own a token/stream pair. The four streams in a quad
         // still produce one channel in the same order.
@@ -4270,7 +4324,7 @@ else {
             .replacingOccurrences(of: "tg == 512u", with: "tg == 128u")
             .replacingOccurrences(of: "column = tg * 4u + sg", with: "column = tg * 16u + sg")
         // Consecutive groups reuse the same columns on each token chunk.
-        guard w <= 32 || w == 96 else { return chunk }
+        guard w <= 32 || w == 64 || w == 96 || w == 128 else { return chunk }
         return chunk
             .replacingOccurrences(of: "threadgroup_position_in_grid.z",
                 with: "(threadgroup_position_in_grid.y % \(parts)u)")
@@ -4279,7 +4333,7 @@ else {
     }
     static func applyWide(
         _ mixer: Qwen4ExpGatedResidual, hyper: MLXArray, pending: (branch: MLXArray, inject: MLXArray)?,
-        using override: (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)? = nil,
+        using override: WideSet? = nil,
         injection: QuantizedLinear? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = hyper.ndim == 3 ? hyper.dim(1) : 0
@@ -4311,18 +4365,52 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
+        let norm = set.sums ? normWithSums : normKernel
+        let normShapes = [[1, w, 8192], [1, w, 8192]] + (set.sums ? [[w, 1024]] : [])
+        let normTypes: [DType] = set.sums ? [.bfloat16, .bfloat16, .float32] : [.bfloat16, .bfloat16]
+        let n = norm(
             [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
             template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
             grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
-        guard n.count == 2 else { return nil }
-        let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
-        guard p.count == 2 else { return nil }
-        let u = set.up([p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]])
+            outputShapes: normShapes, outputDTypes: normTypes)
+        let expected = set.sums ? 3 : 2
+        guard n.count == expected else { return nil }
+        var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
+        if set.sums { down.append(n[2]) }
+        let p = set.proj(down)
+        guard p.count == expected else { return nil }
+        var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
+        if set.sums { up.append(p[2]) }
+        let u = set.up(up)
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
+    // The lane projection has both eight output rows and a full warp.
+    // Share the input sums with the next stage without another dispatch.
+    private static func wideSummedSet(_ w: Int, upSplit: String) -> WideSet {
+        let pk = MLXFast.metalKernel(
+            name: "qwen4_hc_wide_proj_sums_\(w)",
+            inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b", "norm_sums"],
+            outputNames: ["combined", "act", "act_sums"],
+            source: wideLaneSource(width: w, sums: true),
+            header: sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+        let uk = MLXFast.metalKernel(
+            name: "qwen4_hc_wide_up_sums_\(w)",
+            inputNames: ["combined", "w", "scales", "biases", "normed", "act", "act_sums"],
+            outputNames: ["mixed", "injection"], source: upSplit,
+            header: sumsDefine + upmixHeader + Qwen4ExpLaneSums.header, ensureRowContiguous: true)
+        let linear = w <= 32 || w == 96
+        let proj = pk.prepare(
+            template: [("T", DType.bfloat16)], grid: (32, (w / 4) * 33, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, w, 260], [1, w, 256], [w, 32]], outputDTypes: [.bfloat16, .bfloat16, .float32])
+        let up = uk.prepare(
+            template: [("T", DType.bfloat16)],
+            grid: (32, 16 * 129 * (linear ? (w == 24 ? 3 : 4) : 1), linear ? 1 : w / 8),
+            threadGroup: (32, 16, 1),
+            outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+        return (proj: proj, up: up, sums: true)
+    }
+
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
@@ -4350,7 +4438,6 @@ else {
                 return ps.count == w / 4 ? ps : nil
             }
         }
-        typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch)
         for w in CBv2CopiedWide.widths.sorted() where w % 8 == 0 {
             // Above 32 rows the incumbent is the sliced 32-row set: no set, no wider one.
             if w > 32, launchCacheLock.withLock({ wideHCSets[32] }) == nil { continue }
@@ -4368,7 +4455,7 @@ else {
                 let uK2 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_split_\(w)", inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
                     outputNames: ["mixed", "injection"], source: upSplit,
                     header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader, ensureRowContiguous: true)
-                let linear = w <= 32 || w == 96
+                let linear = w <= 32 || w == 64 || w == 96 || w == 128
                 let up2 = uK2.prepare(template: [("T", DType.bfloat16)],
                     grid: (32, 16 * 129 * (linear ? (w == 24 ? 3 : 4) : 1), linear ? 1 : w / 8),
                     threadGroup: (32, 16, 1),
@@ -4376,7 +4463,7 @@ else {
                 cands.append((name: "split", set: (
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                    up: up2)))
+                    up: up2, sums: false)))
                 if wideLanesEnabled {
                     let pK3 = MLXFast.metalKernel(name: "qwen4_hc_wide_proj_lanes_\(w)", inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                         outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w <= 32
@@ -4385,14 +4472,17 @@ else {
                     cands.append((name: "lanes", set: (
                         proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w <= 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
                             outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                        up: up2)))
+                        up: up2, sums: false)))
+                    if wideSumsEnabled {
+                        cands.append((name: "lane_sums", set: wideSummedSet(w, upSplit: upSplit)))
+                    }
                 }
             }
             if w == 32 { cands.append((name: "fused", set: (
                 proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
                     outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                 up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])))) }
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]), sums: false))) }
             let samples = mk(w, min(6, cold.count), 0x5748_4300)
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0

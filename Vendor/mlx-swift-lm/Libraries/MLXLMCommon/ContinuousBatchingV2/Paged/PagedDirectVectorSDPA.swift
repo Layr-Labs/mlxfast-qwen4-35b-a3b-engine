@@ -1239,7 +1239,21 @@ enum PagedDirectVectorSDPA {
               _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
               _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
             }
-            sc[qi] = simd_sum(s);
+            sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+          }
+          if constexpr (FOLD_MODE == 3) {
+            // Each lane combines the adjacent pair for one of the two
+            // heads, then reduces that head with the same butterfly.
+            static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+            const bool odd_score = (simd_lid & 1u) != 0u;
+            float dot_score = (odd_score ? sc[1] : sc[0])
+              + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 2; bit < 32; bit *= 2)
+              dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+            const float other = simd_shuffle_xor(dot_score, ushort(1));
+            sc[0] = odd_score ? other : dot_score;
+            sc[1] = odd_score ? dot_score : other;
           }
           paged_direct_unpack8<T>(vp, buf);
           _Pragma("clang loop unroll(full)")
@@ -1271,7 +1285,21 @@ enum PagedDirectVectorSDPA {
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qa[j])) * buf[j];
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += (q_scale * static_cast<float>(qb[j])) * buf[4 + j];
               }
-              sc[qi] = simd_sum(s);
+              sc[qi] = FOLD_MODE == 3 ? s : simd_sum(s);
+            }
+            if constexpr (FOLD_MODE == 3) {
+              // Each lane combines the adjacent pair for one of the two
+              // heads, then reduces that head with the same butterfly.
+              static_assert(FOLD_MODE != 3 || NQ == 2, "Paired dot requires two heads");
+              const bool odd_score = (simd_lid & 1u) != 0u;
+              float dot_score = (odd_score ? sc[1] : sc[0])
+                + simd_shuffle_xor(odd_score ? sc[0] : sc[1], ushort(1));
+              _Pragma("clang loop unroll(full)")
+              for (int bit = 2; bit < 32; bit *= 2)
+                dot_score += simd_shuffle_xor(dot_score, ushort(bit));
+              const float other = simd_shuffle_xor(dot_score, ushort(1));
+              sc[0] = odd_score ? other : dot_score;
+              sc[1] = odd_score ? dot_score : other;
             }
             if (v_vec && (reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)
               paged_direct_unpack8<T>(*((const device uint4*)(v + vb)), buf);
@@ -1309,7 +1337,7 @@ enum PagedDirectVectorSDPA {
           sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint col = FOLD_MODE == 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
+        const uint col = FOLD_MODE >= 2 ? ((simd_gid + simd_lid) & 31u) : (simd_gid ^ simd_lid);
         const uint xw = simd_lid * uint(BD) + col;
         const uint xr = simd_gid * uint(BD) + col;
         #pragma clang loop unroll(full)
@@ -1421,6 +1449,17 @@ enum PagedDirectVectorSDPA {
             guard let source = pair8QKRegSource(type) else { continue }
             let name = form == 1 ? "f32" : "bf"
             made[form] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PAIR8_FOLD"] != "0",
+            let bf = pair8QKRegSource("T")
+        {
+            // The ordinary pair8 check compares every output, both offsets
+            // and the entire updated cache before the launch is timed.
+            for mode in 1 ... 2 {
+                let name = "bf_fold\(mode)"
+                let source = "#define CBV2_PAIR8_FOLD \(mode)\n" + bf
+                made[2 + mode] = (name, makePair8QK("cbv2_paged_verify_sdpa_pair8_qk_reg_\(name)", source))
+            }
         }
         return made
     }()
@@ -3169,10 +3208,19 @@ enum PagedDirectVectorSDPA {
                 if dtype == .bfloat16,
                     ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_FOLD"] != "0"
                 {
-                    for form in 1 ... 2 {
+                    // Vary the query register footprint independently of
+                    // the scratch transpose. Every layout keeps the order
+                    // of the four pairwise reductions for each component.
+                    let folded: [(String, Int, Int, Int)] = [
+                        ("h2_bf_fold1", 2, 2, 1), ("h2_bf_fold2", 2, 2, 2),
+                        ("h2_f32_fold1", 2, 1, 1), ("h2_f32_fold2", 2, 1, 2),
+                        ("h4_bf_fold1", 4, 2, 1), ("h4_bf_fold2", 4, 2, 2),
+                        ("h2_f32_pair", 2, 1, 3),
+                    ]
+                    for (name, heads, mode, form) in folded {
                         let l = wideRegLaunch(
-                            dtype: dtype, width: width, hpt: 2, qMode: 2, reduce: 4, foldMode: form)
-                        if verifyAll(l) { verified.append(("h2_bf_fold\(form)", l)) }
+                            dtype: dtype, width: width, hpt: heads, qMode: mode, reduce: 4, foldMode: form)
+                        if verifyAll(l) { verified.append((name, l)) }
                     }
                 }
                 if !verified.isEmpty {

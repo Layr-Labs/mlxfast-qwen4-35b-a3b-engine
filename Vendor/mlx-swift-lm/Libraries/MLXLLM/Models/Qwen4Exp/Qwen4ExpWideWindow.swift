@@ -383,7 +383,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     private static let wideQ8SingleKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert((W == 64 || W == 96 || W == 104) && W % TPG == 0, "w");
+static_assert((W == 64 || W == 96 || W == 104 || W == 128) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
 
@@ -428,13 +428,18 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         inputNames: ["x", "w", "scales", "biases", "sums"], outputNames: ["y"],
         source: """
             const uint group = threadgroup_position_in_grid.y;
-            const uint sg = (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
+            // In a stripe every SIMD group consumes the same four
+            // tokens, but owns a different eight-row output tile.
+            const uint sg = STRIPE ? group % uint(PARTS)
+                : (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
             // If the last row tile is partial,
             // slide the entire read left and mask the overlapping stores.
             // This avoids clamping every row in every iteration of K.
             constexpr uint R = uint(ROWS), PAD = R == 4u ? 16u : 32u;
             static_assert(K % 256 == 0 && ROWS * TOKENS <= PAD && ROWS > 0, "tile");
-            const uint r0 = (group / uint(PARTS)) * R;
+            const uint block = group / uint(PARTS);
+            const uint r0 = STRIPE ? (block * uint(SG) + simdgroup_index_in_threadgroup) * R
+                : block * R;
             const uint read0 = min(r0, uint(N) - R);
             const uint t0 = sg * uint(TOKENS), lane = thread_index_in_simdgroup;
             float acc[PAD] = {};
@@ -475,27 +480,29 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             if (lane < uint(TOKENS) * R && rr >= r0) y[(t0 + lane / R) * uint(N) + rr] = T(val);
             """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    private static func sumCandidate(
-        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch
+    private static func makeSumPair(
+        w: Int, k: Int, n: Int, r: Int, t: Int, sg: Int, striped: Bool = false
     ) -> SumPair? {
-        guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
-            k == 2048 || k == 4096 else { return nil }
-        // Trade an output row for token reuse when the width admits
-        // six-token tiles. The other shapes use complete quartets.
-        let t = w == 96 ? 6 : 4
-        let r = t == 6 ? 5 : (w <= 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
-        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
-        guard w % (sg * t) == 0 else { return nil }
+        let span = striped ? t : sg * t
+        guard w % span == 0, !striped || n % (r * sg) == 0 else { return nil }
         let tiles = (n + r - 1) / r
-        let pair = SumPair(
+        return SumPair(
             first: sum8.prepare(
                 template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[w, k / 8]], outputDTypes: [.float32]),
             second: useSum8.prepare(
                 template: [("T", DType.bfloat16), ("K", k), ("N", n),
-                    ("ROWS", r), ("TOKENS", t), ("PARTS", w / (sg * t)), ("SG", sg)],
+                    ("ROWS", r), ("TOKENS", t), ("PARTS", w / span), ("SG", sg),
+                    ("STRIPE", striped ? 1 : 0)],
                 grid: (32, (w / t) * tiles, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
+    }
+
+    private static func sumCandidate(
+        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch
+    ) -> SumPair? {
+        guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
+            k == 2048 || k == 4096 else { return nil }
         // Keep scalar inference out of the overloaded MLX expression on Swift 6.3.
         let scales: [Float] = [0.125, 1.0, 4.0]
         var xs: [MLXArray] = []
@@ -510,28 +517,67 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             let b = all[i % all.count]
             return [xs[i % xs.count], b.0.weight, b.0.scales, b.1]
         }
-        let ok = (try? withError { fault -> Bool in
-            for i in all.indices {
-                let a = args(i)
-                let r = reference(a), y = pair(a)
-                guard r.count == 1, y.count == 1 else { return false }
-                let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
-                try checkedEval(same); try fault.check()
-                if !same.item(Bool.self) { return false }
-            }
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "wide Q8 sums\(w) \(k)x\(n)", outputs: 4,
-                timeGraphConstruction: false, trials: 12, cutoff: 0.99
-            ) { alt, i in
-                var ys = [MLXArray]()
-                for j in 0 ..< 4 {
-                    let a = args(i * 4 + j)
-                    ys += alt ? pair(a) : reference(a)
+        // Compare every tile to the original projection for correctness,
+        // and time against the best qualified implementation on this device.
+        func improves(_ pair: SumPair, over prior: SumPair?, label: String) -> Bool {
+            return (try? withError { fault -> Bool in
+                for i in all.indices {
+                    let a = args(i)
+                    let r = reference(a), y = pair(a)
+                    guard r.count == 1, y.count == 1 else { return false }
+                    let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
+                    try checkedEval(same); try fault.check()
+                    if !same.item(Bool.self) { return false }
                 }
-                return ys
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    label, outputs: 4,
+                    timeGraphConstruction: false, trials: 12, cutoff: prior == nil ? 0.99 : 0.985
+                ) { alt, i in
+                    var ys = [MLXArray]()
+                    for j in 0 ..< 4 {
+                        let a = args(i * 4 + j)
+                        if alt {
+                            ys += pair(a)
+                        } else if let prior {
+                            ys += prior(a)
+                        } else {
+                            ys += reference(a)
+                        }
+                    }
+                    return ys
+                }
+            }) ?? false
+        }
+        let t = w == 96 ? 6 : 4
+        let r = t == 6 ? 5 : (w <= 32 && k == 4096 ? 4 : (w == 104 && k == 2048 ? 8 : 7))
+        let sg = t == 6 ? 4 : (w == 64 ? 8 : 2)
+        let label = "wide Q8 sums\(w) \(k)x\(n)"
+        var best: SumPair?
+        if let p = makeSumPair(w: w, k: k, n: n, r: r, t: t, sg: sg),
+            improves(p, over: nil, label: label)
+        {
+            best = p
+        }
+        // Eight rows by four tokens uses every output lane. A shorter
+        // activation tile saves registers, at the cost of more weight reads
+        // than six tokens. Pick the balance per input and output width.
+        if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_FULL_TILE"), r != 8 {
+            let groups = w == 24 || w == 104 || (w == 32 && k == 4096) ? 2 : 8
+            if let p = makeSumPair(w: w, k: k, n: n, r: 8, t: 4, sg: groups),
+                improves(p, over: best, label: label + " 8x4")
+            {
+                best = p
             }
-        }) ?? false
-        return ok ? pair : nil
+        }
+        // Share the activation and precomputed sums across row tiles.
+        // Keep the existing choice unless the alternate traversal wins.
+        if flagOn("DARKBLOOM_QWEN4_WIDE_Q8_STRIPE"), k == 2048, w == 24 || w == 64 || w == 104,
+            let p = makeSumPair(w: w, k: k, n: n, r: 8, t: 4, sg: w == 104 && n > 8192 ? 8 : 4, striped: true),
+            improves(p, over: best, label: label + " row stripe")
+        {
+            best = p
+        }
+        return best
     }
 
     static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil) -> MLXArray? {
@@ -773,7 +819,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     }
                     FileHandle.standardError.write(Data("[qwen4-triplet] \(k)x\(n) banks=\(all.count) checked=\(checked)\n".utf8))
                 }
-                for w in [24, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     var cands: [(String, MLXFast.MLXFastKernel.Launch)] = [
                         ("single4", makeWideQ8(w, r: 4, f32x: 1)),
                     ]
@@ -781,7 +827,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         cands.append(("single8_f32x", makeWideQ8(w, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(w, r: 8, f32x: 0)))
                         if stripedQ8 {
-                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: w == 24 ? 3 : (k == 2048 ? 13 : 2))))
+                            let sp = w == 24 ? 3 : (w == 128 ? (k == 4096 ? 2 : 4) : (k == 2048 ? 13 : 2))
+                            cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: sp)))
+                            if w == 128 {
+                                cands.append(("stripe8_p2", makeWideQ8(w, r: 8, f32x: 1, parts: 2)))
+                            }
                         }
                     }
                     let exact = cands.filter { identicalRows(w, $0.1) }
@@ -810,7 +860,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 // The single-read launches below race the pick above at 64 and 96 rows and
                 // serve a shape only where they are exact and faster.
                 if wideQ8SingleMode != "off" {
-                    for rows in [64, 96, 104] where CBv2CopiedWide.widths.contains(rows) {
+                    for rows in [64, 96, 104, 128] where CBv2CopiedWide.widths.contains(rows) {
                         if let pick = prepareWideQ8Single(
                             w: rows, k: k, n: n, all: all, reference: reference,
                             incumbent: kept[q8Key(rows, k, n)])
@@ -819,7 +869,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         }
                     }
                 }
-                for w in [24, 64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
                     summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent)
@@ -874,7 +924,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             } else {
                 specs.append(("r4_t4_f32", 4, 4, 1))
             }
-        } else if w == 104 {
+        } else if w == 104 || w == 128 {
             specs.append(("wf_r4_t8_f32", 4, 8, 1))
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
