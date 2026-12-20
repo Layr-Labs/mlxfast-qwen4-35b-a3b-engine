@@ -64,30 +64,35 @@ enum Qwen4ExpWideGroupFront {
     }()
 
     static func launches(rows: Int, r: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 32).contains(rows), r == 2 || r == 4,
+        guard enabled, rows % 4 == 0, (16 ... 96).contains(rows), r == 2 || r == 4,
             let routerKernel, let header = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
-        let route = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_route", inputNames: ["idx"],
-            outputNames: ["jobs", "slots", "job_count"], source: Qwen4ExpWideGroupTail.routeSource,
-            header: "using namespace metal;\n", ensureRowContiguous: true)
+        let tall = rows > 32
+        let projText: String
+        if tall {
+            guard let text = Qwen4ExpWideGroupTail.tallSource(
+                projSource, count: "tiles", z: "z") else { return nil }
+            projText = text
+        } else {
+            projText = projSource
+        }
+        let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_proj_r\(r)",
+            name: "qwen4_wide_group_front_proj_r\(r)" + (tall ? "_tall" : ""),
             inputNames: ["x", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
-            outputNames: ["yr"], source: projSource, header: header, ensureRowContiguous: true)
+            outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
         let tiles = 512 / r
         return Launches(
             router: routerKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (32, rows, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[rows, 8], [rows, 8]], outputDTypes: [.uint32, .bfloat16]),
-            route: route.prepare(
-                template: [("W", rows)], grid: (32, 8, 1), threadGroup: (32, 8, 1),
-                outputShapes: [[256], [256], [1]], outputDTypes: [.uint32, .uint32, .uint32]),
+            route: route,
             shared: shared,
             proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r)],
-                grid: (32, 1, tiles * 256), threadGroup: (32, 1, 1),
+                template: [("T", DType.bfloat16), ("K", 2048), ("N", 512), ("R", r)]
+                    + (tall ? [("JG", 2 * rows)] : []),
+                grid: (32, 1, tiles * (tall ? 2 * rows : 256)), threadGroup: (32, 1, 1),
                 outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
             rows: rows, r: r)
     }
@@ -205,7 +210,9 @@ enum Qwen4ExpWideGroupFront {
             let set = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows { out += sample(set, 8) }
         case .singles:
-            out = sample(Array(0 ..< 256), 8 * rows)
+            // Distinct experts in each block of 32 rows.
+            for _ in 0 ..< (rows + 31) / 32 { out += sample(Array(0 ..< 256), 256) }
+            out = Array(out[0 ..< 8 * rows])
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
