@@ -100,7 +100,7 @@ enum Qwen4ExpLaneSums {
         // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
         inline void qwen4_all_sum4(thread float* v, uint lane) {
           const float x = qwen4_lane_sum<4>(v, lane);
-        #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_GATHER4") ? 1 : 0)
+        #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_GATHER4") ? 0 : 1)
           // Each group of four lanes already holds the four results in order.
           const uint first = lane & 28u;
           _Pragma("clang loop unroll(full)")
