@@ -2100,7 +2100,7 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
             const half4 glo = half4(as_type<uchar4>(gw.x)), ghi = half4(as_type<uchar4>(gw.y));
             const half4 ulo = half4(as_type<uchar4>(uw.x)), uhi = half4(as_type<uchar4>(uw.y));
             const float gs = float(s_g[q]), gb = float(b_g[q]), us = float(s_u[q]), ub = float(b_u[q]);
-            #pragma clang loop unroll(disable)
+            #pragma clang loop unroll(full)
             for (int t = 0; t < 8; ++t) {
               step_shared8_1row<T>(
                   (t < 4 ? x : x2) + size_t(t & 3) * 2048u + size_t(k) + size_t(lane) * 8u,
