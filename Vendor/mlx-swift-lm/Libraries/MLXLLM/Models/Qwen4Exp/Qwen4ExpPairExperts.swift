@@ -1137,6 +1137,11 @@ extension Qwen4ExpPairExperts {
                             _ = Qwen4ExpWideGroupFront.drop(rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }
                             _ = attempt { try wideMatches(layers, windows: n) ? true : nil }
+                        } else if rows > 32 {
+                            Qwen4ExpWideGroupFront.prepareLayout(model.layers.map(\.mlp), rows: rows) {
+                                for l in model.layers { l.wideExperts.reset(windows: n) }
+                                return attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                            }
                         }
                     }
                 }
