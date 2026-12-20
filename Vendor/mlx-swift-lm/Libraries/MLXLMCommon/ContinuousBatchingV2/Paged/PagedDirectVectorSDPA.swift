@@ -3136,7 +3136,7 @@ enum PagedDirectVectorSDPA {
             var pickName = "stock"
             if same, wideRegMode != "off" {
                 let regSpecs: [(name: String, hpt: Int, qMode: Int)] = [
-                    ("h4_bf", 4, 2), ("h2_f32", 2, 1),
+                    ("h4_bf", 4, 2), ("h2_f32", 2, 1), ("h4_f32", 4, 1),
                 ]
                 var verified = [(name: String, launch: MLXFast.MLXFastKernel.Launch)]()
                 for sp in regSpecs {
