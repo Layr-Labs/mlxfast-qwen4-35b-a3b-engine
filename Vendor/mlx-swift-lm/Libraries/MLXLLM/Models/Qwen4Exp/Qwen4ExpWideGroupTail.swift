@@ -108,7 +108,7 @@ enum Qwen4ExpWideGroupTail {
     /// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
     /// packet-specialized routed down (`C=1/2/4`, compact BF16 `xraw`, `R=4, NR=8`).
     static func splitLaunches(rows: Int, form: Int, r: Int, s: Int, nr: Int) -> Launches? {
-        guard enabled, splitEnabled, rows % 4 == 0, (16 ... 96).contains(rows), (0 ... 2).contains(form),
+        guard enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
@@ -121,7 +121,7 @@ enum Qwen4ExpWideGroupTail {
         }
         let suffix = ["", "_sb", "_sb20i"][form]
         let tall = rows > 32
-        let shSG = rows % 48 == 0 ? 12 : (rows % 32 == 0 ? 8 : 4)
+        let shSG = rows % 52 == 0 ? 13 : (rows % 48 == 0 ? 12 : (rows % 32 == 0 ? 8 : 4))
         guard rows % (4 * shSG) == 0 else { return nil }
         let shTiles = 2048 / 32, shGroups = rows / (4 * shSG)
         let sharedKernel = MLXFast.metalKernel(
@@ -362,8 +362,8 @@ enum Qwen4ExpWideGroupTail {
             const uint w = packed[h];
             const half2 a = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 b = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-            const half2 c = (as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(16.0h);
-            const half2 d = (as_type<half2>(((w >> 8) & 0x00F000F0u) | 0x64006400u) - half2(1024.0h)) * half2(256.0h);
+            const half2 c = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+            const half2 d = half2(as_type<ushort2>(w & 0xf000f000u));
             wd[8 * h] = float(a.x); wd[8 * h + 1] = float(b.x);
             wd[8 * h + 2] = float(c.x); wd[8 * h + 3] = float(d.x);
             wd[8 * h + 4] = float(a.y); wd[8 * h + 5] = float(b.y);
@@ -716,16 +716,20 @@ enum Qwen4ExpWideGroupTail {
         #endif
               float q[C] = {};
               _Pragma("clang loop unroll(full)")
-              for (uint h = 0; h < 4u; ++h) {
-                const uint ws = (h & 1u) ? (pw[h >> 1] >> 16) : (pw[h >> 1] & 0xffffu);
-                const float w0 = float(half(ushort(ws & 0xfu)));
-                const float w1 = float(half(ushort((ws >> 4) & 0xfu)));
-                const float w2 = float(half(ushort((ws >> 8) & 0xfu)));
-                const float w3 = float(half(ushort(ws >> 12)));
+              for (uint widx = 0u; widx < 2u; ++widx) {
+                const uint w = pw[widx];
+                const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 db = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 dc = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 dd = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
+                const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
                 _Pragma("clang loop unroll(full)")
                 for (uint j = 0; j < uint(C); ++j) {
-                  const vec<T, 4> vx = as_type<vec<T, 4>>(xraw[j][h]);
-                  q[j] += (float(vx[0]) * w0 + float(vx[1]) * w1 + float(vx[2]) * w2 + float(vx[3]) * w3);
+                  const vec<T, 4> vx0 = as_type<vec<T, 4>>(xraw[j][2u * widx]);
+                  const vec<T, 4> vx1 = as_type<vec<T, 4>>(xraw[j][2u * widx + 1u]);
+                  q[j] += (float(vx0[0]) * wd0.x + float(vx0[1]) * wd0.y + float(vx0[2]) * wd0.z + float(vx0[3]) * wd0.w);
+                  q[j] += (float(vx1[0]) * wd1.x + float(vx1[1]) * wd1.y + float(vx1[2]) * wd1.z + float(vx1[3]) * wd1.w);
                 }
               }
               _Pragma("clang loop unroll(full)")
@@ -780,8 +784,8 @@ enum Qwen4ExpWideGroupTail {
             const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
             const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
             const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
-            const half4 lo0 = half4(as_type<uchar4>(pw0.x)), hi0 = half4(as_type<uchar4>(pw0.y));
-            const half4 lo1 = half4(as_type<uchar4>(pw1.x)), hi1 = half4(as_type<uchar4>(pw1.y));
+            const float4 lo0f = float4(half4(as_type<uchar4>(pw0.x))), hi0f = float4(half4(as_type<uchar4>(pw0.y)));
+            const float4 lo1f = float4(half4(as_type<uchar4>(pw1.x))), hi1f = float4(half4(as_type<uchar4>(pw1.y)));
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < ST; ++j) {
               const float4 a0 = float4(as_type<vec<T, 4>>(x0[j][0]));
@@ -789,11 +793,11 @@ enum Qwen4ExpWideGroupTail {
               const float4 a1 = float4(as_type<vec<T, 4>>(x1[j][0]));
               const float4 b1 = float4(as_type<vec<T, 4>>(x1[j][1]));
               float q0 = 0.0f;
-              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += a0[k] * float(lo0[k]);
-              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += b0[k] * float(hi0[k]);
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += a0[k] * lo0f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += b0[k] * hi0f[k];
               float q1 = 0.0f;
-              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += a1[k] * float(lo1[k]);
-              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += b1[k] * float(hi1[k]);
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += a1[k] * lo1f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += b1[k] * hi1f[k];
               float v = 0.0f;
               v += sc0 * q0 + sum0[j] * bi0;
               v += sc1 * q1 + sum1[j] * bi1;
