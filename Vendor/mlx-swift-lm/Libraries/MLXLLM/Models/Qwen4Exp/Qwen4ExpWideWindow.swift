@@ -569,6 +569,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
     /// `DARKBLOOM_QWEN4_WIDE_QSA_KEY=0` keeps the index key projection in 16-row chunks.
     static let wideQSAKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KEY")
+    /// `DARKBLOOM_QWEN4_WIDE_PLE_VALUE=0` keeps the PLE value projection in 16-row chunks.
+    static let widePLEValue = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_PLE_VALUE")
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
         stateLock.withLock { wideQ8Sets.removeAll(); q8WithSums.removeAll() }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
@@ -589,6 +591,9 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 [a.qProj, a.oProj, a.kProj, a.vProj, a.indexer.indexQKProj].forEach(add)
                 // The key rows a dense window projects on their own, 2048 x 128.
                 if wideQSAKey, Qwen4ExpDenseIndexKeyOnly.isEnabled { add(a.indexer.denseKeyOnlyLinear()) }
+            }
+            if widePLEValue, let p = l.ple {
+                add(p.valueProj)
             }
         }
         func base(_ q: QuantizedLinear, _ x: MLXArray) -> MLXArray {

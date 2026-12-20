@@ -922,6 +922,33 @@ enum Qwen4ExpHCFused {
         FileHandle.standardError.write(Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
     }
 
+    private struct WideNormLaunchKey: Hashable {
+        let tokens: Int
+        let weight: DType
+        let residual: Bool
+    }
+
+    nonisolated(unsafe) private static var wideNormLaunches:
+        [WideNormLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func wideNormLaunch(tokens: Int, weight: DType, residual: Bool)
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        let key = WideNormLaunchKey(tokens: tokens, weight: weight, residual: residual)
+        return launchCacheLock.withLock {
+            if let cached = wideNormLaunches[key] { return cached }
+            let built = normKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("WT", weight), ("H", 2048), ("RESIDUAL", residual),
+                ],
+                grid: (512, 4, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if wideNormLaunches.count < launchCacheLimit { wideNormLaunches[key] = built }
+            return built
+        }
+    }
+
     /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
     /// the normed streams, averaged over the streams, and 2·σ(raw / hc) of
     /// the inject rows (`injectRaw` nil: ones, the final mixer's).
@@ -4249,6 +4276,33 @@ else {
 }
 """
     }
+    /// Linear 4-part (`3, 3, 3, 4` octets = `24, 24, 24, 32` tokens) `SG = 4` up-mix for `W = 104`:
+    /// reuses each 4-column weight slab across 24..32 tokens while keeping 2048 active column TGs.
+    private static func wideUpSplitP4Source(width w: Int) -> String? {
+        guard w == 104, Qwen4ExpLaneSums.on("quad") else { return nil }
+        let src = wideUpSource(width: w)
+        let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
+        guard src.components(separatedBy: a1).count == 2,
+            src.components(separatedBy: a2).count == 2,
+            src.contains("qwen4_lane_sum<16>")
+        else { return nil }
+        return src
+            .replacingOccurrences(of: "lane < 16u", with: "lane < 32u")
+            .replacingOccurrences(of: "lt = (lane / 4u) % 4u", with: "lt = lane / 4u")
+            .replacingOccurrences(of: "uint(h * 4)", with: "uint(h * 8)")
+            .replacingOccurrences(of: "float v[16]", with: "float v[32]")
+            .replacingOccurrences(of: "t < 4;", with: "t < 8;")
+            .replacingOccurrences(of: "qwen4_lane_sum<16>", with: "qwen4_lane_sum<32>")
+            .replacingOccurrences(
+                of: a1,
+                with: "for (int p4 = int(threadgroup_position_in_grid.y % 4u), h = p4 * 3; h < (p4 == 3 ? 13 : p4 * 3 + 3); ++h) {")
+            .replacingOccurrences(
+                of: a2,
+                with: " if (sg == 0u && (threadgroup_position_in_grid.y % 4u) == 0u) for (uint l = lane;")
+            .replacingOccurrences(
+                of: "tg = threadgroup_position_in_grid.y,",
+                with: "tg = threadgroup_position_in_grid.y / 4u,")
+    }
     private static func wideUpSplitSource(width w: Int) -> String? {
         let src = wideUpSource(width: w)
         let a1 = "for (int h = 0; h < W / 4; ++h) {", a2 = " if (sg == 0u) for (uint l = lane;"
@@ -4311,11 +4365,11 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
-            [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
-            template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
-            grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        let normLaunch = wideNormLaunch(tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res)
+        let n = normLaunch([
+            hyper, pending?.branch ?? hyper, pending?.inject ?? hyper,
+            mixer.hcNorm.weight, eps, inv,
+        ])
         guard n.count == 2 else { return nil }
         let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
         guard p.count == 2 else { return nil }
@@ -4382,10 +4436,20 @@ else {
                         outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w <= 32
                             ? wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")
                             : wideLaneHeader, ensureRowContiguous: true)
-                    cands.append((name: "lanes", set: (
-                        proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w <= 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
-                            outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
-                        up: up2)))
+                    let projLanes = pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w <= 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16])
+                    cands.append((name: "lanes", set: (proj: projLanes, up: up2)))
+                    if let srcP4 = wideUpSplitP4Source(width: w) {
+                        let uKP4 = MLXFast.metalKernel(name: "qwen4_hc_wide_up_p4s4_\(w)",
+                            inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+                            outputNames: ["mixed", "injection"], source: srcP4,
+                            header: Qwen4ExpLaneSums.on("quad") ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
+                            ensureRowContiguous: true)
+                        let upP4 = uKP4.prepare(template: [("T", DType.bfloat16)],
+                            grid: (32, 4 * 513 * 4, 1), threadGroup: (32, 4, 1),
+                            outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+                        cands.append((name: "lanes_p4", set: (proj: projLanes, up: upP4)))
+                    }
                 }
             }
             if w == 32 { cands.append((name: "fused", set: (

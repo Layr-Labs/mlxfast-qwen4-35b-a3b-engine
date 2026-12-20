@@ -58,6 +58,17 @@ enum Qwen4ExpHCPrefillDown {
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var jointMode = 0
     nonisolated(unsafe) private static var useVecSilu = false
+    nonisolated(unsafe) private static var bf16Banks:
+        [ObjectIdentifier: (owner: Linear, weight: MLXArray)] = [:]
+
+    private enum BF16Mode { case off, race, force }
+    private static let bf16Mode: BF16Mode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_BF16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "no", "off"].contains(raw) { return .off }
+        if raw == "force" { return .force }
+        return .race
+    }()
 
     private typealias Bank = (weight: MLXArray, scales: MLXArray, biases: MLXArray)
 
@@ -90,9 +101,48 @@ enum Qwen4ExpHCPrefillDown {
     /// rows `[1, T, 4]`, or nil when the launch does not serve this window.
     static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
         guard enabled else { return nil }
-        let state = lock.withLock { (verified, jointMode, useVecSilu) }
+        let state = lock.withLock { (verified, jointMode, useVecSilu, bf16Banks[ObjectIdentifier(down)]?.weight) }
         guard state.0 else { return nil }
+        if let bf16Down = state.3,
+            let fused = launchBF16(normed, downBF16: bf16Down, inject: inject)
+        {
+            return fused
+        }
         return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
+    }
+
+    private static func runJointBF16Fused(
+        _ x2d: MLXArray, downBF16: MLXArray, inject i: Bank, rows: Int
+    ) -> [MLXArray] {
+        let downTiles = (256 / 32) * ((rows + 15) / 16)
+        let groups = (rows + 7) / 8
+        return jointBF16Fused(
+            [x2d, downBF16, i.weight, i.scales, i.biases],
+            template: [("T", DType.bfloat16), ("IP", 32), ("S", 4), ("KI", 8192)],
+            grid: ((downTiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[rows, 256], [rows, 4]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static func launchBF16(
+        _ normed: MLXArray, downBF16: MLXArray, inject: Linear
+    ) -> (MLXArray, MLXArray)? {
+        guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
+            normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
+            Qwen4ExpHCPrefillNax.available,
+            CBv2Qwen4HCInjectDirect.partitions(rows: normed.dim(1), inputs: 8192) == 32,
+            partitions(rows: normed.dim(1)) == 4,
+            let i = bank(inject, outputs: 4)
+        else { return nil }
+        if Qwen4ExpAffineQMM.isEnabled(),
+            Qwen4ExpAffineQMM.matchesGeometry(
+                tokens: normed.dim(1), inputDim: 8192, outputDim: 256, bits: 8, groupSize: 64)
+        {
+            return nil
+        }
+        let rows = normed.dim(1)
+        let out = runJointBF16Fused(normed.reshaped([rows, 8192]), downBF16: downBF16, inject: i, rows: rows)
+        guard out.count == 2 else { return nil }
+        return (out[0].reshaped([1, rows, 256]), out[1].reshaped([1, rows, 4]))
     }
 
     private static func runJoint(
@@ -227,11 +277,146 @@ enum Qwen4ExpHCPrefillDown {
             }
             return true
         }) ?? false
-        lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }
+        lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu; bf16Banks = [:] }
         FileHandle.standardError.write(Data(
             ("[qwen4-hc-down-inject] load-time comparison \(ok ? "passed" : "declined")"
                 + (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off")\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
                 + "\n").utf8))
+    }
+
+    /// Pre-decode 8-bit `inputMixWeightDown` banks to resident BF16 for single-launch
+    /// fused split-K=4 + silu(x/4) + inject (eliminates sumSilu launch, 320 MB FP32
+    /// partition traffic, and 8-bit unpack/TGP barriers). Bit-checked 0-ULP and cold-raced.
+    static func prepareResident(_ mixers: [Qwen4ExpGatedResidual]) {
+        lock.withLock { bf16Banks = [:] }
+        let state = lock.withLock { (verified, jointMode, useVecSilu) }
+        guard enabled, bf16Mode != .off, state.0, Qwen4ExpHCPrefillNax.available,
+            let first = mixers.first(where: { $0.useCombine && $0.hcCount == 4 && $0.blockInjectWeight != nil }),
+            let inject = first.blockInjectWeight,
+            let dB = bank(first.inputMixWeightDown, outputs: 256),
+            let iB = bank(inject, outputs: 4)
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let bankBytes = 256 * 8192 * 2
+        let ramCap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        guard Memory.activeMemory + bankBytes * min(mixers.count, 16) + (16 << 30) < ramCap else { return }
+
+        func expand(_ b: Bank) throws -> MLXArray {
+            let arr = expandU8G64(
+                [b.weight, b.scales, b.biases], template: [("T", DType.bfloat16)],
+                grid: (256 * 8192 / 4, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[256, 8192]], outputDTypes: [.bfloat16])[0]
+            try checkedEval(arr)
+            return arr
+        }
+
+        var note = "mismatch"
+        var preExpanded: [ObjectIdentifier: (owner: Linear, weight: MLXArray)] = [:]
+        let won: Bool = (try? withError { fault -> Bool in
+            let firstBF = try expand(dB)
+            try fault.check()
+            preExpanded[ObjectIdentifier(first.inputMixWeightDown)] = (first.inputMixWeightDown, firstBF)
+            for (seed, rows) in [481, 496, 512, 512].enumerated() {
+                let x = (MLXRandom.normal([1, rows, 8192], key: MLXRandom.key(UInt64(8750 + seed)))
+                    * Float(1 + 7 * (seed % 2))).asType(.bfloat16)
+                guard let got = launchBF16(x, downBF16: firstBF, inject: inject) else { return false }
+                let wa = Qwen4ExpHCPrefillNax.scaledSilu(Qwen4ExpAffineQMM.apply(first.inputMixWeightDown, x), hcCount: 4)
+                let wr = Qwen4ExpAffineQMM.apply(inject, x)
+                try fault.check(); try checkedEval(got.0, got.1, wa, wr)
+                guard Qwen4ExpPrefillMoE.sameBits(got.0, wa), Qwen4ExpPrefillMoE.sameBits(got.1, wr)
+                else { return false }
+            }
+            if bf16Mode == .force { note = "forced"; return true }
+            let eligible = mixers.filter { $0.useCombine && $0.hcCount == 4 && $0.blockInjectWeight != nil }
+            let x512 = MLXRandom.normal([512, 8192], key: MLXRandom.key(8770)).asType(.bfloat16)
+            try checkedEval(x512)
+            var cD: [Bank] = [], cI: [Bank] = [], cBF: [MLXArray] = []
+            for m in eligible.prefix(32) {
+                guard let db = bank(m.inputMixWeightDown, outputs: 256),
+                    let ib = m.blockInjectWeight.flatMap({ bank($0, outputs: 4) })
+                else { continue }
+                let id = ObjectIdentifier(m.inputMixWeightDown)
+                let bf: MLXArray
+                if let existing = preExpanded[id] {
+                    bf = existing.weight
+                } else {
+                    bf = try expand(db)
+                    preExpanded[id] = (m.inputMixWeightDown, bf)
+                }
+                cD.append(db); cI.append(ib); cBF.append(bf)
+            }
+            if cD.count < 32 {
+                let zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+                try checkedEval(zU, zB)
+                while cD.count < 32 {
+                    let dbC = try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB)
+                    cD.append(dbC)
+                    cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
+                    cBF.append(try expand(dbC))
+                }
+            }
+            // Stream each layer via `asyncEval` so the incumbent's single 2 MiB FP32 `part`
+            // buffer stays SLC-hot (matching real layer-by-layer prefill) while all 32 weight
+            // banks (64 MiB 8-bit / 128 MiB BF16) remain DRAM-cold.
+            func runPass(_ alt: Bool) throws {
+                var last: [MLXArray] = []
+                for idx in cD.indices {
+                    let step: [MLXArray]
+                    if alt {
+                        step = runJointBF16Fused(x512, downBF16: cBF[idx], inject: cI[idx], rows: 512)
+                    } else {
+                        let j = runJoint(x512, down: cD[idx], inject: cI[idx], rows: 512, mode: state.1)
+                        let s = runSumSilu(j[0], rows: 512, vecSilu: state.2)
+                        step = [s[0], j[1]]
+                    }
+                    if idx + 1 < cD.count { asyncEval(step) } else { last = step }
+                }
+                try checkedEval(last)
+            }
+            for _ in 0 ..< 2 { try runPass(false); try runPass(true) }
+            let pairs = 10
+            var refNs: [UInt64] = [], altNs: [UInt64] = []
+            refNs.reserveCapacity(pairs); altNs.reserveCapacity(pairs)
+            for p in 0 ..< pairs {
+                let altFirst = p % 2 == 1
+                let t0 = DispatchTime.now().uptimeNanoseconds; try runPass(altFirst)
+                let t1 = DispatchTime.now().uptimeNanoseconds; try runPass(!altFirst)
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                if altFirst { altNs.append(t1 - t0); refNs.append(t2 - t1) }
+                else { refNs.append(t1 - t0); altNs.append(t2 - t1) }
+            }
+            try fault.check()
+            let medRef = Double(refNs.sorted()[pairs / 2])
+            let medAlt = Double(altNs.sorted()[pairs / 2])
+            let ratio = medRef > 0 ? medAlt / medRef : 1.0
+            let isFaster = ratio < 0.985
+            note = String(format: "cold%d=%.4f (%@)", cD.count, ratio, isFaster ? "selected" : "kept 8-bit")
+            return isFaster
+        }) ?? false
+
+        var installed: [ObjectIdentifier: (owner: Linear, weight: MLXArray)] = [:]
+        if won {
+            for mixer in mixers where mixer.useCombine && mixer.hcCount == 4 && mixer.blockInjectWeight != nil {
+                let id = ObjectIdentifier(mixer.inputMixWeightDown)
+                if let cached = preExpanded[id] {
+                    installed[id] = cached
+                    continue
+                }
+                guard let b = bank(mixer.inputMixWeightDown, outputs: 256),
+                    Memory.activeMemory + bankBytes + (16 << 30) < ramCap,
+                    let bf = try? withError({ fault -> MLXArray in
+                        let arr = try expand(b)
+                        try fault.check()
+                        return arr
+                    })
+                else { continue }
+                installed[id] = (mixer.inputMixWeightDown, bf)
+            }
+        }
+        lock.withLock { bf16Banks = installed }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(Data(
+            String(format: "[qwen4-hc-down-bf16] %@ (%d/%d banks; %.0f ms)\n", note, installed.count, mixers.count, ms).utf8))
     }
 
     // MLX quantized_nax.h, QuantizedBlockLoaderStaged for 8-bit 64 x 64 tiles
@@ -268,6 +453,141 @@ enum Qwen4ExpHCPrefillDown {
           }
         };
 
+        """
+
+    private static let expandU8G64 = MLXFast.metalKernel(
+        name: "qwen4_hc_down_expand_u8",
+        inputNames: ["w", "s", "b"], outputNames: ["d"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const float sc = float(s[i >> 4]), bi = float(b[i >> 4]);
+            const uchar4 bytes = as_type<uchar4>(w[i]);
+            for (int j = 0; j < 4; ++j) d[4u * i + j] = T(sc * float(bytes[j]) + bi);
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let jointBF16Fused = MLXFast.metalKernel(
+        name: "qwen4_hc_down_inject_bf16_fused",
+        inputNames: ["x", "w", "iw", "iscales", "ibiases"],
+        outputNames: ["act", "raw"],
+        source: jointBF16FusedSource,
+        header: Qwen4ExpHCPrefillNax.header + "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
+
+    // Single-launch BF16 direct split-K=4 NAX + in-TG reduction + silu(x/4) + inject tail.
+    // Shares 6 KiB `park` between down reduction (6 KiB) and inject reduction (4 KiB).
+    private static let jointBF16FusedSource = """
+        threadgroup float park[3 * 32 * 16];
+        const int M = int(x_shape[0]), K = int(x_shape[1]), N = 256;
+        const int nb = N / 32, mt = (M + 15) / 16, tiles = nb * mt;
+        const int tg = int(threadgroup_position_in_grid.x);
+        const uint sg = simdgroup_index_in_threadgroup;
+        if (tg < tiles) {
+          constexpr int KP = 2048;
+          const int y_row = (tg / nb) * 16, y_col = (tg % nb) * 32;
+          const int k0 = int(sg) * KP;
+          const ushort lane = ushort(thread_index_in_simdgroup);
+          const short2 co = hcn_frag_coord(lane);
+          constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+              16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+          mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+          auto ca = op.template get_left_input_cooperative_tensor<T, T, float>();
+          auto cb = op.template get_right_input_cooperative_tensor<T, T, float>();
+          using ca_t = metal::remove_addrspace_t<decltype(ca)>;
+          using cb_t = metal::remove_addrspace_t<decltype(cb)>;
+          auto cc = op.template get_destination_cooperative_tensor<ca_t, cb_t, float>();
+          _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; e++) cc[e] = 0.0f;
+          const int r0 = min(y_row + int(co.y), M - 1);
+          const int r1 = min(y_row + int(co.y) + 8, M - 1);
+          const device T* x0 = x + size_t(r0) * K + k0 + co.x;
+          const device T* x1 = x + size_t(r1) * K + k0 + co.x;
+          const device T* wp = w + size_t(y_col + int(co.y)) * K + k0 + co.x;
+          #pragma clang loop unroll_count(4)
+          for (int k = 0; k < KP; k += 16) {
+            const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + k);
+            const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + k);
+            const vec<T, 4> b00 = *(const device vec<T, 4>*)(wp + k);
+            const vec<T, 4> b01 = *(const device vec<T, 4>*)(wp + 8 * K + k);
+            const vec<T, 4> b10 = *(const device vec<T, 4>*)(wp + 16 * K + k);
+            const vec<T, 4> b11 = *(const device vec<T, 4>*)(wp + 24 * K + k);
+            _Pragma("clang loop unroll(full)") for (short t = 0; t < 4; t++) {
+              ca[t] = a0[t]; ca[4 + t] = a1[t];
+              cb[t] = b00[t]; cb[4 + t] = b01[t]; cb[8 + t] = b10[t]; cb[12 + t] = b11[t];
+            }
+            op.run(ca, cb, cc);
+          }
+          if (sg > 0) {
+            const uint base = (sg - 1) * 512u + uint(lane) * 16u;
+            _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; e++) park[base + e] = cc[e];
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sg == 0) {
+            const uint lb = uint(lane) * 16u;
+            auto fv = [&](short idx) -> T {
+              float o = 0.0f + cc[idx];
+              o += park[lb + idx];
+              o += park[512u + lb + idx];
+              o += park[1024u + lb + idx];
+              T s = static_cast<T>(o) / T(4.0f);
+              return s * hcn_sigmoid(s);
+            };
+            vec<T, 4> o0, o1, o2, o3;
+            _Pragma("clang loop unroll(full)") for (short t = 0; t < 4; t++) {
+              o0[t] = fv(t); o1[t] = fv(4 + t); o2[t] = fv(8 + t); o3[t] = fv(12 + t);
+            }
+            device T* yb = act + size_t(y_row) * N + y_col;
+            if (y_row + int(co.y) < M) {
+              *(device vec<T, 4>*)(yb + int(co.y) * N + int(co.x)) = o0;
+              *(device vec<T, 4>*)(yb + int(co.y) * N + 16 + int(co.x)) = o2;
+            }
+            if (y_row + int(co.y) + 8 < M) {
+              *(device vec<T, 4>*)(yb + (int(co.y) + 8) * N + int(co.x)) = o1;
+              *(device vec<T, 4>*)(yb + (int(co.y) + 8) * N + 16 + int(co.x)) = o3;
+            }
+          }
+        } else {
+          typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
+          const int row0 = (tg - tiles) * 8;
+          const short lane = short(thread_index_in_simdgroup), qid = lane / 4;
+          const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+          constexpr int KP = KI / IP, EACH = IP / S, NG = KP / 64;
+          threadgroup float (*ipark)[32] = (threadgroup float (*)[32])(park);
+          const int row = row0 + fm; const bool live = row < M;
+          const device T* xr = x + size_t(live ? row : 0) * size_t(KI) + fn;
+          const device uint8_t* wb = (const device uint8_t*)iw;
+          for (int e = 0; e < EACH; e++) {
+            const int ip = int(sg) * EACH + e, k0 = ip * KP;
+            float2 C = float2(0.0f);
+            _Pragma("clang loop unroll(disable)")
+            for (int g = 0; g < NG; g++) {
+              const int kg = k0 + g * 64, gi = k0 / 64 + g;
+              float sv0 = fn < 4 ? float(iscales[fn * (KI / 64) + gi]) : 0.0f;
+              float bv0 = fn < 4 ? float(ibiases[fn * (KI / 64) + gi]) : 0.0f;
+              float sv1 = fn + 1 < 4 ? float(iscales[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+              float bv1 = fn + 1 < 4 ? float(ibiases[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int bi = 0; bi < 8; bi++) {
+                const uint pr = live ? *(const device uint*)(xr + kg + 8 * bi) : 0u;
+                float2 A(float(as_type<T>(ushort(pr & 0xffffu))), float(as_type<T>(ushort(pr >> 16)))), B(0.0f);
+                if (fn < 4) {
+                  B[0] = float(static_cast<T>(sv0 * float(wb[fn * KI + kg + 8 * bi + fm]) + bv0));
+                  if (fn + 1 < 4) B[1] = float(static_cast<T>(sv1 * float(wb[(fn + 1) * KI + kg + 8 * bi + fm]) + bv1));
+                }
+                mat_t Am, Bm, Cm, Dm;
+                reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+                reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+                reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+                simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+                C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+              }
+            }
+            if (fn < 4) { ipark[ip][fm * 4 + fn] = C[0]; ipark[ip][fm * 4 + fn + 1] = C[1]; }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sg == 0) {
+            const int r = row0 + lane / 4;
+            if (r < M) { float tot = 0; for (int p = 0; p < IP; p++) tot += ipark[p][lane]; raw[r * 4 + lane % 4] = static_cast<T>(tot); }
+          }
+        }
         """
 
     private static let joint = MLXFast.metalKernel(

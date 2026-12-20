@@ -5739,6 +5739,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpPrefillShared.prepareResident(model.layers)
         Qwen4ExpPromptTailHead.prepare(lmHead)
         let firstAttention = model.layers.lazy.compactMap { $0.selfAttn }.first
         Qwen4ExpQSAQKLanes.preCheck(firstAttention)
@@ -5786,6 +5787,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
+        let prefillHCMixers = model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+        Qwen4ExpHCPrefillNax.prepareResident(prefillHCMixers)
+        Qwen4ExpHCPrefillDown.prepareResident(prefillHCMixers)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)

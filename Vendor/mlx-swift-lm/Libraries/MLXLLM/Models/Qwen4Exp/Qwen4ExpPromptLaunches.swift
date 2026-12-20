@@ -131,6 +131,18 @@ enum Qwen4ExpPrefillShared {
     nonisolated(unsafe) static var besideExperts = on("DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS")
     private static let check = Qwen4ExpPromptLaunchCheck()
 
+    private enum BF16Mode { case off, race, force }
+    private static let bf16Mode: BF16Mode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_SHARED_BF16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "no", "off"].contains(raw) { return .off }
+        if raw == "force" { return .force }
+        return .race
+    }()
+    private static let bf16Lock = NSLock()
+    nonisolated(unsafe) private static var bf16GateUp:
+        [ObjectIdentifier: (owner: Qwen3NextMLP, gate: MLXArray, up: MLXArray)] = [:]
+
     private static func bank(_ linear: Linear, inputs: Int) -> CBv2Qwen4SharedGateUp.Bank? {
         guard let q = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: q)) == ObjectIdentifier(QuantizedLinear.self),
@@ -155,6 +167,14 @@ enum Qwen4ExpPrefillShared {
             Qwen4ExpAffineQMM.matchesGeometry(
                 tokens: rows, inputDim: inputs, outputDim: outputs, bits: 8, groupSize: 128)
         { return nil }
+        if let pair = bf16Lock.withLock({ bf16GateUp[ObjectIdentifier(mlp)] }) {
+            return CBv2Qwen4SharedGateUp.launchBF16(
+                x: x.reshaped([rows, inputs]), gateBF16: pair.gate, upBF16: pair.up,
+                partitions: CBv2Qwen4SharedGateUp.partitions(
+                    rows: rows, outputs: outputs, inputs: inputs, groupSize: 128),
+                tileRows: tileRows
+            )?.reshaped([1, rows, outputs])
+        }
         return CBv2Qwen4SharedGateUp.launch(
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
             partitions: CBv2Qwen4SharedGateUp.partitions(
@@ -193,6 +213,7 @@ enum Qwen4ExpPrefillShared {
     }
 
     static func preCheck(_ mlp: Qwen3NextMLP) {
+        bf16Lock.withLock { bf16GateUp = [:] }
         guard fuses else { return }
         check.qualify("qwen4-shared-gate-up") { fault in
             guard Qwen4ExpFusions.isEnabled, Qwen4ExpSharedSwiGLU.enabled() else { return false }
@@ -210,4 +231,131 @@ enum Qwen4ExpPrefillShared {
             return true
         }
     }
+
+    /// Pre-decode 8-bit g128 shared expert `gateProj` + `upProj` weights to
+    /// resident BF16 (~160 MB across 40 layers) when 0-ULP bit-exact and faster
+    /// in a cold multi-layer race on this GPU. Kill: `DARKBLOOM_QWEN4_SHARED_BF16=0`.
+    static func prepareResident(_ layers: [Qwen4ExpDecoderLayer]) {
+        bf16Lock.withLock { bf16GateUp = [:] }
+        guard bf16Mode != .off, fuses, check.enabled, Qwen4ExpHCPrefillNax.available,
+            Device.defaultDevice().deviceType == .gpu,
+            let first = layers.first?.mlp.sharedExpert,
+            let gb = bank(first.gateProj, inputs: 2048),
+            let ub = bank(first.upProj, inputs: 2048)
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let ramCap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        guard Memory.activeMemory + (160 << 20) + (16 << 30) < ramCap else { return }
+
+        func expandG128(_ b: CBv2Qwen4SharedGateUp.Bank, n: Int, k: Int) throws -> MLXArray {
+            let arr = expandU8G128(
+                [b.weight, b.scales, b.biases], template: [("T", DType.bfloat16)],
+                grid: (n * k / 4, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[n, k]], outputDTypes: [.bfloat16])[0]
+            try checkedEval(arr)
+            return arr
+        }
+
+        var guNote = "mismatch"
+        var preExpanded: [ObjectIdentifier: (owner: Qwen3NextMLP, gate: MLXArray, up: MLXArray)] = [:]
+        let guWon: Bool = (try? withError { fault -> Bool in
+            let gBF = try expandG128(gb, n: 512, k: 2048)
+            let uBF = try expandG128(ub, n: 512, k: 2048)
+            preExpanded[ObjectIdentifier(first)] = (first, gBF, uBF)
+            for (seed, rows) in [257, 320, 384, 448, 512].enumerated() {
+                let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(340 + seed)))
+                    * Float(seed + 1)).asType(.bfloat16)
+                let parts = CBv2Qwen4SharedGateUp.partitions(rows: rows, outputs: 512, inputs: 2048, groupSize: 128)
+                guard let got = CBv2Qwen4SharedGateUp.launchBF16(
+                    x: x.reshaped([rows, 2048]), gateBF16: gBF, upBF16: uBF,
+                    partitions: parts, tileRows: tileRows)?.reshaped([1, rows, 512])
+                else { return false }
+                let want = graph(first, x)
+                try fault.check(); try checkedEval(got, want)
+                guard Qwen4ExpPrefillMoE.sameBits(got, want) else { return false }
+            }
+            if bf16Mode == .force { guNote = "forced"; return true }
+            let n = 32
+            let x512 = MLXRandom.normal([512, 2048], key: MLXRandom.key(360)).asType(.bfloat16)
+            try checkedEval(x512)
+            var cG: [CBv2Qwen4SharedGateUp.Bank] = [], cU: [CBv2Qwen4SharedGateUp.Bank] = []
+            var cGBF: [MLXArray] = [], cUBF: [MLXArray] = []
+            for layer in layers {
+                if cG.count >= n { break }
+                let mlp = layer.mlp.sharedExpert
+                guard let cg = bank(mlp.gateProj, inputs: 2048), let cu = bank(mlp.upProj, inputs: 2048) else { continue }
+                let id = ObjectIdentifier(mlp)
+                let pair: (owner: Qwen3NextMLP, gate: MLXArray, up: MLXArray)
+                if let existing = preExpanded[id] {
+                    pair = existing
+                } else {
+                    pair = (mlp, try expandG128(cg, n: 512, k: 2048), try expandG128(cu, n: 512, k: 2048))
+                    preExpanded[id] = pair
+                }
+                cG.append(cg); cU.append(cu); cGBF.append(pair.gate); cUBF.append(pair.up)
+            }
+            if cG.count < n {
+                let zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+                try checkedEval(zU, zB)
+                while cG.count < n {
+                    let cg = try Qwen4ExpHCPrefillNax.cloneBank(gb.weight, gb.scales, gb.biases, zeroU: zU, zeroB: zB)
+                    let cu = try Qwen4ExpHCPrefillNax.cloneBank(ub.weight, ub.scales, ub.biases, zeroU: zU, zeroB: zB)
+                    cG.append(cg); cU.append(cu)
+                    cGBF.append(try expandG128(cg, n: 512, k: 2048))
+                    cUBF.append(try expandG128(cu, n: 512, k: 2048))
+                }
+            }
+            let parts = CBv2Qwen4SharedGateUp.partitions(rows: 512, outputs: 512, inputs: 2048, groupSize: 128)
+            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                var outs: [MLXArray] = []
+                for idx in cG.indices {
+                    let o = alt
+                        ? CBv2Qwen4SharedGateUp.launchBF16(x: x512, gateBF16: cGBF[idx], upBF16: cUBF[idx], partitions: parts, tileRows: tileRows)!
+                        : CBv2Qwen4SharedGateUp.launch(x: x512, gate: cG[idx], up: cU[idx], groupSize: 128, partitions: parts, tileRows: tileRows)!
+                    outs.append(o)
+                }
+                return outs
+            }
+            try fault.check()
+            guNote = String(format: "cold%d=%.4f(%@)", cG.count, r.ratio, r.won ? "win" : "kept")
+            return r.won
+        }) ?? false
+
+        var guTable: [ObjectIdentifier: (owner: Qwen3NextMLP, gate: MLXArray, up: MLXArray)] = [:]
+        if guWon {
+            for layer in layers {
+                let mlp = layer.mlp.sharedExpert
+                let id = ObjectIdentifier(mlp)
+                if let cached = preExpanded[id] {
+                    guTable[id] = cached
+                    continue
+                }
+                guard let g = bank(mlp.gateProj, inputs: 2048), let u = bank(mlp.upProj, inputs: 2048),
+                    Memory.activeMemory + (4 << 20) + (16 << 30) < ramCap,
+                    let pair = try? withError({ fault -> (MLXArray, MLXArray) in
+                        let gp = try expandG128(g, n: 512, k: 2048)
+                        let up = try expandG128(u, n: 512, k: 2048)
+                        try fault.check()
+                        return (gp, up)
+                    })
+                else { continue }
+                guTable[id] = (mlp, pair.0, pair.1)
+            }
+        }
+        bf16Lock.withLock { bf16GateUp = guTable }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(Data(
+            String(format: "[qwen4-shared-bf16] gu=%@(%d/%d); %.0f ms\n",
+                   guNote, guTable.count, layers.count, ms).utf8))
+    }
+
+    private static let expandU8G128 = MLXFast.metalKernel(
+        name: "qwen4_shared_expand_u8_g128",
+        inputNames: ["w", "s", "b"], outputNames: ["d"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const float sc = float(s[i >> 5]), bi = float(b[i >> 5]);
+            const uchar4 bytes = as_type<uchar4>(w[i]);
+            for (int j = 0; j < 4; ++j) d[4u * i + j] = T(sc * float(bytes[j]) + bi);
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
 }

@@ -143,6 +143,19 @@ enum Qwen4ExpHCPrefillNax {
     /// Kill: `DARKBLOOM_QWEN4_HC_UP_WARM_RACE=0` restores one cold probe per bank.
     private static let warmProbeRaceEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_WARM_RACE")
 
+    private enum BF16Mode { case off, race, force }
+    private static let bf16Mode: BF16Mode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_BF16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["0", "false", "no", "off"].contains(raw) { return .off }
+        if raw == "force" { return .force }
+        return .race
+    }()
+    nonisolated(unsafe) private static var bf16SG = 0
+    nonisolated(unsafe) private static var bf16Banks:
+        [ObjectIdentifier: (owner: QuantizedLinear, packed: MLXArray)] = [:]
+    nonisolated(unsafe) private static var bf16LaunchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
     /// Alternating multi-buffer cold race shared by prefill HC / QSA modules.
     static func coldRace(
         pairs: Int = 10, warmup: Int = 2, cutoff: Double = 0.985,
@@ -333,8 +346,150 @@ enum Qwen4ExpHCPrefillNax {
             note = "selected \(lbl) (cold16 warm-normed: \(parts.joined(separator: ", ")))" + fmaNote
             return best
         }) ?? 0
-        launchLock.withLock { stagedSelected = picked }
+        launchLock.withLock { stagedSelected = picked; bf16SG = 0; bf16Banks = [:]; bf16LaunchCache = [:] }
         FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time cold-check: \(note)\n".utf8))
+    }
+
+    /// Pre-decode 8-bit `inputMixWeightUp` banks into stream-packed `[H/16, 4, 16, R]` BF16
+    /// for zero-TGP, zero-barrier direct NAX `upTail`. Bit-checked 0-ULP and cold-raced.
+    static func prepareResident(_ mixers: [Qwen4ExpGatedResidual]) {
+        launchLock.withLock { bf16SG = 0; bf16Banks = [:]; bf16LaunchCache = [:] }
+        guard bf16Mode != .off, isEnabled(), available, Qwen4ExpHCFused.isPrefillEnabled(),
+            let first = mixers.first(where: { $0.useCombine && $0.hcLowrank == 256 && $0.hiddenSize == 2048 }),
+            let up = bank(
+                first.inputMixWeightUp, tokens: 512, rows: first.hcLowrank,
+                hidden: first.hiddenSize, hcCount: first.hcCount),
+            up.bits == 8, let biases = up.biases, biases.shape == up.scales.shape
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let bankBytes = 8192 * 256 * 2
+        let ramCap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        guard Memory.activeMemory + bankBytes * min(mixers.count, 16) + (16 << 30) < ramCap else { return }
+
+        func packUp(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) throws -> MLXArray {
+            let arr = expandPacked(
+                [w, s, b], template: [("T", DType.bfloat16)],
+                grid: (8192 * 256 / 4, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[128, 4, 16, 256]], outputDTypes: [.bfloat16])[0]
+            try checkedEval(arr)
+            return arr
+        }
+
+        var note = "mismatch"
+        var prePacked: [ObjectIdentifier: (owner: QuantizedLinear, packed: MLXArray)] = [:]
+        let pickedSG: Int = (try? withError { fault -> Int in
+            let firstPacked = try packUp(up.weight, up.scales, biases)
+            try fault.check()
+            prePacked[ObjectIdentifier(up)] = (up, firstPacked)
+            func makeProbe(_ t: Int, _ sc: Float, _ seed: UInt64) -> (MLXArray, MLXArray, MLXArray) {
+                ((MLXRandom.normal([1, t, 256], key: MLXRandom.key(seed)) * sc).asType(.bfloat16),
+                 (MLXRandom.normal([1, t, 8192], key: MLXRandom.key(seed + 1)) * sc).asType(.bfloat16),
+                 (MLXRandom.normal([1, t, 4], key: MLXRandom.key(seed + 2)) * sc).asType(.bfloat16))
+            }
+            var okSG: [Int] = []
+            for sg in [2, 4, 8] {
+                var allSame = true
+                for spec in [(512, Float(1), UInt64(8460)), (512, Float(4), UInt64(8470)), (320, Float(1.5), UInt64(8480))] {
+                    let p = makeProbe(spec.0, spec.1, spec.2)
+                    let ref = upTailOutputs(p.0, up: up, normed: p.1, injectRaw: p.2, hidden: 2048, stagedMode: 0, late: false)
+                    let got = upTailBF16Outputs(p.0, packedUp: firstPacked, normed: p.1, injectRaw: p.2, hidden: 2048, sg: sg)
+                    try fault.check()
+                    guard ref.count == 2, got.count == 2 else { allSame = false; break }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(ref + got)
+                    for c in 0 ..< 2 where !arrayEqual(ref[c].view(dtype: .uint16), got[c].view(dtype: .uint16)).item(Bool.self) {
+                        allSame = false
+                    }
+                    if !allSame { break }
+                }
+                if allSame { okSG.append(sg) }
+            }
+            guard !okSG.isEmpty else { return 0 }
+            if bf16Mode == .force {
+                let sg = okSG.contains(4) ? 4 : okSG[0]
+                note = "forced sg=\(sg)"
+                return sg
+            }
+            let coldCount = 32
+            var coldQ: [(MLXArray, MLXArray, MLXArray)] = [], coldBF: [MLXArray] = []
+            for m in mixers where m.useCombine && m.hcLowrank == 256 && m.hiddenSize == 2048 {
+                if coldQ.count >= coldCount { break }
+                guard let b = bank(m.inputMixWeightUp, tokens: 512, rows: 256, hidden: 2048, hcCount: 4),
+                    b.bits == 8, let bb = b.biases, bb.shape == b.scales.shape
+                else { continue }
+                let id = ObjectIdentifier(b)
+                let pk: MLXArray
+                if let existing = prePacked[id] {
+                    pk = existing.packed
+                } else {
+                    pk = try packUp(b.weight, b.scales, bb)
+                    prePacked[id] = (b, pk)
+                }
+                coldQ.append((b.weight, b.scales, bb))
+                coldBF.append(pk)
+            }
+            if coldQ.count < coldCount {
+                let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+                try checkedEval(zeroU, zeroB)
+                while coldQ.count < coldCount {
+                    let cb = try cloneBank(up.weight, up.scales, biases, zeroU: zeroU, zeroB: zeroB)
+                    coldQ.append(cb)
+                    coldBF.append(try packUp(cb.0, cb.1, cb.2))
+                }
+            }
+            let warmProbe = makeProbe(512, 1.0, UInt64(8490))
+            try checkedEval(warmProbe.0, warmProbe.1, warmProbe.2)
+            let (curStaged, isLateVerified) = launchLock.withLock { (stagedSelected, lateVerified) }
+            let useLate = lateEnabled && lateKernel != nil && isLateVerified
+            var bestSG = 0
+            var parts: [String] = []
+            for sg in okSG {
+                let r = try coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                    var outs: [MLXArray] = []
+                    for idx in coldQ.indices {
+                        if alt {
+                            outs.append(contentsOf: upTailBF16Outputs(warmProbe.0, packedUp: coldBF[idx], normed: warmProbe.1, injectRaw: warmProbe.2, hidden: 2048, sg: sg))
+                        } else if bestSG > 0 {
+                            outs.append(contentsOf: upTailBF16Outputs(warmProbe.0, packedUp: coldBF[idx], normed: warmProbe.1, injectRaw: warmProbe.2, hidden: 2048, sg: bestSG))
+                        } else {
+                            outs.append(contentsOf: upTailOutputs(warmProbe.0, up: up, normed: warmProbe.1, injectRaw: warmProbe.2, hidden: 2048, stagedMode: curStaged, late: curStaged == 0 && useLate, bankOverride: coldQ[idx]))
+                        }
+                    }
+                    return outs
+                }
+                parts.append(String(format: "sg%d=%.4f", sg, r.ratio))
+                if r.won { bestSG = sg }
+            }
+            try fault.check()
+            note = (bestSG > 0 ? "selected sg=\(bestSG)" : "kept 8-bit") + " (cold\(coldQ.count): \(parts.joined(separator: ", ")))"
+            return bestSG
+        }) ?? 0
+
+        var installed: [ObjectIdentifier: (owner: QuantizedLinear, packed: MLXArray)] = [:]
+        if pickedSG > 0 {
+            for mixer in mixers where mixer.useCombine && mixer.hcLowrank == 256 && mixer.hiddenSize == 2048 {
+                guard let b = bank(mixer.inputMixWeightUp, tokens: 512, rows: 256, hidden: 2048, hcCount: 4),
+                    b.bits == 8, let bb = b.biases, bb.shape == b.scales.shape
+                else { continue }
+                let id = ObjectIdentifier(b)
+                if let cached = prePacked[id] {
+                    installed[id] = cached
+                    continue
+                }
+                guard Memory.activeMemory + bankBytes + (16 << 30) < ramCap,
+                    let pk = try? withError({ fault -> MLXArray in
+                        let arr = try packUp(b.weight, b.scales, bb)
+                        try fault.check()
+                        return arr
+                    })
+                else { continue }
+                installed[id] = (b, pk)
+            }
+        }
+        launchLock.withLock { bf16SG = installed.isEmpty ? 0 : pickedSG; bf16Banks = installed }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        FileHandle.standardError.write(Data(
+            String(format: "[qwen4-hc-up-bf16] %@ (%d/%d banks; %.0f ms)\n", note, installed.count, mixers.count, ms).utf8))
     }
 
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
@@ -351,6 +506,36 @@ enum Qwen4ExpHCPrefillNax {
         return (outputs[0], injection)
     }
 
+    private static func upTailBF16Outputs(
+        _ act: MLXArray, packedUp: MLXArray, normed: MLXArray, injectRaw: MLXArray?, hidden: Int, sg: Int
+    ) -> [MLXArray] {
+        let tokens = act.dim(1)
+        let rows = act.dim(2)
+        let hasInject = injectRaw != nil
+        let bm = 16 * sg
+        let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
+            let key = LaunchKey(
+                dtype: act.dtype, bits: 16, rows: rows, hidden: hidden,
+                inject: hasInject, tokens: tokens, stagedMode: sg)
+            if let cached = bf16LaunchCache[key] { return cached }
+            let built = bf16Kernel.prepare(
+                template: [
+                    ("T", act.dtype), ("R", rows), ("H", hidden), ("SG", sg), ("INJECT", hasInject),
+                ],
+                grid: ((hidden / 16) * (32 * sg), (tokens + bm - 1) / bm, 1),
+                threadGroup: (32 * sg, 1, 1),
+                outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
+                outputDTypes: [act.dtype, act.dtype])
+            if bf16LaunchCache.count < 64 { bf16LaunchCache[key] = built }
+            return built
+        }
+        return launch([
+            act.reshaped([tokens, rows]), packedUp,
+            normed.reshaped([tokens, 4 * hidden]),
+            (injectRaw ?? normed).reshaped([tokens, -1]),
+        ])
+    }
+
     private static func upTailOutputs(
         _ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int,
         stagedMode probe: Int? = nil, late lateProbe: Bool? = nil,
@@ -358,6 +543,16 @@ enum Qwen4ExpHCPrefillNax {
     ) -> [MLXArray] {
         let tokens = act.dim(1)
         let rows = act.dim(2)
+        if probe == nil, bankOverride == nil, tokens >= 257, rows == 256, hidden == 2048,
+            act.dtype == .bfloat16, normed.dtype == .bfloat16,
+            (injectRaw == nil || injectRaw?.dtype == .bfloat16),
+            let (sg, packed) = launchLock.withLock({ () -> (Int, MLXArray)? in
+                guard bf16SG > 0, let entry = bf16Banks[ObjectIdentifier(up)] else { return nil }
+                return (bf16SG, entry.packed)
+            })
+        {
+            return upTailBF16Outputs(act, packedUp: packed, normed: normed, injectRaw: injectRaw, hidden: hidden, sg: sg)
+        }
         let hasInject = injectRaw != nil
         let eligible = stagedEnabled && rows == 256 && hidden == 2048 && up.bits == 8
             && up.groupSize == 64 && tokens >= 64 && tokens.isMultiple(of: 64)
@@ -393,6 +588,109 @@ enum Qwen4ExpHCPrefillNax {
             (injectRaw ?? normed).reshaped([tokens, -1]),
         ])
     }
+
+    private static let expandPacked = MLXFast.metalKernel(
+        name: "qwen4_hc_up_expand_packed",
+        inputNames: ["w", "s", "b"], outputNames: ["d"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint row = i >> 6;
+            const uint col4 = i & 63u;
+            const uint stream = row >> 11;
+            const uint h = row & 2047u;
+            const uint dst_row = ((h >> 4) * 4u + stream) * 16u + (h & 15u);
+            const float sc = float(s[i >> 4]), bi = float(b[i >> 4]);
+            const uchar4 bytes = as_type<uchar4>(w[i]);
+            for (int j = 0; j < 4; ++j) d[dst_row * 256u + col4 * 4u + j] = T(sc * float(bytes[j]) + bi);
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let bf16Kernel = MLXFast.metalKernel(
+        name: "qwen4_hc_up_tail_nax_bf16",
+        inputNames: ["act", "wp", "xn", "raw"],
+        outputNames: ["mixed", "inj"],
+        source: #"""
+            const int M = int(act_shape[0]);
+            const uint t = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const ushort lane = ushort(thread_index_in_simdgroup);
+            const short2 fc = hcn_frag_coord(lane);
+            const int y = int(threadgroup_position_in_grid.y) * (16 * SG);
+            const int h = int(threadgroup_position_in_grid.x) * 16;
+            const int m = y + int(sg) * 16;
+
+            constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+            auto ca = op.template get_left_input_cooperative_tensor<T, T, float>();
+            auto cb = op.template get_right_input_cooperative_tensor<T, T, float>();
+            using ca_t = metal::remove_addrspace_t<decltype(ca)>;
+            using cb_t = metal::remove_addrspace_t<decltype(cb)>;
+            auto c01 = op.template get_destination_cooperative_tensor<ca_t, cb_t, float>();
+            auto c23 = op.template get_destination_cooperative_tensor<ca_t, cb_t, float>();
+            _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; e++) { c01[e] = 0.0f; c23[e] = 0.0f; }
+
+            const int r0 = min(m + int(fc.y), M - 1);
+            const int r1 = min(m + int(fc.y) + 8, M - 1);
+            const device T* x0 = act + size_t(r0) * R + fc.x;
+            const device T* x1 = act + size_t(r1) * R + fc.x;
+            const device T* wb = wp + size_t(threadgroup_position_in_grid.x) * (64u * R) + size_t(fc.y) * R + fc.x;
+
+            #pragma clang loop unroll_count(4)
+            for (int k = 0; k < R; k += 16) {
+              const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + k);
+              const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + k);
+              _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) { ca[c] = a0[c]; ca[4 + c] = a1[c]; }
+
+              const vec<T, 4> b00 = *(const device vec<T, 4>*)(wb + k);
+              const vec<T, 4> b01 = *(const device vec<T, 4>*)(wb + 8 * R + k);
+              const vec<T, 4> b10 = *(const device vec<T, 4>*)(wb + 16 * R + k);
+              const vec<T, 4> b11 = *(const device vec<T, 4>*)(wb + 24 * R + k);
+              _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
+                cb[c] = b00[c]; cb[4 + c] = b01[c]; cb[8 + c] = b10[c]; cb[12 + c] = b11[c];
+              }
+              op.run(ca, cb, c01);
+
+              const vec<T, 4> b20 = *(const device vec<T, 4>*)(wb + 32 * R + k);
+              const vec<T, 4> b21 = *(const device vec<T, 4>*)(wb + 40 * R + k);
+              const vec<T, 4> b30 = *(const device vec<T, 4>*)(wb + 48 * R + k);
+              const vec<T, 4> b31 = *(const device vec<T, 4>*)(wb + 56 * R + k);
+              _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
+                cb[c] = b20[c]; cb[4 + c] = b21[c]; cb[8 + c] = b30[c]; cb[12 + c] = b31[c];
+              }
+              op.run(ca, cb, c23);
+            }
+
+            _Pragma("clang loop unroll(full)")
+            for (short r = 0; r < 2; r++) {
+              const int outRow = m + int(fc.y) + int(r) * 8;
+              if (outRow >= M) continue;
+              const device T* xr = xn + size_t(outRow) * (4 * H) + h + fc.x;
+              const vec<T, 4> xq0 = *(const device vec<T, 4>*)(xr + 0 * H);
+              const vec<T, 4> xq1 = *(const device vec<T, 4>*)(xr + 1 * H);
+              const vec<T, 4> xq2 = *(const device vec<T, 4>*)(xr + 2 * H);
+              const vec<T, 4> xq3 = *(const device vec<T, 4>*)(xr + 3 * H);
+              vec<T, 4> out;
+              _Pragma("clang loop unroll(full)")
+              for (short c = 0; c < 4; c++) {
+                T acc = (hcn_sigmoid(static_cast<T>(c01[r * 4 + c])) * xq0[c]) + T(0);
+                acc = ((hcn_sigmoid(static_cast<T>(c01[8 + r * 4 + c])) * xq1[c]) + T(0)) + acc;
+                acc = ((hcn_sigmoid(static_cast<T>(c23[r * 4 + c])) * xq2[c]) + T(0)) + acc;
+                acc = ((hcn_sigmoid(static_cast<T>(c23[8 + r * 4 + c])) * xq3[c]) + T(0)) + acc;
+                out[c] = acc * T(0.25f);
+              }
+              *(device vec<T, 4>*)(mixed + size_t(outRow) * H + h + fc.x) = out;
+            }
+            if (INJECT && threadgroup_position_in_grid.x == 0) {
+              for (int i = int(t); i < 16 * SG * 4; i += SG * 32) {
+                const int row = y + i / 4;
+                if (row < M) {
+                  const size_t idx = size_t(y) * 4 + i;
+                  inj[idx] = T(2.0f) * hcn_sigmoid(raw[idx] / T(4.0f));
+                }
+              }
+            }
+            """#,
+        header: header, ensureRowContiguous: true)
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_hc_up_tail_nax",

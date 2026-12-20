@@ -52,6 +52,125 @@ package enum CBv2Qwen4SharedGateUp {
             outputShapes: [[m, n]], outputDTypes: [x.dtype]).first
     }
 
+    /// `x` `[M, K]`, two resident BF16 banks `[N, K]`; `[M, N]`.
+    package static func launchBF16(
+        x: MLXArray, gateBF16: MLXArray, upBF16: MLXArray, partitions: Int, tileRows: Int
+    ) -> MLXArray? {
+        let (m, k) = (x.dim(0), x.dim(1))
+        let n = gateBF16.dim(0)
+        precondition(n % 16 == 0 && k % (16 * partitions) == 0 && tileRows % 16 == 0)
+        return kernelBF16(
+            [x, gateBF16, upBF16],
+            template: [
+                ("T", x.dtype), ("TM", tileRows / 16), ("P", partitions), ("N", n), ("K", k),
+            ],
+            grid: (n / 16 * 32 * partitions, (m + tileRows - 1) / tileRows, 1),
+            threadGroup: (32 * partitions, 1, 1),
+            outputShapes: [[m, n]], outputDTypes: [x.dtype]).first
+    }
+
+    private static let kernelBF16 = MLXFast.metalKernel(
+        name: "qwen4_shared_gate_up_bf16",
+        inputNames: ["x", "gw", "uw"],
+        outputNames: ["y"], source: sourceBF16,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + "\n",
+        ensureRowContiguous: true)
+
+    private static let sourceBF16 = #"""
+        typedef typename BaseNAXFrag::template dtype_frag_t<T> frag_t;
+        const int M = int(x_shape[0]);
+        const int col = int(threadgroup_position_in_grid.x) * 16;
+        const int row = int(threadgroup_position_in_grid.y) * 16 * TM;
+        const int part = int(simdgroup_index_in_threadgroup);
+        const int rows = min(16 * TM, M - row);
+        const short m_frags = short((rows + 15) / 16);
+        const short2 sc = BaseNAXFrag::get_coord();
+        constexpr int KP = K / P;
+        const int k0 = part * KP;
+
+        const device T* xp[TM][2];
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < TM; i++) {
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; h++) {
+            const int r = min(int(i * 16 + sc.y + h * 8), rows - 1);
+            xp[i][h] = x + size_t(row + r) * size_t(K) + k0 + sc.x;
+          }
+        }
+        const device T* gp0 = gw + size_t(col + sc.y) * size_t(K) + k0 + sc.x;
+        const device T* gp1 = gw + size_t(col + sc.y + 8) * size_t(K) + k0 + sc.x;
+        const device T* up0 = uw + size_t(col + sc.y) * size_t(K) + k0 + sc.x;
+        const device T* up1 = uw + size_t(col + sc.y + 8) * size_t(K) + k0 + sc.x;
+
+        NAXTile<float, TM, 2> D;
+        D.clear();
+        #pragma clang loop unroll_count(4)
+        for (int k = 0; k < KP; k += 16) {
+          frag_t B[2];
+          const vec<T, 4> b00 = *(const device vec<T, 4>*)(gp0 + k);
+          const vec<T, 4> b01 = *(const device vec<T, 4>*)(gp1 + k);
+          const vec<T, 4> b10 = *(const device vec<T, 4>*)(up0 + k);
+          const vec<T, 4> b11 = *(const device vec<T, 4>*)(up1 + k);
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; c++) {
+            B[0][c] = b00[c]; B[0][4 + c] = b01[c];
+            B[1][c] = b10[c]; B[1][4 + c] = b11[c];
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < TM; i++) {
+            if (i < m_frags) {
+              frag_t A;
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const ushort4 xv = ushort4(*(const device packed_ushort4*)(xp[i][h] + k));
+                const vec<T, 4> av = as_type<vec<T, 4>>(xv);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) A[h * 4 + c] = av[c];
+              }
+              BaseNAXFrag::mma(
+                  D.frag_at(i, 0), D.frag_at(i, 1), A, metal::bool_constant<false>{},
+                  B[0], B[1], metal::bool_constant<true>{});
+            }
+          }
+        }
+
+        constexpr int E = TM * 2 * 8;
+        threadgroup float park[P > 1 ? P - 1 : 1][P > 1 ? 32 * E : 1];
+        const uint lane = thread_index_in_simdgroup;
+        if (P > 1) {
+          if (part > 0) {
+            STEEL_PRAGMA_UNROLL
+            for (short e = 0; e < E; e++) park[part - 1][int(lane) * E + e] = D.val_frags[e / 8][e % 8];
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (part == 0) {
+          NAXTile<T, TM, 1> Y;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < TM; i++) {
+            STEEL_PRAGMA_UNROLL
+            for (short e = 0; e < 8; e++) {
+              T value[2];
+              STEEL_PRAGMA_UNROLL
+              for (short n = 0; n < 2; n++) {
+                const int at = (i * 2 + n) * 8 + e;
+                float total = D.val_frags[i * 2 + n][e];
+                if (P > 1) {
+                  total = 0.0f + total;
+                  STEEL_PRAGMA_UNROLL
+                  for (short p = 1; p < P; p++) total += park[p - 1][int(lane) * E + at];
+                }
+                value[n] = static_cast<T>(total);
+              }
+              const T act = value[0] * HCDownSigmoid()(value[0]);
+              Y.frag_at(i, 0)[e] = act * value[1];
+            }
+          }
+          device T* yb = y + size_t(row) * size_t(N) + col;
+          Y.store_safe(yb, N, short2(16, short(rows)));
+        }
+        """#
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_shared_gate_up_direct",
         inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub"],
