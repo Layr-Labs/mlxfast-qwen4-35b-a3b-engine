@@ -14,8 +14,8 @@ import MLXLMCommon
 /// stride 2 the same with bit 1, and so on; the remaining strides add whole
 /// values. Every sum is still the same butterfly over the same 32 values, so
 /// lane `l` ends with the bits of `simd_sum(v[l % N])`. Four sums take six
-/// exchanges instead of twenty; where every lane needs all four sums, three
-/// more exchanges hand them round.
+/// exchanges instead of twenty. GDN needs all four results in every lane.
+/// Read them directly unless `DARKBLOOM_QWEN4_GDN_GATHER4=0`.
 ///
 /// Each kernel that uses it is compared bit for bit with its previous form
 /// at load (its own check); a mismatch keeps the previous kernel.
@@ -99,9 +99,15 @@ enum Qwen4ExpLaneSums {
 
         // simd_sum(v[r]) for r < 4 in every lane (the same bits), in place.
         inline void qwen4_all_sum4(thread float* v, uint lane) {
+          const float x = qwen4_lane_sum<4>(v, lane);
+        #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_GATHER4") ? 1 : 0)
+          // Each group of four lanes already holds the four results in order.
+          const uint first = lane & 28u;
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < 4; ++r) v[r] = simd_shuffle(x, ushort(first + r));
+        #else
           const bool b0 = (lane & 1u) != 0u;
           const bool b1 = (lane & 2u) != 0u;
-          const float x = qwen4_lane_sum<4>(v, lane);
           const float y1 = simd_shuffle_xor(x, ushort(1));
           const float y2 = simd_shuffle_xor(x, ushort(2));
           const float y3 = simd_shuffle_xor(y1, ushort(2));
@@ -113,6 +119,7 @@ enum Qwen4ExpLaneSums {
           v[1] = b1 ? u : q;
           v[2] = b1 ? p : r;
           v[3] = b1 ? q : u;
+        #endif
         }
 
         """

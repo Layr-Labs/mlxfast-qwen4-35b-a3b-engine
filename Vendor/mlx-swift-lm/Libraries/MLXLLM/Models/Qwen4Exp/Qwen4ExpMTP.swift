@@ -4544,7 +4544,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
         state.postBreakWideBurst = 0
     }
 
-    static let wideLeadEarly: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD_EARLY"] == "1"
+    static let wideLeadEarly: Bool = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_LEAD_EARLY"] != "0"
     /// The next round's wide window, when the round in flight is a full copy
     /// and the record's gate passes on the counts finalize records if it holds.
     /// The counts are restored: nothing is written.
