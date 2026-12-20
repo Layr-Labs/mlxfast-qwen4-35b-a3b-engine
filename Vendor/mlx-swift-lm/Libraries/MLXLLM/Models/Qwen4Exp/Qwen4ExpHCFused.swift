@@ -922,6 +922,33 @@ enum Qwen4ExpHCFused {
         FileHandle.standardError.write(Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
     }
 
+    private struct WideNormLaunchKey: Hashable {
+        let tokens: Int
+        let weight: DType
+        let residual: Bool
+    }
+
+    nonisolated(unsafe) private static var wideNormLaunches:
+        [WideNormLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func wideNormLaunch(tokens: Int, weight: DType, residual: Bool)
+        -> MLXFast.MLXFastKernel.Launch
+    {
+        let key = WideNormLaunchKey(tokens: tokens, weight: weight, residual: residual)
+        return launchCacheLock.withLock {
+            if let cached = wideNormLaunches[key] { return cached }
+            let built = normKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("WT", weight), ("H", 2048), ("RESIDUAL", residual),
+                ],
+                grid: (512, 4, tokens), threadGroup: (512, 1, 1),
+                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                outputDTypes: [.bfloat16, .bfloat16])
+            if wideNormLaunches.count < launchCacheLimit { wideNormLaunches[key] = built }
+            return built
+        }
+    }
+
     /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
     /// the normed streams, averaged over the streams, and 2·σ(raw / hc) of
     /// the inject rows (`injectRaw` nil: ones, the final mixer's).
@@ -4311,11 +4338,11 @@ else {
         else { return nil }
         let res = pending != nil
         let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
-        let n = normKernel(
-            [hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv],
-            template: [("T", DType.bfloat16), ("WT", mixer.hcNorm.weight.dtype), ("H", 2048), ("RESIDUAL", res)],
-            grid: (512, 4, w), threadGroup: (512, 1, 1),
-            outputShapes: [[1, w, 8192], [1, w, 8192]], outputDTypes: [.bfloat16, .bfloat16])
+        let normLaunch = wideNormLaunch(tokens: w, weight: mixer.hcNorm.weight.dtype, residual: res)
+        let n = normLaunch([
+            hyper, pending?.branch ?? hyper, pending?.inject ?? hyper,
+            mixer.hcNorm.weight, eps, inv,
+        ])
         guard n.count == 2 else { return nil }
         let p = set.proj([n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib])
         guard p.count == 2 else { return nil }
