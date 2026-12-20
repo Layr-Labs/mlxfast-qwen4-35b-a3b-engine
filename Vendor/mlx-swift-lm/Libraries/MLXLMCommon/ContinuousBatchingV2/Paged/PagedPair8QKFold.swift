@@ -247,26 +247,38 @@ extension PagedDirectVectorSDPA {
             g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
           }
         }
+        #if defined(CBV2_PAIR8_FOLD)
+        // Only banks 0 and 1 hold the queries and keys. Bank 2 can take
+        // statistics without fencing readers of those first two banks.
+        constexpr uint STATS = 2;
+        #else
+        constexpr uint STATS = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #endif
         if (simd_lid == 0u) {
           _Pragma("clang loop unroll(full)")
           for (int qi = 0; qi < NQ; ++qi) {
-            outputs[0][qi * BN + int(simd_gid)] = max_score[qi];
-            outputs[0][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+            outputs[STATS][qi * BN + int(simd_gid)] = max_score[qi];
+            outputs[STATS][(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float fac_all[NQ], sum_all[NQ];
         _Pragma("clang loop unroll(full)")
         for (int qi = 0; qi < NQ; ++qi) {
-          const float ms = outputs[0][qi * BN + int(simd_lid)];
+          const float ms = outputs[STATS][qi * BN + int(simd_lid)];
           const float fac = metal::fast::exp(ms - simd_max(ms));
           fac_all[qi] = fac;
-          sum_all[qi] = simd_sum(outputs[0][(NQ + qi) * BN + int(simd_lid)] * fac);
+          sum_all[qi] = simd_sum(outputs[STATS][(NQ + qi) * BN + int(simd_lid)] * fac);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint xw = simd_lid * uint(BD) + (simd_gid ^ simd_lid);
-        const uint xr = simd_gid * uint(BD) + (simd_gid ^ simd_lid);
+        #if defined(CBV2_PAIR8_FOLD) && CBV2_PAIR8_FOLD == 2
+        const uint col = (simd_gid + simd_lid) & 31u;
+        #else
+        const uint col = simd_gid ^ simd_lid;
+        #endif
+        const uint xw = simd_lid * uint(BD) + col;
+        const uint xr = simd_gid * uint(BD) + col;
         _Pragma("clang loop unroll(full)")
         for (int qi = 0; qi < NQ; ++qi) {
           const float fac = fac_all[qi];
@@ -274,6 +286,29 @@ extension PagedDirectVectorSDPA {
           float acc = 0.0f;
           _Pragma("clang loop unroll(full)")
           for (int c0 = 0; c0 < 8; c0 += 4) {
+            #if defined(CBV2_PAIR8_FOLD)
+            // Each thread overwrites the element it last read. The
+            // transpose reverses direction on each four-channel chunk.
+            const uint dst = c0 == 0 ? xw : xr;
+            const uint src = c0 == 0 ? xr : xw;
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) outputs[b][dst] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Each lane needs only component (lane mod 4). Follow the usual
+            // XOR butterfly, sharing exchanges across the four reductions.
+            const bool odd = (simd_lid & 1u) != 0u;
+            const bool high = (simd_lid & 2u) != 0u;
+            const float2 evens = float2(outputs[0][src], outputs[2][src]) * fac;
+            const float2 odds = float2(outputs[1][src], outputs[3][src]) * fac;
+            const float2 half_sums = (odd ? odds : evens)
+              + simd_shuffle_xor(odd ? evens : odds, ushort(1));
+            float val4 = (high ? half_sums.y : half_sums.x)
+              + simd_shuffle_xor(high ? half_sums.x : half_sums.y, ushort(2));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 4; bit < 32; bit *= 2)
+              val4 = val4 + simd_shuffle_xor(val4, ushort(bit));
+            if ((jl & 4) == c0) acc = val4;
+            #else
             if (qi > 0 || c0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
             _Pragma("clang loop unroll(full)")
             for (int b = 0; b < 4; ++b) outputs[b][xw] = o[qi][c0 + b];
@@ -283,6 +318,7 @@ extension PagedDirectVectorSDPA {
               const float total = simd_sum(outputs[b][xr] * fac);
               acc = jl == (c0 + b) ? total : acc;
             }
+            #endif
           }
           const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
           const int tok = q_pair_idx + (qi / HPT) * 4, qh = q_head_base + (qi % HPT);

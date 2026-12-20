@@ -710,7 +710,7 @@ extension Qwen4ExpExpertFront {
     /// Headers and route source the grouped wide front reuses.
     static func wideLanesHeader() -> String? { lanesHeader }
     static func wideGroupedHeader() -> String? { lanesHeader + "\n" + pairHeader }
-    static func wideScalarRouteSource() -> String? { pairScalarRoute ? scalarLaneRoute : nil }
+    static func wideScalarRouteSource() -> String? { pairScalarRoute ? wideAllRanksRoute : nil }
 
     /// `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE=1` (off by default): route the eight rows once.
     /// The paired front routes in every routed group (8,192 times a layer);
@@ -2473,8 +2473,9 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
         }
         """
 
-    // One-group route. Rank information is distributed over output lanes.
-    private static let scalarLaneRoute = """
+    // BF16 route keys shared by the variable-rank and all-ranks paths.
+    // Start with the vector softmax from 04c19239, without the key offset.
+    private static let routeKeyPrefix = """
         // Each lane holds MLX softmax threads l and 32+l. Keep their sum
         // order. All lanes have both partial sums, so add them locally.
         uint expert;
@@ -2496,23 +2497,31 @@ inline void pair_rows_sb20i(const device T* x_row, const device float* sums_row,
           const float n0 = simd_sum(v0.x + v0.y + v0.z + v0.w);
           const float n1 = simd_sum(v1.x + v1.y + v1.z + v1.w);
           const float normalizer = 1 / (n0 + n1);
-          const uint4 ids = lane * 4u + uint4(1, 2, 3, 4);
+          // Expert IDs fit below the BF16 probability bits. Even on an
+          // all-zero row, the eighth-largest key is at least 248, so
+          // a zero can safely stand for an exhausted list.
+          const uint4 ids = lane * 4u + uint4(0, 1, 2, 3);
           const uint4 a = as_type<uint4>(float4(bfloat4(v0 * normalizer))) | ids;
           const uint4 b = as_type<uint4>(float4(bfloat4(v1 * normalizer))) | (ids + 128u);
-          // Each key includes a unique ID. The previous winner bounds all remaining keys.
-          uint own = 0u;
-          uint winner = ~0u;
+        """
+
+    private static let scalarLaneRoute = routeKeyPrefix + "\n" + """
+          // Routed tiles ask for different ranks. Compare four pair
+          // leaders and advance only the pair that supplied the winner.
+          const uint4 hi = max(a, b), lo = min(a, b);
+          uint4 best = hi;
+          uint own = 0u, winner;
           for (int output = 7; output >= k; --output) {
-            const uint4 best = max(select(uint4(0), a, a < winner), select(uint4(0), b, b < winner));
             const uint2 pair = max(best.xy, best.zw);
             winner = simd_max(max(pair.x, pair.y));
-            if (int(lane) == output) own = winner - 1u;
+            if (int(lane) == output) own = winner;
+            best = select(best, select(uint4(0u), lo, lo < winner), best == winner);
           }
-          expert = (winner - 1u) & 0xFFFFu;
+          expert = winner & 0xFFFFu;
           if (t == 0 && sg == 0) {
             const float prob = as_type<float>(own & 0xFFFF0000u);
             bfloat denominator = bfloat(0.0f);
-            for (int output=0; output<8; ++output) {
+            for (int output = 0; output < 8; ++output) {
               denominator = bfloat(float(denominator) + simd_shuffle(prob, ushort(output)));
             }
             if (lane < 8) {
