@@ -1282,6 +1282,13 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         return ["bn256", "force", "sb20", "race"].contains(r) ? r : "force"
     }()
 
+    private static let panelUpGX: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PFMOE_PANEL_UP_GX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let v = Int(raw), [8, 16, 32].contains(v) else { return 8 }
+        return v
+    }()
+
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
         let sS = scales.view(dtype: .uint16).reshaped(-1)[.stride(by: st)]
@@ -1404,6 +1411,24 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                         continue
                     }
                     if panelsMode == "force" || panelsMode == "bn256" || panelsMode == "sb20" {
+                        if panelsMode == "force", gateUp, !candidate.bn256, candidate.gx != panelUpGX {
+                            let alt = Panel(
+                                bank: bank, data: data, meta: meta, gateUp: gateUp,
+                                ahead: candidate.ahead, bytePairs: bytePairs, bn256: false, gx: panelUpGX)
+                            var altExact = true
+                            for (p, want) in zip(probes, reference) {
+                                let got = alt.project(p.x, p.sorted, p.rowMap)
+                                try checkedEval(got)
+                                if !Qwen4ExpPrefillMoE.sameBits(want, got) { altExact = false; break }
+                            }
+                            if altExact {
+                                let r = try coldRace(cutoff: 0.99) { useAlt in
+                                    timed.map { p in (useAlt ? alt : candidate).project(p.x, p.sorted, p.rowMap) }
+                                }
+                                log(String(format: "panels %@ gx=%d vs gx=%d ratio=%.4f", alt.label, alt.gx, candidate.gx, r.ratio))
+                                if r.won { return alt }
+                            }
+                        }
                         log("panels \(candidate.label) gateUp=\(gateUp) forced")
                         return candidate
                     }

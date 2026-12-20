@@ -726,6 +726,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {
