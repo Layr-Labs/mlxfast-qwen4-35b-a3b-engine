@@ -355,13 +355,14 @@ enum Qwen4ExpWideGroupFront {
                   (up ? w_u : w_g) + row * 512u + (col >> 2u)));
               const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
               const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-              const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+              const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+              const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
               const float sc = float((up ? s_u : s_g)[g]), bi = float((up ? b_u : b_g)[g]);
               _Pragma("clang loop unroll(full)")
               for (int t = 0; t < 4; ++t) {
                 float q = 0.0f;
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[t][j] * float(lo[j]);
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[t][j] * float(hi[j]);
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[t][j] * lof[j];
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[t][j] * hif[j];
                 acc[8 * t + r] += sc * q + sm[t] * bi;
               }
             }
@@ -441,22 +442,28 @@ enum Qwen4ExpWideGroupFront {
             for (uint j = 0; j < uint(C); ++j)
               sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
             _Pragma("clang loop unroll(full)")
-            for (uint h = 0; h < 4u; ++h) {
-              float4 xv[C];
+            for (uint widx = 0u; widx < 2u; ++widx) {
+              float4 xv0[C], xv1[C];
               _Pragma("clang loop unroll(full)")
-              for (uint j = 0; j < uint(C); ++j)
-                xv[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(
-                    xs + size_t(sl[j] >> 3u) * K + k + lane * 16u + h * 4u))));
+              for (uint j = 0; j < uint(C); ++j) {
+                const size_t bx = size_t(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
+                xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
+                xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
+              }
               _Pragma("clang loop unroll(full)")
               for (uint a = 0; a < 4u; ++a) {
-                const uint ws = (h & 1u) ? pw[a][h >> 1] >> 16 : pw[a][h >> 1] & 0xffffu;
-                const float4 wd = float4(
-                    float(half(ushort(ws & 0xfu))), float(half(ushort(ws & 0xf0u))),
-                    float(half(ushort(ws & 0xf00u))), float(half(ushort(ws & 0xf000u))));
+                const uint w = pw[a][widx];
+                const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                const half2 dc = as_type<half2>(((w >> 4) & 0x00F000F0u) | 0x74007400u) - half2(16384.0h);
+                const half2 dd = half2(as_type<ushort2>(w & 0xf000f000u));
+                const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
+                const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
                 _Pragma("clang loop unroll(full)")
-                for (uint j = 0; j < uint(C); ++j)
-                  q[4u * j + a] += (xv[j].x * wd.x + xv[j].y * wd.y
-                                    + xv[j].z * wd.z + xv[j].w * wd.w);
+                for (uint j = 0; j < uint(C); ++j) {
+                  q[4u * j + a] += (xv0[j].x * wd0.x + xv0[j].y * wd0.y + xv0[j].z * wd0.z + xv0[j].w * wd0.w);
+                  q[4u * j + a] += (xv1[j].x * wd1.x + xv1[j].y * wd1.y + xv1[j].z * wd1.z + xv1[j].w * wd1.w);
+                }
               }
             }
             _Pragma("clang loop unroll(full)")

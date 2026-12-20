@@ -218,17 +218,18 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
           const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
           const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
           const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-          const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+          const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+          const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
           const ushort2 sb = as_type<ushort2>(simd_shuffle(fac[r], own));
           const float sc = float(as_type<T>(sb.x)), bi = float(as_type<T>(sb.y));
           _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
             float q = 0.0f;
             if (F32X != 0) {
-              for (int j = 0; j < 4; ++j) q += uf[t][j] * float(lo[j]);
-              for (int j = 0; j < 4; ++j) q += vf[t][j] * float(hi[j]);
+              for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+              for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
             } else {
-              for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * float(lo[j]);
-              for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * float(hi[j]);
+              for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+              for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
             }
             acc[t][r] += sc * q + sm[t] * bi;
           }
@@ -262,16 +263,17 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
         const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
         const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-        const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
         const float sc = float(scales[gg]), bi = float(biases[gg]);
         _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
           float q = 0.0f;
           if (F32X != 0) {
-            for (int j = 0; j < 4; ++j) q += uf[t][j] * float(lo[j]);
-            for (int j = 0; j < 4; ++j) q += vf[t][j] * float(hi[j]);
+            for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+            for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
           } else {
-            for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * float(lo[j]);
-            for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * float(hi[j]);
+            for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+            for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
           }
           acc[t][r] += sc * q + sm[t] * bi;
         }
@@ -331,16 +333,17 @@ static __attribute__((always_inline)) inline void wq8_single_run(
       const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
       const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
       const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-      const half4 lo = half4(ev.x, od.x, ev.y, od.y), hi = half4(ev.z, od.z, ev.w, od.w);
+      const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+      const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
       const float sc = float(scales[gg]), bi = float(biases[gg]);
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
         float q = 0.0f;
         if (F32X != 0) {
-          for (int j = 0; j < 4; ++j) q += uf[t][j] * float(lo[j]);
-          for (int j = 0; j < 4; ++j) q += vf[t][j] * float(hi[j]);
+          for (int j = 0; j < 4; ++j) q += uf[t][j] * lof[j];
+          for (int j = 0; j < 4; ++j) q += vf[t][j] * hif[j];
         } else {
-          for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * float(lo[j]);
-          for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * float(hi[j]);
+          for (int j = 0; j < 4; ++j) q += float(ub[t][j]) * lof[j];
+          for (int j = 0; j < 4; ++j) q += float(vb[t][j]) * hif[j];
         }
         acc[t][r] += sc * q + sm[t] * bi;
       }
@@ -370,7 +373,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     private static let wideQ8SingleKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_single", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
-static_assert((W == 64 || W == 96) && W % TPG == 0, "w");
+static_assert((W == 64 || W == 96 || W == 104) && W % TPG == 0, "w");
 wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8SingleHeader, ensureRowContiguous: true)
 
@@ -641,7 +644,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                 // The single-read launches below race the pick above at 64 and 96 rows and
                 // serve a shape only where they are exact and faster.
                 if wideQ8SingleMode != "off" {
-                    for rows in [64, 96] where CBv2CopiedWide.widths.contains(rows) {
+                    for rows in [64, 96, 104] where CBv2CopiedWide.widths.contains(rows) {
                         if let pick = prepareWideQ8Single(
                             w: rows, k: k, n: n, all: all, reference: reference,
                             incumbent: kept[q8Key(rows, k, n)])
@@ -664,11 +667,24 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         typealias Launch = MLXFast.MLXFastKernel.Launch
         func slicedRef(_ x: MLXArray, _ q: QuantizedLinear, _ qb: MLXArray) -> MLXArray? {
             var parts = [MLXArray]()
-            for r in stride(from: 0, to: w, by: 32) {
-                let xs = contiguous(x[0..., r ..< (r + 32), 0...])
-                let part = reference([xs, q.weight, q.scales, qb])
-                guard part.count == 1 else { return nil }
-                parts.append(part[0])
+            var r = 0
+            while r < w {
+                let rem = w - r
+                if rem >= 32 {
+                    let xs = contiguous(x[0..., r ..< (r + 32), 0...])
+                    let part = reference([xs, q.weight, q.scales, qb])
+                    guard part.count == 1 else { return nil }
+                    parts.append(part[0])
+                    r += 32
+                } else {
+                    let tail = concatenated(
+                        [x[0..., r ..< w, 0...], MLXArray.zeros([1, 32 - rem, k], dtype: .bfloat16)],
+                        axis: 1)
+                    let part = reference([contiguous(tail), q.weight, q.scales, qb])
+                    guard part.count == 1 else { return nil }
+                    parts.append(part[0][0..., 0 ..< rem, 0...])
+                    r = w
+                }
             }
             return concatenated(parts, axis: 1)
         }
@@ -682,6 +698,14 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
             }
         } else if w == 96 {
             specs.append(("wf_r4_t6_f32", 4, 6, 1))
+            if n >= 2048 && n % 8 == 0 {
+                specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
+            }
+        } else if w == 104 {
+            specs.append(("wf_r4_t8_f32", 4, 8, 1))
+            specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
             } else {
