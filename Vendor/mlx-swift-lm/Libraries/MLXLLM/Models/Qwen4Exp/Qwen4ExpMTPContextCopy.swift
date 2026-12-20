@@ -163,7 +163,7 @@ final class Qwen4ExpMTPContextCopy {
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
     /// source jumps require `confirm = 7` consecutive verified tokens.
     static let generalResumeTightTargetGap = 4
-    static let generalResumeTightSourceRange = -2 ... 16
+    static let generalResumeTightSourceRange = 4 ... 16
     static let generalResumeLocalSourceRange = -4 ... 48
 
     /// The newest verified raw (un-carried) verbatim copy of at least
