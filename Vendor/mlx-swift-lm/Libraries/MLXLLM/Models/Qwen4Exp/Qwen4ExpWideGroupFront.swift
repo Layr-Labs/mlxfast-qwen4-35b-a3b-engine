@@ -35,6 +35,7 @@ enum Qwen4ExpWideGroupFront {
     /// instead of beside the router.
     static let sharedLate =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_LATE"] == "1"
+    static let projSGRace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED_RACE")
 
     struct Launches {
         let router: Launch
@@ -43,7 +44,7 @@ enum Qwen4ExpWideGroupFront {
         /// `[y, yl]` with four tokens per weight read; nil: `shared`.
         var sharedFour: Launch?
         let prep: Launch
-        let proj: Launch
+        var proj: Launch
         let rows: Int
     }
 
@@ -89,18 +90,14 @@ enum Qwen4ExpWideGroupFront {
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    static func launches(rows: Int, shared: Launch) -> Launches? {
-        guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
-            let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
-        else { return nil }
-        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+    private static func makeProjLaunch(
+        rows: Int, header: String, sgOpt: Int? = nil, fullStride: Bool = false
+    ) -> Launch? {
         let tall = rows > 32
-        // Assign adjacent gate/up row pairs to independent SIMD groups.
-        // Keep the job loop for long windows: there are no empty tail packets
-        // unless the route produces fewer packets than the stride.
-        let tiled = tall && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
-        let sg = tiled ? 16 : 1
-        let stride = tiled ? min(112, 2 * rows) : 2 * rows
+        let useTiled = (tall || sgOpt != nil) && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED")
+        let sg = useTiled ? (sgOpt ?? 16) : 1
+        guard 256 % sg == 0 else { return nil }
+        let stride = (useTiled && !fullStride) ? min(112, 2 * rows) : 2 * rows
         let projText: String
         if tall {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
@@ -109,11 +106,25 @@ enum Qwen4ExpWideGroupFront {
         } else {
             projText = projSource
         }
-        let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
+        let suffix = useTiled ? "_tiled_s\(sg)" + (fullStride ? "_fs" : "") : (tall ? "_tall" : "")
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_packets" + (tiled ? "_tiled" : tall ? "_tall" : ""),
+            name: "qwen4_wide_group_front_packets" + suffix,
             inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
             outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
+        return proj.prepare(
+            template: [("T", DType.bfloat16), ("SG", sg)] + (tall ? [("JG", stride)] : []),
+            grid: (32, sg, (256 / sg) * (tall ? stride : 256)), threadGroup: (32, sg, 1),
+            outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16])
+    }
+
+    static func launches(rows: Int, shared: Launch) -> Launches? {
+        guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
+            let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
+        else { return nil }
+        let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+        guard let proj = makeProjLaunch(rows: rows, header: header) else { return nil }
+        let route = Qwen4ExpWideGroupTail.routeLaunch(
+            rows: rows, name: "qwen4_wide_group_front_route")
         return Launches(
             router: routerKernel.prepare(
                 template: [("T", DType.bfloat16)],
@@ -126,10 +137,7 @@ enum Qwen4ExpWideGroupFront {
                 template: [("T", DType.bfloat16)],
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
-            proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("SG", sg)] + (tall ? [("JG", stride)] : []),
-                grid: (32, sg, (256 / sg) * (tall ? stride : 256)), threadGroup: (32, sg, 1),
-                outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
+            proj: proj,
             rows: rows)
     }
 
@@ -208,10 +216,47 @@ enum Qwen4ExpWideGroupFront {
         let cases = (0 ..< 3).map { i in
             frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
         }
+        var upgradedSG32 = false
+        if projSGRace, rows >= 32, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_TILED"),
+            let base = Qwen4ExpExpertFront.wideGroupedHeader()
+        {
+            let fullHeader = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
+            let opts: [(label: String, full: Bool)] = 2 * rows > 112
+                ? [("sg=32", false), ("sg=32_fs", true)]
+                : [("sg=32", false)]
+            for opt in opts {
+                guard let candProj = makeProjLaunch(
+                    rows: rows, header: fullHeader, sgOpt: 32, fullStride: opt.full)
+                else { continue }
+                var altL = l
+                altL.proj = candProj
+                let ok = (try? withError { _ in try matches(altL, stock, banks, rows: rows) })
+                    ?? false
+                guard ok else { continue }
+                let curL = l
+                let faster = (try? withError { _ in
+                    try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide grouped front proj \(opt.label) vs incumbent \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 10, cutoff: 0.985
+                    ) { alt, i in
+                        return (alt ? run(altL, cases[i % 3]) : run(curL, cases[i % 3])) ?? []
+                    }
+                }) ?? false
+                if faster {
+                    l.proj = candProj
+                    upgradedSG32 = true
+                }
+            }
+        }
+        let useSG3232 = rows == 32 && upgradedSG32
+        let raceName = useSG3232
+            ? "wide grouped sg32 vs stock front 32"
+            : "wide grouped vs stock front \(rows)"
+        let raceCut = useSG3232 ? 0.985 : 0.97
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
-                "wide grouped vs stock front \(rows)", outputs: 5,
-                timeGraphConstruction: false, trials: 10, cutoff: 0.97
+                raceName, outputs: 5,
+                timeGraphConstruction: false, trials: 10, cutoff: raceCut
             ) { alt, i in
                 let y: [MLXArray]? = alt ? run(l, cases[i]) : stock(cases[i])
                 return y ?? []

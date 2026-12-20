@@ -293,6 +293,8 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
     // the groups still read the same weight rows. Fewer simultaneous SIMD
     // groups per threadgroup improves occupancy on long verification runs.
     private static let stripedQ8 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_STRIPES")
+    private static let fineStripesQ8 = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_WIDE_Q8_FINE_STRIPES")
     private static let wideQ8PairKernel = MLXFast.metalKernel(
         name: "qwen4_wide_q8_pair_v2", inputNames: ["x", "w", "scales", "biases"], outputNames: ["y"],
         source: """
@@ -554,6 +556,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         cands.append(("single8_bf16", makeWideQ8(64, r: 8, f32x: 0)))
                         if stripedQ8 {
                             cands.append(("stripe8", makeWideQ8(64, r: 8, f32x: 1, parts: 2)))
+                            if fineStripesQ8 {
+                                cands.append((
+                                    "stripe8_p4", makeWideQ8(64, r: 8, f32x: 1, parts: 4)))
+                                cands.append((
+                                    "stripe8_p8", makeWideQ8(64, r: 8, f32x: 1, parts: 8)))
+                            }
                         }
                     }
                     let exact = cands.filter { identicalRows(64, $0.1) }
@@ -601,6 +609,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                             cands.append(("single8_bf16", makeWideQ8(96, r: 8, f32x: 0)))
                             if stripedQ8 {
                                 cands.append(("stripe8", makeWideQ8(96, r: 8, f32x: 1, parts: 3)))
+                                if fineStripesQ8 {
+                                    cands.append((
+                                        "stripe8_p6", makeWideQ8(96, r: 8, f32x: 1, parts: 6)))
+                                    cands.append((
+                                        "stripe8_p12", makeWideQ8(96, r: 8, f32x: 1, parts: 12)))
+                                }
                             }
                         }
                         let xs = (0 ..< 3).map { i in
@@ -634,6 +648,10 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         cands.append(("single8_bf16", makeWideQ8(104, r: 8, f32x: 0)))
                         if stripedQ8 {
                             cands.append(("stripe8", makeWideQ8(104, r: 8, f32x: 1, parts: 2)))
+                            if fineStripesQ8 {
+                                cands.append((
+                                    "stripe8_p13", makeWideQ8(104, r: 8, f32x: 1, parts: 13)))
+                            }
                         }
                     }
                     let exact = cands.filter { identicalRows(104, $0.1) }
@@ -726,6 +744,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
+            } else {
+                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {
@@ -848,13 +868,19 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         var specs: [(name: String, r: Int, tpg: Int, hoist: Int, f32x: Int)] = [
             ("pair4_h0", 4, 4, 0, 1),
         ]
+        if stripedQ8 && fineStripesQ8 && w == 32 && n < 2048 {
+            specs.append(("pair4_stripe", 4, 4, 0, 1))
+        }
         if k % 2048 == 0 {
             specs.append(("pair4_h1", 4, 4, 1, 1))
             specs.append(("pair4_t2_h1", 4, 2, 1, 1))
         }
         if n >= 2048 && n % 8 == 0 {
             specs.append(("pair8_h0", 8, 4, 0, 0))
-            if stripedQ8 && w == 32 { specs.append(("pair8_stripe", 8, 4, 0, 1)) }
+            if stripedQ8 && w == 32 {
+                specs.append(("pair8_stripe", 8, 4, 0, 1))
+                if fineStripesQ8 { specs.append(("pair8_stripe2", 8, 4, 0, 1)) }
+            }
             if k % 2048 == 0 {
                 specs.append(("pair8_h1", 8, 4, 1, 0))
                 specs.append(("pair8_t2_h1", 8, 2, 1, 1))
@@ -862,7 +888,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         }
         for sp in specs {
             let sgs = w / sp.tpg
-            let parts = sp.name == "pair8_stripe" ? 4 : 1
+            let parts = (sp.name == "pair8_stripe" || sp.name == "pair4_stripe")
+                ? 4 : (sp.name == "pair8_stripe2" ? 2 : 1)
             let f = wideQ8PairKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
