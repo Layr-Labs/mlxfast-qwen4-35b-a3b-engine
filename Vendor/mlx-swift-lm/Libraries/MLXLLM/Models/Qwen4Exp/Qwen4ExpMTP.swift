@@ -2600,7 +2600,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     static let wideRearmBurst: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_WIDE_REARM_BURST"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let value = Int(raw), value >= 1 else { return 2 }
+        guard let raw, let value = Int(raw), value >= 1 else { return 3 }
         return value
     }()
     /// `DARKBLOOM_QWEN4_MTP_WIDE_REARM_64=0/off`: 32-row rounds only after a break.
