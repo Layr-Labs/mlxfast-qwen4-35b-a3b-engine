@@ -49,6 +49,7 @@ enum Qwen4ExpWideWindow {
     nonisolated(unsafe) private static var multiTokenShapes = Set<[Int]>()
     nonisolated(unsafe) private static var racedOK = Set<Int>()
     nonisolated(unsafe) private static var wideQ8Sets = [Int: MLXFast.MLXFastKernel.Launch]()
+    nonisolated(unsafe) private static var q8WithSums = [Int: SumPair]()
     nonisolated(unsafe) private static var loggedWidths = Set<Int>()
     static let multiTokenCandidates = [[2048, 8192]]
     static let logServed = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG"] == "1"
@@ -199,7 +200,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
         vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
         float sm[TPG];
         _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-          const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * uint(K) + col);
+          const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
           const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
           float s = 0.0f;
           if (F32X != 0) {
@@ -244,7 +245,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
       vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
       float sm[TPG];
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-        const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * uint(K) + col);
+        const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
         const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
         float s = 0.0f;
         if (F32X != 0) {
@@ -285,7 +286,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
     _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
   const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
   if (FLAT == 32 || lane < uint(FLAT))
-    y[size_t(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
+    y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
 }
 """
     // Split the token dimension into adjacent groups, keeping every SIMD
@@ -323,7 +324,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     vec<T, 4> ub[F32X ? 1 : TPG], vb[F32X ? 1 : TPG];
     float sm[TPG];
     _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
-      const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * uint(K) + col);
+      const uint4 pk = *(const device uint4*)(x + uint(t0 + uint(t)) * uint(K) + col);
       const vec<T, 4> u0 = as_type<vec<T, 4>>(pk.xy), v0 = as_type<vec<T, 4>>(pk.zw);
       float s = 0.0f;
       if (F32X != 0) {
@@ -365,7 +366,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
       _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) flat[t * R + r] = acc[t][r];
     const float val = WQ8LaneHalve<FLAT, 1>::run(flat, lane);
     if (FLAT == 32 || lane < uint(FLAT))
-      y[size_t(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
+      y[uint(t0 + (lane >> RSHIFT)) * uint(N) + r0 + (lane & RMASK)] = T(val);
   } else if constexpr (FLAT == 24) {
     float f16[16], f8[8];
     _Pragma("clang loop unroll(full)") for (int t = 0; t < 4; ++t)
@@ -374,8 +375,8 @@ static __attribute__((always_inline)) inline void wq8_single_run(
       _Pragma("clang loop unroll(full)") for (int r = 0; r < 4; ++r) f8[t * 4 + r] = acc[4 + t][r];
     const float v0 = WQ8LaneHalve<16, 1>::run(f16, lane);
     const float v1 = WQ8LaneHalve<8, 1>::run(f8, lane);
-    if (lane < 16u) y[size_t(t0 + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v0);
-    if (lane < 8u)  y[size_t(t0 + 4u + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v1);
+    if (lane < 16u) y[uint(t0 + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v0);
+    if (lane < 8u)  y[uint(t0 + 4u + (lane >> 2u)) * uint(N) + r0 + (lane & 3u)] = T(v1);
   }
 }
 """
@@ -393,15 +394,149 @@ wq8_single_run<T, K, N, R, TPG, F32X>(x, w, scales, biases, y, threadgroup_posit
         source: """
 const uint group = threadgroup_position_in_grid.y;
 const uint row = (group % 3u) * 32u;
-wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
-    y + size_t(row) * uint(N), group / 3u, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
+    y + uint(row) * uint(N), group / 3u, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
-    static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool) -> MLXArray? {
+    // Eight-column sums are invariant across output tiles. Preserve the
+    // projection's eight individual FP32 additions, including their order.
+    private struct SumPair {
+        let first: MLXFast.MLXFastKernel.Launch
+        let second: MLXFast.MLXFastKernel.Launch
+        func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
+            let m = first([a[0]])
+            guard m.count == 1 else { return [] }
+            return second(a + m)
+        }
+    }
+
+    private static let sum8 = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_sum8", inputNames: ["x"], outputNames: ["sums"],
+        source: """
+            const uint j = thread_position_in_grid.x;
+            const uint4 p = *(const device uint4*)(x + 8u * j);
+            const float4 a = float4(as_type<vec<T,4>>(p.xy));
+            const float4 b = float4(as_type<vec<T,4>>(p.zw));
+            float s = 0;
+            for (int i = 0; i < 4; ++i) s += a[i];
+            for (int i = 0; i < 4; ++i) s += b[i];
+            sums[j] = s;
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let useSum8 = MLXFast.metalKernel(
+        name: "qwen4_wide_q8_use_sum8",
+        inputNames: ["x", "w", "scales", "biases", "sums"], outputNames: ["y"],
+        source: """
+            const uint group = threadgroup_position_in_grid.y;
+            const uint sg = (group % uint(PARTS)) * uint(SG) + simdgroup_index_in_threadgroup;
+            // Four tokens per SIMD group. For a partial tile at the right
+            // boundary duplicate the last valid read and mask its stores.
+            constexpr uint R = uint(ROWS), PAD = R == 4u ? 16u : 32u;
+            static_assert(K % 256 == 0 && (ROWS == 4 || ROWS == 6 || ROWS == 7), "tile");
+            const uint r0 = (group / uint(PARTS)) * R;
+            const uint t0 = sg * 4u, lane = thread_index_in_simdgroup;
+            float acc[PAD] = {};
+            #pragma clang loop unroll(disable)
+            for (uint k = 0; k < uint(K); k += 256u) {
+              const uint col = k + lane * 8u;
+              float4 u[4], v[4];
+              float sm[4];
+              _Pragma("clang loop unroll(full)")
+              for (uint t = 0; t < 4u; ++t) {
+                const uint off = (t0 + t) * uint(K) + col;
+                const uint4 pk = *(const device uint4*)(x + off);
+                u[t] = float4(as_type<vec<T,4>>(pk.xy));
+                v[t] = float4(as_type<vec<T,4>>(pk.zw));
+                sm[t] = sums[off >> 3u];
+              }
+              _Pragma("clang loop unroll(full)")
+              for (uint r = 0; r < R; ++r) {
+                const uint off = min(r0 + r, uint(N) - 1u) * uint(K) + col;
+                const uint2 pw = uint2(*(const device packed_uint2*)(w + (off >> 2u)));
+                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                const float sc = float(scales[off >> 6u]), bi = float(biases[off >> 6u]);
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < 4u; ++t) {
+                  float q = 0;
+                  for (int j = 0; j < 4; ++j) q += u[t][j] * lo[j];
+                  for (int j = 0; j < 4; ++j) q += v[t][j] * hi[j];
+                  acc[t * R + r] += sc * q + sm[t] * bi;
+                }
+              }
+            }
+            // The unused suffix of the butterfly contains only zeros.
+            const float val = WQ8LaneHalve<PAD, 1>::run(acc, lane);
+            const uint rr = r0 + lane % R;
+            if (lane < 4u * R && rr < uint(N)) y[(t0 + lane / R) * uint(N) + rr] = T(val);
+            """, header: wideQ8PairHeader, ensureRowContiguous: true)
+
+    private static func sumCandidate(
+        w: Int, k: Int, n: Int, all: [(QuantizedLinear, MLXArray)], reference: MLXFast.MLXFastKernel.Launch
+    ) -> SumPair? {
+        guard flagOn("DARKBLOOM_QWEN4_WIDE_Q8_SUM8"), n >= 2048, n % 8 == 0, n <= 65536,
+            k == 2048 || k == 4096 else { return nil }
+        let r = w == 32 ? 4 : (k == 4096 ? 6 : 7)
+        let sg = w == 32 || k == 4096 ? 2 : (w == 104 ? 13 : 8)
+        guard w % (sg * 4) == 0 else { return nil }
+        let tiles = (n + r - 1) / r
+        let pair = SumPair(
+            first: sum8.prepare(
+                template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[w, k / 8]], outputDTypes: [.float32]),
+            second: useSum8.prepare(
+                template: [("T", DType.bfloat16), ("K", k), ("N", n),
+                    ("ROWS", r), ("PARTS", w / (sg * 4)), ("SG", sg)],
+                grid: (32, (w / 4) * tiles, 1), threadGroup: (32, sg, 1),
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
+        let xs = (0 ..< 3).map { i in
+            (MLXRandom.normal([1, w, k], key: MLXRandom.key(UInt64(0x5355_0000 + k + n + i)))
+                * (i == 0 ? 0.125 : (i == 1 ? 1.0 : 4.0))).asType(.bfloat16)
+        }
+        func args(_ i: Int) -> [MLXArray] {
+            let b = all[i % all.count]
+            return [xs[i % xs.count], b.0.weight, b.0.scales, b.1]
+        }
+        let ok = (try? withError { fault -> Bool in
+            for i in all.indices {
+                let a = args(i)
+                let r = reference(a), y = pair(a)
+                guard r.count == 1, y.count == 1 else { return false }
+                let same = arrayEqual(r[0].view(dtype: .uint16), y[0].view(dtype: .uint16))
+                try checkedEval(same); try fault.check()
+                if !same.item(Bool.self) { return false }
+            }
+            return try Qwen4ExpKernelChoice.preferAlternative(
+                "wide Q8 sums\(w) \(k)x\(n)", outputs: 4,
+                timeGraphConstruction: false, trials: 12, cutoff: 0.99
+            ) { alt, i in
+                var ys = [MLXArray]()
+                for j in 0 ..< 4 {
+                    let a = args(i * 4 + j)
+                    ys += alt ? pair(a) : reference(a)
+                }
+                return ys
+            }
+        }) ?? false
+        return ok ? pair : nil
+    }
+
+    static func applyWideQ8(_ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil) -> MLXArray? {
         let w = x.dim(1)
         guard plain, w >= 32, w % 8 == 0, x.dtype == .bfloat16,
             let (q, qb, k, n) = asQ8(linear),
             let fn = stateLock.withLock({ wideQ8Sets[q8Key(32, k, n)] }) else { return nil }
+        if let pair = stateLock.withLock({ q8WithSums[q8Key(w, k, n)] }) {
+            let y: [MLXArray]
+            if let sums, sums.dtype == .float32, sums.size == w * k / 8 {
+                y = pair.second([x, q.weight, q.scales, qb, sums])
+            } else {
+                y = pair([x, q.weight, q.scales, qb])
+            }
+            if y.count == 1 { return y[0] }
+        }
         if w > 32, let combined = stateLock.withLock({ wideQ8Sets[q8Key(w, k, n)] }) {
             let out = combined([x, q.weight, q.scales, qb])
             if out.count == 1 { return out[0] }
@@ -424,7 +559,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
     /// `DARKBLOOM_QWEN4_WIDE_QSA_KEY=0` keeps the index key projection in 16-row chunks.
     static let wideQSAKey = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KEY")
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
-        stateLock.withLock { wideQ8Sets.removeAll() }
+        stateLock.withLock { wideQ8Sets.removeAll(); q8WithSums.removeAll() }
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
             Device.defaultDevice().deviceType == .gpu else { return }
         var byShape = [[Int]: [(QuantizedLinear, MLXArray)]]()
@@ -453,6 +588,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                 return chunked(x, rows: c) { Qwen4ExpAffineQMM.apply(q, $0, multiToken: mt ? true : nil) }
             }
         }
+        var summed = [Int: SumPair]()
         var kept = [Int: MLXFast.MLXFastKernel.Launch]()
         for (shape, all) in byShape.sorted(by: { ($0.key[1], $0.key[0]) > ($1.key[1], $1.key[0]) }) {
             let (k, n) = (shape[0], shape[1])
@@ -498,6 +634,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                 }
             }
             if wideQ8PairMode != "off", let reference = kept[q8Key(32, k, n)] {
+                summed[q8Key(32, k, n)] = sumCandidate(w: 32, k: k, n: n, all: all, reference: reference)
                 func identicalRows(_ w: Int, _ cand: MLXFast.MLXFastKernel.Launch) -> Bool {
                     (try? withError { fault -> Bool in
                         for (i, bank) in all.enumerated() {
@@ -600,7 +737,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                             cands.append(("eight outputs", makeWideQ8(96, r: 8, f32x: 1)))
                             cands.append(("single8_bf16", makeWideQ8(96, r: 8, f32x: 0)))
                             if stripedQ8 {
-                                cands.append(("stripe8", makeWideQ8(96, r: 8, f32x: 1, parts: 3)))
+                                cands.append(("stripe8", makeWideQ8(96, r: 8, f32x: 1, parts: k == 4096 ? 2 : 3)))
                             }
                         }
                         let xs = (0 ..< 3).map { i in
@@ -633,7 +770,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         cands.append(("single8_f32x", makeWideQ8(104, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(104, r: 8, f32x: 0)))
                         if stripedQ8 {
-                            cands.append(("stripe8", makeWideQ8(104, r: 8, f32x: 1, parts: 2)))
+                            cands.append(("stripe8", makeWideQ8(104, r: 8, f32x: 1, parts: k == 2048 ? 13 : 2)))
                         }
                     }
                     let exact = cands.filter { identicalRows(104, $0.1) }
@@ -671,9 +808,14 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
                         }
                     }
                 }
+                for w in [64, 96, 104] where CBv2CopiedWide.widths.contains(w) {
+                    let key = q8Key(w, k, n)
+                    guard let incumbent = kept[key] else { continue }
+                    summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent)
+                }
             }
         }
-        stateLock.withLock { wideQ8Sets = kept }
+        stateLock.withLock { wideQ8Sets = kept; q8WithSums = summed }
     }
 
     /// Bit-checks and cold-races 0-spill single-read W=64 and W=96 Q8 candidates against
@@ -854,7 +996,10 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         }
         if n >= 2048 && n % 8 == 0 {
             specs.append(("pair8_h0", 8, 4, 0, 0))
-            if stripedQ8 && w == 32 { specs.append(("pair8_stripe", 8, 4, 0, 1)) }
+            if stripedQ8 && w == 32 {
+                specs.append(("pair8_stripe", 8, 4, 0, 1))
+                if k == 4096 { specs.append(("pair4_stripe", 4, 4, 0, 1)) }
+            }
             if k % 2048 == 0 {
                 specs.append(("pair8_h1", 8, 4, 1, 0))
                 specs.append(("pair8_t2_h1", 8, 2, 1, 1))
@@ -862,7 +1007,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + size_t(row) * uint(K), w, scales, biases,
         }
         for sp in specs {
             let sgs = w / sp.tpg
-            let parts = sp.name == "pair8_stripe" ? 4 : 1
+            let parts = sp.name.hasSuffix("_stripe") ? 4 : 1
             let f = wideQ8PairKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),

@@ -571,7 +571,11 @@ METAL_FUNC void run_tile(
     const device uint32_t* row_map, device T* y, uint3 tg, uint sgid, uint lane,
     const device uint* meta = nullptr) {
   constexpr int col_blocks = N_C / BN;
-  const int tile = int(tg.y / uint(col_blocks)) * GX + int(tg.x);
+  // Round-robin the four quarters of a long panel strip. The expert
+  // descriptor, offsets within it, and the K order are unchanged.
+  constexpr bool interleave = PANEL && GX >= 64 && GX % 4 == 0;
+  const uint it = interleave ? (tg.x & 3u) * uint(GX / 4) + (tg.x >> 2u) : tg.x;
+  const int tile = int(tg.y / uint(col_blocks)) * GX + int(it);
   if (tile >= int(tc)) return;
   const int col_block = int(tg.y % uint(col_blocks));
   const uint4 desc = *((const device uint4*)tiles + tile);
@@ -1232,7 +1236,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
             let s = sb20 ? "-s20" : ""
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
-                : "bn64-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
+                : "bn64-gx\(gx)-a\(ahead)-b\(bytePairs ? 1 : 0)\(s)"
         }
 
         func project(_ x: MLXArray, _ sorted: Qwen4ExpPrefillMoE.Sorted, _ rowMap: MLXArray?)
@@ -1273,6 +1277,16 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     final class Panels {
         var up: Panel?
         var down: Panel?
+    }
+
+    // The panel layout is unchanged. Walk a larger cohort of expert
+    // tiles before stepping to the next set of 64 output columns.
+    private static func panelWidth(gateUp: Bool) -> Int {
+        let key = gateUp ? "DARKBLOOM_QWEN4_PANEL_GRID_UP" : "DARKBLOOM_QWEN4_PANEL_GRID_DOWN"
+        if let raw = Qwen4ExpEnvironment.snapshot[key], let value = Int(raw),
+            (1 ... 384).contains(value)
+        { return value }
+        return 384
     }
 
     private static let panelsMode: String = {
@@ -1386,7 +1400,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: 32))
                 } else {
                     for ahead in [1, 2, 3] {
-                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: 32))
+                        cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: ahead, bytePairs: bytePairs, bn256: false, gx: panelWidth(gateUp: gateUp)))
                     }
                     for gx in [8, 32] {
                         cands.append(Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: 1, bytePairs: bytePairs, bn256: true, gx: gx))

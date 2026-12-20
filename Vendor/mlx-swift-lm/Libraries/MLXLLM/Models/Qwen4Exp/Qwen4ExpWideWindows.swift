@@ -307,7 +307,7 @@ enum Qwen4ExpGDNWideSplit {
                     outputShapes: [[1, w, 3, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
                     outputDTypes: [.bfloat16, .bfloat16, .float32]),
                 recurrence.prepare(
-                    template: t, grid: (32, 32, 32), threadGroup: (32, 1, 1),
+                    template: t, grid: (32, 32, 32), threadGroup: (32, 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32]),
                 norm.prepare(
                     template: t, grid: (32, 32, w), threadGroup: (32, 1, 1),
@@ -395,7 +395,9 @@ enum Qwen4ExpGDNWideSplit {
     private static let recurrenceSource = """
         constexpr int HV = 32;
         constexpr int D = 128; using V = metal::vec<T, 4>;
-        const uint lane = thread_index_in_simdgroup, row = threadgroup_position_in_grid.y * 4u, hv = threadgroup_position_in_grid.z;
+        // Two SIMD groups update adjacent sets of four independent value rows.
+        const uint lane = thread_index_in_simdgroup, hv = threadgroup_position_in_grid.z;
+        const uint row = (threadgroup_position_in_grid.y * 2u + simdgroup_index_in_threadgroup) * 4u;
         const device float* sp = state_in + (hv * D + row) * D;
         float state[4][4];
         { const float4 v4 = *(const device float4*)(sp + 0 * D + 4 * lane); state[0][0] = v4[0];state[0][1] = v4[1];state[0][2] = v4[2];state[0][3] = v4[3]; }
@@ -407,13 +409,16 @@ enum Qwen4ExpGDNWideSplit {
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + lane;
         float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + HV * D)), nq = float4(*(const device V*)tp); V nv = *(const device V*)vp;
-        _Pragma("clang loop unroll_count(4)")
+        _Pragma("clang loop unroll_count(8)")
         for (int s = 0; s < S; ++s) {
           const float2 gb_ = ngb; const float g_v = gb_.x, beta_v = gb_.y;
           const float4 k_vec = nk, q_vec = nq;
           const V v_vec0 = nv;
-          if (s + 1 < S) { tp += 3 * HV * D; vp += 3 * HV * D; gp += HV; }
-          ngb = *gp; nk = float4(*(const device V*)(tp + HV * D)); nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
+          if (s + 1 < S) {
+            tp += 3 * HV * D; vp += 3 * HV * D; gp += HV;
+            ngb = *gp; nk = float4(*(const device V*)(tp + HV * D));
+            nq = float4(*(const device V*)tp); nv = *(const device V*)vp;
+          }
           float kv_mem[4], out[4];
           for (int r = 0; r < 4; ++r) {
         #pragma clang fp reassociate(off)
