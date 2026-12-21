@@ -595,7 +595,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         }
 
         func plan(_ w: Int, p: Int, q: Int, four: Bool = false) -> Plan? {
-            guard w > 0, w <= 128, p >= 1, q >= 1, p * q <= 4, w % (8 * p) == 0, n % (8 * q) == 0
+            // Eight SIMD groups can finish up to eight independent 8x8 tiles.
+            let tall = !four && k == 2048 && n == 12352 && w >= 24 && w % 8 == 0
+                && p == min(4, w / 8) && q == 2
+            guard w > 0, w <= 128, p >= 1, q >= 1, n % (8 * q) == 0,
+                tall || (p * q <= 4 && w % (8 * p) == 0)
             else { return nil }
             let prepare = Self.activationPack.prepare(
                 template: [("K", k)], grid: (w * k / 8, 1, 1), threadGroup: (128, 1, 1),
@@ -605,10 +609,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 outputShapes: [[w * k / 2], [w * k / 8]], outputDTypes: [.uint32, .float32])
             let groups = four ? 4 : 8
             guard !expanded || !four else { return nil }
-            let kernel = expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot)
+            let kernel = tall ? Self.tallInput(expanded) : (expanded ? Self.expandedDot : (four ? Self.fourDot : Self.dot))
+            let tokenGroups = (w / 8 + p - 1) / p
             let project = kernel.prepare(
                 template: [("K", k), ("N", n), ("W", w), ("P", p), ("Q", q)],
-                grid: (32, groups, (w / (8 * p)) * (n / (8 * q))), threadGroup: (32, groups, 1),
+                grid: (32, groups, tokenGroups * (n / (8 * q))), threadGroup: (32, groups, 1),
                 outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
             return Plan(bank: self, w: w, prep: prepare, fromSums: fromSums, project: project)
         }
@@ -757,7 +762,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #else
                     constexpr int Seg = 1, Groups = 8;
                 #endif
-                static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0, "layout");
+                #if defined(Q8_GDN_TALL)
+                    static_assert(W%8==0 && N==12352 && K==2048 && Q==2 && P*Q<=Groups, "GDN layout");
+                #else
+                    static_assert(W%(8*P)==0 && N%(8*Q)==0 && P*Q<=4 && K%256==0, "layout");
+                #endif
                 constexpr int Out = P*Q;
                 const uint lane = thread_index_in_simdgroup;
                 const uint sid = simdgroup_index_in_threadgroup;
@@ -791,8 +800,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 #else
                     const uint id = threadgroup_position_in_grid.z;
                 #endif
-                const uint xi = (id%(W/(8*P)))*P;
-                const uint panel = (id/(W/(8*P)))*Q;
+                constexpr uint tokenGroups = (W/8+P-1)/P;
+                const uint xi = (id%tokenGroups)*P;
+                const uint panel = (id/tokenGroups)*Q;
+                // The final group can have fewer token tiles. All lanes take
+                // the same path and still reach the shared reduction barrier.
+                const int activeP = W%(8*P)==0 ? P : min(int(P), int(W/8)-int(xi));
                 #if defined(Q8_ALL_QSA)
                     // Each output panel lies wholly in a single bank. Select
                     // its local address before doing the usual projection.
@@ -820,6 +833,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     #endif
                     #pragma clang loop unroll(full)
                     for (int u=0; u<P; ++u) {
+                        if (u>=activeP) continue;
                         #if defined(HC_DOWN_FRAGMENTS)
                             const uint token = (xi+u)*8u+i;
                             const uint base = token*K+k*64u+sid*32u;
@@ -865,6 +879,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         Mat A[P], B[Q];
                         #pragma clang loop unroll(full)
                         for (int u=0; u<P; ++u) {
+                            if (u>=activeP) continue;
                             const float2 ax = float2(as_type<bfloat2>(aa[u][r/4][r%4]));
                             A[u].thread_elements()[0] = ax.x;
                             A[u].thread_elements()[1] = ax.y;
@@ -882,6 +897,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                         }
                         #pragma clang loop unroll(full)
                         for (int u=0; u<P; ++u) {
+                            if (u>=activeP) continue;
                             #pragma clang loop unroll(full)
                             for (int v=0; v<Q; ++v) {
                                 Mat D;
@@ -897,6 +913,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 threadgroup float2 parts[Groups*Out*32];
                 #pragma clang loop unroll(full)
                 for (int r=0; r<Out; ++r) {
+                    if (r>=activeP*Q) continue;
                     const float2 lo = acc[r][0] + acc[r][1];
                     const float2 hi = acc[r][2] + acc[r][3];
                     #if defined(Q8_FOUR_GROUPS)
@@ -929,7 +946,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     *(device bfloat2*)(y+row*512+col) = gv*outputs[1];
                 }
                 #else
-                if (sid<Out) {
+                if (sid<uint(activeP*Q)) {
                     float2 a[Groups];
                     #pragma clang loop unroll(full)
                     for (int g=0; g<Groups; g++) a[g] = parts[(g*Out+sid)*32+lane];
@@ -998,6 +1015,15 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                 template: [("K", 4096), ("N", 2048), ("W", w), ("P", p), ("Q", q)],
                 grid: (32, groups, (w / (8 * p)) * (2048 / (8 * q))), threadGroup: (32, groups, 1),
                 outputShapes: [[1, w, 2048]], outputDTypes: [.bfloat16])
+        }
+
+        private static func tallInput(_ expanded: Bool) -> MLXFast.MLXFastKernel {
+            MLXFast.metalKernel(
+                name: expanded ? "qwen4_gdn_tall_expanded" : "qwen4_gdn_tall",
+                inputNames: ["x", "w", "params", "sums"], outputNames: ["y"], source: dotSource,
+                header: "#include <metal_simdgroup_matrix>\n#define Q8_GDN_TALL 1\nusing namespace metal;\n"
+                    + (expanded ? "#define Q8_EXPANDED 1\n" : ""),
+                ensureRowContiguous: true)
         }
 
         static let expandedDot = MLXFast.metalKernel(
@@ -1352,6 +1378,68 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             }
         }
         return best
+    }
+
+    // Keep the winning storage format. Compete only after the ordinary
+    // projections have qualified, including the early 32-row sums choice.
+    private static func tallGDNInput(
+        _ w: Int, all: [(QuantizedLinear, MLXArray)], bank: MatrixBank,
+        reference: MLXFast.MLXFastKernel.Launch, prior: SumPair
+    ) -> SumPair? {
+        guard !all.isEmpty, bank.k == 2048, bank.n == 12352, w >= 24, w % 8 == 0 else { return nil }
+        let won = try? withError { fault -> SumPair? in
+            let p = min(4, w / 8)
+            guard let plan = bank.plan(w, p: p, q: 2) else { return nil }
+            let scales: [Float] = [0.125, 1, 4]
+            let xs = scales.enumerated().map { i, scale in
+                let key = MLXRandom.key(UInt64(0x4744_0000 + 31 * w + i))
+                return (MLXRandom.normal([1, w, 2048], key: key) * scale).asType(.bfloat16)
+            }
+            let sums = xs.compactMap { prior.first([$0]).first }
+            try fault.check()
+            guard sums.count == xs.count else { return nil }
+            try checkedEval(xs + sums)
+            func args(_ i: Int) -> [MLXArray] {
+                let (q, b) = all[i % all.count]
+                return [xs[i % xs.count], q.weight, q.scales, b]
+            }
+            for i in all.indices {
+                let a = args(i)
+                guard let expected = reference(a).first, let incumbent = prior(a).first,
+                    let result = plan.apply(a)?.first,
+                    let reused = plan.apply(a, sums: sums[i % sums.count])?.first
+                else { return nil }
+                try fault.check()
+                let checks = [incumbent, result, reused].map {
+                    arrayEqual($0.view(dtype: .uint16), expected.view(dtype: .uint16))
+                }
+                try checkedEval(checks)
+                try fault.check()
+                guard checks.allSatisfy({ $0.item(Bool.self) }) else { return nil }
+            }
+            // Build the activation pack inside every timing sample. A miss
+            // on the new plan must fail the race instead of timing fallback.
+            let label = "wide GDN input \(w) \(8 * p)x16 \(bank.expanded ? "expanded" : "bytes")"
+            let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                label, outputs: 3, timeGraphConstruction: true, trials: 16, cutoff: 0.985,
+                rotateCases: true
+            ) { alt, i in
+                var outputs = [MLXArray]()
+                for j in 0 ..< 3 {
+                    let a = args(3 * i + j)
+                    let y = alt ? plan.apply(a) : prior(a)
+                    guard let y, y.count == 1 else { return [] }
+                    outputs.append(y[0])
+                }
+                return outputs
+            }
+            try fault.check()
+            guard faster else { return nil }
+            var selected = prior
+            selected.matrix = plan
+            return selected
+        }
+        return won
     }
 
     /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
@@ -2457,6 +2545,17 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                     guard let incumbent = kept[key] else { continue }
                     summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent, table: table, matrix: matrix, expanded: expanded)
                     if matrix != nil, summed[key] != nil { sumsRaced.insert(key) }
+                }
+                if k == 2048, n == 12352, let matrix, flagOn("DARKBLOOM_QWEN4_WIDE_GDN_TALL") {
+                    for w in CBv2CopiedWide.widths {
+                        let key = q8Key(w, k, n)
+                        guard let reference = kept[key], let prior = summed[key] else { continue }
+                        if let selected = tallGDNInput(
+                            w, all: all, bank: prior.matrix?.bank ?? matrix, reference: reference, prior: prior)
+                        {
+                            summed[key] = selected
+                        }
+                    }
                 }
             }
         }
