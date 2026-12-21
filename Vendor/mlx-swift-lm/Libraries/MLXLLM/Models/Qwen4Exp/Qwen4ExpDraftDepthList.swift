@@ -90,11 +90,30 @@ enum Qwen4ExpDraftDepthList {
 /// One draft list (leading rows plus committed ids past them) per leading size.
 final class Qwen4ExpDraftListCache {
     var version = -1
+    var leading = -1
+    var lowRows = -1
+    var historicalIDs: [Int] = []
+    var historicalOverCap = false
+    var recentIDs: [Int]?
     var prefix: (weight: MLXArray, scales: MLXArray, biases: MLXArray)?
     var rows: (weight: MLXArray, scales: MLXArray, biases: MLXArray, entries: MLXArray)?
     var columns: MLXArray?
     var distinctColumns = 0
     var exceededCap = false
+
+    func invalidate() {
+        version = -1
+        leading = -1
+        lowRows = -1
+        historicalIDs.removeAll(keepingCapacity: false)
+        historicalOverCap = false
+        recentIDs = nil
+        prefix = nil
+        rows = nil
+        columns = nil
+        distinctColumns = 0
+        exceededCap = false
+    }
 }
 
 /// The draft rescore's top-k selection in one launch (`rescoredDraft` with

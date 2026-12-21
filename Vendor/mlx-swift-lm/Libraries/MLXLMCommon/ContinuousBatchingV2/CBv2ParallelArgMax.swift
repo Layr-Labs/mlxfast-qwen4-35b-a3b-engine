@@ -51,9 +51,9 @@ public enum CBv2ParallelArgMax {
     /// CBv2NonFiniteLogits.flags(logits))` for `logits [rows, vocab]`, or nil
     /// where not covered. When `validVocab` is provided (`1 ... vocab`), scans
     /// only columns `0 ..< validVocab` while preserving the full row stride
-    /// `vocab` — mathematically bit-identical to overwriting columns
-    /// `validVocab ..< vocab` with lowest-finite before greedy argmax and
-    /// non-finite checking.
+    /// `vocab`. It also compares one virtual lowest-finite value at
+    /// `validVocab`, matching the first slot of a masked tail without reading
+    /// the tail. Non-finite flags still cover only the original valid logits.
     public static func pick(
         _ logits: MLXArray, validVocab: Int? = nil
     ) -> (tokens: MLXArray, nonFinite: MLXArray)? {
@@ -115,7 +115,10 @@ public enum CBv2ParallelArgMax {
         let merge = finalKernel.prepare(
             grid: (32, 1, key.rows), threadGroup: (32, 1, 1),
             outputShapes: [[key.rows], [key.rows]], outputDTypes: [.int32, .int32])
-        let bounds = MLXArray([Int32(key.width), Int32(key.limit)])
+        let fill = lowestFinite(key.dtype)
+        let bounds = MLXArray([
+            Int32(key.width), Int32(key.limit), Int32(bitPattern: fill.bitPattern),
+        ])
         let parts = MLXArray([Int32(count)])
         eval(bounds, parts)
         let plan = PickPlan(
@@ -126,6 +129,16 @@ public enum CBv2ParallelArgMax {
             if let hit = plans[key] { return hit }
             if plans.count < 128 { plans[key] = plan }
             return plan
+        }
+    }
+
+    /// The exact finite fill used by MLX arrays of the supported logits dtype.
+    private static func lowestFinite(_ dtype: DType) -> Float {
+        switch dtype {
+        case .float32: return -Float.greatestFiniteMagnitude
+        case .bfloat16: return Float(bitPattern: 0xFF7F_0000)
+        case .float16: return -65_504.0
+        default: return -Float.greatestFiniteMagnitude
         }
     }
 
@@ -167,8 +180,11 @@ public enum CBv2ParallelArgMax {
             // `auto`: logits of fewer than eight values are bound in the
             // constant address space.
             auto xr = x + size_t(row) * size_t(stride);
-            float bv = -metal::numeric_limits<float>::infinity();
-            uint bi = EMPTY;
+            const bool has_masked_tail = limit < stride;
+            float bv = has_masked_tail
+                ? as_type<float>(uint(dims[2]))
+                : -metal::numeric_limits<float>::infinity();
+            uint bi = has_masked_tail ? limit : EMPTY;
             int bad = 0;
             for (uint i = start + tid; i < stop; i += uint(TPB)) {
               const float v = static_cast<float>(xr[i]);
@@ -245,8 +261,19 @@ public enum CBv2ParallelArgMax {
                 of: old,
                 with: """
                 const bool wide = (reinterpret_cast<ulong>(xr) & 15ul) == 0;
-                for (uint i0 = start + tid * 8u; wide && i0 < stop; i0 += uint(TPB) * 8u) {
-                  if (i0 + 8u <= stop) {
+                if (!wide) {
+                  #pragma clang loop unroll(disable)
+                  for (uint i = start + tid; i < stop; i += uint(TPB)) {
+                    const float v = static_cast<float>(xr[i]);
+                    bad |= metal::isfinite(v) ? 0 : 1;
+                    if (qwen4_pick_takes(bv, bi, v, i)) {
+                      bv = v;
+                      bi = i;
+                    }
+                  }
+                } else {
+                  const uint full_stop = stop - ((stop - start) % 8u);
+                  for (uint i0 = start + tid * 8u; i0 < full_stop; i0 += uint(TPB) * 8u) {
                     const uint4 w = *(const device uint4*)(xr + i0);
                     const ushort2 h[4] = {
                         as_type<ushort2>(w.x), as_type<ushort2>(w.y), as_type<ushort2>(w.z), as_type<ushort2>(w.w)};
@@ -258,23 +285,15 @@ public enum CBv2ParallelArgMax {
                         bi = i0 + k;
                       }
                     }
-                  } else {
-                    for (uint i = i0; i < stop; ++i) {
-                      const float v = static_cast<float>(xr[i]);
-                      bad |= metal::isfinite(v) ? 0 : 1;
-                      if (qwen4_pick_takes(bv, bi, v, i)) {
-                        bv = v;
-                        bi = i;
-                      }
-                    }
                   }
-                }
-                for (uint i = start + tid; !wide && i < stop; i += uint(TPB)) {
-                  const float v = static_cast<float>(xr[i]);
-                  bad |= metal::isfinite(v) ? 0 : 1;
-                  if (qwen4_pick_takes(bv, bi, v, i)) {
-                    bv = v;
-                    bi = i;
+                  #pragma clang loop unroll(disable)
+                  for (uint i = full_stop + tid; i < stop; i += uint(TPB)) {
+                    const float v = static_cast<float>(xr[i]);
+                    bad |= metal::isfinite(v) ? 0 : 1;
+                    if (qwen4_pick_takes(bv, bi, v, i)) {
+                      bv = v;
+                      bi = i;
+                    }
                   }
                 }
                 """),
@@ -303,10 +322,14 @@ public enum CBv2ParallelArgMax {
                 for (column, value) in special where row != 1 || !value.isNaN {
                     flat[row * width + column] = value
                 }
+                flat[row * width + limit - 1] = 31.0
             }
             values = MLXArray(flat).reshaped(rows, width).asType(.bfloat16)
             let count = (limit + chunk - 1) / chunk
-            let bounds = MLXArray([Int32(width), Int32(limit)])
+            let fill = lowestFinite(.bfloat16)
+            let bounds = MLXArray([
+                Int32(width), Int32(limit), Int32(bitPattern: fill.bitPattern),
+            ])
             func run(_ kernel: MLXFast.MLXFastKernel) -> [MLXArray] {
                 kernel(
                     [values, bounds],

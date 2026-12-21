@@ -1200,6 +1200,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// leading rows and below the low-bit draft rows
         /// (`draftListLeadingRows`), and the draft rows gathered for them.
         var draftListIDs = Set<Int>()
+        /// The newest ordinary committed host tokens, used only if the
+        /// all-context draft list grows past its bounded tail capacity.
+        var recentDraftListTokens: [Int] = []
+        /// Absolute end of the host-token range already folded into the ring.
+        /// MTP planning can report the same carry more than once.
+        var recentDraftListEnd = 0
         var draftListStale = false
         var draftListReady = false
         var draftListPrefix: (weight: MLXArray, scales: MLXArray, biases: MLXArray)?
@@ -1211,8 +1217,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// Scored columns of the listed rows without the repeats of the last
         /// id that fill their last 64-row block (`draftWidthGate`).
         var draftListDistinctColumns = 0
-        /// Lists per leading size (`Qwen4ExpDraftDepthList`), rebuilt when
-        /// `draftListVersion` moves (a newly committed id past the leading rows).
+        /// Lists per leading size (`Qwen4ExpDraftDepthList`), keyed by request
+        /// version, depth and row geometry; recent IDs can invalidate the tail.
         var draftListCaches: [Int: Qwen4ExpDraftListCache] = [:]
         var draftListVersion = 0
         /// The verify window folded into the head behind its verification
@@ -1389,6 +1395,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundLogTokens.removeAll(keepingCapacity: false)
             cachedCopyProposal = nil
             draftListIDs.removeAll(keepingCapacity: false)
+            recentDraftListTokens.removeAll(keepingCapacity: false)
+            recentDraftListEnd = 0
             draftListStale = false
             draftListReady = false
             draftListPrefix = nil
@@ -2685,6 +2693,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.lastHighHostToken = max(state.lastHighHostToken, start + offset)
         }
         state.committedHostEnd = max(state.committedHostEnd, start + tokens.count)
+        let recentStart = max(0, state.recentDraftListEnd - start)
+        let newRecentTokens = tokens.dropFirst(min(tokens.count, recentStart))
+        let ordinaryTokens = newRecentTokens.filter {
+            $0 >= 0 && $0 < Self.qwen4ControlTokenStart
+        }
+        if !ordinaryTokens.isEmpty {
+            state.recentDraftListTokens.append(contentsOf: ordinaryTokens)
+            if state.recentDraftListTokens.count > Self.draftListRecentWindow {
+                state.recentDraftListTokens.removeFirst(
+                    state.recentDraftListTokens.count - Self.draftListRecentWindow)
+            }
+        }
+        state.recentDraftListEnd = max(state.recentDraftListEnd, start + tokens.count)
         if let leading = Self.draftListLeadingRows {
             let listLimit = Self.draftListHighEnabled ? Self.qwen4ControlTokenStart : lastTier
             for token in tokens where token >= leading && token < listLimit {
@@ -3682,6 +3703,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// in ids above it could never be proposed). Drafts only.
     static let recentHighWindow = 32
 
+    /// Number of recent ordinary committed tokens retained for a bounded
+    /// context-list fallback. Chat control tokens do not age this window.
+    static let draftListRecentWindow = 32
+
     private func draftVocabularyRows(maximumHostToken: Int, recentHighTokens: Bool) -> Int? {
         Self.resolvedDraftVocabularyRows(
             modelType: target.configuration.modelType, override: Self.draftVocabularyOverride,
@@ -3905,22 +3930,51 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             Qwen4ExpDraftDepthList.leading(depth: depth, default: leadingDefault), low.rows)
         // Text that keeps committing new ids past the leading rows (other
         // scripts) drafts from the whole prefix again.
-        if !Self.draftListCapPerDepthEnabled {
-            guard state.draftListIDs.count <= Self.draftListMaximumIDs else { return nil }
+        if !Self.draftListCapPerDepthEnabled, state.draftListIDs.count > Self.draftListMaximumIDs {
+            state.draftListCaches[leading]?.invalidate()
+            return nil
         }
         let list = state.draftListCaches[leading] ?? {
             let made = Qwen4ExpDraftListCache()
             state.draftListCaches[leading] = made
             return made
         }()
-        if list.version != state.draftListVersion {
-            var ids = state.draftListIDs.filter { $0 >= leading && $0 < low.rows }.sorted()
-            if Self.draftListCapPerDepthEnabled, ids.count > Self.draftListMaximumIDs {
+        // Historical IDs change only with the request's list version. The
+        // leading rows and the low-bit bank size also define the cached list.
+        // Depth does not: every depth that shares a leading size shares a list.
+        let cacheInvalidated = list.version != state.draftListVersion
+            || list.leading != leading || list.lowRows != low.rows
+        if cacheInvalidated {
+            if list.leading != leading || list.lowRows != low.rows { list.prefix = nil }
+            list.historicalIDs = state.draftListIDs.filter {
+                $0 >= leading && $0 < low.rows
+            }.sorted()
+            list.historicalOverCap = list.historicalIDs.count > Self.draftListMaximumIDs
+            list.version = state.draftListVersion
+            list.leading = leading
+            list.lowRows = low.rows
+        }
+        let useRecentFallback = Self.draftListCapPerDepthEnabled && list.historicalOverCap
+        // This bounded set must still be checked when the historical version
+        // is unchanged: a repeated, already-seen ID can enter or leave the
+        // recent window without changing draftListIDs.
+        let recentIDs = useRecentFallback
+            ? Array(Set(state.recentDraftListTokens.filter {
+                $0 >= leading && $0 < low.rows
+            })).sorted()
+            : nil
+        let listChanged = cacheInvalidated
+            || (useRecentFallback ? list.recentIDs != recentIDs : list.recentIDs != nil)
+        if listChanged {
+            var ids = useRecentFallback ? (recentIDs ?? []) : list.historicalIDs
+            if useRecentFallback && (ids.isEmpty || ids.count > Self.draftListMaximumIDs) {
+                // Clear any previously gathered rows before returning to the
+                // prefix path. The recent-ID key makes repeated empty calls cheap.
                 list.exceededCap = true
                 list.rows = nil
                 list.columns = nil
                 list.distinctColumns = 0
-                list.version = state.draftListVersion
+                list.recentIDs = recentIDs
                 return nil
             }
             list.exceededCap = false
@@ -3942,7 +3996,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     take(lowBiases, index, axis: 0), entries
                 )
             }
-            list.version = state.draftListVersion
+            list.recentIDs = recentIDs
         }
         guard !list.exceededCap else { return nil }
         let padded = list.rows?.weight.dim(0) ?? 0

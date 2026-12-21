@@ -6369,8 +6369,32 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
             lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                 width: inputs.dim(1), batch: inputs.dim(0)),
             decodePLE: inputs.dim(1) == 1 && inputEmbedding == nil)
-        let logits: MLXArray
-        if Self.promptLastMaskEnabled, Qwen4ExpPromptTailHead.enabledInProcess,
+        // Greedy-only decode step: hand the head's raw logits to the greedy
+        // pick kernel instead of materialising the full-vocabulary reserved
+        // mask (`MLX.where` over 248,320 slots). `CBv2ParallelArgMax.pick`
+        // scans only `0 ..< reservedIDs.lowerBound`; the masked row's tail
+        // fill is the dtype's lowest finite value, below every finite valid
+        // logit, and finite, so the token and the non-finite flag are the
+        // same. Any non-greedy, transformed or constrained step (or a device
+        // the pick kernel does not cover) keeps the masked head logits.
+        let deferredReservedLimit: Int? = {
+            guard greedyPick, masksReservedTokens,
+                let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
+                request.temperature == nil, request.noise == nil,
+                !request.greedy.contains(false),
+                request.vocabularySize == Qwen4ExpReservedTokenMask.vocabularySize,
+                hidden.ndim == 3, hidden.dim(0) == request.rows, hidden.dim(1) == 1,
+                CBv2ParallelArgMax.deferredValidVocab == nil,
+                !Qwen4ExpReservedTokenMask.deferMaskToVerifyReduction,
+                Qwen4ExpDecodeProfile.dumpDirectory == nil,
+                Qwen4ExpStageRepeat.spec == nil
+            else { return nil }
+            return Qwen4ExpReservedTokenMask.reservedIDs.lowerBound
+        }()
+        var logits: MLXArray
+        if deferredReservedLimit != nil {
+            logits = unmaskedHeadLogits(hidden)
+        } else if Self.promptLastMaskEnabled, Qwen4ExpPromptTailHead.enabledInProcess,
             hidden.ndim == 3, hidden.dim(1) > Qwen4ExpPromptTailHead.rows,
             CBv2CertifiedTokenRequest.current == nil,
             Qwen4ExpStageRepeat.spec == nil
@@ -6386,9 +6410,22 @@ extension Qwen4ExpTextModel: CBv2PositionedRecurrentLanguageModelForwardable,
         // logits (`Qwen4ExpGreedyPick`), when the engine offers it.
         if greedyPick,
             let placeholder = Qwen4ExpGreedyPick.fulfill(
-                CBv2CertifiedTokenRequest.current, logits: logits)
+                CBv2CertifiedTokenRequest.current, logits: logits,
+                reservedLimit: deferredReservedLimit)
         {
             return placeholder
+        }
+        if deferredReservedLimit != nil {
+            // The pick kernel did not cover these logits (for example a
+            // non-GPU device): apply the reserved mask before returning them.
+            logits = Qwen4ExpReservedTokenMask.apply(
+                logits, mask: Qwen4ExpReservedTokenMask.sharedMask)
+            if greedyPick,
+                let placeholder = Qwen4ExpGreedyPick.fulfill(
+                    CBv2CertifiedTokenRequest.current, logits: logits)
+            {
+                return placeholder
+            }
         }
         return logits
     }
