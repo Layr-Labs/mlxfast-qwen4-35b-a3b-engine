@@ -49,8 +49,9 @@ enum Qwen4ExpWideGroupFront {
         var sharedFour: Launch?
         /// `[y, yl]` consuming `prep`'s 8-column `sums8` with multi-SG row striping.
         var sharedFourSum8: Launch?
+        var direct: Qwen4ExpWideWindow.MatrixBank.Plan?
         var prep: Launch
-        let proj: Launch
+        var proj: Launch
         let rows: Int
         let packetBand: Int
         var paired: (projection: Launch, bank: Coefficients)?
@@ -391,7 +392,13 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
-        if let fourSum8 {
+        if let direct = l.direct {
+            guard let got = direct.apply(Array(a.prefix(10))) else { return nil }
+            shared = got
+            scaled = l.prep([x])
+            packets = l.route([ids])
+            guard scaled.count == 2, packets.count == 3 else { return nil }
+        } else if let fourSum8 {
             scaled = l.prep([x])
             guard scaled.count == 3 else { return nil }
             if !sharedLate {
@@ -455,26 +462,29 @@ enum Qwen4ExpWideGroupFront {
         guard let shared = Qwen4ExpExpertFront.wideSharedLaunch(rows: rows) else {
             report(rows, "off: shared launch unavailable"); return
         }
-        guard var l = launches(rows: rows, shared: shared) else {
-            report(rows, "off: launches unavailable"); return
+        func exact(_ trial: Launches) -> Bool {
+            (try? withError { fault -> Bool in
+                let same = try matches(trial, stock, banks, rows: rows)
+                try fault.check()
+                return same
+            }) ?? false
         }
-        if l.sharedFour != nil {
-            let same = (try? withError { _ in try matches(l, stock, banks, rows: rows) }) ?? false
-            report(rows, "shared expert, four tokens per read: \(same ? "bit-exact" : "MISMATCH, off")")
-            if !same { l.sharedFour = nil }
+        func eligible(_ band: Int) -> Launches? {
+            guard var trial = launches(rows: rows, shared: shared, packetBand: band) else { return nil }
+            if exact(trial) { return trial }
+            guard trial.sharedFour != nil else { return nil }
+            trial.sharedFour = nil
+            return exact(trial) ? trial : nil
         }
-        do {
-            guard try withError({ _ in try matches(l, stock, banks, rows: rows) }) else {
-                report(rows, "MISMATCH"); return
-            }
-        } catch {
-            report(rows, "error: \(String(describing: error).prefix(300))"); return
+        // Some Metal pipelines cap threadgroups below the default 16 or 32 SIMD groups.
+        guard var l = eligible(0) ?? eligible(8) else {
+            report(rows, "off: no exact packet layout"); return
         }
         let cases = (0 ..< 3).map { i in
             frontInputs(banks[i], rows: rows, route: .copy, seed: 0x4746_0000 + i)
         }
         if rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GF_PACKET_BAND") {
-            for size in (rows > 32 ? [8, 16] : [8]) {
+            for size in (rows > 32 ? [8, 16] : [8]) where size != l.packetBand {
                 guard var candidate = launches(rows: rows, shared: shared, packetBand: size) else { continue }
                 candidate.sharedFour = l.sharedFour
                 let prior = l
@@ -520,6 +530,33 @@ enum Qwen4ExpWideGroupFront {
                 }) ?? false
                 if faster { l = candidate }
             }
+        }
+        if rows >= 24, rows % 8 == 0, Qwen4ExpWideGroupTail.sharedFragmentsEnabled,
+            Qwen4ExpWideWindow.MatrixBank.verifiedOrder()
+        {
+            let prior = l
+            let win = (try? withError { fault -> Bool in
+                let all = blocks.compactMap { bankInputs($0).map { Array($0.prefix(6)) } }
+                let resident = lock.withLock { selected.values.compactMap { $0.direct?.bank }.first }
+                guard all.count == blocks.count,
+                    let bank = try Qwen4ExpWideWindow.MatrixBank.packRaw(
+                        all, k: 2048, n: 1024, kind: .gateUp, reusing: resident),
+                    let plan = bank.direct(rows),
+                    let prep = launches(rows: rows, shared: shared)?.prep else { return false }
+                var trial = prior
+                trial.direct = plan
+                trial.prep = prep
+                guard try matches(trial, stock, banks, rows: rows) else { return false }
+                try fault.check()
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide shared gate/up fragments \(rows)", outputs: 5,
+                    timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                ) { alt, i in run(alt ? trial : prior, cases[i]) ?? [] }
+                try fault.check()
+                if faster { l = trial }
+                return faster
+            }) ?? false
+            report(rows, win ? "shared fragments selected" : "shared incumbent kept")
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
@@ -571,6 +608,24 @@ enum Qwen4ExpWideGroupFront {
                     report(rows, "coefficient pack unavailable: \(String(describing: error).prefix(200))")
                 }
             }
+        }
+        if wins, rows >= 24, rows % 8 == 0, Qwen4ExpWideWindow.MatrixBank.verifiedOrder(),
+            let projection = Qwen4ExpWideGroupTail.packetEight(rows: rows, front: true, form: 0)
+        {
+            let prior = l
+            var trial = prior
+            trial.paired = nil
+            trial.proj = projection
+            let won = (try? withError { fault -> Bool in
+                guard try matches(trial, stock, banks, rows: rows) else { return false }
+                try fault.check()
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide routed gate/up eight \(rows)", outputs: 5,
+                    timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                ) { alt, i in run(alt ? trial : prior, cases[i]) ?? [] }
+            }) ?? false
+            if won { l = trial }
+            report(rows, won ? "routed eight selected" : "routed incumbent kept")
         }
         if wins { lock.withLock { selected[rows] = l } }
         report(rows, "bit-exact \(wins ? "selected" : "slower")")

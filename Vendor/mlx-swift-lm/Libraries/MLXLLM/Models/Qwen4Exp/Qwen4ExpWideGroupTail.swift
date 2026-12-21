@@ -50,7 +50,7 @@ enum Qwen4ExpWideGroupTail {
         let sharedProj: Launch?
         // Optional replacement for sharedProj + reduce on a split winner.
         var sharedReduce: Launch? = nil
-        let proj: Launch
+        var proj: Launch
         let reduce: Launch
         let form: Int
         let rows: Int
@@ -396,10 +396,11 @@ enum Qwen4ExpWideGroupTail {
                 } else if let bank = sharedFragmentBank(blocks) {
                     let useOriginal = form == 2 && incumbent.form == 0
                     let original = useOriginal ? picks.compactMap { bankInputs($0, form: 0) } : []
-                    for fused in incumbent.sharedReduce != nil ? [true, false] : [false, true] {
+                    let finishes = incumbent.sharedReduce != nil ? [true, false] : [false, true]
+                    for (index, fused) in (finishes + [false]).enumerated() {
                         let name = fused ? "finish" : "projection"
                         guard let prior = best,
-                            let fragments = SharedFragments.make(rows: rows, bank: bank, fused: fused)
+                            let fragments = SharedFragments.make(rows: rows, bank: bank, fused: fused, direct: index == 2)
                         else {
                             fragmentNotes.append("\(name) unavailable"); continue
                         }
@@ -432,6 +433,29 @@ enum Qwen4ExpWideGroupTail {
             } else {
                 fragmentNotes.append("off: no split incumbent")
             }
+        }
+        if rows >= 24, rows % 8 == 0, fragmentOrderVerified, let prior = best, prior.sharedProj != nil,
+            let projection = packetEight(rows: rows, front: false, form: prior.form)
+        {
+            var trial = prior
+            trial.proj = projection
+            let dense = form == 2 && prior.form == 0
+            let original = dense ? picks.compactMap { bankInputs($0, form: 0) } : []
+            let won = (try? withError { fault -> Bool in
+                guard !dense || original.count == 3,
+                    try matches(trial, stock, banks, rows: rows, original: original) else { return false }
+                let packets = cases.map { prior.route([$0[5]]) }
+                try checkedEval(packets.flatMap { $0 }); try fault.check()
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide routed tail eight \(rows)", outputs: 1,
+                    timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                ) { alt, i in
+                    let pair = original.isEmpty ? nil : (original[i][4], original[i][5])
+                    return run(alt ? trial : prior, cases[i], packets: packets[i], original: pair).map { [$0] } ?? []
+                }
+            }) ?? false
+            if won { best = trial }
+            notes.append(won ? "routed eight selected" : "routed incumbent kept")
         }
         if let best { lock.withLock { selected[rows] = best } }
         report(rows, notes.joined(separator: ", "))
@@ -563,7 +587,11 @@ enum Qwen4ExpWideGroupTail {
         let finish: Launch?
         let shape: String
 
-        static func make(rows: Int, bank: Bank, fused: Bool) -> SharedFragments? {
+        static func make(rows: Int, bank: Bank, fused: Bool, direct: Bool = false) -> SharedFragments? {
+            if direct {
+                guard !fused, bank.kind == .down, let plan = bank.direct(rows) else { return nil }
+                return SharedFragments(plan: plan, finish: nil, shape: "direct 32x16")
+            }
             // The token and row tiles of the dense fragment candidates.
             let p = rows % 16 == 0 ? 2 : (rows % 24 == 0 ? 3 : 1)
             let q = p == 3 ? 1 : (rows == 104 ? 4 : 2)
@@ -595,7 +623,8 @@ enum Qwen4ExpWideGroupTail {
             if Bank.key(w, s, b) == nil {
                 Qwen4ExpWideGroupTail.reportLaunch(plan.w, "shared fragments \(shape) serving inside a trace")
             }
-            let packed = plan.prep([xs])
+            guard let prep = plan.prep else { return [xs, table[0], table[1]] }
+            let packed = prep([xs])
             guard packed.count == 2 else { return nil }
             return [packed[0], table[0], table[1], packed[1]]
         }
@@ -671,42 +700,143 @@ enum Qwen4ExpWideGroupTail {
     private static func packSharedFragments(
         _ downs: [Qwen4ExpMoEDecodeFolds.Packed?]
     ) throws -> Qwen4ExpWideWindow.MatrixBank? {
-        typealias Bank = Qwen4ExpWideWindow.MatrixBank
-        let k = 512, n = 2048
-        guard !downs.isEmpty, downs.count <= 128, Device.defaultDevice().deviceType == .gpu else { return nil }
-        let bytes = n * k + n * (k / 64) * 4
-        let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        guard Memory.activeMemory + bytes * (downs.count + 4) <= cap / 10 * 8 else { return nil }
-        let pack = Bank.weightPack.prepare(
-            template: [("K", k)], grid: (n * k / 32, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[n * k / 4], [n * k / 64]], outputDTypes: [.uint32, .uint32])
-        var entries = [Bank.Key: [MLXArray]](), snapshots = [MLXArray]()
-        for entry in downs {
-            guard let down = entry, down.bits == 8, down.groupSize == 128,
-                down.weight.shape == [n, k / 4], down.weight.dtype == .uint32,
-                down.scales.shape == [n, k / 128], down.scales.dtype == .bfloat16,
-                down.biases.shape == down.scales.shape, down.biases.dtype == .bfloat16,
-                let id = Bank.key(down.weight, down.scales, down.biases)
-            else { return nil }
-            if entries[id] != nil { continue }
-            for input in [down.weight, down.scales, down.biases] {
-                var snapshot = mlx_array_new()
-                guard mlx_array_set(&snapshot, input.ctx) == 0 else {
-                    mlx_array_free(snapshot)
-                    return nil
-                }
-                snapshots.append(MLXArray(snapshot))
-            }
-            // Group g of 128 columns is groups 2g and 2g + 1 of 64.
-            let scales = stacked([down.scales, down.scales], axis: -1).reshaped(n, k / 64)
-            let biases = stacked([down.biases, down.biases], axis: -1).reshaped(n, k / 64)
-            let table = pack([down.weight, scales, biases])
-            guard table.count == 2 else { return nil }
-            try checkedEval(table)
-            entries[id] = table
+        let all = downs.compactMap { entry -> [MLXArray]? in
+            guard let down = entry, down.bits == 8, down.groupSize == 128 else { return nil }
+            return [down.weight, down.scales, down.biases]
         }
-        return Bank(k: k, n: n, stream: .default, entries: entries, snapshots: snapshots)
+        guard all.count == downs.count else { return nil }
+        return try Qwen4ExpWideWindow.MatrixBank.packRaw(all, k: 512, n: 2048, kind: .down)
     }
+
+    // Keep the four-slot route ABI. The first job of each adjacent pair owns both packets.
+    static func packetEight(rows: Int, front: Bool, form: Int) -> Launch? {
+        guard rows >= 24, rows <= 128, rows % 8 == 0 else { return nil }
+        let base = front ? Qwen4ExpExpertFront.wideGroupedHeader()
+                         : Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
+        guard let base else { return nil }
+        let meta = form == 0 ? ["s_r", "b_r"] : (form == 1 ? ["sb_r"] : ["pk_r", "mt_r"])
+        let inputs = front ? ["xs", "sums", "w_r", "s_r", "b_r"] : ["xr", "w_r"] + meta + ["scores"]
+        let header = base + "\n#include <metal_simdgroup_matrix>\n#define GF_EIGHT \(front ? 1 : 0)\n"
+            + "#define GT_FORM \(form)\n#define GT_ROTATE 0\n"
+            + (front ? Qwen4ExpLaneSums.header + Qwen4ExpWideGroupFront.packetHeader : groupHeader + splitPacketHeader)
+        let width = front ? 512 : 2048
+        let jobs = rows <= 32 ? 256 : 2 * rows + 192
+        return MLXFast.metalKernel(
+            name: "qwen4_packets8_\(width)_\(form)", inputNames: inputs + ["jobs", "slots", "job_count"],
+            outputNames: [front ? "yr" : "yp"], source: packetEightSource, header: header,
+            ensureRowContiguous: true).prepare(
+                template: [("T", DType.bfloat16), ("W", rows)], grid: (32, 8, width / 16 * jobs),
+                threadGroup: (32, 8, 1), outputShapes: [[rows * 8, width]], outputDTypes: [.bfloat16])
+    }
+
+    static let packetEightSource = """
+        constexpr uint K = GF_EIGHT ? 2048u : 512u, width = GF_EIGHT ? 512u : 2048u;
+        const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+        const uint z = threadgroup_position_in_grid.z, job = z/(width/16u), tile = (z%(width/16u))*16u;
+        if (job >= job_count[0]) return;
+        const uint expert = jobs[job] >> 8u;
+        uint first = job;
+        while (first > 0 && (jobs[first-1] >> 8u) == expert) --first;
+        if ((job-first)&1u) return;
+        const bool pair = job+1u < job_count[0] && (jobs[job+1]>>8u) == expert;
+        const uint cnt = (jobs[job]&255u) + (pair ? jobs[job+1]&255u : 0u);
+        uint sl[8] = {};
+        for (uint t=0; t<cnt; ++t) {
+            if constexpr (W>32) sl[t] = (slots[job*2u+t/2u] >> (16u*(t%2u))) & 65535u;
+            else sl[t] = (slots[job+t/4u] >> (8u*(t%4u))) & 255u;
+        }
+        if (!pair) {
+            const uint n = tile + sid*2u;
+            #if GF_EIGHT
+                #define PKT(C) gf_packet<T,C>(xs,sums,w_r,s_r,b_r,sl,cnt,expert*1024u+n,n,lane,yr)
+            #else
+                #if GT_FORM == 0
+                    #define META8 s_r,b_r
+                #elif GT_FORM == 1
+                    #define META8 sb_r
+                #else
+                    #define META8 pk_r,mt_r
+                #endif
+                #define PKT(C) gt_routed_packet<T,C,2,1>(xr,w_r,META8,scores,sl,cnt,expert*2048u,n,lane,yp)
+            #endif
+            if (cnt==4) { PKT(4); } else if (cnt==3) { PKT(3); }
+            else if (cnt==2) { PKT(2); } else { PKT(1); }
+            return;
+        }
+        const uint i = ((lane/4)&4)+((lane/2)%4), j = ((lane/4)&2)*2+(lane%2)*2;
+        const uint slot = sl[i];
+        using Mat = simdgroup_matrix<float,8,8>;
+        constexpr uint tiles = GF_EIGHT ? 4 : 2;
+        threadgroup float2 partial[tiles*8*32];
+        for (uint m=0; m<tiles; ++m) {
+            #if GF_EIGHT
+                const uint row = expert*1024u+tile+m*4u+j/2u, step = 512u;
+            #else
+                const uint row = expert*2048u+tile+m*8u+j, step = 1u;
+            #endif
+            float2 acc[4] = {};
+            for (uint k=0; k<K; k+=512u) {
+                const uint g = k/64u+sid;
+                float2 sc, bi;
+                for (uint c=0; c<2; ++c) {
+                    const uint r = row+c*step;
+                    #if GT_FORM == 0
+                        sc[c] = float(s_r[r*(K/64u)+g]); bi[c] = float(b_r[r*(K/64u)+g]);
+                    #elif GT_FORM == 1
+                        const float2 h = float2(as_type<bfloat2>(sb_r[r*8u+g]));
+                        sc[c] = h.x; bi[c] = h.y;
+                    #else
+                        const float2 h = sb20i_load_f(pk_r,mt_r,r,g,mt_r[lane]);
+                        sc[c] = h.x; bi[c] = h.y;
+                    #endif
+                }
+                for (uint r=0; r<4; ++r) {
+                    const uint col = k+sid*64u+r*16u;
+                    #if GF_EIGHT
+                        const device T* a = xs+(slot/8u)*K+col;
+                        const float sum = sums[(slot/8u)*128u+col/16u];
+                    #else
+                        const device T* a = xr+slot*K+col;
+                        ushort4 raw[4];
+                        const float sum = gt_load_bf16(a,raw);
+                    #endif
+                    float2 q = 0;
+                    for (uint h=0; h<2; ++h) {
+                        uint2 word = 0;
+                        if (i==0) {
+                            word.x = w_r[row*(K/8u)+col/8u+h];
+                            word.y = w_r[(row+step)*(K/8u)+col/8u+h];
+                        }
+                        word = simd_shuffle(word, ushort(lane&9u));
+                        // Each subtotal restarts at zero after four products, exactly as in the packet loop.
+                        for (uint t=0; t<2; ++t) {
+                            Mat A,B,D;
+                            for (uint c=0; c<2; ++c) {
+                                A.thread_elements()[c] = i<cnt && j<4 ? float(a[8*h+4*t+j+c]) : 0.0f;
+                                const uint digit = (word[c] >> (16*t+4*(i%4))) & 15u;
+                                B.thread_elements()[c] = i<4 ? float(GF_EIGHT ? digit<<(4*i) : digit) : 0.0f;
+                            }
+                            simdgroup_multiply_accumulate(D,A,B,make_filled_simdgroup_matrix<float,8,8>(0.0f));
+                            q += float2(D.thread_elements()[0],D.thread_elements()[1]);
+                        }
+                    }
+                    acc[r] += sc*q + sum*bi;
+                }
+            }
+            partial[(m*8+sid)*32+lane] = (acc[0]+acc[1])+(acc[2]+acc[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid<tiles && i<cnt) {
+            float2 v[8];
+            for (uint t=0; t<8; ++t) v[t] = partial[(sid*8+t)*32+lane];
+            const bfloat2 y = bfloat2(((v[0]+v[1])+(v[2]+v[3]))+((v[4]+v[5])+(v[6]+v[7])));
+            #if GF_EIGHT
+                yr[slot*512u+tile+sid*4u+j/2u] = (y.x*Qwen4SharedSigmoid()(y.x))*y.y;
+            #else
+                *(device bfloat2*)(yp+slot*2048u+tile+sid*8u+j) = bfloat2(float2(y)*float(scores[slot]));
+            #endif
+        }
+        """
 
     // MARK: - Kernels
 
