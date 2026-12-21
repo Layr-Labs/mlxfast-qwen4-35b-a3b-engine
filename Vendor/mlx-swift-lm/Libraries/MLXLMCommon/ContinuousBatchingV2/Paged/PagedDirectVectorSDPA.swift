@@ -528,7 +528,7 @@ enum PagedDirectVectorSDPA {
             launch([
                 queries, keys, values, gate, segment.storage,
                 plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
-            ])
+            ], frontier: frontier)
         }), outputs.count == 3 || outputs.count == 5 else { return nil }
         group.writeFence = outputs[1]
         record(width: width)
@@ -1461,18 +1461,34 @@ enum PagedDirectVectorSDPA {
         let finish: Launch
         let pack: Launch?
         let dot: Launch?
+        let dotWidth: Int
+        let dotByStride: ((Int) -> Launch)?
 
-        init(_ finish: Launch, pack: Launch? = nil, dot: Launch? = nil) {
+        init(
+            _ finish: Launch, pack: Launch? = nil, dot: Launch? = nil,
+            dotWidth: Int = 0, dotByStride: ((Int) -> Launch)? = nil
+        ) {
             self.finish = finish
             self.pack = pack
             self.dot = dot
+            self.dotWidth = dotWidth
+            self.dotByStride = dotByStride
         }
 
-        func callAsFunction(_ a: [MLXArray]) -> [MLXArray] {
-            guard let pack, let dot else { return finish(a) }
+        func callAsFunction(_ a: [MLXArray], frontier: Int = maximumKeys) -> [MLXArray] {
+            guard let pack else { return finish(a) }
+            let dotLaunch: Launch
+            if let dotByStride {
+                let stride = max(32, ((frontier + dotWidth + 31) / 32) * 32)
+                dotLaunch = dotByStride(stride)
+            } else if let dot {
+                dotLaunch = dot
+            } else {
+                return finish(a)
+            }
             // Keep the previous page write as an explicit dependency of the first page read.
             guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first,
-                let s = dot([p, a[4], a[5], a[7], a[9]]).first
+                let s = dotLaunch([p, a[4], a[5], a[7], a[9]]).first
             else { return [] }
             return finish(a + [s])
         }
@@ -1563,6 +1579,492 @@ enum PagedDirectVectorSDPA {
         return WidePlan(finish, pack: pack, dot: dot)
     }
 
+    private struct TiledDotKey: Hashable {
+        let width: Int
+        let tDot: Int
+        let tPV: Int
+        let stride: Int
+    }
+    nonisolated(unsafe) private static var tiledDotCache: [TiledDotKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static let fragmentDotTiled = MLXFast.metalKernel(
+        name: "cbv2_sdpa_fragment_dot_tiled",
+        inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
+        source: """
+            // Share one paged K-cache load across T_DOT query tokens with an identical binary reduction tree.
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint tok0 = threadgroup_position_in_grid.y * uint(T_DOT);
+            const uint hg = threadgroup_position_in_grid.z;
+            const uint frontier = uint(meta[1]);
+            const uint s_stride = (uint(meta[0]) + 31u) & ~31u;
+            const uint tile_end = frontier + tok0 + uint(T_DOT);
+            const uint base = (threadgroup_position_in_grid.x * 4u + sg) * 8u;
+            if (base >= tile_end) return;
+            const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+            const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+            const uint key = base + row;
+            const uint pos = min(key, tile_end - 1u);
+            const device T* ptr;
+            if (pos < frontier) {
+              ptr = segment + (table[pos / 16u] - meta[3]) * 8192u + hg * 4096u + (pos % 16u) * 256u;
+            } else {
+              ptr = (const device T*)(packed + 2048u * W + (hg * W + pos - frontier) * 128u);
+            }
+            using Mat = simdgroup_matrix<float, 8, 8>;
+            const device uint* q_base = packed + (hg * W + tok0) * 1024u + lane;
+            float2 acc1[T_DOT], acc2[T_DOT], acc4[T_DOT];
+            _Pragma("clang loop unroll(disable)")
+            for (uint j = 0; j < 8; ++j) {
+              float2 p01[T_DOT], p2[T_DOT];
+              {
+                const uint i = j * 4u;
+                Mat A;
+                float2 kx = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + i * 8u + col)))));
+                A.thread_elements()[0] = kx.x; A.thread_elements()[1] = kx.y;
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) {
+                  Mat B, D;
+                  float2 qy = float2(as_type<bfloat2>(q_base[t * 1024u + i * 32u]));
+                  B.thread_elements()[0] = qy.x; B.thread_elements()[1] = qy.y;
+                  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+                  p01[t] = float2(D.thread_elements()[0], D.thread_elements()[1]);
+                }
+              }
+              {
+                const uint i = j * 4u + 1u;
+                Mat A;
+                float2 kx = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + i * 8u + col)))));
+                A.thread_elements()[0] = kx.x; A.thread_elements()[1] = kx.y;
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) {
+                  Mat B, D;
+                  float2 qy = float2(as_type<bfloat2>(q_base[t * 1024u + i * 32u]));
+                  B.thread_elements()[0] = qy.x; B.thread_elements()[1] = qy.y;
+                  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+                  p01[t] = p01[t] + float2(D.thread_elements()[0], D.thread_elements()[1]);
+                }
+              }
+              {
+                const uint i = j * 4u + 2u;
+                Mat A;
+                float2 kx = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + i * 8u + col)))));
+                A.thread_elements()[0] = kx.x; A.thread_elements()[1] = kx.y;
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) {
+                  Mat B, D;
+                  float2 qy = float2(as_type<bfloat2>(q_base[t * 1024u + i * 32u]));
+                  B.thread_elements()[0] = qy.x; B.thread_elements()[1] = qy.y;
+                  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+                  p2[t] = float2(D.thread_elements()[0], D.thread_elements()[1]);
+                }
+              }
+              {
+                const uint i = j * 4u + 3u;
+                Mat A;
+                float2 kx = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + i * 8u + col)))));
+                A.thread_elements()[0] = kx.x; A.thread_elements()[1] = kx.y;
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) {
+                  Mat B, D;
+                  float2 qy = float2(as_type<bfloat2>(q_base[t * 1024u + i * 32u]));
+                  B.thread_elements()[0] = qy.x; B.thread_elements()[1] = qy.y;
+                  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+                  p01[t] = p01[t] + (p2[t] + float2(D.thread_elements()[0], D.thread_elements()[1]));
+                }
+              }
+              if ((j & 1u) == 0u) {
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) acc1[t] = p01[t];
+              } else {
+                _Pragma("clang loop unroll(full)")
+                for (uint t = 0; t < uint(T_DOT); ++t) p01[t] = acc1[t] + p01[t];
+                if ((j & 2u) == 0u) {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint t = 0; t < uint(T_DOT); ++t) acc2[t] = p01[t];
+                } else {
+                  _Pragma("clang loop unroll(full)")
+                  for (uint t = 0; t < uint(T_DOT); ++t) p01[t] = acc2[t] + p01[t];
+                  if (j == 3u) {
+                    _Pragma("clang loop unroll(full)")
+                    for (uint t = 0; t < uint(T_DOT); ++t) acc4[t] = p01[t];
+                  } else {
+                    const uint hg_idx = hg * 4u + col / 2u;
+                    _Pragma("clang loop unroll(full)")
+                    for (uint t = 0; t < uint(T_DOT); ++t) {
+                      const float2 tot = acc4[t] + p01[t];
+                      const uint tok = tok0 + t;
+                      ((device float2*)scores)[((hg_idx * (W / uint(T_PV)) + (tok / uint(T_PV))) * s_stride + key) * uint(T_PV) + (tok % uint(T_PV))] = tot;
+                    }
+                  }
+                }
+              }
+            }
+            """, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        ensureRowContiguous: false)
+
+    private static let fragmentPVTiledHeader = fastHeader + """
+        template <typename T>
+        inline uint4 pv_load8(const device T* p, int64_t step) {
+          if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
+            return *((const device uint4*)p);
+          metal::vec<T, 4> lo, hi;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) {
+            lo[j] = p[int64_t(j) * step];
+            hi[j] = p[int64_t(j + 4) * step];
+          }
+          return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        }
+        template <typename T>
+        inline uint2 pv_load4(const device T* p, int64_t step) {
+          if (step == 1 && (reinterpret_cast<ulong>(p) & 7ul) == 0ul)
+            return *((const device uint2*)p);
+          metal::vec<T, 4> lo;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 4; ++j) lo[j] = p[int64_t(j) * step];
+          return as_type<uint2>(lo);
+        }
+        inline void pv_update8(thread float4& o0, thread float4& o1, thread float& ms, thread float& se,
+                               float sc, float4 b0, float4 b1) {
+          float nm = metal::max(ms, sc);
+          const bool higher = sc > ms;
+          const float delta = (higher ? ms : sc) - nm;
+          const float f = metal::fast::exp(delta);
+          ms = nm;
+          if (higher) {
+            se = se * f + 1.0f;
+            o0 = o0 * f + b0; o1 = o1 * f + b1;
+          } else {
+        #pragma clang fp contract(off)
+            se += f;
+            o0 = o0 + f * b0; o1 = o1 + f * b1;
+          }
+        }
+        inline void pv_update4(thread float4& o0, thread float& ms, thread float& se, float sc, float4 b0) {
+          float nm = metal::max(ms, sc);
+          const bool higher = sc > ms;
+          const float delta = (higher ? ms : sc) - nm;
+          const float f = metal::fast::exp(delta);
+          ms = nm;
+          if (higher) {
+            se = se * f + 1.0f;
+            o0 = o0 * f + b0;
+          } else {
+        #pragma clang fp contract(off)
+            se += f;
+            o0 = o0 + f * b0;
+          }
+        }
+        """
+
+    private static let fragmentPVD128T2 = pageKernel(
+        name: "cbv2_paged_verify_sdpa_fragment_pv_d128_t2",
+        inputNames: wideInputNames + ["scores"],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: """
+            constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2;
+            threadgroup float4 outputs[BN * BD];
+            threadgroup float stats[2 * NQ * BN];
+            const int hg_d = int(threadgroup_position_in_grid.x);
+            const int hg_idx = hg_d >> 1, d_half = hg_d & 1;
+            const int tok0 = int(threadgroup_position_in_grid.y) * 2;
+            const uint lin = thread_index_in_threadgroup;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
+            const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+            const int frontier = meta[1], bound0 = meta[3];
+            const uint s_stride = (uint(meta[0]) + 31u) & ~31u;
+            const size_t v_offset = size_t(vbase[0]);
+            if (hg_d == 0) {
+              const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+              if (lin < uint(2 * KVH * 32)) {
+                const int vec_d = int(lin & 31u), wh = int((lin >> 5) & 1u), wt = tok0 + int(lin >> 6);
+                const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+                const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+                paged_direct_copy8_to_seg<T>(segment + dst, k, int64_t(wh)*k_s1 + int64_t(wt)*k_s2 + int64_t(vec_d*8)*k_s3, k_s3);
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, int64_t(wh)*v_s1 + int64_t(wt)*v_s2 + int64_t(vec_d*8)*v_s3, v_s3);
+              }
+              if (lin == 0u && tok0 == 0) { fence[0] = previous[0] + 1; next_offsets[0] = offsets[0] + W; }
+            }
+            const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
+            const int my_page = page_raw - bound0;
+            const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
+            const int d0 = d_half * 128 + col_lane * 8, base_key = 2 * int(simd_gid);
+            float4 o00=0, o01=0, o10=0, o11=0, p00=0, p01=0, p10=0, p11=0;
+            float ms00=-metal::numeric_limits<float>::max(), ms01=ms00, ms10=ms00, ms11=ms00;
+            float se00=0, se01=0, se10=0, se11=0;
+            const device float4* sr4 = (const device float4*)scores + (size_t(hg_idx) * (W / 2) + size_t(tok0 / 2)) * size_t(s_stride);
+            const device T* vbase_p = segment + size_t(kv_head_idx * S * D + d0) + v_offset;
+            for (int base = base_key; base < frontier; base += BN) {
+              const int page = simd_shuffle(my_page, ushort(base / BN));
+              const int i = base + half_key;
+              if (i < frontier) {
+                const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
+                const uint4 v0 = *(const device uint4*)(vbase_p + off);
+                const float4 b0 = float4(as_type<vec<T, 4>>(v0.xy));
+                const float4 b1 = float4(as_type<vec<T, 4>>(v0.zw));
+                const float4 sc = sr4[i];
+                pv_update8(o00, o01, ms00, se00, sc.x, b0, b1);
+                pv_update8(o10, o11, ms01, se01, sc.y, b0, b1);
+                pv_update8(p00, p01, ms10, se10, sc.z, b0, b1);
+                pv_update8(p10, p11, ms11, se11, sc.w, b0, b1);
+              }
+            }
+            const int g = base_key + half_key;
+            for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok0 + 1; lt += BN) {
+              const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
+              const uint4 v0 = pv_load8<T>(vp, v_strides[3]);
+              const float4 b0 = float4(as_type<vec<T, 4>>(v0.xy));
+              const float4 b1 = float4(as_type<vec<T, 4>>(v0.zw));
+              const float4 sc = sr4[frontier + lt];
+              if (lt <= tok0) {
+                pv_update8(o00, o01, ms00, se00, sc.x, b0, b1);
+                pv_update8(o10, o11, ms01, se01, sc.y, b0, b1);
+              }
+              pv_update8(p00, p01, ms10, se10, sc.z, b0, b1);
+              pv_update8(p10, p11, ms11, se11, sc.w, b0, b1);
+            }
+            const int out_d0 = d_half * 128 + int(simd_gid) * 8, jl = int(simd_lid) & 7;
+            const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+            const uint xw = uint(col_lane) * 32u + (uint(col_lane) ^ uint(g));
+            const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
+            for (int t = 0; t < 2; ++t) {
+              const int tok = tok0 + t;
+              T g_pre0 = 0, g_pre1 = 0;
+              if (simd_lid < 8u) {
+                g_pre0 = gate[int64_t(tok)*g_s1 + int64_t(q_head_base)*g_s2 + int64_t(out_d0 + jl)*g_s3];
+                g_pre1 = gate[int64_t(tok)*g_s1 + int64_t(q_head_base + 1)*g_s2 + int64_t(out_d0 + jl)*g_s3];
+              }
+              if (t > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (col_lane == 0) {
+                stats[0 * BN + g] = t == 0 ? ms00 : ms10;
+                stats[1 * BN + g] = t == 0 ? ms01 : ms11;
+                stats[2 * BN + g] = t == 0 ? se00 : se10;
+                stats[3 * BN + g] = t == 0 ? se01 : se11;
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float fac_all[2], sum_all[2];
+              _Pragma("clang loop unroll(full)")
+              for (int qi = 0; qi < 2; ++qi) {
+                const float ms = stats[qi * BN + int(simd_lid)];
+                const float fac = metal::fast::exp(ms - simd_max(ms));
+                fac_all[qi] = fac;
+                sum_all[qi] = simd_sum(stats[(2 + qi) * BN + int(simd_lid)] * fac);
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int qi = 0; qi < 2; ++qi) {
+                const float fac = simd_shuffle(fac_all[qi], ushort(g));
+                const float total_sum = sum_all[qi];
+                const float4 q0 = (t == 0) ? (qi == 0 ? o00 : o10) : (qi == 0 ? p00 : p10);
+                const float4 q1 = (t == 0) ? (qi == 0 ? o01 : o11) : (qi == 0 ? p01 : p11);
+                float4 packed_o;
+                {
+            #pragma clang fp contract(off)
+                  const float ev0 = fac * q0.x, od0 = fac * q0.y;
+                  const float ev1 = fac * q0.z, od1 = fac * q0.w;
+                  const float ev2 = fac * q1.x, od2 = fac * q1.y;
+                  const float ev3 = fac * q1.z, od3 = fac * q1.w;
+                  packed_o = float4(
+                    (half_key ? od0 : ev0) + simd_shuffle_xor(half_key ? ev0 : od0, ushort(1)),
+                    (half_key ? od1 : ev1) + simd_shuffle_xor(half_key ? ev1 : od1, ushort(1)),
+                    (half_key ? od2 : ev2) + simd_shuffle_xor(half_key ? ev2 : od2, ushort(1)),
+                    (half_key ? od3 : ev3) + simd_shuffle_xor(half_key ? ev3 : od3, ushort(1)));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                outputs[xw] = packed_o;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float4 vals = outputs[xr];
+                const bool upper2 = (simd_lid & 2u) != 0u;
+                const float r20 = (upper2 ? vals.y : vals.x) + simd_shuffle_xor(upper2 ? vals.x : vals.y, ushort(2));
+                const float r21 = (upper2 ? vals.w : vals.z) + simd_shuffle_xor(upper2 ? vals.z : vals.w, ushort(2));
+                const bool upper4 = (simd_lid & 4u) != 0u;
+                float val = (upper4 ? r21 : r20) + simd_shuffle_xor(upper4 ? r20 : r21, ushort(4));
+                val += simd_shuffle_xor(val, ushort(8));
+                val += simd_shuffle_xor(val, ushort(16));
+                const float res = total_sum == 0.0f ? val : metal::precise::divide(val, total_sum);
+                if (simd_lid < 8u) {
+                  const int qh = q_head_base + qi;
+                  const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                  PagedDirectSigmoid sig;
+                  out[o_base + size_t(jl)] = static_cast<T>(res) * sig(qi == 0 ? g_pre0 : g_pre1);
+                }
+              }
+            }
+            """, header: fragmentPVTiledHeader)
+
+    private static let fragmentPVD64T4 = pageKernel(
+        name: "cbv2_paged_verify_sdpa_fragment_pv_d64_t4",
+        inputNames: wideInputNames + ["scores"],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: """
+            constexpr int BN = 32, D = 256, S = 16, NQ = 2;
+            threadgroup float2 outputs[16 * BN];
+            threadgroup float stats[2 * NQ * BN];
+            const int hg_d = int(threadgroup_position_in_grid.x);
+            const int hg_idx = hg_d >> 2, d_qtr = hg_d & 3;
+            const int tok0 = int(threadgroup_position_in_grid.y) * 4;
+            const uint lin = thread_index_in_threadgroup;
+            const uint simd_gid = simdgroup_index_in_threadgroup;
+            const uint simd_lid = thread_index_in_simdgroup;
+            const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
+            const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+            const int frontier = meta[1], bound0 = meta[3];
+            const uint s_stride = (uint(meta[0]) + 31u) & ~31u;
+            const size_t v_offset = size_t(vbase[0]);
+            if (hg_d == 0) {
+              const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+              const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+              if (lin < uint(4 * KVH * 32)) {
+                const int vec_d = int(lin & 31u), wh = int((lin >> 5) & 1u), wt = tok0 + int(lin >> 6);
+                const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+                const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+                paged_direct_copy8_to_seg<T>(segment + dst, k, int64_t(wh)*k_s1 + int64_t(wt)*k_s2 + int64_t(vec_d*8)*k_s3, k_s3);
+                paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v, int64_t(wh)*v_s1 + int64_t(wt)*v_s2 + int64_t(vec_d*8)*v_s3, v_s3);
+              }
+              if (lin == 0u && tok0 == 0) { fence[0] = previous[0] + 1; next_offsets[0] = offsets[0] + W; }
+            }
+            const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
+            const int my_page = page_raw - bound0;
+            const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
+            const int d0 = d_qtr * 64 + col_lane * 4, base_key = 2 * int(simd_gid);
+            float4 o00=0, o01=0, o10=0, o11=0, o20=0, o21=0, o30=0, o31=0;
+            float ms00=-metal::numeric_limits<float>::max(), ms01=ms00, ms10=ms00, ms11=ms00, ms20=ms00, ms21=ms00, ms30=ms00, ms31=ms00;
+            float se00=0, se01=0, se10=0, se11=0, se20=0, se21=0, se30=0, se31=0;
+            const device float4* sr4 = (const device float4*)scores + (size_t(hg_idx) * (W / 4) + size_t(tok0 / 4)) * size_t(s_stride) * 2u;
+            const device T* vbase_p = segment + size_t(kv_head_idx * S * D + d0) + v_offset;
+            for (int base = base_key; base < frontier; base += BN) {
+              const int page = simd_shuffle(my_page, ushort(base / BN));
+              const int i = base + half_key;
+              if (i < frontier) {
+                const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
+                const uint2 v0 = *(const device uint2*)(vbase_p + off);
+                const float4 b0 = float4(as_type<vec<T, 4>>(v0));
+                const float4 sc01 = sr4[size_t(i) * 2u];
+                const float4 sc23 = sr4[size_t(i) * 2u + 1u];
+                pv_update4(o00, ms00, se00, sc01.x, b0); pv_update4(o01, ms01, se01, sc01.y, b0);
+                pv_update4(o10, ms10, se10, sc01.z, b0); pv_update4(o11, ms11, se11, sc01.w, b0);
+                pv_update4(o20, ms20, se20, sc23.x, b0); pv_update4(o21, ms21, se21, sc23.y, b0);
+                pv_update4(o30, ms30, se30, sc23.z, b0); pv_update4(o31, ms31, se31, sc23.w, b0);
+              }
+            }
+            const int g = base_key + half_key;
+            for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok0 + 3; lt += BN) {
+              const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
+              const uint2 v0 = pv_load4<T>(vp, v_strides[3]);
+              const float4 b0 = float4(as_type<vec<T, 4>>(v0));
+              const float4 sc01 = sr4[size_t(frontier + lt) * 2u];
+              const float4 sc23 = sr4[size_t(frontier + lt) * 2u + 1u];
+              if (lt <= tok0 + 0) { pv_update4(o00, ms00, se00, sc01.x, b0); pv_update4(o01, ms01, se01, sc01.y, b0); }
+              if (lt <= tok0 + 1) { pv_update4(o10, ms10, se10, sc01.z, b0); pv_update4(o11, ms11, se11, sc01.w, b0); }
+              if (lt <= tok0 + 2) { pv_update4(o20, ms20, se20, sc23.x, b0); pv_update4(o21, ms21, se21, sc23.y, b0); }
+              pv_update4(o30, ms30, se30, sc23.z, b0); pv_update4(o31, ms31, se31, sc23.w, b0);
+            }
+            const int out_d0 = d_qtr * 64 + int(simd_gid) * 4, jl = int(simd_lid) & 3;
+            const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+            const uint xw = uint(col_lane) * 32u + (uint(col_lane) ^ uint(g));
+            const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
+            for (int t = 0; t < 4; ++t) {
+              const int tok = tok0 + t;
+              T g_pre0 = 0, g_pre1 = 0;
+              if (simd_lid < 4u) {
+                g_pre0 = gate[int64_t(tok)*g_s1 + int64_t(q_head_base)*g_s2 + int64_t(out_d0 + jl)*g_s3];
+                g_pre1 = gate[int64_t(tok)*g_s1 + int64_t(q_head_base + 1)*g_s2 + int64_t(out_d0 + jl)*g_s3];
+              }
+              if (t > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+              if (col_lane == 0) {
+                stats[0 * BN + g] = t == 0 ? ms00 : (t == 1 ? ms10 : (t == 2 ? ms20 : ms30));
+                stats[1 * BN + g] = t == 0 ? ms01 : (t == 1 ? ms11 : (t == 2 ? ms21 : ms31));
+                stats[2 * BN + g] = t == 0 ? se00 : (t == 1 ? se10 : (t == 2 ? se20 : se30));
+                stats[3 * BN + g] = t == 0 ? se01 : (t == 1 ? se11 : (t == 2 ? se21 : se31));
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              float fac_all[2], sum_all[2];
+              _Pragma("clang loop unroll(full)")
+              for (int qi = 0; qi < 2; ++qi) {
+                const float ms = stats[qi * BN + int(simd_lid)];
+                const float fac = metal::fast::exp(ms - simd_max(ms));
+                fac_all[qi] = fac;
+                sum_all[qi] = simd_sum(stats[(2 + qi) * BN + int(simd_lid)] * fac);
+              }
+              _Pragma("clang loop unroll(full)")
+              for (int qi = 0; qi < 2; ++qi) {
+                const float fac = simd_shuffle(fac_all[qi], ushort(g));
+                const float total_sum = sum_all[qi];
+                const float4 q0 = (t == 0) ? (qi == 0 ? o00 : o01)
+                                : (t == 1) ? (qi == 0 ? o10 : o11)
+                                : (t == 2) ? (qi == 0 ? o20 : o21)
+                                           : (qi == 0 ? o30 : o31);
+                float2 packed_o;
+                {
+            #pragma clang fp contract(off)
+                  const float ev0 = fac * q0.x, od0 = fac * q0.y;
+                  const float ev1 = fac * q0.z, od1 = fac * q0.w;
+                  packed_o = float2(
+                    (half_key ? od0 : ev0) + simd_shuffle_xor(half_key ? ev0 : od0, ushort(1)),
+                    (half_key ? od1 : ev1) + simd_shuffle_xor(half_key ? ev1 : od1, ushort(1)));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                outputs[xw] = packed_o;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float2 vals = outputs[xr];
+                const bool upper2 = (simd_lid & 2u) != 0u;
+                float val = (upper2 ? vals.y : vals.x) + simd_shuffle_xor(upper2 ? vals.x : vals.y, ushort(2));
+                val += simd_shuffle_xor(val, ushort(4));
+                val += simd_shuffle_xor(val, ushort(8));
+                val += simd_shuffle_xor(val, ushort(16));
+                const float res = total_sum == 0.0f ? val : metal::precise::divide(val, total_sum);
+                if (simd_lid < 4u) {
+                  const int qh = q_head_base + qi;
+                  const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+                  PagedDirectSigmoid sig;
+                  out[o_base + size_t(jl)] = static_cast<T>(res) * sig(qi == 0 ? g_pre0 : g_pre1);
+                }
+              }
+            }
+            """, header: fragmentPVTiledHeader)
+
+    private static func tiledFragmentPlan(width: Int, tDot: Int, tPV: Int) -> WidePlan {
+        let pack = fragmentPack.prepare(
+            template: [("T", DType.bfloat16), ("W", width)],
+            grid: (1024, width, 2), threadGroup: (128, 1, 1),
+            outputShapes: [[width * 2304]], outputDTypes: [.uint32])
+        let dotByStride: (Int) -> MLXFast.MLXFastKernel.Launch = { stride in
+            let key = TiledDotKey(width: width, tDot: tDot, tPV: tPV, stride: stride)
+            return cacheLock.withLock {
+                if let cached = tiledDotCache[key] { return cached }
+                let built = fragmentDotTiled.prepare(
+                    template: [("T", DType.bfloat16), ("W", width), ("T_DOT", tDot), ("T_PV", tPV)],
+                    grid: (stride * 4, width / tDot, 2), threadGroup: (128, 1, 1),
+                    outputShapes: [[width * 16 * stride]], outputDTypes: [.float32])
+                tiledDotCache[key] = built
+                return built
+            }
+        }
+        let finish: MLXFast.MLXFastKernel.Launch
+        if tPV == 1 {
+            finish = fragmentPVDyn.prepare(
+                template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
+                grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1]],
+                outputDTypes: [.bfloat16, .int32, .int32])
+        } else if tPV == 4 {
+            finish = fragmentPVD64T4.prepare(
+                template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
+                grid: (512 * 32, width / 4, 1), threadGroup: (512, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1]],
+                outputDTypes: [.bfloat16, .int32, .int32])
+        } else {
+            finish = fragmentPVD128T2.prepare(
+                template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
+                grid: (512 * 16, width / 2, 1), threadGroup: (512, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1]],
+                outputDTypes: [.bfloat16, .int32, .int32])
+        }
+        return WidePlan(finish, pack: pack, dotWidth: width, dotByStride: dotByStride)
+    }
+
     // Two adjacent 8-element lanes per thread, two independent keys per
     // SIMD group. Keep the original online order and the 32-key reduction.
     private static let wideTwinKernel = pageKernel(
@@ -1576,6 +2078,13 @@ enum PagedDirectVectorSDPA {
         inputNames: wideInputNames + ["scores"],
         outputNames: ["out", "fence", "next_offsets"],
         source: wideTwinSource, header: fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n")
+
+    private static let fragmentPVDyn = pageKernel(
+        name: "cbv2_paged_verify_sdpa_fragment_pv_dyn",
+        inputNames: wideInputNames + ["scores"],
+        outputNames: ["out", "fence", "next_offsets"],
+        source: wideTwinSource,
+        header: fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n#define CBV2_QK_DYN_STRIDE 1\n")
 
     private static let wideTwinSource = """
         constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 2, RB = 4;
@@ -1616,9 +2125,11 @@ enum PagedDirectVectorSDPA {
         const int my_page = page_raw - bound0;
         const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
         const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
+        #ifndef CBV2_QK_FRAGMENTS
         const float q_scale = scale[0];
-        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
         uint4 qpk[NQ][2];
+        #endif
+        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
         auto load8 = [&](const device T* p, int64_t step) {
           if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
             return *((const device uint4*)p);
@@ -1631,6 +2142,7 @@ enum PagedDirectVectorSDPA {
         };
         _Pragma("clang loop unroll(full)")
         for (int qi = 0; qi < NQ; ++qi) {
+        #ifndef CBV2_QK_FRAGMENTS
           const int64_t qb = int64_t(q_head_base + qi) * q_strides[1] + int64_t(tok) * q_strides[2]
             + int64_t(d0) * q_strides[3];
           _Pragma("clang loop unroll(full)")
@@ -1641,12 +2153,18 @@ enum PagedDirectVectorSDPA {
             const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
             qpk[qi][h] = uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
           }
+        #endif
           _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
           max_score[qi] = -metal::numeric_limits<float>::max();
           sum_exp_score[qi] = 0.0f;
         }
         #ifdef CBV2_QK_FRAGMENTS
+        #ifdef CBV2_QK_DYN_STRIDE
+        const size_t s_stride = size_t((uint(meta[0]) + 31u) & ~31u);
+        const device float2* sr = (const device float2*)scores + size_t(hg_idx * W + tok) * s_stride;
+        #else
         const device float2* sr = (const device float2*)scores + (hg_idx * W + tok) * 1024;
+        #endif
         auto visit = [&](float2 sc, uint4 v0, uint4 v1) {
           float buf[16];
         #else
@@ -3591,7 +4109,7 @@ enum PagedDirectVectorSDPA {
                 refOuts.append(ref[0]); fence = ref[1]; offsets = ref[2]
             }
             let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
-            let cand = candLaunch([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
+            let cand = candLaunch([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale], frontier: frontier)
             guard cand.count == 3 || cand.count == 5 else { return false }
             let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
             try error.check()
@@ -3674,6 +4192,21 @@ enum PagedDirectVectorSDPA {
                         {
                             let plan = fragmentPlan(width: width)
                             if verifyAll(plan) { verified.append(("qk_fragments", plan)) }
+                            if width % 8 == 0,
+                                ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_QK_TILED"] != "0"
+                            {
+                                let tiledSpecs: [(String, Int, Int)] = [
+                                    ("qk_fragments_t2p1", 2, 1),
+                                    ("qk_fragments_t4p1", 4, 1),
+                                    ("qk_fragments_t8p1", 8, 1),
+                                    ("qk_fragments_t4p2", 4, 2),
+                                    ("qk_fragments_t4p4", 4, 4),
+                                ]
+                                for (tName, tDot, tPV) in tiledSpecs {
+                                    let tPlan = tiledFragmentPlan(width: width, tDot: tDot, tPV: tPV)
+                                    if verifyAll(tPlan) { verified.append((tName, tPlan)) }
+                                }
+                            }
                         }
                     }
                 }
@@ -3700,7 +4233,7 @@ enum PagedDirectVectorSDPA {
                         func timeLaunch(_ l: WidePlan) -> Double {
                             var outs = [MLXArray]()
                             let t0 = DispatchTime.now().uptimeNanoseconds
-                            for i in 0 ..< segs { outs.append(l([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
+                            for i in 0 ..< segs { outs.append(l([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc], frontier: frontier)[0]) }
                             eval(outs)
                             return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
                         }
@@ -3720,14 +4253,16 @@ enum PagedDirectVectorSDPA {
                         for cand in verified {
                             let med = pairedRatio(stock, cand.launch)
                             raceNotes.append(String(format: "%@=%.4f", cand.name, med))
-                            if med < 0.97 && med < bestRatio {
+                            let closeTiled = cand.name.hasPrefix("qk_fragments_") && pickName.hasPrefix("qk_fragments") && med < bestRatio * 1.05
+                            if med < 0.97 && (med < bestRatio || closeTiled) {
                                 // Price both extra dispatches against the current winner as well.
-                                if cand.name == "qk_fragments" && pickName != "stock" {
+                                if cand.name.hasPrefix("qk_fragments") && pickName != "stock" {
                                     let direct = pairedRatio(picked, cand.launch)
-                                    raceNotes.append(String(format: "qk_vs_%@=%.4f", pickName, direct))
-                                    guard direct < 0.97 else { continue }
+                                    raceNotes.append(String(format: "%@_vs_%@=%.4f", cand.name, pickName, direct))
+                                    let bar = pickName.hasPrefix("qk_fragments") ? 0.99 : 0.97
+                                    guard direct < bar else { continue }
                                 }
-                                bestRatio = med; picked = cand.launch; pickName = cand.name
+                                bestRatio = min(bestRatio, med); picked = cand.launch; pickName = cand.name
                             }
                         }
                         FileHandle.standardError.write(Data(
@@ -3738,7 +4273,7 @@ enum PagedDirectVectorSDPA {
             cacheLock.withLock {
                 wideVerdicts[WideKey(dtype: dtype, width: width)] = same
                 if same {
-                    let scaled = pickName == "h2_bf_twin" || pickName == "qk_fragments"
+                    let scaled = pickName == "h2_bf_twin" || pickName.hasPrefix("qk_fragments")
                     wideSelected[WideKey(dtype: dtype, width: width)] = (picked, scaled)
                 }
             }
@@ -3777,7 +4312,7 @@ enum PagedDirectVectorSDPA {
             var outs = [MLXArray]()
             let t0 = DispatchTime.now().uptimeNanoseconds
             for i in 0 ..< segs {
-                if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc])[0]) }
+                if isW { outs.append(wide([qs[i], ks[i], vs[i], gs[i], ss[i], tab, wO, wM, vb, prev, sc], frontier: frontier)[0]) }
                 else {
                     var f = prev
                     for c in 0 ..< width / 8 {

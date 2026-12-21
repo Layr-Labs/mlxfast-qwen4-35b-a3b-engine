@@ -239,12 +239,13 @@ enum Qwen4ExpGDNDeferred {
         let valueHeads: Int
         let rowsPerSimdgroup: Int
         let keep: Int
+        let compact: Bool
     }
 
     // 14 ordinary and 42 replay descriptors, plus 21 packed probes.
     // Leave room for both ordinary kernels at widths 9 through 16.
     private static let stepLaunchCacheLimit = 96
-    private static let foldLaunchCacheLimit = 160
+    private static let foldLaunchCacheLimit = 320
     private static let launchCacheLock = NSLock()
     nonisolated(unsafe) private static var stepLaunchCache:
         [StepLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
@@ -494,8 +495,10 @@ enum Qwen4ExpGDNDeferred {
             for (int s = 0; s < KEEP; ++s) {
               const float g_v = gb[(size_t(s) * HV + hv) * 2];
               const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* k_ = COMPACT ? (tape + (size_t(s) * 64 + 16 + (hv >> 1)) * D)
+                                           : (tape + ((size_t(s) * 3 + 1) * HV + hv) * D);
+              const device T* v_ = COMPACT ? (tape + (size_t(s) * 64 + 32 + hv) * D)
+                                           : (tape + ((size_t(s) * 3 + 2) * HV + hv) * D);
               float kv_mem[RPS];
               for (int r = 0; r < RPS; ++r) {
                 kv_mem[r] = 0.0f;
@@ -579,8 +582,10 @@ enum Qwen4ExpGDNDeferred {
             for (int s = 0; s < KEEP; ++s) {
               const float g_v = gb[(size_t(s) * HV + hv) * 2];
               const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* k_ = COMPACT ? (tape + (size_t(s) * 64 + 16 + (hv >> 1)) * D)
+                                           : (tape + ((size_t(s) * 3 + 1) * HV + hv) * D);
+              const device T* v_ = COMPACT ? (tape + (size_t(s) * 64 + 32 + hv) * D)
+                                           : (tape + ((size_t(s) * 3 + 2) * HV + hv) * D);
               const device T* keys = k_ + 4 * dk_idx;
               T k_reg[4];
               if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
@@ -683,8 +688,10 @@ enum Qwen4ExpGDNDeferred {
             for (int s = 0; s < KEEP; ++s) {
               const float g_v = gb[(size_t(s) * HV + hv) * 2];
               const float beta_v = gb[(size_t(s) * HV + hv) * 2 + 1];
-              const device T* k_ = tape + ((size_t(s) * 3 + 1) * HV + hv) * D;
-              const device T* v_ = tape + ((size_t(s) * 3 + 2) * HV + hv) * D;
+              const device T* k_ = COMPACT ? (tape + (size_t(s) * 64 + 16 + (hv >> 1)) * D)
+                                           : (tape + ((size_t(s) * 3 + 1) * HV + hv) * D);
+              const device T* v_ = COMPACT ? (tape + (size_t(s) * 64 + 32 + hv) * D)
+                                           : (tape + ((size_t(s) * 3 + 2) * HV + hv) * D);
               const device T* keys = k_ + 4 * dk_idx;
               T k_reg[4];
               if ((reinterpret_cast<ulong>(keys) & 7ul) == 0) {
@@ -736,15 +743,16 @@ enum Qwen4ExpGDNDeferred {
     private static func splitFold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int, split: Int
     ) -> MLXArray {
+        let compact = tape.ndim == 4 && tape.dim(2) == 64
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(foldSplitKernel), valueHeads: valueHeads,
-                rowsPerSimdgroup: 8 / split, keep: keep)
+                rowsPerSimdgroup: 8 / split, keep: keep, compact: compact)
         ) {
             foldSplitKernel.prepare(
                 template: [
                     ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", 8 / split),
-                    ("KEEP", keep), ("SPLIT", split),
+                    ("KEEP", keep), ("SPLIT", split), ("COMPACT", compact ? 1 : 0),
                 ],
                 grid: (32, 16, valueHeads * split),
                 threadGroup: (32, 16, 1),
@@ -775,14 +783,16 @@ enum Qwen4ExpGDNDeferred {
               if ((reinterpret_cast<ulong>(p) & 15ul) == 0) st[r] = *(const device float4*)p;
               else st[r] = float4(p[0], p[1], p[2], p[3]);
             }
-            const device T* key = tape + (HV + hv) * D + 4u * lane;
-            const device T* val = tape + (2 * HV + hv) * D + row + (lane & 3u);
+            const device T* key = COMPACT ? (tape + (16u + (hv >> 1)) * D + 4u * lane)
+                                          : (tape + (HV + hv) * D + 4u * lane);
+            const device T* val = COMPACT ? (tape + (32u + hv) * D + row + (lane & 3u))
+                                          : (tape + (2 * HV + hv) * D + row + (lane & 3u));
 
             _Pragma("clang loop unroll_count(8)")
             for (uint i = 0; i < uint(KEEP); ++i) {
               const uint b = (i * HV + hv) * 2u;
               const float2 gate = float2(gb[b], gb[b + 1u]);
-              const uint off = i * (3 * HV * D);
+              const uint off = i * (COMPACT ? (64u * D) : (3u * HV * D));
               const float4 k = float4(key[off], key[off + 1u], key[off + 2u], key[off + 3u]);
               const T v = val[off];
 
@@ -817,13 +827,17 @@ enum Qwen4ExpGDNDeferred {
     private static func quadFold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int
     ) -> MLXArray {
+        let compact = tape.ndim == 4 && tape.dim(2) == 64
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(quadFoldKernel), valueHeads: 32,
-                rowsPerSimdgroup: 4, keep: keep)
+                rowsPerSimdgroup: 4, keep: keep, compact: compact)
         ) {
             quadFoldKernel.prepare(
-                template: [("T", MLX.DType.bfloat16), ("HV", 32), ("KEEP", keep), ("G", 2)],
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HV", 32), ("KEEP", keep), ("G", 2),
+                    ("COMPACT", compact ? 1 : 0),
+                ],
                 grid: (32, 32, 32), threadGroup: (32, 2, 1),
                 outputShapes: [[1, 32, 128, 128]], outputDTypes: [.float32])
         }
@@ -957,15 +971,17 @@ enum Qwen4ExpGDNDeferred {
             return splitFold(
                 base: base, tape: tape, tapeGB: tapeGB, keep: keep, valueHeads: valueHeads, split: split)
         }
+        let compact = tape.ndim == 4 && tape.dim(2) == 64
         let k = foldVecEnabled ? foldVecKernel : foldKernel
         let launch = cachedFoldLaunch(
             for: FoldLaunchKey(
                 kernel: ObjectIdentifier(k), valueHeads: valueHeads,
-                rowsPerSimdgroup: rps, keep: keep)
+                rowsPerSimdgroup: rps, keep: keep, compact: compact)
         ) {
             k.prepare(
                 template: [
                     ("T", MLX.DType.bfloat16), ("HV", valueHeads), ("RPS", rps), ("KEEP", keep),
+                    ("COMPACT", compact ? 1 : 0),
                 ],
                 grid: (32, 128 / rps, valueHeads),
                 threadGroup: (32, 128 / rps, 1),
@@ -1677,7 +1693,7 @@ extension Qwen35GatedDeltaNet {
                                 base: base, tape: tape, tapeGB: tapeGB, keep: keep,
                                 valueHeads: valueHeads)
                         }
-                        if useFusedReplay, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
+                        if useFusedReplay, tape.ndim == 5, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
                             nextReplay = .init(
                                 base: base, tape: tape, tapeGB: tapeGB, keep: keep)
                         }

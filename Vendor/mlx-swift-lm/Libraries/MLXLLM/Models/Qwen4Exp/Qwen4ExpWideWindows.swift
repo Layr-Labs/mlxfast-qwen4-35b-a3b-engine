@@ -215,9 +215,14 @@ extension Qwen4ExpGDNDeferred {
                             Qwen4ExpGDNWideSplit.prepareRolling(rows, [
                                 qkv, a, b, cv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qS.reshaped([1]),
                             ])
-                            Qwen4ExpGDNWideSplit.preparePairs(rows, state: st, inputs: [
+                            let splitInputs = [
                                 qkv, a, b, cv, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qS.reshaped([1]),
-                            ])
+                            ]
+                            Qwen4ExpGDNWideSplit.preparePairs(rows, state: st, inputs: splitInputs)
+                            Qwen4ExpGDNWideSplit.prepareFusedNorm(
+                                rows, state: st, z: z, nw: gdn.norm.weight,
+                                eps: ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps),
+                                inputs: splitInputs)
                         }
                     }
                     guard let wide = wideStep(gdn, qkv: qkv, z: z, a: a, b: b, convState: cv, ssm: st, checking: true, split: split) else { return false }
@@ -233,7 +238,9 @@ extension Qwen4ExpGDNDeferred {
                     try error.check()
                     var want = [concatenated(chained.map(\.normed), axis: 1), concatenated(chained.map(\.convStack), axis: 1),
                                 s, concatenated(chained.map(\.tape), axis: 1), concatenated(chained.map(\.tapeGB), axis: 1)]
-                    var got = [wide.step.normed, wide.step.convStack, wide.step.stateFinal, wide.step.tape, wide.step.tapeGB]
+                    let checkedTape = wide.step.tape.ndim == 4
+                        ? Qwen4ExpGDNWideSplit.expandTape(wide.step.tape, rows: rows) : wide.step.tape
+                    var got = [wide.step.normed, wide.step.convStack, wide.step.stateFinal, checkedTape, wide.step.tapeGB]
                     var sums = [MLXArray]()
                     for h in 0 ..< rows / 8 {
                         guard let ref = Qwen4ExpVerifyTile8.referenceLaneSums(wide.step.normed[0..., (8 * h) ..< (8 * h + 8)].reshaped(1, 8, -1)) else { return false }
@@ -343,15 +350,23 @@ enum Qwen4ExpGDNWideSplit {
                 + (opening ? "#define QWEN4_PAIR_PREFETCH 1\n" : ""),
             ensureRowContiguous: true)
     }
+    private static let compactTapeEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_COMPACT_TAPE")
+    private static let fusedNormEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_FUSED_NORM")
     private static let norm = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_norm", inputNames: ["yr", "zg", "nw", "eps"],
         outputNames: ["y", "y_sums"], source: normSource, header: header,
+        ensureRowContiguous: false)
+    private static let fusedRecNorm = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_rec_norm_512",
+        inputNames: ["state_in", "tape", "tape_gb", "zg", "nw", "eps"],
+        outputNames: ["y", "state_final", "y_sums"], source: fusedRecNormSource, header: header,
         ensureRowContiguous: false)
     private typealias Launch = MLXFast.MLXFastKernel.Launch
     private struct Produce {
         let run: Launch
         let width: Int
         var finalOnly: Bool = false
+        var compact: Bool = false
 
         func callAsFunction(_ inputs: [MLXArray]) -> [MLXArray] {
             let output = run(inputs)
@@ -364,11 +379,27 @@ enum Qwen4ExpGDNWideSplit {
             return [stack, output[1], output[2]]
         }
     }
-    nonisolated(unsafe) private static var launches: [Int: (Produce, Launch, Launch)] = [:]
+    private struct SplitPlan {
+        var produce: Produce
+        var update: Launch
+        var normalize: Launch
+        var fused: Launch? = nil
+    }
+    nonisolated(unsafe) private static var launches: [Int: SplitPlan] = [:]
+
+    static func expandTape(_ compact: MLXArray, rows: Int) -> MLXArray {
+        let tq = broadcast(compact[0..., 0..., 0 ..< 16, 0...].expandedDimensions(axis: 3), to: [1, rows, 16, 2, 128])
+            .reshaped(1, rows, 32, 128)
+        let tk = broadcast(compact[0..., 0..., 16 ..< 32, 0...].expandedDimensions(axis: 3), to: [1, rows, 16, 2, 128])
+            .reshaped(1, rows, 32, 128)
+        let tv = compact[0..., 0..., 32 ..< 64, 0...]
+        return stacked([tq, tk, tv], axis: 2)
+    }
 
     static func prepareRolling(_ w: Int, _ inputs: [MLXArray]) {
         guard rollingEnabled, w >= 8, w % 8 == 0 else { return }
-        let (original, update, normalize) = launch(w)
+        let base = launch(w)
+        let original = base.produce
         // Only race the producer. The full split step is still checked against
         // chained four-row steps, including recurrent state and partial keeps.
         do {
@@ -378,25 +409,30 @@ enum Qwen4ExpGDNWideSplit {
                 try checkedEval(reference)
                 var best = original
                 let tryFinal = w >= 24 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_CONV_REPLAY")
-                for choice in tryFinal ? [4, 8, 0] : [4, 8] {
-                    let finalOnly = choice == 0
-                    let chunk = finalOnly ? 8 : choice
+                let choices: [(chunk: Int, finalOnly: Bool, compact: Bool)] =
+                    (tryFinal ? [(4, false, false), (8, false, false), (8, true, false)] : [(4, false, false), (8, false, false)])
+                    + (compactTapeEnabled ? (tryFinal ? [(8, false, true), (8, true, true)] : [(4, false, true), (8, false, true)]) : [])
+                for c in choices {
+                    let tapeShape = c.compact ? [1, w, 64, 128] : [1, w, 3, 32, 128]
                     let candidate = Produce(run: rolling.prepare(
-                        template: [("T", DType.bfloat16), ("S", w), ("CHUNK", chunk),
-                            ("FINAL_ONLY", finalOnly ? 1 : 0)],
-                        grid: (32, 65, w / chunk), threadGroup: (32, 1, 1),
-                        outputShapes: [[1, finalOnly ? 3 : w + 2, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
-                        outputDTypes: [.bfloat16, .bfloat16, .float32]), width: w, finalOnly: finalOnly)
+                        template: [("T", DType.bfloat16), ("S", w), ("CHUNK", c.chunk),
+                            ("FINAL_ONLY", c.finalOnly ? 1 : 0), ("COMPACT", c.compact ? 1 : 0)],
+                        grid: (32, 65, w / c.chunk), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, c.finalOnly ? 3 : w + 2, 8192], tapeShape, [1, w, 32, 2]],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32]), width: w, finalOnly: c.finalOnly, compact: c.compact)
                     var got = candidate(inputs)
-                    if finalOnly, got.count == 3 {
+                    if c.finalOnly, got.count == 3 {
                         let replay = Qwen4ExpGDNDeferred.ConvReplay(previous: inputs[3], projected: inputs[0])
                         got[0] = replay.stack(final: got[0])
+                    }
+                    if c.compact, got.count == 3 {
+                        got[1] = expandTape(got[1], rows: w)
                     }
                     try error.check()
                     guard try Qwen4ExpWideWindows.bitEqual(reference, got) else { continue }
                     let prior = best
                     let win = try Qwen4ExpKernelChoice.preferAlternative(
-                        "gdn rolling rows=\(w) chunk=\(chunk) final=\(finalOnly)", outputs: 3,
+                        "gdn rolling rows=\(w) chunk=\(c.chunk) final=\(c.finalOnly) compact=\(c.compact)", outputs: 3,
                         timeGraphConstruction: true, trials: 16, cutoff: 0.975
                     ) { alt, _ in (alt ? candidate : prior)(inputs) }
                     try error.check()
@@ -404,7 +440,13 @@ enum Qwen4ExpGDNWideSplit {
                 }
                 return best
             }
-            lock.withLock { launches[w] = (selected, update, normalize) }
+            let updatedRec = selected.compact
+                ? recurrence.prepare(
+                    template: [("T", DType.bfloat16), ("S", w), ("COMPACT", 1)],
+                    grid: (32, 32, 32), threadGroup: (32, 2, 1),
+                    outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32])
+                : base.update
+            lock.withLock { launches[w] = SplitPlan(produce: selected, update: updatedRec, normalize: base.normalize) }
         } catch {
             Qwen4ExpWideWindows.report("gdn rolling rows=\(w)", "kept original")
         }
@@ -414,14 +456,16 @@ enum Qwen4ExpGDNWideSplit {
     // before the split path is checked against the chain of four-row steps.
     static func preparePairs(_ w: Int, state: MLXArray, inputs: [MLXArray]) {
         guard w >= 24, quadDelta, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_ROWS") else { return }
-        let (makeTape, original, normalize) = launch(w)
+        let plan = launch(w)
+        let makeTape = plan.produce, original = plan.update, normalize = plan.normalize
+        let cFlag = makeTape.compact ? 1 : 0
         do {
             let faster = try withError { error -> Launch? in
                 let rows = makeTape(inputs)
                 guard rows.count == 3 else { return nil }
                 let args = [state, rows[1], rows[2]]
                 let pair = pairRecurrence.prepare(
-                    template: [("T", DType.bfloat16), ("S", w)],
+                    template: [("T", DType.bfloat16), ("S", w), ("COMPACT", cFlag)],
                     grid: (32, 32, 32), threadGroup: (32, 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
                     outputDTypes: [.bfloat16, .float32])
@@ -429,7 +473,7 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
                 let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "gdn paired rows=\(w)", outputs: 8,
+                    "gdn paired rows=\(w) compact=\(cFlag)", outputs: 8,
                     timeGraphConstruction: false, trials: 22, cutoff: 0.99
                 ) { alt, _ in
                     let run = alt ? pair : original
@@ -438,7 +482,7 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 return wins ? pair : nil
             }
-            if let faster { lock.withLock { launches[w] = (makeTape, faster, normalize) } }
+            if let faster { lock.withLock { launches[w] = SplitPlan(produce: makeTape, update: faster, normalize: normalize) } }
             let opening = w <= 24
             guard (opening && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_PAIR"))
                 || (w >= 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_ROTATE_PAIR"))
@@ -451,7 +495,7 @@ enum Qwen4ExpGDNWideSplit {
                 guard rows.count == 3 else { return nil }
                 let args = [state, rows[1], rows[2]]
                 let trial = (opening ? openingPair : rotatedPair).prepare(
-                    template: [("T", DType.bfloat16), ("S", w)],
+                    template: [("T", DType.bfloat16), ("S", w), ("COMPACT", cFlag)],
                     grid: (32, 32, 32), threadGroup: (32, opening ? 1 : 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
                     outputDTypes: [.bfloat16, .float32])
@@ -459,7 +503,7 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
                 let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "gdn \(opening ? "opening" : "rotated") pair rows=\(w)", outputs: 8,
+                    "gdn \(opening ? "opening" : "rotated") pair rows=\(w) compact=\(cFlag)", outputs: 8,
                     timeGraphConstruction: false, trials: opening ? 28 : 22, cutoff: 0.985
                 ) { alt, _ in
                     let run = alt ? trial : prior
@@ -468,7 +512,7 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 return wins ? trial : nil
             }
-            if let pick { lock.withLock { launches[w] = (makeTape, pick, normalize) } }
+            if let pick { lock.withLock { launches[w] = SplitPlan(produce: makeTape, update: pick, normalize: normalize) } }
             guard w == 24 || w == 104 || w == 128,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_STORE")
             else { return }
@@ -478,7 +522,7 @@ enum Qwen4ExpGDNWideSplit {
                 guard rows.count == 3 else { return nil }
                 let args = [state, rows[1], rows[2]]
                 let trial = pairedStore(opening).prepare(
-                    template: [("T", DType.bfloat16), ("S", w)],
+                    template: [("T", DType.bfloat16), ("S", w), ("COMPACT", cFlag)],
                     grid: (32, 32, 32), threadGroup: (32, opening ? 1 : 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
                     outputDTypes: [.bfloat16, .float32])
@@ -486,7 +530,7 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
                 let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "gdn paired store rows=\(w)", outputs: 8,
+                    "gdn paired store rows=\(w) compact=\(cFlag)", outputs: 8,
                     timeGraphConstruction: false, trials: 31, cutoff: 0.995
                 ) { alt, _ in
                     let run = alt ? trial : active
@@ -495,25 +539,75 @@ enum Qwen4ExpGDNWideSplit {
                 try error.check()
                 return wins ? trial : nil
             }
-            if let stored { lock.withLock { launches[w] = (makeTape, stored, normalize) } }
+            if let stored { lock.withLock { launches[w] = SplitPlan(produce: makeTape, update: stored, normalize: normalize) } }
         } catch {
             Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
         }
     }
 
-    private static func launch(_ w: Int) -> (Produce, Launch, Launch) {
+    static func prepareFusedNorm(
+        _ w: Int, state: MLXArray, z: MLXArray, nw: MLXArray, eps: MLXArray, inputs: [MLXArray]
+    ) {
+        guard fusedNormEnabled, w >= 24, quadDelta else { return }
+        let plan = launch(w)
+        let cFlag = plan.produce.compact ? 1 : 0
+        do {
+            let won = try withError { error -> Launch? in
+                let rows = plan.produce(inputs)
+                guard rows.count == 3 else { return nil }
+                let ssmC = contiguous(state)
+                try checkedEval([ssmC, rows[1], rows[2], z, nw, eps])
+                let fused = fusedRecNorm.prepare(
+                    template: [("T", DType.bfloat16), ("S", w), ("COMPACT", cFlag)],
+                    grid: (32, 16, 32), threadGroup: (32, 16, 1),
+                    outputShapes: [[1, w, 32, 128], [1, 32, 128, 128], [w * 512]],
+                    outputDTypes: [.bfloat16, .float32, .float32])
+                func runSplit() -> [MLXArray] {
+                    let st = plan.update([ssmC, rows[1], rows[2]])
+                    let nm = plan.normalize([st[0], z, nw, eps])
+                    return [nm[0], st[1], nm[1]]
+                }
+                let fusedArgs = [ssmC, rows[1], rows[2], z, nw, eps]
+                let reference = runSplit(), got = fused(fusedArgs)
+                try error.check()
+                guard reference.count == 3, got.count == 3,
+                      try Qwen4ExpWideWindows.bitEqual(reference, got)
+                else { return nil }
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "gdn fused rec+norm rows=\(w) compact=\(cFlag)", outputs: 12,
+                    timeGraphConstruction: false, trials: 22, cutoff: 0.985
+                ) { alt, _ in
+                    if alt {
+                        return fused(fusedArgs) + fused(fusedArgs) + fused(fusedArgs) + fused(fusedArgs)
+                    }
+                    return runSplit() + runSplit() + runSplit() + runSplit()
+                }
+                try error.check()
+                return wins ? fused : nil
+            }
+            if let won {
+                lock.withLock {
+                    if var cur = launches[w] { cur.fused = won; launches[w] = cur }
+                }
+            }
+        } catch {
+            Qwen4ExpWideWindows.report("gdn fused rec+norm rows=\(w)", "kept split")
+        }
+    }
+
+    private static func launch(_ w: Int) -> SplitPlan {
         lock.withLock {
             if let c = launches[w] { return c }
             let t: [(String, any KernelTemplateArg)] = [("T", DType.bfloat16), ("S", w)]
-            let c = (
-                Produce(run: producer.prepare(
+            let c = SplitPlan(
+                produce: Produce(run: producer.prepare(
                     template: t, grid: (32, 65, w), threadGroup: (32, 1, 1),
                     outputShapes: [[1, w, 3, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
                     outputDTypes: [.bfloat16, .bfloat16, .float32]), width: 0),
-                recurrence.prepare(
-                    template: t, grid: (32, 32, 32), threadGroup: (32, 2, 1),
+                update: recurrence.prepare(
+                    template: t + [("COMPACT", 0)], grid: (32, 32, 32), threadGroup: (32, 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]], outputDTypes: [.bfloat16, .float32]),
-                norm.prepare(
+                normalize: norm.prepare(
                     template: t, grid: (32, 32, w), threadGroup: (32, 16, 1),
                     outputShapes: [[1, w, 32, 128], [w * 512]], outputDTypes: [.bfloat16, .float32])
             )
@@ -527,12 +621,18 @@ enum Qwen4ExpGDNWideSplit {
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
         convState: MLXArray, ssm: MLXArray, qScale: MLXArray
     ) -> (step: Qwen4ExpGDNDeferred.Step, normedSums: MLXArray) {
-        let (p, r, n) = launch(qkv.dim(1))
-        let rows = p([qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])])
-        let state = r([ssm, rows[1], rows[2]])
-        let out = n([state[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
-        let history = p.finalOnly
+        let plan = launch(qkv.dim(1))
+        let rows = plan.produce([qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])])
+        let history = plan.produce.finalOnly
             ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: qkv) : nil
+        let eps = ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)
+        if let fused = plan.fused {
+            let out = fused([contiguous(ssm), rows[1], rows[2], z, gdn.norm.weight, eps])
+            return (.init(normed: out[0], storedConv: rows[0], stateFinal: out[1], tape: rows[1],
+                          tapeGB: rows[2], replayConv: history), out[2])
+        }
+        let state = plan.update([ssm, rows[1], rows[2]])
+        let out = plan.normalize([state[0], z, gdn.norm.weight, eps])
         return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
                       tapeGB: rows[2], replayConv: history), out[1])
     }
@@ -676,8 +776,12 @@ enum Qwen4ExpGDNWideSplit {
               x[i] = yv;
             }
           }
-          if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
-          else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
+          if constexpr (COMPACT != 0) {
+            *(device V*)(tape + (s * 64 + stream) * D + 4 * lane) = x;
+          } else {
+            if (which == 2) *(device V*)(tape + ((s * 3 + 2) * HV + (stream - 2 * HK)) * D + 4 * lane) = x;
+            else { const uint h = (stream % HK) * 2; device T* o = tape + ((s * 3 + which) * HV + h) * D + 4 * lane; *(device V*)o = x; *(device V*)(o + D) = x; }
+          }
           rows[0] = rows[1]; rows[1] = rows[2]; rows[2] = rows[3];
         }
         """
@@ -692,11 +796,14 @@ enum Qwen4ExpGDNWideSplit {
         float4 state[4];
         _Pragma("clang loop unroll(full)")
         for (int r = 0; r < 4; ++r) state[r] = *(const device float4*)(sp + r * D + 4 * lane);
-        const device T* tp = tape + hv * D + 4 * lane;
-        const device T* vp = tape + (2 * HV + hv) * D + row;
+        constexpr uint KH = COMPACT ? 16u : 32u;
+        constexpr uint TSTRIDE = COMPACT ? (64u * D) : (3u * HV * D);
+        const uint hk = COMPACT ? (hv >> 1u) : hv;
+        const device T* tp = tape + hk * D + 4 * lane;
+        const device T* vp = tape + (2u * KH + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + lane;
-        float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + HV * D)), nq = float4(*(const device V*)tp);
+        float2 ngb = *gp; float4 nk = float4(*(const device V*)(tp + KH * D)), nq = float4(*(const device V*)tp);
         #if QWEN4_QUAD_DELTA
         T nv = vp[lane & 3u];
         #else
@@ -715,10 +822,10 @@ enum Qwen4ExpGDNWideSplit {
           // Re-reading the last valid row leaves no next value to consume.
           if (S >= 64 || s + 1 < S) {
             const uint n = min(uint(s + 1), uint(S - 1));
-            tp = tape + hv * D + 4 * lane + n * 3u * HV * D;
-            vp = tape + (2 * HV + hv) * D + row + n * 3u * HV * D;
+            tp = tape + hk * D + 4 * lane + n * TSTRIDE;
+            vp = tape + (2u * KH + hv) * D + row + n * TSTRIDE;
             gp = (const device float2*)tape_gb + hv + n * HV;
-            ngb = *gp; nk = float4(*(const device V*)(tp + HV * D));
+            ngb = *gp; nk = float4(*(const device V*)(tp + KH * D));
             nq = float4(*(const device V*)tp);
         #if QWEN4_QUAD_DELTA
             nv = vp[lane & 3u];
@@ -797,8 +904,11 @@ enum Qwen4ExpGDNWideSplit {
         float4 state[R * H];
         _Pragma("clang loop unroll(full)")
         for (int r = 0; r < R * H; ++r) state[r] = *(const device float4*)(sp + physical(uint(r)) * D + 4 * (cl * H + r % H));
-        const device T* tp = tape + hv * D + 4 * H * cl;
-        const device T* vp = tape + (2 * HV + hv) * D + row;
+        constexpr uint KH = COMPACT ? 16u : 32u;
+        constexpr uint TSTRIDE = COMPACT ? (64u * D) : (3u * HV * D);
+        const uint hk = COMPACT ? (hv >> 1u) : hv;
+        const device T* tp = tape + hk * D + 4 * H * cl;
+        const device T* vp = tape + (2u * KH + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
         device T* yp = y + hv * D + row + loc;
         #if defined(QWEN4_PAIR_PREFETCH)
@@ -809,14 +919,14 @@ enum Qwen4ExpGDNWideSplit {
         _Pragma("clang loop unroll(full)")
         for(int i=0; i<L; ++i){
             betas[i]=gp[i*HV];
-            keys[i]=*(const device uint4*)(tp + (3u*i+1u)*HV*D);
-            queries[i]=*(const device uint4*)(tp + 3u*i*HV*D);
-            inputs[i]=vp[i*3u*HV*D+loc];
+            keys[i]=*(const device uint4*)(tp + uint(i)*TSTRIDE + KH*D);
+            queries[i]=*(const device uint4*)(tp + uint(i)*TSTRIDE);
+            inputs[i]=vp[uint(i)*TSTRIDE+loc];
         }
         #else
         float2 ngb = *gp;
         uint4 rk, rq;
-        rk = *(const device uint4*)(tp + HV * D); rq = *(const device uint4*)tp;
+        rk = *(const device uint4*)(tp + KH * D); rq = *(const device uint4*)tp;
         T nv = vp[loc];
         #endif
         auto reduce = [&](thread float* v) {
@@ -848,11 +958,11 @@ enum Qwen4ExpGDNWideSplit {
         #if !defined(QWEN4_PAIR_PREFETCH)
           if (S >= 24 || s + 1 < S) {
             const uint n = min(uint(s + 1), uint(S - 1));
-            tp = tape + hv * D + 4 * H * cl + n * 3u * HV * D;
-            vp = tape + (2 * HV + hv)*D + row + n * 3u * HV * D;
+            tp = tape + hk * D + 4 * H * cl + n * TSTRIDE;
+            vp = tape + (2u * KH + hv)*D + row + n * TSTRIDE;
             gp = (const device float2*)tape_gb + hv + n * HV;
             ngb = *gp;
-            rk = *(const device uint4*)(tp + HV * D); rq = *(const device uint4*)tp;
+            rk = *(const device uint4*)(tp + KH * D); rq = *(const device uint4*)tp;
             nv = vp[loc];
           }
         #endif
@@ -903,9 +1013,9 @@ enum Qwen4ExpGDNWideSplit {
           }
           const uint n=min(uint(s+L),uint(S-1));
           betas[L-1]=gp[n*HV];
-          keys[L-1]=*(const device uint4*)(tp+(3u*n+1u)*HV*D);
-          queries[L-1]=*(const device uint4*)(tp+3u*n*HV*D);
-          inputs[L-1]=vp[3u*n*HV*D+loc];
+          keys[L-1]=*(const device uint4*)(tp+n*TSTRIDE+KH*D);
+          queries[L-1]=*(const device uint4*)(tp+n*TSTRIDE);
+          inputs[L-1]=vp[n*TSTRIDE+loc];
         #endif
           const float mine = reduce(out);
         #if defined(QWEN4_PAIR_STORE)
@@ -922,6 +1032,100 @@ enum Qwen4ExpGDNWideSplit {
         device float* so = state_final + (hv * D + row) * D;
         _Pragma("clang loop unroll(full)")
         for (int r = 0; r < R * H; ++r) *(device float4*)(so + physical(uint(r)) * D + 4 * (cl * H + r % H)) = state[r];
+        """
+    private static let fusedRecNormSource = """
+        constexpr int HV = 32, D = 128, BATCH = 16;
+        constexpr uint KH = COMPACT ? 16u : 32u;
+        constexpr uint TSTRIDE = COMPACT ? (64u * D) : (3u * HV * D);
+        using V = metal::vec<T, 4>;
+        threadgroup T tg_y[BATCH][D];
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint hv = threadgroup_position_in_grid.z;
+        const uint hk = COMPACT ? (hv >> 1u) : hv;
+        const uint row0 = sg * 8u;
+        const device float* sp = state_in + (hv * D + row0) * D + 4 * lane;
+        float4 st[8];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 8; ++r) st[r] = *(const device float4*)(sp + r * D);
+        for (int base_s = 0; base_s < S; base_s += BATCH) {
+          const int end_s = min(base_s + BATCH, S);
+          const int count_s = end_s - base_s;
+          for (int s = base_s; s < end_s; ++s) {
+            const uint su = uint(s);
+            const float2 gb_ = ((const device float2*)tape_gb)[su * HV + hv];
+            const float g_v = gb_.x, beta_v = gb_.y;
+            const device T* tp = tape + su * TSTRIDE + hk * D + 4 * lane;
+            const device T* vp = tape + su * TSTRIDE + (2u * KH + hv) * D + row0;
+            const float4 k_vec = float4(*(const device V*)(tp + KH * D));
+            const float4 q_vec = float4(*(const device V*)tp);
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 2; ++b) {
+              float kv_mem[4], out[4];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+                const int idx = b * 4 + r;
+                st[idx] *= g_v;
+                const float s0 = fma(st[idx][0], k_vec[0], 0.0f);
+                const float c1 = st[idx][1] * k_vec[1];
+                const float s1 = s0 + c1;
+                const float e1 = (s1 - s0) - c1;
+                const float c2 = st[idx][2] * k_vec[2] - e1;
+                const float s2 = s1 + c2;
+                const float e2 = (s2 - s1) - c2;
+                kv_mem[r] = s2 + (st[idx][3] * k_vec[3] - e2);
+              }
+              const float reduced = qwen4_lane_sum<4>(kv_mem, lane);
+              const float own = (static_cast<float>(vp[b * 4 + (lane & 3u)]) - reduced) * beta_v;
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                const int idx = b * 4 + r;
+                st[idx] += k_vec * quad_broadcast(own, ushort(r));
+                float o_ = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) o_ += st[idx][i] * q_vec[i];
+                out[r] = o_;
+              }
+              const float mine = qwen4_lane_sum<4>(out, lane);
+              if (lane < 4u) tg_y[s - base_s][row0 + b * 4 + lane] = static_cast<T>(mine);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (int(sg) < count_s) {
+            const uint norm_s = uint(base_s) + sg;
+            const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2] + 4 * lane * zg_strides[3], zg_strides[3]);
+            const V w_pre = qwen4_gdn_read4(nw + 4 * lane * nw_strides[0], nw_strides[0]);
+            float gate[4];
+            for (int i = 0; i < 4; ++i) gate[i] = Qwen4StepSigmoid()(static_cast<float>(z[i]));
+            const V vals = *(const threadgroup V*)(&tg_y[sg][4 * lane]);
+            float thread_x[4];
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) { thread_x[i] = vals[i]; acc += thread_x[i] * thread_x[i]; }
+            acc = simd_sum(acc);
+            const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+            V result;
+            for (int i = 0; i < 4; ++i) {
+              const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+              result[i] = static_cast<T>(gate[i] * static_cast<float>(normed));
+            }
+            *(device V*)(y + (norm_s * HV + hv) * D + 4 * lane) = result;
+            float s0 = 0.0f;
+            for (int i = 0; i < 4; ++i) s0 += static_cast<float>(result[i]);
+            const uint2 bits = as_type<uint2>(result);
+            const uint2 other = simd_shuffle_down(bits, 1);
+            if ((lane & 1u) == 0u) {
+              const float4 values = float4(as_type<V>(other));
+              s0 = (((s0 + values.x) + values.y) + values.z) + values.w;
+              y_sums[(norm_s * HV + hv) * (D / 8) + (lane >> 1u)] = s0;
+            }
+          }
+          if (end_s < S) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device float* so = state_final + (hv * D + row0) * D + 4 * lane;
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 8; ++r) *(device float4*)(so + r * D) = st[r];
         """
     private static let normSource = """
         using V = metal::vec<T, 4>;
