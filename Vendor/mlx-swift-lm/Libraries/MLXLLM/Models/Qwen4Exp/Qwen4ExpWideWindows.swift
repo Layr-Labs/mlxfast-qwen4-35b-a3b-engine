@@ -125,7 +125,8 @@ extension Qwen4ExpGDNDeferred {
 
     static func wideStep(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray, checking: Bool = false, split: Bool? = nil
+        convState: MLXArray, ssm: MLXArray, checking: Bool = false, split: Bool? = nil,
+        apart: (qk: MLXArray, v: MLXArray)? = nil
     ) -> (step: Step, normedSums: MLXArray)? {
         let rows = qkv.ndim == 3 ? qkv.dim(1) : 0, hk = gdn.numKHeads, hv = gdn.numVHeads
         let ch = gdn.convDim, rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
@@ -140,7 +141,7 @@ extension Qwen4ExpGDNDeferred {
                     valueHeads: hv, wide: true)
             else { return nil }
             return Qwen4ExpGDNWideSplit.step(
-                gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm, qScale: qS)
+                gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm, qScale: qS, apart: apart)
         }
         // Wider windows: the 32-row step chained over 32-row slices (each slice
         // starts from the previous slice's final conv and recurrent state). The
@@ -284,6 +285,27 @@ extension Qwen4ExpGDNDeferred {
     }
 }
 
+extension Qwen35GatedDeltaNet {
+    /// `projectInputs` of a wide window from three products (`Qwen4ExpAccelQ8.Plan.apart`), or nil. The wide step reads q, k and
+    /// v from `channels`. `whole.qkv` joins them for whatever wants one array; nothing computes it while nobody reads it.
+    func projectInputsApart(_ inputs: MLXArray, checking: Bool = false) -> (
+        whole: (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray), channels: (qk: MLXArray, v: MLXArray)
+    )? {
+        guard qkNormalization == .qwen4L2, keyDim == 2048, valueDim == 4096, numVHeads == 32, headVDim == 128,
+            inputs.ndim == 3, Qwen4ExpAccelQ8.partWidths.contains(inputs.dim(1)),
+            prepareFusedInputProjection(), let fused = Qwen4ExpGDNWideSplit.fusedInput(self),
+            let parts = Qwen4ExpWideWindow.inputParts(fused, inputs, checking: checking), parts.count == 3
+        else { return nil }
+        let qk = parts[0][0..., 0..., 0 ..< 4096], v = parts[1]
+        return (
+            (
+                concatenated([qk, v], axis: 2), parts[2].reshaped(1, inputs.dim(1), numVHeads, headVDim),
+                parts[0][0..., 0..., 4096 ..< 4128], parts[0][0..., 0..., 4128 ..< 4160]
+            ), (qk, v)
+        )
+    }
+}
+
 /// PR #650 (@spariev): wide step in 3 launches, tape prefetched a step ahead; per width only if
 /// bit-exact and raced faster. Kill: `DARKBLOOM_QWEN4_GDN_WIDE_SPLIT=0`.
 enum Qwen4ExpGDNWideSplit {
@@ -296,6 +318,66 @@ enum Qwen4ExpGDNWideSplit {
             rows = r
             if r.isEmpty { launches.removeAll() }
         }
+    }
+
+    /// The fused input projection of every layer, read once at load: the layer keeps it private. The layer is held too, so that
+    /// its identity stays its own. It stands as long as nothing replaces the weights after load; nothing here does.
+    nonisolated(unsafe) private static var fusedInputs = [ObjectIdentifier: (layer: Qwen35GatedDeltaNet, linear: Linear)]()
+    static func fusedInput(_ gdn: Qwen35GatedDeltaNet) -> Linear? { lock.withLock { fusedInputs[ObjectIdentifier(gdn)]?.linear } }
+
+    /// Load only, after the projections and the steps are chosen. The input projection in its parts and the step that reads them,
+    /// on every layer against the present path: the four slices for each of `Qwen4ExpAccelQ8.probes`, and for two of them all the
+    /// step's results. A width where any bit differs keeps the single product.
+    static func prepareParts(_ layers: [Qwen35GatedDeltaNet]) {
+        Qwen4ExpAccelQ8.serveParts([])
+        lock.withLock { fusedInputs.removeAll() }
+        guard Qwen4ExpAccelQ8.partsEnabled, !layers.isEmpty else { return }
+        for gdn in layers where gdn.prepareFusedInputProjection() {
+            guard let linear = Mirror(reflecting: gdn).children.first(where: { $0.label == "fusedInProj" })?.value as? Linear else { continue }
+            lock.withLock { fusedInputs[ObjectIdentifier(gdn)] = (gdn, linear) }
+        }
+        var passed = Set<Int>()
+        for w in Qwen4ExpAccelQ8.partWidths where covers(w) && Qwen4ExpAccelQ8.plans(w, k: 2048, n: 12_352) {
+            guard lock.withLock({ launches[w]?.0.apart != nil }) else {
+                Qwen4ExpWideWindows.report("gdn input parts \(w)", "off: no tape kernel for two arrays")
+                continue
+            }
+            var note = ""
+            let same = (try? withError { error -> Bool in
+                let xs = Qwen4ExpAccelQ8.probes(w: w, k: 2048)
+                let conv = (MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(0x5752_5100)) * 0.1).asType(.bfloat16)
+                let state = (MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(0x5752_6100)) * 0.05).asType(.float32)
+                try checkedEval(xs + [conv, state])
+                for (i, gdn) in layers.enumerated() {
+                    for (j, x) in xs.enumerated() {
+                        let (one, three) = Qwen4ExpWideWindow.$rows.withValue(w) {
+                            (gdn.projectInputs(x, B: 1, S: w), gdn.projectInputsApart(x, checking: true))
+                        }
+                        guard let three else { note = ", layer \(i): no parts"; return false }
+                        var want = [one.qkv, one.z, one.b, one.a], got = [three.whole.qkv, three.whole.z, three.whole.b, three.whole.a]
+                        if j < 2 {
+                            func step(_ p: Qwen35GatedDeltaNet.PairedProjection, _ apart: (qk: MLXArray, v: MLXArray)?) -> [MLXArray] {
+                                guard let r = Qwen4ExpGDNDeferred.wideStep(
+                                    gdn, qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv, ssm: state, checking: true, split: true, apart: apart)
+                                else { return [] }
+                                // Every kept prefix of the convolution rows on the first layer, four on the others.
+                                let kept = i == 0 ? [r.step.convStack] : [1, 2, 3, w - 1].compactMap { r.step.replayConv?.prefix($0) }
+                                return [r.step.normed, r.step.storedConv, r.step.stateFinal, r.step.tape, r.step.tapeGB, r.normedSums] + kept
+                            }
+                            let a = step(one, nil), b = step(three.whole, three.channels)
+                            guard a.count >= 6, a.count == b.count else { note = ", layer \(i): no step"; return false }
+                            want += a; got += b
+                        }
+                        try error.check()
+                        guard try Qwen4ExpWideWindows.bitEqual(want, got) else { note = ", layer \(i) input \(j) differs"; return false }
+                    }
+                }
+                return true
+            }) ?? false
+            if same { passed.insert(w) }
+            Qwen4ExpWideWindows.report("gdn input parts \(w)", same ? "bit-exact on \(layers.count) layers, used" : "MISMATCH, off\(note)")
+        }
+        Qwen4ExpAccelQ8.serveParts(passed)
     }
 
     private static let header = Qwen4ExpGDNPackedWindow.header
@@ -311,6 +393,11 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["qkv", "ga", "gb", "st", "cw", "alog", "dtb", "qs"],
         outputNames: ["conv_stack", "tape", "tape_gb"], source: rollingSource, header: header,
         ensureRowContiguous: false)
+    private static let rollingApart = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_rolling_rows_apart",
+        inputNames: ["qkv", "ga", "gb", "st", "cw", "alog", "dtb", "qs", "vv"],
+        outputNames: ["conv_stack", "tape", "tape_gb"], source: rollingSource,
+        header: header + "\n#define QWEN4_GDN_APART 1\n", ensureRowContiguous: false)
     private static let quadDelta = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_QUAD_DELTA")
     private static let recurrence = MLXFast.metalKernel(
         name: quadDelta ? "qwen4_gdn_wide_split_quad_delta" : "qwen4_gdn_wide_split_state",
@@ -352,9 +439,11 @@ enum Qwen4ExpGDNWideSplit {
         let run: Launch
         let width: Int
         var finalOnly: Bool = false
+        /// `run` with q and k in the first input and v in one more, the last.
+        var apart: Launch? = nil
 
-        func callAsFunction(_ inputs: [MLXArray]) -> [MLXArray] {
-            let output = run(inputs)
+        func callAsFunction(_ inputs: [MLXArray], v: MLXArray? = nil) -> [MLXArray] {
+            let output: [MLXArray] = if let v, let apart { apart(inputs + [v]) } else { run(inputs) }
             guard !finalOnly, width > 0, output.count == 3 else { return output }
             // Consecutive convolution states share two of their three taps.
             // The last window ends at (width + 2) * 8192, exactly the allocation.
@@ -376,7 +465,7 @@ enum Qwen4ExpGDNWideSplit {
                 let reference = original(inputs)
                 guard reference.count == 3 else { return original }
                 try checkedEval(reference)
-                var best = original
+                var best = original, bestChunk = 0
                 let tryFinal = w >= 24 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_CONV_REPLAY")
                 for choice in tryFinal ? [4, 8, 0] : [4, 8] {
                     let finalOnly = choice == 0
@@ -400,7 +489,20 @@ enum Qwen4ExpGDNWideSplit {
                         timeGraphConstruction: true, trials: 16, cutoff: 0.975
                     ) { alt, _ in (alt ? candidate : prior)(inputs) }
                     try error.check()
-                    if win { best = candidate }
+                    if win { (best, bestChunk) = (candidate, chunk) }
+                }
+                if bestChunk > 0, Qwen4ExpAccelQ8.partsEnabled, Qwen4ExpAccelQ8.partWidths.contains(w) {
+                    var trial = best
+                    trial.apart = rollingApart.prepare(
+                        template: [("T", DType.bfloat16), ("S", w), ("CHUNK", bestChunk),
+                            ("FINAL_ONLY", best.finalOnly ? 1 : 0)],
+                        grid: (32, 65, w / bestChunk), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, best.finalOnly ? 3 : w + 2, 8192], [1, w, 3, 32, 128], [1, w, 32, 2]],
+                        outputDTypes: [.bfloat16, .bfloat16, .float32])
+                    let want = best(inputs)
+                    let got = trial([inputs[0][0..., 0..., 0 ..< 4096]] + inputs[1...], v: contiguous(inputs[0][0..., 0..., 4096...]))
+                    try error.check()
+                    if try Qwen4ExpWideWindows.bitEqual(want, got) { best = trial }
                 }
                 return best
             }
@@ -525,14 +627,15 @@ enum Qwen4ExpGDNWideSplit {
     /// The caller has checked shapes and dtypes (`wideStep`).
     static func step(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray, qScale: MLXArray
+        convState: MLXArray, ssm: MLXArray, qScale: MLXArray, apart: (qk: MLXArray, v: MLXArray)? = nil
     ) -> (step: Qwen4ExpGDNDeferred.Step, normedSums: MLXArray) {
         let (p, r, n) = launch(qkv.dim(1))
-        let rows = p([qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])])
+        let two = p.apart == nil ? nil : apart
+        let rows = p([two?.qk ?? qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])], v: two?.v)
         let state = r([ssm, rows[1], rows[2]])
         let out = n([state[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
         let history = p.finalOnly
-            ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: qkv) : nil
+            ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil
         return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],
                       tapeGB: rows[2], replayConv: history), out[1])
     }
@@ -624,6 +727,14 @@ enum Qwen4ExpGDNWideSplit {
         }
         const uint which = stream < HK ? 0 : (stream < 2 * HK ? 1 : 2);
         const uint channel = stream * D + 4 * lane;
+        #if defined(QWEN4_GDN_APART)
+        // q and k in one array, v in another.
+        const device T* from_x = which == 2 ? vv - 2 * HK * D * vv_strides[2] : qkv;
+        const int64_t row_x = which == 2 ? vv_strides[1] : qkv_strides[1], gap_x = which == 2 ? vv_strides[2] : qkv_strides[2];
+        #else
+        const device T* from_x = qkv;
+        const int64_t row_x = qkv_strides[1], gap_x = qkv_strides[2];
+        #endif
         V rows[4], weights[4];
         for (int i = 0; i < 4; ++i) {
           weights[i] = qwen4_gdn_read4(cw + (channel + uint(i)) * cw_strides[0], cw_strides[1]);
@@ -632,10 +743,10 @@ enum Qwen4ExpGDNWideSplit {
           const int from = first + j;
           rows[j] = from < 3
             ? qwen4_gdn_read4(st + from * st_strides[1] + channel * st_strides[2], st_strides[2])
-            : qwen4_gdn_read4(qkv + (from - 3) * qkv_strides[1] + channel * qkv_strides[2], qkv_strides[2]);
+            : qwen4_gdn_read4(from_x + (from - 3) * row_x + channel * gap_x, gap_x);
         }
         for (int s = first; s < first + CHUNK; ++s) {
-          rows[3] = qwen4_gdn_read4(qkv + s * qkv_strides[1] + channel * qkv_strides[2], qkv_strides[2]);
+          rows[3] = qwen4_gdn_read4(from_x + s * row_x + channel * gap_x, gap_x);
           if constexpr (FINAL_ONLY != 0) {
             // Prefix replay can read the original projection directly.
             if (s >= S - 3) *(device V*)(conv_stack + (s - (S - 3)) * C + channel) = rows[3];

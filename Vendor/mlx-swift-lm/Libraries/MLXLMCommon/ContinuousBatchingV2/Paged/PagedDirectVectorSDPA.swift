@@ -1686,7 +1686,14 @@ enum PagedDirectVectorSDPA {
             float nm = max(max_score[qi], sc[qi]);
             // The maximum has weight exp(0) = 1. Only scale the smaller term.
             const bool higher = sc[qi] > max_score[qi];
+        #ifdef CBV2_QK_FRAGMENTS
+            // For finite scores the smaller minus the larger is the
+            // negative magnitude of their difference. This lets exp
+            // start independently of the update of the running maximum.
+            const float delta = -metal::abs(max_score[qi] - sc[qi]);
+        #else
             const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+        #endif
             const float f = metal::fast::exp(delta);
             max_score[qi] = nm;
             if (higher) {

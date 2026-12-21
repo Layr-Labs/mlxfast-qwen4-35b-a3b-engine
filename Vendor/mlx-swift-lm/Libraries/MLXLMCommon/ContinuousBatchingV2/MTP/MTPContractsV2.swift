@@ -1246,6 +1246,8 @@ extension CBv2MTPSpeculativeVerifyPrefix {
     package var carriesPairLead: Bool { false }
     package var awaitsLateLayers: Bool { false }
     package var wideRows: Int { 0 }
+    package var aheadRoots: [MLXArray] { [] }
+    package var stageRoots: [[MLXArray]] { [] }
     package var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? {
         get { nil }
         set {}
@@ -1267,6 +1269,10 @@ package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
     /// The width of a wide copied window this prefix belongs to (0: a narrow
     /// one). A wide round adopts only a prefix of its own width.
     var wideRows: Int { get }
+    /// The lead behind the opening of a copy: what may start before the opening's result is known, and what of its layers but the
+    /// last the host starts first, one layer at a time.
+    var aheadRoots: [MLXArray] { get }
+    var stageRoots: [[MLXArray]] { get }
     /// On a paired window: the pair lead that follows it. Handed on only when
     /// this window is adopted, so it is dropped together with it.
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
@@ -1462,6 +1468,9 @@ package enum CBv2MTPCopyPrefixScope {
 
     /// Set while such a short prefix is built.
     @TaskLocal package static var fillLayers: Int?
+
+    /// Set while the lead of the 104 rows behind a copy's opening is built.
+    @TaskLocal package static var opensWide = false
 
     /// Lives only during one synchronous graph build. Publish the detached
     /// prefix to the engine only once the graph has been submitted successfully.

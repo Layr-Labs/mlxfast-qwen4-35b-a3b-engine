@@ -38,6 +38,18 @@ enum Qwen4ExpWideGroupFront {
     static let sharedLate =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_LATE"] == "1"
 
+    /// Where the shared expert's two launches go in a front with tiles. MLX sets its barriers from the order of the launches, and the
+    /// graph alone puts the product beside the tail's short first launch, where it runs nearly by itself.
+    /// router: packed beside the router's product, multiplied beside the router; tiles: packed beside the route, multiplied as the
+    /// last of the tiles and the packets; graph, the default: no order given. The other two are experiments: `router` makes the whole
+    /// decode 15 ms slower (128 rows), and we do not know why yet.
+    enum SharedPlace: String { case router, tiles, graph }
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE=router|tiles|graph`
+    static let sharedPlace = SharedPlace(
+        rawValue: (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE"] ?? "").lowercased()) ?? .graph
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL=1`: the same in the fronts without tiles.
+    static let sharedPlaceAll = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_PLACE_ALL"] == "1"
+
     /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
     static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
 
@@ -55,11 +67,14 @@ enum Qwen4ExpWideGroupFront {
             return gate + up
         }
 
-        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
+        func apply(_ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? { apply(prep([x]), x, a) }
+
+        /// `packed`: what `prep` made of `x`.
+        func apply(_ packed: [MLXArray], _ x: MLXArray, _ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, x.dtype == .bfloat16,
                 let weights = bound ?? lookup(Array(a[1 ... 6])), weights.count == 4
             else { return nil }
-            var args = prep([x])
+            var args = packed
             guard args.count == 2 else { return nil }
             args.append(contentsOf: weights)
             args.append(x)
@@ -530,13 +545,21 @@ enum Qwen4ExpWideGroupFront {
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
             logits.size == l.rows * 256, logits.dtype == .bfloat16
         else { return nil }
-        let rs = l.router([logits])
-        guard rs.count == 2 else { return nil }
-        let ids = rs[0], scores = rs[1]
         // With the matrix units the slots are cut twice: all into packets for the tail, and here those without a tile.
         let table = l.accel?.table(w_r, s_r, b_r)
+        let place = l.matrix != nil && !sharedLate && (table != nil || sharedPlaceAll) ? sharedPlace : .graph
+        // The shared expert's activations, ready for its product.
+        var ready = [MLXArray](), scoresInput = logits
+        if place == .router, let matrix = l.matrix {
+            ready = matrix.prep([depends(input: x, dependencies: [logits])])
+            guard ready.count == 2 else { return nil }
+            scoresInput = depends(input: logits, dependencies: [ready[0]])
+        }
+        let rs = l.router([scoresInput])
+        guard rs.count == 2 else { return nil }
+        let ids = rs[0], scores = rs[1]
         var routed: Qwen4ExpAccelFront.Routed?
-        func cut() -> [MLXArray] {
+        func cut(_ ids: MLXArray) -> [MLXArray] {
             guard let accel = l.accel, table != nil else { return l.route([ids]) }
             routed = accel.routed(ids)
             return routed?.all ?? []
@@ -547,15 +570,30 @@ enum Qwen4ExpWideGroupFront {
         let scaled: [MLXArray]
         let packets: [MLXArray]
         if let matrix = l.matrix {
-            if !sharedLate {
-                guard let output = matrix.apply(x, a) else { return nil }
+            if place == .router {
+                // router, prep, the product; then the route.
+                scaled = l.prep([depends(input: x, dependencies: [ids])])
+                guard scaled.count == 2,
+                    let output = matrix.apply(depends(inputs: ready, dependencies: [scaled[0]]), x, a)
+                else { return nil }
                 shared = output
+                packets = cut(depends(input: ids, dependencies: [output[0]]))
+                guard packets.count == 3 else { return nil }
+            } else {
+                if place == .graph, !sharedLate {
+                    guard let output = matrix.apply(x, a) else { return nil }
+                    shared = output
+                }
+                packets = cut(ids)
+                guard packets.count == 3 else { return nil }
+                scaled = l.prep([x])
+                guard scaled.count == 2 else { return nil }
+                if place == .tiles {
+                    ready = matrix.prep([depends(input: x, dependencies: [packets[0]])])
+                    guard ready.count == 2 else { return nil }
+                }
             }
-            packets = cut()
-            guard packets.count == 3 else { return nil }
-            scaled = l.prep([x])
-            guard scaled.count == 2 else { return nil }
-            if shared.isEmpty, routed == nil {
+            if shared.isEmpty, place == .graph, routed == nil {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
                 guard let output = matrix.apply(late, a) else { return nil }
                 shared = output
@@ -567,7 +605,7 @@ enum Qwen4ExpWideGroupFront {
                 shared = fourSum8([x, scaled[2]] + a[1 ..< 10])
                 guard shared.count == 2 else { return nil }
             }
-            packets = cut()
+            packets = cut(ids)
             guard packets.count == 3 else { return nil }
             if shared.isEmpty, routed == nil {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
@@ -579,7 +617,7 @@ enum Qwen4ExpWideGroupFront {
                 shared = four.map { $0(Array(a[0 ..< 10])) } ?? l.shared(a)
                 guard shared.count == (four == nil ? 5 : 2) else { return nil }
             }
-            packets = cut()
+            packets = cut(ids)
             guard packets.count == 3 else { return nil }
             scaled = l.prep([x])
             guard scaled.count == 2 else { return nil }
@@ -593,8 +631,11 @@ enum Qwen4ExpWideGroupFront {
         var own = packets
         var tiles = [MLXArray]()
         if let accel = l.accel, let table, let routed {
-            guard let t = accel.tiles(x, scaled: scaled[0], w: w_r, routed, table) else { return nil }
+            guard let t = accel.tiles(x, after: [scaled[0]] + (place == .tiles ? [ready[0]] : []), w: w_r, routed, table)
+            else { return nil }
             (tiles, own) = (t.done, t.left)
+        } else if place == .tiles {
+            own[0] = depends(input: own[0], dependencies: [ready[0]])
         }
         if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
             if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
@@ -616,7 +657,9 @@ enum Qwen4ExpWideGroupFront {
         if shared.isEmpty {
             // Beside the tiles and the packets, as the last of them: `yr` lets `finish` start only after it.
             let late = depends(input: x, dependencies: [yr])
-            if let matrix = l.matrix {
+            if let matrix = l.matrix, place == .tiles {
+                shared = matrix.apply(depends(inputs: ready, dependencies: [yr]), x, a) ?? []
+            } else if let matrix = l.matrix {
                 shared = matrix.apply(late, a) ?? []
             } else if let fourSum8 {
                 shared = fourSum8([late, scaled[2]] + a[1 ..< 10])

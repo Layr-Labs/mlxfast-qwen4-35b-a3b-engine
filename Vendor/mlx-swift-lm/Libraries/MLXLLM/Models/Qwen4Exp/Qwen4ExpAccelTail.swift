@@ -140,7 +140,7 @@ enum Qwen4ExpAccelTail {
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / 4; ++c) {
               const uint r = (row0 + ni[c]) * 8u + uint(g);
-              const uint4 pr(sb_r[r], sb_r[r + 8u], sb_r[r + 16u], sb_r[r + 24u]), info(code[r], code[r + 8u], code[r + 16u], code[r + 24u]);
+              const uint4 pr(sb_r[r], sb_r[r + 8u], sb_r[r + 16u], sb_r[r + 24u]), info = *(const device uint4*)(code + (((row0 + ni[c]) >> 2u) * 8u + uint(g)) * 4u);
               const float4 sv = as_type<float4>(pr << 16u), bv = as_type<float4>(pr & 0xffff0000u);
               const uint4 gx = ((const device uint4*)grp)[(p0 + mi[c]) * 8u + uint(g)];
               const int4 whole = int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3]) - int4((info & 1023u) << 7u);
@@ -161,14 +161,22 @@ enum Qwen4ExpAccelTail {
             const float4 d = ((1.0f + 0x1p-6f) * 0x1p-25f) * run[c];       // the norms in the table are in halves
             const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d);
             const bool4 same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-            *(device bfloat4*)(yp + uint(slot[r]) * 2048u + n0 + n) = bfloat4(float4(a) * float(scores[slot[r]]));
-            _Pragma("clang loop unroll(full)")
-            for (uint i = 0; i < 4u; ++i)
-              if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+            const uint base = uint(slot[r]) * 2048u + n0 + n;
+            const bfloat4 out4 = bfloat4(float4(a) * float(scores[slot[r]]));
+            if (all(same)) {
+              *(device bfloat4*)(yp + base) = out4;
+            } else {
+              _Pragma("clang loop unroll(full)")
+              for (uint i = 0; i < 4u; ++i) {
+                if (same[i]) yp[base + i] = out4[i];
+                else open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+              }
+            }
           }
-          threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
-          // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
+          // Single-writer per yp address: settled outputs were written above, open outputs are written only below -> no mem_device fence needed!
+          threadgroup_barrier(mem_flags::mem_threadgroup);
           const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
+          if (seen == 0u) return;
           const bool every = (seen >> 31) != 0u;
           const uint total = every ? own * uint(NT) : seen;
           _Pragma("clang loop unroll(disable)")
@@ -219,7 +227,7 @@ enum Qwen4ExpAccelTail {
         const float z = s == 0.0f ? 0.0f : b / s, own = float(s2), cross = 2.0f * z * float(s1), flat = 64.0f * z * z;
         const float both = max(own + cross + flat, 0.0f) + 0x1p-18f * (own + abs(cross) + flat);
         const float n1 = ceil(sqrt(own) * (2.0f + 0x1p-10f)), n2 = ceil(sqrt(both) * (2.0f + 0x1p-10f));
-        code[row * 8u + g] = inside && n1 < 256.0f && n2 < 256.0f ? (s1 | (uint(n1) << 10u) | (uint(n2) << 18u)) : 0xffffffffu;
+        code[((row >> 2u) * 8u + g) * 4u + (row & 3u)] = inside && n1 < 256.0f && n2 < 256.0f ? (s1 | (uint(n1) << 10u) | (uint(n2) << 18u)) : 0xffffffffu;
         """
     private static func table(_ bank: [MLXArray]) -> [MLXArray] {
         MLXFast.metalKernel(

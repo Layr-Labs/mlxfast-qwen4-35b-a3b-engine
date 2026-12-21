@@ -344,6 +344,7 @@ extension EngineLoopV2 {
                 }
                 do {
                     try withError { fault in
+                        for roots in lead.stageRoots { asyncEval(roots) }
                         asyncEval(lead.evaluationRoots)
                         try fault.check()
                     }

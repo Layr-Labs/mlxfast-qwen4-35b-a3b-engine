@@ -109,13 +109,21 @@ enum Qwen4ExpGDNDeferred {
     struct ConvReplay {
         let previous: MLXArray
         let projected: MLXArray
+        /// The channels behind `projected`'s where they have an array of their own (v; `Qwen4ExpAccelQ8.Plan.apart`).
+        var rest: MLXArray? = nil
+        var roots: [MLXArray] { [previous, projected] + (rest.map { [$0] } ?? []) }
+
+        private func rows(_ range: Range<Int>) -> MLXArray {
+            guard let rest else { return projected[0..., range] }
+            return concatenated([projected[0..., range], rest[0..., range]], axis: 2)
+        }
 
         func prefix(_ keep: Int) -> MLXArray {
             if keep >= 3 {
-                return contiguous(projected[0..., (keep - 3) ..< keep])
+                return contiguous(rows((keep - 3) ..< keep))
             }
             return concatenated([
-                previous[0..., keep ..< 3], projected[0..., 0 ..< keep],
+                previous[0..., keep ..< 3], rows(0 ..< keep),
             ], axis: 1)
         }
 
@@ -123,7 +131,7 @@ enum Qwen4ExpGDNDeferred {
         func stack(final: MLXArray) -> MLXArray {
             let count = projected.dim(1)
             let strict = (1 ..< count).map { prefix($0) }
-            return concatenated(strict + [final], axis: 0).reshaped(1, count, 3, projected.dim(2))
+            return concatenated(strict + [final], axis: 0).reshaped(1, count, 3, previous.dim(2))
         }
     }
 
@@ -1544,7 +1552,8 @@ extension Qwen35GatedDeltaNet {
         let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
             self.projectInputs($0, B: B, S: S).qkv
         }
-        let (qkv, z, b, a) = projected ?? projectInputs(projectionInput, B: B, S: S)
+        let apart = projected == nil ? projectInputsApart(projectionInput) : nil
+        let (qkv, z, b, a) = projected ?? apart?.whole ?? projectInputs(projectionInput, B: B, S: S)
         let state = recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
         let convState =
             state?.conv
@@ -1580,7 +1589,7 @@ extension Qwen35GatedDeltaNet {
         var wideSums: MLXArray?
         if fused == nil, vec,
             let wide = Qwen4ExpGDNDeferred.wideStep(
-                self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf())
+                self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels)
         {
             fused = wide.step
             wideSums = wide.normedSums
@@ -1611,10 +1620,11 @@ extension Qwen35GatedDeltaNet {
         let pairBase = fused.pairBase
         let deferSSM = fused.deferFinalSSM
         let kept = pairBase.map { [convStack, $0.tape8, $0.tapeGB8] } ?? [convStack, tape, tapeGB]
-        let convRoots = replayConv.map { [$0.previous, $0.projected] } ?? []
+        let convRoots = replayConv?.roots ?? []
         // Charge the projection's entire backing row, including z and both
         // gate scalars per head. The input is normally a slice of this row.
-        let backing = replayConv == nil ? 0 : S * (numVHeads * (headVDim + 2)) * 2
+        // With an array of its own z is not kept.
+        let backing = replayConv == nil ? 0 : S * (numVHeads * ((replayConv?.rest == nil ? headVDim : 0) + 2)) * 2
         let materialized = (deferSSM ? kept : [fused.stateFinal] + kept).reduce(
             convRoots.reduce(backing) { $0 + $1.nbytes }
         ) {
@@ -1709,7 +1719,7 @@ extension Qwen35GatedDeltaNet {
         // `out_proj`'s first weights, read beside the window step.
         let projectionOutInput = Qwen4ExpWeightWarm.before(
             fused.normed.reshaped(B, S, -1), .recurrentOut, weights: [outProj.weight],
-            anchor: qkv)
+            anchor: apart?.channels.qk ?? qkv)
         if qwen4NarrowTile,
             let narrow = Qwen4ExpNarrowProjection.apply(
                 outProj, projectionOutInput, role: .outProjection)
