@@ -445,7 +445,8 @@ enum Qwen4ExpWideGroupTail {
         // wait for routed output. Compare the whole tail on the selected shape.
         let allowFolded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLDED_FINISH")
         for folded in allowFolded ? [false, true] : [false] {
-            if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+            if let incumbent = best, incumbent.sharedProj != nil,
+                (rows == 24 || rows >= 64), rows % 8 == 0,
                 Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
             {
                 let name = folded ? "folded finish" : "shared reduction"
@@ -548,9 +549,11 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if (rows == 24 || rows == 104 || rows == 128),
+            let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
-            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
+            let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4,
+                nr: rows == 24 ? 16 : 32,
                 packetBand: true, rowPairs: true, fraction: true)
         {
             var trial = current
@@ -684,7 +687,12 @@ enum Qwen4ExpWideGroupTail {
         let bank: Bank
         let rows: Int
         let prep: Launch, finish: Launch
+        /// `finish` in two launches: the shared expert's product, which needs none of the routed experts and runs beside theirs, then
+        /// the sum over the slots.
+        let down: Launch, sum: Launch
         var bound: [MLXArray]?
+        /// `DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART=0`: one launch behind the routed experts.
+        static let apart = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_DOWN_APART")
 
         func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
             guard bank.stream == .default, let id = Bank.key(w, s, b) else { return nil }
@@ -699,6 +707,11 @@ enum Qwen4ExpWideGroupTail {
             else { return nil }
             let packed = ready ?? prep([a[0]])
             guard packed.count == 2 else { return nil }
+            if ready != nil, Self.apart {
+                let late = depends(inputs: packed, dependencies: [routed])
+                guard let shared = down([late[0], table[0], table[1], late[1]]).first else { return nil }
+                return sum([routed, gate, shared]).first
+            }
             return finish([packed[0], table[0], table[1], packed[1], routed, gate]).first
         }
     }
@@ -721,7 +734,26 @@ enum Qwen4ExpWideGroupTail {
             template: [("K", 512), ("N", 2048), ("W", rows), ("P", p), ("Q", 2)],
             grid: (32, groups, (rows / (8 * p)) * 128), threadGroup: (32, groups, 1),
             outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
-        return MatrixFinish(bank: bank, rows: rows, prep: prep, finish: finish)
+        let down = (groups == 4 ? MatrixFinish.Bank.fourDot : MatrixFinish.Bank.dot).prepare(
+            template: [("K", 512), ("N", 2048), ("W", rows), ("P", p), ("Q", 2)],
+            grid: (32, groups, (rows / (8 * p)) * 128), threadGroup: (32, groups, 1),
+            outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        // The same sums as in `Q8_ORDERED_MIX`: the slots in top-k order, rounded at every step, then the scaled shared term.
+        let sum = MLXFast.metalKernel(
+            name: "qwen4_ordered_slot_sum", inputNames: ["yp", "gate", "shared"], outputNames: ["y"],
+            source: """
+                const uint row = thread_position_in_grid.y, col = thread_position_in_grid.x * 4u;
+                const bfloat scale = DedupSharedSigmoid()(gate[row]);
+                const bfloat4 weighted = bfloat4(scale) * *(const device bfloat4*)(shared + row * 2048u + col);
+                bfloat4 mixed = bfloat4(bfloat(0.0f));
+                for (uint slot = 0; slot < 8u; ++slot)
+                  mixed = bfloat4(float4(mixed) + float4(*(const device bfloat4*)(yp + (row * 8u + slot) * 2048u + col)));
+                *(device bfloat4*)(y + row * 2048u + col) = mixed + weighted;
+                """,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true
+        ).prepare(
+            template: [], grid: (512, rows, 1), threadGroup: (64, 4, 1), outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+        return MatrixFinish(bank: bank, rows: rows, prep: prep, finish: finish, down: down, sum: sum)
     }
 
     private static func report(_ rows: Int, _ text: String) {

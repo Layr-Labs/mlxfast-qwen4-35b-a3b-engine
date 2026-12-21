@@ -76,6 +76,14 @@ enum Qwen4ExpMTPNextState {
             .reshaped(last.shape)
     }
 
+    /// `combine` at the shapes `estimate` gives it, for `Qwen4ExpFirstUse`: the first round of a
+    /// request that drafts with the head builds its program otherwise.
+    static func firstUse(_ target: MLXArray, mixed: MLXArray) -> [MLXArray] {
+        guard strength != nil else { return [] }
+        let hidden = mixed.dim(-1)
+        return combine([target.reshaped(1, -1, hidden), mixed, mixed + mixed])
+    }
+
     private static let combine: @Sendable ([MLXArray]) -> [MLXArray] = {
         let scale = strength ?? 0
         return compile { args in

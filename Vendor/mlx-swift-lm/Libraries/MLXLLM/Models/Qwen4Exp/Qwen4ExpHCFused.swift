@@ -795,10 +795,11 @@ enum Qwen4ExpHCFused {
         _ plan: PrefillPlan, hyper: MLXArray,
         first: (branch: MLXArray, injection: MLXArray),
         second: (branch: MLXArray, injection: MLXArray),
-        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
+        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil,
+        minimumTokens: Int = 128
     ) -> (MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
-        guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+        guard doubleInjectEnabled, tokens >= minimumTokens, plan.hidden == 2048, plan.hcCount == 4,
             hyper.dtype == .bfloat16,
             first.branch.dtype == .bfloat16, first.injection.dtype == .bfloat16,
             second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16
@@ -4480,7 +4481,7 @@ extension Qwen4ExpHCFused {
     /// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
     /// original fragment candidates are built either way.
     static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
-    static let smallFragmentWidths: Set<Int> = [24, 104, 128]
+    static let smallFragmentWidths: Set<Int> = [24, 32, 64, 96, 104, 128]
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
     private struct WideNormLaunchKey: Hashable {
@@ -4960,7 +4961,7 @@ else {
         let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
-            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+            CBv2CopiedWide.widths.contains(where: { $0 >= 24 && $0 <= 128 && $0 % 8 == 0 })
         {
             expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
                 let bank = try liftBank.expandingBytes()
@@ -5066,7 +5067,7 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
-                    if (w == 104 || w == 128), let expandedLift,
+                    if let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
                         alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
@@ -5156,7 +5157,7 @@ else {
             // The up projection on the matrix units goes on top of the chosen set. No race: it took 12.4, 28.3 and 31.3 us against 14.5, 42.4
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
             if let base = chosen, let upTables, let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables),
-                let plain = cands.first(where: { !$0.set.sums })?.set.up
+                let plain = passed.first(where: { !$0.set.sums })?.set.up
             {
                 var set = base.set
                 set.tiles = tiles

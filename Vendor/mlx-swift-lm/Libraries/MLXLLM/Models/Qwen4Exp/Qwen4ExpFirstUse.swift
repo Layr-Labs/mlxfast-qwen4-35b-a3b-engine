@@ -55,6 +55,10 @@ enum Qwen4ExpFirstUse {
             run("draft projections") { draftProjections() }
             run("block products") { blockProducts() }
             run("draft four-bit rows") { draftFourBitRows() }
+            run("seed readback") { seedReadback() }
+            run("many output rows") { manyOutputRows() }
+            run("query and key norms") { queryKeyNorms(layers) }
+            run("next state") { Qwen4ExpMTPNextState.firstUse(rows(1, 8192, 80), mixed: rows(1, 2048, 81)) }
         }
         Memory.clearCache()
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -346,6 +350,54 @@ enum Qwen4ExpFirstUse {
             out.append(Qwen4ExpAffineQMM.apply(o, rows(1, 4096, 65), tile: tile))
         }
         out.append(fc(rows(1, 2048, 66)))
+        return out
+    }
+
+    /// What the first decode round reads back of the seed row: its non-finite flags
+    /// (`CBv2NonFiniteLogits.flags`: `x - x`, the sum, `isNaN`) and its greedy pick, which the sampler
+    /// asks for in float32. The pick's first pass is one program a type and chunk size: 8192 columns
+    /// a group, 1024 where the row is short (the prefixes of the head that a draft scores).
+    private static func seedReadback() -> [MLXArray] {
+        // 65,536 columns: MLX has another program for the elementwise ops of smaller arrays.
+        let wide = MLXRandom.normal([1, 65_536], key: MLXRandom.key(0x4655_0080)), half = wide.asType(.bfloat16)
+        eval(wide, half)
+        var out = [isNaN(sum(half - half, axes: [1])).asType(.int32)]
+        for row in [wide, half] {
+            for columns in [8192, 32_768] {
+                guard let picked = CBv2ParallelArgMax.pick(contiguous(row[0..., 0 ..< columns])) else { continue }
+                out += [picked.tokens, picked.nonFinite]
+            }
+        }
+        return out
+    }
+
+    /// The 4-bit head on a window's rows: MLX's matrix product in the form it takes for more than
+    /// 8192 outputs (too many tiles to split the inputs), whatever their number.
+    private static func manyOutputRows() -> [MLXArray] {
+        let outputs = 16_448, k = 2048
+        let w = MLXArray.zeros([outputs, k * 4 / 32], dtype: .uint32)
+        let s = MLXArray.zeros([outputs, k / 64], dtype: .bfloat16), b = MLXArray.zeros([outputs, k / 64], dtype: .bfloat16)
+        return [24, 64].map {
+            quantizedMM(rows($0, k, 300 + $0), w, scales: s, biases: b, transpose: true, groupSize: 64, bits: 4)
+        }
+    }
+
+    /// Norm and rotation of a window's queries and keys at each width, and of the keys alone (a copied
+    /// window's cache rows, `Qwen4ExpCopyCache`): the heads a group takes were chosen above by length.
+    private static func queryKeyNorms(_ layers: [Qwen4ExpDecoderLayer]) -> [MLXArray] {
+        guard let a = layers.first(where: { $0.selfAttn != nil })?.selfAttn else { return [] }
+        let offsets = MLXArray([Int32(64)])
+        var out = [MLXArray]()
+        for tokens in allWidths + [8] {
+            let k = rows(tokens, a.kvHeads * a.headDim, 400 + tokens).reshaped(1, tokens, a.kvHeads, a.headDim)
+            let q = rows(tokens, a.attentionHeads * a.headDim, 600 + tokens).reshaped(1, tokens, a.attentionHeads, a.headDim)
+            for (q, norm) in [(q, a.qNorm.weight), (k, a.kNorm.weight)] {
+                if let y = Qwen4ExpQSAQKKernel.apply(
+                    q: q, k: k, qWeight: norm, kWeight: a.kNorm.weight, eps: a.qNorm.eps, offsets: offsets,
+                    rotaryDim: a.ropeDims, base: a.ropeBase)
+                { out += [y.queries, y.keys] }
+            }
+        }
         return out
     }
 }

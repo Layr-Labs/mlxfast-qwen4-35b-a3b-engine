@@ -79,9 +79,11 @@ enum Qwen4ExpLastLayerTail {
         mlpTailEnabled && lock.withLock { verified && mixOK && tail320OK }
     }
 
-    /// Rows to keep for a forward of `width` rows, or 0.
+    /// Rows to keep for a forward of `width` rows, or 0. Above 512 rows, the width
+    /// the load checks compare with, MLX cuts K into fewer parts and rounds
+    /// differently: the whole window runs.
     static func rows(width: Int, batch: Int) -> Int {
-        guard enabledInProcess, batch == 1, width >= minimumWidth,
+        guard enabledInProcess, batch == 1, (minimumWidth ... 512).contains(width),
             CBv2CertifiedTokenRequest.current == nil,
             lock.withLock({ verified })
         else { return 0 }
