@@ -32,6 +32,9 @@ struct Qwen4ExpExpertTail {
         var interleavedSB = false
         /// The routed down bank reads lossless 20-bit `Qwen4ExpSB20Interleaved` packets.
         var sb20i = false
+        // The short launch is independent of the schedule used to build
+        // the paired and wide kernels. Preserve their checked method.
+        var windowMethod: Method? = nil
     }
 
     private final class DownSBBank: @unchecked Sendable {
@@ -252,7 +255,7 @@ struct Qwen4ExpExpertTail {
             if plan?.interleavedSB == true { anySB = true }
             if plan?.sb20i == true { anySB20 = true }
             lock.withLock { selected[rows] = plan }
-            let name = plan.map { $0.method.rawValue + ($0.sb20i ? "+sb20i" : ($0.interleavedSB ? "+sb" : "")) } ?? "stock"
+            let name = plan.map { $0.windowMethod == nil ? $0.method.rawValue + ($0.sb20i ? "+sb20i" : ($0.interleavedSB ? "+sb" : "")) : "broadcast" } ?? "stock"
             let message = "[qwen4-expert-tail] rows=\(rows) selected \(name)\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
@@ -431,8 +434,91 @@ struct Qwen4ExpExpertTail {
                 "expert tail rows=\(rows) \(shape.rows)x\(shape.tokens)", other != nil)
             if let other { return other }
         }
+        if forced == nil, rows >= 3, rows <= 4, let won = winner,
+            !Qwen4ExpPackedScales.decodeEnabled, downSBMode.force == nil,
+            Qwen4ExpSB20Interleaved.decodeSB20Mode.force == nil,
+            Qwen4ExpLaneSums.on("tail"),
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_NARROW_BROADCAST"),
+            let alt = try? withError({ fault -> Plan? in
+                guard let kernel = broadcastParallel else { return nil }
+                let launch = kernel.prepare(
+                    template: [("T", DType.bfloat16), ("N", 2048), ("R", 4)],
+                    grid: (32, 9 * rows, 512), threadGroup: (32, 9, 1),
+                    outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
+                let plan = Plan(
+                    method: .parallel, compact: nil, launch: launch, stream: .default,
+                    windowMethod: won.method)
+                try fault.check()
+                let runs = problems.map { $0.runner(plan) }
+                for p in probes {
+                    guard let y = runs[p.bank](p.args).first else { return nil }
+                    try checkedEval(y)
+                    guard Qwen4ExpPrefillMoE.sameBits(y, p.reference) else { return nil }
+                }
+                let (batch, args) = try coldSamples(
+                    coldBlocks, rows: rows, requireSB: won.interleavedSB, requireSB20: won.sb20i)
+                guard !batch.isEmpty else { return nil }
+                let a = batch.map { $0.runner(plan) }, b = batch.map { $0.runner(won) }
+                for i in batch.indices {
+                    guard let x = a[i](args[i]).first, let y = b[i](args[i]).first else { return nil }
+                    try checkedEval([x, y])
+                    guard Qwen4ExpPrefillMoE.sameBits(x, y) else { return nil }
+                }
+                try fault.check()
+                return raceCold("expert tail broadcast rows=\(rows)", alt: a, base: b, args: args)
+                    ? plan : nil
+            })
+        {
+            return alt
+        }
         return winner
     }
+
+    // The low two bits of a SIMD lane select one of four output rows.
+    // Read each (row, 64-channel group) scale/bias once. The xor exchange
+    // retrieves the pair matching the row visited at iteration r. The
+    // ordered reduction consumes this same permutation of its inputs.
+    private static let broadcastParallel: MLXFast.MLXFastKernel? = {
+        let old = "tail_down_lane<T, 4, R>(xr + slot * 512, w_r, s_r, b_r, first, lane);"
+        guard parallelLaneSource.components(separatedBy: old).count == 2 else { return nil }
+        let src = parallelLaneSource.replacingOccurrences(
+            of: old, with: "tail_four<T>(xr + slot * 512, w_r, s_r, b_r, first, lane);")
+        let extra = """
+
+        template <typename T>
+        inline T tail_four(const device T* x, const device uint* w, const device T* scales,
+                           const device T* biases, uint first, uint lane) {
+          float xv[16]; uint2 words[4];
+          const float sum = tail_load_vector<T, 16, 4>(x + lane * 16u, xv);
+          const uint localRow = lane & 3u;
+          const uint offset = (first + localRow) * 8u + (lane >> 2u);
+          const uint pair = as_type<uint>(vec<T, 2>(scales[offset], biases[offset]));
+          #pragma unroll
+          for (uint r = 0; r < 4; ++r) {
+            const uint addr = (first + (r ^ localRow)) * 64u + lane * 2u;
+            words[r] = uint2(*(const device packed_uint2*)(w + addr));
+          }
+          float acc[4] = {};
+          #pragma unroll
+          for (uint r = 0; r < 4; ++r) {
+            const uint v = simd_shuffle_xor(pair, ushort(r));
+            const float2 sb = float2(as_type<vec<T, 2>>(v));
+        #if QWEN4_MAGIC_DECODE
+            acc[r] = tail_qdot4(words[r], xv, sb.x, sb.y, sum);
+        #else
+            acc[r] = dedup_qmv_qdot_bytes<16, 4>((const thread uint8_t*)&words[r], xv, sb.x, sb.y, sum);
+        #endif
+          }
+          return T(qwen4_lane_sum<4>(acc, lane ^ localRow));
+        }
+        """
+        return MLXFast.metalKernel(
+            name: "qwen4_tail_four_broadcast", inputNames: names + ["scores", "gate"],
+            outputNames: ["y"], source: src,
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header + "\n"
+                + downLaneHeader + "\n" + extra,
+            ensureRowContiguous: true)
+    }()
 
     /// `.parallelR2` with R output rows a threadgroup, for one row of the window or
     /// for all of them side by side: nine SIMD groups a row, each row its own
@@ -755,7 +841,7 @@ struct Qwen4ExpExpertTail {
         packed: Bool = false, interleavedSB: Bool = false, compactSB: Bool = false,
         sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
-        guard allowed, let method = lock.withLock({ selected[4]?.method }),
+        guard allowed, let method = lock.withLock({ selected[4]?.windowMethod ?? selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }
@@ -904,7 +990,7 @@ struct Qwen4ExpExpertTail {
         rows: Int, interleavedSB: Bool = false, compactSB: Bool = false, sb20i: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch? {
         guard allowed, rows % 4 == 0, (16 ... 128).contains(rows),
-            let method = lock.withLock({ selected[4]?.method }),
+            let method = lock.withLock({ selected[4]?.windowMethod ?? selected[4]?.method }),
             method == .parallelR2 || method == .balanced4
                 || method == .tgpDedupU8R2 || method == .tgpDedupU4R2 || method == .tgpDedupU8R1
         else { return nil }

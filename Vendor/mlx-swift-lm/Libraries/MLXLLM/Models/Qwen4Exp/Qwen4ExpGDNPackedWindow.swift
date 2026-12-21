@@ -200,12 +200,7 @@ enum Qwen4ExpGDNPackedWindow {
                                   qkv_strides[2]);
             // Taps 1, 2 and 3 are exactly the next conv state.
             if (write_conv && tap != 0) {
-              #if defined(QWEN4_SLIDING_CONV)
-              if (s == S - 1 || tap == 1)
-                *(device V*)(conv_stack + (s + tap - 1) * C + channel) = rows[tap];
-              #else
               *(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];
-              #endif
             }
           }
           V x;

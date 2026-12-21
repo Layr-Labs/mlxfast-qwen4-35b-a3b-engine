@@ -120,21 +120,11 @@ enum Qwen4ExpGDNDeferred {
         }
     }
 
-    // The S three-row convolution windows overlap. A contiguous S+2 row
-    // output represents every prefix without retaining its input projection.
-    private static let slidingConv = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_SLIDING_CONV")
     struct Step {
         let normed: MLXArray
-        /// Full stack, overlapping windows in [1,S+2,C], or a final state.
+        /// [1, S, 3, C], or [1, 3, C] when only the final state is stored.
         let storedConv: MLXArray
-        var sliding = false
-        var convStack: MLXArray {
-            if sliding {
-                let c = storedConv.dim(2), n = storedConv.dim(1)
-                return asStrided(storedConv, [1, n - 2, 3, c], strides: [n * c, c, c, 1])
-            }
-            return replayConv?.stack(final: storedConv) ?? storedConv
-        }
+        var convStack: MLXArray { replayConv?.stack(final: storedConv) ?? storedConv }
         /// [1, HV, 128, 128] fp32: the state after the last position.
         let stateFinal: MLXArray
         /// [1, P+S, 3, HV, 128] bf16: q (scaled), k, v after conv/SiLU/L2.
@@ -148,6 +138,9 @@ enum Qwen4ExpGDNDeferred {
         var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
 
         var replayConv: ConvReplay? = nil
+        /// Only the split wide step can offer a checked direct projection.
+        /// The ordinary norm stays available as a lazy output for other callers.
+        var packedProjection: MLXArray? = nil
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
     }
 
@@ -201,9 +194,8 @@ enum Qwen4ExpGDNDeferred {
         else { return nil }
         if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
         let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
-        let prefix = slidingConv ? "#define QWEN4_SLIDING_CONV 1\n" : ""
         return MLXFast.metalKernel(
-            name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix + (slidingConv ? "_sliding" : ""),
+            name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
             inputNames: [
                 "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
                 "nw", "eps",
@@ -211,7 +203,7 @@ enum Qwen4ExpGDNDeferred {
                 + (replay && packed ? ["PREV_KEEP"] : []),
             outputNames: ["y", "conv_stack", "state_final", "tape", "tape_gb"],
             source: src,
-            header: prefix + (packed ? Qwen4ExpGDNPackedWindow.header : Qwen4ExpGDNFusedStep.header),
+            header: packed ? Qwen4ExpGDNPackedWindow.header : Qwen4ExpGDNFusedStep.header,
             ensureRowContiguous: false)
     }
 
@@ -397,7 +389,7 @@ enum Qwen4ExpGDNDeferred {
                 grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
                 threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
                 outputShapes: [
-                    [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
                     [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
                     [1, tapeSteps, valueHeads, 2],
                 ],
@@ -411,7 +403,7 @@ enum Qwen4ExpGDNDeferred {
         let o = launch(inputs)
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0], storedConv: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
 
     /// B == 1 verify window with the deferred state; nil where not covered.
@@ -457,7 +449,7 @@ enum Qwen4ExpGDNDeferred {
                 grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
                 threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
                 outputShapes: [
-                    [1, steps, valueHeads, 128], slidingConv ? [1, steps + 2, channels] : [1, steps, 3, channels],
+                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
                     [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
                     [1, steps, valueHeads, 2],
                 ],
@@ -469,7 +461,7 @@ enum Qwen4ExpGDNDeferred {
         ])
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], storedConv: o[1], sliding: slidingConv, stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0], storedConv: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
     }
 
     private static let foldKernel = MLXFast.metalKernel(
@@ -1590,11 +1582,8 @@ extension Qwen35GatedDeltaNet {
         }
         guard let fused else { return nil }
         let replayConv = fused.replayConv
-        let sliding = fused.sliding
-        let convStack = sliding ? fused.storedConv
-            : fused.storedConv.reshaped(replayConv == nil ? S : 1, convKernelSize - 1, convDim)
-        let finalConv = sliding ? convStack[0..., (S - 1) ..< (S + 2), 0...]
-            : (replayConv == nil ? convStack[(S - 1) ..< S] : convStack)
+        let convStack = fused.storedConv.reshaped(replayConv == nil ? S : 1, convKernelSize - 1, convDim)
+        let finalConv = replayConv == nil ? convStack[(S - 1) ..< S] : convStack
         let tape = fused.tape
         let tapeGB = fused.tapeGB
         let carried = pending != nil && tape.dim(1) > S
@@ -1682,8 +1671,7 @@ extension Qwen35GatedDeltaNet {
                                 base: base, tape: tape, tapeGB: tapeGB, keep: keep)
                         }
                     }
-                    let conv = sliding ? convStack[0..., (keep - 1) ..< (keep + 2), 0...]
-                        : (replayConv?.prefix(keep) ?? convStack[(keep - 1) ..< keep])
+                    let conv = replayConv?.prefix(keep) ?? convStack[(keep - 1) ..< keep]
                     // The next step replays `nextReplay` in registers: build the fold only if read.
                     if Qwen4ExpGDNDeferred.lazyFold, let nextReplay {
                         return CBv2RecurrentLayerState(
@@ -1707,6 +1695,9 @@ extension Qwen35GatedDeltaNet {
         {
             return narrow
         }
+        if wideSums != nil, S >= 64, B == 1, Qwen4ExpWideWindow.rows == S,
+            let projected = fused.packedProjection
+        { return projected }
         // wideStep has already checked these groups of eight values against
         // referenceLaneSums when qualifying this width.
         if let wideSums, S >= 24, B == 1, Qwen4ExpWideWindow.rows >= 16,

@@ -26,7 +26,6 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var installed: Qwen4ExpLayerZeroTable?
     static var current: Qwen4ExpLayerZeroTable? { lock.withLock { installed } }
-    nonisolated(unsafe) private static var prompt: Qwen4ExpLayerZeroTable?
 
     /// Recent `embedAndTile` outputs and their ids (identity, not values).
     private final class Noted {
@@ -78,7 +77,6 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
     static func note(_ hidden: MLXArray, ids: MLXArray) {
         guard let table = current, ids.ndim == 2, ids.dim(0) == 1,
             table.widths.contains(ids.dim(1)) || (table.pairs && ids.dim(1) == 4)
-                || (ids.dim(1) == 512 && lock.withLock { prompt != nil })
         else { return }
         lock.withLock {
             let entry = Noted(hidden, ids)
@@ -176,94 +174,6 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
         )
     }
 
-    /// Prompt arithmetic can differ from the four-row lookup. Only use
-    /// a bank made with the full 512-token mixer and projection. As in
-    /// the verify path the mixed tensor is used for its shape alone.
-    static func preparedPrompt(
-        _ layer: Qwen4ExpDecoderLayer, _ input: Qwen4ExpDecoderLayer.Residual
-    ) -> Qwen4ExpDecoderLayer.PreparedInput? {
-        guard case .hidden(let x) = input, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 512,
-            let table = lock.withLock({ prompt }), table.layer === layer,
-            let ids = ids(of: x), ids.shape == [1, 512], let gdn = layer.linearAttn,
-            x.dtype == .bfloat16, x.dim(2) == table.hiddenSize * layer.attnHyperConnection.hcCount,
-            Qwen4ExpGDNPrefill.applies(gdn, x)
-        else { return nil }
-        let r = table.rows(ids)
-        return .init(
-            mixer: (x, x[0..., 0..., 0 ..< table.hiddenSize], r.inject), projection: r.projection)
-    }
-
-    private static func makePrompt(
-        _ model: Qwen4ExpTextModelInner, layer: Qwen4ExpDecoderLayer,
-        gdn: Qwen35GatedDeltaNet, vocabulary: Int, n: Int, hc: Int
-    ) -> Qwen4ExpLayerZeroTable? {
-        let bytes = vocabulary * (n + hc) * 2
-        let ram = Int(ProcessInfo.processInfo.physicalMemory)
-        guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_LAYER0_PROMPT"),
-            Qwen4ExpGDNPrefill.isEnabled, n == 12352, hc == 4,
-            vocabulary >= 512, vocabulary.isMultiple(of: 512),
-            Memory.activeMemory + bytes + (16 << 30) < min(ram, Memory.memoryLimit)
-        else { return nil }
-        return try? withError { error -> Qwen4ExpLayerZeroTable? in
-            var p = MLXArray.zeros([vocabulary, n], dtype: .bfloat16)
-            var i = MLXArray.zeros([vocabulary, hc], dtype: .bfloat16)
-            eval(p, i)
-            try error.check()
-            for start in stride(from: 0, to: vocabulary, by: 512) {
-                let ids = MLXArray((start ..< start + 512).map(Int32.init)).reshaped(1, 512)
-                let (projected, injection) = live(model, layer, gdn, ids)
-                guard projected.dtype == .bfloat16, injection.dtype == .bfloat16,
-                    projected.shape == [1, 512, n], injection.shape == [1, 512, hc]
-                else { return nil }
-                p[start ..< start + 512] = projected[0]
-                i[start ..< start + 512] = injection[0]
-                eval(p, i)
-                try error.check()
-            }
-            let result = Qwen4ExpLayerZeroTable(
-                layer: layer, gdn: gdn, projection: p, injection: i,
-                widths: [512], pairs: false, canSkipMixer: true, hiddenSize: gdn.hiddenSize)
-            // Reorder rows, include boundary ids and duplicates, then compare
-            // both state arrays and the output on a cold and a warm window.
-            var rng = SplitMix(seed: 0x5035_3132)
-            var state: CBv2RecurrentLayerState?
-            for j in 0 ..< 6 {
-                let ids = MLXArray((0 ..< 512).map { k -> Int32 in
-                    if k == 0 { return 0 }
-                    if k == 1 || k == 511 { return Int32(vocabulary - 1) }
-                    return Int32(rng.next() % UInt64(vocabulary))
-                }).reshaped(1, 512)
-                let x = model.embedAndTile(ids)
-                let (mixed, _, inject) = layer.attnHyperConnection(Qwen4ExpActivation.keep(x))
-                let r = result.rows(ids)
-                let full = gdn.projectInputs(mixed, B: 1, S: 512)
-                let a = gdn.projectInputs(mixed[0..., ..<256, 0...], B: 1, S: 256)
-                let b = gdn.projectInputs(mixed[0..., 256..., 0...], B: 1, S: 256)
-                let halves = concatenated([fused(a), fused(b)], axis: 1)
-                let gathered = fused(r.projection)
-                guard try Qwen4ExpGDNPrefill.sameBits(
-                    [inject, fused(full), halves], [r.inject, gathered, gathered])
-                else { return nil }
-                if j < 2 {
-                    let passed = try Qwen4ExpGDNVecState.$scope.withValue(layer.vecGDNState) {
-                        guard let base = Qwen4ExpGDNPrefill.recurrent(gdn, mixed, states: [state]),
-                            let use = Qwen4ExpGDNPrefill.recurrent(
-                                gdn, x[0..., 0..., 0 ..< gdn.hiddenSize], states: [state],
-                                projected: r.projection),
-                            let c = base.states.first?.conv, let s = base.states.first?.ssm,
-                            let d = use.states.first?.conv, let t = use.states.first?.ssm
-                        else { return false }
-                        state = base.states.first
-                        return try Qwen4ExpGDNPrefill.sameBits([base.output, c, s], [use.output, d, t])
-                    }
-                    if !passed { return nil }
-                }
-                try error.check()
-            }
-            return result
-        }
-    }
-
     // MARK: - Load
 
     private static func log(_ line: String) {
@@ -299,7 +209,6 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
     ) {
         lock.withLock {
             installed = nil
-            prompt = nil
             noted.removeAll()
             next = 0
         }
@@ -486,13 +395,7 @@ final class Qwen4ExpLayerZeroTable: @unchecked Sendable {
                 let final = Qwen4ExpLayerZeroTable(
                     layer: layer, gdn: gdn, projection: projection, injection: injection,
                     widths: widths, pairs: pairs, canSkipMixer: skipMixer, hiddenSize: hiddenDim)
-                let rows = makePrompt(
-                    model, layer: layer, gdn: gdn, vocabulary: vocabulary, n: n, hc: hc)
-                lock.withLock {
-                    installed = final
-                    prompt = rows
-                }
-                if rows != nil { log("prompt 512 verified, \(bytes >> 20) MiB") }
+                lock.withLock { installed = final }
                 log(
                     String(
                         format: "%d ids, %d MiB (build peak +%d MiB), built in %.0f ms, ready in %.0f ms; load-time self-check: %@; serving widths %@%@",

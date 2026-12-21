@@ -80,6 +80,7 @@ enum PagedDirectVectorSDPA {
         return raw == "force" ? "force" : "race"
     }()
     nonisolated(unsafe) private static var fast16KVerdicts: [DType: Bool] = [:]
+    nonisolated(unsafe) private static var singleHeadLayout: [Int: Bool] = [:]
     nonisolated(unsafe) private static var prework16KVerdicts: [DType: Bool] = [:]
 
     static func fast16KActive(_ dtype: DType) -> Bool {
@@ -555,23 +556,34 @@ enum PagedDirectVectorSDPA {
 
     private static func launch(
         dtype: DType, kvH: Int, qH: Int, qL: Int, verifyPlan: Bool, fast: Bool,
-        rotaryDim: Int = 0, use16K: Bool? = nil
+        rotaryDim: Int = 0, use16K: Bool? = nil, singleHead: Bool = false
     ) -> MLXFast.MLXFastKernel.Launch {
-        let want16K = fast && (use16K ?? (rotaryDim > 0 ? prework16KActive(dtype) : fast16KActive(dtype)))
+        let want16K: Bool
+        let solo: Bool
+        if fast && rotaryDim == 0 && use16K == nil {
+            (want16K, solo) = cacheLock.withLock {
+                let compact = sdpa16KMode != "off" && fast16KVerdicts[dtype] == true
+                return (compact, dtype == .bfloat16 && singleHeadLayout[qL] == compact)
+            }
+        } else {
+            want16K = fast && (use16K ?? prework16KActive(dtype))
+            solo = singleHead
+        }
         return cachedLaunch(
             for: LaunchKey(
                 dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: verifyPlan, fast: fast,
-                rotaryDim: rotaryDim, variant: want16K ? 1 : 0)
+                rotaryDim: rotaryDim, variant: (want16K ? 1 : 0) + (solo ? 4 : 0))
         ) {
             let gqa = qH / kvH
             let shape = fast ? fastShape(width: qL) : (hpt: (qL >= 3 && gqa % 2 == 0) ? 2 : 1, unr: 1)
+            let hpt = solo ? 1 : shape.hpt
             let outputShape = [1, qL, qH * headDim]
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype),
                 ("KVH", kvH),
                 ("HQ", qH),
                 ("GQA", gqa),
-                ("HPT", shape.hpt),
+                ("HPT", hpt),
                 ("DO_CAUSAL", qL > 1),
             ]
             if fast { template.append(("UNR", shape.unr)) }
@@ -583,7 +595,7 @@ enum PagedDirectVectorSDPA {
                 : (want16K ? fastVerifyKernel16K : fastVerifyKernel)
             return (fast ? fastKernel : verifyPlan ? verifying : kernel).prepare(
                 template: template,
-                grid: (1024 * (qH / shape.hpt), qL, 1),
+                grid: (1024 * (qH / hpt), qL, 1),
                 threadGroup: (1024, 1, 1),
                 outputShapes: verifyPlan ? [outputShape, [1], [1]] : [outputShape, [1]],
                 outputDTypes: verifyPlan ? [dtype, .int32, .int32] : [dtype, .int32])
@@ -3048,7 +3060,7 @@ enum PagedDirectVectorSDPA {
     /// bit: output, fence, next offsets and the written segment.
     private static func checkFast(
         dtype: DType, width qL: Int, keys n: Int, seed: UInt64, magnitude: Float,
-        use16K: Bool = false
+        use16K: Bool = false, singleHead: Bool = false
     ) -> Bool {
         let kvH = 2
         let qH = 16
@@ -3087,7 +3099,8 @@ enum PagedDirectVectorSDPA {
         let scale = MLXArray([Float(1.0 / 16.0)])
         eval(segmentA, segmentB, table, queries, keys, values, gate)
         func run(_ fast: Bool, _ storage: MLXArray) -> [MLXArray] {
-            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast, use16K: fast ? use16K : false)([
+            launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: fast,
+                   use16K: fast && use16K, singleHead: fast && singleHead)([
                 queries, keys, values, gate, storage, table, offsets, meta, vbase,
                 previous, scale,
             ])
@@ -3213,8 +3226,10 @@ enum PagedDirectVectorSDPA {
         return same
     }
 
-    private static func raceFast16K(dtype: DType) -> (won: Bool, ratio: Double) {
-        let kvH = 2, qH = 16, qL = 4, n = 642, frontier = n - qL, segs = 6
+    private static func raceFast(
+        dtype: DType, width qL: Int, base: MLXFast.MLXFastKernel.Launch, trial: MLXFast.MLXFastKernel.Launch
+    ) -> (won: Bool, ratio: Double) {
+        let kvH = 2, qH = 16, n = 642, frontier = n - qL, segs = 6
         let rowPages = (n + pageSize - 1) / pageSize, segPages = rowPages + 3, bound0 = 5
         let vo = segPages * kvH * pageSize * headDim
         let tab = MLXArray((1 ... rowPages).map { Int32($0 + bound0) })
@@ -3232,10 +3247,8 @@ enum PagedDirectVectorSDPA {
             cases.append([q, k, v, g, seg, tab, off, meta, vbase, prev, sc])
         }
         eval(cases.flatMap { $0 })
-        let lBase = launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true, use16K: false)
-        let l16K = launch(dtype: dtype, kvH: kvH, qH: qH, qL: qL, verifyPlan: true, fast: true, use16K: true)
         func sweep(_ alt: Bool) -> Double {
-            let l = alt ? l16K : lBase
+            let l = alt ? trial : base
             let t0 = DispatchTime.now().uptimeNanoseconds
             var outs = [MLXArray]()
             for c in cases { outs.append(l(c)[0]) }
@@ -3505,30 +3518,32 @@ enum PagedDirectVectorSDPA {
         var checked = 0
         var failed = 0
         for dtype in Set(dtypes) where dtype == .bfloat16 || dtype == .float16 {
-            var same = true
-            for (index, c) in cases.enumerated() where same {
-                for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same {
-                    same = checkFast(
-                        dtype: dtype, width: c.width, keys: c.keys,
-                        seed: seed + UInt64(16 * index), magnitude: magnitude)
-                }
-            }
-            cacheLock.withLock { fastVerdicts[dtype] = same }
-            if same && sdpa16KMode != "off" {
-                var same16 = true
-                for (index, c) in cases.enumerated() where same16 {
-                    for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] where same16 {
-                        same16 = checkFast(
+            func exact(compact: Bool, soloWidth: Int? = nil) -> Bool {
+                for (index, c) in cases.enumerated() where soloWidth == nil || soloWidth == c.width {
+                    for (seed, magnitude) in [(UInt64(41), Float(1)), (UInt64(43), Float(6))] {
+                        guard checkFast(
                             dtype: dtype, width: c.width, keys: c.keys,
-                            seed: seed + UInt64(16 * index), magnitude: magnitude, use16K: true)
+                            seed: seed + UInt64(16 * index), magnitude: magnitude,
+                            use16K: compact, singleHead: soloWidth != nil)
+                        else { return false }
                     }
                 }
-                if same16 {
+                return true
+            }
+            let same = exact(compact: false)
+            cacheLock.withLock { fastVerdicts[dtype] = same }
+            func fastLaunch(_ width: Int, compact: Bool, solo: Bool = false) -> MLXFast.MLXFastKernel.Launch {
+                launch(dtype: dtype, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+                       use16K: compact, singleHead: solo)
+            }
+            if same && sdpa16KMode != "off" {
+                if exact(compact: true) {
                     if sdpa16KMode == "force" {
                         cacheLock.withLock { fast16KVerdicts[dtype] = true }
                         FileHandle.standardError.write(Data("[qwen4-sdpa-16k] \(dtype): bit-exact, forced\n".utf8))
                     } else {
-                        let r = raceFast16K(dtype: dtype)
+                        let r = raceFast(dtype: dtype, width: 4, base: fastLaunch(4, compact: false),
+                                         trial: fastLaunch(4, compact: true))
                         cacheLock.withLock { fast16KVerdicts[dtype] = r.won }
                         FileHandle.standardError.write(Data(
                             String(format: "[qwen4-sdpa-16k] %@: bit-exact, ratio=%.4f (%@)\n",
@@ -3537,6 +3552,19 @@ enum PagedDirectVectorSDPA {
                 } else {
                     FileHandle.standardError.write(Data("[qwen4-sdpa-16k] \(dtype): MISMATCH, off\n".utf8))
                 }
+            }
+            if same && dtype == .bfloat16 {
+                let compact = fast16KActive(dtype)
+                var winners = [Int: Bool]()
+                for width in [3, 4] where exact(compact: compact, soloWidth: width) {
+                    let r = raceFast(dtype: dtype, width: width, base: fastLaunch(width, compact: compact),
+                                     trial: fastLaunch(width, compact: compact, solo: true))
+                    if r.won { winners[width] = compact }
+                    FileHandle.standardError.write(Data(
+                        String(format: "[qwen4-sdpa-hpt] width=%d ratio=%.4f heads=%d\n",
+                               width, r.ratio, r.won ? 1 : 2).utf8))
+                }
+                cacheLock.withLock { singleHeadLayout = winners }
             }
             checked += 1
             if !same { failed += 1 }
@@ -3643,6 +3671,9 @@ enum PagedDirectVectorSDPA {
                     ("h2_bf", 2, 2, 2), ("h1_f32", 1, 1, 2),
                     ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4),
                     ("h1_f32_r4", 1, 1, 4),
+                    ("h4_f32", 4, 1, 2), ("h4_f32_r4", 4, 1, 4),
+                    ("h2_bf_r4", 2, 2, 4), ("h1_bf", 1, 2, 2),
+                    ("h1_bf_r4", 1, 2, 4),
                 ]
                 var verified = [(name: String, launch: WidePlan)]()
                 for sp in regSpecs {
@@ -3747,12 +3778,15 @@ enum PagedDirectVectorSDPA {
         }
     }
 
-    static func benchWidePair8(width: Int = 32, frontier prefix: Int? = nil, segs: Int = 12) -> (Double, Double)? {
-        // Use the same fill fraction as the kernel comparison, reserving space
-        // for the longest query and its equivalent sequence of 8-row launches.
-        guard wideWidths.contains(width), width > 0, width % 8 == 0, segs > 0 else { return nil }
-        let frontier = prefix ?? ((maximumKeys - (wideWidths.max() ?? width)) * 3 / 4)
-        guard frontier >= 0, frontier <= maximumKeys - width,
+    static func canBenchWidePair8(width: Int, frontier: Int, segs: Int) -> Bool {
+        // The score stride includes the appended queries. Check by subtraction
+        // before forming any page count, launch size or offset.
+        segs > 0 && width > 0 && width <= maximumKeys && width.isMultiple(of: 8)
+            && wideWidths.contains(width) && frontier >= 0 && frontier <= maximumKeys - width
+    }
+
+    static func benchWidePair8(width: Int = 32, frontier: Int = 512, segs: Int = 12) -> (Double, Double)? {
+        guard canBenchWidePair8(width: width, frontier: frontier, segs: segs),
             let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0)
         else { return nil }
         let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16

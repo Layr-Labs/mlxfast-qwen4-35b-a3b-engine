@@ -945,13 +945,7 @@ enum Qwen4ExpGDNFusedStep {
                 // The conv state after position s: rows s+1 ..< s+1+KEPT.
                 for (int r = 0; r < KEPT; ++r) {
                   const int j = s + 1 + r;
-                  #if defined(QWEN4_SLIDING_CONV)
-                  // Keep the oldest row once. The final step also writes the last two.
-                  if (s != S - 1 && r != 0) continue;
-                  conv_stack[(size_t(s) + r) * C + c] = j < KEPT
-                  #else
                   conv_stack[((size_t(bb) * S + s) * KEPT + r) * C + c] = j < KEPT
-                  #endif
                       ? st[bb * st_strides[0] + j * st_strides[1] + c * st_strides[2]]
                       : qkv[bb * qkv_strides[0] + (j - KEPT) * qkv_strides[1]
                             + c * qkv_strides[2]];
