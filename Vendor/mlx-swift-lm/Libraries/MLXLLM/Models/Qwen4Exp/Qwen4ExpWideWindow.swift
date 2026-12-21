@@ -133,10 +133,12 @@ for(uint k=0u;k<uint(K);k+=256u){
   for(int j=0;j<4;++j)s+=float(u[t][j]);for(int j=0;j<4;++j)s+=float(v[t][j]);sm[t]=s;
  }
  _Pragma("clang loop unroll(full)") for(int r=0;r<4;++r){
-  uint rr=r0+uint(r),gg=rr*GS+grp;uint2 pw=uint2(*(const device packed_uint2*)(w+rr*WS+wi));
-  uchar4 lo=as_type<uchar4>(pw.x),hi=as_type<uchar4>(pw.y);float sc=float(scales[gg]),bi=float(biases[gg]);
+  uint rr=r0+uint(r),gg=rr*GS+grp;uint2 pw=*(const device uint2*)(w+rr*WS+wi);
+  const half4 ev=as_type<half4>((pw&0x00ff00ffu)|0x64006400u)-half(1024),od=as_type<half4>(((pw>>8u)&0x00ff00ffu)|0x64006400u)-half(1024);
+  const float4 lof(float(ev.x),float(od.x),float(ev.y),float(od.y)),hif(float(ev.z),float(od.z),float(ev.w),float(od.w));
+  float sc=float(scales[gg]),bi=float(biases[gg]);
   _Pragma("clang loop unroll(full)") for(int t=0;t<TPG;++t){
-   float q=0.0f;for(int j=0;j<4;++j)q+=float(u[t][j])*float(lo[j]);for(int j=0;j<4;++j)q+=float(v[t][j])*float(hi[j]);
+   float q=0.0f;for(int j=0;j<4;++j)q+=float(u[t][j])*lof[j];for(int j=0;j<4;++j)q+=float(v[t][j])*hif[j];
    acc[t][r]+=sc*q+sm[t]*bi;
   }
  }
@@ -216,7 +218,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
         }
         _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
           const uint rr = r0 + uint(r);
-          const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+          const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
           const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
           const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
           const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
@@ -261,7 +263,7 @@ static __attribute__((always_inline)) inline void wq8_pair_run(
       }
       _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
         const uint rr = r0 + uint(r), gg = rr * GS + grp;
-        const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+        const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
         const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
@@ -340,7 +342,7 @@ static __attribute__((always_inline)) inline void wq8_single_run(
     }
     _Pragma("clang loop unroll(full)") for (int r = 0; r < R; ++r) {
       const uint rr = r0 + uint(r), gg = rr * GS + grp;
-      const uint2 pw = uint2(*(const device packed_uint2*)(w + rr * WS + wi));
+      const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
       const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
       const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
       const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
@@ -459,7 +461,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
               _Pragma("clang loop unroll(full)")
               for (uint r = 0; r < R; ++r) {
                 const uint off = (read0 + r) * uint(K) + col;
-                const uint2 pw = uint2(*(const device packed_uint2*)(w + (off >> 2u)));
+                const uint2 pw = *(const device uint2*)(w + (off >> 2u));
                 const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
                 const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
                 const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
@@ -621,8 +623,15 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
     // Dense attention also needs the raw key used to update its index. Keep
     // three independent destinations and the normal eight-row dot products.
+    // When `keyKernelSums` wins its load-time race, reuse `qProj`'s precomputed
+    // 8-column activation sums across all 144 K/V/index-K row tiles.
     private static let joinedKeys = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KVI")
-    nonisolated(unsafe) private static var keySet = [Int: MLXFast.MLXFastKernel.Launch]()
+    private static let joinedKeysSum8 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_QSA_KVI_SUM8")
+    private struct KeyEntry {
+        let launch: MLXFast.MLXFastKernel.Launch
+        let sumLaunch: MLXFast.MLXFastKernel.Launch?
+    }
+    nonisolated(unsafe) private static var keySet = [Int: KeyEntry]()
     private static let keyKernel = MLXFast.metalKernel(
         name: "qwen4_wide_kvi",
         inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib"],
@@ -641,6 +650,64 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             }
             """, header: wideQ8PairHeader, ensureRowContiguous: true)
 
+    private static let keySumsHeader = wideQ8PairHeader + """
+template <typename T, int N>
+static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
+    const device T* x, const device uint* w, const device T* scales, const device T* biases,
+    const device float* sums, device T* y, uint tg_y, uint sg, uint lane) {
+  constexpr uint K = 2048u, R = 8u, TPG = 4u, WS = 512u, GS = 32u;
+  const uint r0 = tg_y * R, t0 = sg * TPG;
+  float acc[32] = {};
+  #pragma clang loop unroll(disable)
+  for (uint k = 0u; k < K; k += 256u) {
+    const uint col = k + lane * 8u, grp = col >> 6u, wi = col >> 2u;
+    float4 uf[4], vf[4];
+    float sm[4];
+    _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
+      const uint off = (t0 + t) * K + col;
+      const uint4 pk = *(const device uint4*)(x + off);
+      uf[t] = float4(as_type<vec<T, 4>>(pk.xy));
+      vf[t] = float4(as_type<vec<T, 4>>(pk.zw));
+      sm[t] = sums[off >> 3u];
+    }
+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
+      const uint rr = r0 + r, gg = rr * GS + grp;
+      const uint2 pw = *(const device uint2*)(w + rr * WS + wi);
+      const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+      const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+      const float4 lo(float(ev.x), float(od.x), float(ev.y), float(od.y));
+      const float4 hi(float(ev.z), float(od.z), float(ev.w), float(od.w));
+      const float sc = float(scales[gg]), bi = float(biases[gg]);
+      _Pragma("clang loop unroll(full)") for (uint t = 0u; t < 4u; ++t) {
+        float q = 0.0f;
+        for (int j = 0; j < 4; ++j) q += uf[t][j] * lo[j];
+        for (int j = 0; j < 4; ++j) q += vf[t][j] * hi[j];
+        acc[t * 8u + r] += sc * q + sm[t] * bi;
+      }
+    }
+  }
+  const float val = WQ8LaneHalve<32, 1>::run(acc, lane);
+  y[(t0 + (lane >> 3u)) * uint(N) + r0 + (lane & 7u)] = T(val);
+}
+"""
+    private static let keyKernelSums = MLXFast.metalKernel(
+        name: "qwen4_wide_kvi_sums",
+        inputNames: ["x", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "iscl", "ib", "sums"],
+        outputNames: ["keys", "values", "index_keys"],
+        source: """
+            const uint ix = threadgroup_position_in_grid.y;
+            const uint row = ix / uint(PARTS);
+            const uint sg = simdgroup_index_in_threadgroup + (ix % uint(PARTS)) * uint(SG);
+            const uint lane = thread_index_in_simdgroup;
+            if (row < 64u) {
+              wq8_kvi_sums_run<T, 512>(x, kw, ks, kb, sums, keys, row, sg, lane);
+            } else if (row < 128u) {
+              wq8_kvi_sums_run<T, 512>(x, vw, vs, vb, sums, values, row - 64u, sg, lane);
+            } else {
+              wq8_kvi_sums_run<T, 128>(x, iw, iscl, ib, sums, index_keys, row - 128u, sg, lane);
+            }
+            """, header: keySumsHeader, ensureRowContiguous: true)
+
     private static func keyInputs(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
         guard let (k, kb, ki, ko) = asQ8(a.kProj), ki == 2048, ko == 512,
             let (v, vb, vi, vo) = asQ8(a.vProj), vi == ki, vo == ko,
@@ -653,12 +720,35 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return [x, k.weight, k.scales, kb, v.weight, v.scales, vb, i.weight, i.scales, ib]
     }
 
-    static func keyProjections(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+    /// Precompute 8-column sums once for a wide QSA layer so `qProj` and `keyProjections` share it.
+    static func wideSums(_ x: MLXArray) -> MLXArray? {
         let w = rows
         guard w >= 24, x.dtype == .bfloat16, x.shape == [1, w, 2048],
-            let launch = stateLock.withLock({ keySet[w] }), let args = keyInputs(a, x)
+            let sumLaunch = stateLock.withLock({ keySet[w]?.sumLaunch })
         else { return nil }
-        let y = launch(args)
+        return sumLaunch([x]).first
+    }
+
+    static func keyProjections(
+        _ a: Qwen4ExpAttention, _ x: MLXArray, sums: MLXArray? = nil
+    ) -> [MLXArray]? {
+        let w = rows
+        guard w >= 24, x.dtype == .bfloat16, x.shape == [1, w, 2048],
+            let entry = stateLock.withLock({ keySet[w] }), let args = keyInputs(a, x)
+        else { return nil }
+        let y: [MLXArray]
+        if let sumLaunch = entry.sumLaunch {
+            let s: MLXArray?
+            if let sums, sums.dtype == .float32, sums.size == w * 256 {
+                s = sums
+            } else {
+                s = sumLaunch([x]).first
+            }
+            guard let s else { return nil }
+            y = entry.launch(args + [s])
+        } else {
+            y = entry.launch(args)
+        }
         return y.count == 3 ? y : nil
     }
 
@@ -666,7 +756,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         guard joinedKeys, wideQSAKey, Qwen4ExpDenseIndexKeyOnly.isEnabled else { return }
         let all = layers.compactMap(\.selfAttn)
         guard !all.isEmpty else { return }
-        var kept = [Int: MLXFast.MLXFastKernel.Launch]()
+        var kept = [Int: KeyEntry]()
         for w in CBv2CopiedWide.widths where w >= 24 && w <= 128 && w % 8 == 0 {
             let xs = (0 ..< 3).map { n in
                 (MLXRandom.normal([1, w, 2048], key: MLXRandom.key(UInt64(0x4b56 + w + n)))
@@ -705,12 +795,57 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
                     ) { alt, i in
                         let j = i % inputs.count
                         if alt { return candidate(inputs[j]) }
-                        return prior.map { $0(inputs[j]) } ?? reference(j)
+                        return prior.map { $0.launch(inputs[j]) } ?? reference(j)
                     }
                     try error.check()
                     return selected
                 }) ?? false
-                if win { kept[w] = candidate }
+                if win { kept[w] = KeyEntry(launch: candidate, sumLaunch: nil) }
+            }
+            if joinedKeysSum8, stateLock.withLock({ q8WithSums[q8Key(w, 2048, 8192)] }) != nil {
+                let sumLaunch = sum8.prepare(
+                    template: [("T", DType.bfloat16)], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[w, 256]], outputDTypes: [.float32])
+                let preSums = xs.compactMap { sumLaunch([$0]).first }
+                if preSums.count == xs.count {
+                    eval(preSums)
+                    for sg in [2, w / 4] {
+                        let candidate = keyKernelSums.prepare(
+                            template: [("T", DType.bfloat16), ("SG", sg), ("PARTS", w / (4 * sg))],
+                            grid: (32, 144 * (w / 4), 1), threadGroup: (32, sg, 1),
+                            outputShapes: [[1, w, 512], [1, w, 512], [1, w, 128]],
+                            outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+                        let prior = kept[w]
+                        let win = (try? withError { error -> Bool in
+                            for j in all.indices {
+                                let got = candidate(inputs[j] + [preSums[j % 3]]), want = reference(j)
+                                guard got.count == 3, want.count == 3 else { return false }
+                                let same = zip(got, want).map {
+                                    arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16))
+                                }
+                                try checkedEval(same)
+                                try error.check()
+                                guard same.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                            }
+                            let selected = try Qwen4ExpKernelChoice.preferAlternative(
+                                "wide KVI sums \(w) sg\(sg)", outputs: 3, timeGraphConstruction: false, trials: 14,
+                                cutoff: 0.985
+                            ) { alt, i in
+                                let j = i % inputs.count
+                                if alt { return candidate(inputs[j] + [preSums[j % 3]]) }
+                                if let prior {
+                                    return prior.sumLaunch != nil
+                                        ? prior.launch(inputs[j] + [preSums[j % 3]])
+                                        : prior.launch(inputs[j])
+                                }
+                                return reference(j)
+                            }
+                            try error.check()
+                            return selected
+                        }) ?? false
+                        if win { kept[w] = KeyEntry(launch: candidate, sumLaunch: sumLaunch) }
+                    }
+                }
             }
         }
         stateLock.withLock { keySet = kept }
@@ -1440,11 +1575,11 @@ enum Qwen4ExpWidePrewarm {
         (49152, 0, 1), (32768, 0, 1), (24704, 0, 1), (24576, 0, 1), (16384, 9, 1), (16384, 0, 7),
         (8192, 0, 1), (4096, 0, 4), (1024, 0, 3),
     ]
-    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 50, covers layer 0+1 at W=104/128; at most 64).
+    /// `DARKBLOOM_QWEN4_WIDE_PREWARM_MB` (default 60, covers 100% of layer 0+1 at W=128 (57.7 MB) & W=104; at most 64).
     static let capBytes: Int = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PREWARM_MB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return min(64, max(0, raw.flatMap { Int($0) } ?? 50)) << 20
+        return min(64, max(0, raw.flatMap { Int($0) } ?? 60)) << 20
     }()
 
     static func run(width: Int, configuration: Qwen4ExpTextConfiguration, while busy: () -> Bool) {

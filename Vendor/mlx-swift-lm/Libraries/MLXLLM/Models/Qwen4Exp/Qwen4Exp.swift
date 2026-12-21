@@ -1548,17 +1548,25 @@ final class Qwen4ExpAttention: Module {
             && positionIds == nil && cache is CBv2LayerCache && rope is RoPE
             && Qwen4ExpNativeSparseGQA.activationType(x.dtype) == x.dtype
             && Qwen4ExpPrimeQueryFree.covers(length: L, heads: attentionHeads + kvHeads)
+        let wideQSASums: MLXArray? =
+            denseIndexKeyOnly && folded == nil && !queryFree && !trims.query
+            && Qwen4ExpWideWindow.rows == L
+            ? Qwen4ExpWideWindow.wideSums(x) : nil
         let q: MLXArray =
             queryFree
             ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
             : trims.query
             ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
                 qwen4Linear(qProj, $0)
-            } : (folded?[0] ?? qwen4Linear(qProj, x))
+            } : (folded?[0]
+                ?? wideQSASums.flatMap {
+                    Qwen4ExpWideWindow.applyWideQ8(qProj, x, plain: true, sums: $0)
+                }
+                ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
         let joinedKeys = denseIndexKeyOnly && folded == nil && Qwen4ExpWideWindow.rows == L
-            ? Qwen4ExpWideWindow.keyProjections(self, x) : nil
+            ? Qwen4ExpWideWindow.keyProjections(self, x, sums: wideQSASums) : nil
         let keyProjection = (folded?[1] ?? joinedKeys?[0] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then

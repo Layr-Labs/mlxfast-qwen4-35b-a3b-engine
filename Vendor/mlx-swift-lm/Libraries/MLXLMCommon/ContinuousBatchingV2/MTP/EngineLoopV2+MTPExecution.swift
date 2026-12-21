@@ -221,7 +221,7 @@ enum CBv2WidePrewarm {
 
     private static func claim(id: CBv2RequestID, width target: Int, generated: Int) -> Int? {
         var widths: Set<Int> = []
-        if let done, done.id == id, generated > done.generated { widths = done.widths }
+        if let done, done.id == id, generated > done.generated || (generated == done.generated && generated > 0) { widths = done.widths }
         guard widths.insert(target).inserted else { return nil }
         done = (id, generated, widths)
         return target

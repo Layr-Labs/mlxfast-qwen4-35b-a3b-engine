@@ -127,9 +127,17 @@ extension EngineLoopV2 {
                 id: id, generated: record.generatedTokenCount,
                 maxTokens: record.request.maxTokens, preferredWidth: preferred)
         else { return }
-        server.cbv2PrewarmWideVerify(width: width) {
+        func stillBusy() -> Bool {
             var ready = false
             return _mlx_array_is_available(&ready, pending.ctx) == 0 && !ready
+        }
+        server.cbv2PrewarmWideVerify(width: width, while: stillBusy)
+        if width < CBv2CopiedWide.maximumWidth, stillBusy(),
+            let followUp = CBv2WidePrewarm.claim(
+                id: id, after: width, generated: record.generatedTokenCount + 1,
+                maxTokens: record.request.maxTokens)
+        {
+            server.cbv2PrewarmWideVerify(width: followUp, while: stillBusy)
         }
     }
 

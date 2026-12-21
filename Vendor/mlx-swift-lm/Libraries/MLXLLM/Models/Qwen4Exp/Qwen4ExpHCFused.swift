@@ -2806,16 +2806,19 @@ private let quadUpmixSource = """
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint off = row * 64 + lane * 2;
-        const uchar4 lo = as_type<uchar4>(w[off]);
-        const uchar4 hi = as_type<uchar4>(w[off + 1]);
+        const uint2 pw = uint2(w[off], w[off + 1]);
+        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
         const float scale = float(scales[row * 4 + lane / 8]);
         const float bias = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
         for (int t = 0; t < TOKENS; ++t) {
             // hcu_qdot<8, 8>, then the original one-block accumulation.
             float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lo[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
             float result = 0.0f;
             result += scale * accum + sum[t] * bias;
             const T up = T(simd_sum(result));
@@ -2872,8 +2875,11 @@ private let pairedUpmixSource = """
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint off = row * 64 + lane * 2;
-        const uchar4 lo = as_type<uchar4>(w[off]);
-        const uchar4 hi = as_type<uchar4>(w[off + 1]);
+        const uint2 pw = uint2(w[off], w[off + 1]);
+        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
         const float scale = float(scales[row * 4 + lane / 8]);
         const float bias = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
@@ -2881,8 +2887,8 @@ private let pairedUpmixSource = """
             if (first + t >= TOKENS) continue;
             // hcu_qdot<8, 8>, then the original one-block accumulation.
             float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lo[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
             float result = 0.0f;
             result += scale * accum + sum[t] * bias;
             up[t][s] = T(simd_sum(result));
@@ -2925,11 +2931,22 @@ private let windowProjectionStockHeader = """
         for (int u = 0; u < step; ++u) {
             const uint b = sg * step + u;
             const uint col = (b * 32 + lane) * N;
-            uchar4 q[R][N / 4];
+            float4 q[R][N / 4];
             float s[R], bias[R];
             for (int r = 0; r < R; ++r) {
                 const uint p = (row0 + r) * 8192 + col;
-                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                if (N == 8) {
+                    const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                    q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                } else {
+                    const uint pw1 = w[p >> 2u];
+                    const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                }
                 s[r] = float(scales[p / 64]);
                 bias[r] = float(biases[p / 64]);
             }
@@ -3114,11 +3131,22 @@ enum Qwen4ExpHCWindowHoist {
                 for (int u = 0; u < step; ++u) {
                     const uint b = sg * step + u;
                     const uint col = (b * 32 + lane) * N;
-                    uchar4 q[R][N / 4];
+                    float4 q[R][N / 4];
                     float s[R], bias[R];
                     for (int r = 0; r < R; ++r) {
                         const uint p = (row0 + r) * 8192 + col;
-                        for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                        if (N == 8) {
+                            const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                            const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                            const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                            q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                        } else {
+                            const uint pw1 = w[p >> 2u];
+                            const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                            const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                        }
                         s[r] = float(scales[p / 64]);
                         bias[r] = float(biases[p / 64]);
                     }
@@ -3134,14 +3162,20 @@ enum Qwen4ExpHCWindowHoist {
             with: """
                     float lead[W * R] = {};
                     // Every block's weight words, scales and biases first: one memory round trip, not `step`.
-                    uchar4 qa[step][R][N / 4];
+                    uint qa[step][R][N / 4];
                     float sa[step][R], ba[step][R];
                     _Pragma("clang loop unroll(full)")
                     for (int u = 0; u < step; ++u) {
                         const uint col = ((sg * step + u) * 32 + lane) * N;
                         for (int r = 0; r < R; ++r) {
                             const uint p = (row0 + r) * 8192 + col;
-                            for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
+                            if (N == 8) {
+                                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                                qa[u][r][0] = pw.x;
+                                qa[u][r][N / 4 - 1] = pw.y;
+                            } else {
+                                qa[u][r][0] = w[p >> 2u];
+                            }
                             sa[u][r] = float(scales[p / 64]);
                             ba[u][r] = float(biases[p / 64]);
                         }
@@ -3150,10 +3184,21 @@ enum Qwen4ExpHCWindowHoist {
                     for (int u = 0; u < step; ++u) {
                         const uint b = sg * step + u;
                         const uint col = (b * 32 + lane) * N;
-                        uchar4 q[R][N / 4];
+                        float4 q[R][N / 4];
                         float s[R], bias[R];
                         for (int r = 0; r < R; ++r) {
-                            for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                            if (N == 8) {
+                                const uint2 pw = uint2(qa[u][r][0], qa[u][r][N / 4 - 1]);
+                                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                            } else {
+                                const uint pw1 = qa[u][r][0];
+                                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                            }
                             s[r] = sa[u][r];
                             bias[r] = ba[u][r];
                         }
@@ -4306,7 +4351,10 @@ static __attribute__((always_inline)) inline void hc_lane_project(
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         c[0] = float4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = float4(ev.z, od.z, ev.w, od.w);
       } else {
-        c[0] = float4(half4(as_type<uchar4>(w[rr * 2048u + wi])));
+        const uint pw1 = w[rr * 2048u + wi];
+        const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        c[0] = float4(ev.x, od.x, ev.y, od.y);
       }
       const float sc = float(scales[rr * 128u + grp]), bi = float(biases[rr * 128u + grp]);
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
