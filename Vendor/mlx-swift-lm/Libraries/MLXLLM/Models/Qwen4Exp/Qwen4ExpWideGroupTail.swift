@@ -29,6 +29,14 @@ enum Qwen4ExpWideGroupTail {
     /// `DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT=0` keeps the monolithic `r2s2n16` projection.
     static let splitEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_GROUPED_TAIL_SPLIT")
 
+    struct SplitSchedule {
+        let r: Int
+        let s: Int
+        let nr: Int
+        let packetBand: Bool
+        let rotated: Bool
+    }
+
     /// The launches over `rows` rows. `form`: 0 dense routed scales and
     /// biases, 1 interleaved `(scale, bias)` words, 2 `SB20i` packets.
     /// When `sharedProj != nil`, `sharedProj` produces `ys` and `proj` runs
@@ -38,10 +46,14 @@ enum Qwen4ExpWideGroupTail {
         let sharedProj: Launch?
         // Optional replacement for sharedProj + reduce on a split winner.
         var sharedReduce: Launch? = nil
+        var sharedReductionFolded: Bool? = nil
         let proj: Launch
+        var longProjection: Launch? = nil
         let reduce: Launch
         let form: Int
         let rows: Int
+        var packetSlots = 4
+        var splitSchedule: SplitSchedule? = nil
     }
 
     /// Monolithic row groups raced at load: rows per step `r`, SIMD groups per
@@ -113,15 +125,20 @@ enum Qwen4ExpWideGroupTail {
     /// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
     /// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
     static func splitLaunches(
-        rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false, rotated: Bool = false
+        rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false,
+        rotated: Bool = false, packetSlots: Int = 4, splitPackets: Bool = false
     ) -> Launches? {
         guard !rotated || (rows >= 96 && form != 2 && packetBand && r == 4 && s == 2 && nr == 16),
             enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
+            packetSlots == 4 || (packetSlots == 8 && rows >= 64),
+            !splitPackets || packetSlots == 8,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
+        let long = packetSlots == 8
         let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
             + (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + splitPacketHeader
+            + (long ? Qwen4ExpWideExpertPackets.downHeader : "")
         let routed: [String]
         switch form {
         case 0: routed = ["s_r", "b_r"]
@@ -139,14 +156,19 @@ enum Qwen4ExpWideGroupTail {
             outputNames: ["ys"], source: splitSharedSource, header: header,
             ensureRowContiguous: true)
         let routedKernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_routed_pkt" + (rotated ? "_rot" : "") + suffix + (tall ? "_tall" : ""),
+            name: "qwen4_wide_group_tail_routed_pkt" + (rotated ? "_rot" : "")
+                + (long ? "_eight" : "") + suffix + (tall ? "_tall" : ""),
             inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
-            outputNames: ["yp"], source: splitRoutedSource, header: header,
+            outputNames: ["yp"], source: long ? Qwen4ExpWideExpertPackets.downSource : splitRoutedSource,
+            header: header,
             ensureRowContiguous: true)
         let reduce = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_reduce", inputNames: ["yp", "ys", "gate"],
+            name: splitPackets ? "qwen4_wide_group_tail_reduce_partitioned" : "qwen4_wide_group_tail_reduce",
+            inputNames: ["yp", "ys", "gate"] + (splitPackets ? ["yp_long", "slot_kind"] : []),
             outputNames: ["y"], source: reduceSource,
-            header: Qwen4ExpMoEFrontDedup.frontDedupHeader, ensureRowContiguous: true)
+            header: Qwen4ExpMoEFrontDedup.frontDedupHeader
+                + (splitPackets ? "\n#define QWEN4_GT_PARTITIONED_FINISH 1\n" : ""),
+            ensureRowContiguous: true)
         let originalJobs = loopPackets && s >= 2 ? (s == 4 ? min(112, 3 * rows) : min(160, 2 * rows + 32)) : (tall ? (8 * rows + 768) / 4 : 256)
         // Visit a single down-projection tile over a contiguous band of
         // expert packets. Pad only the dispatch grid, never the data.
@@ -154,25 +176,43 @@ enum Qwen4ExpWideGroupTail {
         let oldBand = maxJobs % 8 == 0 && s >= 2 && tall ? 8 : 1
         let band = rotated && rows == 128 ? 128 : (packetBand ? (tall ? 64 : 16) : oldBand)
         guard maxJobs % band == 0 else { return nil }
-        let tiles = 2048 / (r * s * nr)
+        func projection(r: Int, s: Int, nr: Int, jobs: Int, band: Int, part: Int) -> Launch {
+            let tiles = 2048 / (r * s * nr)
+            return routedKernel.prepare(
+                template: [("T", DType.bfloat16), ("N", 2048), ("R", r), ("S", s), ("NR", nr),
+                           ("TALL", tall ? 1 : 0), ("JG", jobs), ("BAND", band)]
+                    + (long ? [("CAP", Qwen4ExpWideExpertPackets.capacity(rows: rows)), ("PART", part)] : []),
+                grid: (32, s, tiles * jobs), threadGroup: (32, s, 1),
+                outputShapes: [[8 * rows, 2048]], outputDTypes: [.bfloat16])
+        }
         return Launches(
-            route: routeLaunch(rows: rows, name: "qwen4_wide_group_tail_route"),
+            route: routeLaunch(
+                rows: rows, name: "qwen4_wide_group_tail_route", packetSlots: packetSlots, split: splitPackets),
             sharedProj: sharedKernel.prepare(
                 template: [("T", DType.bfloat16), ("SG", shSG)],
                 grid: (32, shSG, shTiles * shGroups), threadGroup: (32, shSG, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
-            proj: routedKernel.prepare(
-                template: [
-                    ("T", DType.bfloat16), ("N", 2048), ("R", r), ("S", s), ("NR", nr),
-                    ("TALL", tall ? 1 : 0), ("JG", maxJobs), ("BAND", band),
-                ],
-                grid: (32, s, tiles * maxJobs), threadGroup: (32, s, 1),
-                outputShapes: [[8 * rows, 2048]], outputDTypes: [.bfloat16]),
+            proj: projection(r: r, s: s, nr: nr, jobs: maxJobs, band: band, part: splitPackets ? 1 : 0),
+            longProjection: splitPackets ? projection(r: 2, s: 2, nr: 8, jobs: 48, band: 8, part: 2) : nil,
             reduce: reduce.prepare(
                 template: [("T", DType.bfloat16), ("N", 2048)],
                 grid: (rows * 512, 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16]),
-            form: form, rows: rows)
+            form: form, rows: rows, packetSlots: packetSlots,
+            splitSchedule: SplitSchedule(r: r, s: s, nr: nr, packetBand: packetBand, rotated: rotated))
+    }
+
+    static func withEightSlots(_ prior: Launches, split: Bool) -> Launches? {
+        guard let s = prior.splitSchedule, var next = splitLaunches(
+            rows: prior.rows, form: prior.form, r: s.r, s: s.s, nr: s.nr,
+            packetBand: s.packetBand, rotated: s.rotated, packetSlots: 8, splitPackets: split)
+        else { return nil }
+        if split, let folded = prior.sharedReductionFolded {
+            next.sharedReduce = sharedReduceLaunch(rows: prior.rows, folded: folded, splitPackets: true)
+        } else {
+            next.sharedReduce = prior.sharedReduce
+        }
+        return next
     }
 
     /// The stock wide tail's inputs, in its order:
@@ -180,12 +220,14 @@ enum Qwen4ExpWideGroupTail {
     /// `packets`: the grouped front's, for the same ids; nil cuts them here.
     static func run(
         _ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil,
-        original: (MLXArray, MLXArray)? = nil
+        original: (MLXArray, MLXArray)? = nil, routedLong: MLXArray? = nil
     ) -> MLXArray? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
         let r = packets ?? l.route([a[5]])
-        guard r.count == 3 else { return nil }
+        guard r.count == (l.longProjection == nil ? 3 : 4) else { return nil }
+        let words = l.packetSlots == 8 ? 4 : (l.rows > 32 ? 2 : 1)
+        guard r[1].size == words * r[0].size else { return nil }
         if let sharedProj = l.sharedProj {
             let metadata: [MLXArray]
             if l.form == 0, a[7].dtype == .uint32 {
@@ -197,15 +239,19 @@ enum Qwen4ExpWideGroupTail {
                 metadata = Array(a[7 ..< 7 + routedCount])
             }
             let ys = l.sharedReduce == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
-            let yp = l.proj(
-                [a[4], a[6]] + metadata
-                    + [a[7 + routedCount], r[0], r[1], r[2]])
+            let projectionInputs = [a[6]] + metadata + [a[7 + routedCount], r[0], r[1], r[2]]
+            let yp = l.proj([a[4]] + projectionInputs)
             guard yp.count == 1 else { return nil }
+            var extra = [MLXArray]()
+            if let long = l.longProjection {
+                guard let routedLong, let y = long([routedLong] + projectionInputs).first else { return nil }
+                extra = [y, r[3]]
+            }
             if let finish = l.sharedReduce {
-                return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]]).first
+                return finish([a[0], a[1], a[2], a[3], yp[0], a[8 + routedCount]] + extra).first
             }
             guard let ys, ys.count == 1 else { return nil }
-            return l.reduce([yp[0], ys[0], a[8 + routedCount]]).first
+            return l.reduce([yp[0], ys[0], a[8 + routedCount]] + extra).first
         }
         let p = l.proj(
             [a[0], a[1], a[2], a[3], a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
@@ -336,6 +382,7 @@ enum Qwen4ExpWideGroupTail {
                 let name = folded ? "folded finish" : "shared reduction"
                 var fused = incumbent
                 fused.sharedReduce = sharedReduceLaunch(rows: rows, folded: folded)
+                fused.sharedReductionFolded = folded
                 // Carry the same original BF16 pair into both sides of this
                 // comparison if the rotated projection replaced SB20i.
                 let useOriginal = form == 2 && incumbent.form == 0
@@ -634,7 +681,10 @@ enum Qwen4ExpWideGroupTail {
 
     /// Expert packets over `rows` rows: `routeSource` up to 32 rows, else
     /// `tallRouteSource`, whose slot ids take 16 bits (two words per packet).
-    static func routeLaunch(rows: Int, name: String) -> Launch {
+    static func routeLaunch(rows: Int, name: String, packetSlots: Int = 4, split: Bool = false) -> Launch {
+        if packetSlots == 8 {
+            return Qwen4ExpWideExpertPackets.routeLaunch(rows: rows, split: split)
+        }
         let tall = rows > 32
         let kernel = MLXFast.metalKernel(
             name: name + (packetOffsets ? "_packet_offsets" : (tall ? "_tall" : "")), inputNames: ["idx"],
@@ -949,14 +999,16 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    static func sharedReduceLaunch(rows: Int, folded: Bool = false) -> Launch {
+    static func sharedReduceLaunch(rows: Int, folded: Bool = false, splitPackets: Bool = false) -> Launch {
         let extra = folded ? "#define QWEN4_GT_FOLDED_FINISH 1\n" : ""
+        let partitioned = splitPackets ? "#define QWEN4_GT_PARTITIONED_FINISH 1\n" : ""
+        let name = folded ? "qwen4_wide_group_tail_folded_finish" : "qwen4_wide_group_tail_shared_reduce"
         let kernel = MLXFast.metalKernel(
-            name: folded ? "qwen4_wide_group_tail_folded_finish" : "qwen4_wide_group_tail_shared_reduce",
-            inputNames: ["xs", "w_s", "s_s", "b_s", "yp", "gate"],
+            name: name + (splitPackets ? "_partitioned" : ""),
+            inputNames: ["xs", "w_s", "s_s", "b_s", "yp", "gate"] + (splitPackets ? ["yp_long", "slot_kind"] : []),
             outputNames: ["y"], source: splitSharedSource,
             header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header
-                + "\n#define QWEN4_GT_SHARED_REDUCE 1\n" + extra, ensureRowContiguous: true)
+                + "\n#define QWEN4_GT_SHARED_REDUCE 1\n" + extra + partitioned, ensureRowContiguous: true)
         let sg = folded ? 8 : 2
         let tiles = folded ? 32 : 64
         return kernel.prepare(
@@ -1124,7 +1176,13 @@ enum Qwen4ExpWideGroupTail {
             T out = T(0.0f);
             _Pragma("clang loop unroll(full)")
             for (uint h = 0; h < 8u; ++h) {
-              out = T(float(out) + float(yp[(token * 8u + h) * 2048u + c]));
+              const uint slot = token * 8u + h;
+              #ifdef QWEN4_GT_PARTITIONED_FINISH
+              const device T* down = slot_kind[slot] ? yp_long : yp;
+              #else
+              const device T* down = yp;
+              #endif
+              out = T(float(out) + float(down[slot * 2048u + c]));
             }
             {
               #pragma clang fp reassociate(off)
@@ -1205,7 +1263,12 @@ enum Qwen4ExpWideGroupTail {
         bfloat4 acc = bfloat4(bfloat(0.0f));
         _Pragma("clang loop unroll(full)")
         for (uint k = 0; k < 8u; ++k) {
-          const bfloat4 v = as_type<bfloat4>(((const device uint2*)yp)[base + k * stride]);
+          #ifdef QWEN4_GT_PARTITIONED_FINISH
+          const device T* down = slot_kind[t * 8u + k] ? yp_long : yp;
+          #else
+          const device T* down = yp;
+          #endif
+          const bfloat4 v = as_type<bfloat4>(((const device uint2*)down)[base + k * stride]);
           acc = bfloat4(float4(acc) + float4(v));
         }
         const bfloat4 shared = as_type<bfloat4>(((const device uint2*)ys)[i]);

@@ -941,8 +941,12 @@ enum Qwen4ExpPairExperts {
 extension Qwen4ExpPairExperts {
     static var wideWindows: Int { CBv2CopiedWide.widths.first.map { $0 / 4 } ?? 0 }
     private static let wideLock = NSLock()
-    nonisolated(unsafe) private static var wideSelected:
-        [Int: (front: Launch, tail: Launch, sb: Bool, sb20i: Bool, route: Launch?, sums: Launch?, sharedFour: Launch?)] = [:]
+    private typealias WideSelection = (
+        front: Launch, tail: Launch, sb: Bool, sb20i: Bool,
+        route: Launch?, sums: Launch?, sharedFour: Launch?
+    )
+    nonisolated(unsafe) private static var wideSelected: [Int: WideSelection] = [:]
+    nonisolated(unsafe) private static var wideEightPackets: [Int: Qwen4ExpWideExpertPackets.Plan] = [:]
     nonisolated(unsafe) static var wideServed = 0
 
     static func wideIsServed(windows: Int) -> Bool {
@@ -994,14 +998,25 @@ extension Qwen4ExpPairExperts {
     /// path is published only after checking scores and expert outputs.
     static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
         let rows = x.ndim == 3 ? x.dim(1) : 0
-        guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
-            let sel = wideLock.withLock({ wideSelected[rows / 4] }),
-            let banks = ExpertBanks(block),
+        guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16
+        else { return nil }
+        let plans = wideLock.withLock { (wideSelected[rows / 4], wideEightPackets[rows]) }
+        guard let sel = plans.0 else { return nil }
+        return wideExperts(block, x, rows: rows, selection: sel, eight: plans.1)
+            ?? (plans.1 == nil ? nil : wideExperts(block, x, rows: rows, selection: sel, eight: nil))
+    }
+
+    private static func wideExperts(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray, rows: Int,
+        selection sel: WideSelection, eight: Qwen4ExpWideExpertPackets.Plan?
+    ) -> [MLXArray]? {
+        guard let banks = ExpertBanks(block),
             let logits = Qwen4ExpRouterGEMV.applyWide(block.gate, x)
         else { return nil }
         let f: [MLXArray]
         var packets: [MLXArray]?
-        if let gf = Qwen4ExpWideGroupFront.served(rows: rows) {
+        var routedLong: MLXArray?
+        if let gf = eight?.front ?? Qwen4ExpWideGroupFront.served(rows: rows) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
             let routed = banks.routed.gateUp
@@ -1009,6 +1024,7 @@ extension Qwen4ExpPairExperts {
             guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs) else { return nil }
             f = grouped.outputs
             packets = grouped.packets
+            routedLong = grouped.routedLong
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1030,6 +1046,13 @@ extension Qwen4ExpPairExperts {
             tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         tailInputs += [f[4], f[1]]
+        if let eight {
+            return Qwen4ExpWideGroupTail.run(
+                eight.tail, tailInputs, packets: packets,
+                original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil,
+                routedLong: routedLong
+            ).map { [$0.reshaped(1, rows, 2048)] }
+        }
         let out = Qwen4ExpWideGroupTail.served(rows: rows)
             .flatMap {
                 Qwen4ExpWideGroupTail.run(
@@ -1040,8 +1063,101 @@ extension Qwen4ExpPairExperts {
         return [out[0].reshaped(1, rows, 2048)]
     }
 
+    /// Race the complete front-to-down graph, including the common route and
+    /// shared path, over several banks. Closely related rows exercise packet
+    /// reuse, while independent rows expose the cost of the short-packet path.
+    private static func prepareWideEightPackets(_ model: Qwen4ExpTextModelInner, rows: Int) {
+        let n = rows / 4
+        guard Qwen4ExpWideExpertPackets.enabled, rows >= 64,
+            let sel = wideLock.withLock({ wideSelected[n] }),
+            let front = Qwen4ExpWideGroupFront.served(rows: rows),
+            let tail = Qwen4ExpWideGroupTail.served(rows: rows), tail.splitSchedule != nil
+        else { return }
+        let layers = spread(model.layers, count: min(12, model.layers.count))
+        let batch = min(layers.count, 4)
+        guard batch > 0 else { return }
+        func report(_ text: String) {
+            FileHandle.standardError.write(Data("[qwen4-wide-expert-packets] W=\(rows) \(text)\n".utf8))
+        }
+        let cases = layers.enumerated().map { i, layer in
+            let keys = MLXRandom.split(key: MLXRandom.key(UInt64(0x4550_0000 + rows * 16 + i)), into: 2)
+            let noise = MLXRandom.normal([1, rows, 2048], key: keys[0])
+            let x: MLXArray
+            if i % batch < 2 {
+                let stride = 5 + (i / batch * 2 + i % batch) % 4
+                let groups = (rows + stride - 1) / stride
+                let base = MLXRandom.normal([1, groups, 2048], key: keys[1])
+                let rowToGroup = MLXArray((0 ..< rows).map { Int32($0 / stride) })
+                x = take(base, rowToGroup, axis: 1) + noise * 0.2
+            } else {
+                x = noise
+            }
+            return (layer.mlp, x.asType(.bfloat16))
+        }
+        do { try checkedEval(cases.map(\.1)) }
+        catch { report("input evaluation failed: \(error)"); return }
+
+        let checkLayers = spread(model.layers)
+        var candidates = [(name: String, plan: Qwen4ExpWideExpertPackets.Plan)]()
+        for split in Qwen4ExpWideExpertPackets.splitEnabled ? [false, true] : [false] {
+            let name = split ? "partitioned" : "mixed"
+            guard let candidateFront = Qwen4ExpWideGroupFront.withEightSlots(front, split: split),
+                let candidateTail = Qwen4ExpWideGroupTail.withEightSlots(tail, split: split)
+            else { continue }
+            let plan = Qwen4ExpWideExpertPackets.Plan(front: candidateFront, tail: candidateTail)
+            let prior = candidates.last?.plan
+            let faster: Bool
+            do {
+                faster = try withError { error -> Bool in
+                    guard try Qwen4ExpWideGroupFront.checkEightSlots(
+                        candidateFront, against: front, blocks: checkLayers.map(\.mlp))
+                    else { report("\(name) front bit mismatch"); return false }
+                    for (block, x) in cases {
+                        guard let reference = wideExperts(block, x, rows: rows, selection: sel, eight: nil),
+                            let got = wideExperts(block, x, rows: rows, selection: sel, eight: plan),
+                            try Qwen4ExpExpertFront.matches(reference, got)
+                        else { report("\(name) bit mismatch"); return false }
+                    }
+                    try error.check()
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide expert eight slots \(name) rows=\(rows)", outputs: batch,
+                        timeGraphConstruction: false, trials: 18, cutoff: 0.98
+                    ) { alt, i in
+                        var outputs = [MLXArray]()
+                        for j in 0 ..< batch {
+                            let (block, x) = cases[(i * batch + j) % cases.count]
+                            guard let y = wideExperts(block, x, rows: rows, selection: sel, eight: alt ? plan : prior)
+                            else { return [] }
+                            outputs += y
+                        }
+                        return outputs
+                    }
+                }
+            } catch {
+                report("\(name) check failed: \(String(describing: error).prefix(250))")
+                continue
+            }
+            if faster { candidates.append((name, plan)) }
+        }
+        for candidate in candidates.reversed() {
+            wideLock.withLock { wideEightPackets[rows] = candidate.plan }
+            for layer in model.layers { layer.wideExperts.reset(windows: n) }
+            if attempt({ try wideMatches(checkLayers, windows: n, requiring: candidate.plan) ? true : nil }) == true {
+                report("\(candidate.name) eight-slot plan selected")
+                return
+            }
+            _ = wideLock.withLock { wideEightPackets.removeValue(forKey: rows) }
+            for layer in model.layers { layer.wideExperts.reset(windows: n) }
+            report("\(candidate.name) full-path bit check failed")
+        }
+        report("kept four-slot plan")
+    }
+
     fileprivate static func prepareWide(_ model: Qwen4ExpTextModelInner, tailLabel: String?, tailSB20: Bool) -> (sb: Bool, sb20i: Bool) {
-        wideLock.withLock { wideSelected = [:] }
+        wideLock.withLock {
+            wideSelected = [:]
+            wideEightPackets = [:]
+        }
         for l in model.layers { l.wideExperts.reset() }
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
@@ -1185,6 +1301,7 @@ extension Qwen4ExpPairExperts {
                         }
                     }
                 }
+                prepareWideEightPackets(model, rows: rows)
                 _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
             } else {
@@ -1202,7 +1319,10 @@ extension Qwen4ExpPairExperts {
         FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
     }
-    private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
+    private static func wideMatches(
+        _ layers: [Qwen4ExpDecoderLayer], windows n: Int,
+        requiring plan: Qwen4ExpWideExpertPackets.Plan? = nil
+    ) throws -> Bool {
         for (i, l) in layers.enumerated() {
             for (j, f) in [Float(1), 4, 0.05, 1].enumerated() {
                 let x = (MLXRandom.normal([1, 4 * n, 2048], key: MLXRandom.key(UInt64(0x5749_4400 + 64 * n + 8 * i + j))) * f).asType(.bfloat16)
@@ -1218,8 +1338,15 @@ extension Qwen4ExpPairExperts {
                     try Qwen4ExpExpertFront.matches([concatenated(reference, axis: 0)], [routed])
                 else { return false }
                 let want = [concatenated(ws.map { l.mlp($0) }, axis: 1)]
-                guard let got = wideExperts(l.mlp, input),
-                    try Qwen4ExpExpertFront.matches(want, got)
+                // A serving fallback cannot qualify the proposed packet plan.
+                let result: [MLXArray]?
+                if let plan {
+                    guard let sel = wideLock.withLock({ wideSelected[n] }) else { return false }
+                    result = wideExperts(l.mlp, input, rows: 4 * n, selection: sel, eight: plan)
+                } else {
+                    result = wideExperts(l.mlp, input)
+                }
+                guard let got = result, try Qwen4ExpExpertFront.matches(want, got)
                 else { return false }
                 for _ in 0 ..< 2 {
                     guard let tr = l.wideExperts.run(l.mlp, input),

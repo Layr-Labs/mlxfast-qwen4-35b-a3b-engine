@@ -51,9 +51,10 @@ enum Qwen4ExpWideGroupFront {
         var sharedFourSum8: Launch?
         var prep: Launch
         let proj: Launch
+        var longProjection: Launch? = nil
         let rows: Int
         let packetBand: Int
-        var paired: (projection: Launch, bank: Coefficients)?
+        var paired: (projection: Launch, long: Launch?, bank: Coefficients, vector: Bool)?
     }
 
     /// The four scale/bias pairs consumed at one position of a packet tile,
@@ -225,11 +226,14 @@ enum Qwen4ExpWideGroupFront {
 
     static func launches(
         rows: Int, shared: Launch, packetBand: Int = 0, coefficients: Coefficients? = nil,
-        vectorPairs: Bool = false
+        vectorPairs: Bool = false, packetSlots: Int = 4, split: Bool = false
     ) -> Launches? {
         guard enabled, rows % 4 == 0, (16 ... 128).contains(rows),
+            packetSlots == 4 || (packetSlots == 8 && rows >= 64),
+            !split || packetSlots == 8,
             let routerKernel, let base = Qwen4ExpExpertFront.wideGroupedHeader()
         else { return nil }
+        let long = packetSlots == 8
         let header = base + "\n" + Qwen4ExpLaneSums.header + "\n" + packetHeader
         let tall = rows > 32
         // Assign adjacent gate/up row pairs to independent SIMD groups.
@@ -251,18 +255,34 @@ enum Qwen4ExpWideGroupFront {
         let runLength = grouped ? (tall ? 1 : 2) : 4
         guard stride % band == 0, (256 / sg) % runLength == 0 else { return nil }
         let projText: String
-        if tall || compact {
+        if long {
+            projText = Qwen4ExpWideExpertPackets.frontSource
+        } else if tall || compact {
             guard let text = Qwen4ExpWideGroupTail.tallSource(
                 projSource, count: "tiles", z: "z", shortSlots: compact) else { return nil }
             projText = text
         } else {
             projText = projSource
         }
-        let route = Qwen4ExpWideGroupTail.routeLaunch(rows: rows, name: "qwen4_wide_group_front_route")
+        let route = Qwen4ExpWideGroupTail.routeLaunch(
+            rows: rows, name: "qwen4_wide_group_front_route", packetSlots: packetSlots, split: split)
         let proj = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_packets" + (compact ? "_compact" : tiled ? "_tiled" : tall ? "_tall" : ""),
+            name: "qwen4_wide_group_front_packets" + (long ? "_eight" : "")
+                + (compact ? "_compact" : tiled ? "_tiled" : tall ? "_tall" : ""),
             inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
-            outputNames: ["yr"], source: projText, header: header, ensureRowContiguous: true)
+            outputNames: ["yr"], source: projText,
+            header: header + (long ? "\n#define QWEN4_GF_COEFF false\n" + Qwen4ExpWideExpertPackets.frontHeader : ""),
+            ensureRowContiguous: true)
+        func projection(
+            _ kernel: MLXFast.MLXFastKernel, groups: Int, jobs: Int, band: Int, run: Int, part: Int
+        ) -> Launch {
+            let channels = part == 2 ? 512 : 256
+            return kernel.prepare(
+                template: [("T", DType.bfloat16), ("SG", groups), ("JG", jobs), ("BAND", band), ("TILE_RUN", run)]
+                    + (long ? [("CAP", Qwen4ExpWideExpertPackets.capacity(rows: rows)), ("PART", part)] : []),
+                grid: (32, groups, (channels / groups) * (tall || compact ? jobs : 256)),
+                threadGroup: (32, groups, 1), outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16])
+        }
         var plan = Launches(
             router: routerKernel.prepare(
                 template: [("T", DType.bfloat16)],
@@ -277,11 +297,8 @@ enum Qwen4ExpWideGroupFront {
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[1, rows, 2048], [rows, 128]],
                 outputDTypes: [.bfloat16, .float32]),
-            proj: proj.prepare(
-                template: [("T", DType.bfloat16), ("SG", sg), ("JG", stride),
-                           ("BAND", band), ("TILE_RUN", runLength)],
-                grid: (32, sg, (256 / sg) * (tall || compact ? stride : 256)), threadGroup: (32, sg, 1),
-                outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]),
+            proj: projection(proj, groups: sg, jobs: stride, band: band, run: runLength, part: split ? 1 : 0),
+            longProjection: split ? projection(proj, groups: 8, jobs: 32, band: 8, run: 1, part: 2) : nil,
             rows: rows, packetBand: packetBand)
         guard !vectorPairs || (rows >= 96 && tiled && coefficients != nil) else { return nil }
         if let coefficients {
@@ -320,23 +337,59 @@ enum Qwen4ExpWideGroupFront {
                 packedHeader = header.replacingOccurrences(of: scalar, with: pair)
             }
             let grouped = MLXFast.metalKernel(
-                name: "qwen4_wide_group_front_pair_coeff_" + (vectorPairs ? "vector" : (compact ? "compact" : "tiled")),
+                name: "qwen4_wide_group_front_pair_coeff_" + (long ? "eight_" : "")
+                    + (vectorPairs ? "vector" : (compact ? "compact" : "tiled")),
                 inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "jobs", "slots", "job_count"],
                 outputNames: ["yr"], source: projText,
-                header: packedHeader,
+                header: packedHeader
+                    + (long ? "\n#define QWEN4_GF_COEFF true\n" + Qwen4ExpWideExpertPackets.frontHeader : ""),
                 ensureRowContiguous: true)
             // With the vector load keep sixteen groups on a narrow stripe
             // and admit nine bands of 32 packets before the next job pass.
             let groups = vectorPairs ? 16 : sg
             let jobs = vectorPairs ? 288 : stride
-            plan.paired = (grouped.prepare(
-                template: [("T", DType.bfloat16), ("SG", groups), ("JG", jobs),
-                           ("BAND", vectorPairs ? 32 : band), ("TILE_RUN", vectorPairs ? 1 : runLength)],
-                grid: (32, groups, (256 / groups) * (tall || compact ? jobs : 256)),
-                threadGroup: (32, groups, 1),
-                outputShapes: [[8 * rows, 512]], outputDTypes: [.bfloat16]), coefficients)
+            plan.paired = (
+                projection(grouped, groups: groups, jobs: jobs, band: vectorPairs ? 32 : band,
+                           run: vectorPairs ? 1 : runLength, part: split ? 1 : 0),
+                split ? projection(grouped, groups: 8, jobs: 32, band: 8, run: 1, part: 2) : nil,
+                coefficients, vectorPairs)
         }
         return plan
+    }
+
+    static func withEightSlots(_ prior: Launches, split: Bool) -> Launches? {
+        guard var next = launches(
+            rows: prior.rows, shared: prior.shared, packetBand: prior.packetBand,
+            coefficients: prior.paired?.bank, vectorPairs: prior.paired?.vector ?? false,
+            packetSlots: 8, split: split)
+        else { return nil }
+        next.sharedFour = prior.sharedFour
+        next.sharedFourSum8 = prior.sharedFourSum8
+        next.prep = prior.prep
+        return next
+    }
+
+    /// Compare the routed activations before the down projection can round
+    /// away a difference. The boundary route includes all four long counts.
+    static func checkEightSlots(
+        _ candidate: Launches, against prior: Launches, blocks: [Qwen35SparseMoeBlock]
+    ) throws -> Bool {
+        for (i, block) in blocks.enumerated() {
+            guard let banks = bankInputs(block) else { return false }
+            for (j, route) in [Route.packetBoundaries, .same, .singles, .mixed].enumerated() {
+                let x = frontInputs(
+                    banks, rows: prior.rows, route: route, seed: 0x4550_4300 + 16 * i + j,
+                    scale: i.isMultiple(of: 2) ? 1 : 1e-36)
+                guard let want = run(prior, x), let alternate = runWithPackets(candidate, x) else { return false }
+                var got = alternate.outputs
+                if let routedLong = alternate.routedLong {
+                    let long = alternate.packets[3].reshaped([-1, 1]) .!= 0
+                    got[2] = which(long, routedLong, got[2])
+                }
+                guard try Qwen4ExpExpertFront.matches(want, got) else { return false }
+            }
+        }
+        return true
     }
 
     /// The stock front's inputs: `x, w_g, s_g, b_g, w_u, s_u, b_u, w_l, s_l,
@@ -349,7 +402,7 @@ enum Qwen4ExpWideGroupFront {
     /// accepts: both cut them from the same ids with the same source.
     static func runWithPackets(
         _ l: Launches, _ a: [MLXArray]
-    ) -> (outputs: [MLXArray], packets: [MLXArray])? {
+    ) -> (outputs: [MLXArray], packets: [MLXArray], routedLong: MLXArray?)? {
         guard a.count == 14 else { return nil }
         let x = a[0], w_r = a[10], s_r = a[11], b_r = a[12], logits = a[13]
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
@@ -363,6 +416,7 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
+        let packetOutputs = l.longProjection == nil ? 3 : 4
         if let fourSum8 {
             scaled = l.prep([x])
             guard scaled.count == 3 else { return nil }
@@ -371,7 +425,7 @@ enum Qwen4ExpWideGroupFront {
                 guard shared.count == 2 else { return nil }
             }
             packets = l.route([ids])
-            guard packets.count == 3 else { return nil }
+            guard packets.count == packetOutputs else { return nil }
             if shared.isEmpty {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
                 shared = fourSum8([late, scaled[2]] + a[1 ..< 10])
@@ -383,7 +437,7 @@ enum Qwen4ExpWideGroupFront {
                 guard shared.count == (four == nil ? 5 : 2) else { return nil }
             }
             packets = l.route([ids])
-            guard packets.count == 3 else { return nil }
+            guard packets.count == packetOutputs else { return nil }
             scaled = l.prep([x])
             guard scaled.count == 2 else { return nil }
             if shared.isEmpty, let four {
@@ -392,14 +446,18 @@ enum Qwen4ExpWideGroupFront {
                 guard shared.count == 2 else { return nil }
             }
         }
-        let p: [MLXArray]
+        let projection: Launch, long: Launch?, metadata: MLXArray
         if let paired = l.paired, let table = paired.bank.lookup(s_r, b_r) {
-            p = paired.projection([scaled[0], scaled[1], w_r, table, b_r, packets[0], packets[1], packets[2]])
+            (projection, long, metadata) = (paired.projection, paired.long, table)
         } else {
-            p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
+            (projection, long, metadata) = (l.proj, l.longProjection, s_r)
         }
+        let inputs = [scaled[0], scaled[1], w_r, metadata, b_r, packets[0], packets[1], packets[2]]
+        let p = projection(inputs)
         guard p.count == 1 else { return nil }
-        return ([shared[0], shared[1], p[0], ids, scores], packets)
+        let routedLong = long.flatMap { $0(inputs).first }
+        guard long == nil || routedLong != nil else { return nil }
+        return ([shared[0], shared[1], p[0], ids, scores], packets, routedLong)
     }
 
     // MARK: - Load-time selection
@@ -505,7 +563,7 @@ enum Qwen4ExpWideGroupFront {
             for vector in allowVector ? [false, true] : [false] {
                 do {
                     let incumbent = l
-                    let promoted: (Launch, Coefficients)? = try withError { _ in
+                    let promoted: (projection: Launch, long: Launch?, bank: Coefficients, vector: Bool)? = try withError { _ in
                         guard let sample = try resident ?? scratch ?? Coefficients.pack(banks),
                             banks.allSatisfy({ sample.lookup($0[10], $0[11]) != nil }),
                             let pair = launches(
@@ -522,15 +580,15 @@ enum Qwen4ExpWideGroupFront {
                                 timeGraphConstruction: false, trials: 14, cutoff: 0.985,
                                 run: { alt, i in run(alt ? trial : incumbent, cases[i]) ?? [] })
                         else { return nil }
-                        if let resident { return (pair.projection, resident) }
+                        if let resident { return (pair.projection, nil, resident, vector) }
                         let all = blocks.compactMap { bankInputs($0) }
                         guard all.count == blocks.count else { return nil }
                         guard let table = try Coefficients.pack(all, reusing: sample) else { return nil }
-                        return (pair.projection, table)
+                        return (pair.projection, nil, table, vector)
                     }
-                    if let (projection, table) = promoted {
-                        resident = table
-                        l.paired = (projection, table)
+                    if let promoted {
+                        resident = promoted.bank
+                        l.paired = promoted
                         report(rows, vector ? "vector affine coefficients selected" : "interleaved affine coefficients selected")
                     }
                 } catch {
@@ -567,7 +625,7 @@ enum Qwen4ExpWideGroupFront {
         ]
     }
 
-    enum Route { case copy, random, same, singles, mixed }
+    enum Route { case copy, random, same, singles, mixed, packetBoundaries }
 
     /// Expert ids per row: `copy` keeps about five of the previous row's eight,
     /// `same` gives every row one set, `singles` gives every slot its own
@@ -597,6 +655,15 @@ enum Qwen4ExpWideGroupFront {
         case .mixed:
             let pool = sample(Array(0 ..< 256), 24)
             for t in 0 ..< rows { out += sample(Array(pool[(t % 3) ..< (t % 3) + 8 + t % 13]), 8) }
+        case .packetBoundaries:
+            let pool = sample(Array(0 ..< 256), 256)
+            var group = 0
+            while out.count < rows * 8 {
+                let length = min(5 + group % 4, rows - out.count / 8)
+                let experts = Array(pool[(8 * group) ..< (8 * group + 8)])
+                for _ in 0 ..< length { out += sample(experts, 8) }
+                group += 1
+            }
         case .copy:
             var cur = sample(Array(0 ..< 256), 8)
             for _ in 0 ..< rows {

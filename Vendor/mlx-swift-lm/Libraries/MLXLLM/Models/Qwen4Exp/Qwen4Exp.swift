@@ -1039,14 +1039,14 @@ final class Qwen4ExpGatedResidual: Module {
     func injectTwoThenProject(
         firstBranch: MLXArray, firstInjection: MLXArray,
         secondBranch: MLXArray, secondInjection: MLXArray,
-        hyper: MLXArray
+        hyper: MLXArray, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard let plan = prefillPlan(hyper),
             let (hidden, normed) = Qwen4ExpHCFused.normalizeDoubleInject(
                 plan, hyper: hyper,
                 first: (firstBranch, firstInjection),
                 second: (secondBranch, secondInjection),
-                norm: hcNorm)
+                norm: hcNorm, outputHalves: outputHalves)
         else { return nil }
         let (mixed, inj) = prefillLowRankAndTail(
             plan: plan, normed: normed, tokens: hyper.dim(1))
@@ -3331,6 +3331,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 ? attnFusedMixerUp : nil,
             weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
             anchor: attnAnchor)
+        var gdnOutputHalves: Qwen4ExpGDNPrefill.OutputHalves?
         let attnBranch: MLXArray
         if let attentionBranch {
             attnBranch = attentionBranch
@@ -3340,13 +3341,23 @@ final class Qwen4ExpDecoderLayer: Module {
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
             attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
+                    // The double-inject mixer can use both GDN outputs directly.
+                    // Keep the existing joined output for independent consumers.
+                    let keepHalves = !captureRecurrentWindow && deferredFirstInjection != nil
+                        && submitFirstMixer == nil && selectOutputRow == nil && moeTailRows == 0
+                        && !P.evaluatingHooksArmed && P.dumpDirectory == nil
+                        && Qwen4ExpStageRepeat.spec == nil
+                        && Qwen4ExpHCFused.acceptsSplitGDNOutput(
+                            tokens: attnInput.dim(1), weight: mlpHyperConnection.hcNorm.weight.dtype)
+                    let receive: ((Qwen4ExpGDNPrefill.OutputHalves) -> Void)? =
+                        keepHalves ? { gdnOutputHalves = $0 } : nil
                     if !captureRecurrentWindow, recurrentState.count == 1,
                         let prefill = Qwen4ExpGDNPrefill.recurrent(
                             linearAttn!, attnInput,
                             states: [
                                 recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
                             ],
-                            tieStates: tiesPrefillStates)
+                            tieStates: tiesPrefillStates, receiveHalves: receive)
                     {
                         // A one-request prompt window: Qwen4's own prefill chain.
                         do {
@@ -3463,7 +3474,7 @@ final class Qwen4ExpDecoderLayer: Module {
             let doubleOut = mlpHyperConnection.injectTwoThenProject(
                 firstBranch: first.branch, firstInjection: first.injection,
                 secondBranch: hcAttnBranch, secondInjection: hcAttnInject,
-                hyper: hcAttnHyper)
+                hyper: hcAttnHyper, outputHalves: gdnOutputHalves)
         {
             (mlpHyper, mlpMixed, mlpInject) = doubleOut
             hiddenStates = mlpHyper
@@ -5800,6 +5811,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpPrefillShared.prepareResident(model.layers)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
+        Qwen4ExpHCFused.preCheckSplitGDNOutput(model.layers.first?.mlpHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillDown.prepareResident(model.layers)
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)

@@ -88,18 +88,25 @@ enum Qwen4ExpGDNPrefill {
             && !(gdn.inProjQKV is HadamardQuantizedLinear)
     }
 
+    struct OutputHalves {
+        let first: MLXArray
+        let second: MLXArray
+    }
+
     /// `gdn.cbv2Recurrent(inputs, states:)` for a one-request prompt window;
-    /// nil where `applies` does not hold.
+    /// nil where `applies` does not hold. The split-full path can also expose
+    /// its two out projections to a consumer that needs only one row at a time.
     static func recurrent(
         _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
-        tieStates: Bool = false
+        tieStates: Bool = false, receiveHalves: ((OutputHalves) -> Void)? = nil
     ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
         guard applies(gdn, inputs), states.count == 1 else { return nil }
         typealias P = Qwen4ExpDecodeProfile
         let S = inputs.dim(1)
         let keep = { (x: MLXArray) in Qwen4ExpActivation.keep(x) }
         if splitOverride ?? (splitRows && splitVerified),
-            let split = splitRecurrent(gdn, inputs, states: states, tieStates: tieStates)
+            let split = splitRecurrent(
+                gdn, inputs, states: states, tieStates: tieStates, receiveHalves: receiveHalves)
         {
             return split
         }
@@ -212,7 +219,7 @@ enum Qwen4ExpGDNPrefill {
 
     private static func splitRecurrent(
         _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
-        tieStates: Bool
+        tieStates: Bool, receiveHalves: ((OutputHalves) -> Void)? = nil
     ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
         let S = inputs.dim(1)
         let h = S / 2
@@ -274,6 +281,7 @@ enum Qwen4ExpGDNPrefill {
         guard let preB = prework(convB, b0.qkv)
         else { return nil }
         let output: MLXArray
+        var outputHalves: OutputHalves?
         let recB: (MLXArray, MLXArray)
         if fullForm, let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj) {
             // [prework(B), norm(A)] then [rec(B), out(A)]: order-only dependencies.
@@ -287,6 +295,10 @@ enum Qwen4ExpGDNPrefill {
             else { return nil }
             recB = rB
             let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
+            if receiveHalves != nil {
+                outputHalves = OutputHalves(
+                    first: outA.reshaped(1, h, -1), second: outB.reshaped(1, h, -1))
+            }
             output = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
         } else {
             guard let rB = recur((preB.q, preB.k, preB.v), a: b0.a, b: b0.b, state: recA.1),
@@ -299,6 +311,12 @@ enum Qwen4ExpGDNPrefill {
         gdn.qwen4ClearRowBatch()
         let newConvState = preB.convState ?? contiguous(b0.qkv[0..., (h - nKeep)..., 0...])
         let newSsmState = recB.1
+        if let receiveHalves, let outputHalves {
+            // The consumer reads both halves together, so one state tie suffices.
+            let second = tieStates
+                ? tie(outputHalves.second, to: [newConvState, newSsmState]) : outputHalves.second
+            receiveHalves(OutputHalves(first: outputHalves.first, second: second))
+        }
         return (
             tieStates ? tie(output, to: [newConvState, newSsmState]) : output,
             [CBv2RecurrentLayerState(conv: newConvState, ssm: newSsmState)]
