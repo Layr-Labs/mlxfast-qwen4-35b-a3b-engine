@@ -304,14 +304,20 @@ enum Qwen4ExpHCFused {
         return (2 ... 4).filter { raw.contains(String($0)) }
     }()
 
-    private static let quadUpmixKernel = MLXFast.metalKernel(
-        name: "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
-        inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
-        outputNames: ["mixed", "injection"],
-        source: readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource,
-        header: readsFirstUpmix && laneSummedQuad != nil
-            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
-        ensureRowContiguous: true)
+    private static let quadUpmixKernel = makeQuadUpmix(bytes: false)
+    private static let byteUpmixKernel = makeQuadUpmix(bytes: true)
+
+    private static func makeQuadUpmix(bytes: Bool) -> MLXFast.MLXFastKernel {
+        let header = readsFirstUpmix && laneSummedQuad != nil
+            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader
+        return MLXFast.metalKernel(
+            name: bytes ? "qwen4_hc_upmix_act_quad_u8" : "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
+            inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+            outputNames: ["mixed", "injection"],
+            source: readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource,
+            header: bytes ? "#define QWEN4_UPMIX_BYTES 1\n" + header : header,
+            ensureRowContiguous: true)
+    }
 
     /// `readsFirstUpmixSource` with its closing `TOKENS x 4` sums taken by
     /// `Qwen4ExpLaneSums` (use `quad`): lane l < 16 receives
@@ -372,32 +378,48 @@ enum Qwen4ExpHCFused {
                     ])
                 }
                 let reference = upmixLaunch(key, kernel: original, allowPair: false)
-                let candidate = quadUpmixKernel.prepare(
-                    template: [("T", DType.bfloat16), ("TOKENS", width)],
-                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, width, 2048], [1, width, 4]],
-                    outputDTypes: [.bfloat16, .bfloat16])
-                try error.check()
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                for inputs in samples {
-                    let ref = reference(inputs)
-                    let got = candidate(inputs)
-                    try error.check()
-                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
-                        ref[1].shape == [1, width, 4]
-                    else { return nil }
-                    try checkedEval(ref, got)
-                    for (a, b) in zip(ref, got) {
-                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                func qualified(_ kernel: MLXFast.MLXFastKernel, _ probe: ErrorBox) throws -> MLXFast.MLXFastKernel.Launch? {
+                    let launch = kernel.prepare(
+                        template: [("T", DType.bfloat16), ("TOKENS", width)],
+                        grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, width, 2048], [1, width, 4]],
+                        outputDTypes: [.bfloat16, .bfloat16])
+                    try probe.check()
+                    for inputs in samples {
+                        let ref = reference(inputs)
+                        let got = launch(inputs)
+                        try probe.check()
+                        guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
+                            ref[1].shape == [1, width, 4]
                         else { return nil }
-                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                        try error.check()
-                        try checkedEval(same)
-                        guard same.item(Bool.self) else { return nil }
+                        try checkedEval(ref, got)
+                        for (a, b) in zip(ref, got) {
+                            guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                            else { return nil }
+                            let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                            try probe.check()
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
                     }
+                    try probe.check()
+                    return launch
                 }
-                try error.check()
-                return candidate
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                guard let originalQuad = try qualified(quadUpmixKernel, error) else { return nil }
+                guard readsFirstUpmix, width >= 3 else { return originalQuad }
+                let winner = try? withError { probe -> MLXFast.MLXFastKernel.Launch? in
+                    guard let bytes = try qualified(byteUpmixKernel, probe) else { return nil }
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC upmix bytes rows=\(width)", outputs: 2, timeGraphConstruction: false
+                    ) { alternative, i in
+                        let result = (alternative ? bytes : originalQuad)(samples[i])
+                        try probe.check()
+                        return result
+                    }
+                    return won ? bytes : nil
+                }
+                return winner ?? originalQuad
             }
             let chosen = selected ?? nil
             if let chosen { launchCacheLock.withLock { quadUpmixLaunches[width] = chosen } }
@@ -2714,17 +2736,25 @@ private let readsFirstUpmixSource = """
     const uint column = tg * 4 + sg;
     const uint lt = (lane / 4) % 4;
     const uint ls = lane % 4;
-    // Every read first.
+    #ifdef QWEN4_UPMIX_BYTES
+    uchar4 lo[4], hi[4];
+    #else
     half4 lo[4], hi[4];
+    #endif
     float scale[4], bias[4];
     _Pragma("clang loop unroll(full)")
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
+        #ifdef QWEN4_UPMIX_BYTES
+        lo[s] = as_type<uchar4>(words.x);
+        hi[s] = as_type<uchar4>(words.y);
+        #else
         const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         lo[s] = half4(ev.x, od.x, ev.y, od.y);
         hi[s] = half4(ev.z, od.z, ev.w, od.w);
+        #endif
         scale[s] = float(scales[row * 4 + lane / 8]);
         bias[s] = float(biases[row * 4 + lane / 8]);
     }
@@ -4241,8 +4271,12 @@ extension Qwen4ExpHCFused {
             return pass == true
         }
 
-        static let kernel = MLXFast.metalKernel(
-            name: "qwen4_hc_up_fragments",
+        static let kernel = makeKernel(expanded: false)
+        static let expandedKernel = makeKernel(expanded: true)
+
+        static func makeKernel(expanded: Bool) -> MLXFast.MLXFastKernel {
+            MLXFast.metalKernel(
+            name: expanded ? "qwen4_hc_up_bf16_codes" : "qwen4_hc_up_fragments",
             inputNames: ["combined", "w", "params", "normed", "act", "sums"],
             outputNames: ["mixed", "injection"], source: """
                 constexpr uint K=256u, OUT=4u, TS=W/(8*P), HALF_GROUPS=8u/SG;
@@ -4269,7 +4303,11 @@ extension Qwen4ExpHCFused {
                     const uint halfGroup=sid*HALF_GROUPS+z;
                     uint4 aa[P];
                     float4 sm[P], coeff[Q];
+                    #if defined(Q8_EXPANDED)
+                    uint4 bb[Q];
+                    #else
                     uint2 bb[Q];
+                    #endif
                     _Pragma("clang loop unroll(full)")
                     for (int u=0; u<P; u++) {
                         const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
@@ -4280,7 +4318,11 @@ extension Qwen4ExpHCFused {
                     _Pragma("clang loop unroll(full)")
                     for (int v=0; v<Q; v++) {
                         const uint b=(wi+v)*8u+halfGroup;
+                        #if defined(Q8_EXPANDED)
+                        bb[v]=*(const device uint4*)(w+(b*32u+lane)*4u);
+                        #else
                         bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
+                        #endif
                         coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
                     }
                     float2 vals[OUT][4];
@@ -4295,8 +4337,12 @@ extension Qwen4ExpHCFused {
                         }
                         _Pragma("clang loop unroll(full)")
                         for (int v=0; v<Q; v++) {
+                            #if defined(Q8_EXPANDED)
+                            const float2 wx=float2(as_type<bfloat2>(bb[v][r]));
+                            #else
                             const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
                             const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
+                            #endif
                             B[v].thread_elements()[0]=wx.x;
                             B[v].thread_elements()[1]=wx.y;
                         }
@@ -4340,7 +4386,10 @@ extension Qwen4ExpHCFused {
                 const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
                 const bfloat2 peer=as_type<bfloat2>(other);
                 if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
-                """, header: "#include <metal_simdgroup_matrix>\n" + upmixHeader, ensureRowContiguous: true)
+                """, header: "#include <metal_simdgroup_matrix>\n"
+                    + (expanded ? "#define Q8_EXPANDED 1\n" : "") + upmixHeader,
+                    ensureRowContiguous: true)
+        }
 
         /// `small`: eight SIMD groups with one half group each (the extra `small_fragments`
         /// candidate); otherwise the original four with two each. Same reduction tree.
@@ -4351,7 +4400,7 @@ extension Qwen4ExpHCFused {
             let q = 4 / p
             let jobs = 1 + 8192 * w / (p * q * 64)
             let sg = small ? 8 : 4
-            let launch = kernel.prepare(
+            let launch = (bank.expanded ? expandedKernel : kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q), ("SG", sg)],
                 grid: (32, sg * jobs, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
@@ -4820,6 +4869,16 @@ else {
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
         let matrix = WideDown.prepare(mixers)
         let liftBank = WideDown.prepare(mixers, up: true)
+        var expandedLift: Qwen4ExpWideWindow.MatrixBank?
+        if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
+            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+        {
+            expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                let bank = try liftBank.expandingBytes()
+                try fault.check()
+                return bank
+            }
+        }
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -4917,6 +4976,13 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
+                    if (w == 104 || w == 128), let expandedLift,
+                        let alt = WideUp.make(w, bank: expandedLift),
+                        alt.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                    {
+                        candidate.lift = alt
+                        cands.append((name: "expanded_fragments", set: candidate))
+                    }
                 }
             }
             // The smaller tiles race beside the original fragments, so a width where they
