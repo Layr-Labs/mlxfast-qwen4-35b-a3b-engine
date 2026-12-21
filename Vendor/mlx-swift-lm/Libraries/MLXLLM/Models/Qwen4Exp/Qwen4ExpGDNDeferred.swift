@@ -1,6 +1,8 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
 // Deferred GDN state stack + one-kernel replay fold for the MTP verify window.
+// Regular verify steps can also emit only the final convolution cache: every
+// accepted-prefix cache is the last three exact qkv rows plus the input cache.
 //
 // The stacked verify launch (`Qwen4ExpGDNFusedStep`) writes the fp32 recurrent
 // state after EVERY window position (S x 2 MiB a layer, 30 layers), of which
@@ -47,6 +49,7 @@ enum Qwen4ExpGDNDeferred {
         let key: ReplayKey
         let replay: Bool
         let packed: [Int: Set<Int>]
+        let compactConv: Bool
         /// Two four-row windows may take one step launch (`pairStep`).
         let pair: Bool
     }
@@ -60,15 +63,24 @@ enum Qwen4ExpGDNDeferred {
     }
 
     fileprivate static func options(hk: Int, hv: Int, channels: Int, steps: Int)
-        -> (replay: Bool, packed: Set<Int>)
+        -> (replay: Bool, packed: Set<Int>, compactConv: Bool)
     {
         let key = ReplayKey(hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         return lock.withLock {
-            guard let selection, selection.key == key else { return (false, []) }
-            return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
+            guard let selection, selection.key == key else { return (false, [], false) }
+            return (
+                selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [],
+                selection.compactConv && compactConvEnabled && (2 ... 8).contains(steps))
         }
     }
+
+    /// Kill: `DARKBLOOM_QWEN4_GDN_FINAL_CONV_ONLY=0`.
+    static let compactConvEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FINAL_CONV_ONLY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
 
     /// Kill: `DARKBLOOM_QWEN4_GDN_FUSED_REPLAY=0`.
     static let fusedReplayEnabled: Bool = {
@@ -136,9 +148,36 @@ enum Qwen4ExpGDNDeferred {
         var deferFinalSSM: Bool = false
         /// Paired 8-step window B folds strict prefixes directly from step-0 `base + tape8`.
         var pairBase: (base: MLXArray, tape8: MLXArray, tapeGB8: MLXArray)? = nil
+        /// `convStack` contains only `[batch, 3, channels]` when true.
+        var compactConv: Bool = false
 
         var replayConv: ConvReplay? = nil
         var outputs: [MLXArray] { [normed, convStack, stateFinal, tape, tapeGB] }
+    }
+
+    /// Exact convolution cache after `keep` rows. The causal width is three:
+    /// before three new rows arrive, the tail still contains older cache rows.
+    static func convStateAtPrefix(base: MLXArray, qkv: MLXArray, keep: Int) -> MLXArray? {
+        guard base.ndim == 3, base.dim(0) == 1, base.dim(1) == 3,
+            qkv.ndim == 3, qkv.dim(0) == 1, qkv.dim(2) == base.dim(2),
+            keep >= 1, keep <= qkv.dim(1)
+        else { return nil }
+        if keep >= 3 { return qkv[0..., (keep - 3) ..< keep, 0...] }
+        return concatenated([
+            base[0..., keep ..< 3, 0...], qkv[0..., 0 ..< keep, 0...],
+        ], axis: 1)
+    }
+
+    private static func compactConvMatches(
+        reference: Step, compact: Step, base: MLXArray, qkv: MLXArray
+    ) -> Bool {
+        guard !reference.compactConv, compact.compactConv,
+            let final = convStateAtPrefix(base: base, qkv: qkv, keep: qkv.dim(1))
+        else { return false }
+        return bitEqual(
+            [reference.normed, reference.convStack, reference.stateFinal],
+            [compact.normed, compact.convStack, compact.stateFinal]
+        ) && bitEqual([final], [compact.storedConv])
     }
 
     static func deferredSource(vec: Bool) -> String? {
@@ -181,16 +220,46 @@ enum Qwen4ExpGDNDeferred {
         return out
     }
 
+    private static func compactConvSource(_ source: String) -> String? {
+        let condition = "if (write_conv) {"
+        let address = "((size_t(bb) * S + s) * KEPT + r) * C + c"
+        guard source.components(separatedBy: condition).count == 2,
+            source.components(separatedBy: address).count == 2
+        else { return nil }
+        return source
+            .replacingOccurrences(of: condition, with: "if (write_conv && s == S - 1) {")
+            .replacingOccurrences(of: address, with: "(size_t(r) * C + c)")
+    }
+
+    private static func compactPackedConvSource(_ source: String) -> String? {
+        let condition = "if (write_conv && tap != 0) {"
+        let address = "(s * 3 + tap - 1) * C + channel"
+        guard source.components(separatedBy: condition).count == 2,
+            source.components(separatedBy: address).count == 2
+        else { return nil }
+        return source
+            .replacingOccurrences(
+                of: condition, with: "if (write_conv && tap != 0 && s == S - 1) {")
+            .replacingOccurrences(of: address, with: "(tap - 1) * C + channel")
+    }
+
     private static func makeStepKernel(
-        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false
+        vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
+        compactConv: Bool = false
     ) -> MLXFast.MLXFastKernel? {
-        let source = packed
+        let baseSource = packed
             ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
-        guard let source,
+        guard let baseSource else { return nil }
+        let useCompactConv = compactConv
+        let compactSource = useCompactConv
+            ? (packed ? compactPackedConvSource(baseSource) : compactConvSource(baseSource))
+            : baseSource
+        guard let source = compactSource,
             var src = replay ? deferredReplaySource(source, packed: packed) : source
         else { return nil }
         if packed { src = Qwen4ExpGDNPackedWindow.laneSummed(src) }
-        let suffix = packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : "")
+        let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
+            + (useCompactConv ? "_final_conv" : "")
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
             inputNames: [
@@ -207,9 +276,21 @@ enum Qwen4ExpGDNDeferred {
     private static let stepKernel = makeStepKernel(vec: false)
     private static let stepKernelVec = makeStepKernel(vec: true)
     private static let stepKernelPacked = makeStepKernel(vec: true, packed: true)
+    private static let stepKernelCompactConv = makeStepKernel(vec: false, compactConv: true)
+    private static let stepKernelVecCompactConv = makeStepKernel(vec: true, compactConv: true)
+    private static let stepKernelPackedCompactConv = makeStepKernel(
+        vec: true, packed: true, compactConv: true)
     private static let stepReplayKernel = makeStepKernel(vec: false, replay: true)
     private static let stepReplayKernelVec = makeStepKernel(vec: true, replay: true)
     private static let stepReplayKernelPacked = makeStepKernel(vec: true, replay: true, packed: true)
+    private static let stepReplayKernelPackedCompactConv = makeStepKernel(
+        vec: true, replay: true, packed: true, compactConv: true)
+    private static let stepReplayKernelCompactConv = makeStepKernel(
+        vec: false, replay: true, compactConv: true)
+    private static let stepReplayKernelVecCompactConv = makeStepKernel(
+        vec: true, replay: true, compactConv: true)
+    private static let stepReplayKernelPrefixCompactConv = makeStepKernel(
+        vec: true, replay: true, packed: true, carry: true, compactConv: true)
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
 
@@ -335,7 +416,7 @@ enum Qwen4ExpGDNDeferred {
         prevTape: MLXArray, prevTapeGB: MLXArray, prevKeep: Int,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, compactConv: Bool = false
     ) -> Step? {
         guard prevKeep >= 1, prevKeep <= maxFusedReplayKeep,
             qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
@@ -358,11 +439,16 @@ enum Qwen4ExpGDNDeferred {
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let usePacked = packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
+        let useCompactConv = compactConv
         let carry = usePacked && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
         let tapeSteps = steps + (carry ? prevKeep : 0)
         guard let kernel = usePacked
-            ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
-            : (vec ? stepReplayKernelVec : stepReplayKernel)
+            ? (useCompactConv
+                ? (carry ? stepReplayKernelPrefixCompactConv : stepReplayKernelPackedCompactConv)
+                : (carry ? stepReplayKernelPrefix : stepReplayKernelPacked))
+            : (useCompactConv
+                ? (vec ? stepReplayKernelVecCompactConv : stepReplayKernelCompactConv)
+                : (vec ? stepReplayKernelVec : stepReplayKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
@@ -386,7 +472,8 @@ enum Qwen4ExpGDNDeferred {
                 grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
                 threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
                 outputShapes: [
-                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
+                    [1, steps, valueHeads, 128],
+                    [1, useCompactConv ? 1 : steps, 3, channels],
                     [1, valueHeads, 128, 128], [1, tapeSteps, 3, valueHeads, 128],
                     [1, tapeSteps, valueHeads, 2],
                 ],
@@ -400,7 +487,10 @@ enum Qwen4ExpGDNDeferred {
         let o = launch(inputs)
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], storedConv: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0],
+            storedConv: useCompactConv ? o[1].reshaped(1, 3, channels) : o[1],
+            stateFinal: o[2], tape: o[3], tapeGB: o[4], compactConv: useCompactConv,
+            replayConv: useCompactConv ? ConvReplay(previous: convState, projected: qkv) : nil)
     }
 
     /// B == 1 verify window with the deferred state; nil where not covered.
@@ -409,7 +499,7 @@ enum Qwen4ExpGDNDeferred {
         convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int, vec: Bool,
-        packed: Bool = false
+        packed: Bool = false, compactConv: Bool = false
     ) -> Step? {
         guard qkv.ndim == 3, qkv.dim(0) == 1, convState.ndim == 3,
             convState.dtype == .bfloat16, convState.dim(0) == 1,
@@ -426,7 +516,12 @@ enum Qwen4ExpGDNDeferred {
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
         let usePacked = packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
-        guard let kernel = usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel)
+        let useCompactConv = compactConv
+        guard let kernel = usePacked
+            ? (useCompactConv ? stepKernelPackedCompactConv : stepKernelPacked)
+            : (useCompactConv
+                ? (vec ? stepKernelVecCompactConv : stepKernelCompactConv)
+                : (vec ? stepKernelVec : stepKernel))
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
@@ -446,7 +541,8 @@ enum Qwen4ExpGDNDeferred {
                 grid: usePacked ? (1024, 1, valueHeads) : (32, 128 / rps, valueHeads),
                 threadGroup: usePacked ? (1024, 1, 1) : (32, 128 / rps, 1),
                 outputShapes: [
-                    [1, steps, valueHeads, 128], [1, steps, 3, channels],
+                    [1, steps, valueHeads, 128],
+                    [1, useCompactConv ? 1 : steps, 3, channels],
                     [1, valueHeads, 128, 128], [1, steps, 3, valueHeads, 128],
                     [1, steps, valueHeads, 2],
                 ],
@@ -458,7 +554,10 @@ enum Qwen4ExpGDNDeferred {
         ])
         guard o.count == 5 else { return nil }
         return Step(
-            normed: o[0], storedConv: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
+            normed: o[0],
+            storedConv: useCompactConv ? o[1].reshaped(1, 3, channels) : o[1],
+            stateFinal: o[2], tape: o[3], tapeGB: o[4], compactConv: useCompactConv,
+            replayConv: useCompactConv ? ConvReplay(previous: convState, projected: qkv) : nil)
     }
 
     private static let foldKernel = MLXFast.metalKernel(
@@ -1267,6 +1366,7 @@ enum Qwen4ExpGDNDeferred {
         var packed = [Int: Set<Int>]()
         var checked = 0
         var failed = 0
+        var compactConvOK = compactConvEnabled
         for vec in [false, true] {
             for s in 2 ... 8 {
                 let seed = UInt64(100 + s)
@@ -1309,6 +1409,21 @@ enum Qwen4ExpGDNDeferred {
                 }
                 let actual = [deferred.normed, deferred.convStack] + folds + [deferred.stateFinal]
                 if !bitEqual(expected, actual) { failed += 1 }
+                if compactConvOK {
+                    if let compact = step(
+                        qkv: qkv, z: z, a: a, b: b, convState: conv,
+                        convWeight: gdn.conv1d.weight, ssm: base, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: vec,
+                        compactConv: true
+                    ) {
+                        if !compactConvMatches(
+                            reference: deferred, compact: compact, base: conv, qkv: qkv)
+                        { compactConvOK = false }
+                    } else {
+                        compactConvOK = false
+                    }
+                }
                 if probePacked, vec, s <= 4, failed == 0,
                     preferPacked(
                         gdn, qkv: qkv, z: z, a: a, b: b, conv: conv,
@@ -1316,6 +1431,17 @@ enum Qwen4ExpGDNDeferred {
                         reference: deferred)
                 {
                     packed[s, default: []].insert(0)
+                    if compactConvOK {
+                        guard let compact = step(
+                            qkv: qkv, z: z, a: a, b: b, convState: conv,
+                            convWeight: gdn.conv1d.weight, ssm: base, aLog: gdn.aLog,
+                            dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                            eps: gdn.norm.eps, keyHeads: hk, valueHeads: hv, vec: true,
+                            packed: true, compactConv: true
+                        ), compactConvMatches(
+                            reference: deferred, compact: compact, base: conv, qkv: qkv)
+                        else { compactConvOK = false }
+                    }
                 }
             }
         }
@@ -1379,6 +1505,21 @@ enum Qwen4ExpGDNDeferred {
                             replayOK = false
                             break
                         }
+                        if compactConvOK,
+                            let compact = stepWithPrevReplay(
+                                qkv: qkv2, z: z2, a: a2, b: b2, convState: conv2,
+                                convWeight: gdn.conv1d.weight, baseSSM: basePrev,
+                                prevTape: chainTape, prevTapeGB: chainGB, prevKeep: prevKeep,
+                                aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                                normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                                keyHeads: hk, valueHeads: hv, vec: true, compactConv: true)
+                        {
+                            if !compactConvMatches(
+                                reference: refStep, compact: compact, base: conv2, qkv: qkv2)
+                            { compactConvOK = false }
+                        } else if compactConvOK {
+                            compactConvOK = false
+                        }
                         if probePacked, s <= 4,
                             preferPacked(
                                 gdn, qkv: qkv2, z: z2, a: a2, b: b2, conv: conv2,
@@ -1386,6 +1527,19 @@ enum Qwen4ExpGDNDeferred {
                                 reference: refStep, previous: prevStep, keep: prevKeep)
                         {
                             packed[s, default: []].insert(prevKeep)
+                            if compactConvOK {
+                                guard let compact = stepWithPrevReplay(
+                                    qkv: qkv2, z: z2, a: a2, b: b2, convState: conv2,
+                                    convWeight: gdn.conv1d.weight, baseSSM: basePrev,
+                                    prevTape: chainTape, prevTapeGB: chainGB, prevKeep: prevKeep,
+                                    aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                                    normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                                    keyHeads: hk, valueHeads: hv, vec: true,
+                                    packed: true, compactConv: true
+                                ), compactConvMatches(
+                                    reference: refStep, compact: compact, base: conv2, qkv: qkv2)
+                                else { compactConvOK = false }
+                            }
                         }
                     }
                     if !replayOK { break }
@@ -1399,7 +1553,10 @@ enum Qwen4ExpGDNDeferred {
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
         lock.withLock {
             selection = ordinaryOK
-                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil
+                ? Selection(
+                    key: key, replay: replayOK, packed: packed,
+                    compactConv: compactConvOK, pair: pairOK)
+                : nil
         }
         return (checked, failed)
     }
@@ -1537,7 +1694,7 @@ extension Qwen35GatedDeltaNet {
         let options = vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
-            : (replay: false, packed: Set<Int>())
+            : (replay: false, packed: Set<Int>(), compactConv: false)
         let useFusedReplay = options.replay
         let candidate = useFusedReplay ? state?.pendingReplay : nil
         // `computed` (`qwen4PairStep`) started from this very state.
@@ -1550,7 +1707,8 @@ extension Qwen35GatedDeltaNet {
                     prevTape: pending.tape, prevTapeGB: pending.tapeGB, prevKeep: pending.keep,
                     aLog: aLog, dtBias: dtBias, qScale: qScale,
                     normWeight: norm.weight, eps: norm.eps, keyHeads: numKHeads,
-                    valueHeads: numVHeads, vec: vec, packed: packed)
+                    valueHeads: numVHeads, vec: vec, packed: packed,
+                    compactConv: options.compactConv)
             }
             if options.packed.contains(pending.keep) { fused = replay(true) }
             if fused == nil { fused = replay(false) }
@@ -1572,14 +1730,18 @@ extension Qwen35GatedDeltaNet {
                     qkv: qkv, z: z, a: a, b: b, convState: convState,
                     convWeight: conv1d.weight, ssm: ssmOf(), aLog: aLog, dtBias: dtBias,
                     qScale: qScale, normWeight: norm.weight, eps: norm.eps,
-                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed)
+                    keyHeads: numKHeads, valueHeads: numVHeads, vec: vec, packed: packed,
+                    compactConv: options.compactConv)
             }
             if options.packed.contains(0) { fused = ordinary(true) }
             if fused == nil { fused = ordinary(false) }
         }
         guard let fused else { return nil }
         let replayConv = fused.replayConv
-        let convStack = fused.storedConv.reshaped(replayConv == nil ? S : 1, convKernelSize - 1, convDim)
+        // Compact kernels store only the final three-row cache. Reconstruct
+        // prefix caches only on rejection, from the retained start state and qkv.
+        let convStack = fused.storedConv.reshaped(
+            replayConv == nil ? S : 1, convKernelSize - 1, convDim)
         let finalConv = replayConv == nil ? convStack[(S - 1) ..< S] : convStack
         let tape = fused.tape
         let tapeGB = fused.tapeGB
@@ -1614,8 +1776,10 @@ extension Qwen35GatedDeltaNet {
         let unbuiltBytes = pending != nil && state?.ssmUnbuilt == true ? pending!.base.nbytes : 0
         let strictRoots = convRoots.isEmpty ? replayRoots : replayRoots + convRoots
         let strictBytes = strictRoots.reduce(prefixBytes + unbuiltBytes + backing) { $0 + $1.nbytes }
-        let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
-        let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
+        let fullRetainedRoots = deferSSM
+            ? strictRoots : (fused.compactConv ? [finalConv] : [convStack])
+        let fullRetainedBytes = deferSSM
+            ? strictBytes : (fused.compactConv ? finalConv.nbytes : convStack.nbytes)
         do {
             try recurrentState[0].stagePrefixReplay(
                 modelLayerIndex: modelLayerIndex, positions: S,
