@@ -455,7 +455,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         /// Shapes packed only with `DARKBLOOM_QWEN4_KVI_FRAGMENTS`: the KVI
         /// key/value and index-key projections, the PLE value and indexer
         /// projections (also served alone by `applyWideQ8`).
-        static let extraShapes: Set<[Int]> = [[2048, 2048], [2048, 640], [2048, 512], [2048, 128]]
+        static let extraShapes: Set<[Int]> = [[2048, 4096], [2048, 2048], [2048, 640], [2048, 512], [2048, 128]]
 
         /// A packed activation (`activationPack` outputs) for `w` rows of `k` inputs.
         static func packedFits(_ p: [MLXArray], w: Int, k: Int) -> Bool {
