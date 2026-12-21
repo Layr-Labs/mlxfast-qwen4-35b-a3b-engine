@@ -30,10 +30,11 @@ enum Qwen4ExpGDNPackedWindow {
     }()
 
     private static let stateLoad = """
-        float state_rows[RPS][n_per_t];
+        float4 state_rows[RPS];
         for (int r = 0; r < RPS; ++r) {
           const uint dv_row = sg * RPS + uint(r);
-          \(Qwen4ExpGDNFusedStep.vecStateLoad)
+          const device float* row = state_in + hv * state_in_strides[1] + dv_row * state_in_strides[2];
+          state_rows[r] = qwen4_gdn_read4(row, state_in_strides[3], n_per_t * lane);
         }
 
         """
@@ -58,12 +59,13 @@ enum Qwen4ExpGDNPackedWindow {
     static let header = Qwen4ExpGDNFusedStep.header + "\n"
         + (Qwen4ExpLaneSums.on("gdn") ? Qwen4ExpLaneSums.header : "") + """
         template <typename U>
-        inline metal::vec<U, 4> qwen4_gdn_read4(const device U* p, int64_t stride) {
-          if (stride == 1 && (reinterpret_cast<ulong>(p) & 7ul) == 0) {
-            return *(const device metal::vec<U, 4>*)p;
+        inline metal::vec<U, 4> qwen4_gdn_read4(const device U* row, int64_t stride, uint column = 0) {
+          using Vec = metal::vec<U, 4>;
+          if (stride == 1 && (reinterpret_cast<ulong>(row + column) & (alignof(Vec) - 1)) == 0) {
+            return *(const device Vec*)(row + column);
           }
-          metal::vec<U, 4> v;
-          for (int i = 0; i < 4; ++i) v[i] = p[i * stride];
+          Vec v;
+          for (uint i = 0; i < 4; ++i) v[i] = row[(column + i) * stride];
           return v;
         }
         """
@@ -163,7 +165,6 @@ enum Qwen4ExpGDNPackedWindow {
         const uint sg = simdgroup_index_in_threadgroup;
         const uint hv = threadgroup_position_in_grid.z;
         const uint hk = hv / uint(HV / HK);
-        const uint bb = 0;
         const uint dk_idx = lane;
         threadgroup V tq[S * NSG];
         threadgroup V tk[S * NSG];
@@ -178,9 +179,8 @@ enum Qwen4ExpGDNPackedWindow {
         V w_pre;
         float gate[4];
         if (norm_s < uint(S)) {
-          const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2]
-              + 4 * lane * zg_strides[3], zg_strides[3]);
-          w_pre = qwen4_gdn_read4(nw + 4 * lane * nw_strides[0], nw_strides[0]);
+          const V z = qwen4_gdn_read4(zg + norm_s * zg_strides[1] + hv * zg_strides[2], zg_strides[3], 4 * lane);
+          w_pre = qwen4_gdn_read4(nw, nw_strides[0], 4 * lane);
           for (int i = 0; i < 4; ++i) {
             gate[i] = Qwen4StepSigmoid()(static_cast<float>(z[i]));
           }
@@ -195,9 +195,8 @@ enum Qwen4ExpGDNPackedWindow {
           for (int tap = 0; tap < 4; ++tap) {
             const int j = s + tap;
             rows[tap] = j < 3
-                ? qwen4_gdn_read4(st + j * st_strides[1] + channel * st_strides[2], st_strides[2])
-                : qwen4_gdn_read4(qkv + (j - 3) * qkv_strides[1] + channel * qkv_strides[2],
-                                  qkv_strides[2]);
+                ? qwen4_gdn_read4(st + j * st_strides[1], st_strides[2], channel)
+                : qwen4_gdn_read4(qkv + (j - 3) * qkv_strides[1], qkv_strides[2], channel);
             // Taps 1, 2 and 3 are exactly the next conv state.
             if (write_conv && tap != 0) {
               *(device V*)(conv_stack + (s * 3 + tap - 1) * C + channel) = rows[tap];
