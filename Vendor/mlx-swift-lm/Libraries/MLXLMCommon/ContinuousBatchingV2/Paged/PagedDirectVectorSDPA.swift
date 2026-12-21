@@ -1616,9 +1616,11 @@ enum PagedDirectVectorSDPA {
         const int my_page = page_raw - bound0;
         const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
         const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
+        #ifndef CBV2_QK_FRAGMENTS
         const float q_scale = scale[0];
-        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
         uint4 qpk[NQ][2];
+        #endif
+        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
         auto load8 = [&](const device T* p, int64_t step) {
           if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
             return *((const device uint4*)p);
@@ -1631,6 +1633,7 @@ enum PagedDirectVectorSDPA {
         };
         _Pragma("clang loop unroll(full)")
         for (int qi = 0; qi < NQ; ++qi) {
+          #ifndef CBV2_QK_FRAGMENTS
           const int64_t qb = int64_t(q_head_base + qi) * q_strides[1] + int64_t(tok) * q_strides[2]
             + int64_t(d0) * q_strides[3];
           _Pragma("clang loop unroll(full)")
@@ -1641,6 +1644,7 @@ enum PagedDirectVectorSDPA {
             const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
             qpk[qi][h] = uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
           }
+          #endif
           _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
           max_score[qi] = -metal::numeric_limits<float>::max();
           sum_exp_score[qi] = 0.0f;

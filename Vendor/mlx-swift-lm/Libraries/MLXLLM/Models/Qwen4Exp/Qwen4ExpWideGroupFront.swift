@@ -208,9 +208,15 @@ enum Qwen4ExpWideGroupFront {
             return Key(scale: s, bias: b)
         }
 
-        func lookup(_ scale: MLXArray, _ bias: MLXArray) -> MLXArray? {
-            guard stream == .default, let id = Self.key(scale, bias) else { return nil }
-            return entries[id]
+        func lookup(_ scale: MLXArray, _ bias: MLXArray, inTrace: Bool = false) -> MLXArray? {
+            guard stream == .default else { return nil }
+            if let id = Self.key(scale, bias) { return entries[id] }
+            guard inTrace else { return nil }
+            var s: UInt = 0, b: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&s, &ok, scale.ctx) == 0,
+                _mlx_array_constant_cache_identity(&b, &ok, bias.ctx) == 0
+            else { return nil }
+            return entries[Key(scale: s, bias: b)]
         }
 
         /// One 128-byte strip covers all affine parameters for an 8x256

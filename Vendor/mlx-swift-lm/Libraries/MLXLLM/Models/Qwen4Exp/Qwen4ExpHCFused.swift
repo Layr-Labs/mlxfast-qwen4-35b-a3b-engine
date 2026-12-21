@@ -4194,7 +4194,7 @@ extension Qwen4ExpHCFused {
             guard bank.stream == .default, a.count == 8,
                 a[0].shape == [1, width, 8192], a[0].dtype == .bfloat16,
                 a[7].shape == [width, 1024], a[7].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
         }
@@ -4296,7 +4296,7 @@ extension Qwen4ExpHCFused {
                 a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
                 a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
                 a[6].shape == [width, 32], a[6].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6]])
         }

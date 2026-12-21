@@ -660,11 +660,16 @@ if let pair8, !CBv2CopiedWide.widths.isEmpty {
 made.wide = Self.prepareWide(pair8, sources: sources, limit: limit)
 }
 if let s = made.split {
-let extraWidths = CBv2CopiedWide.widths.contains(32) ? [32] : []
+let smallAllowed = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_SPLIT_SMALL")
+let extraWidths = (smallAllowed ? Array(routes.keys) : []) + (CBv2CopiedWide.widths.contains(32) ? [32] : [])
 made.split = s.withExtra(
 widths: extraWidths, wide32: made.wide[32] != nil, limit: limit,
 sources: sources, probes8: Self.probes(rows: 8, limit: limit, sources: sources),
-full: full)
+full: full,
+raceSmall: { tc, x in
+guard let route = routes[tc] else { return [] }
+return Array(route.run(x, planes, sources).prefix(2))
+})
 }
 if Self.wideExtEnabled, made.wide.keys.contains(where: { $0 > 32 }) {
 made.wide = Self.raceWideDirect(made, probes8: Self.probes(rows: 8, limit: limit, sources: sources))

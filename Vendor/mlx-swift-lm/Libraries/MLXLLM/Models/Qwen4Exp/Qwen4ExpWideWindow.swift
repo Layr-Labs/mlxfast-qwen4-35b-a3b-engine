@@ -570,7 +570,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             func apply(_ a: [MLXArray], sums: MLXArray? = nil, packed shared: [MLXArray]? = nil) -> [MLXArray]? {
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
-                    let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
+                    let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
                 else {
                     Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) missed" }
                     return nil
@@ -1028,21 +1028,23 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
 
     struct SumPair {
         let first: MLXFast.MLXFastKernel.Launch
-        let second: MLXFast.MLXFastKernel.Launch
+        let second: MLXFast.MLXFastKernel.Launch?
         var tiled: (launch: MLXFast.MLXFastKernel.Launch, bank: AffineTable)?
 
         var matrix: MatrixBank.Plan?
         func project(_ a: [MLXArray], sums: MLXArray, packed: [MLXArray]? = nil) -> [MLXArray] {
             if let y = matrix?.apply(a, sums: sums, packed: packed) { return y }
-            if let tiled, let table = tiled.bank.lookup(a[2], a[3]) {
+            if let tiled, let table = tiled.bank.lookup(a[2], a[3], inTrace: true) {
                 let y = tiled.launch([a[0], a[1], table, sums])
                 if y.count == 1 { return y }
             }
+            guard let second else { return [] }
             return second(a + [sums])
         }
 
         func callAsFunction(_ a: [MLXArray], packed: [MLXArray]? = nil) -> [MLXArray] {
             if let y = matrix?.apply(a, packed: packed) { return y }
+            guard second != nil || tiled != nil else { return [] }
             let m = first([a[0]])
             guard m.count == 1 else { return [] }
             return project(a, sums: m[0])
@@ -1277,24 +1279,34 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         {
             best = tiled
         }
-        if let matrix, var candidate = best, matrix.k == k, matrix.n == n {
+        if let matrix, matrix.k == k, matrix.n == n {
+            let matrixShell: () -> SumPair = {
+                best ?? SumPair(
+                    first: sum8.prepare(
+                        template: [("T", DType.bfloat16)], grid: (w * k / 8, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[w, k / 8]], outputDTypes: [.float32]),
+                    second: nil)
+            }
             let p = w % 16 == 0 ? 2 : (w % 24 == 0 ? 3 : 1)
             let q = p == 3 ? 1 : (w == 104 ? 4 : 2)
             if let plan = matrix.plan(w, p: p, q: q) {
+                var candidate = matrixShell()
                 candidate.matrix = plan
                 if improves(candidate, over: best, label: label + " fragments") {
                     best = candidate
                 }
             }
             if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FRAG_ALT_TILE"), p != 1 || q != 2,
-                var alternative = best, let plan = matrix.plan(w, p: 1, q: 2)
+                let plan = matrix.plan(w, p: 1, q: 2)
             {
+                var alternative = matrixShell()
                 alternative.matrix = plan
                 if improves(alternative, over: best, label: label + " fragments p1q2") {
                     best = alternative
                 }
             }
             if w == 104, n != 8192, let plan = matrix.plan(w, p: 1, q: 2, four: true) {
+                var candidate = matrixShell()
                 candidate.matrix = plan
                 if improves(candidate, over: best, label: label + " four groups") {
                     best = candidate
@@ -1504,9 +1516,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         func callAsFunction(_ a: [MLXArray], packed: [MLXArray]? = nil) -> [MLXArray]? {
             guard a.count == 10, kv.stream == .default, index.stream == .default,
                 a[0].dtype == .bfloat16, a[0].shape == [1, w, 2048],
-                let ki = MatrixBank.key(a[1], a[2], a[3]), let kt = kv.entries[ki],
-                let vi = MatrixBank.key(a[4], a[5], a[6]), let vt = kv.entries[vi],
-                let ii = MatrixBank.key(a[7], a[8], a[9]), let it = index.entries[ii],
+                let kt = kv.table(a[1], a[2], a[3], inTrace: true),
+                let vt = kv.table(a[4], a[5], a[6], inTrace: true),
+                let it = index.table(a[7], a[8], a[9], inTrace: true),
                 kt.count == 2, vt.count == 2, it.count == 2
             else {
                 Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "missed" }
@@ -1857,10 +1869,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 x.shape == [1, query.w, 2048], x.dtype == .bfloat16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192,
                 let input = keyInputs(a, x),
-                let qid = MatrixBank.key(q.weight, q.scales, qb), let qp = query.bank.entries[qid],
-                let kid = MatrixBank.key(input[1], input[2], input[3]), let kp = other.kv.entries[kid],
-                let vid = MatrixBank.key(input[4], input[5], input[6]), let vp = other.kv.entries[vid],
-                let iid = MatrixBank.key(input[7], input[8], input[9]), let ip = other.index.entries[iid]
+                let qp = query.bank.table(q.weight, q.scales, qb, inTrace: true),
+                let kp = other.kv.table(input[1], input[2], input[3], inTrace: true),
+                let vp = other.kv.table(input[4], input[5], input[6], inTrace: true),
+                let ip = other.index.table(input[7], input[8], input[9], inTrace: true)
             else { return nil }
             var args = query.prep([x])
             guard args.count == 2 else { return nil }
@@ -2158,7 +2170,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             byShape[[k, n], default: []].append((q, b))
         }
         for l in layers {
-            if widePLEValue { add(l.ple?.valueProj) }
+            if widePLEValue {
+                add(l.ple?.keyProj)
+                add(l.ple?.valueProj)
+            }
             if let g = l.linearAttn {
                 if g.prepareFusedInputProjection(),
                    let f = Mirror(reflecting: g).children.first(where: { $0.label == "fusedInProj" })?.value as? Linear
@@ -2234,7 +2249,6 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 }
             }
             if wideQ8PairMode != "off", let reference = kept[q8Key(32, k, n)] {
-                summed[q8Key(32, k, n)] = sumCandidate(w: 32, k: k, n: n, all: all, reference: reference)
                 func identicalRows(_ w: Int, _ cand: MLXFast.MLXFastKernel.Launch) -> Bool {
                     (try? withError { fault -> Bool in
                         for (i, bank) in all.enumerated() {
@@ -2452,10 +2466,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 if enableKVIFragments, let matrix, MatrixBank.extraShapes.contains(shape) {
                     fragmentBanks[shape] = matrix
                 }
-                for w in [24, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
+                for w in [24, 32, 64, 96, 104, 128] where CBv2CopiedWide.widths.contains(w) {
                     let key = q8Key(w, k, n)
                     guard let incumbent = kept[key] else { continue }
-                    summed[key] = sumCandidate(w: w, k: k, n: n, all: all, reference: incumbent, table: table, matrix: matrix, expanded: expanded)
+                    summed[key] = sumCandidate(
+                        w: w, k: k, n: n, all: all, reference: incumbent,
+                        table: w == 32 ? nil : table, matrix: matrix, expanded: w == 32 ? nil : expanded)
                     if matrix != nil, summed[key] != nil { sumsRaced.insert(key) }
                 }
             }
