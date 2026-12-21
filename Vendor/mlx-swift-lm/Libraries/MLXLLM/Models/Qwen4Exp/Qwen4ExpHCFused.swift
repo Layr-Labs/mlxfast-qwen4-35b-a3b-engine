@@ -4176,10 +4176,13 @@ extension Qwen4ExpHCFused {
             header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
-        static func make(_ w: Int, bank: Bank) -> WideDown? {
-            guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0 else { return nil }
-            let p = w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)
-            let q = p == 3 ? 1 : (p == 2 ? 2 : 4)
+        /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
+        /// `small_fragments` candidate; otherwise the original tiles.
+        static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideDown? {
+            guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0,
+                !small || smallFragmentWidths.contains(w) else { return nil }
+            let p = small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1))
+            let q = small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))
             let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
             let launch = kernel.prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
@@ -4242,13 +4245,13 @@ extension Qwen4ExpHCFused {
             name: "qwen4_hc_up_fragments",
             inputNames: ["combined", "w", "params", "normed", "act", "sums"],
             outputNames: ["mixed", "injection"], source: """
-                constexpr uint K=256u, OUT=4u, TS=W/(8*P);
+                constexpr uint K=256u, OUT=4u, TS=W/(8*P), HALF_GROUPS=8u/SG;
                 static_assert(W%(8*P)==0 && P*Q==4, "tile");
                 const uint lane=thread_index_in_simdgroup;
                 const uint sid=simdgroup_index_in_threadgroup;
                 const uint tid=threadgroup_position_in_grid.y;
                 if (tid==0u) {
-                    for (uint a=sid*32u+lane; a<W*4u; a+=128u) {
+                    for (uint a=sid*32u+lane; a<W*4u; a+=32u*SG) {
                         const T v=combined[(a/4u)*260u+256u+a%4u];
                         injection[a]=T(2.0f)*hcu_sigmoid(v/T(4.0f));
                     }
@@ -4259,11 +4262,11 @@ extension Qwen4ExpHCFused {
                 const uint i=((lane/4)&4)+((lane/2)%4);
                 const uint j=((lane/4)&2)*2+(lane%2)*2;
                 using Mat=simdgroup_matrix<float,8,8>;
-                // Each SIMD group does the eight dots for one 64-channel affine group.
-                float2 per[OUT][2];
+                // Each SIMD group processes either one or two consecutive half groups.
+                float2 per[OUT][HALF_GROUPS];
                 #pragma clang loop unroll(full)
-                for (int z=0; z<2; z++) {
-                    const uint halfGroup=sid*2u+z;
+                for (int z=0; z<HALF_GROUPS; z++) {
+                    const uint halfGroup=sid*HALF_GROUPS+z;
                     uint4 aa[P];
                     float4 sm[P], coeff[Q];
                     uint2 bb[Q];
@@ -4313,17 +4316,21 @@ extension Qwen4ExpHCFused {
                         per[v][z]=(vals[v][0]+vals[v][1])+(vals[v][2]+vals[v][3]);
                     }
                 }
-                // Transpose the four group partials so that each output has one writer.
-                threadgroup float2 partials[4*OUT*32];
+                // Keep the same adjacent-pair reduction order in both layouts.
+                threadgroup float2 partials[SG*OUT*32];
                 #pragma clang loop unroll(full)
                 for (uint v=0; v<OUT; v++) {
-                    partials[(sid*OUT+v)*32u+lane]=per[v][0]+per[v][1];
+                    float2 pair=per[v][0];
+                    if constexpr (SG==4) pair+=per[v][1];
+                    partials[(sid*OUT+v)*32u+lane]=pair;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float2 v[4];
+                if (sid>=OUT) return;
+                float2 v[SG];
                 #pragma clang loop unroll(full)
-                for (uint g=0; g<4; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
-                const float2 value=(v[0]+v[1])+(v[2]+v[3]);
+                for (uint g=0; g<SG; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
+                float2 value=(v[0]+v[1])+(v[2]+v[3]);
+                if constexpr (SG==8) value+=(v[4]+v[5])+(v[6]+v[7]);
                 // Adjacent lanes own streams 0,1 and 2,3 for one column. Preserve
                 // the BF16 sigmoid, the explicit positive zero and all three additions.
                 const uint row=(xi+sid/Q)*8u+i, col=(wi+sid%Q)*2u+j/4u;
@@ -4335,14 +4342,18 @@ extension Qwen4ExpHCFused {
                 if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
                 """, header: "#include <metal_simdgroup_matrix>\n" + upmixHeader, ensureRowContiguous: true)
 
-        static func make(_ w: Int, bank: Bank) -> WideUp? {
-            guard bank.k == 256, bank.n == 8192, w >= 24, w <= 128, w % 8 == 0 else { return nil }
+        /// `small`: eight SIMD groups with one half group each (the extra `small_fragments`
+        /// candidate); otherwise the original four with two each. Same reduction tree.
+        static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideUp? {
+            guard bank.k == 256, bank.n == 8192, w >= 24, w <= 128, w % 8 == 0,
+                !small || smallFragmentWidths.contains(w) else { return nil }
             let p = w % 16 == 0 ? 2 : 1
             let q = 4 / p
             let jobs = 1 + 8192 * w / (p * q * 64)
+            let sg = small ? 8 : 4
             let launch = kernel.prepare(
-                template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q)],
-                grid: (32, 4 * jobs, 1), threadGroup: (32, 4, 1),
+                template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q), ("SG", sg)],
+                grid: (32, sg * jobs, 1), threadGroup: (32, sg, 1),
                 outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
             return WideUp(bank: bank, width: w, launch: launch)
         }
@@ -4357,6 +4368,10 @@ extension Qwen4ExpHCFused {
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
+    /// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
+    /// original fragment candidates are built either way.
+    static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
+    static let smallFragmentWidths: Set<Int> = [24, 104, 128]
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
     private struct WideNormLaunchKey: Hashable {
@@ -4903,6 +4918,20 @@ else {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
                 }
+            }
+            // The smaller tiles race beside the original fragments, so a width where they
+            // are slower keeps the original fragments rather than falling back to lanes.
+            if smallFragmentsEnabled, smallFragmentWidths.contains(w), let matrix, let liftBank,
+                var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
+                    ?? cands.first(where: { $0.name == "lane_sums" })?.set,
+                let down = WideDown.make(w, bank: matrix, small: true),
+                let lift = WideUp.make(w, bank: liftBank, small: true),
+                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj),
+                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+            {
+                candidate.down = down
+                candidate.lift = lift
+                cands.append((name: "small_fragments", set: candidate))
             }
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
