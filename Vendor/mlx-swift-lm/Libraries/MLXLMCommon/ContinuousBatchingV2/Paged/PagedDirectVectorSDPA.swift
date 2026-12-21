@@ -1634,6 +1634,475 @@ enum PagedDirectVectorSDPA {
             outputDTypes: [.bfloat16, .int32, .int32])
     }
 
+    // Wide SDPA with HPT = 4 or 8 (matching GQA=8), TGP-cached pre-scaled FP32 Q
+    // aliased inside the 16 KiB closing-transpose buffer (zero extra TGP, zero Q regs,
+    // bank-conflict-free layout), folded 4/8-head QK butterfly, and parallel KV write-back.
+    private static let wideGqaKernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_wide_gqa",
+        inputNames: wideInputNames,
+        outputNames: ["out", "fence", "next_offsets"],
+        source: """
+        constexpr int BN = 32, BD = 32, D = 256, S = 16, NQ = HPT;
+        static_assert(NQ == 4 || NQ == 8, "wide GQA supports HPT 4 or 8");
+        threadgroup float tg_buf[4 * BN * BD];
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int tok = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          if (lin < uint(KVH * 32)) {
+            const int vec_d = int(lin & 31u), wh = int(lin >> 5), wt = tok;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u && tok == 0) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + W;
+          }
+        }
+        const int q_head_base = hg_idx * HPT, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0, d0 = int(simd_lid) * 8;
+        const float q_scale = scale[0];
+        if (simd_gid < uint(NQ)) {
+          const int64_t q_s1 = q_strides[1], q_s2 = q_strides[2], q_s3 = q_strides[3];
+          const bool q_vec = (q_s3 == 1);
+          const int qh = q_head_base + int(simd_gid);
+          const int64_t qb = int64_t(qh) * q_s1 + int64_t(tok) * q_s2 + int64_t(d0) * q_s3;
+          uint4 raw;
+          if (q_vec && (reinterpret_cast<ulong>(q + qb) & 15ul) == 0ul) {
+            raw = *((const device uint4*)(q + qb));
+          } else {
+            vec<T, 4> a, b;
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+              a[j] = q[qb + int64_t(j) * q_s3];
+              b[j] = q[qb + int64_t(4 + j) * q_s3];
+            }
+            raw = uint4(as_type<uint2>(a), as_type<uint2>(b));
+          }
+          float tmp[8];
+          paged_direct_unpack8<T>(raw, tmp);
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            tg_buf[(simd_gid * 8u + uint(j)) * 32u + simd_lid] = q_scale * tmp[j];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float o[NQ][8], max_score[NQ], sum_exp_score[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j) o[qi][j] = 0.0f;
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+        auto qk_reduce = [&](thread float* sc) {
+          const bool b0 = (simd_lid & 1u) != 0u;
+          const bool b1 = (simd_lid & 2u) != 0u;
+          if constexpr (NQ == 4) {
+            float p0 = (b0 ? sc[1] : sc[0]) + simd_shuffle_xor(b0 ? sc[0] : sc[1], ushort(1));
+            float p1 = (b0 ? sc[3] : sc[2]) + simd_shuffle_xor(b0 ? sc[2] : sc[3], ushort(1));
+            float x  = (b1 ? p1 : p0) + simd_shuffle_xor(b1 ? p0 : p1, ushort(2));
+            x += simd_shuffle_xor(x, ushort(4));
+            x += simd_shuffle_xor(x, ushort(8));
+            x += simd_shuffle_xor(x, ushort(16));
+            const uint base4 = simd_lid & 28u;
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < 4; ++qi) sc[qi] = simd_shuffle(x, ushort(base4 + uint(qi)));
+          } else {
+            const bool b2 = (simd_lid & 4u) != 0u;
+            float r0 = (b0 ? sc[1] : sc[0]) + simd_shuffle_xor(b0 ? sc[0] : sc[1], ushort(1));
+            float r1 = (b0 ? sc[3] : sc[2]) + simd_shuffle_xor(b0 ? sc[2] : sc[3], ushort(1));
+            float r2 = (b0 ? sc[5] : sc[4]) + simd_shuffle_xor(b0 ? sc[4] : sc[5], ushort(1));
+            float r3 = (b0 ? sc[7] : sc[6]) + simd_shuffle_xor(b0 ? sc[6] : sc[7], ushort(1));
+            float q0 = (b1 ? r1 : r0) + simd_shuffle_xor(b1 ? r0 : r1, ushort(2));
+            float q1 = (b1 ? r3 : r2) + simd_shuffle_xor(b1 ? r2 : r3, ushort(2));
+            float x  = (b2 ? q1 : q0) + simd_shuffle_xor(b2 ? q0 : q1, ushort(4));
+            x += simd_shuffle_xor(x, ushort(8));
+            x += simd_shuffle_xor(x, ushort(16));
+            const uint base8 = simd_lid & 24u;
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < 8; ++qi) sc[qi] = simd_shuffle(x, ushort(base8 + uint(qi)));
+          }
+        };
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        float buf[8];
+        int i = int(simd_gid), it = 0;
+        for (; i < frontier; i += BN, ++it) {
+          const int lp = simd_shuffle(my_page, ushort(it));
+          const size_t src = size_t(uint(lp) * uint(KVH * S * D)) + size_t(uint(i & 15) * uint(D));
+          const uint4 kp = *((const device uint4*)(kbase + src));
+          const uint4 vp = *((const device uint4*)(vbase_p + src));
+          paged_direct_unpack8<T>(kp, buf);
+          float sc[NQ];
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float s = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) s += tg_buf[(uint(qi) * 8u + uint(j)) * 32u + simd_lid] * buf[j];
+            sc[qi] = s;
+          }
+          qk_reduce(sc);
+          paged_direct_unpack8<T>(vp, buf);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi)
+            paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+        }
+        const int limit = frontier + tok + 1;
+        if (i < limit) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          const bool k_vec = (k_s3 == 1), v_vec = (v_s3 == 1);
+          for (; i < limit; i += BN) {
+            const int lt = i - frontier;
+            const int64_t kb = int64_t(kv_head_idx) * k_s1 + int64_t(lt) * k_s2 + int64_t(d0) * k_s3;
+            const int64_t vb = int64_t(kv_head_idx) * v_s1 + int64_t(lt) * v_s2 + int64_t(d0) * v_s3;
+            if (k_vec && (reinterpret_cast<ulong>(k + kb) & 15ul) == 0ul)
+              paged_direct_unpack8<T>(*((const device uint4*)(k + kb)), buf);
+            else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+              buf[j] = static_cast<float>(k[kb + int64_t(j) * k_s3]);
+            float sc[NQ];
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < NQ; ++qi) {
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += tg_buf[(uint(qi) * 8u + uint(j)) * 32u + simd_lid] * buf[j];
+              sc[qi] = s;
+            }
+            qk_reduce(sc);
+            if (v_vec && (reinterpret_cast<ulong>(v + vb) & 15ul) == 0ul)
+              paged_direct_unpack8<T>(*((const device uint4*)(v + vb)), buf);
+            else _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; ++j)
+              buf[j] = static_cast<float>(v[vb + int64_t(j) * v_s3]);
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < NQ; ++qi)
+              paged_direct_online_step(sc[qi], buf, max_score[qi], sum_exp_score[qi], o[qi]);
+          }
+        }
+        const int out_d0 = int(simd_gid) * 8, jl = int(simd_lid & 7u);
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 8u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        // All SIMD groups must finish reading the TGP query cache before reusing tg_buf for stats.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_lid == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            tg_buf[qi * BN + int(simd_gid)] = max_score[qi];
+            tg_buf[(NQ + qi) * BN + int(simd_gid)] = sum_exp_score[qi];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = tg_buf[qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(tg_buf[(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint col = (simd_gid + simd_lid) & 31u;
+        const uint xw = simd_lid * uint(BD) + col;
+        const uint xr = simd_gid * uint(BD) + col;
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float fac = fac_all[qi], total_sum = sum_all[qi];
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 8; c0 += 4) {
+            const uint dst = c0 == 0 ? xw : xr;
+            const uint src = c0 == 0 ? xr : xw;
+            _Pragma("clang loop unroll(full)")
+            for (int b = 0; b < 4; ++b) tg_buf[uint(b) * 1024u + dst] = o[qi][c0 + b];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool odd = (simd_lid & 1u) != 0u;
+            const bool high = (simd_lid & 2u) != 0u;
+            const float2 evens = float2(tg_buf[0u * 1024u + src], tg_buf[2u * 1024u + src]) * fac;
+            const float2 odds = float2(tg_buf[1u * 1024u + src], tg_buf[3u * 1024u + src]) * fac;
+            const float2 half_sums = (odd ? odds : evens)
+              + simd_shuffle_xor(odd ? evens : odds, ushort(1));
+            float val4 = (high ? half_sums.y : half_sums.x)
+              + simd_shuffle_xor(high ? half_sums.x : half_sums.y, ushort(2));
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 4; bit < 32; bit *= 2)
+              val4 = val4 + simd_shuffle_xor(val4, ushort(bit));
+            if ((jl & 4) == c0) acc = val4;
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 8u) {
+            const int qh = q_head_base + qi;
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+          }
+        }
+        """, header: fastHeader)
+
+    private static func wideGqaLaunch(width: Int, hpt: Int) -> MLXFast.MLXFastKernel.Launch {
+        cachedLaunch(
+            for: LaunchKey(
+                dtype: .bfloat16, kvH: 2, qH: 16, qL: width, verifyPlan: true, fast: true,
+                rotaryDim: 0, variant: 8000 + hpt)
+        ) {
+            wideGqaKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8), ("HPT", hpt),
+                ],
+                grid: (1024 * (16 / hpt), width, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[1, width, 16 * headDim], [1], [1]],
+                outputDTypes: [.bfloat16, .int32, .int32])
+        }
+    }
+
+    // 4-head wide twin SDPA (512 threads, 2 keys/SG, 2 KiB TGP-cached BF16 Q aliased inside
+    // 8 KiB outputs buffer, 4-head 16-lane folded QK butterfly). Halves KV reads & TGs vs wideTwin.
+    private static let wideTwin4Kernel = pageKernel(
+        name: "cbv2_paged_verify_sdpa_wide_twin4",
+        inputNames: wideInputNames,
+        outputNames: ["out", "fence", "next_offsets"],
+        source: """
+        constexpr int BN = 32, BD = 16, D = 256, S = 16, NQ = 4, RB = 4;
+        threadgroup float4 outputs[BN * BD];
+        threadgroup float stats[2 * NQ * BN];
+        threadgroup uint4* q_tg = (threadgroup uint4*)outputs;
+        const int hg_idx = int(threadgroup_position_in_grid.x);
+        const int tok = int(threadgroup_position_in_grid.y);
+        const uint lin = thread_index_in_threadgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int pk = 2 * int(simd_gid) + 32 * int(simd_lid);
+        const int page_raw = (pk < table_shape[0] * 16) ? table[pk >> 4] : 0;
+        const int frontier = meta[1], bound0 = meta[3];
+        const size_t v_offset = size_t(vbase[0]);
+        if (hg_idx == 0) {
+          const int64_t k_s1 = k_strides[1], k_s2 = k_strides[2], k_s3 = k_strides[3];
+          const int64_t v_s1 = v_strides[1], v_s2 = v_strides[2], v_s3 = v_strides[3];
+          if (lin < uint(KVH * 32)) {
+            const int vec_d = int(lin & 31u), wh = int(lin >> 5), wt = tok;
+            const int pos = frontier + wt, wpage = table[pos >> 4] - bound0, wslot = pos & 15;
+            const size_t dst = (((size_t)wpage * KVH + size_t(wh)) * S + size_t(wslot)) * D + size_t(vec_d) * 8;
+            paged_direct_copy8_to_seg<T>(segment + dst, k,
+                int64_t(wh) * k_s1 + int64_t(wt) * k_s2 + int64_t(vec_d * 8) * k_s3, k_s3);
+            paged_direct_copy8_to_seg<T>(segment + v_offset + dst, v,
+                int64_t(wh) * v_s1 + int64_t(wt) * v_s2 + int64_t(vec_d * 8) * v_s3, v_s3);
+          }
+          if (lin == 0u && tok == 0) {
+            fence[0] = previous[0] + 1;
+            next_offsets[0] = offsets[0] + W;
+          }
+        }
+        const int q_head_base = hg_idx * NQ, kv_head_idx = q_head_base / GQA;
+        const int my_page = page_raw - bound0;
+        const int col_lane = int(simd_lid) >> 1, half_key = int(simd_lid) & 1;
+        const int d0 = col_lane * 16, base_key = 2 * int(simd_gid);
+        const float q_scale = scale[0];
+        auto load8 = [&](const device T* p, int64_t step) {
+          if (step == 1 && (reinterpret_cast<ulong>(p) & 15ul) == 0ul)
+            return *((const device uint4*)p);
+          vec<T, 4> lo, hi;
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+            lo[j] = p[int64_t(j) * step];
+            hi[j] = p[int64_t(j + 4) * step];
+          }
+          return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        };
+        if (simd_gid < uint(NQ) && half_key == 0) {
+          const int64_t qb = int64_t(q_head_base + int(simd_gid)) * q_strides[1]
+            + int64_t(tok) * q_strides[2] + int64_t(d0) * q_strides[3];
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < 2; ++h) {
+            uint4 raw = load8(q + qb + (h * 8) * q_strides[3], q_strides[3]);
+            const float4 lo = q_scale * float4(as_type<vec<T, 4>>(raw.xy));
+            const float4 hi = q_scale * float4(as_type<vec<T, 4>>(raw.zw));
+            q_tg[(simd_gid * 2u + uint(h)) * 16u + uint(col_lane)] =
+              uint4(as_type<uint2>(vec<T, 4>(lo)), as_type<uint2>(vec<T, 4>(hi)));
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float o[NQ][16], max_score[NQ], sum_exp_score[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          _Pragma("clang loop unroll(full)") for (int j = 0; j < 16; ++j) o[qi][j] = 0.0f;
+          max_score[qi] = -metal::numeric_limits<float>::max();
+          sum_exp_score[qi] = 0.0f;
+        }
+        auto visit = [&](uint4 k0, uint4 k1, uint4 v0, uint4 v1) {
+          float buf[16], sc[NQ];
+          paged_direct_unpack8<T>(k0, buf);
+          paged_direct_unpack8<T>(k1, buf + 8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float parts[2];
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < 2; ++h) {
+              float s = 0.0f;
+              float q8[8];
+              paged_direct_unpack8<T>(q_tg[(uint(qi) * 2u + uint(h)) * 16u + uint(col_lane)], q8);
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 8; ++j) s += q8[j] * buf[8 * h + j];
+              parts[h] = s;
+            }
+            sc[qi] = parts[0] + parts[1];
+          }
+          {
+            const bool b0 = (col_lane & 1) != 0;
+            const bool b1 = (col_lane & 2) != 0;
+            float p0 = (b0 ? sc[1] : sc[0]) + simd_shuffle_xor(b0 ? sc[0] : sc[1], ushort(2));
+            float p1 = (b0 ? sc[3] : sc[2]) + simd_shuffle_xor(b0 ? sc[2] : sc[3], ushort(2));
+            float x  = (b1 ? p1 : p0) + simd_shuffle_xor(b1 ? p0 : p1, ushort(4));
+            x += simd_shuffle_xor(x, ushort(8));
+            x += simd_shuffle_xor(x, ushort(16));
+            const uint base4 = uint((col_lane & 12) * 2 + half_key);
+            _Pragma("clang loop unroll(full)")
+            for (int qi = 0; qi < 4; ++qi) sc[qi] = simd_shuffle(x, ushort(base4 + uint(qi) * 2u));
+          }
+          paged_direct_unpack8<T>(v0, buf);
+          paged_direct_unpack8<T>(v1, buf + 8);
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            float nm = max(max_score[qi], sc[qi]);
+            const bool higher = sc[qi] > max_score[qi];
+            const float delta = (higher ? max_score[qi] : sc[qi]) - nm;
+            const float f = metal::fast::exp(delta);
+            max_score[qi] = nm;
+            if (higher) {
+              sum_exp_score[qi] = sum_exp_score[qi] * f + 1.0f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) o[qi][j] = o[qi][j] * f + buf[j];
+            } else {
+              sum_exp_score[qi] += f;
+              _Pragma("clang loop unroll(full)")
+              for (int j = 0; j < 16; ++j) {
+        #pragma clang fp contract(off)
+                o[qi][j] = o[qi][j] + f * buf[j];
+              }
+            }
+          }
+        };
+        const device T* kbase = segment + size_t(kv_head_idx * S * D + d0);
+        const device T* vbase_p = kbase + v_offset;
+        for (int base = base_key; base < frontier; base += BN) {
+          const int page = simd_shuffle(my_page, ushort(base / BN));
+          const int i = base + half_key;
+          if (i < frontier) {
+            const size_t off = size_t(uint(page) * uint(KVH * S * D)) + uint(i & 15) * uint(D);
+            const device uint4* kp = (const device uint4*)(kbase + off);
+            const device uint4* vp = (const device uint4*)(vbase_p + off);
+            visit(kp[0], kp[1], vp[0], vp[1]);
+          }
+        }
+        const int g = base_key + half_key;
+        for (int lt = (BN + g - (frontier & 31)) & 31; lt <= tok; lt += BN) {
+          const auto kp = k + kv_head_idx * k_strides[1] + lt * k_strides[2] + d0 * k_strides[3];
+          const auto vp = v + kv_head_idx * v_strides[1] + lt * v_strides[2] + d0 * v_strides[3];
+          visit(load8(kp, k_strides[3]), load8(kp + 8 * k_strides[3], k_strides[3]),
+                load8(vp, v_strides[3]), load8(vp + 8 * v_strides[3], v_strides[3]));
+        }
+        const int out_d0 = int(simd_gid) * 16, jl = int(simd_lid) & 15;
+        const int64_t g_s1 = gate_strides[1], g_s2 = gate_strides[2], g_s3 = gate_strides[3];
+        T g_pre[NQ];
+        if (simd_lid < 16u) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            const int qh = q_head_base + qi;
+            g_pre[qi] = gate[int64_t(tok) * g_s1 + int64_t(qh) * g_s2 + int64_t(out_d0 + jl) * g_s3];
+          }
+        }
+        if (col_lane == 0) {
+          _Pragma("clang loop unroll(full)")
+          for (int qi = 0; qi < NQ; ++qi) {
+            stats[qi * BN + g] = max_score[qi];
+            stats[(NQ + qi) * BN + g] = sum_exp_score[qi];
+          }
+        }
+        // Synchronizes stats and ensures all SGs finished reading q_tg before writing outputs.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float fac_all[NQ], sum_all[NQ];
+        _Pragma("clang loop unroll(full)")
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float ms = stats[qi * BN + int(simd_lid)];
+          const float fac = metal::fast::exp(ms - simd_max(ms));
+          fac_all[qi] = fac;
+          sum_all[qi] = simd_sum(stats[(NQ + qi) * BN + int(simd_lid)] * fac);
+        }
+        const uint xw = uint(col_lane) * 32u + uint(col_lane ^ g);
+        const uint xr = simd_gid * 32u + (simd_gid ^ simd_lid);
+        #pragma clang loop unroll(full)
+        for (int qi = 0; qi < NQ; ++qi) {
+          const float total_sum = sum_all[qi];
+          const float fac = simd_shuffle(fac_all[qi], ushort(g));
+          float acc = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int c0 = 0; c0 < 16; c0 += 2 * RB) {
+            const bool rev = ((c0 / (2 * RB)) & 1) != 0;
+            const uint dst = rev ? xr : xw, src = rev ? xw : xr;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) {
+        #pragma clang fp contract(off)
+              const float even = fac * o[qi][c0 + 2 * r], odd = fac * o[qi][c0 + 2 * r + 1];
+              outputs[dst][r] = (half_key ? odd : even)
+                + simd_shuffle_xor(half_key ? even : odd, ushort(1));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float vals[RB];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RB; ++r) vals[r] = outputs[src][r];
+            const bool upper2 = (simd_lid & 2u) != 0u;
+            float r2[2];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 2; ++r) {
+              const float even = vals[2 * r], odd = vals[2 * r + 1];
+              r2[r] = (upper2 ? odd : even)
+                + simd_shuffle_xor(upper2 ? even : odd, ushort(2));
+            }
+            const bool upper4 = (simd_lid & 4u) != 0u;
+            float r1[1];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 1; ++r) {
+              const float even = r2[2 * r], odd = r2[2 * r + 1];
+              r1[r] = (upper4 ? odd : even)
+                + simd_shuffle_xor(upper4 ? even : odd, ushort(4));
+            }
+            float val = r1[0];
+            _Pragma("clang loop unroll(full)")
+            for (int bit = 8; bit < 32; bit *= 2) val += simd_shuffle_xor(val, ushort(bit));
+            if (jl / (2 * RB) == c0 / (2 * RB)) acc = val;
+          }
+          const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          if (simd_lid < 16u) {
+            const int qh = q_head_base + qi;
+            const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
+            PagedDirectSigmoid sig;
+            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+          }
+        }
+        """, header: fastHeader)
+
+    private static func wideTwin4Launch(width: Int) -> MLXFast.MLXFastKernel.Launch {
+        wideTwin4Kernel.prepare(
+            template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
+            grid: (512 * 4, width, 1), threadGroup: (512, 1, 1),
+            outputShapes: [[1, width, 16 * headDim], [1], [1]],
+            outputDTypes: [.bfloat16, .int32, .int32])
+    }
+
     private static func wideStockLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
         guard let kernel = wideKernels[width] else { return nil }
         return cachedLaunch(
@@ -3522,10 +3991,120 @@ enum PagedDirectVectorSDPA {
                     }
                 }
             }
+            var pickScaled = pickName == "h2_bf_twin"
+            // Error-isolated GQA=8 / TGP-Q / twin4 direct head-to-head race against the
+            // installed incumbent on 24 disjoint cold segments at F=512 and longer frontier.
+            if same, dtype == .bfloat16, wideRegMode == "race",
+                ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_WIDE_GQA8"] != "0"
+            {
+                let gqaSpecs: [(name: String, build: () -> MLXFast.MLXFastKernel.Launch, scaled: Bool)] = [
+                    ("h8_tgp_fold8", { wideGqaLaunch(width: width, hpt: 8) }, false),
+                    ("h4_tgp_fold4", { wideGqaLaunch(width: width, hpt: 4) }, false),
+                    ("h4_bf_twin", { wideTwin4Launch(width: width) }, true),
+                ]
+                var gqaVerified = [(name: String, launch: MLXFast.MLXFastKernel.Launch, scaled: Bool)]()
+                for sp in gqaSpecs {
+                    let okLaunch: MLXFast.MLXFastKernel.Launch? = (try? withError { fault -> MLXFast.MLXFastKernel.Launch? in
+                        let l = sp.build()
+                        try fault.check()
+                        return verifyAll(l) ? l : nil
+                    }) ?? nil
+                    if let okLaunch { gqaVerified.append((sp.name, okLaunch, sp.scaled)) }
+                }
+                if !gqaVerified.isEmpty {
+                    let fBench = min(512, maximumKeys - width)
+                    let fLong = (maximumKeys - width) * 3 / 4
+                    let raceFrontiers = fLong == fBench ? [fBench] : [fBench, fLong]
+                    let segs = 24, kvH = 2, qH = 16, b0 = 5
+                    struct FrontierBench {
+                        let frontier: Int
+                        let inputs: [[MLXArray]]
+                    }
+                    let benches: [FrontierBench]? = try? withError { fault -> [FrontierBench] in
+                        var out = [FrontierBench]()
+                        var toEval = [MLXArray]()
+                        for (fi, fr) in raceFrontiers.enumerated() {
+                            let rp = (fr + width + pageSize - 1) / pageSize, sp = rp + 3
+                            let vo = sp * kvH * pageSize * headDim
+                            let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })
+                            let vb = MLXArray([Int64(vo), 0, 0, 0, 0, 0, 0, 0])
+                            let prev = MLXArray([Int32(3)]), sc = MLXArray([Float(1.0 / 16.0)])
+                            let wM = MLXArray([Int32(fr + width), Int32(fr), Int32(width), Int32(b0)])
+                            let wO = MLXArray([Int32(fr)])
+                            toEval += [tab, vb, prev, sc, wM, wO]
+                            var ins = [[MLXArray]]()
+                            for s in 0 ..< segs {
+                                let baseSeed = UInt64(0x5348_0000 + fi * 4096 + width * 32 + s)
+                                let q = MLXRandom.normal([1, qH, width, headDim], key: MLXRandom.key(baseSeed)).asType(.bfloat16)
+                                let k = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(baseSeed + 1)).asType(.bfloat16)
+                                let v = MLXRandom.normal([1, kvH, width, headDim], key: MLXRandom.key(baseSeed + 2)).asType(.bfloat16)
+                                let g = MLXRandom.normal([1, width, qH, headDim], key: MLXRandom.key(baseSeed + 3)).asType(.bfloat16)
+                                let seg = MLXRandom.normal([2 * vo], key: MLXRandom.key(baseSeed + 4)).asType(.bfloat16)
+                                toEval += [q, k, v, g, seg]
+                                ins.append([q, k, v, g, seg, tab, wO, wM, vb, prev, sc])
+                            }
+                            out.append(FrontierBench(frontier: fr, inputs: ins))
+                        }
+                        try checkedEval(toEval)
+                        try fault.check()
+                        return out
+                    }
+                    if let benches, !benches.isEmpty {
+                        func timeBench(_ l: MLXFast.MLXFastKernel.Launch, _ b: FrontierBench) throws -> Double? {
+                            var outs = [MLXArray]()
+                            outs.reserveCapacity(b.inputs.count)
+                            let t0 = DispatchTime.now().uptimeNanoseconds
+                            for inp in b.inputs {
+                                guard let y = l(inp).first else { return nil }
+                                outs.append(y)
+                            }
+                            try checkedEval(outs)
+                            return Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
+                        }
+                        var gqaNotes = [String]()
+                        for cand in gqaVerified {
+                            let incumbent = picked
+                            let won = (try? withError { fault -> Bool in
+                                for b in benches {
+                                    guard try timeBench(incumbent, b) != nil,
+                                        try timeBench(cand.launch, b) != nil
+                                    else { return false }
+                                }
+                                var ratiosBench = [Double]()
+                                var ratiosCombined = [Double]()
+                                for tr in 0 ..< 11 {
+                                    let cf = tr % 2 == 1
+                                    var cTot = 0.0, iTot = 0.0
+                                    for b in benches {
+                                        guard let t1 = try timeBench(cf ? cand.launch : incumbent, b),
+                                            let t2 = try timeBench(cf ? incumbent : cand.launch, b)
+                                        else { return false }
+                                        let ct = cf ? t1 : t2, it = cf ? t2 : t1
+                                        cTot += ct; iTot += it
+                                        if b.frontier == fBench { ratiosBench.append(ct / max(it, 1e-6)) }
+                                    }
+                                    ratiosCombined.append(cTot / max(iTot, 1e-6))
+                                }
+                                try fault.check()
+                                ratiosBench.sort(); ratiosCombined.sort()
+                                let medBench = ratiosBench.isEmpty ? ratiosCombined[ratiosCombined.count / 2] : ratiosBench[ratiosBench.count / 2]
+                                let medAll = ratiosCombined[ratiosCombined.count / 2]
+                                gqaNotes.append(String(format: "%@=%.4f(f%d=%.4f)", cand.name, medAll, fBench, medBench))
+                                return medAll < 0.985 && medBench < 0.99
+                            }) ?? false
+                            if won {
+                                picked = cand.launch; pickName = cand.name; pickScaled = cand.scaled
+                            }
+                        }
+                        FileHandle.standardError.write(Data(
+                            "[qwen4-sdpa-wide-gqa8] W=\(width) h2h: \(gqaNotes.joined(separator: ", ")) -> \(pickName)\n".utf8))
+                    }
+                }
+            }
             cacheLock.withLock {
                 wideVerdicts[WideKey(dtype: dtype, width: width)] = same
                 if same {
-                    wideSelected[WideKey(dtype: dtype, width: width)] = (picked, pickName == "h2_bf_twin")
+                    wideSelected[WideKey(dtype: dtype, width: width)] = (picked, pickScaled)
                 }
             }
             FileHandle.standardError.write(Data(

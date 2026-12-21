@@ -140,7 +140,7 @@ extension Qwen4ExpGDNDeferred {
                     valueHeads: hv, wide: true)
             else { return nil }
             return Qwen4ExpGDNWideSplit.step(
-                gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm, qScale: qS)
+                gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm, qScale: qS, checking: checking)
         }
         // Wider windows: the 32-row step chained over 32-row slices (each slice
         // starts from the previous slice's final conv and recurrent state). The
@@ -281,6 +281,7 @@ extension Qwen4ExpGDNDeferred {
         }
         wideLock.withLock { wideRows = passed }
         Qwen4ExpGDNWideSplit.publish(splitPassed)
+        Qwen4ExpGDNWideSplit.prepareFast(gdn, widths: splitPassed, qScale: qS)
     }
 }
 
@@ -296,6 +297,7 @@ enum Qwen4ExpGDNWideSplit {
             rows = r
             if r.isEmpty { launches.removeAll() }
         }
+        if r.isEmpty { Qwen4ExpWideGDNFast.clear() }
     }
 
     private static let header = Qwen4ExpGDNPackedWindow.header
@@ -481,15 +483,28 @@ enum Qwen4ExpGDNWideSplit {
         }
     }
 
+    static func prepareFast(_ gdn: Qwen35GatedDeltaNet, widths: Set<Int>, qScale: MLXArray) {
+        Qwen4ExpWideGDNFast.prepare(gdn, widths: widths, qScale: qScale) { w in
+            launch(w).2
+        }
+    }
+
     /// The caller has checked shapes and dtypes (`wideStep`).
     static func step(
         _ gdn: Qwen35GatedDeltaNet, qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
-        convState: MLXArray, ssm: MLXArray, qScale: MLXArray
+        convState: MLXArray, ssm: MLXArray, qScale: MLXArray, checking: Bool = false
     ) -> (step: Qwen4ExpGDNDeferred.Step, normedSums: MLXArray) {
         let (p, r, n) = launch(qkv.dim(1))
+        if !checking, let fast = Qwen4ExpWideGDNFast.step(
+            gdn, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssm, qScale: qScale,
+            incumbentNorm: n)
+        {
+            return fast
+        }
         let rows = p([qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])])
         let state = r([ssm, rows[1], rows[2]])
-        let out = n([state[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
+        let normL = (!checking ? Qwen4ExpWideGDNFast.selectedNorm(qkv.dim(1)) : nil) ?? n
+        let out = normL([state[0], z, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
         let history = p.finalOnly
             ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: qkv) : nil
         return (.init(normed: out[0], storedConv: rows[0], stateFinal: state[1], tape: rows[1],

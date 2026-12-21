@@ -125,7 +125,9 @@ enum Qwen4ExpHCPrefillNax {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force8k" { return .force8k }
-        if raw == "force" || raw == "force16k" { return .force16k }
+        // Prefer the checked 64-row staged store for full prompt sweeps.
+        // An explicit "race" restores the comparison of both tile sizes.
+        if raw == nil || raw == "force" || raw == "force16k" { return .force16k }
         if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
         return .race
     }()
@@ -145,11 +147,13 @@ enum Qwen4ExpHCPrefillNax {
 
     /// Pre-decode immutable 8-bit prefill HC weights (`down`, `inject`, `up`)
     /// into resident BF16 at model load (0-ULP bit-checked + load-raced).
-    /// Off (`0`/`false`/`off`/`no`) allocates nothing and restores today's path.
+    /// Opt in with DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT=1.
+    /// A warm activation race can favor the larger expanded banks while
+    /// a complete prompt sweep has to stream them from memory.
     static let residentEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
 
     static func residentMemoryFits(bytes: Int) -> Bool {
@@ -622,7 +626,118 @@ enum Qwen4ExpHCPrefillNax {
             return best
         }) ?? 0
         launchLock.withLock { stagedSelected = picked }
-        FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time cold-check: \(note)\n".utf8))
+        // Error-isolated 8-SG 32 KiB TGP-resident 8-bit upTail (1 barrier/TG, 8x weight
+        // reuse & dequant reduction): runs even under `.force16k`, preserving `picked` on
+        // any compile/eval fault or non-win. Kill: `DARKBLOOM_QWEN4_HC_UP_TGP32K=0`.
+        var tgpNote = ""
+        if tgp32kEnabled {
+            let tgpRes: (Int, String) = (try? withError { tFault -> (Int, String) in
+                func makeProbe(_ t: Int, _ sc: Float, _ seed: UInt64) -> (MLXArray, MLXArray, MLXArray) {
+                    ((MLXRandom.normal([1, t, mixer.hcLowrank], key: MLXRandom.key(seed)) * sc).asType(.bfloat16),
+                     (MLXRandom.normal([1, t, mixer.hcCount * mixer.hiddenSize], key: MLXRandom.key(seed + 1)) * sc).asType(.bfloat16),
+                     (MLXRandom.normal([1, t, mixer.hcCount], key: MLXRandom.key(seed + 2)) * sc).asType(.bfloat16))
+                }
+                func runM(_ p: (MLXArray, MLXArray, MLXArray), _ mode: Int, _ ov: (MLXArray, MLXArray, MLXArray)? = nil) -> [MLXArray] {
+                    upTailOutputs(
+                        p.0, up: up, normed: p.1, injectRaw: p.2, hidden: mixer.hiddenSize,
+                        stagedMode: mode, late: mode == 0 && useLate, bankOverride: ov)
+                }
+                let tryFMA = stagedFMAEnabled && tgp32kFMAKernel != nil
+                func verifyMode(_ cand: Int) throws -> Bool {
+                    for spec in [(512, Float(1), UInt64(8400)), (512, Float(4), UInt64(8410)), (320, Float(2), UInt64(8415)), (64, Float(1.5), UInt64(8420))] {
+                        let p = makeProbe(spec.0, spec.1, spec.2)
+                        let ref = runM(p, 0)
+                        let got = runM(p, cand)
+                        try tFault.check()
+                        guard ref.count == 2, got.count == 2 else { return false }
+                        CBv2DeferredHostFill.resolveBeforeEvaluation()
+                        try checkedEval(ref + got)
+                        for c in 0 ..< 2 where !arrayEqual(ref[c].view(dtype: .uint16), got[c].view(dtype: .uint16)).item(Bool.self) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                let fmaOK: Bool
+                if tryFMA {
+                    fmaOK = try verifyMode(6)
+                } else {
+                    fmaOK = false
+                }
+                let plainOK: Bool
+                if !fmaOK {
+                    plainOK = try verifyMode(5)
+                } else {
+                    plainOK = false
+                }
+                guard fmaOK || plainOK else { return (picked, "tgp32k=mismatch") }
+                let m512 = fmaOK ? 6 : 5
+                var cands: [(Int, String)] = [(m512, fmaOK ? "tgp512-fma" : "tgp512")]
+                for (m, lbl) in [(fmaOK ? 8 : 7, fmaOK ? "tgp256-fma" : "tgp256"), (fmaOK ? 10 : 9, fmaOK ? "tgp128-fma" : "tgp128")] {
+                    if try verifyMode(m) { cands.append((m, lbl)) }
+                }
+                // Dual cold race: (1) 32 cold weight banks (68 MiB >> SLC) + 1 warm act/xn probe
+                // (<= 0.985), AND (2) 16 cold weight + 16 distinct act/xn probes (166 MiB >> SLC,
+                // <= 0.995) to eliminate warm-input selection bias.
+                let coldCount = 32
+                let coldInputCount = 16
+                let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+                try checkedEval(zeroU, zeroB)
+                var coldBanks: [(MLXArray, MLXArray, MLXArray)] = []
+                coldBanks.reserveCapacity(coldCount)
+                for _ in 0 ..< coldCount {
+                    coldBanks.append(try cloneBank(up.weight, up.scales, up.biases!, zeroU: zeroU, zeroB: zeroB))
+                }
+                var coldProbes: [(MLXArray, MLXArray, MLXArray)] = []
+                coldProbes.reserveCapacity(coldInputCount)
+                for idx in 0 ..< coldInputCount {
+                    let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8460 + idx * 3))
+                    try checkedEval(p.0, p.1, p.2)
+                    coldProbes.append(p)
+                }
+                let warmProbe = coldProbes[0]
+                var best = picked
+                var parts: [String] = []
+                for (cand, lbl) in cands {
+                    let rWarm = try coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                        let m = alt ? cand : best
+                        var outs: [MLXArray] = []
+                        outs.reserveCapacity(coldCount * 2)
+                        for idx in 0 ..< coldCount {
+                            outs.append(contentsOf: runM(warmProbe, m, coldBanks[idx]))
+                        }
+                        return outs
+                    }
+                    try tFault.check()
+                    var wonBoth = false
+                    var coldStr = "-"
+                    if rWarm.won {
+                        let rCold = try coldRace(pairs: 8, warmup: 2, cutoff: 0.995) { alt in
+                            let m = alt ? cand : best
+                            var outs: [MLXArray] = []
+                            outs.reserveCapacity(coldInputCount * 2)
+                            for idx in 0 ..< coldInputCount {
+                                outs.append(contentsOf: runM(coldProbes[idx], m, coldBanks[idx]))
+                            }
+                            return outs
+                        }
+                        try tFault.check()
+                        coldStr = String(format: "%.4f", rCold.ratio)
+                        wonBoth = rCold.won
+                    }
+                    parts.append("\(lbl)=" + String(format: "%.4f", rWarm.ratio) + "/" + coldStr)
+                    if wonBoth { best = cand }
+                }
+                let selTag = cands.first(where: { $0.0 == best })?.1 ?? "kept"
+                let summary = "tgp32k:\(selTag) (" + parts.joined(separator: ", ") + ")"
+                return (best, summary)
+            }) ?? (picked, "tgp32k=err")
+            if tgpRes.0 != picked {
+                launchLock.withLock { stagedSelected = tgpRes.0 }
+            }
+            tgpNote = "; \(tgpRes.1)"
+        }
+        FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time cold-check: \(note)\(tgpNote)\n".utf8))
     }
 
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
@@ -671,11 +786,21 @@ enum Qwen4ExpHCPrefillNax {
             let baseTpl: [(String, any KernelTemplateArg)] = [
                 ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden), ("INJECT", hasInject),
             ]
-            let stagedFor = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
-            let built = (sm != 0 ? stagedFor : (late ? lateKernel! : kernel)).prepare(
-                template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3)] : baseTpl,
-                grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
+            let built: MLXFast.MLXFastKernel.Launch
+            if sm >= 5 && sm <= 10 {
+                let yTile = (sm <= 6) ? 512 : ((sm <= 8) ? 256 : 128)
+                let tgpFor = (sm & 1) == 0 ? (tgp32kFMAKernel ?? tgp32kKernel) : tgp32kKernel
+                built = tgpFor.prepare(
+                    template: baseTpl + [("YTILE", yTile)],
+                    grid: ((hidden / 16) * 256, (tokens + yTile - 1) / yTile, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
+            } else {
+                let stagedFor = sm >= 3 ? (stagedFMAKernel ?? stagedKernel) : stagedKernel
+                built = (sm != 0 ? stagedFor : (late ? lateKernel! : kernel)).prepare(
+                    template: sm != 0 ? baseTpl + [("DB", sm == 1 || sm == 3)] : baseTpl,
+                    grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
+            }
             if launchCache.count < 64 {
                 launchCache[key] = built
             }
@@ -861,6 +986,115 @@ if (tg_x == 0) {
             header: header + stagedHeader.replacingOccurrences(of: plain, with: fused),
             ensureRowContiguous: true)
     }()
+
+    /// 8-SG (256-thread) 32 KiB TGP-resident 8-bit upTail: decodes all 4 K-steps
+    /// (64x256 BF16 = 32 KiB) once per column tile behind 1 barrier, then sweeps all
+    /// M rows (8x fewer weight loads/dequants, 32x fewer barriers, 0 extra RAM).
+    /// Kill: `DARKBLOOM_QWEN4_HC_UP_TGP32K=0`.
+    private static let tgp32kEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_TGP32K")
+
+    private static let tgp32kKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_up_tail_nax_tgp32k",
+        inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+        outputNames: ["mixed", "inj"],
+        source: tgp32kSource, header: header + stagedHeader, ensureRowContiguous: true)
+
+    private static let tgp32kFMAKernel: MLXFast.MLXFastKernel? = {
+        let plain = """
+                  v[0] = static_cast<T>(s * float(ev.x) + b); v[1] = static_cast<T>(s * float(od.x) + b);
+                  v[2] = static_cast<T>(s * float(ev.y) + b); v[3] = static_cast<T>(s * float(od.y) + b);
+                  v[4] = static_cast<T>(s * float(ev.z) + b); v[5] = static_cast<T>(s * float(od.z) + b);
+                  v[6] = static_cast<T>(s * float(ev.w) + b); v[7] = static_cast<T>(s * float(od.w) + b);
+            """
+        let fused = """
+                  v[0] = static_cast<T>(metal::fma(s, float(ev.x), b)); v[1] = static_cast<T>(metal::fma(s, float(od.x), b));
+                  v[2] = static_cast<T>(metal::fma(s, float(ev.y), b)); v[3] = static_cast<T>(metal::fma(s, float(od.y), b));
+                  v[4] = static_cast<T>(metal::fma(s, float(ev.z), b)); v[5] = static_cast<T>(metal::fma(s, float(od.z), b));
+                  v[6] = static_cast<T>(metal::fma(s, float(ev.w), b)); v[7] = static_cast<T>(metal::fma(s, float(od.w), b));
+            """
+        guard stagedHeader.components(separatedBy: plain).count == 2 else { return nil }
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_up_tail_nax_tgp32k_fma",
+            inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+            outputNames: ["mixed", "inj"],
+            source: tgp32kSource,
+            header: header + stagedHeader.replacingOccurrences(of: plain, with: fused),
+            ensureRowContiguous: true)
+    }()
+
+    private static let tgp32kSource = #"""
+static_assert(BITS == 8 && R == 256 && sizeof(T) == 2 && INJECT, "W8 32 KiB TGP-resident upTail");
+constexpr int tile = 64 * 64;
+threadgroup T Ws[4 * tile];
+const uint t = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+const int lane_off = hcn_bcf_lane_off(fc);
+const int M = int(act_shape[0]);
+const int y_start = int(threadgroup_position_in_grid.y) * YTILE;
+const int y_end = min(M, y_start + YTILE);
+const int h = int(threadgroup_position_in_grid.x) * 16;
+const int sub_step = int(t) >> 7, t128 = int(t) & 127;
+const int bi = t128 >> 1, bj = t128 & 1;
+const int row = (bi >> 4) * H + h + (bi & 15), g = row * (R / 64);
+const device uint32_t* src = w + row * (R / 4) + bj * 8;
+const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+threadgroup T* dst_base = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+{
+  HcnStage8BCF loader;
+  _Pragma("clang loop unroll(full)")
+  for (int pass = 0; pass < 2; pass++) {
+    const int step = sub_step + pass * 2;
+    loader.fetch(src + step * 16, float(scales[g + step]), float(biases[g + step]));
+    loader.store(dst_base + step * tile, off0, off1);
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+_Pragma("clang loop unroll(disable)")
+for (int y = y_start; y < y_end; y += 128) {
+  const int m = y + int(sg) * 16;
+  if (m + 16 <= y_end) {
+    const device T* xa = act + size_t(m) * R;
+    hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+    _Pragma("clang loop unroll(disable)")
+    for (int step = 0; step < R / 64; step++) {
+      const threadgroup T* wcur = Ws + step * tile + lane_off;
+      _Pragma("clang loop unroll(disable)")
+      for (short s = 0; s < 4; s++) {
+        const vec<T, 8> av = hcn_load_a<T, true>(xa + step * 64 + s * 16, R, fc, 16);
+        const threadgroup T* ps = wcur + s * 1024;
+        hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+        hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
+      }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (short r = 0; r < 2; r++) {
+      const int outRow = m + fc.y + r * 8;
+      const device T* xr = xn + size_t(outRow) * (4 * H) + h + fc.x;
+      vec<T, 4> total;
+      _Pragma("clang loop unroll(full)")
+      for (short s = 0; s < 4; s++) {
+        const vec<T, 4> xq = *(const device vec<T, 4>*)(xr + s * H);
+        _Pragma("clang loop unroll(full)")
+        for (short c = 0; c < 4; c++) {
+          T lifted = (hcn_sigmoid(static_cast<T>(C[s][r * 4 + c])) * xq[c]) + T(0);
+          total[c] = s == 0 ? lifted : lifted + total[c];
+        }
+      }
+      vec<T, 4> out;
+      _Pragma("clang loop unroll(full)")
+      for (short c = 0; c < 4; c++) out[c] = total[c] * T(0.25f);
+      *(device vec<T, 4>*)(mixed + size_t(outRow) * H + h + fc.x) = out;
+    }
+  }
+}
+if (threadgroup_position_in_grid.x == 0) {
+  const int n_inj = (y_end - y_start) * 4;
+  for (int i = int(t); i < n_inj; i += 256) {
+    const size_t idx = size_t(y_start) * 4 + i;
+    inj[idx] = T(2.0f) * hcn_sigmoid(raw[idx] / T(4.0f));
+  }
+}
+"""#
 
     // Bank-conflict-free 4-panel `r4_xor` staging helpers (shared by HC / QSAIndexer).
     static let stagedHeader = #"""

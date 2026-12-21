@@ -698,12 +698,14 @@ enum Qwen4ExpHCFused {
     private struct SharedBranchKey: Hashable {
         let tokens: Int
         let weight: DType
+        var mode: Int = 0
     }
 
     nonisolated(unsafe) private static var sharedBranchWeight: DType?
     nonisolated(unsafe) private static var sharedBranchLaunches:
         [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var doubleInjectWeight: DType?
+    nonisolated(unsafe) private static var doubleInjectVecMode: Int = 0
     nonisolated(unsafe) private static var normOnlyLaunches:
         [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var doubleInjectLaunches:
@@ -715,40 +717,72 @@ enum Qwen4ExpHCFused {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Vectorized uint2 + 1-barrier prefill normOnly/doubleInject (0-ULP + 8-layer cold race).
+    /// Kill: `DARKBLOOM_QWEN4_HC_PREFILL_DOUBLE_INJECT_VEC=0`.
+    static let doubleInjectVecEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_DOUBLE_INJECT_VEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     static func canDoubleInject(tokens: Int, weight: DType) -> Bool {
         guard doubleInjectEnabled, tokens >= 128 else { return false }
         return launchCacheLock.withLock { doubleInjectWeight == weight }
     }
 
-    private static func normOnlyLaunch(tokens: Int, weight: DType, probe: Bool = false)
-        -> MLXFast.MLXFastKernel.Launch?
-    {
+    private static func normOnlyLaunch(
+        tokens: Int, weight: DType, probe: Bool = false, modeOverride: Int? = nil
+    ) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock {
             guard probe || doubleInjectWeight == weight else { return nil }
-            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            let vm = modeOverride ?? (doubleInjectVecEnabled ? doubleInjectVecMode : 0)
+            let key = SharedBranchKey(tokens: tokens, weight: weight, mode: vm)
             if let cached = normOnlyLaunches[key] { return cached }
-            let launch = sharedBranchNormOnlyKernel.prepare(
-                template: [("T", DType.bfloat16), ("H", 2048)],
-                grid: (512, 1, tokens), threadGroup: (512, 1, 1),
-                outputShapes: [[1, tokens, 8192]],
-                outputDTypes: [.bfloat16])
+            let launch: MLXFast.MLXFastKernel.Launch
+            if vm != 0 {
+                launch = sharedBranchNormOnlyVecKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("WT", weight), ("H", 2048), ("PRELOAD_W", vm == 2),
+                    ],
+                    grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, tokens, 8192]],
+                    outputDTypes: [.bfloat16])
+            } else {
+                launch = sharedBranchNormOnlyKernel.prepare(
+                    template: [("T", DType.bfloat16), ("H", 2048)],
+                    grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, tokens, 8192]],
+                    outputDTypes: [.bfloat16])
+            }
             if normOnlyLaunches.count < launchCacheLimit { normOnlyLaunches[key] = launch }
             return launch
         }
     }
 
-    private static func doubleInjectLaunch(tokens: Int, weight: DType, probe: Bool = false)
-        -> MLXFast.MLXFastKernel.Launch?
-    {
+    private static func doubleInjectLaunch(
+        tokens: Int, weight: DType, probe: Bool = false, modeOverride: Int? = nil
+    ) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock {
             guard probe || doubleInjectWeight == weight else { return nil }
-            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            let vm = modeOverride ?? (doubleInjectVecEnabled ? doubleInjectVecMode : 0)
+            let key = SharedBranchKey(tokens: tokens, weight: weight, mode: vm)
             if let cached = doubleInjectLaunches[key] { return cached }
-            let launch = doubleInjectKernel.prepare(
-                template: [("T", DType.bfloat16), ("H", 2048)],
-                grid: (512, 1, tokens), threadGroup: (512, 1, 1),
-                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
-                outputDTypes: [.bfloat16, .bfloat16])
+            let launch: MLXFast.MLXFastKernel.Launch
+            if vm != 0 {
+                launch = doubleInjectVecKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("WT", weight), ("H", 2048), ("PRELOAD_W", vm == 2),
+                    ],
+                    grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+            } else {
+                launch = doubleInjectKernel.prepare(
+                    template: [("T", DType.bfloat16), ("H", 2048)],
+                    grid: (512, 1, tokens), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+            }
             if doubleInjectLaunches.count < launchCacheLimit { doubleInjectLaunches[key] = launch }
             return launch
         }
@@ -799,7 +833,10 @@ enum Qwen4ExpHCFused {
     /// Bitwise (0-ULP uint16) and timing self-check for skipping the attention
     /// mixer's 8 MiB `hidden` write on prompt layers without PLE.
     static func preCheckDoubleInject(_ norm: Qwen4ExpRMSNorm?) {
-        launchCacheLock.withLock { doubleInjectWeight = nil }
+        launchCacheLock.withLock {
+            doubleInjectWeight = nil
+            doubleInjectVecMode = 0
+        }
         guard doubleInjectEnabled, isPrefillEnabled(),
             Qwen4ExpHyperConnectionCompile.residualFusionEnabled(),
             Device.defaultDevice().deviceType == .gpu, let norm, norm.dimensions == 8192,
@@ -808,8 +845,8 @@ enum Qwen4ExpHCFused {
         let tokens = 512
         let wt = norm.weight.dtype
         let ok = (try? withError { error -> Bool in
-            guard let n1 = normOnlyLaunch(tokens: tokens, weight: wt, probe: true),
-                let n2 = doubleInjectLaunch(tokens: tokens, weight: wt, probe: true)
+            guard let n1 = normOnlyLaunch(tokens: tokens, weight: wt, probe: true, modeOverride: 0),
+                let n2 = doubleInjectLaunch(tokens: tokens, weight: wt, probe: true, modeOverride: 0)
             else { return false }
             func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
                 MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
@@ -851,9 +888,100 @@ enum Qwen4ExpHCFused {
             return useDouble
         }) ?? false
         launchCacheLock.withLock { doubleInjectWeight = ok ? wt : nil }
+        var vecNote = ""
+        if ok, doubleInjectVecEnabled {
+            // Strictly error-isolated 0-ULP check + 8-layer cold race (368 MiB R+W >> 48 MiB SLC)
+            // for vectorized uint2 + 1-barrier normOnly/doubleInject; preserves incumbent on fault.
+            let vecRes: (Int, String) = (try? withError { vFault -> (Int, String) in
+                let eps = MLXArray([norm.eps])
+                let inv = MLXArray([Float(1) / 2048])
+                try checkedEval(eps, inv)
+                func runPair(
+                    _ mode: Int, _ t: Int, _ h: MLXArray, _ b1: MLXArray, _ i1: MLXArray,
+                    _ b2: MLXArray, _ i2: MLXArray
+                ) -> [MLXArray] {
+                    guard let n1 = normOnlyLaunch(tokens: t, weight: wt, probe: true, modeOverride: mode),
+                        let n2 = doubleInjectLaunch(tokens: t, weight: wt, probe: true, modeOverride: mode),
+                        let normed1 = n1([h, b1, i1, norm.weight, eps, inv]).first
+                    else { return [] }
+                    let step2 = n2([h, b1, i1, b2, i2, norm.weight, eps, inv])
+                    guard step2.count == 2 else { return [] }
+                    return [normed1, step2[0], step2[1]]
+                }
+                let candidates: [(Int, String)] = [(1, "vec1b"), (2, "vec1b_pre")]
+                var passing: [(Int, String)] = []
+                for (mode, lbl) in candidates {
+                    var modeOK = true
+                    for (idx, spec) in [(128, Float(0.1)), (512, Float(1.0)), (512, Float(10.0))].enumerated() {
+                        let t = spec.0
+                        let sc = spec.1
+                        let seed = UInt64(8650 + idx * 10)
+                        let h = (MLXRandom.normal([1, t, 8192], key: MLXRandom.key(seed)) * sc).asType(.bfloat16)
+                        let b1 = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed + 1)) * sc).asType(.bfloat16)
+                        let i1 = (MLXRandom.normal([1, t, 4], key: MLXRandom.key(seed + 2)) * sc).asType(.bfloat16)
+                        let b2 = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed + 3)) * sc).asType(.bfloat16)
+                        let i2 = (MLXRandom.normal([1, t, 4], key: MLXRandom.key(seed + 4)) * sc).asType(.bfloat16)
+                        let ref = runPair(0, t, h, b1, i1, b2, i2)
+                        let got = runPair(mode, t, h, b1, i1, b2, i2)
+                        try vFault.check()
+                        guard ref.count == 3, got.count == 3 else { modeOK = false; break }
+                        CBv2DeferredHostFill.resolveBeforeEvaluation()
+                        try checkedEval(ref + got)
+                        for (a, b) in zip(ref, got) {
+                            if a.shape != b.shape || a.dtype != .bfloat16 || b.dtype != .bfloat16
+                                || !arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                            {
+                                modeOK = false
+                                break
+                            }
+                        }
+                        if !modeOK { break }
+                    }
+                    if modeOK { passing.append((mode, lbl)) }
+                }
+                guard !passing.isEmpty else { return (0, "; vec=mismatch") }
+                let coldLayers = 8
+                var banks: [(MLXArray, MLXArray, MLXArray, MLXArray, MLXArray)] = []
+                banks.reserveCapacity(coldLayers)
+                for idx in 0 ..< coldLayers {
+                    let seed = UInt64(8700 + idx * 10)
+                    let h = MLXRandom.normal([1, 512, 8192], key: MLXRandom.key(seed)).asType(.bfloat16)
+                    let b1 = MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(seed + 1)).asType(.bfloat16)
+                    let i1 = MLXRandom.normal([1, 512, 4], key: MLXRandom.key(seed + 2)).asType(.bfloat16)
+                    let b2 = MLXRandom.normal([1, 512, 2048], key: MLXRandom.key(seed + 3)).asType(.bfloat16)
+                    let i2 = MLXRandom.normal([1, 512, 4], key: MLXRandom.key(seed + 4)).asType(.bfloat16)
+                    try checkedEval(h, b1, i1, b2, i2)
+                    banks.append((h, b1, i1, b2, i2))
+                }
+                func runCold(_ mode: Int) -> [MLXArray] {
+                    var outs: [MLXArray] = []
+                    outs.reserveCapacity(coldLayers * 3)
+                    for b in banks {
+                        outs.append(contentsOf: runPair(mode, 512, b.0, b.1, b.2, b.3, b.4))
+                    }
+                    return outs
+                }
+                var best = 0
+                var parts: [String] = []
+                for (mode, lbl) in passing {
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                        runCold(alt ? mode : best)
+                    }
+                    try vFault.check()
+                    parts.append("\(lbl)=" + String(format: "%.4f", r.ratio))
+                    if r.won { best = mode }
+                }
+                let sel = passing.first(where: { $0.0 == best })?.1 ?? "scalar"
+                return (best, "; vec:\(sel) (" + parts.joined(separator: ", ") + ")")
+            }) ?? (0, "; vec=err")
+            if vecRes.0 != 0 {
+                launchCacheLock.withLock { doubleInjectVecMode = vecRes.0 }
+            }
+            vecNote = vecRes.1
+        }
         let result = ok ? "selected" : "keeping the original norm"
         FileHandle.standardError.write(
-            Data("[qwen4-hc-double-inject] load-time self-check: \(result)\n".utf8))
+            Data("[qwen4-hc-double-inject] load-time self-check: \(result)\(vecNote)\n".utf8))
     }
 
     private static func sharedBranchLaunch(tokens: Int, weight: DType, probe: Bool = false)
@@ -976,6 +1104,18 @@ enum Qwen4ExpHCFused {
         inputNames: ["hyper", "branch1", "inject1", "branch2", "inject2", "weight", "eps", "inv"],
         outputNames: ["hidden", "normed"],
         source: doubleInjectSource, header: "", ensureRowContiguous: true)
+
+    private static let sharedBranchNormOnlyVecKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_shared_branch_norm_only_vec",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+        outputNames: ["normed"],
+        source: sharedBranchNormOnlyVecSource, header: "", ensureRowContiguous: true)
+
+    private static let doubleInjectVecKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_double_inject_vec",
+        inputNames: ["hyper", "branch1", "inject1", "branch2", "inject2", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: doubleInjectVecSource, header: "", ensureRowContiguous: true)
 
     private static let upmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix",
@@ -1178,6 +1318,132 @@ private let doubleInjectSource = """
             float out = scaled * factor;
             normed[base + s * H + i] = static_cast<T>(out);
         }
+    }
+    """
+
+// Vectorized 8B uint2 loads/stores + 1-barrier + BF16-packed hv[4] normOnly.
+private let sharedBranchNormOnlyVecSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tok = threadgroup_position_in_grid.z;
+    const size_t base = size_t(tok) * 4 * H + lid * 4;
+    const vec<T, 4> b = as_type<vec<T, 4>>(*(const device uint2*)(branch + size_t(tok) * H + lid * 4));
+    vec<WT, 4> pw[4];
+    if (PRELOAD_W) {
+        _Pragma("clang loop unroll(full)")
+        for (short s = 0; s < 4; ++s) {
+            pw[s] = *(const device vec<WT, 4>*)(weight + s * H + lid * 4);
+        }
+    }
+    vec<T, 4> hv[4];
+    threadgroup float partials[4 * 16];
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        const size_t offset = base + s * H;
+        const T g = inject[tok * 4 + s];
+        const vec<T, 4> hy = as_type<vec<T, 4>>(*(const device uint2*)(hyper + offset));
+        vec<T, 4> hvec;
+        float total = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            T weighted = b[i] * g;
+            T h = hy[i] + weighted;
+            hvec[i] = h;
+            float y = static_cast<float>(h);
+            float sq = y * y;
+            total = sq + total;
+        }
+        hv[s] = hvec;
+        float partial = simd_sum(total);
+        if (lane == 0u) partials[s * 16 + gid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_v = inv[0];
+    const float eps_v = eps[0];
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        float value = lane < 16u ? partials[s * 16 + lane] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv_v;
+        float shifted = mean + eps_v;
+        float r = metal::precise::rsqrt(shifted);
+        const vec<WT, 4> wv = PRELOAD_W ? pw[s] : *(const device vec<WT, 4>*)(weight + s * H + lid * 4);
+        vec<T, 4> ov;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            float scaled = static_cast<float>(hv[s][i]) * r;
+            float factor = 1.0f + static_cast<float>(wv[i]);
+            float out = scaled * factor;
+            ov[i] = static_cast<T>(out);
+        }
+        *(device uint2*)(normed + base + s * H) = as_type<uint2>(ov);
+    }
+    """
+
+// Vectorized 8B uint2 loads/stores + 1-barrier + BF16-packed hv[4] doubleInject.
+private let doubleInjectVecSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tok = threadgroup_position_in_grid.z;
+    const size_t base = size_t(tok) * 4 * H + lid * 4;
+    const size_t boff = size_t(tok) * H + lid * 4;
+    const vec<T, 4> b1 = as_type<vec<T, 4>>(*(const device uint2*)(branch1 + boff));
+    const vec<T, 4> b2 = as_type<vec<T, 4>>(*(const device uint2*)(branch2 + boff));
+    vec<WT, 4> pw[4];
+    if (PRELOAD_W) {
+        _Pragma("clang loop unroll(full)")
+        for (short s = 0; s < 4; ++s) {
+            pw[s] = *(const device vec<WT, 4>*)(weight + s * H + lid * 4);
+        }
+    }
+    vec<T, 4> hv[4];
+    threadgroup float partials[4 * 16];
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        const size_t offset = base + s * H;
+        const T g1 = inject1[tok * 4 + s];
+        const T g2 = inject2[tok * 4 + s];
+        const vec<T, 4> hy = as_type<vec<T, 4>>(*(const device uint2*)(hyper + offset));
+        vec<T, 4> hvec;
+        float total = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            T w1 = b1[i] * g1;
+            T h1 = hy[i] + w1;
+            T w2 = b2[i] * g2;
+            T h = h1 + w2;
+            hvec[i] = h;
+            float y = static_cast<float>(h);
+            float sq = y * y;
+            total = sq + total;
+        }
+        *(device uint2*)(hidden + offset) = as_type<uint2>(hvec);
+        hv[s] = hvec;
+        float partial = simd_sum(total);
+        if (lane == 0u) partials[s * 16 + gid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_v = inv[0];
+    const float eps_v = eps[0];
+    _Pragma("clang loop unroll(full)")
+    for (short s = 0; s < 4; ++s) {
+        float value = lane < 16u ? partials[s * 16 + lane] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv_v;
+        float shifted = mean + eps_v;
+        float r = metal::precise::rsqrt(shifted);
+        const vec<WT, 4> wv = PRELOAD_W ? pw[s] : *(const device vec<WT, 4>*)(weight + s * H + lid * 4);
+        vec<T, 4> ov;
+        _Pragma("clang loop unroll(full)")
+        for (short i = 0; i < 4; ++i) {
+            float scaled = static_cast<float>(hv[s][i]) * r;
+            float factor = 1.0f + static_cast<float>(wv[i]);
+            float out = scaled * factor;
+            ov[i] = static_cast<T>(out);
+        }
+        *(device uint2*)(normed + base + s * H) = as_type<uint2>(ov);
     }
     """
 
@@ -4635,6 +4901,40 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            if let base = chosen, base.set.sums, Qwen4ExpWideHCFast.enabled, !cold.isEmpty {
+                let xs6 = mk(w, 6, 0x5748_6000)
+                let perTrial = max(1, cold.count / 3)
+                for (label, cols) in [("tpg8_col", true), ("tpg8_row", false)] {
+                    guard let proj = Qwen4ExpWideHCFast.projLaunch(width: w, columns: cols) else { continue }
+                    let prior = chosen!.set
+                    let candSet: WideSet = (proj: proj, up: prior.up, sums: true)
+                    guard exact(candSet) != nil else {
+                        report.append("\(label) mismatch"); continue
+                    }
+                    let won = (try? withError { error -> Bool in
+                        let ok = try Qwen4ExpKernelChoice.preferAlternative(
+                            "wide hc \(label) W=\(w)", outputs: perTrial * 3,
+                            timeGraphConstruction: false, trials: 10, cutoff: 0.985
+                        ) { alt, i in
+                            var ys = [MLXArray]()
+                            ys.reserveCapacity(perTrial * 3)
+                            let target = alt ? candSet : prior
+                            for j in 0 ..< perTrial {
+                                let idx = (i * perTrial + j) % cold.count
+                                let s = xs6[idx % xs6.count]
+                                guard let g = applyWide(cold[idx], hyper: s.0, pending: (s.1, s.2), using: target)
+                                else { return [] }
+                                ys += [g.0, g.1, g.2]
+                            }
+                            return ys
+                        }
+                        try error.check()
+                        return ok
+                    }) ?? false
+                    report.append("\(label) exact \(won ? "selected" : "kept")")
+                    if won { chosen = (name: "\(chosen!.name)+\(label)", set: candSet) }
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

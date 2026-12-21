@@ -38,7 +38,7 @@ enum Qwen4ExpWideGroupTail {
         let sharedProj: Launch?
         // Optional replacement for sharedProj + reduce on a split winner.
         var sharedReduce: Launch? = nil
-        let proj: Launch
+        var proj: Launch
         let reduce: Launch
         let form: Int
         let rows: Int
@@ -304,6 +304,9 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("shared reduction MISMATCH")
             }
         }
+        if let inc = best {
+            best = Qwen4ExpWideMoEFast.upgradeTail(inc, stock: stock, banks: banks, rows: rows, notes: &notes)
+        }
         if let best { lock.withLock { selected[rows] = best } }
         report(rows, notes.joined(separator: ", "))
     }
@@ -371,7 +374,7 @@ enum Qwen4ExpWideGroupTail {
     }
 
     /// Stock-order tail inputs over one layer's banks.
-    private static func tailInputs(
+    static func tailInputs(
         _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
     ) -> [MLXArray] {
         let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 6)
@@ -392,7 +395,7 @@ enum Qwen4ExpWideGroupTail {
         return [xs] + Array(banks[0 ..< 3]) + [xr, ids] + Array(banks[3...]) + [scores, gate]
     }
 
-    private static func matches(
+    static func matches(
         _ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
     ) throws -> Bool {
         let routes: [Route] = [.copy, .random, .same, .singles, .mixed]

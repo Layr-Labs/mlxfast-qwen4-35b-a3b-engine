@@ -2456,7 +2456,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     // When a shorter opening is likely, keep the prompt KV work overlapped
     // but allow a verified copy to defer just the generated windows.
     static let holdAfterPrime = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_HOLD_AFTER_PRIME")
+    static let eagerCopyCacheOnly = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_EAGER_COPY_CACHE_ONLY")
     static let delayWideHeadLongOnly = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_DELAY_LONG_ONLY")
+
+    private static let stageFullCopy = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_STAGE_FULL_COPY")
+    private static let stageCarryCache = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_STAGE_CARRY_CACHE")
 
     /// This is bounded to two consecutive wide copies over one fresh prompt.
     /// A planning probe may ask for a draft after a realignment. In that case
@@ -2481,14 +2485,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         state.backlogHidden = replay.backlogHidden
         state.primedPrompt = state.delayedWindows.isEmpty ? replay.primedPrompt : nil
         state.coldPromptReplayEligible = false
+        var carryRoots: [MLXArray] = []
         if let first = state.delayedWindows.first {
             state.targetHiddenFrontier = nil
             // The copy already supplied this carry's proposal. Only its cache
             // rows and index sidecars feed the following verification windows.
-            // Materialize them here before the next fold can trim or append.
+            // Submit them before building the first replay fold. Keep all
+            // roots until its completion, including the index snapshots.
             _ = moduleForwardLast(
                 hidden: first.hidden, tokens: first.input, cache: replay.caches)
-            eval(replay.caches.flatMap { $0.innerState() } + replay.qwen4Sidecars)
+            let ready = replay.caches.flatMap { $0.innerState() } + replay.qwen4Sidecars
+            if Self.stageCarryCache, first.verify != nil {
+                carryRoots = ready
+                asyncEval(ready)
+            } else {
+                eval(ready)
+            }
         }
         for part in state.delayedWindows {
             guard let accepted = part.accepted else {
@@ -2507,8 +2519,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     requestState: replay, selection: selection),
                 let folded = replay.prefold
             {
-                eval(roots)
                 let kept = accepted.tokens.dim(1) + 1
+                // Defer the fence only for a completely retained first fold.
+                // No rollback is possible here. Retain cache and index roots
+                // until the next fold or that fold's explicit fallback fence.
+                if Self.stageFullCopy, kept == folded.width,
+                    replay.cacheOffset == folded.baseOffset + kept,
+                    state.delayedWindows.count == 2, part === state.delayedWindows[0],
+                    state.delayedWindows[1].verify != nil
+                {
+                    asyncEval(roots)
+                    carryRoots += roots
+                } else {
+                    eval(carryRoots + roots)
+                    carryRoots.removeAll()
+                }
                 trim(state: replay, to: folded.baseOffset + kept)
                 folded.keptRows = kept
                 if kept > 1 {
@@ -2521,6 +2546,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             }
             replay.clearRound()
         }
+        if !carryRoots.isEmpty { eval(carryRoots) }
         // These are references to the live cache rows. All writes use the
         // standard attention and trim paths, including the indexer sidecars.
         state.prefold = replay.prefold
@@ -3253,6 +3279,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     output = moduleForwardLast(
                         hidden: hidden, tokens: tokens, cache: state.caches,
                         isSpeculativeDraft: true)
+                }
+                // A verified full copy supplies every draft in this window.
+                // The first step has still appended its trusted KV and index
+                // rows, so keep the first-step submission and all cache roots.
+                // No later step in this copy consumes the assistant residual.
+                if isFirstStep, Self.eagerCopyCacheOnly, !state.roundCopyTiny,
+                    let depth = state.singleRequestCopyDepth,
+                    CBv2CopiedWide.widths.contains(depth + 1), state.roundCopy.count == depth,
+                    canPrefoldCacheOnly(state, base: state.cacheOffset, width: depth + 1)
+                {
+                    let copyDraft = MLXArray([Int32(state.roundCopy[0])])
+                    state.roundRoots.append(copyDraft)
+                    state.roundDraftSteps = 1
+                    return (copyDraft, hidden)
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]

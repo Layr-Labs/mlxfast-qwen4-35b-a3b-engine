@@ -48,7 +48,7 @@ enum Qwen4ExpWideGroupFront {
         /// `[y, yl]` consuming `prep`'s 8-column `sums8` with multi-SG row striping.
         var sharedFourSum8: Launch?
         var prep: Launch
-        let proj: Launch
+        var proj: Launch
         let rows: Int
     }
 
@@ -289,6 +289,7 @@ enum Qwen4ExpWideGroupFront {
                 if faster { l = candidate }
             }
         }
+        l = Qwen4ExpWideMoEFast.upgradeFront(l, stock: stock, banks: banks, rows: rows)
         if sharedSum8Enabled, l.sharedFour != nil,
             let base = Qwen4ExpExpertFront.wideGroupedHeader()
         {
@@ -397,7 +398,7 @@ enum Qwen4ExpWideGroupFront {
     }
 
     /// Stock-order front inputs over one layer's banks: `[x] + banks + [logits]`.
-    private static func frontInputs(
+    static func frontInputs(
         _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
     ) -> [MLXArray] {
         let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 2)
@@ -413,7 +414,7 @@ enum Qwen4ExpWideGroupFront {
         return [x] + banks + [logits]
     }
 
-    private static func matches(
+    static func matches(
         _ l: Launches, _ stock: ([MLXArray]) -> [MLXArray], _ banks: [[MLXArray]], rows: Int
     ) throws -> Bool {
         let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
