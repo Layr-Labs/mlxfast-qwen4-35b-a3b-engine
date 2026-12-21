@@ -184,6 +184,13 @@ enum CBv2WidePrewarm {
     /// Ids repeat across requests: a claim whose generated count did not grow starts a new set.
     nonisolated(unsafe) private static var done: (id: CBv2RequestID, generated: Int, widths: Set<Int>)?
 
+    /// Keep the opening warm-up, but avoid competing with that short
+    /// GPU pass for memory bandwidth to prepare the next block of buffers.
+    /// Set to 1 to restore the second allocation pass during verification.
+    static let warmDuringOpening =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_WIDE_PREWARM_DURING_OPENING"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+
     static func claim(id: CBv2RequestID, after width: Int, generated: Int, maxTokens: Int) -> Int? {
         let next = generated + width
         guard enabled,
@@ -191,7 +198,10 @@ enum CBv2WidePrewarm {
                 CBv2CopiedWide.fits(width: $0, generated: next, remaining: maxTokens - next)
             })
         else { return nil }
-        return claim(id: id, width: target, generated: generated)
+        // Preserve the request's width history, including reused ids.
+        let selected = claim(id: id, width: target, generated: generated)
+        if width == CBv2CopiedWide.opening, !warmDuringOpening { return nil }
+        return selected
     }
 
     /// `DARKBLOOM_QWEN4_WIDE_PREWARM_OPENING=0`: no pre-warm for the opening round.

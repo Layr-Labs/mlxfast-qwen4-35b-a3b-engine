@@ -1309,6 +1309,414 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + bn256Header,
         ensureRowContiguous: true, mathMode: .safe)
 
+    /// 1-TG LPT work-item builder for `panelWideM4Kernel` (`NSG=4, BM=128`) and
+    /// `panelWideM8Kernel` (`NSG=8, BM=256`): merges each expert's tiles and emits
+    /// hot-first compact descriptors `(row_start, expert, rows, (mode << 16) | stripe0)`.
+    private static let buildWorkKernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_build_work",
+        inputNames: ["tiles", "tile_count"], outputNames: ["work", "work_count"],
+        source: #"""
+            constexpr uint E = 256u;
+            threadgroup uint exp_start[E];
+            threadgroup uint exp_end[E];
+            threadgroup uint sg_tot[8];
+            const uint lid = thread_index_in_threadgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tc = tile_count[0];
+            const device uint4* descs = (const device uint4*)tiles;
+
+            exp_start[lid] = 0xFFFFFFFFu;
+            exp_end[lid] = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = lid; i < tc; i += 256u) {
+              const uint4 d = descs[i];
+              const uint e = d.y;
+              if (e < E && d.z > 0u) {
+                if (i == 0u || descs[i - 1u].y != e) exp_start[e] = d.x;
+                if (i + 1u == tc || descs[i + 1u].y != e) exp_end[e] = d.x + d.z;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint r0 = exp_start[lid];
+            const uint rows = (r0 != 0xFFFFFFFFu && exp_end[lid] > r0) ? (exp_end[lid] - r0) : 0u;
+            uint mode = 4u;
+            uint chunks = 0u;
+            uint cblocks = 0u;
+            uint stride = 1u;
+            if (rows > 0u) {
+              if (NSG == 8) {
+                if (rows > 128u) { mode = 3u; chunks = (rows + 255u) >> 8u; cblocks = uint(N_C) / 32u; stride = 1u; }
+                else if (rows > 64u) { mode = 2u; chunks = 1u; cblocks = uint(N_C) / 64u; stride = 2u; }
+                else if (rows > 32u) { mode = 1u; chunks = 1u; cblocks = uint(N_C) / 128u; stride = 4u; }
+                else { mode = 0u; chunks = 1u; cblocks = uint(N_C) / 256u; stride = 8u; }
+              } else {
+                if (rows > 64u) { mode = 2u; chunks = (rows + 127u) >> 7u; cblocks = uint(N_C) / 32u; stride = 1u; }
+                else if (rows > 32u) { mode = 1u; chunks = 1u; cblocks = uint(N_C) / 64u; stride = 2u; }
+                else { mode = 0u; chunks = 1u; cblocks = uint(N_C) / 128u; stride = 4u; }
+              }
+            }
+            const uint my_items = chunks * cblocks;
+
+            uint base_offset = 0u;
+            uint my_pos = 0u;
+            constexpr int kTopMode = (NSG == 8) ? 3 : 2;
+            for (int m = kTopMode; m >= 0; --m) {
+              const uint v = (mode == uint(m)) ? my_items : 0u;
+              const uint lp = simd_prefix_exclusive_sum(v);
+              if (lane == 31u) sg_tot[sg] = lp + v;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              uint sg_off = 0u;
+              for (uint s = 0u; s < sg; ++s) sg_off += sg_tot[s];
+              uint bucket_tot = sg_off;
+              for (uint s = sg; s < 8u; ++s) bucket_tot += sg_tot[s];
+              if (mode == uint(m)) my_pos = base_offset + sg_off + lp;
+              base_offset += bucket_tot;
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (lid == 0u) work_count[0] = min(base_offset, uint(MAX_WORK));
+            if (my_items > 0u) {
+              device uint4* dst = (device uint4*)work;
+              const uint chunk_max = (NSG == 8) ? 256u : 128u;
+              uint pos = my_pos;
+              for (uint cb = 0u; cb < cblocks; ++cb) {
+                const uint stripe = cb * stride;
+                const uint packed = (mode << 16u) | stripe;
+                for (uint ch = 0u; ch < chunks; ++ch) {
+                  const uint cr0 = r0 + ch * chunk_max;
+                  const uint crows = min(chunk_max, r0 + rows - cr0);
+                  if (pos < uint(MAX_WORK)) {
+                    dst[pos] = uint4(cr0, lid, crows, packed);
+                  }
+                  pos++;
+                }
+              }
+            }
+            """#,
+        ensureRowContiguous: true)
+
+    private static let wideMHeader = #"""
+namespace qwen4_ahead {
+template <typename T, bool BYTES>
+METAL_FUNC void unpack_half_to_tgp(
+    uint w_lo, uint w_hi, uint sb0, uint sb1, short sub,
+    threadgroup uint* dst, uint lane) {
+  const ushort2 u0 = as_type<ushort2>(sb0), u1 = as_type<ushort2>(sb1);
+  const float s0 = float(as_type<T>(u0.x)), b0 = float(as_type<T>(u0.y));
+  const float s1 = float(as_type<T>(u1.x)), b1 = float(as_type<T>(u1.y));
+  T v[8];
+  if constexpr (BYTES) {
+    const uint c0 = (w_lo >> (4 * sub)) & 0x0f0f0f0fu;
+    const half2 ev0 = as_type<half2>((c0 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+    const half2 od0 = as_type<half2>(((c0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+    v[0] = static_cast<T>(s0 * float(ev0.x) + b0);
+    v[1] = static_cast<T>(s0 * float(od0.x) + b0);
+    v[2] = static_cast<T>(s0 * float(ev0.y) + b0);
+    v[3] = static_cast<T>(s0 * float(od0.y) + b0);
+    const uint c1 = (w_hi >> (4 * sub)) & 0x0f0f0f0fu;
+    const half2 ev1 = as_type<half2>((c1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+    const half2 od1 = as_type<half2>(((c1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+    v[4] = static_cast<T>(s1 * float(ev1.x) + b1);
+    v[5] = static_cast<T>(s1 * float(od1.x) + b1);
+    v[6] = static_cast<T>(s1 * float(ev1.y) + b1);
+    v[7] = static_cast<T>(s1 * float(od1.y) + b1);
+  } else {
+    const uint wp = w_lo;
+    const half2 n0 = as_type<half2>((wp & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 n1 = as_type<half2>(((wp >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 n2 = as_type<half2>(((wp >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 n3 = as_type<half2>(((wp >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    v[0] = static_cast<T>(s0 * float(n0.x) + b0);
+    v[1] = static_cast<T>(s0 * float(n1.x) + b0);
+    v[2] = static_cast<T>(s0 * float(n2.x) + b0);
+    v[3] = static_cast<T>(s0 * float(n3.x) + b0);
+    v[4] = static_cast<T>(s1 * float(n0.y) + b1);
+    v[5] = static_cast<T>(s1 * float(n1.y) + b1);
+    v[6] = static_cast<T>(s1 * float(n2.y) + b1);
+    v[7] = static_cast<T>(s1 * float(n3.y) + b1);
+  }
+  STEEL_PRAGMA_UNROLL for (short e = 0; e < 4; e++) {
+    dst[uint(e) * 32u + lane] = as_type<uint>(ushort2(as_type<ushort>(v[2 * e]), as_type<ushort>(v[2 * e + 1])));
+  }
+}
+
+template <typename T>
+METAL_FUNC void unpack_byte_word_to_tgp(
+    uint w_val, uint sb_r, short sub, threadgroup uint* dst, uint lane) {
+  const ushort2 u = as_type<ushort2>(sb_r);
+  const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
+  const uint code = (w_val >> (4 * sub)) & 0x0f0f0f0fu;
+  const half2 ev = as_type<half2>((code & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  const half2 od = as_type<half2>(((code >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+  const T v0 = static_cast<T>(sr * float(ev.x) + br);
+  const T v1 = static_cast<T>(sr * float(od.x) + br);
+  const T v2 = static_cast<T>(sr * float(ev.y) + br);
+  const T v3 = static_cast<T>(sr * float(od.y) + br);
+  dst[lane] = as_type<uint>(ushort2(as_type<ushort>(v0), as_type<ushort>(v1)));
+  dst[32u + lane] = as_type<uint>(ushort2(as_type<ushort>(v2), as_type<ushort>(v3)));
+}
+
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int WM, bool DB, bool BYTES>
+METAL_FUNC void tgp_shared_loop(
+    const device T* x, const device uint32_t* panels,
+    const device uint32_t* row_map, device T* y,
+    threadgroup uint* ws_base,
+    const uint expert, const uint stripe, const int sg_row_start, const int sg_rows,
+    const uint r_id, const uint lane) {
+  constexpr int K_it = K_C / kBK;
+  const short2 sc = BaseNAXFrag::get_coord();
+  const bool active = sg_rows > 0;
+  const bool two_frags = sg_rows > 16;
+  uint x_off[2][2] = {{0u, 0u}, {0u, 0u}};
+  if (active) {
+    STEEL_PRAGMA_UNROLL for (short i = 0; i < 2; i++) {
+      if (i == 0 || two_frags) {
+        STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+          const int sr = sg_row_start + min(int(i * 16 + sc.y + h * 8), sg_rows - 1);
+          x_off[i][h] = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K_C) + uint(sc.x);
+        }
+      }
+    }
+  }
+  const uint group = expert * uint(N_C / 32) + stripe;
+  const device uint* wsrc = panels + size_t(group) * size_t(K_it) * 288u;
+  uint p_sb = 0u;
+  uint4 p_w4 = uint4(0u);
+  auto fetch_kb = [&](int kb) {
+    const device uint* p = wsrc + size_t(kb) * 288u;
+    p_sb = p[lane];
+    if constexpr (WM == 2) {
+      p_w4 = *(const device uint4*)(p + (r_id == 0u ? 32u : 160u) + 4u * lane);
+    } else if constexpr (WM == 4) {
+      const uint base_off = (r_id < 2u ? 32u : 160u) + 4u * lane;
+      // Both BYTES=true (hp = r_id&1 -> r0.xy/zw or r1.xy/zw) and BYTES=false (sub = r_id&1)
+      // read exactly 1 uint2 per lane (1.0x packed weight words, zero duplicate reads).
+      const uint2 w2 = *(const device uint2*)(p + base_off + (r_id & 1u) * 2u);
+      p_w4 = uint4(w2.x, w2.y, 0u, 0u);
+    } else {
+      if constexpr (BYTES) {
+        const uint h = r_id >> 2u;
+        const uint r = r_id & 3u;
+        const uint base_off = (h == 0u ? 32u : 160u) + 4u * lane;
+        p_w4 = uint4(p[base_off + r], 0u, 0u, 0u);
+      } else {
+        const uint s = r_id >> 1u;
+        const uint hp = r_id & 1u;
+        const uint base_off = (s < 2u ? 32u : 160u) + 4u * lane;
+        p_w4 = uint4(p[base_off + (s & 1u) * 2u + hp], 0u, 0u, 0u);
+      }
+    }
+  };
+  auto store_ws = [&](threadgroup uint* ws_buf) {
+    if constexpr (WM == 2) {
+      uint4 sh_sb;
+      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+        sh_sb[r] = simd_shuffle(p_sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
+      }
+      const uint s0 = r_id * 2u;
+      STEEL_PRAGMA_UNROLL for (short sub = 0; sub < 2; sub++) {
+        const uint sl = s0 + uint(sub);
+        if constexpr (BYTES) {
+          unpack_half_to_tgp<T, true>(p_w4.x, p_w4.y, sh_sb[0], sh_sb[1], sub, ws_buf + sl * 256u, lane);
+          unpack_half_to_tgp<T, true>(p_w4.z, p_w4.w, sh_sb[2], sh_sb[3], sub, ws_buf + sl * 256u + 128u, lane);
+        } else {
+          const uint w_p0 = (sub == 0) ? p_w4.x : p_w4.z;
+          const uint w_p1 = (sub == 0) ? p_w4.y : p_w4.w;
+          unpack_half_to_tgp<T, false>(w_p0, 0u, sh_sb[0], sh_sb[1], 0, ws_buf + sl * 256u, lane);
+          unpack_half_to_tgp<T, false>(w_p1, 0u, sh_sb[2], sh_sb[3], 0, ws_buf + sl * 256u + 128u, lane);
+        }
+      }
+    } else if constexpr (WM == 4) {
+      if constexpr (BYTES) {
+        const uint h = r_id >> 1u;
+        const uint hp = r_id & 1u;
+        const uint sb0 = simd_shuffle(p_sb, ushort((lane & ~9u) | (hp * 8u)));
+        const uint sb1 = simd_shuffle(p_sb, ushort((lane & ~9u) | (1u + hp * 8u)));
+        const uint s0 = h * 2u;
+        unpack_half_to_tgp<T, true>(p_w4.x, p_w4.y, sb0, sb1, 0, ws_buf + s0 * 256u + hp * 128u, lane);
+        unpack_half_to_tgp<T, true>(p_w4.x, p_w4.y, sb0, sb1, 1, ws_buf + (s0 + 1u) * 256u + hp * 128u, lane);
+      } else {
+        uint4 sh_sb;
+        STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+          sh_sb[r] = simd_shuffle(p_sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
+        }
+        unpack_half_to_tgp<T, false>(p_w4.x, 0u, sh_sb[0], sh_sb[1], 0, ws_buf + r_id * 256u, lane);
+        unpack_half_to_tgp<T, false>(p_w4.y, 0u, sh_sb[2], sh_sb[3], 0, ws_buf + r_id * 256u + 128u, lane);
+      }
+    } else {
+      if constexpr (BYTES) {
+        const uint h = r_id >> 2u;
+        const uint r = r_id & 3u;
+        const uint sb_r = simd_shuffle(p_sb, ushort((lane & ~9u) | ((r & 1u) + (r >> 1u) * 8u)));
+        const uint s0 = h * 2u;
+        const uint word_off = r * 64u;
+        unpack_byte_word_to_tgp<T>(p_w4.x, sb_r, 0, ws_buf + s0 * 256u + word_off, lane);
+        unpack_byte_word_to_tgp<T>(p_w4.x, sb_r, 1, ws_buf + (s0 + 1u) * 256u + word_off, lane);
+      } else {
+        const uint s = r_id >> 1u;
+        const uint hp = r_id & 1u;
+        const uint sb0 = simd_shuffle(p_sb, ushort((lane & ~9u) | (hp * 8u)));
+        const uint sb1 = simd_shuffle(p_sb, ushort((lane & ~9u) | (1u + hp * 8u)));
+        unpack_half_to_tgp<T, false>(p_w4.x, 0u, sb0, sb1, 0, ws_buf + s * 256u + hp * 128u, lane);
+      }
+    }
+  };
+
+  constexpr auto desc_m = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc_m, metal::execution_simdgroup> op;
+  auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+  using ct_a_t = metal::remove_addrspace_t<decltype(ct_a)>;
+  using ct_b_t = metal::remove_addrspace_t<decltype(ct_b)>;
+  auto c0 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  auto c1 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+  STEEL_PRAGMA_UNROLL for (short e = 0; e < 16; e++) { c0[e] = 0.0f; c1[e] = 0.0f; }
+
+  fetch_kb(0);
+  if constexpr (DB) store_ws(ws_base);
+  STEEL_PRAGMA_NO_UNROLL
+  for (int kb = 0; kb < K_it; kb++) {
+    if constexpr (!DB) store_ws(ws_base);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool more = kb + 1 < K_it;
+    if (more) fetch_kb(kb + 1);
+    if (active) {
+      const threadgroup uint* ws_cur = ws_base + (DB ? uint(kb & 1) * 1024u : 0u);
+      STEEL_PRAGMA_UNROLL for (short s = 0; s < 4; s++) {
+        const int k = kb * kBK + int(s) * 16;
+        const vec<T, 4> a00 = *(const device vec<T, 4>*)(x + x_off[0][0] + k);
+        const vec<T, 4> a01 = *(const device vec<T, 4>*)(x + x_off[0][1] + k);
+        vec<T, 4> a10, a11;
+        if (two_frags) {
+          a10 = *(const device vec<T, 4>*)(x + x_off[1][0] + k);
+          a11 = *(const device vec<T, 4>*)(x + x_off[1][1] + k);
+        }
+        const threadgroup uint* ws_s = ws_cur + uint(s) * 256u;
+        STEEL_PRAGMA_UNROLL for (short e = 0; e < 8; e++) {
+          const ushort2 u = as_type<ushort2>(ws_s[uint(e) * 32u + lane]);
+          ct_b[2 * e + 0] = as_type<T>(u.x);
+          ct_b[2 * e + 1] = as_type<T>(u.y);
+        }
+        STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a00[c]; ct_a[4 + c] = a01[c]; }
+        op.run(ct_a, ct_b, c0);
+        if (two_frags) {
+          STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) { ct_a[c] = a10[c]; ct_a[4 + c] = a11[c]; }
+          op.run(ct_a, ct_b, c1);
+        }
+      }
+    }
+    if (more) {
+      if constexpr (DB) store_ws(ws_base + uint((kb + 1) & 1) * 1024u);
+      else threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (active) {
+    if constexpr (EPI) {
+      device T* yb = y + size_t(sg_row_start) * size_t(N_C / 2) + stripe * 16u;
+      st_epi16(c0, yb, N_C / 2, sc, 0, sg_rows);
+      if (two_frags) st_epi16(c1, yb, N_C / 2, sc, 16, sg_rows);
+    } else {
+      device T* yb = y + size_t(sg_row_start) * size_t(N_C) + stripe * 32u;
+      st_lin16(c0, yb, N_C, sc, 0, sg_rows);
+      if (two_frags) st_lin16(c1, yb, N_C, sc, 16, sg_rows);
+    }
+  }
+}
+
+template <typename T, bool ROW_MAP, bool EPI, int N_C, int K_C, int NSG, int AHEAD, bool BYTES>
+METAL_FUNC void run_wide_m(
+    const device T* x, const device uint32_t* panels,
+    const device uint32_t* work, const uint32_t wc,
+    const device uint32_t* row_map, device T* y,
+    threadgroup uint* Ws, uint3 tg, uint sgid, uint lane) {
+  const uint wid = tg.y;
+  if (wid >= wc) return;
+  const uint4 item = ((const device uint4*)work)[wid];
+  const int row_start = int(item.x);
+  const uint expert = item.y;
+  const int rows = int(item.z);
+  if (rows <= 0) return;
+  const uint mode = item.w >> 16u;
+  const uint stripe0 = item.w & 0xFFFFu;
+  if (mode == 0u) {
+    const uint my_stripe = stripe0 + sgid;
+    const short m_frags = short((rows + 15) / 16);
+    const short2 sc = BaseNAXFrag::get_coord();
+    AheadLoader<T, EPI, N_C, K_C, 32, true, false> loader(panels, nullptr, nullptr, expert, int(my_stripe), 0u, lane);
+    uint x_off[2][2];
+    STEEL_PRAGMA_UNROLL for (short i = 0; i < 2; i++) {
+      STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+        uint off = 0u;
+        if (i < m_frags) {
+          const int sr = row_start + min(int(i * 16 + sc.y + h * 8), rows - 1);
+          off = (ROW_MAP ? row_map[sr] : uint(sr)) * uint(K_C) + uint(sc.x);
+        }
+        x_off[i][h] = off;
+      }
+    }
+    if (m_frags <= 1) {
+      ahead_loop<T, EPI, N_C, K_C, 32, AHEAD, true, 1, BYTES, true, false>(
+          x, x_off, loader, y, row_start, rows, int(my_stripe), 0u, lane);
+    } else {
+      ahead_loop<T, EPI, N_C, K_C, 32, AHEAD, true, 2, BYTES, true, false>(
+          x, x_off, loader, y, row_start, rows, int(my_stripe), 0u, lane);
+    }
+    return;
+  }
+  if (mode == 1u) {
+    const uint col_local = sgid >> 1u;
+    const uint r_id = sgid & 1u;
+    tgp_shared_loop<T, ROW_MAP, EPI, N_C, K_C, 2, false, BYTES>(
+        x, panels, row_map, y, Ws + col_local * 1024u, expert, stripe0 + col_local,
+        row_start + int(r_id) * 32, min(32, rows - int(r_id) * 32), r_id, lane);
+    return;
+  }
+  if (mode == 2u) {
+    const uint col_local = sgid >> 2u;
+    const uint r_id = sgid & 3u;
+    tgp_shared_loop<T, ROW_MAP, EPI, N_C, K_C, 4, true, BYTES>(
+        x, panels, row_map, y, Ws + col_local * 2048u, expert, stripe0 + col_local,
+        row_start + int(r_id) * 32, min(32, rows - int(r_id) * 32), r_id, lane);
+    return;
+  }
+  if constexpr (NSG == 8) {
+    tgp_shared_loop<T, ROW_MAP, EPI, N_C, K_C, 8, true, BYTES>(
+        x, panels, row_map, y, Ws, expert, stripe0,
+        row_start + int(sgid) * 32, min(32, rows - int(sgid) * 32), sgid, lane);
+  }
+}
+}
+"""#
+
+    private static let panelWideM4Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_widem4_nax",
+        inputNames: ["x", "panels", "work", "work_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup uint Ws[2048];
+            qwen4_ahead::run_wide_m<T, ROW_MAP, EPI, N_C, K_C, 4, AHEAD, BYTES>(
+                x, panels, work, work_count[0], row_map, y, Ws,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + wideMHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
+    private static let panelWideM8Kernel = MLXFast.metalKernel(
+        name: "qwen4_pfmoe_panels_widem8_nax",
+        inputNames: ["x", "panels", "work", "work_count", "row_map"], outputNames: ["y"],
+        source: """
+            threadgroup uint Ws[4096];
+            qwen4_ahead::run_wide_m<T, ROW_MAP, EPI, N_C, K_C, 8, AHEAD, BYTES>(
+                x, panels, work, work_count[0], row_map, y, Ws,
+                threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\n" + header + bn128Header + wideMHeader,
+        ensureRowContiguous: true, mathMode: .safe)
+
     typealias Bank = Qwen4ExpSparseMoePrefill.Bank
 
     struct Panel {
@@ -1322,9 +1730,13 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         let gx: Int
         var pairedK = false
         var merged = false
+        var wideMNSG = 0
 
         var sb20: Bool { meta != nil }
         var label: String {
+            if wideMNSG > 0 {
+                return "widem\(wideMNSG)-a\(ahead)-b\(bytePairs ? 1 : 0)"
+            }
             let s = sb20 ? "-s20" : (pairedK ? "-k2" : "")
             return bn256
                 ? "bn256-gx\(gx)-b\(bytePairs ? 1 : 0)\(s)"
@@ -1336,6 +1748,25 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
         {
             let n = bank.weight.dim(1), k = bank.weight.dim(2) * 8
             let outShape = [[sorted.ids.size, 1, gateUp ? n / 2 : n]]
+            if (wideMNSG == 4 || wideMNSG == 8), n % (32 * wideMNSG) == 0 {
+                let nRows = sorted.ids.size
+                let maxUnits = min(256, nRows) + nRows / 16
+                let maxWork = maxUnits * (n / (32 * wideMNSG))
+                let built = buildWorkKernel(
+                    [sorted.tiles, sorted.tileCount],
+                    template: [("N_C", n), ("NSG", wideMNSG), ("MAX_WORK", maxWork)],
+                    grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[maxWork * 4], [1]], outputDTypes: [.uint32, .uint32])
+                let kObj = wideMNSG == 8 ? panelWideM8Kernel : panelWideM4Kernel
+                return kObj(
+                    [x.reshaped([-1, k]), data, built[0], built[1], rowMap ?? sorted.ids],
+                    template: [
+                        ("T", DType.bfloat16), ("ROW_MAP", rowMap != nil), ("EPI", gateUp),
+                        ("N_C", n), ("K_C", k), ("AHEAD", ahead), ("BYTES", bytePairs),
+                    ],
+                    grid: (32, maxWork * wideMNSG, 1), threadGroup: (32, wideMNSG, 1),
+                    outputShapes: outShape, outputDTypes: [.bfloat16])[0]
+            }
             let inputs = meta.map {
                 [x.reshaped([-1, k]), data, $0, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
             } ?? [x.reshaped([-1, k]), data, sorted.tiles, sorted.tileCount, rowMap ?? sorted.ids]
@@ -1401,6 +1832,10 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
     /// Two 32-row tiles of one expert in one launch when that wins its load race.
     private static let mergeTiles = Qwen4ExpPrefillMoE.flag(
         "DARKBLOOM_QWEN4_PFMOE_PANEL_MERGE")
+    /// Adaptive multi-SG TGP-shared wide-M panels (`NSG=4 BM=128`, `NSG=8 BM=256`,
+    /// `kF <= 2` zero-spill, LPT hot-first scheduling). Kill: `DARKBLOOM_QWEN4_PFMOE_WIDE_M=0`.
+    private static let wideMEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_PFMOE_WIDE_M")
 
     private static func buildSB20Lut(_ scales: MLXArray, _ biases: MLXArray) throws -> MLXArray {
         let st = max(1, scales.size / 65536)
@@ -1620,6 +2055,114 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                                     alt.label, winner.label, "\(gateUp)", r.ratio))
                                 if r.won { winner = alt }
                             }
+                            if wideMEnabled && !winner.sb20 {
+                                // Build a second independent Zipf 1/r^1.5 prompt probe (~226 active experts)
+                                // inside an isolated block so the Zipf cold race streams >210 MiB down /
+                                // >420 MiB up per trial (>> 48 MiB SLC) across both steep and moderate Zipf.
+                                var zipfProbes = promptLike
+                                var extraCheck: [(RaceProbe, MLXArray)] = []
+                                let extraOpt: (RaceProbe, MLXArray)? = (try? withError { zFault -> (RaceProbe, MLXArray)? in
+                                    var st: UInt64 = 0x9E37_79B9_7F4A_7C15
+                                    func nxt() -> UInt64 {
+                                        st = st &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                                        return st >> 33
+                                    }
+                                    var edges = [UInt64](), totalW: UInt64 = 0
+                                    for rank in 1 ... 256 {
+                                        let dr = Double(rank)
+                                        let w = UInt64(Double(1 << 24) / (dr * dr.squareRoot()))
+                                        totalW += max(1, w)
+                                        edges.append(totalW)
+                                    }
+                                    var ids = [UInt32]()
+                                    ids.reserveCapacity(512 * 8)
+                                    for _ in 0 ..< 512 {
+                                        var chosen = [UInt32]()
+                                        while chosen.count < 8 {
+                                            let draw = nxt() % totalW
+                                            let rank = edges.firstIndex { draw < $0 } ?? 0
+                                            let e = UInt32((rank * 179 + 13) % 256)
+                                            if !chosen.contains(e) { chosen.append(e) }
+                                        }
+                                        ids += chosen
+                                    }
+                                    let flat = MLXArray(ids)
+                                    guard let s32 = Qwen4ExpPrefillMoE.sort(
+                                        flat: flat, tileRows: 32,
+                                        reference: {
+                                            let order = argSort(flat)
+                                            return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                                        })
+                                    else { return nil }
+                                    let xShape = gateUp ? [512, 2048] : [512 * 8, 512]
+                                    let xZ = (MLXRandom.normal(xShape, key: MLXRandom.key(gateUp ? 9811 : 9812)) * Float(1.5))
+                                        .asType(.bfloat16)
+                                    let rp = RaceProbe(
+                                        gateUp: gateUp, x: xZ, sorted: s32,
+                                        rowMap: gateUp ? s32.rowMap : nil, bank: bank, promptLike: true)
+                                    let refZ = original(rp)
+                                    try zFault.check()
+                                    try checkedEval(xZ, refZ)
+                                    return (rp, refZ)
+                                }) ?? nil
+                                if let extra = extraOpt {
+                                    zipfProbes.append(extra.0)
+                                    extraCheck.append(extra)
+                                }
+                                let aheadChoices = winner.ahead >= 2 ? [1, 2] : [1]
+                                let nCol = bank.weight.dim(1)
+                                for nsg in [4, 8] where nCol % (32 * nsg) == 0 {
+                                    for ah in aheadChoices {
+                                        let alt = Panel(
+                                            bank: bank, data: winner.data, meta: nil, gateUp: gateUp,
+                                            ahead: ah, bytePairs: winner.bytePairs, bn256: false,
+                                            gx: winner.gx, wideMNSG: nsg)
+                                        // Strictly error-isolated trial: any Metal compile/eval throw
+                                        // preserves the existing `winner` for all 40 layers.
+                                        let outcome: (Bool, String) = (try? withError { wFault -> (Bool, String) in
+                                            for (pr, want) in zip(probes, reference) {
+                                                let got = alt.project(pr.x, pr.sorted, pr.rowMap)
+                                                try wFault.check()
+                                                try checkedEval(got)
+                                                if !Qwen4ExpPrefillMoE.sameBits(want, got) {
+                                                    return (false, "mismatch")
+                                                }
+                                            }
+                                            for (pr, want) in extraCheck {
+                                                let got = alt.project(pr.x, pr.sorted, pr.rowMap)
+                                                try wFault.check()
+                                                try checkedEval(got)
+                                                if !Qwen4ExpPrefillMoE.sameBits(want, got) {
+                                                    return (false, "mismatch(zipf15)")
+                                                }
+                                            }
+                                            let rP = try coldRace(pairs: 14, cutoff: 0.985) { useAlt in
+                                                let p = useAlt ? alt : winner
+                                                return zipfProbes.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                            }
+                                            try wFault.check()
+                                            var wonBoth = false
+                                            var timedRatio = 1.0
+                                            if rP.won {
+                                                let rT = try coldRace(pairs: 10, cutoff: 1.005) { useAlt in
+                                                    let p = useAlt ? alt : winner
+                                                    return timed.map { p.project($0.x, $0.sorted, $0.rowMap) }
+                                                }
+                                                try wFault.check()
+                                                timedRatio = rT.ratio
+                                                wonBoth = rT.won
+                                            }
+                                            let note = "prompt(\(zipfProbes.count))="
+                                                + String(format: "%.4f", rP.ratio)
+                                                + (rP.won ? " timed=" + String(format: "%.4f", timedRatio) : "")
+                                                + (wonBoth ? " selected" : " kept")
+                                            return (wonBoth, note)
+                                        }) ?? (false, "error, kept")
+                                        log("panels \(alt.label) vs \(winner.label) gateUp=\(gateUp) \(outcome.1)")
+                                        if outcome.0 { winner = alt }
+                                    }
+                                }
+                            }
                             log("panels \(winner.label) gx=\(winner.gx) gateUp=\(gateUp) forced")
                             return winner
                         }
@@ -1682,7 +2225,7 @@ inline bool panel_sb20i_find(uint sv, uint cv, const threadgroup uint* tl, threa
                     panel = Panel(bank: bank, data: data, meta: meta, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx)
                 } else {
                     guard let data = try? withError({ try pack(bank, gateUp: gateUp, bytePairs: winner.bytePairs) }) else { break }
-                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged)
+                    panel = Panel(bank: bank, data: data, meta: nil, gateUp: gateUp, ahead: winner.ahead, bytePairs: winner.bytePairs, bn256: winner.bn256, gx: winner.gx, pairedK: winner.pairedK, merged: winner.merged, wideMNSG: winner.wideMNSG)
                 }
                 if gateUp { layer.promptPanels.up = panel } else { layer.promptPanels.down = panel }
                 installed += 1

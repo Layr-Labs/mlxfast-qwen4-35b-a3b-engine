@@ -938,6 +938,9 @@ enum Qwen4ExpGDNDeferred {
     static func fold(
         base: MLXArray, tape: MLXArray, tapeGB: MLXArray, keep: Int, valueHeads: Int
     ) -> MLXArray {
+        if valueHeads == 32, tape.ndim == 5, tape.dim(2) == 2 {
+            return Qwen4ExpWideGDNFast.compactFold(base: base, tape: tape, tapeGB: tapeGB, keep: keep)
+        }
         if valueHeads == 32, quadFoldBuckets & quadFoldBit(keep) != 0 {
             return quadFold(base: base, tape: tape, tapeGB: tapeGB, keep: keep)
         }
@@ -1664,8 +1667,10 @@ extension Qwen35GatedDeltaNet {
                                 valueHeads: valueHeads)
                         }
                         if useFusedReplay, keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep {
+                            let replayTape = tape.ndim == 5 && tape.dim(2) == 2
+                                ? Qwen4ExpWideGDNFast.expandPrefix(tape, keep: keep) : tape
                             nextReplay = .init(
-                                base: base, tape: tape, tapeGB: tapeGB, keep: keep)
+                                base: base, tape: replayTape, tapeGB: tapeGB, keep: keep)
                         }
                     }
                     let conv = replayConv?.prefix(keep) ?? convStack[(keep - 1) ..< keep]

@@ -54,10 +54,20 @@ enum Qwen4ExpHCPrefillDown {
         return .race
     }()
 
+    /// Single-launch 8-bit BCF `down + exact 4-part sum + scaledSilu + inject`
+    /// (`BM=32, BN=64, WM=2, WN=2`), eliminating `[4, M, 256]` FP32 `part`
+    /// DRAM traffic and the `sumSilu` launch. Kill: `DARKBLOOM_QWEN4_HC_DOWN_FUSED=0`.
+    private static let fusedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_DOWN_FUSED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var jointMode = 0
     nonisolated(unsafe) private static var useVecSilu = false
+    nonisolated(unsafe) private static var fusedMode = 0
 
     private struct ResidentEntry {
         let down: QuantizedLinear
@@ -125,9 +135,10 @@ enum Qwen4ExpHCPrefillDown {
                 }
             }
         }
-        let state = lock.withLock { (verified, jointMode, useVecSilu) }
+        let state = lock.withLock { (verified, jointMode, useVecSilu, fusedMode) }
         guard state.0 else { return nil }
-        return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
+        return launch(
+            normed, down: down, inject: inject, mode: state.1, vecSilu: state.2, fused: state.3)
     }
 
     // The M dimension moves fastest in the new dispatch. Each group
@@ -172,6 +183,29 @@ enum Qwen4ExpHCPrefillDown {
             outputShapes: [[4, rows, 256], [rows, 4]], outputDTypes: [.float32, .bfloat16])
     }
 
+    private static func runFusedBCF(
+        _ x2d: MLXArray, down d: Bank, inject i: Bank, rows: Int, mode: Int
+    ) -> [MLXArray] {
+        let inputs = [x2d, d.weight, d.scales, d.biases, i.weight, i.scales, i.biases]
+        let groups = (rows + 7) / 8
+        if mode == 1 {
+            let tiles = (256 / 64) * ((rows + 63) / 64)
+            let tpl: [(String, any KernelTemplateArg)] = [
+                ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192),
+            ]
+            return fusedJointBCF64(
+                inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[rows, 256], [rows, 4]], outputDTypes: [.bfloat16, .bfloat16])
+        }
+        let tiles = (256 / 64) * ((rows + 31) / 32)
+        let tpl: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("P", 4), ("IP", 32), ("S", 4), ("KI", 8192), ("DB", mode == 2),
+        ]
+        return fusedJointBCF(
+            inputs, template: tpl, grid: ((tiles + groups) * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[rows, 256], [rows, 4]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
     private static func runSumSilu(_ part: MLXArray, rows: Int, vecSilu: Bool) -> [MLXArray] {
         (vecSilu ? sumSiluVec4 : sumSilu)(
             [part], template: [("T", DType.bfloat16)],
@@ -180,7 +214,8 @@ enum Qwen4ExpHCPrefillDown {
     }
 
     private static func launch(
-        _ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false
+        _ normed: MLXArray, down: Linear, inject: Linear, mode: Int = 0, vecSilu: Bool = false,
+        fused: Int = 0
     ) -> (MLXArray, MLXArray)? {
         guard normed.ndim == 3, normed.dim(0) == 1, normed.dim(2) == 8192,
             normed.dtype == .bfloat16, (481 ... 512).contains(normed.dim(1)),
@@ -197,6 +232,12 @@ enum Qwen4ExpHCPrefillDown {
             return nil
         }
         let rows = normed.dim(1)
+        if fused != 0 {
+            let out = runFusedBCF(
+                normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: fused)
+            guard out.count == 2 else { return nil }
+            return (out[0].reshaped([1, rows, 256]), out[1].reshaped([1, rows, 4]))
+        }
         let first = runJoint(normed.reshaped([rows, 8192]), down: d, inject: i, rows: rows, mode: mode)
         guard first.count == 2 else { return nil }
         let second = runSumSilu(first[0], rows: rows, vecSilu: vecSilu)
@@ -208,8 +249,9 @@ enum Qwen4ExpHCPrefillDown {
     static func preCheck(_ mixer: Qwen4ExpGatedResidual?) {
         guard enabled, let mixer, let inject = mixer.blockInjectWeight, mixer.hcCount == 4 else { return }
         let down = mixer.inputMixWeightDown
-        var pickMode = 0, pickVecSilu = false, raceInfo = ""
+        var pickMode = 0, pickVecSilu = false, pickFused = 0, raceInfo = ""
         let labels = ["stock", "bcf16k", "bcf16k_pref", "bcf8k"]
+        let fusedLabels = ["off", "fused64", "fused32_16k", "fused32_8k"]
         let ok = (try? withError { fault -> Bool in
             var xs: [MLXArray] = [], wantActs: [MLXArray] = [], wantRaws: [MLXArray] = []
             for (seed, rows) in [481, 496, 512, 512].enumerated() {
@@ -223,44 +265,52 @@ enum Qwen4ExpHCPrefillDown {
                 else { return false }
                 xs.append(x); wantActs.append(wa); wantRaws.append(wr)
             }
-            if mode16K != .off, let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4) {
-                var mOK: [Bool] = [true, true, true, true], siluOK = true
-                for m in 1 ... 3 {
-                    for idx in 0 ..< xs.count {
-                        guard let g = launch(xs[idx], down: down, inject: inject, mode: m) else { mOK[m] = false; break }
-                        try fault.check(); try checkedEval(g.0, g.1)
-                        if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) || !Qwen4ExpPrefillMoE.sameBits(g.1, wantRaws[idx]) {
-                            mOK[m] = false; break
+            if let dB = bank(down, outputs: 256), let iB = bank(inject, outputs: 4) {
+                var mOK: [Bool] = [true, false, false, false], siluOK = false
+                if mode16K != .off {
+                    mOK = [true, true, true, true]
+                    siluOK = true
+                    for m in 1 ... 3 {
+                        for idx in 0 ..< xs.count {
+                            guard let g = launch(xs[idx], down: down, inject: inject, mode: m) else { mOK[m] = false; break }
+                            try fault.check(); try checkedEval(g.0, g.1)
+                            if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) || !Qwen4ExpPrefillMoE.sameBits(g.1, wantRaws[idx]) {
+                                mOK[m] = false; break
+                            }
                         }
                     }
+                    for idx in 0 ..< xs.count {
+                        guard let g = launch(xs[idx], down: down, inject: inject, vecSilu: true) else { siluOK = false; break }
+                        try fault.check(); try checkedEval(g.0)
+                        if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) { siluOK = false; break }
+                    }
                 }
-                for idx in 0 ..< xs.count {
-                    guard let g = launch(xs[idx], down: down, inject: inject, vecSilu: true) else { siluOK = false; break }
-                    try fault.check(); try checkedEval(g.0)
-                    if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx]) { siluOK = false; break }
+                var notes: [String] = []
+                var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
+                func ensureColdBanks() throws {
+                    guard cX.isEmpty else { return }
+                    let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
+                    try checkedEval(zU, zB)
+                    for idx in 0 ..< n {
+                        let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
+                            * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
+                        try checkedEval(xC); cX.append(xC)
+                        cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
+                        cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
+                    }
                 }
                 switch mode16K {
-                case .force16k: pickMode = mOK[1] ? 1 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k"
-                case .forcePref: pickMode = mOK[2] ? 2 : 0; pickVecSilu = siluOK; raceInfo = "forced=16k_pref"
-                case .force8k: pickMode = mOK[3] ? 3 : 0; pickVecSilu = siluOK; raceInfo = "forced=8k"
+                case .force16k: pickMode = mOK[1] ? 1 : 0; pickVecSilu = siluOK; notes.append("forced=16k")
+                case .forcePref: pickMode = mOK[2] ? 2 : 0; pickVecSilu = siluOK; notes.append("forced=16k_pref")
+                case .force8k: pickMode = mOK[3] ? 3 : 0; pickVecSilu = siluOK; notes.append("forced=8k")
                 case .off: break
                 case .race:
-                    var notes: [String] = []
                     if mOK[1] || mOK[2] || mOK[3] {
-                        let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
-                        try checkedEval(zU, zB)
-                        var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
-                        for idx in 0 ..< n {
-                            let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
-                                * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
-                            try checkedEval(xC); cX.append(xC)
-                            cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
-                            cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
-                        }
+                        try ensureColdBanks()
                         for m in 1 ... 3 where mOK[m] {
                             let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
                                 var outs: [MLXArray] = []
-                                for idx in 0 ..< n {
+                                for idx in 0 ..< cX.count {
                                     outs.append(contentsOf: runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: alt ? m : pickMode))
                                 }
                                 return outs
@@ -285,15 +335,82 @@ enum Qwen4ExpHCPrefillDown {
                         notes.append(String(format: "silu4=%.4f", r.ratio))
                         if r.won { pickVecSilu = true }
                     }
-                    raceInfo = notes.joined(separator: ", ")
                 }
+                // Error-isolated fused 1-launch candidates: any compile/eval fault keeps
+                // verified=true and the incumbent (pickMode, pickVecSilu) completely intact.
+                if fusedEnabled {
+                    var fOK: [Bool] = [false, false, false, false]
+                    for f in 1 ... 3 {
+                        let passed: Bool = (try? withError { fFault -> Bool in
+                            for idx in 0 ..< xs.count {
+                                guard let g = launch(xs[idx], down: down, inject: inject, fused: f) else { return false }
+                                try fFault.check(); try checkedEval(g.0, g.1)
+                                if !Qwen4ExpPrefillMoE.sameBits(g.0, wantActs[idx])
+                                    || !Qwen4ExpPrefillMoE.sameBits(g.1, wantRaws[idx])
+                                {
+                                    return false
+                                }
+                            }
+                            return true
+                        }) ?? false
+                        fOK[f] = passed
+                        if !passed { notes.append("\(fusedLabels[f])=bad") }
+                    }
+                    if fOK[1] || fOK[2] || fOK[3] {
+                        let coldReady: Bool = (try? withError { fFault -> Bool in
+                            try ensureColdBanks()
+                            try fFault.check()
+                            return !cX.isEmpty
+                        }) ?? false
+                        if coldReady {
+                            func runBase2Launch(_ idx: Int) -> [MLXArray] {
+                                let first = runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: pickMode)
+                                guard first.count == 2 else { return [] }
+                                let second = runSumSilu(first[0], rows: 512, vecSilu: pickVecSilu)
+                                guard let act = second.first else { return [] }
+                                return [act, first[1]]
+                            }
+                            for f in 1 ... 3 where fOK[f] {
+                                let raced: (Bool, Double)? = try? withError { fFault -> (Bool, Double) in
+                                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                                        var outs: [MLXArray] = []
+                                        for idx in 0 ..< cX.count {
+                                            if alt {
+                                                outs.append(contentsOf: runFusedBCF(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: f))
+                                            } else if pickFused != 0 {
+                                                outs.append(contentsOf: runFusedBCF(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: pickFused))
+                                            } else {
+                                                outs.append(contentsOf: runBase2Launch(idx))
+                                            }
+                                        }
+                                        return outs
+                                    }
+                                    try fFault.check()
+                                    return r
+                                }
+                                if let (won, ratio) = raced {
+                                    notes.append("\(fusedLabels[f])=" + String(format: "%.4f", ratio))
+                                    if won { pickFused = f }
+                                } else {
+                                    notes.append("\(fusedLabels[f])=err")
+                                }
+                            }
+                        }
+                    }
+                }
+                raceInfo = notes.joined(separator: ", ")
             }
             return true
         }) ?? false
-        lock.withLock { verified = ok; jointMode = ok ? pickMode : 0; useVecSilu = ok && pickVecSilu }
+        lock.withLock {
+            verified = ok
+            jointMode = ok ? pickMode : 0
+            useVecSilu = ok && pickVecSilu
+            fusedMode = ok ? pickFused : 0
+        }
         FileHandle.standardError.write(Data(
             ("[qwen4-hc-down-inject] load-time comparison \(ok ? "passed" : "declined")"
-                + (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off")\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
+                + (ok ? " (joint=\(labels[pickMode]), vecSilu=\(pickVecSilu ? "on" : "off"), fused=\(fusedLabels[pickFused])\(raceInfo.isEmpty ? "" : "; \(raceInfo)"))" : "")
                 + "\n").utf8))
     }
 
@@ -303,7 +420,7 @@ enum Qwen4ExpHCPrefillDown {
     /// if a warmed multi-bank min-time race beats today's 2-launch path by >= 1%.
     static func prepareResident(_ layers: [Qwen4ExpDecoderLayer]) {
         lock.withLock { residentTable = [:] }
-        let state = lock.withLock { (verified, jointMode, useVecSilu) }
+        let state = lock.withLock { (verified, jointMode, useVecSilu, fusedMode) }
         guard enabled, Qwen4ExpHCPrefillNax.residentEnabled, state.0,
             Qwen4ExpHCPrefillNax.available, Device.defaultDevice().deviceType == .gpu
         else { return }
@@ -342,6 +459,7 @@ enum Qwen4ExpHCPrefillDown {
         let raceCount: Int = candidates.count
         let curMode: Int = state.1
         let curVecSilu: Bool = state.2
+        let curFused: Int = state.3
 
         var installed: [ObjectIdentifier: ResidentEntry] = [:]
         var raceSummary: String = "declined"
@@ -366,6 +484,10 @@ enum Qwen4ExpHCPrefillDown {
             }
 
             func runOld(_ c: Candidate) -> [MLXArray] {
+                if curFused != 0 {
+                    return runFusedBCF(
+                        x2, down: c.downBank, inject: c.injectBank, rows: 512, mode: curFused)
+                }
                 let first = runJoint(x2, down: c.downBank, inject: c.injectBank, rows: 512, mode: curMode)
                 guard first.count == 2 else { return [] }
                 let second = runSumSilu(first[0], rows: 512, vecSilu: curVecSilu)
@@ -784,6 +906,347 @@ if (tg < tiles) {
         header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader
             + "#include <metal_simdgroup_matrix>\n",
         ensureRowContiguous: true)
+
+    private static let fusedJointBCF64 = MLXFast.metalKernel(
+        name: "qwen4_hc_down_inject_bcf_fused64",
+        inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+        outputNames: ["act", "raw"],
+        source: fusedJointBCF64Source,
+        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader
+            + "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
+
+    // Single-launch 8-bit BCF BM=64 BN=64 WM=4 WN=1: 1.0x logical weights (17 MiB),
+    // 1.0x X reads (32 MiB), 1.0x aggregate K-steps (4096), 32 down TGs + 64 inject TGs
+    // (fits 1 wave on 40 cores with 8 cores hiding inject), 24 KiB TGP (8 KiB Ws + 16 KiB
+    // bank-conflict-free partition sum), 32 FP32 regs (same as jointBCF), 0 part DRAM.
+    private static let fusedJointBCF64Source = #"""
+static_assert(P == 4 && IP == 32 && S == 4 && KI == 8192 && sizeof(T) == 2, "HC down fused64 BCF");
+constexpr int TS = 64 * 64;
+threadgroup T Ws[TS];
+threadgroup float T_sum_tgp[4 * 32 * 32];
+const int M = int(x_shape[0]), K = int(x_shape[1]), N = int(scales_shape[0]);
+const int mt = (M + 63) / 64, tiles = (N / 64) * mt, tg = int(threadgroup_position_in_grid.x);
+const uint sg = simdgroup_index_in_threadgroup;
+if (tg < tiles) {
+  const int y_row = (tg / (N / 64)) * 64, y_col = (tg % (N / 64)) * 64;
+  const ushort lane = ushort(thread_index_in_simdgroup);
+  const int tix = int(sg) * 32 + int(lane), bi = tix >> 1, bj = tix & 1;
+  const device uint32_t* lsrc = w + size_t(y_col + bi) * (K / 4) + bj * 8;
+  const device T* lsc = scales + size_t(y_col + bi) * (K / 64);
+  const device T* lbs = biases + size_t(y_col + bi) * (K / 64);
+  const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+  threadgroup T* ldst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+  HcnStage8BCF ld;
+  const int tile_rows = min(64, M - y_row), sm = 16 * int(sg), rows = min(16, tile_rows - sm);
+  const short2 sc = hcn_frag_coord(lane);
+  const int lane_off = hcn_bcf_lane_off(sc);
+  const int r0 = rows > 0 ? min(sm + int(sc.y), tile_rows - 1) : 0;
+  const int r1 = rows > 0 ? min(sm + int(sc.y) + 8, tile_rows - 1) : 0;
+  const device T* x0 = x + size_t(y_row + r0) * K + int(sc.x);
+  const device T* x1 = x + size_t(y_row + r1) * K + int(sc.x);
+  auto ldA = [&](int off) -> vec<T, 8> {
+    const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + off);
+    const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + off);
+    return vec<T, 8>(a0[0], a0[1], a0[2], a0[3], a1[0], a1[1], a1[2], a1[3]);
+  };
+  hcn_acc D[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+  constexpr int total_steps = KI / 64;
+  constexpr int part_steps = total_steps / P;
+  const int tgp_base = int(sg) * 1024 + int(lane);
+  ld.fetch(lsrc, float(lsc[0]), float(lbs[0]));
+  _Pragma("clang loop unroll(disable)")
+  for (int step = 0; step < total_steps; step++) {
+    ld.store(ldst, off0, off1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool more = step + 1 < total_steps;
+    if (more) ld.fetch(lsrc + (step + 1) * 16, float(lsc[step + 1]), float(lbs[step + 1]));
+    if (rows > 0) {
+      const threadgroup T* ws = Ws + lane_off;
+      const int k_base = step * 64;
+      _Pragma("clang loop unroll(disable)")
+      for (short s = 0; s < 4; s++) {
+        const vec<T, 8> a = ldA(k_base + int(s) * 16);
+        const threadgroup T* ps = ws + int(s) * 1024;
+        hcn_mma<T>(D[0], D[1], a, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+        hcn_mma<T>(D[2], D[3], a, hcn_load_b_bcf<T>(ps + 512), hcn_load_b_bcf<T>(ps + 768));
+      }
+      if ((step % part_steps) == (part_steps - 1) && more) {
+        const bool first_part = (step == part_steps - 1);
+        {
+          #pragma clang fp reassociate(off)
+          #pragma clang fp contract(off)
+          _Pragma("clang loop unroll(full)")
+          for (short j = 0; j < 4; j++) {
+            _Pragma("clang loop unroll(full)")
+            for (short e = 0; e < 8; e++) {
+              const int idx = tgp_base + (int(j) * 8 + int(e)) * 32;
+              const float prev = first_part ? 0.0f : T_sum_tgp[idx];
+              T_sum_tgp[idx] = prev + D[j][e];
+            }
+            D[j] = hcn_acc(0);
+          }
+        }
+      }
+    }
+    if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (rows > 0) {
+    device T* ya = act + size_t(y_row + sm) * N + y_col;
+    const bool ok0 = int(sc.y) < rows, ok1 = int(sc.y) + 8 < rows;
+    _Pragma("clang loop unroll(full)")
+    for (short j = 0; j < 4; j++) {
+      const int c = int(j) * 16 + int(sc.x);
+      if (ok0) {
+        vec<T, 4> out0;
+        _Pragma("clang loop unroll(full)")
+        for (short e = 0; e < 4; e++) {
+          float acc;
+          {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            acc = T_sum_tgp[tgp_base + (int(j) * 8 + int(e)) * 32] + D[j][e];
+          }
+          const T sv = static_cast<T>(acc) / T(4.0f);
+          out0[e] = sv * hcn_sigmoid(sv);
+        }
+        *(device vec<T, 4>*)(ya + size_t(sc.y) * N + c) = out0;
+      }
+      if (ok1) {
+        vec<T, 4> out1;
+        _Pragma("clang loop unroll(full)")
+        for (short e = 0; e < 4; e++) {
+          float acc;
+          {
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            acc = T_sum_tgp[tgp_base + (int(j) * 8 + 4 + int(e)) * 32] + D[j][4 + e];
+          }
+          const T sv = static_cast<T>(acc) / T(4.0f);
+          out1[e] = sv * hcn_sigmoid(sv);
+        }
+        *(device vec<T, 4>*)(ya + size_t(int(sc.y) + 8) * N + c) = out1;
+      }
+    }
+  }
+} else {
+  typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
+  const int row0 = (tg - tiles) * 8;
+  const short lane = short(thread_index_in_simdgroup), qid = lane / 4;
+  const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  constexpr int KP = KI / IP, EACH = IP / S, NG = KP / 64;
+  threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
+  const int row = row0 + fm; const bool live = row < M;
+  const device T* xr = x + size_t(live ? row : 0) * size_t(KI) + fn;
+  const device uint8_t* wb = (const device uint8_t*)iw;
+  for (int e = 0; e < EACH; e++) {
+    const int ip = int(sg) * EACH + e, k0 = ip * KP;
+    float2 C = float2(0.0f);
+    _Pragma("clang loop unroll(disable)")
+    for (int g = 0; g < NG; g++) {
+      const int kg = k0 + g * 64, gi = k0 / 64 + g;
+      float sv0 = fn < 4 ? float(iscales[fn * (KI / 64) + gi]) : 0.0f;
+      float bv0 = fn < 4 ? float(ibiases[fn * (KI / 64) + gi]) : 0.0f;
+      float sv1 = fn + 1 < 4 ? float(iscales[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+      float bv1 = fn + 1 < 4 ? float(ibiases[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int bi = 0; bi < 8; bi++) {
+        const uint pr = live ? *(const device uint*)(xr + kg + 8 * bi) : 0u;
+        float2 A(float(as_type<T>(ushort(pr & 0xffffu))), float(as_type<T>(ushort(pr >> 16)))), B(0.0f);
+        if (fn < 4) {
+          B[0] = float(static_cast<T>(sv0 * float(wb[fn * KI + kg + 8 * bi + fm]) + bv0));
+          if (fn + 1 < 4) B[1] = float(static_cast<T>(sv1 * float(wb[(fn + 1) * KI + kg + 8 * bi + fm]) + bv1));
+        }
+        mat_t Am, Bm, Cm, Dm;
+        reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+        reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+        reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+        simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+        C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+      }
+    }
+    if (fn < 4) { park[ip][fm * 4 + fn] = C[0]; park[ip][fm * 4 + fn + 1] = C[1]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const int r = row0 + lane / 4;
+    if (r < M) {
+      float tot = 0;
+      {
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        for (int p = 0; p < IP; p++) tot += park[p][lane];
+      }
+      raw[r * 4 + lane % 4] = static_cast<T>(tot);
+    }
+  }
+}
+"""#
+
+    private static let fusedJointBCF = MLXFast.metalKernel(
+        name: "qwen4_hc_down_inject_bcf_fused",
+        inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"],
+        outputNames: ["act", "raw"],
+        source: fusedJointBCFSource,
+        header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillNax.stagedHeader
+            + "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
+
+    // Single-launch 8-bit BCF down + exact 4-partition FP32 sum + scaledSilu + inject.
+    // BM=32, BN=64, WM=2 (16 rows/SG) x WN=2 (32 cols/SG): D[2] + T_sum[2] = 32 FP32 regs
+    // (same register footprint as jointBCF's D[4]), 0 part DRAM traffic, 0 sumSilu launch.
+    private static let fusedJointBCFSource = #"""
+static_assert(P == 4 && IP == 32 && S == 4 && KI == 8192 && sizeof(T) == 2, "HC down fused BCF");
+constexpr int TS = 64 * 64;
+threadgroup T Ws[(DB ? 2 : 1) * TS];
+const int M = int(x_shape[0]), K = int(x_shape[1]), N = int(scales_shape[0]);
+const int mt = (M + 31) / 32, tiles = (N / 64) * mt, tg = int(threadgroup_position_in_grid.x);
+const uint sg = simdgroup_index_in_threadgroup;
+if (tg < tiles) {
+  const int y_row = (tg / (N / 64)) * 32, y_col = (tg % (N / 64)) * 64;
+  const ushort lane = ushort(thread_index_in_simdgroup);
+  const int tix = int(sg) * 32 + int(lane), bi = tix >> 1, bj = tix & 1;
+  const device uint32_t* lsrc = w + size_t(y_col + bi) * (K / 4) + bj * 8;
+  const device T* lsc = scales + size_t(y_col + bi) * (K / 64);
+  const device T* lbs = biases + size_t(y_col + bi) * (K / 64);
+  const int off0 = ((bi >> 2) & 1) * 32, off1 = off0 ^ 32;
+  threadgroup T* ldst = Ws + bj * 2048 + (bi >> 2) * 64 + (bi & 3) * 8;
+  HcnStage8BCF ld;
+  const int sg_m = int(sg >> 1), sg_n = int(sg & 1u);
+  const int tile_rows = min(32, M - y_row), sm = 16 * sg_m, rows = min(16, tile_rows - sm);
+  const short2 sc = hcn_frag_coord(lane);
+  const int lane_off = hcn_bcf_lane_off(sc) + sg_n * 512;
+  const int r0 = rows > 0 ? min(sm + int(sc.y), tile_rows - 1) : 0;
+  const int r1 = rows > 0 ? min(sm + int(sc.y) + 8, tile_rows - 1) : 0;
+  const device T* x0 = x + size_t(y_row + r0) * K + int(sc.x);
+  const device T* x1 = x + size_t(y_row + r1) * K + int(sc.x);
+  auto ldA = [&](int off) -> vec<T, 8> {
+    const vec<T, 4> a0 = *(const device vec<T, 4>*)(x0 + off);
+    const vec<T, 4> a1 = *(const device vec<T, 4>*)(x1 + off);
+    return vec<T, 8>(a0[0], a0[1], a0[2], a0[3], a1[0], a1[1], a1[2], a1[3]);
+  };
+  hcn_acc D[2] = {hcn_acc(0), hcn_acc(0)};
+  hcn_acc T_sum[2] = {hcn_acc(0), hcn_acc(0)};
+  constexpr int total_steps = KI / 64;
+  constexpr int part_steps = total_steps / P;
+  ld.fetch(lsrc, float(lsc[0]), float(lbs[0]));
+  if (DB) {
+    ld.store(ldst, off0, off1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  _Pragma("clang loop unroll(disable)")
+  for (int step = 0; step < total_steps; step++) {
+    if (!DB) {
+      ld.store(ldst, off0, off1);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const bool more = step + 1 < total_steps;
+    if (more) ld.fetch(lsrc + (step + 1) * 16, float(lsc[step + 1]), float(lbs[step + 1]));
+    if (rows > 0) {
+      const threadgroup T* ws = Ws + (DB ? (step & 1) * TS : 0) + lane_off;
+      const int k_base = step * 64;
+      _Pragma("clang loop unroll(disable)")
+      for (short s = 0; s < 4; s++) {
+        const vec<T, 8> a = ldA(k_base + int(s) * 16);
+        const threadgroup T* ps = ws + int(s) * 1024;
+        hcn_mma<T>(D[0], D[1], a, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps + 256));
+      }
+      if ((step % part_steps) == (part_steps - 1)) {
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        _Pragma("clang loop unroll(full)")
+        for (short e = 0; e < 8; e++) {
+          T_sum[0][e] = T_sum[0][e] + D[0][e];
+          T_sum[1][e] = T_sum[1][e] + D[1][e];
+        }
+        D[0] = hcn_acc(0);
+        D[1] = hcn_acc(0);
+      }
+    }
+    if (more) {
+      if (DB) ld.store(ldst + ((step + 1) & 1) * TS, off0, off1);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (rows > 0) {
+    device T* ya = act + size_t(y_row + sm) * N + y_col + sg_n * 32;
+    const bool ok0 = int(sc.y) < rows, ok1 = int(sc.y) + 8 < rows;
+    _Pragma("clang loop unroll(full)")
+    for (short j = 0; j < 2; j++) {
+      const int c = int(j) * 16 + int(sc.x);
+      if (ok0) {
+        vec<T, 4> out0;
+        _Pragma("clang loop unroll(full)")
+        for (short e = 0; e < 4; e++) {
+          const T sv = static_cast<T>(T_sum[j][e]) / T(4.0f);
+          out0[e] = sv * hcn_sigmoid(sv);
+        }
+        *(device vec<T, 4>*)(ya + size_t(sc.y) * N + c) = out0;
+      }
+      if (ok1) {
+        vec<T, 4> out1;
+        _Pragma("clang loop unroll(full)")
+        for (short e = 0; e < 4; e++) {
+          const T sv = static_cast<T>(T_sum[j][4 + e]) / T(4.0f);
+          out1[e] = sv * hcn_sigmoid(sv);
+        }
+        *(device vec<T, 4>*)(ya + size_t(int(sc.y) + 8) * N + c) = out1;
+      }
+    }
+  }
+} else {
+  typedef metal::simdgroup_matrix<float, 8, 8> mat_t;
+  const int row0 = (tg - tiles) * 8;
+  const short lane = short(thread_index_in_simdgroup), qid = lane / 4;
+  const short fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  constexpr int KP = KI / IP, EACH = IP / S, NG = KP / 64;
+  threadgroup float (*park)[32] = (threadgroup float (*)[32])(Ws);
+  const int row = row0 + fm; const bool live = row < M;
+  const device T* xr = x + size_t(live ? row : 0) * size_t(KI) + fn;
+  const device uint8_t* wb = (const device uint8_t*)iw;
+  for (int e = 0; e < EACH; e++) {
+    const int ip = int(sg) * EACH + e, k0 = ip * KP;
+    float2 C = float2(0.0f);
+    _Pragma("clang loop unroll(disable)")
+    for (int g = 0; g < NG; g++) {
+      const int kg = k0 + g * 64, gi = k0 / 64 + g;
+      float sv0 = fn < 4 ? float(iscales[fn * (KI / 64) + gi]) : 0.0f;
+      float bv0 = fn < 4 ? float(ibiases[fn * (KI / 64) + gi]) : 0.0f;
+      float sv1 = fn + 1 < 4 ? float(iscales[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+      float bv1 = fn + 1 < 4 ? float(ibiases[(fn + 1) * (KI / 64) + gi]) : 0.0f;
+      _Pragma("clang loop unroll(full)")
+      for (int bi = 0; bi < 8; bi++) {
+        const uint pr = live ? *(const device uint*)(xr + kg + 8 * bi) : 0u;
+        float2 A(float(as_type<T>(ushort(pr & 0xffffu))), float(as_type<T>(ushort(pr >> 16)))), B(0.0f);
+        if (fn < 4) {
+          B[0] = float(static_cast<T>(sv0 * float(wb[fn * KI + kg + 8 * bi + fm]) + bv0));
+          if (fn + 1 < 4) B[1] = float(static_cast<T>(sv1 * float(wb[(fn + 1) * KI + kg + 8 * bi + fm]) + bv1));
+        }
+        mat_t Am, Bm, Cm, Dm;
+        reinterpret_cast<thread float2&>(Am.thread_elements()) = A;
+        reinterpret_cast<thread float2&>(Bm.thread_elements()) = B;
+        reinterpret_cast<thread float2&>(Cm.thread_elements()) = C;
+        simdgroup_multiply_accumulate(Dm, Am, Bm, Cm);
+        C = reinterpret_cast<thread float2&>(Dm.thread_elements());
+      }
+    }
+    if (fn < 4) { park[ip][fm * 4 + fn] = C[0]; park[ip][fm * 4 + fn + 1] = C[1]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const int r = row0 + lane / 4;
+    if (r < M) {
+      float tot = 0;
+      {
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        for (int p = 0; p < IP; p++) tot += park[p][lane];
+      }
+      raw[r * 4 + lane % 4] = static_cast<T>(tot);
+    }
+  }
+}
+"""#
 
     private static let sumSilu = MLXFast.metalKernel(
         name: "qwen4_hc_down_sum_silu",
