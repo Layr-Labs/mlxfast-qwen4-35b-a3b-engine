@@ -48,9 +48,9 @@ enum Qwen4ExpWideGroupFront {
 
         func lookup(_ a: [MLXArray]) -> [MLXArray]? {
             guard bank.stream == .default, a.count == 6,
-                let g = Qwen4ExpWideWindow.MatrixBank.key(a[0], a[1], a[2]),
-                let u = Qwen4ExpWideWindow.MatrixBank.key(a[3], a[4], a[5]),
-                let gate = bank.entries[g], let up = bank.entries[u]
+                let gate = bank.table(a[0], a[1], a[2], inTrace: true),
+                let up = bank.table(a[3], a[4], a[5], inTrace: true),
+                gate.count == 2, up.count == 2
             else { return nil }
             return gate + up
         }
@@ -130,8 +130,12 @@ enum Qwen4ExpWideGroupFront {
             return id
         }
 
-        func lookup(_ w: MLXArray) -> MLXArray? {
-            guard stream == .default, let id = Self.key(w) else { return nil }
+        func lookup(_ w: MLXArray, inTrace: Bool = false) -> MLXArray? {
+            guard stream == .default else { return nil }
+            if let id = Self.key(w) { return entries[id] }
+            guard inTrace else { return nil }
+            var id: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&id, &ok, w.ctx) == 0 else { return nil }
             return entries[id]
         }
 
@@ -210,9 +214,15 @@ enum Qwen4ExpWideGroupFront {
             return Key(scale: s, bias: b)
         }
 
-        func lookup(_ scale: MLXArray, _ bias: MLXArray) -> MLXArray? {
-            guard stream == .default, let id = Self.key(scale, bias) else { return nil }
-            return entries[id]
+        func lookup(_ scale: MLXArray, _ bias: MLXArray, inTrace: Bool = false) -> MLXArray? {
+            guard stream == .default else { return nil }
+            if let id = Self.key(scale, bias) { return entries[id] }
+            guard inTrace else { return nil }
+            var s: UInt = 0, b: UInt = 0, ok = false
+            guard _mlx_array_constant_cache_identity(&s, &ok, scale.ctx) == 0,
+                _mlx_array_constant_cache_identity(&b, &ok, bias.ctx) == 0
+            else { return nil }
+            return entries[Key(scale: s, bias: b)]
         }
 
         /// One 128-byte strip covers all affine parameters for an 8x256
@@ -596,8 +606,8 @@ enum Qwen4ExpWideGroupFront {
             guard let t = accel.tiles(x, scaled: scaled[0], w: w_r, routed, table) else { return nil }
             (tiles, own) = (t.done, t.left)
         }
-        if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r) {
-            if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r) {
+        if let paired = l.paired, let table = l.boundCoefficients ?? paired.bank.lookup(s_r, b_r, inTrace: true) {
+            if let rows = l.packedRows, let w = l.boundRows ?? rows.bank.lookup(w_r, inTrace: true) {
                 var inputs = [scaled[0], scaled[1], w, table, b_r, own[0], own[1], own[2]]
                 if let check = l.rangeCheck {
                     let outside = check([x])

@@ -51,7 +51,7 @@ enum Qwen4ExpAccelFront {
         private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
 
         func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
-            guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.key(w, s, b) else { return nil }
+            guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.keyInTrace(w, s, b) else { return nil }
             return entries[id]
         }
 

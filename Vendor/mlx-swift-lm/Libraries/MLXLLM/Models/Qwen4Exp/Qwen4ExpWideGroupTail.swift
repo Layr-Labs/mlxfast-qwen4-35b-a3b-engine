@@ -679,8 +679,8 @@ enum Qwen4ExpWideGroupTail {
         var bound: [MLXArray]?
 
         func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? {
-            guard bank.stream == .default, let id = Bank.key(w, s, b) else { return nil }
-            return bank.entries[id]
+            guard bank.stream == .default else { return nil }
+            return bank.table(w, s, b, inTrace: true)
         }
 
         func apply(_ a: [MLXArray], _ routed: MLXArray, _ gate: MLXArray) -> MLXArray? {

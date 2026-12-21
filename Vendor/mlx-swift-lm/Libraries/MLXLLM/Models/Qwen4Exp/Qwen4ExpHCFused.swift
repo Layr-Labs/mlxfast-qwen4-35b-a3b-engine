@@ -4194,7 +4194,7 @@ extension Qwen4ExpHCFused {
             guard bank.stream == .default, a.count == 8,
                 a[0].shape == [1, width, 8192], a[0].dtype == .bfloat16,
                 a[7].shape == [width, 1024], a[7].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
         }
@@ -4296,7 +4296,7 @@ extension Qwen4ExpHCFused {
                 a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
                 a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
                 a[6].shape == [width, 32], a[6].dtype == .float32,
-                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+                let table = bank.table(a[1], a[2], a[3], inTrace: true), table.count == 2
             else { return nil }
             return launch([a[0], table[0], table[1], a[4], a[5], a[6]])
         }
@@ -4473,6 +4473,7 @@ extension Qwen4ExpHCFused {
         let sums: Bool
         var down: WideDown? = nil
         var lift: WideUp? = nil
+        var accelLift: Qwen4ExpAccelQ8.WideUpPlan? = nil
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
@@ -4884,7 +4885,7 @@ else {
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
-        let u = set.lift?(up) ?? set.up(up)
+        let u = set.accelLift?(up) ?? set.lift?(up) ?? set.up(up)
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
@@ -4957,6 +4958,8 @@ else {
         let banked = mixers + finalMixerBank(finalMixer)
         let matrix = WideDown.prepare(banked)
         let liftBank = WideDown.prepare(banked, up: true)
+        let accelUpBank = CBv2CopiedWide.widths.contains(where: { $0 >= 32 })
+            ? Qwen4ExpAccelQ8.WideUpBank.pack(banked) : nil
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
             CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
@@ -5150,6 +5153,51 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+            }
+            // Ultra-safe cold race of NAX HC WideUp (256x8192) on W >= 32 ONLY,
+            // strictly AFTER #876's exact tournament finishes, sweeping ALL 80 mixers
+            // (~336 MB >> M5 Max SLC) with a strict 0.96 cutoff so #876's chosen set
+            // stays 100% untouched unless NAX beats it cold by >= 4%.
+            if w >= 32, let baseChosen = chosen, let accelUpBank {
+                var currentBest = baseChosen
+                let fullXS = mk(w, 2, 0x5748_6100)
+                func coldSweepAll(_ set: WideSet) -> Double {
+                    var ns: UInt64 = 0
+                    for (idx, m) in mixers.enumerated() {
+                        let s = fullXS[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                        if let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: set) {
+                            eval(g.0, g.1, g.2)
+                        }
+                        ns += DispatchTime.now().uptimeNanoseconds - t0
+                    }
+                    return Double(ns) / 1e6
+                }
+                for accelPlan in accelUpBank.plans(width: w) {
+                    guard accelPlan.agrees(banked, inputs: samples.map { $0.0 }, using: currentBest.set.up) else {
+                        report.append("accel_up_\(accelPlan.label) up-mismatch")
+                        continue
+                    }
+                    var accelSet = currentBest.set
+                    accelSet.lift = nil
+                    accelSet.accelLift = accelPlan
+                    guard exact(accelSet) != nil else {
+                        report.append("accel_up_\(accelPlan.label) mismatch")
+                        continue
+                    }
+                    _ = coldSweepAll(currentBest.set); _ = coldSweepAll(accelSet)
+                    var bt = 0.0, at = 0.0
+                    for it in 0 ..< 6 {
+                        if it % 2 == 0 { bt += coldSweepAll(currentBest.set); at += coldSweepAll(accelSet) }
+                        else { at += coldSweepAll(accelSet); bt += coldSweepAll(currentBest.set) }
+                    }
+                    let ratio = bt > 0 ? at / bt : 9.9
+                    let cutoff = currentBest.set.accelLift == nil ? 0.96 : 0.98
+                    report.append(String(format: "accel_up_%@ cold80=%.4f", accelPlan.label, ratio))
+                    if ratio < cutoff {
+                        currentBest = (name: "accel_up_\(accelPlan.label)", set: accelSet)
+                    }
+                }
+                chosen = currentBest
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

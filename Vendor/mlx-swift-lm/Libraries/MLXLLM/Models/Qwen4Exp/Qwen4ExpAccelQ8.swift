@@ -2,26 +2,19 @@
 //
 // Wide 8-bit projections on the GPU's matrix units, with the fragment kernel's bf16 output.
 //
-// The matrix units add in their own order, so their sums can differ from the fragment kernel's in the last bits of
-// FP32. The product therefore carries an allowance d for that distance (row and column norms, plus the partial
-// sums it really formed), derived for the worst case of every rounding step. Where bf16(sum - d) == bf16(sum + d)
-// every value within d rounds to the same bf16 number; everywhere else, about 4 % of the outputs, `redo` recomputes
-// the value in the fragment kernel's own order.
+// Built on e01579ff (4-factor allowance + CHAIN FMA redo) with:
+// - Runtime cooperative-tensor layout probe (`geometry`/`fits`) selecting 4-column (`uint4` 16B packed
+//   scale/bias loads) or 2-column vector loads per device (`8ae9192d`).
+// - 16-byte packed `(4 scales, 4 biases)` coefficient table halving inner-loop load instructions with identical storage.
+// - Single-writer, barrier-free `redo` with `SPAN=4` linear row-major column-outer dispatch (`a1bc0abb`)
+//   combined with e01579ff's `CHAIN` FMA path (`if (every != 0xffffffffu)`).
+// - Clean row padding (`LIVE_ROWS - 1`) in `rows` and raced `P=112` (`16x32`) vs `P=128` (`64x32`) at `W=104`.
+// - Fused HC `WideUp` (`256x8192`, `K=256`, `LIM=16`) bank and linear-dispatch `CHAIN` FMA redo for `W >= 32`,
+//   cold-raced strictly across all 80 mixers (`cutoff: 0.96`).
 //
-// Per row and 64-column group, x is written as signed bytes times a power of two; the codes are used less 128:
-//   sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x.
-// The top byte of x goes through an int8 x int8 -> int32 product, which is exact. The rest is a bf16 value and goes
-// through a bf16 x int8 -> FP32 product; d assumes that this one adds with FP32 precision or better, in any order, and
-// carries four times what that can lose (REST).
-// `DARKBLOOM_QWEN4_WIDE_Q8_ACCEL=0` turns it off; `=three` takes the rest through two more integer products instead,
-// so that no FP32 sum of the matrix units enters the result.
-//
-// Buffers, W tokens, K inputs, N outputs (row-contiguous):
-//   rows:    x bf16 [1, W, K]
-//            -> top int8 [W, K]; rest bf16 [W, K] (three: int8 [2, W, K]); grp f32 [W, K / 64, 2] = sum, unit;
-//               lim bf16 [W, factors] = the row half of the allowance, one factor for each of `caps`
-//   product: top, rest, grp, lim, codes, pairs, caps -> y1 bf16 [1, W, N], mask uint8 [W, N / 4], 4 bits an entry
-//   redo:    x, codes, scales, biases, mask, y1 -> y bf16 [1, W, N]
+// Kill switches:
+//   `DARKBLOOM_QWEN4_WIDE_Q8_ACCEL=0|three`
+//   `DARKBLOOM_QWEN4_WIDE_Q8_ACCEL_HC_UP=0`
 import Foundation
 import MLX
 import MLXLMCommon
@@ -34,35 +27,38 @@ enum Qwen4ExpAccelQ8 {
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let enabled = !["0", "false", "off", "no"].contains(mode)
     static let three = mode == "three"
+    static let hcUpEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_ACCEL_HC_UP")
 
     /// One projection's immutable tables, made once at load.
     struct Table {
         let scales, biases: MLXArray
         let codes: MLXArray  // [N, K] int8: the codes less 128
-        let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
-        let caps: MLXArray  // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16, rounded up
+        let pairs: MLXArray  // [N / 32][K / 64][8 groups of (4 scales, 4 biases)] bf16 (16B packed)
+        let caps: MLXArray   // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16
     }
 
-    /// Columns that share one norm in the allowance: 4, 8 or 64. Fewer give a smaller allowance and a longer product for it.
+    /// Columns that share one norm in the allowance: 4, 8 or 64.
     private static let block = 64
-    /// Factors a row or a column brings to the allowance: its norms, then three for each 64-column group.
+    /// Factors a row or a column brings to the allowance: 4 per 64-column group (`128` for K=2048, `16` for K=256).
     private static func factors(_ k: Int) -> Int { k / block + 3 * (k / 64) }
 
     /// nil when a coefficient is outside the range the allowance was derived for.
     static func makeTable(weight: MLXArray, scales: MLXArray, biases: MLXArray, k: Int, n: Int) throws -> Table? {
-        guard k % 2048 == 0, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
+        guard k >= 256, k % 256 == 0, n % 32 == 0, weight.shape == [n, k / 4], weight.dtype == .uint32,
             scales.shape == [n, k / 64], biases.shape == scales.shape,
             scales.dtype == .bfloat16, biases.dtype == .bfloat16
         else { return nil }
-        // At most 256, and not so small that a square vanishes in `columns`.
         func within(_ a: MLXArray) -> MLXArray {
             let size: MLXArray = abs(a.asType(.float32))
             return all((size .== 0) .|| ((size .>= Float(0x1p-40)) .&& (size .<= Float(256))))
         }
+        let lim = factors(k)
         let inside = within(scales) .&& within(biases)
         let out = columns(
-            [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", factors(k))], grid: (k / 64, n, 1),
-            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)]], outputDTypes: [.int8, .bfloat16, .bfloat16])
+            [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", lim)],
+            grid: (k / 64, n, 1), threadGroup: (k / 64, 1, 1),
+            outputShapes: [[n, k], [n / 32, k / 64, 64], [n, lim]],
+            outputDTypes: [.int8, .bfloat16, .bfloat16])
         guard out.count == 3 else { return nil }
         try checkedEval(out + [inside])
         guard inside.item(Bool.self) else { return nil }
@@ -71,9 +67,9 @@ enum Qwen4ExpAccelQ8 {
 
     struct Plan {
         let w: Int, k: Int, n: Int
+        let columns: Int
+        let label: String
         let rows, product, redo: Launch
-        /// The product again, with the places of its results compared (CHECK).
-        let checked: Launch
 
         func callAsFunction(_ x: MLXArray, _ t: Table) -> MLXArray? {
             guard x.dtype == .bfloat16, x.shape == [1, w, k] else { return nil }
@@ -83,24 +79,11 @@ enum Qwen4ExpAccelQ8 {
             guard p.count == 2 else { return nil }
             return redo([x, t.codes, t.scales, t.biases, p[1], p[0]]).first
         }
-
-        /// Load only: whether every lane holds its results where the product reads them. If so, the checked form marks the same outputs.
-        func placesAgree(_ x: MLXArray, _ t: Table) throws -> Bool {
-            let r = rows([x])
-            guard r.count == 4 else { return false }
-            let a = product(r + [t.codes, t.pairs, t.caps]), b = checked(r + [t.codes, t.pairs, t.caps])
-            guard a.count == 2, b.count == 2 else { return false }
-            let plain: MLXArray = a[1][0 ..< w], marked: MLXArray = b[1][0 ..< w]  // the rows in use
-            let some: MLXArray = (marked .!= 15).any()
-            let same: MLXArray = arrayEqual(plain, marked) .&& some
-            try checkedEval(same)
-            return same.item(Bool.self)
-        }
     }
 
     // MARK: Serving
 
-    /// The GDN input projection and the attention query.
+    /// The GDN input projection and the attention query (exact e01579ff shapes & widths).
     static let shapes = [[2048, 12_352], [2048, 8192]]
     static let widths = [32, 64, 96, 104, 128]
 
@@ -113,8 +96,15 @@ enum Qwen4ExpAccelQ8 {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var sites = [ObjectIdentifier: Site]()
     nonisolated(unsafe) private static var plans = [[Int]: Plan]()
+    nonisolated(unsafe) private static var geomCache = [[Int]: (Int, Int)?]()
 
-    static func reset() { lock.withLock { sites.removeAll(); plans.removeAll() } }
+    static func reset() {
+        lock.withLock {
+            sites.removeAll()
+            plans.removeAll()
+            geomCache.removeAll()
+        }
+    }
     static func plans(_ w: Int, k: Int, n: Int) -> Bool { lock.withLock { plans[[w, k, n]] != nil } }
 
     /// The projection of a wide window, or nil: the caller's present kernel serves.
@@ -123,12 +113,139 @@ enum Qwen4ExpAccelQ8 {
             guard let site = sites[ObjectIdentifier(q)], let plan = plans[[x.dim(1), k, n]] else { return nil }
             return (site, plan)
         }), site.stream == .default else { return nil }
-        // The parameters have no identity inside a compiled trace; the layer has one everywhere. There the layer alone
-        // is trusted, which holds as long as nothing replaces its weights after load; nothing here does.
         if let id = Qwen4ExpWideWindow.MatrixBank.key(q.weight, q.scales, biases), id != site.key { return nil }
         guard let y = plan(x, site.table) else { return nil }
         Qwen4ExpServedLog.note(.q8, three ? "matrix units, three integers" : "matrix units", (k, n, x.dim(1)))
         return y
+    }
+
+    /// Observe cooperative-tensor element ownership on the active device before
+    /// selecting 4-column vs 2-column vector loads and exact per-thread capacity.
+    static func geometry(_ mt: Int, _ nt: Int, _ sg: Int, _ k: Int) -> (Int, Int)? {
+        let cacheKey = [mt, nt, sg, k, three ? 1 : 0]
+        if let cached = lock.withLock({ geomCache[cacheKey] }) { return cached }
+        let limit = max(mt, 16) * nt / (32 * sg)
+        let count = 32 * sg
+        let lim = factors(k)
+        let result: (Int, Int)? = try? withError { fault -> (Int, Int)? in
+            let fn = three ? layoutThree : layoutMixed
+            let args = [
+                MLXArray.zeros([mt, k], dtype: .int8),
+                MLXArray.zeros([2 * mt, k], dtype: three ? .int8 : .bfloat16),
+                MLXArray.zeros([mt, lim], dtype: .bfloat16),
+                MLXArray.zeros([nt, k], dtype: .int8),
+                MLXArray.zeros([nt, lim], dtype: .bfloat16),
+            ]
+            let out = fn(
+                args,
+                template: [("K", k), ("W", mt), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", limit), ("LIM", lim)],
+                grid: (count, 1, 1), threadGroup: (count, 1, 1),
+                outputShapes: [[count, limit + 1]], outputDTypes: [.uint32])
+            try fault.check()
+            guard out.count == 1 else { return nil }
+            try checkedEval(out)
+            try fault.check()
+            let data = out[0].asArray(UInt32.self)
+            guard data.count == count * (limit + 1) else { return nil }
+            let capacity = Int(data[0])
+            guard capacity > 0, capacity <= limit else { return nil }
+            for cols in [4, 2] where capacity % cols == 0 {
+                if fits(data, count, limit + 1, capacity, mt * nt, cols) { return (capacity, cols) }
+            }
+            return nil
+        }
+        lock.withLock { geomCache[cacheKey] = result }
+        return result
+    }
+
+    /// Accept only an exact partition of the tile where every live vector is
+    /// aligned, fully active, and contiguous on a single row.
+    static func fits(
+        _ data: [UInt32], _ count: Int, _ strideSize: Int,
+        _ capacity: Int, _ size: Int, _ cols: Int
+    ) -> Bool {
+        guard cols == 2 || cols == 4, capacity > 0, capacity % cols == 0,
+            capacity < strideSize, count > 0, size > 0, size % cols == 0,
+            data.count == strideSize * count
+        else { return false }
+        var seen = [Bool](repeating: false, count: size / cols)
+        for thread in 0 ..< count {
+            let j = thread * strideSize
+            guard data[j] == UInt32(capacity) else { return false }
+            for i in stride(from: j + 1, to: j + 1 + capacity, by: cols) {
+                let first = data[i]
+                if first == .max {
+                    for u in 1 ..< cols where data[i + u] != .max { return false }
+                    continue
+                }
+                let base = Int(first)
+                guard base < size, base % cols == 0, !seen[base / cols] else { return false }
+                for u in 1 ..< cols where data[i + u] != first + UInt32(u) { return false }
+                seen[base / cols] = true
+            }
+        }
+        return seen.allSatisfy { $0 }
+    }
+
+    /// Tile rows, tile columns and SIMD groups of one product (e01579ff defaults).
+    static func tile(_ w: Int) -> (Int, Int, Int) {
+        switch w {
+        case 24: (24, 16, 1)
+        case 32: (32, 16, 1)
+        case 64, 96: (32, 32, 1)
+        default: (64, 32, 2)
+        }
+    }
+
+    static func rowsLaunched(_ w: Int) -> Int { w == 104 ? 128 : w }
+
+    /// Tile specs per served width: exact e01579ff tiles, plus P=112 (16x32) raced
+    /// strictly against P=128 (64x32) at W=104 (cutoff 0.97).
+    static func tileSpecs(w: Int) -> [(p: Int, mt: Int, nt: Int, sg: Int, label: String)] {
+        switch w {
+        case 32: return [(32, 32, 16, 1, "32x16")]
+        case 64: return [(64, 32, 32, 1, "32x32")]
+        case 96: return [(96, 32, 32, 1, "32x32")]
+        case 104: return [(128, 64, 32, 2, "p128_64x32"), (112, 16, 32, 1, "p112_16x32")]
+        case 128: return [(128, 64, 32, 2, "64x32")]
+        default:
+            let p = rowsLaunched(w), (mt, nt, sg) = tile(p)
+            return [(p, mt, nt, sg, "\(mt)x\(nt)")]
+        }
+    }
+
+    static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
+        guard let spec = tileSpecs(w: w).first else { return nil }
+        return makePlan(w: w, k: k, n: n, p: spec.p, mt: spec.mt, nt: spec.nt, sg: spec.sg, label: spec.label)
+    }
+
+    static func makePlan(
+        w: Int, k: Int, n: Int, p: Int, mt: Int, nt: Int, sg: Int, label: String
+    ) -> Plan? {
+        let span = n >= 2048 ? 4 : 2
+        let rsg = k >= 2048 ? 8 : 1
+        let lim = factors(k)
+        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k >= 256, k % 256 == 0 else { return nil }
+        guard let (capacity, cols) = geometry(mt, nt, sg, k) else { return nil }
+        let prodKernel: MLXFast.MLXFastKernel = three
+            ? (cols == 4 ? productThree4 : productThree2)
+            : (cols == 4 ? productMixed4 : productMixed2)
+        let chunks = (n + 32 * span - 1) / (32 * span)
+        return Plan(
+            w: w, k: k, n: n, columns: cols, label: "\(label)_c\(cols)_s\(span)",
+            rows: (three ? rowsThree : rowsMixed).prepare(
+                template: [("W", p), ("K", k), ("LIVE_ROWS", w), ("RSG", rsg), ("LIM", lim)],
+                grid: (p * 32 * rsg, 1, 1), threadGroup: (32 * rsg, 1, 1),
+                outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, lim]],
+                outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16]),
+            product: prodKernel.prepare(
+                template: [("K", k), ("N", n), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", capacity), ("LIM", lim)],
+                grid: (32 * sg * (p / mt), n / nt, 1), threadGroup: (32 * sg, 1, 1),
+                outputShapes: [[1, p, n], [p, n / cols]], outputDTypes: [.bfloat16, .uint8]),
+            redo: redoKernel.prepare(
+                template: [("K", k), ("N", n), ("W", w), ("SPAN", span), ("COLS", cols)],
+                grid: (32 * w * chunks, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
     }
 
     /// Builds the tables, compares every layer at every width with the kernel that serves it now, bit for bit, and keeps
@@ -142,7 +259,7 @@ enum Qwen4ExpAccelQ8 {
             FileHandle.standardError.write(Data("[qwen4-accel-q8] \(k)x\(n) layers=\(all.count) \(text)\n".utf8))
         }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        guard Memory.activeMemory + (all.count + 4) * n * (k + k / 2) <= cap / 10 * 8 else { return say("no room") }
+        guard Memory.activeMemory + (all.count + 4) * n * (k + k / 4) <= cap / 10 * 8 else { return say("no room") }
         let made: [ObjectIdentifier: Site]? = try? withError { fault -> [ObjectIdentifier: Site]? in
             var made = [ObjectIdentifier: Site]()
             for (q, b) in all {
@@ -156,42 +273,61 @@ enum Qwen4ExpAccelQ8 {
         guard let made, made.count == all.count else { return say("no table: a layer is outside the checked range") }
         var kept = [[Int]: Plan]()
         for w in widths where served.contains(w) {
-            guard let plan = makePlan(w: w, k: k, n: n), let now = incumbent(w) else {
-                say("W=\(w) -> not tried: no tile or no present kernel")
+            guard let now = incumbent(w) else {
+                say("W=\(w) -> not tried: no present kernel")
                 continue
             }
             let xs = probes(w: w, k: k)
-            guard let first = made[ObjectIdentifier(all[0].0)], (try? withError { _ in try plan.placesAgree(xs[0], first.table) }) == true else {
-                say("W=\(w) -> not tried: the products do not place their results alike")
-                continue
-            }
-            func got(_ i: Int, _ x: MLXArray) -> [MLXArray] {
-                made[ObjectIdentifier(all[i].0)].flatMap { plan(x, $0.table) }.map { [$0] } ?? []
-            }
+            let evalOK = (try? withError { f -> Bool in try checkedEval(xs); try f.check(); return true }) ?? false
+            guard evalOK else { say("W=\(w) -> probe eval failed"); continue }
             func want(_ i: Int, _ x: MLXArray) -> [MLXArray] { now([x, all[i].0.weight, all[i].0.scales, all[i].1]) }
-            var differs = ""
-            let wins = (try? withError { fault -> Bool in
-                try checkedEval(xs)
-                for i in all.indices {
-                    for (j, x) in xs.enumerated() {
-                        guard let a = got(i, x).first, let b = want(i, x).first else { differs = ", no output"; return false }
-                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                        try checkedEval(same)
-                        try fault.check()
-                        guard same.item(Bool.self) else { differs = ", layer \(i) input \(j) differs"; return false }
-                    }
+
+            var bestPlan: Plan? = nil
+            var notes = [String]()
+            for spec in tileSpecs(w: w) {
+                guard let plan = makePlan(
+                    w: w, k: k, n: n, p: spec.p, mt: spec.mt, nt: spec.nt, sg: spec.sg, label: spec.label)
+                else {
+                    notes.append("\(spec.label):no-layout")
+                    continue
                 }
-                return try Qwen4ExpKernelChoice.preferAlternative(
-                    "wide Q8 accel\(w) \(k)x\(n)", outputs: 4, timeGraphConstruction: false, trials: 12, cutoff: 0.985
-                ) { alt, t in
-                    (0 ..< 4).flatMap { j -> [MLXArray] in
-                        let i = (4 * t + j) % all.count
-                        return alt ? got(i, xs[j % 2]) : want(i, xs[j % 2])
-                    }
+                func got(_ plan: Plan, _ i: Int, _ x: MLXArray) -> [MLXArray] {
+                    made[ObjectIdentifier(all[i].0)].flatMap { plan(x, $0.table) }.map { [$0] } ?? []
                 }
-            }) ?? false
-            if wins { kept[[w, k, n]] = plan }
-            say("W=\(w) \(three ? "three integers" : "mixed") -> \(wins ? "serves" : "present kernel stays\(differs)")")
+                var differs = ""
+                let prior = bestPlan
+                let raceLabel = prior == nil
+                    ? "wide Q8 accel\(w) \(k)x\(n)"
+                    : "wide Q8 accel\(w) \(k)x\(n) \(spec.label)"
+                let cutoff = prior == nil ? 0.985 : 0.97
+                let wins = (try? withError { fault -> Bool in
+                    for i in all.indices {
+                        for (j, x) in xs.enumerated() {
+                            guard let a = got(plan, i, x).first, let b = want(i, x).first else {
+                                differs = "no output"; return false
+                            }
+                            let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                            try checkedEval(same)
+                            try fault.check()
+                            guard same.item(Bool.self) else { differs = "layer \(i) input \(j) differs"; return false }
+                        }
+                    }
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        raceLabel, outputs: 4, timeGraphConstruction: false, trials: 12, cutoff: cutoff
+                    ) { alt, t in
+                        (0 ..< 4).flatMap { j -> [MLXArray] in
+                            let i = (4 * t + j) % all.count
+                            if alt { return got(plan, i, xs[j % 2]) }
+                            if let prior { return got(prior, i, xs[j % 2]) }
+                            return want(i, xs[j % 2])
+                        }
+                    }
+                }) ?? false
+                if wins { bestPlan = plan }
+                notes.append("\(plan.label):" + (wins ? "won" : (differs.isEmpty ? "slower" : differs)))
+            }
+            if let bestPlan { kept[[w, k, n]] = bestPlan }
+            say("W=\(w) \(three ? "three integers" : "mixed") [\(notes.joined(separator: ", "))] -> \(bestPlan.map { "serves (\($0.label))" } ?? "present kernel stays")")
         }
         guard !kept.isEmpty else { return }
         lock.withLock { sites.merge(made) { $1 }; plans.merge(kept) { $1 } }
@@ -208,70 +344,94 @@ enum Qwen4ExpAccelQ8 {
         return [plain, normal(1) * peaks, normal(2) * spread, (normal(3) + Float(1.5)) * filled].map { contiguous($0.asType(.bfloat16)) }
     }
 
-    /// Tile rows, tile columns and SIMD groups of one product.
-    static func tile(_ w: Int) -> (Int, Int, Int) {
-        switch w {
-        case 24: (24, 16, 1)
-        case 32: (32, 16, 1)
-        case 64, 96: (32, 32, 1)
-        default: (64, 32, 2)
-        }
-    }
-
-    /// Rows of the product. 104 rows have no tile of a good size; 24 unused rows more cost less than small tiles do.
-    /// Nothing writes or reads those rows outside the product, and no row of a product depends on another.
-    static func rowsLaunched(_ w: Int) -> Int { w == 104 ? 128 : w }
-
-    static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
-        let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = 1
-        guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
-        func product(_ check: Int) -> Launch {
-            (three ? productThree : productMixed).prepare(
-                template: [("K", k), ("N", n), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("CHECK", check)],
-                grid: (32 * sg * (p / mt), n / nt, 1), threadGroup: (32 * sg, 1, 1),
-                outputShapes: [[1, p, n], [p, n / 4]], outputDTypes: [.bfloat16, .uint8])
-        }
-        return Plan(
-            w: w, k: k, n: n,
-            rows: (three ? rowsThree : rowsMixed).prepare(
-                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]],
-                outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16]),
-            product: product(0),
-            redo: redoKernel.prepare(
-                template: [("K", k), ("N", n), ("SPAN", span)],
-                grid: (32 * w, (n + 32 * span - 1) / (32 * span), 1), threadGroup: (32, 1, 1),
-                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]),
-            checked: product(1))
-    }
+    // MARK: Kernels
 
     private static func header(_ three: Bool) -> String {
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n"
             + "using namespace mpp::tensor_ops;\n#define THREE \(three ? 1 : 0)\n#define REST 252.0f\n#define BLK \(block)\n"
+    }
+    private static func layoutKernel(_ three: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: three ? "qwen4_accel_q8_coords_3" : "qwen4_accel_q8_coords_2",
+            inputNames: ["top", "rest", "lim", "w", "cl"], outputNames: ["result"],
+            source: layoutSource, header: header(three), ensureRowContiguous: true)
     }
     private static func rowsKernel(_ three: Bool) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
             name: "qwen4_accel_q8_rows_\(three ? 3 : 2)", inputNames: ["x"], outputNames: ["top", "rest", "grp", "lim"],
             source: rowsSource, header: header(three), ensureRowContiguous: true)
     }
-    private static func productKernel(_ three: Bool) -> MLXFast.MLXFastKernel {
+    private static func productKernel(_ three: Bool, _ cols: Int) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
-            name: "qwen4_accel_q8_product_\(three ? 3 : 2)", inputNames: ["top", "rest", "grp", "lim", "w", "co", "cl"],
-            outputNames: ["y", "mask"], source: productSource, header: header(three), ensureRowContiguous: true)
+            name: "qwen4_accel_q8_product_\(three ? 3 : 2)_\(cols)",
+            inputNames: ["top", "rest", "grp", "lim", "w", "co", "cl"],
+            outputNames: ["y", "mask"], source: productSource,
+            header: header(three) + "#define PROJ_WIDTH \(cols)\n", ensureRowContiguous: true)
     }
+    private static let layoutThree = layoutKernel(true), layoutMixed = layoutKernel(false)
     private static let rowsThree = rowsKernel(true), rowsMixed = rowsKernel(false)
-    private static let productThree = productKernel(true), productMixed = productKernel(false)
+    private static let productThree4 = productKernel(true, 4), productThree2 = productKernel(true, 2)
+    private static let productMixed4 = productKernel(false, 4), productMixed2 = productKernel(false, 2)
     private static let redoKernel = MLXFast.metalKernel(
         name: "qwen4_accel_q8_redo", inputNames: ["x", "w", "sc", "bi", "mask", "y1"], outputNames: ["y"],
         source: redoSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    /// Load only. The integer sums are exact; a norm adds 2^-20 of the terms it was formed from before it is rounded up.
+    private static let layoutSource = """
+        const uint m0 = threadgroup_position_in_grid.x * uint(MT), n0 = threadgroup_position_in_grid.y * uint(NT);
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device int8_t*>(top) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+        #if THREE
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> L(const_cast<device int8_t*>((const device int8_t*)rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> R(const_cast<device int8_t*>((const device int8_t*)rest) + (m0 + uint(W)) * uint(K), dextents<int32_t, 2>(K, MT));
+        #else
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
+        #endif
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(w) + n0 * uint(K), dextents<int32_t, 2>(K, NT));
+        constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroups<SG>> op;
+        auto h0 = H.template slice<64, MT>(0, 0); auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
+        auto ih = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+        #if THREE
+        auto il = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+        #else
+        auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
+        #endif
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(LIM), dextents<int32_t, 2>(LIM, MT));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(LIM), dextents<int32_t, 2>(LIM, NT));
+        constexpr auto small = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<small, execution_simdgroups<SG>> bop;
+        auto ps = P.template slice<LIM, MT>(0, 0); auto zs = Z.template slice<LIM, NT>(0, 0);
+        auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
+        const uint tid = simdgroup_index_in_threadgroup * 32u + thread_index_in_simdgroup;
+        const uint j = tid * (1u + CAP);
+        const uint len = ih.get_capacity();
+        const bool sizeOK = len <= CAP && il.get_capacity() == len && ib.get_capacity() == len;
+        result[j] = sizeOK ? len : 0u;
+        for (ushort z = 0; z < CAP; ++z) {
+          uint v = 0xffffffffu;
+          if (sizeOK && z < len) {
+            const bool valid = ih.is_valid_element(z);
+            if (valid != il.is_valid_element(z) || valid != ib.is_valid_element(z)) {
+              v = 0xfffffffeu;
+            } else if (valid) {
+              const auto a = ih.get_multidimensional_index(z);
+              const auto b = il.get_multidimensional_index(z);
+              const auto d = ib.get_multidimensional_index(z);
+              const bool same = a[0] == b[0] && a[1] == b[1] && a[0] == d[0] && a[1] == d[1];
+              v = same && uint(a[0]) < NT && uint(a[1]) < MT ? uint(a[1]) * NT + uint(a[0]) : 0xfffffffeu;
+            }
+          }
+          result[j + 1u + z] = v;
+        }
+        """
+
+    /// Load only. 16-byte packed (4 scales, 4 biases) pairs and e01579ff 4-factor allowance caps.
     private static let columns = MLXFast.metalKernel(
         name: "qwen4_accel_q8_columns", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"],
         source: """
-            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, at = ((n >> 5u) * uint(K / 64) + g) * 64u + (n & 31u);
+            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y;
+            const uint at = ((n >> 5u) * uint(K / 64) + g) * 64u + ((n & 28u) << 1u) + (n & 3u);
             const bfloat s0 = sc[n * uint(K / 64) + g], b0 = bi[n * uint(K / 64) + g];
-            pairs[at] = s0; pairs[at + 32u] = b0;
+            pairs[at] = s0; pairs[at + 4u] = b0;
             const float s = float(s0), b = float(b0), shifted = fma(s, 128.0f, b), square = float(BLK) * shifted * shifted;
             device bfloat* c = caps + n * uint(LIM);
             int whole = 0;
@@ -291,17 +451,18 @@ enum Qwen4ExpAccelQ8 {
             }
             const float rest = sqrt(s * s * float(whole)) * (1.0f + 0x1p-20f), level = metal::abs(shifted) * (1.0f + 0x1p-20f);
             c[uint(K / BLK) + g] = as_type<bfloat>(ushort((as_type<uint>(rest) + 0xffffu) >> 16));
-            c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));   // exact
+            c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));
             c[uint(K / BLK + K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
             """,
         header: "using namespace metal;\n#define BLK \(block)\n", ensureRowContiguous: true)
 
-    /// x as bytes, each group's sum and unit, and the row half of the allowance.
+    /// x as bytes, each group's sum and unit, and e01579ff 4-factor row allowance.
+    /// Padded rows (`m >= LIVE_ROWS`) repeat row `LIVE_ROWS - 1` cleanly.
     private static let rowsSource = """
         const uint m = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
-        for (uint kk = 0; kk < uint(K / 2048); ++kk) {
-          const uint col = (kk * 8u + sid) * 256u + lane * 8u;
-          const uint4 raw = *(const device uint4*)(x + m * uint(K) + col);
+        for (uint kk = 0; kk < uint(K / (256 * RSG)); ++kk) {
+          const uint col = (kk * uint(RSG) + sid) * 256u + lane * 8u;
+          const uint4 raw = *(const device uint4*)(x + min(m, uint(LIVE_ROWS - 1)) * uint(K) + col);
           const float4 a = float4(as_type<bfloat4>(raw.xy)), b = float4(as_type<bfloat4>(raw.zw));
           const float4 aa = abs(a), ab = abs(b);
           float gm = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));
@@ -310,8 +471,6 @@ enum Qwen4ExpAccelQ8 {
           const bool usable = gm == 0.0f || (ex > -40 && ex < 60), some = usable && gm != 0.0f;
           const float up = some ? as_type<float>(uint(6 - ex + 127) << 23) : 0.0f, unit = some ? as_type<float>(uint(ex - 6 + 127) << 23) : 0.0f;
         #if THREE
-          // A 24-bit whole number as three signed bytes, unit = the top one's. Half the scale of the mixed form, so the top byte stays below 65.
-          // Only values below 2^-14 of the group's largest lose anything here; what they lose is la, lb.
           const float4 fa = rint(a * (up * 0x1p15f)), fb = rint(b * (up * 0x1p15f));
           const float fine = unit * 0x1p-15f;
           int4 ia = int4(fa), ib = int4(fb);
@@ -324,17 +483,15 @@ enum Qwen4ExpAccelQ8 {
         #else
           const float4 fa = min(rint(a * up), 127.0f), fb = min(rint(b * up), 127.0f);
           *(device char4*)(top + m * uint(K) + col) = char4(int4(fa)); *(device char4*)(top + m * uint(K) + col + 4u) = char4(int4(fb));
-          const float4 la = a - fa * unit, lb = b - fb * unit;   // exact, and a bf16 value: a multiple of x's last bit, at most 2^7 of them
+          const float4 la = a - fa * unit, lb = b - fb * unit;
           ((device bfloat4*)(rest + m * uint(K) + col))[0] = bfloat4(la); ((device bfloat4*)(rest + m * uint(K) + col))[1] = bfloat4(lb);
         #endif
-          // Row factors of the allowance, in units of 2^-24. All partial sums of the octet's products are exact as long as they fit 24 bits
-          // above the lowest bit in use; only the prefixes that do not are counted: pre (against the norm of w), walkP and walkT (against |b|).
         #define LSB(v) (isinf(v) ? INFINITY : as_type<float>((as_type<uint>(v) >> 23) << 23))
         #define UP16(v) as_type<bfloat>(ushort((as_type<uint>(v) + 0xffffu) >> 16))
         #define RED8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
         #define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));
           const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-          constexpr int B = BLK < 8 ? BLK : 8, Parts = 8 / B;   // the octet's part of the blocks that share one norm
+          constexpr int B = BLK < 8 ? BLK : 8, Parts = 8 / B;
           float sq[Parts] = {}, pre[Parts] = {};
           float s = 0.0f, mass = 0.0f, low = INFINITY, walkP = 0.0f, walkT = 0.0f;
           _Pragma("clang loop unroll(full)")
@@ -348,8 +505,7 @@ enum Qwen4ExpAccelQ8 {
             }
             if (j != 0 && !(mass * 1.01f < cap && deep)) walkT += abs(s);
           }
-          // Two roundings of scale * p + bias * t (it need not be fused), the additions into the lane's sum, and the first two levels of the closing tree.
-          const uint step = kk * 8u + sid, steps = uint(K / 256);
+          const uint step = kk * uint(RSG) + sid, steps = uint(K / 256);
           const float count = float(steps - max(step, 1u) + 4u), grow = 1.0f + 0x1p-10f;
           float along = abs(s), total = s;
           const float4 ea = abs(la), eb = abs(lb);
@@ -364,26 +520,30 @@ enum Qwen4ExpAccelQ8 {
           for (int h = 0; h < Parts; ++h) lim[m * uint(LIM) + (col + uint(h * B)) / uint(B)] = UP16(usable ? fma(sqrt(sq[h]) + 0x1p-60f, count, pre[h]) * grow : 0.0f);
         #endif
         #if THREE
-          // The part left out multiplies s (q - 128) only. 2^-10: the int32 to float conversion's share of the lowest byte.
           float gsq = dot(a, a) + dot(b, b); RED8(gsq)
           const float left = 0x1p24f * (rmass == 0.0f ? 0.0f : sqrt(rsq) + 0x1p-58f) + 0x1p-10f * (sqrt(gsq) + 0x1p-60f), scaled = unit * 0x1p-7f;
         #else
-          // REST: the allowance for the FP32 product of the rest, in units of 2^-24 * sum |r q'|. 63 is what 64 FP32 additions can lose in any
-          // order; four times that is carried in every group, also where the sums fit 24 bits and would come out exact.
           const float left = rmass == 0.0f ? 0.0f : REST * (sqrt(rsq) + 0x1p-58f), scaled = unit;
         #endif
           if ((lane & 7u) == 0u) {
             const uint g = col >> 6u, at = m * uint(LIM) + uint(K / BLK) + g;
-            ((device float2*)grp)[m * uint(K / 64) + g] = float2(usable ? total : NAN, scaled);   // an unusable group sends its row to the redo stage
-            lim[at] = UP16(usable ? left * grow : 0.0f);                                                        // against |s (q - 128)|
-            lim[at + uint(K / 64)] = UP16(usable ? (2.0f * along + walkP + walkT) * grow : 0.0f);                      // against |b|
-            lim[at + uint(K / 32)] = UP16(usable ? ((THREE ? 4.0f : 3.0f) * abs(total) + (sumExact ? 0.0f : abs(total) + 2.0f * along + walkT)) * grow : 0.0f);   // against |b + 128 s|
+            ((device float2*)grp)[m * uint(K / 64) + g] = float2(usable ? total : NAN, scaled);
+            lim[at] = UP16(usable ? left * grow : 0.0f);
+            lim[at + uint(K / 64)] = UP16(usable ? (2.0f * along + walkP + walkT) * grow : 0.0f);
+            lim[at + uint(K / 32)] = UP16(usable ? ((THREE ? 4.0f : 3.0f) * abs(total) + (sumExact ? 0.0f : abs(total) + 2.0f * along + walkT)) * grow : 0.0f);
           }
         }
         """
 
     /// The accelerator product, the allowance, and one bit per output that has to be recomputed.
     private static let productSource = """
+        #if PROJ_WIDTH == 4
+        using BVec = bfloat4; using FVec = float4; using IVec = int4; using MaskVec = bool4;
+        #define PROJ_ITEMS(v) v[4*c], v[4*c+1], v[4*c+2], v[4*c+3]
+        #else
+        using BVec = bfloat2; using FVec = float2; using IVec = int2; using MaskVec = bool2;
+        #define PROJ_ITEMS(v) v[2*c], v[2*c+1]
+        #endif
         const uint m0 = threadgroup_position_in_grid.x * uint(MT), n0 = threadgroup_position_in_grid.y * uint(NT);
         tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device int8_t*>(top) + m0 * uint(K), dextents<int32_t, 2>(K, MT));
         #if THREE
@@ -404,26 +564,17 @@ enum Qwen4ExpAccelQ8 {
         auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
         #endif
         constexpr uint C = uint(CAP);
-        // Which lane holds which output, and where, is the library's choice, and the products are combined entry by entry. CHECK, at load:
-        // a four counts only if all products place it alike; whatever else a lane holds is marked.
-        #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
-        #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
-        #define REOPEN(i) { const auto to = ih.get_multidimensional_index(uint16_t(i)); mask[(m0 + uint(to[1])) * uint(N / 4) + ((n0 + uint(to[0])) >> 2u)] = 15u; }
-        float4 tot[C / 4]; ushort mi[C / 4], ni[C / 4]; bool fits[C / 4];
-        float4 run[C / 4];
+        FVec tot[C / PROJ_WIDTH]; ushort mi[C / PROJ_WIDTH], ni[C / PROJ_WIDTH]; bool on[C / PROJ_WIDTH];
+        FVec run[C / PROJ_WIDTH];
         _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / 4; ++c) { const auto at = ih.get_multidimensional_index(uint16_t(4 * c)); tot[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-          run[c] = 0;
-          if (CHECK == 0) continue;
-          bool ok = (ni[c] & 3u) == 0u;
-          _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < 4; ++j) {
-            ok = ok && PLACED(ih, 4 * c + j, mi[c], ni[c] + j) && PLACED(il, 4 * c + j, mi[c], ni[c] + j);
-        #if THREE
-            ok = ok && PLACED(ir, 4 * c + j, mi[c], ni[c] + j);
-        #endif
+        for (uint16_t c = 0; c < C / PROJ_WIDTH; ++c) {
+          const bool valid = ih.is_valid_element(uint16_t(PROJ_WIDTH * c));
+          tot[c] = 0; on[c] = valid; ni[c] = 0; mi[c] = 0;
+          if (valid) {
+            const auto at = ih.get_multidimensional_index(uint16_t(PROJ_WIDTH * c));
+            ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
           }
-          fits[c] = ok;
+          run[c] = 0;
         }
         _Pragma("clang loop unroll(disable)")
         for (int g = 0; g < K / 64; ++g) {
@@ -435,24 +586,30 @@ enum Qwen4ExpAccelQ8 {
           op.run(rs, ys, ir);
         #endif
           _Pragma("clang loop unroll(full)")
-          for (uint16_t c = 0; c < C / 4; ++c) {
-            const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
-            const float4 sv = float4(*(const device bfloat4*)(co + at)), bv = float4(*(const device bfloat4*)(co + at + 32u));
-            const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
-            // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
-            const float4 bp = fma(sv, 128.0f, bv);
-        #if THREE
-            const int4 hl = (int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3]) << 8) + int4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]);
-            const float4 dg = fma(float4(hl), gx.y, float4(int4(ir[4 * c], ir[4 * c + 1], ir[4 * c + 2], ir[4 * c + 3])) * (gx.y * 0x1p-8f));
+          for (uint16_t c = 0; c < C / PROJ_WIDTH; ++c) {
+            if (!on[c]) continue;
+            const uint n = n0 + ni[c];
+        #if PROJ_WIDTH == 4
+            const uint at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + ((n & 28u) << 1u);
+            const uint4 sb = *(const device uint4*)(co + at);
+            const FVec sv = FVec(as_type<BVec>(sb.xy)), bv = FVec(as_type<BVec>(sb.zw));
         #else
-            const float4 dg = fma(float4(int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3])), gx.y, float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]));
+            const uint at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + ((n & 28u) << 1u) + (n & 3u);
+            const FVec sv = FVec(*(const device BVec*)(co + at)), bv = FVec(*(const device BVec*)(co + at + 4u));
         #endif
-            const float4 t = fma(dg, sv, gx.x * bp);
+            const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
+            const FVec bp = fma(sv, 128.0f, bv);
+        #if THREE
+            const IVec hl = (IVec(PROJ_ITEMS(ih)) << 8) + IVec(PROJ_ITEMS(il));
+            const FVec dg = fma(FVec(hl), gx.y, FVec(IVec(PROJ_ITEMS(ir))) * (gx.y * 0x1p-8f));
+        #else
+            const FVec dg = fma(FVec(IVec(PROJ_ITEMS(ih))), gx.y, FVec(PROJ_ITEMS(il)));
+        #endif
+            const FVec t = fma(dg, sv, gx.x * bp);
             tot[c] += t;
             run[c] += fma(abs(t), THREE ? 6.0f : 5.0f, abs(tot[c]));
           }
         }
-        // Row factors times column factors: non-negative terms, both factors bf16 and rounded up; the final factor carries 2^-6.
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(LIM), dextents<int32_t, 2>(LIM, MT));
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(LIM), dextents<int32_t, 2>(LIM, NT));
         constexpr auto small = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -461,37 +618,41 @@ enum Qwen4ExpAccelQ8 {
         auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
         bop.run(ps, zs, ib);
         _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / 4; ++c) {
-          if (CHECK != 0) {
-            bool ok = fits[c];
-            for (uint16_t j = 0; j < 4; ++j) ok = ok && PLACED(ib, 4 * c + j, mi[c], ni[c] + j);
-            if (!ok) {
-              for (uint16_t j = 0; j < 4; ++j) if (HOLDS(ih, 4 * c + j)) REOPEN(4 * c + j)
-              continue;
-            }
-          } else if (!ih.is_valid_element(uint16_t(4 * c))) continue;
+        for (uint16_t c = 0; c < C / PROJ_WIDTH; ++c) {
+          if (!on[c]) continue;
           const uint m = m0 + mi[c], n = n0 + ni[c];
-          const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
-          const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d);
-          *(device bfloat4*)(y + m * uint(N) + n) = a;
-          const bool4 same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-          mask[m * uint(N / 4) + (n >> 2u)] = uchar((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u));
+          const FVec d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + FVec(PROJ_ITEMS(ib)));
+          const BVec a = BVec(tot[c] - d), b = BVec(tot[c] + d);
+          *(device BVec*)(y + m * uint(N) + n) = a;
+          const MaskVec same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
+          uint bits = (same.x ? 0u : 1u) | (same.y ? 0u : 2u);
+        #if PROJ_WIDTH == 4
+          bits |= (same.z ? 0u : 4u) | (same.w ? 0u : 8u);
+        #endif
+          mask[m * uint(N / PROJ_WIDTH) + n / uint(PROJ_WIDTH)] = uchar(bits);
         }
-        if (CHECK != 0) for (uint i = C; i < uint(ih.get_capacity()); ++i) if (HOLDS(ih, i)) REOPEN(i)
         """
 
-    /// The marked outputs again, in the fragment kernel's order: 32 lanes of eight columns, then pairs of lanes.
+    /// Single-writer, barrier-free redo with linear row-major column-outer dispatch (`SPAN=4`)
+    /// and e01579ff's `CHAIN` FMA path when any output in the chunk was certified.
     private static let redoSource = """
-        const uint lane = thread_index_in_simdgroup, m = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * uint(32 * SPAN);
+        const uint lane = thread_index_in_simdgroup;
+        const uint ordinal = thread_position_in_grid.x / 32u;
+        const uint m = ordinal % uint(W), first = (ordinal / uint(W)) * uint(32 * SPAN);
         uint open[SPAN]; uint any_open = 0u, every = 0xffffffffu;
         _Pragma("clang loop unroll(full)")
         for (uint p = 0; p < uint(SPAN); ++p) {
           const uint nb = first + p * 32u;
-          const uint own = lane < 8u && nb < uint(N) ? uint(mask[m * uint(N / 4) + (nb >> 2u) + lane]) << (lane * 4u) : 0u;
+          const uint own = lane < uint(32 / COLS) && nb < uint(N)
+              ? uint(mask[m * uint(N / COLS) + nb / uint(COLS) + lane]) << (lane * uint(COLS)) : 0u;
           open[p] = simd_or(own); any_open |= open[p];
-          if (nb < uint(N)) { every &= open[p]; y[m * uint(N) + nb + lane] = y1[m * uint(N) + nb + lane]; }
+          if (nb < uint(N)) {
+            every &= open[p];
+            if ((open[p] & (1u << lane)) == 0u) {
+              y[m * uint(N) + nb + lane] = y1[m * uint(N) + nb + lane];
+            }
+          }
         }
-        simdgroup_barrier(mem_flags::mem_device);
         if (any_open == 0u) return;
         const device bfloat* xr = x + m * uint(K) + lane * 8u;
 
@@ -525,10 +686,221 @@ enum Qwen4ExpAccelQ8 {
         #define APART const float4 pa = xa * wa, pc = xc * wc; q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
         #define CHAIN q = xa.x * wa.x; q = fma(xa.y, wa.y, q); q = fma(xa.z, wa.z, q); q = fma(xa.w, wa.w, q); \\
           q = fma(xc.x, wc.x, q); q = fma(xc.y, wc.y, q); q = fma(xc.z, wc.z, q); q = fma(xc.w, wc.w, q);
-        // A bf16 times a byte is exact, so fusing it into the addition changes nothing, unless the product alone would overflow. A row
-        // with a value of 2^60 or more has a group that is not usable, and then all its outputs are open: one that is not rules that out.
         if (every != 0xffffffffu) { RECOMPUTE(CHAIN) }
-        // Products first, as the engine's kernel: a product that overflows must overflow here too.
         RECOMPUTE(APART)
+        """
+
+    // MARK: - Fused HC WideUp (`256x8192`, 81 mixers, W >= 32 only)
+
+    struct WideUpBank {
+        typealias Key = Qwen4ExpWideWindow.MatrixBank.Key
+        let stream: StreamOrDevice
+        let entries: [Key: Table]
+        let snapshots: [MLXArray]
+
+        static func pack(_ mixers: [Qwen4ExpGatedResidual]) -> WideUpBank? {
+            guard enabled, hcUpEnabled, !mixers.isEmpty, Device.defaultDevice().deviceType == .gpu else { return nil }
+            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+            guard Memory.activeMemory + (mixers.count + 4) * 8192 * 320 <= cap / 10 * 8 else { return nil }
+            return try? withError { fault -> WideUpBank? in
+                var entries = [Key: Table](), snapshots = [MLXArray]()
+                for m in mixers {
+                    guard let q = m.inputMixWeightUp as? QuantizedLinear,
+                        q.bits == 8, q.groupSize == 64, q.mode == .affine, q.bias == nil,
+                        let b = q.biases, q.weight.shape == [8192, 64], q.weight.dtype == .uint32,
+                        q.scales.shape == [8192, 4], q.scales.dtype == .bfloat16,
+                        b.shape == [8192, 4], b.dtype == .bfloat16,
+                        let id = Qwen4ExpWideWindow.MatrixBank.key(q.weight, q.scales, b)
+                    else { return nil }
+                    if entries[id] != nil { continue }
+                    // Interleave the 4 HC streams per channel: row 4*c + s = stream s of channel c.
+                    let wI = q.weight.reshaped(4, 2048, 64).transposed(1, 0, 2).reshaped(8192, 64).contiguous()
+                    let sI = q.scales.reshaped(4, 2048, 4).transposed(1, 0, 2).reshaped(8192, 4).contiguous()
+                    let bI = b.reshaped(4, 2048, 4).transposed(1, 0, 2).reshaped(8192, 4).contiguous()
+                    guard let t = try makeTable(weight: wI, scales: sI, biases: bI, k: 256, n: 8192) else { return nil }
+                    try fault.check()
+                    entries[id] = t
+                    snapshots.append(contentsOf: [q.weight, q.scales, b])
+                }
+                return WideUpBank(stream: .default, entries: entries, snapshots: snapshots)
+            }
+        }
+
+        func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? {
+            guard stream == .default, let id = Qwen4ExpWideWindow.MatrixBank.keyInTrace(w, s, b) else { return nil }
+            return entries[id]
+        }
+
+        func plans(width w: Int) -> [WideUpPlan] {
+            guard w >= 32, w <= 128, w % 8 == 0 else { return [] }
+            let specs: [(p: Int, mt: Int, nt: Int, sg: Int, label: String)]
+            switch w {
+            case 128: specs = [(128, 64, 32, 2, "64x32")]
+            case 104: specs = [(128, 64, 32, 2, "p128_64x32"), (112, 16, 32, 1, "p112_16x32")]
+            case 96: specs = [(96, 32, 32, 1, "32x32")]
+            case 64: specs = [(64, 32, 32, 1, "32x32")]
+            case 32: specs = [(32, 32, 16, 1, "32x16")]
+            default: return []
+            }
+            let lim = factors(256)
+            return specs.compactMap { s in
+                guard s.p >= w, s.p % s.mt == 0, 8192 % s.nt == 0,
+                    let (capacity, cols) = geometry(s.mt, s.nt, s.sg, 256)
+                else { return nil }
+                let prodKernel: MLXFast.MLXFastKernel = three
+                    ? (cols == 4 ? productThree4 : productThree2)
+                    : (cols == 4 ? productMixed4 : productMixed2)
+                let rowsLaunch = (three ? rowsThree : rowsMixed).prepare(
+                    template: [("W", s.p), ("K", 256), ("LIVE_ROWS", w), ("RSG", 1), ("LIM", lim)],
+                    grid: (s.p * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[s.p, 256], three ? [2, s.p, 256] : [s.p, 256], [s.p, 4, 2], [s.p, lim]],
+                    outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16])
+                let prodLaunch = prodKernel.prepare(
+                    template: [
+                        ("K", 256), ("N", 8192), ("W", s.p), ("MT", s.mt), ("NT", s.nt), ("SG", s.sg),
+                        ("CAP", capacity), ("LIM", lim),
+                    ],
+                    grid: (32 * s.sg * (s.p / s.mt), 8192 / s.nt, 1), threadGroup: (32 * s.sg, 1, 1),
+                    outputShapes: [[1, s.p, 8192], [s.p, 8192 / cols]], outputDTypes: [.bfloat16, .uint8])
+                let redoLaunch = redoWideUpKernel.prepare(
+                    template: [("T", DType.bfloat16), ("K", 256), ("N", 8192), ("W", w), ("COLS", cols)],
+                    grid: (32 * w * 64, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+                return WideUpPlan(
+                    bank: self, width: w, label: "accel_\(s.label)_c\(cols)",
+                    rows: rowsLaunch, product: prodLaunch, redo: redoLaunch)
+            }
+        }
+    }
+
+    struct WideUpPlan {
+        let bank: WideUpBank
+        let width: Int
+        let label: String
+        let rows, product, redo: Launch
+
+        /// Matches `Qwen4ExpHCFused.WideUp.callAsFunction`:
+        /// `a = [combined [1,W,260], w, s, b, normed [1,W,8192], act [1,W,256], (optional sums)]`
+        func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
+            guard bank.stream == .default, a.count >= 6,
+                a[0].shape == [1, width, 260], a[0].dtype == .bfloat16,
+                a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
+                a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
+                let t = bank.lookup(a[1], a[2], a[3])
+            else { return nil }
+            let r = rows([a[5]])
+            guard r.count == 4 else { return nil }
+            let p = product(r + [t.codes, t.pairs, t.caps])
+            guard p.count == 2 else { return nil }
+            let y = redo([a[5], t.codes, t.scales, t.biases, p[1], p[0], a[0], a[4]])
+            return y.count == 2 ? y : nil
+        }
+
+        func agrees(
+            _ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
+            using scalar: MLXFast.MLXFastKernel.Launch
+        ) -> Bool {
+            guard !inputs.isEmpty else { return false }
+            let pass = try? withError { fault -> Bool in
+                let probes = inputs.map { x -> [MLXArray] in
+                    let a = contiguous(x[0..., 0..., 0 ..< 256])
+                    let sums = MLX.sum(a.asType(.float32).reshaped(width, 32, 8), axis: 2)
+                    return [contiguous(x[0..., 0..., 0 ..< 260]), x, a, sums]
+                }
+                for (i, m) in mixers.enumerated() {
+                    guard let q = m.inputMixWeightUp as? QuantizedLinear, let b = q.biases
+                    else { return false }
+                    let p = probes[i % probes.count]
+                    let a = [p[0], q.weight, q.scales, b, p[1], p[2], p[3]]
+                    guard let next = self(a), next.count == 2 else { return false }
+                    let old = scalar(a)
+                    guard old.count == 2 else { return false }
+                    let equal = old.indices.map { j in
+                        arrayEqual(old[j].view(dtype: .uint16), next[j].view(dtype: .uint16))
+                    }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if !equal.allSatisfy({ $0.item(Bool.self) }) { return false }
+                }
+                return true
+            }
+            return pass == true
+        }
+    }
+
+    private static let redoWideUpKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_q8_redo_hc_up",
+        inputNames: ["x", "w", "sc", "bi", "mask", "y1", "combined", "normed"],
+        outputNames: ["mixed", "injection"],
+        source: redoWideUpSource,
+        header: """
+            using namespace metal;
+            template <typename T>
+            inline T hcu_sigmoid(T x) {
+              auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+              return (x < 0) ? y : 1 - y;
+            }
+            """,
+        ensureRowContiguous: true)
+
+    /// Fused HC WideUp (`K = 256`, `N = 8192`, interleaved 4 streams per channel):
+    /// linear row-major column-outer dispatch + CHAIN FMA redo.
+    private static let redoWideUpSource = """
+        const uint lane = thread_index_in_simdgroup;
+        const uint ordinal = thread_position_in_grid.x / 32u;
+        const uint m = ordinal % uint(W), blk = ordinal / uint(W);
+        const uint first_c = blk * 32u, first = first_c * 4u;
+        if (blk == 0u && lane < 4u) {
+          const T v = combined[m * 260u + 256u + lane];
+          injection[m * 4u + lane] = T(2.0f) * hcu_sigmoid(v / T(4.0f));
+        }
+        threadgroup T vals[128];
+        uint open[4]; uint any_open = 0u, every = 0xffffffffu;
+        _Pragma("clang loop unroll(full)")
+        for (uint p = 0u; p < 4u; ++p) {
+          const uint nb = first + p * 32u;
+          const uint own = lane < uint(32 / COLS)
+              ? uint(mask[m * uint(N / COLS) + nb / uint(COLS) + lane]) << (lane * uint(COLS)) : 0u;
+          open[p] = simd_or(own); any_open |= open[p]; every &= open[p];
+          if ((open[p] & (1u << lane)) == 0u) {
+            vals[p * 32u + lane] = y1[m * uint(N) + nb + lane];
+          }
+        }
+        if (any_open != 0u) {
+          const device T* xr = x + m * 256u + lane * 8u;
+          const uint4 xw = *(const device uint4*)xr;
+          const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
+          float sm = 0.0f;
+          sm += xa.x; sm += xa.y; sm += xa.z; sm += xa.w; sm += xc.x; sm += xc.y; sm += xc.z; sm += xc.w;
+          uint p = 0u, bits = open[0];
+          #define RECOMPUTE_HC(OCTET) \\
+          while (true) { \\
+            while (bits == 0u) { if (++p >= 4u) break; bits = open[p]; } \\
+            if (p >= 4u) break; \\
+            const uint off = p * 32u + ctz(bits); bits &= bits - 1u; \\
+            const uint n = first + off; \\
+            const uint2 ww = *(const device uint2*)(w + n * 256u + lane * 8u) ^ 0x80808080u; \\
+            const float4 wa = float4(as_type<uchar4>(ww.x)), wc = float4(as_type<uchar4>(ww.y)); \\
+            float q; OCTET \\
+            const uint c0 = n * 4u + (lane >> 3u); \\
+            float sum = fma(float(sc[c0]), q, sm * float(bi[c0])); \\
+            sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); \\
+            sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16); \\
+            if (lane == 0u) vals[off] = T(sum); \\
+          }
+          #define APART_HC const float4 pa = xa * wa, pc = xc * wc; q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
+          #define CHAIN_HC q = xa.x * wa.x; q = fma(xa.y, wa.y, q); q = fma(xa.z, wa.z, q); q = fma(xa.w, wa.w, q); \\
+            q = fma(xc.x, wc.x, q); q = fma(xc.y, wc.y, q); q = fma(xc.z, wc.z, q); q = fma(xc.w, wc.w, q);
+          if (every != 0xffffffffu) { RECOMPUTE_HC(CHAIN_HC) }
+          else { RECOMPUTE_HC(APART_HC) }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = first_c + lane;
+        const uint at = m * 8192u + c;
+        const T a0 = hcu_sigmoid(vals[lane * 4u + 0u]) * normed[at + 0u] + T(0);
+        const T a1 = hcu_sigmoid(vals[lane * 4u + 1u]) * normed[at + 2048u] + T(0);
+        const T a2 = hcu_sigmoid(vals[lane * 4u + 2u]) * normed[at + 4096u] + T(0);
+        const T a3 = hcu_sigmoid(vals[lane * 4u + 3u]) * normed[at + 6144u] + T(0);
+        mixed[m * 2048u + c] = (a3 + (a2 + (a1 + a0))) * T(0.25f);
         """
 }
