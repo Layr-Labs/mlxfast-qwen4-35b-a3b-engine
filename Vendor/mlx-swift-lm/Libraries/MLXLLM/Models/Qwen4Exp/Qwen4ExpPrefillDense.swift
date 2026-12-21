@@ -80,11 +80,23 @@ enum Qwen4ExpPrefillDense {
     private typealias Bank = (
         kind: Kind, bank: QuantizedLinear, variant: Variant, expanded: MLXArray?, panel: Panel?
     )
+    private typealias KVIBank = (
+        attn: Qwen4ExpAttention,
+        kPtr: UnsafeMutableRawPointer?, vPtr: UnsafeMutableRawPointer?, iPtr: UnsafeMutableRawPointer?,
+        packed: MLXArray, panel: Panel
+    )
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
     nonisolated(unsafe) private static var table: [ObjectIdentifier: Bank] = [:]
+    nonisolated(unsafe) private static var kviTable: [ObjectIdentifier: KVIBank] = [:]
     nonisolated(unsafe) private static var capturing = false
     nonisolated(unsafe) private static var captured: [Linear] = []
+
+    private static let qsaKVIMode: String =
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_QSA_KVI_RESIDENT"] ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static let qsaKVIEnabled = !["0", "false", "off", "no"].contains(qsaKVIMode)
+    private static let qsaKVIForced = qsaKVIMode == "force"
 
     private static func entry(for bank: AnyObject) -> Bank? {
         lock.withLock { table[ObjectIdentifier(bank)] }
@@ -115,6 +127,26 @@ enum Qwen4ExpPrefillDense {
             x.dim(1) == e.kind.k, parts.contains(x.dim(0))
         else { return nil }
         return run(e.kind, e.bank, x, variant: e.variant, expanded: e.expanded, panel: e.panel)
+    }
+
+    /// Joined 1-launch resident BF16 NAX projection for QSA `kProj (512) + vProj (512) + indexKey (128)`
+    /// on 512/256-row prefill chunks. Returns 3 contiguous `[1, rows, 512/512/128]` arrays, or nil.
+    static func applyQSAKVI(_ attn: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+        guard x.dtype == .bfloat16, x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048,
+            parts.contains(x.dim(1)),
+            let e = lock.withLock({ kviTable[ObjectIdentifier(attn)] }),
+            let kQ = attn.kProj as? QuantizedLinear, kQ.weight.ctx.ctx == e.kPtr,
+            let vQ = attn.vProj as? QuantizedLinear, vQ.weight.ctx.ctx == e.vPtr,
+            let iQ = attn.indexer.denseKeyOnlyLinear() as? QuantizedLinear, iQ.weight.ctx.ctx == e.iPtr
+        else { return nil }
+        let rows = x.dim(1)
+        let out = projectQSAKVI(e.panel, x.reshaped([rows, 2048]), e.packed)
+        guard out.count == 3 else { return nil }
+        return [
+            out[0].reshaped([1, rows, 512]),
+            out[1].reshaped([1, rows, 512]),
+            out[2].reshaped([1, rows, 128]),
+        ]
     }
 
     /// `x` `[rows, K]` bf16 -> `[rows, N]`.
@@ -211,7 +243,11 @@ enum Qwen4ExpPrefillDense {
                 preparePanel(kind, ids: ids, table: &next)
             }
         }
-        lock.withLock { table = next }
+        lock.withLock {
+            table = next
+            kviTable = [:]
+        }
+        prepareQSAKVI(attention)
         let cached = next.values.filter { $0.expanded != nil }.count
         FileHandle.standardError.write(Data("[qwen4-prefill-dense] resident BF16 \(cached)/\(next.count)\n".utf8))
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -538,9 +574,165 @@ enum Qwen4ExpPrefillDense {
         }
     }
 
-    private static let directPanel = MLXFast.metalKernel(
-        name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
-        source: """
+    private static func projectQSAKVI(_ panel: Panel, _ x: MLXArray, _ w: MLXArray) -> [MLXArray] {
+        let m = x.dim(0), bm = panel.rows
+        return directPanel3(
+            [x, w], template: [
+                ("T", x.dtype), ("K", 2048),
+                ("SM", panel.sm), ("SN", panel.sn), ("SG", panel.sg), ("BAND", panel.band),
+            ], grid: (32 * panel.sg * (1152 / panel.sn), m / bm, 1),
+            threadGroup: (32 * panel.sg, 1, 1),
+            outputShapes: [[m, 512], [m, 512], [m, 128]],
+            outputDTypes: [x.dtype, x.dtype, x.dtype])
+    }
+
+    private static func prepareQSAKVI(_ attention: [Qwen4ExpAttention]) {
+        guard qsaKVIEnabled, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_RESIDENT"),
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL"),
+            Qwen4ExpHCPrefillNax.available, !attention.isEmpty
+        else { return }
+        let totalBytes = 1152 * 2048 * 2 * attention.count
+        guard Memory.activeMemory + totalBytes + (16 << 30)
+            < min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
+        else { return }
+        struct LayerSpec {
+            let attn: Qwen4ExpAttention
+            let kLin, vLin, iLin: Linear
+            let kQ, vQ, iQ: QuantizedLinear
+            let kB, vB, iB: MLXArray
+        }
+        var specs = [LayerSpec]()
+        for attn in attention {
+            guard let iLin = attn.indexer.denseKeyOnlyLinear(),
+                let kQ = Qwen4ExpGDNHalfOut.supports(attn.kProj),
+                let vQ = Qwen4ExpGDNHalfOut.supports(attn.vProj),
+                let iQ = Qwen4ExpGDNHalfOut.supports(iLin),
+                kQ.weight.shape == [512, 512], vQ.weight.shape == [512, 512], iQ.weight.shape == [128, 512],
+                kQ.scales.dtype == .bfloat16, vQ.scales.dtype == .bfloat16, iQ.scales.dtype == .bfloat16,
+                let kb = kQ.biases, let vb = vQ.biases, let ib = iQ.biases,
+                kb.dtype == .bfloat16, vb.dtype == .bfloat16, ib.dtype == .bfloat16
+            else { return }
+            specs.append(LayerSpec(
+                attn: attn, kLin: attn.kProj, vLin: attn.vProj, iLin: iLin,
+                kQ: kQ, vQ: vQ, iQ: iQ, kB: kb, vB: vb, iB: ib))
+        }
+        guard specs.count == attention.count else { return }
+        let packedList: [MLXArray]? = try? withError { fault -> [MLXArray]? in
+            var out = [MLXArray]()
+            out.reserveCapacity(specs.count)
+            for s in specs {
+                guard let ke = expandBytes([s.kQ.weight, s.kQ.scales, s.kB], template: [("T", DType.bfloat16)],
+                    grid: (512 * 2048 / 4, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[512, 2048]], outputDTypes: [.bfloat16]).first,
+                    let ve = expandBytes([s.vQ.weight, s.vQ.scales, s.vB], template: [("T", DType.bfloat16)],
+                    grid: (512 * 2048 / 4, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[512, 2048]], outputDTypes: [.bfloat16]).first,
+                    let ie = expandBytes([s.iQ.weight, s.iQ.scales, s.iB], template: [("T", DType.bfloat16)],
+                    grid: (128 * 2048 / 4, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[128, 2048]], outputDTypes: [.bfloat16]).first
+                else { return nil }
+                let joined = concatenated([ke, ve, ie], axis: 0)
+                let p = contiguous(
+                    joined.reshaped([1152 / 16, 2, 2, 4, 2048 / 16, 2, 2, 4])
+                        .transposed(0, 4, 2, 5, 3, 6, 1, 7)
+                ).reshaped(1152, 2048)
+                try checkedEval(p)
+                try fault.check()
+                out.append(p)
+            }
+            return out
+        }
+        guard let packed = packedList, packed.count == specs.count else { return }
+        let xs: [MLXArray] = (0 ..< specs.count).map { (i: Int) -> MLXArray in
+            let scale: Float = (i % 2 == 0) ? 1.0 : 24.0
+            let key = MLXRandom.key(UInt64(8700 + i))
+            let raw: MLXArray = MLXRandom.normal([512, 2048], key: key)
+            let scaled: MLXArray = raw * scale
+            return scaled.asType(.bfloat16)
+        }
+        var refs512 = [[MLXArray]](), refs256 = [[MLXArray]]()
+        let refsOK: Bool = (try? withError { fault -> Bool in
+            try checkedEval(xs)
+            for i in specs.indices {
+                let s = specs[i], x5 = xs[i].reshaped([1, 512, 2048]), x2 = xs[i][..<256].reshaped([1, 256, 2048])
+                let r5 = [
+                    Qwen4ExpAffineQMM.apply(s.kLin, x5).reshaped([512, 512]),
+                    Qwen4ExpAffineQMM.apply(s.vLin, x5).reshaped([512, 512]),
+                    Qwen4ExpAffineQMM.apply(s.iLin, x5).reshaped([512, 128]),
+                ]
+                let r2 = [
+                    Qwen4ExpAffineQMM.apply(s.kLin, x2).reshaped([256, 512]),
+                    Qwen4ExpAffineQMM.apply(s.vLin, x2).reshaped([256, 512]),
+                    Qwen4ExpAffineQMM.apply(s.iLin, x2).reshaped([256, 128]),
+                ]
+                try checkedEval(r5 + r2)
+                try fault.check()
+                refs512.append(r5)
+                refs256.append(r2)
+            }
+            return true
+        }) ?? false
+        guard refsOK, refs512.count == specs.count else { return }
+        let candidates = Panel.allCases.filter {
+            (!($0.isExtended) || panelBandEnabled) && 1152 % $0.sn == 0 && 256 % $0.rows == 0
+        }
+        var best: Panel?
+        var bestLimit = 0.985
+        for panel in candidates {
+            let ratio: Double? = try? withError { fault -> Double? in
+                for i in specs.indices {
+                    let g5 = projectQSAKVI(panel, xs[i], packed[i])
+                    let g2 = projectQSAKVI(panel, xs[i][..<256], packed[i])
+                    guard g5.count == 3, g2.count == 3 else { return nil }
+                    try fault.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits(g5 + g2, refs512[i] + refs256[i]) else { return nil }
+                }
+                if qsaKVIForced { return 0.90 }
+                let race = try Qwen4ExpHCPrefillNax.coldRace(
+                    pairs: 10, warmup: 2, cutoff: bestLimit
+                ) { alt in
+                    var outs = [MLXArray]()
+                    outs.reserveCapacity(specs.count * 3)
+                    for i in specs.indices {
+                        if alt {
+                            outs.append(contentsOf: projectQSAKVI(panel, xs[i], packed[i]))
+                        } else {
+                            let s = specs[i], x3 = xs[i].reshaped([1, 512, 2048])
+                            outs.append(Qwen4ExpAffineQMM.apply(s.kLin, x3))
+                            outs.append(Qwen4ExpAffineQMM.apply(s.vLin, x3))
+                            outs.append(Qwen4ExpAffineQMM.apply(s.iLin, x3))
+                        }
+                    }
+                    return outs
+                }
+                try fault.check()
+                return race.won ? race.ratio : nil
+            }
+            if let ratio, ratio < bestLimit {
+                best = panel
+                bestLimit = ratio
+                if qsaKVIForced { break }
+            }
+        }
+        if let best {
+            var nextKVI = [ObjectIdentifier: KVIBank]()
+            for i in specs.indices {
+                let s = specs[i]
+                nextKVI[ObjectIdentifier(s.attn)] = (
+                    s.attn, s.kQ.weight.ctx.ctx, s.vQ.weight.ctx.ctx, s.iQ.weight.ctx.ctx,
+                    packed[i], best)
+            }
+            lock.withLock { kviTable = nextKVI }
+            let rStr = String(format: "%.4f", bestLimit)
+            FileHandle.standardError.write(
+                Data("[qwen4-prefill-qsa-kvi] \(specs.count)L joined 1152 resident BF16 panel=\(best) ratio=\(rStr) (ON)\n".utf8))
+        } else {
+            FileHandle.standardError.write(
+                Data("[qwen4-prefill-qsa-kvi] kept 3-launch Q8\n".utf8))
+        }
+    }
+
+    private static let directPanelSource = """
             using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
             constexpr int BM=SM*SG;
             uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
@@ -581,7 +773,20 @@ enum Qwen4ExpPrefillDense {
               }
             }
             tile.store(y+m0*N+n0,N);
-            """, header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+            """
+
+    private static let directPanel = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_panel", inputNames: ["x", "w"], outputNames: ["y"],
+        source: directPanelSource,
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
+        ensureRowContiguous: true)
+
+    private static let directPanel3 = MLXFast.metalKernel(
+        name: "qwen4_prompt_dense_panel3", inputNames: ["x", "w"], outputNames: ["yk", "yv", "yi"],
+        source: directPanelSource.replacingOccurrences(
+            of: "tile.store(y+m0*N+n0,N);",
+            with: "if (n0 < 512u) { tile.store(yk+m0*512u+n0,512); } else if (n0 < 1024u) { tile.store(yv+m0*512u+(n0-512u),512); } else { tile.store(yi+m0*128u+(n0-1024u),128); }"),
+        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n",
         ensureRowContiguous: true)
 
     private static let kernel = MLXFast.metalKernel(

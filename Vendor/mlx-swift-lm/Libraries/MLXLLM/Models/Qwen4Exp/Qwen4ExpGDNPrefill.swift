@@ -409,6 +409,7 @@ enum Qwen4ExpGDNPrefillPrework {
         let channels: Int
         let sliding: Bool
         let stream: Bool
+        let slide16: Bool
     }
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchCache:
@@ -474,10 +475,20 @@ enum Qwen4ExpGDNPrefillPrework {
         return raw == "force" ? "force" : "race"
     }()
     nonisolated(unsafe) private static var useSlidingStream = false
+    /// 16-row streaming prework (`19/16 = 1.19x` vs `7/4 = 1.75x` qkv reads, -135 MiB/512t,
+    /// 4x fewer TGs/weight loads, vec4 qkStore). Kill: `DARKBLOOM_QWEN4_GDN_PREWORK_SLIDE16=0`.
+    private static let slide16Mode: String = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PREWORK_SLIDE16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "race"
+        if ["0", "false", "off", "no"].contains(raw) { return "off" }
+        return raw == "force" ? "force" : "race"
+    }()
+    nonisolated(unsafe) private static var useSlidingStream16 = false
 
     /// Check all four outputs, including raw conv history, on strided fused
     /// projection views. The timing samples use distinct, evaluated inputs.
     static func prepareSliding(_ gdn: Qwen35GatedDeltaNet) {
+        launchLock.withLock { useSlidingStream16 = false }
         guard slideEnabled, isEnabled, fuseConvStateEnabled, Qwen4ExpGDNPrefill.isEnabled,
             Qwen4ExpFusions.isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             GatedDeltaConvolution.isEnabled, Device.defaultDevice().deviceType == .gpu,
@@ -576,11 +587,62 @@ enum Qwen4ExpGDNPrefillPrework {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         FileHandle.standardError.write(
             Data(String(format: "[qwen4-gdn-slide-stream] %@ (%@), %.0f ms\n", streamWon ? "selected" : "kept", ratioNote, ms).utf8))
+        guard slide16Mode != "off" else { return }
+        var s16Note = ""
+        let s16Won = (try? withError { error -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+            for (i, t) in [512, 256, 64].enumerated() {
+                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9620 + i)), into: 2)
+                let fused = (MLXRandom.normal([1, t, 12_352], key: key[0]) * Float(i == 1 ? 8 : 1)).asType(.bfloat16)
+                let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+                    : MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+                let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
+                try error.check(); try checkedEval(args)
+                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: false, streamProbe: false, slide16Probe: false)
+                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: true, streamProbe: true, slide16Probe: true)
+                try error.check()
+                guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
+                    s16Note = "DIFF"; return false
+                }
+            }
+            if slide16Mode == "force" { s16Note = "forced"; return true }
+            // 8 distinct [1, 512, 12352] fused buffers (~96 MiB >> 48 MiB SLC)
+            var raceArgs = [[MLXArray]]()
+            for i in 0 ..< 8 {
+                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9700 + i)), into: 2)
+                let fused = MLXRandom.normal([1, 512, 12_352], key: key[0]).asType(.bfloat16)
+                let st = MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+                raceArgs.append([st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale])
+            }
+            try checkedEval(raceArgs.flatMap { $0 }); try error.check()
+            let incSlide = passed || streamWon
+            let race = try Qwen4ExpHCPrefillNax.coldRace(pairs: 8, warmup: 2, cutoff: 0.985) { alt in
+                var outs = [MLXArray]()
+                outs.reserveCapacity(raceArgs.count * 4)
+                for a in raceArgs {
+                    outs += csOutputs(
+                        a, keyHeads: 16, valueHeads: 32,
+                        probe: alt ? true : incSlide,
+                        streamProbe: alt ? true : streamWon,
+                        slide16Probe: alt)
+                }
+                return outs
+            }
+            try error.check()
+            s16Note = "ratio=\(String(format: "%.4f", race.ratio))"
+            return race.won
+        }) ?? false
+        launchLock.withLock {
+            useSlidingStream16 = s16Won
+        }
+        FileHandle.standardError.write(
+            Data("[qwen4-gdn-slide16] \(s16Won ? "selected" : "kept") (\(s16Note))\n".utf8))
     }
 
     private static func csOutputs(
         _ args: [MLXArray], keyHeads: Int, valueHeads: Int,
-        probe: Bool? = nil, streamProbe: Bool? = nil
+        probe: Bool? = nil, streamProbe: Bool? = nil, slide16Probe: Bool? = nil
     ) -> [MLXArray] {
         let steps = args[1].dim(1)
         let channels = args[1].dim(2)
@@ -588,16 +650,18 @@ enum Qwen4ExpGDNPrefillPrework {
         guard probe != true || eligible else { return [] }
         let (launch, sliding, _) = launchLock.withLock {
             () -> (MLXFast.MLXFastKernel.Launch, Bool, Bool) in
-            let sliding = eligible && (probe ?? useSliding)
-            let stream = sliding && (streamProbe ?? useSlidingStream)
+            let slide16 = eligible && steps.isMultiple(of: 16) && (slide16Probe ?? (probe == nil && useSlidingStream16))
+            let sliding = slide16 || (eligible && (probe ?? useSliding))
+            let stream = sliding && !slide16 && (streamProbe ?? useSlidingStream)
             let key = LaunchKey(
                 steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels,
-                sliding: sliding, stream: stream)
+                sliding: sliding, stream: stream, slide16: slide16)
             if let cached = launchCache[key] { return (cached, sliding, stream) }
-            let kObj = stream ? slidingStreamKernel : (sliding ? slidingKernel : csKernel)
+            let kObj = slide16 ? slidingStream16Kernel : (stream ? slidingStreamKernel : (sliding ? slidingKernel : csKernel))
+            let gridY = slide16 ? steps / 16 : (sliding ? steps / 4 : steps)
             let built = kObj.prepare(
                 template: [("T", DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads)],
-                grid: (32, sliding ? steps / 4 : steps, 2 * keyHeads + valueHeads),
+                grid: (32, gridY, 2 * keyHeads + valueHeads),
                 threadGroup: (32, 1, 1),
                 outputShapes: [
                     [1, steps, keyHeads, 128], [1, steps, keyHeads, 128],
@@ -613,7 +677,7 @@ enum Qwen4ExpGDNPrefillPrework {
             outputs[2].shape == [1, steps, valueHeads, 128], outputs[3].shape == [1, 3, channels]
         else {
             guard probe == nil, sliding else { return [] }
-            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false, streamProbe: false)
+            return csOutputs(args, keyHeads: keyHeads, valueHeads: valueHeads, probe: false, streamProbe: false, slide16Probe: false)
         }
         return outputs
     }
@@ -895,6 +959,117 @@ enum Qwen4ExpGDNPrefillPrework {
           }
         };
         """
+
+    private static let qkStoreVec = """
+        T total = static_cast<T>(0);
+        for (int i = 0; i < 4; i++) {
+            const T squared = x[i] * x[i];
+            total = squared + total;
+        }
+        total = static_cast<T>(simd_sum(static_cast<float>(total)));
+        total = static_cast<T>(0) + total;
+        const T shifted = total + static_cast<T>(1e-6f);
+        const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+        const bool is_q = head < uint(HK);
+        const T scale = qs[0];
+        device T* dst = (is_q ? qn : kn) + (row * HK + (is_q ? head : head - HK)) * D + lane * 4;
+        vec<T, 4> ov;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+            T y = x[i] * inv;
+            if (is_q) { y = y * scale; }
+            ov[i] = y;
+        }
+        if ((reinterpret_cast<ulong>(dst) & 7ul) == 0ul) {
+            *(device vec<T, 4>*)dst = ov;
+        } else {
+            for (int i = 0; i < 4; i++) { dst[i] = ov[i]; }
+        }
+        """
+
+    private static let slidingStream16Kernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_gdn_prefill_slide16_stream",
+        inputNames: ["st", "xin", "w", "qs"],
+        outputNames: ["qn", "kn", "vn", "cs"],
+        source: """
+            constexpr int D = 128;
+            const uint lane = thread_index_in_simdgroup;
+            const uint t0 = 16 * threadgroup_position_in_grid.y;
+            const uint head = threadgroup_position_in_grid.z;
+            const uint S = uint(xin_shape[1]);
+            const uint C = uint(2 * HK + HV) * D;
+            const uint c0 = head * D + lane * 4;
+            const int64_t ss1 = int64_t(st_strides[1]), ss2 = int64_t(st_strides[2]);
+            const int64_t xs1 = int64_t(xin_strides[1]), xs2 = int64_t(xin_strides[2]);
+            const int64_t ws0 = int64_t(w_strides[0]), ws1 = int64_t(w_strides[1]);
+            const bool xfast = (xs2 == 1 && ws1 == 1 && (xs1 & 3) == 0 && (ws0 & 3) == 0
+                && (reinterpret_cast<ulong>(xin) & 7ul) == 0 && (reinterpret_cast<ulong>(w) & 7ul) == 0);
+            const bool rfast = (t0 != 0 && xfast);
+            vec<T, 4> r0 = q4_load_row<T>(rfast, t0 + 0, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> r1 = q4_load_row<T>(rfast, t0 + 1, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> r2 = q4_load_row<T>(rfast, t0 + 2, c0, st, ss1, ss2, xin, xs1, xs2);
+            vec<T, 4> tv[4];
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+              const uint c = c0 + uint(i);
+              tv[i] = xfast ? *(const device vec<T, 4>*)(w + c * ws0)
+                  : vec<T, 4>(w[c * ws0], w[c * ws0 + ws1], w[c * ws0 + 2 * ws1], w[c * ws0 + 3 * ws1]);
+            }
+            #pragma clang loop unroll(disable)
+            for (int u = 0; u < 16; ++u) {
+              const vec<T, 4> r3 = q4_load_row<T>(xfast, t0 + uint(u) + 3, c0, st, ss1, ss2, xin, xs1, xs2);
+              T x[4];
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) {
+                const vec<T, 4> tvi = tv[i];
+                float acc = 0.0f;
+                acc += static_cast<float>(r0[i]) * static_cast<float>(tvi[0]);
+                acc += static_cast<float>(r1[i]) * static_cast<float>(tvi[1]);
+                acc += static_cast<float>(r2[i]) * static_cast<float>(tvi[2]);
+                acc += static_cast<float>(r3[i]) * static_cast<float>(tvi[3]);
+                const T conv = static_cast<T>(acc);
+                x[i] = conv * Qwen4PreworkSigmoid()(conv);
+              }
+              r0 = r1; r1 = r2; r2 = r3;
+              const size_t row = size_t(t0 + uint(u));
+              if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                if ((reinterpret_cast<ulong>(dst) & 7ul) == 0ul) *(device vec<T, 4>*)dst = vec<T, 4>(x[0], x[1], x[2], x[3]);
+                else { for (int i = 0; i < 4; ++i) dst[i] = x[i]; }
+                continue;
+              }
+              \(qkStoreVec)
+            }
+            if (t0 + 16 == S) {
+              if ((reinterpret_cast<ulong>(cs) & 7ul) == 0ul) {
+                *(device vec<T, 4>*)(cs + 0 * C + c0) = r0;
+                *(device vec<T, 4>*)(cs + 1 * C + c0) = r1;
+                *(device vec<T, 4>*)(cs + 2 * C + c0) = r2;
+              } else {
+                for (int i = 0; i < 4; ++i) {
+                  const uint c = c0 + uint(i);
+                  cs[0 * C + c] = r0[i]; cs[1 * C + c] = r1[i]; cs[2 * C + c] = r2[i];
+                }
+              }
+            }
+            """,
+        header: csHeader + """
+            template <typename U>
+            METAL_FUNC vec<U, 4> q4_load_row(
+                bool fast, uint r, uint c0,
+                const device U* st, int64_t ss1, int64_t ss2,
+                const device U* xin, int64_t xs1, int64_t xs2) {
+              if (fast) return *(const device vec<U, 4>*)(xin + (r - 3) * xs1 + c0);
+              vec<U, 4> v;
+              #pragma clang loop unroll(full)
+              for (int i = 0; i < 4; ++i) {
+                const uint c = c0 + uint(i);
+                v[i] = r < 3 ? st[r * ss1 + c * ss2] : xin[(r - 3) * xs1 + c * xs2];
+              }
+              return v;
+            }
+            """,
+        ensureRowContiguous: false, mathMode: .safe)
 
     private static let qkStore = """
         T total = static_cast<T>(0);
