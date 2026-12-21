@@ -125,7 +125,9 @@ enum Qwen4ExpHCPrefillNax {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "force8k" { return .force8k }
-        if raw == "force" || raw == "force16k" { return .force16k }
+        // Prefer the checked 64-row staged store for full prompt sweeps.
+        // An explicit "race" restores the comparison of both tile sizes.
+        if raw == nil || raw == "force" || raw == "force16k" { return .force16k }
         if ["0", "false", "off", "no"].contains(raw ?? "") { return .off }
         return .race
     }()
@@ -145,11 +147,13 @@ enum Qwen4ExpHCPrefillNax {
 
     /// Pre-decode immutable 8-bit prefill HC weights (`down`, `inject`, `up`)
     /// into resident BF16 at model load (0-ULP bit-checked + load-raced).
-    /// Off (`0`/`false`/`off`/`no`) allocates nothing and restores today's path.
+    /// Opt in with DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT=1.
+    /// A warm activation race can favor the larger expanded banks while
+    /// a complete prompt sweep has to stream them from memory.
     static let residentEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_RESIDENT"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
     }()
 
     static func residentMemoryFits(bytes: Int) -> Bool {
