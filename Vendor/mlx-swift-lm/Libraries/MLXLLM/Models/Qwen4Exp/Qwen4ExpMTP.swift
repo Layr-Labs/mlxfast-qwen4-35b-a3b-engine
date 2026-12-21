@@ -4995,6 +4995,35 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPCopyPrefixPredicting {
     package func noteWideLeadAdopted(requestState: any CBv2MTPRequestState) {
         (requestState as? RequestState)?.wideLeadOutstanding = false
     }
+
+    /// `DARKBLOOM_QWEN4_MTP_PREFILL_LEAD=0`: no lead behind the prompt's last chunk.
+    static let prefillLead = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_PREFILL_LEAD")
+
+    /// The opening wide round of a fresh copy, read before its carry is known:
+    /// the prompt's own source from the seam on, at the width the priming chose
+    /// (`openingPrewarmWidth`). Its first token is the predicted carry; the
+    /// round adopts the lead only if every token, the position and the state match.
+    package func predictOpeningLeadWindow(
+        requestState: any CBv2MTPRequestState, position: Int, remaining: Int,
+        stopTokens: Set<Int>
+    ) -> [Int]? {
+        guard Self.prefillLead, Qwen4ExpCopyPrefix.wideLeadLayers > 0, !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight,
+            let width = state.openingPrewarmWidth, CBv2CopiedWide.widths.contains(width),
+            remaining >= width, state.delayedPrime,
+            state.copyWindowsHeld == 0, state.copiedTokensHeld == 0,
+            state.copyWindowsBroken == 0, state.copySpansBroken == 0, state.nonCopyRounds == 0,
+            state.copyPrefixMissCooldown == 0,
+            let copy = state.contextCopy, !copy.isPaused,
+            copy.count == state.committedHostEnd, copy.count == position,
+            let source = copy.seamSource(depth: width, margin: Self.wideSeamMargin)
+        else { return nil }
+        let window = source.map { Int($0) }
+        guard window.count == width, !window.contains(where: stopTokens.contains) else {
+            return nil
+        }
+        return window
+    }
 }
 
 /// Prompt histories folded into the head inside the prompt's step

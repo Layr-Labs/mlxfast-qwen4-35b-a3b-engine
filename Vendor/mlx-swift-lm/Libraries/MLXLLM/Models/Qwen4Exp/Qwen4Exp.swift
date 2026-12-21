@@ -981,7 +981,7 @@ final class Qwen4ExpGatedResidual: Module {
     private func prefillLowRankAndTail(
         plan: Qwen4ExpHCFused.PrefillPlan, normed: MLXArray, tokens: Int
     ) -> (mixed: MLXArray, injection: MLXArray) {
-        let mix: MLXArray
+        var mix: MLXArray
         let projected: (mix: MLXArray, injectRaw: MLXArray?)
         if let inject = blockInjectWeight,
             let joint = Qwen4ExpHCPrefillDown.project(
@@ -999,6 +999,8 @@ final class Qwen4ExpGatedResidual: Module {
                 ?? lowRankProjections(normed)
             mix = Qwen4ExpHCPrefillNax.scaledSilu(projected.mix, hcCount: hcCount)
         }
+        // Prompt MLP mixer: touch the routed gate/up panels beside HC down.
+        if let warm = Qwen4ExpPrefillExpertWarm.current { mix = warm.afterDown(mix) }
         if let upBank = Qwen4ExpHCPrefillNax.bank(
             inputMixWeightUp, tokens: tokens, rows: hcLowrank, hidden: hiddenSize,
             hcCount: hcCount)
@@ -3459,11 +3461,18 @@ final class Qwen4ExpDecoderLayer: Module {
         let mlpHyper: MLXArray
         let mlpInject: MLXArray
         var fusedMixerUp: MLXArray?
+        let expertWarm =
+            moeTailRows == 0 && selectOutputRow == nil && expertsInput == nil
+            ? Qwen4ExpPrefillExpertWarm.pending(
+                panels: promptPanels, tokens: hcAttnHyper.dim(1), anchor: hcAttnHyper)
+            : nil
         if let first = deferredFirstInjection,
-            let doubleOut = mlpHyperConnection.injectTwoThenProject(
+            let doubleOut = Qwen4ExpPrefillExpertWarm.$current.withValue(expertWarm, operation: {
+                mlpHyperConnection.injectTwoThenProject(
                 firstBranch: first.branch, firstInjection: first.injection,
                 secondBranch: hcAttnBranch, secondInjection: hcAttnInject,
                 hyper: hcAttnHyper)
+            })
         {
             (mlpHyper, mlpMixed, mlpInject) = doubleOut
             hiddenStates = mlpHyper
@@ -3485,9 +3494,11 @@ final class Qwen4ExpDecoderLayer: Module {
                     ).1
                 }
                 (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
-                    mlpHyperConnection.injectThenProject(
-                        branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
-                        onFusedUpmix: { fusedMixerUp = $0.weight })
+                    Qwen4ExpPrefillExpertWarm.$current.withValue(expertWarm) {
+                        mlpHyperConnection.injectThenProject(
+                            branch: hcBranch, hyper: effectiveAttnHyper, injection: hcAttnInject,
+                            onFusedUpmix: { fusedMixerUp = $0.weight })
+                    }
                 }
                 hiddenStates = mlpHyper
                 P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
@@ -3512,7 +3523,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 return routedMLP(mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow)
             }
             let mlpInput = Qwen4ExpWeightWarm.beforeMLP(
-                mlpMixed,
+                expertWarm?.afterUp(mlpMixed) ?? mlpMixed,
                 mixerUp: captureRecurrentWindow && selectOutputRow == nil
                     && !P.evaluatingHooksArmed && P.dumpDirectory == nil
                     && Qwen4ExpStageRepeat.spec == nil
