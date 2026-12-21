@@ -382,9 +382,42 @@ enum Qwen4ExpPrefillDense {
 
     // Pack each 16x16 BF16 fragment in SIMD lane order. Keep only
     // one representation of a bank after the load-time comparison.
+    // Banded (`BAND > 0`), multi-SG (`SG > 1`), and `SN = 64` variants reuse
+    // the exact same interleaved layout and NAX K-order; disable with
+    // `DARKBLOOM_QWEN4_DENSE_PANEL_BAND=0`.
+    private static let panelBandEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_DENSE_PANEL_BAND")
+
     private enum Panel: Int, CaseIterable {
-        case short, square
-        var rows: Int { self == .short ? 16 : 32 }
+        case short, square, squareBand2, squareBand4, sg2Band2, wide64Band2, wide64Sg2Band2, tall64Band2
+
+        var sm: Int {
+            switch self {
+            case .short, .tall64Band2: 16
+            default: 32
+            }
+        }
+        var sn: Int {
+            switch self {
+            case .wide64Band2, .wide64Sg2Band2, .tall64Band2: 64
+            default: 32
+            }
+        }
+        var sg: Int {
+            switch self {
+            case .sg2Band2, .wide64Sg2Band2: 2
+            case .tall64Band2: 4
+            default: 1
+            }
+        }
+        var band: Int {
+            switch self {
+            case .short, .square: 0
+            case .squareBand4: 4
+            default: 2
+            }
+        }
+        var isExtended: Bool { band > 0 }
+        var rows: Int { sm * sg }
     }
 
     private static func interleave(_ kind: Kind, _ w: MLXArray) -> MLXArray {
@@ -400,12 +433,13 @@ enum Qwen4ExpPrefillDense {
         _ panel: Panel, _ kind: Kind, _ x: MLXArray, _ w: MLXArray
     ) -> MLXArray {
         let m = x.dim(0)
+        let bm = panel.rows
         return directPanel(
             [x, w], template: [
                 ("T", x.dtype), ("K", kind.k), ("N", kind.n),
-                ("SM", panel.rows), ("SN", 32), ("SG", 1),
-            ], grid: (kind.n, m / panel.rows, 1),
-            threadGroup: (32, 1, 1), outputShapes: [[m, kind.n]],
+                ("SM", panel.sm), ("SN", panel.sn), ("SG", panel.sg), ("BAND", panel.band),
+            ], grid: (32 * panel.sg * (kind.n / panel.sn), m / bm, 1),
+            threadGroup: (32 * panel.sg, 1, 1), outputShapes: [[m, kind.n]],
             outputDTypes: [x.dtype])[0]
     }
 
@@ -436,9 +470,12 @@ enum Qwen4ExpPrefillDense {
         guard packed.count == n, (try? checkedEval(x + packed)) != nil else { return nil }
         var best: Panel?
         var limit = 0.985
-        // Check and time the two read geometries on the current GPU.
+        let candidates = Panel.allCases.filter {
+            (!($0.isExtended) || panelBandEnabled) && kind.n % $0.sn == 0 && 256 % $0.rows == 0
+        }
+        // Check and time the read geometries on the current GPU.
         // The full panel and both half panels share a single layout.
-        for panel in Panel.allCases {
+        for panel in candidates {
             let result: Double? = try? withError { fault -> Double? in
                 for i in 0 ..< n {
                     if try !agrees(panel, kind, x[i], sample[i], packed[i]) { return nil }
@@ -506,7 +543,16 @@ enum Qwen4ExpPrefillDense {
         source: """
             using Frag=typename BaseNAXFrag::template dtype_frag_t<T>;
             constexpr int BM=SM*SG;
-            const uint gy=threadgroup_position_in_grid.y, gx=threadgroup_position_in_grid.x;
+            uint gx=threadgroup_position_in_grid.x, gy=threadgroup_position_in_grid.y;
+            if constexpr (BAND > 0) {
+              const uint nx=threadgroups_per_grid.x, ny=threadgroups_per_grid.y;
+              const uint idx=gy*nx+gx;
+              const uint first=idx/(uint(BAND)*ny)*uint(BAND);
+              const uint width=min(uint(BAND), nx-first);
+              const uint rem=idx-first*ny;
+              gx=first+rem%width;
+              gy=rem/width;
+            }
             const uint m0 = gy * BM + simdgroup_index_in_threadgroup * SM;
             const uint n0 = gx * SN;
             const short2 co = BaseNAXFrag::get_coord();

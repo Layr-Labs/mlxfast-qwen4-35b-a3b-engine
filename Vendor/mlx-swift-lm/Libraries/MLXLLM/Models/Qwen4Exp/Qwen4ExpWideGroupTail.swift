@@ -113,13 +113,15 @@ enum Qwen4ExpWideGroupTail {
     /// Split 0-spill wide-amortized shared down (`ST=4, R=2, NR=16`, `SG=8/12`) +
     /// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
     static func splitLaunches(
-        rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false
+        rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false, rotated: Bool = false
     ) -> Launches? {
-        guard enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
+        guard !rotated || (rows >= 96 && form != 2 && packetBand && r == 4 && s == 2 && nr == 16),
+            enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
         else { return nil }
-        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader + "\n" + splitPacketHeader
+        let header = base + "\n#define GT_FORM \(form)\n" + groupHeader
+            + (rotated ? "\n#define GT_ROTATE 1\n" : "\n#define GT_ROTATE 0\n") + splitPacketHeader
         let routed: [String]
         switch form {
         case 0: routed = ["s_r", "b_r"]
@@ -137,7 +139,7 @@ enum Qwen4ExpWideGroupTail {
             outputNames: ["ys"], source: splitSharedSource, header: header,
             ensureRowContiguous: true)
         let routedKernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_routed_pkt" + suffix + (tall ? "_tall" : ""),
+            name: "qwen4_wide_group_tail_routed_pkt" + (rotated ? "_rot" : "") + suffix + (tall ? "_tall" : ""),
             inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
             outputNames: ["yp"], source: splitRoutedSource, header: header,
             ensureRowContiguous: true)
@@ -148,9 +150,9 @@ enum Qwen4ExpWideGroupTail {
         let originalJobs = loopPackets && s >= 2 ? (s == 4 ? min(112, 3 * rows) : min(160, 2 * rows + 32)) : (tall ? (8 * rows + 768) / 4 : 256)
         // Visit a single down-projection tile over a contiguous band of
         // expert packets. Pad only the dispatch grid, never the data.
-        let maxJobs = packetBand ? (tall ? 192 : 96) : originalJobs
+        let maxJobs = rotated ? (rows == 128 ? 384 : 320) : (packetBand ? (tall ? 192 : 96) : originalJobs)
         let oldBand = maxJobs % 8 == 0 && s >= 2 && tall ? 8 : 1
-        let band = packetBand ? (tall ? 64 : 16) : oldBand
+        let band = rotated && rows == 128 ? 128 : (packetBand ? (tall ? 64 : 16) : oldBand)
         guard maxJobs % band == 0 else { return nil }
         let tiles = 2048 / (r * s * nr)
         return Launches(
@@ -176,15 +178,27 @@ enum Qwen4ExpWideGroupTail {
     /// The stock wide tail's inputs, in its order:
     /// `xs, w_s, s_s, b_s, xr, idx, w_r, <routed scale form>, scores, gate`.
     /// `packets`: the grouped front's, for the same ids; nil cuts them here.
-    static func run(_ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil) -> MLXArray? {
+    static func run(
+        _ l: Launches, _ a: [MLXArray], packets: [MLXArray]? = nil,
+        original: (MLXArray, MLXArray)? = nil
+    ) -> MLXArray? {
         let routedCount = l.form == 1 ? 1 : 2
         guard a.count == 9 + routedCount else { return nil }
         let r = packets ?? l.route([a[5]])
         guard r.count == 3 else { return nil }
         if let sharedProj = l.sharedProj {
+            let metadata: [MLXArray]
+            if l.form == 0, a[7].dtype == .uint32 {
+                guard let (scale, bias) = original, scale.dtype == .bfloat16,
+                    bias.dtype == .bfloat16, scale.shape == [256, 2048, 8], bias.shape == scale.shape
+                else { return nil }
+                metadata = [scale, bias]
+            } else {
+                metadata = Array(a[7 ..< 7 + routedCount])
+            }
             let ys = l.sharedReduce == nil ? sharedProj([a[0], a[1], a[2], a[3]]) : nil
             let yp = l.proj(
-                [a[4], a[6]] + Array(a[7 ..< 7 + routedCount])
+                [a[4], a[6]] + metadata
                     + [a[7 + routedCount], r[0], r[1], r[2]])
             guard yp.count == 1 else { return nil }
             if let finish = l.sharedReduce {
@@ -240,10 +254,11 @@ enum Qwen4ExpWideGroupTail {
             var variants = packetShapes.map { (shape: $0, band: false) }
             if loopPackets, rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_PACKET_BAND") {
                 variants.append(((r: 4, s: 2, nr: 8), true))
-                // Keep 32 outputs per SIMD group. A wider group can reuse
-                // the packet's activations while advancing more row tiles.
-                // After #788's shape experiments, test longer two-row loops
-                // on wide spans and more parallel four-row packets on short ones.
+                if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_BAND_SHAPES") {
+                    variants.append(((r: 4, s: 4, nr: 8), true))
+                    variants.append(((r: 2, s: 4, nr: 8), true))
+                }
+                // Extra packet shapes from 41ba5fab. Apply the existing exactness and time checks.
                 if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_BAND_LONG") {
                     if rows > 32 {
                         variants.append(((r: 2, s: 4, nr: 16), true))
@@ -277,31 +292,78 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("\(label) bit-exact \(wins ? "selected" : "kept")")
                 if wins { best = l }
             }
+            // On wider groups the same physical lane always keeps the
+            // first contribution of a row pair and exchanges the second.
+            // Compare after all of the normal shapes have competed.
+            if loopPackets, rows >= 96,
+                Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_ROTATED"),
+                let alt = splitLaunches(
+                    rows: rows, form: form == 2 ? 0 : form,
+                    r: 4, s: 2, nr: 16, packetBand: true, rotated: true)
+            {
+                // SB20i is still used by the stock path. For the rotated
+                // tile read the same original affine values directly.
+                let original = form == 2 ? picks.compactMap { bankInputs($0, form: 0) } : []
+                let incumbent = best
+                let won = (try? withError { fault -> Bool in
+                    guard form != 2 || original.count == 3,
+                        try matches(alt, stock, banks, rows: rows, original: original)
+                    else { return false }
+                    try fault.check()
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide grouped rotated tail \(rows)", outputs: 1,
+                        timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                    ) { useAlt, i in
+                        if useAlt {
+                            let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                            return run(alt, cases[i], original: dense).map { [$0] } ?? []
+                        }
+                        let y = incumbent.flatMap { run($0, cases[i]) } ?? stock(cases[i]).first
+                        return y.map { [$0] } ?? []
+                    }
+                }) ?? false
+                if won { best = alt }
+                notes.append(won ? "rotated selected" : "rotated kept incumbent")
+            }
         }
         // The shared projection can absorb the final reduction, but must then
         // wait for routed output. Compare the whole tail on the selected shape.
-        if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
-            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
-        {
-            var fused = incumbent
-            fused.sharedReduce = sharedReduceLaunch(rows: rows)
-            let exact = (try? withError { _ in try matches(fused, stock, banks, rows: rows) }) ?? false
-            if exact {
-                let wins = (try? withError { _ in
-                    // The grouped front hands the tail its completed packets.
-                    let packets = cases.map { incumbent.route([$0[5]]) }
-                    try checkedEval(packets.flatMap { $0 })
-                    return try Qwen4ExpKernelChoice.preferAlternative(
-                        "shared projection and reduction \(rows)", outputs: 1,
-                        timeGraphConstruction: false, trials: 24, cutoff: 0.993
-                    ) { alt, i in
-                        run(alt ? fused : incumbent, cases[i], packets: packets[i]).map { [$0] } ?? []
-                    }
+        let allowFolded = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLDED_FINISH")
+        for folded in allowFolded ? [false, true] : [false] {
+            if let incumbent = best, incumbent.sharedProj != nil, rows >= 64, rows % 8 == 0,
+                Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_REDUCE")
+            {
+                let name = folded ? "folded finish" : "shared reduction"
+                var fused = incumbent
+                fused.sharedReduce = sharedReduceLaunch(rows: rows, folded: folded)
+                // Carry the same original BF16 pair into both sides of this
+                // comparison if the rotated projection replaced SB20i.
+                let useOriginal = form == 2 && incumbent.form == 0
+                let original = useOriginal ? picks.compactMap { bankInputs($0, form: 0) } : []
+                let exact = (try? withError { _ in
+                    guard !useOriginal || original.count == 3 else { return false }
+                    return try matches(fused, stock, banks, rows: rows, original: original)
                 }) ?? false
-                notes.append("shared reduction bit-exact \(wins ? "selected" : "kept")")
-                if wins { best = fused }
-            } else {
-                notes.append("shared reduction MISMATCH")
+                if exact {
+                    let wins = (try? withError { _ in
+                        // The grouped front hands the tail its completed packets.
+                        let packets = cases.map { incumbent.route([$0[5]]) }
+                        try checkedEval(packets.flatMap { $0 })
+                        return try Qwen4ExpKernelChoice.preferAlternative(
+                            folded ? "folded shared finish \(rows)" : "shared projection and reduction \(rows)",
+                            outputs: 1,
+                            timeGraphConstruction: false, trials: 24, cutoff: 0.993
+                        ) { alt, i in
+                            let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                            return run(alt ? fused : incumbent, cases[i], packets: packets[i], original: dense)
+                                .map { [$0] } ?? []
+                        }
+                    }) ?? false
+                    notes.append("\(name) bit-exact \(wins ? "selected" : "kept")")
+                    if wins { best = fused }
+                } else {
+                    notes.append("\(name) MISMATCH")
+                }
             }
         }
         if let best { lock.withLock { selected[rows] = best } }
@@ -393,14 +455,15 @@ enum Qwen4ExpWideGroupTail {
     }
 
     private static func matches(
-        _ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int
+        _ l: Launches, _ stock: Launch, _ banks: [[MLXArray]], rows: Int, original: [[MLXArray]] = []
     ) throws -> Bool {
         let routes: [Route] = [.copy, .random, .same, .singles, .mixed]
         for (i, b) in banks.enumerated() {
             for (j, route) in routes.enumerated() {
                 for (m, scale) in [Float(1), 4, 0.05].enumerated() {
                     let a = tailInputs(b, rows: rows, route: route, seed: 0x4754_4300 + 64 * i + 8 * j + m, scale: scale)
-                    guard let want = stock(a).first, let got = run(l, a),
+                    let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                    guard let want = stock(a).first, let got = run(l, a, original: dense),
                         try Qwen4ExpExpertFront.matches([want], [got])
                     else { return false }
                 }
@@ -444,12 +507,10 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         inline void gt_decode8(const thread uint2& packed, thread float* wd) {
-          const half4 lo = half4(as_type<uchar4>(packed.x));
-          const half4 hi = half4(as_type<uchar4>(packed.y));
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+          const half4 ev = as_type<half4>((packed & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          const half4 od = as_type<half4>(((packed >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          wd[0] = float(ev.x); wd[1] = float(od.x); wd[2] = float(ev.y); wd[3] = float(od.y);
+          wd[4] = float(ev.z); wd[5] = float(od.z); wd[6] = float(ev.w); wd[7] = float(od.w);
         }
         inline float gt_qdot8(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
@@ -806,12 +867,18 @@ enum Qwen4ExpWideGroupTail {
         #endif
             const device T* scores, const thread uint* sl, uint cnt,
             uint ebase, uint nb, uint lane, device T* yp) {
+          // Relabel local items, never the output slots. For a full
+          // power-of-two packet the lane bits above the row select
+          // the activation. Three live slots retain their padded zero.
+          constexpr bool rotateSlots = GT_ROTATE && (C == 2 || C == 4);
+          const uint slotMask = rotateSlots ? (lane / uint(R)) & uint(C - 1) : 0u;
+          const uint rowMask = GT_ROTATE ? lane & uint(R - 1) : 0u;
           ushort4 xraw[C][4];
           float4 xfloat[C][4];
           float xsum[C];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
-            xsum[j] = gt_load_bf16<T>(xr + sl[j] * 512u + lane * 16u, xraw[j]);
+            xsum[j] = gt_load_bf16<T>(xr + sl[j ^ slotMask] * 512u + lane * 16u, xraw[j]);
           }
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < uint(C); ++j) {
@@ -837,12 +904,12 @@ enum Qwen4ExpWideGroupTail {
             float acc[(C == 3 ? 4 : C) * R] = {};
             _Pragma("clang loop unroll(full)")
             for (uint r = 0; r < uint(R); ++r) {
-              const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + r) * 64u + lane * 2u));
+              const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + (r ^ rowMask)) * 64u + lane * 2u));
         #if GT_FORM == 0
-              const uint g = (first + r) * 8u + (lane >> 2);
+              const uint g = (first + (r ^ rowMask)) * 8u + (lane >> 2);
               const float sc = float(s_r[g]), bi = float(b_r[g]);
         #elif GT_FORM == 1
-              const ushort2 pr = as_type<ushort2>(sb_r[(first + r) * 8u + (lane >> 2)]);
+              const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
               const float sc = float(as_type<T>(pr.x)), bi = float(as_type<T>(pr.y));
         #else
               const float2 v = sb20i_row(pw0, r, lane >> 2, lut, mt_r);
@@ -871,7 +938,10 @@ enum Qwen4ExpWideGroupTail {
             }
             // One butterfly per packet. Lane j*R+r writes row r of slot j.
             // Re-read the selected scalar to avoid an array indexed by lane.
-            const T value = T(qwen4_lane_sum<(C == 3 ? 4 : C) * R>(acc, lane));
+            // The local permutation has already selected these bits.
+            // XOR partners and the sequence of floating additions stay fixed.
+            const uint reduceLane = lane ^ (slotMask * uint(R) + rowMask);
+            const T value = T(qwen4_lane_sum<(C == 3 ? 4 : C) * R>(acc, reduceLane));
             if (lane < uint(C * R)) {
               yp[slot * 2048u + n0 + lane % uint(R)] = T(float(value) * gate);
             }
@@ -879,21 +949,31 @@ enum Qwen4ExpWideGroupTail {
         }
         """
 
-    static func sharedReduceLaunch(rows: Int) -> Launch {
+    static func sharedReduceLaunch(rows: Int, folded: Bool = false) -> Launch {
+        let extra = folded ? "#define QWEN4_GT_FOLDED_FINISH 1\n" : ""
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_shared_reduce",
+            name: folded ? "qwen4_wide_group_tail_folded_finish" : "qwen4_wide_group_tail_shared_reduce",
             inputNames: ["xs", "w_s", "s_s", "b_s", "yp", "gate"],
             outputNames: ["y"], source: splitSharedSource,
             header: Qwen4ExpMoEFrontDedup.frontDedupHeader + "\n" + Qwen4ExpLaneSums.header
-                + "\n#define QWEN4_GT_SHARED_REDUCE 1\n", ensureRowContiguous: true)
+                + "\n#define QWEN4_GT_SHARED_REDUCE 1\n" + extra, ensureRowContiguous: true)
+        let sg = folded ? 8 : 2
+        let tiles = folded ? 32 : 64
         return kernel.prepare(
-            template: [("T", DType.bfloat16), ("SG", 2)],
-            grid: (32, 2, rows / 8 * 64), threadGroup: (32, 2, 1),
+            template: [("T", DType.bfloat16), ("SG", sg), ("W", rows)],
+            grid: (32, sg, rows / 4 * tiles / sg), threadGroup: (32, sg, 1),
             outputShapes: [[rows, 2048]], outputDTypes: [.bfloat16])
     }
 
     // Dedicated 0-spill wide-amortized 8-bit shared down (ST=4, R=2, NR=16; SG=8/12 SGs share L1).
+    // Paired-half4 0x64006400u byte unpack + pre-converted float4 activations (bit-identical, -10..15%).
     static let splitSharedSource = """
+        #if defined(QWEN4_GT_FOLDED_FINISH)
+        constexpr uint ST = 4u, R = 4u, NR = 16u, TILES = 2048u / (R * NR);
+        const uint z = threadgroup_position_in_grid.z * uint(SG) + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile = z / (uint(W) / ST), t0 = z % (uint(W) / ST) * ST;
+        #else
         #ifdef QWEN4_GT_SHARED_REDUCE
         constexpr uint ST = 4u, R = 4u, NR = 8u, TILES = 2048u / (R * NR);
         #else
@@ -903,8 +983,62 @@ enum Qwen4ExpWideGroupTail {
         const uint grp = z / TILES, tile = z % TILES;
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint t0 = (grp * uint(SG) + sg) * ST;
+        #endif
         const uint nb = tile * (R * NR);
-        float4 x0[ST][2], x1[ST][2];
+        #if !defined(QWEN4_GT_SHARED_REDUCE) && \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_MAGIC") ? 1 : 0)
+        float4 x0a[ST], x0b[ST], x1a[ST], x1b[ST];
+        float sum0[ST], sum1[ST];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < ST; ++j) {
+          const device packed_ushort4* p0 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + lane * 8u);
+          const device packed_ushort4* p1 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + 256u + lane * 8u);
+          x0a[j] = float4(as_type<vec<T, 4>>(ushort4(p0[0])));
+          x0b[j] = float4(as_type<vec<T, 4>>(ushort4(p0[1])));
+          x1a[j] = float4(as_type<vec<T, 4>>(ushort4(p1[0])));
+          x1b[j] = float4(as_type<vec<T, 4>>(ushort4(p1[1])));
+          float s0 = 0.0f, s1 = 0.0f;
+          s0 += x0a[j][0]; s0 += x0a[j][1]; s0 += x0a[j][2]; s0 += x0a[j][3];
+          s0 += x0b[j][0]; s0 += x0b[j][1]; s0 += x0b[j][2]; s0 += x0b[j][3];
+          s1 += x1a[j][0]; s1 += x1a[j][1]; s1 += x1a[j][2]; s1 += x1a[j][3];
+          s1 += x1b[j][0]; s1 += x1b[j][1]; s1 += x1b[j][2]; s1 += x1b[j][3];
+          sum0[j] = s0; sum1[j] = s1;
+        }
+        #pragma clang loop unroll(disable)
+        for (uint i = 0; i < NR; ++i) {
+          const uint n0 = nb + i * R;
+          float acc[ST * R];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < R; ++r) {
+            const uint p0 = (n0 + r) * 128u + lane * 2u;
+            const uint g0 = (n0 + r) * 4u + (lane >> 4);
+            const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0));
+            const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+            const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
+            const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
+            const half4 ev0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo0f(float(ev0.x), float(od0.x), float(ev0.y), float(od0.y));
+            const float4 hi0f(float(ev0.z), float(od0.z), float(ev0.w), float(od0.w));
+            const half4 ev1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo1f(float(ev1.x), float(od1.x), float(ev1.y), float(od1.y));
+            const float4 hi1f(float(ev1.z), float(od1.z), float(ev1.w), float(od1.w));
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < ST; ++j) {
+              float q0 = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += x0a[j][k] * lo0f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += x0b[j][k] * hi0f[k];
+              float q1 = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += x1a[j][k] * lo1f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += x1b[j][k] * hi1f[k];
+              float v = 0.0f;
+              v += sc0 * q0 + sum0[j] * bi0;
+              v += sc1 * q1 + sum1[j] * bi1;
+              acc[j * R + r] = v;
+            }
+          }
+        #else
+        ushort4 x0[ST][2], x1[ST][2];
         float sum0[ST], sum1[ST];
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < ST; ++j) {
@@ -913,11 +1047,11 @@ enum Qwen4ExpWideGroupTail {
           float s0 = 0.0f, s1 = 0.0f;
           _Pragma("clang loop unroll(full)")
           for (int h = 0; h < 2; ++h) {
-            x0[j][h] = float4(as_type<vec<T, 4>>(ushort4(p0[h])));
-            const float4 f0 = x0[j][h];
+            x0[j][h] = ushort4(p0[h]);
+            const float4 f0 = float4(as_type<vec<T, 4>>(x0[j][h]));
             s0 += f0[0]; s0 += f0[1]; s0 += f0[2]; s0 += f0[3];
-            x1[j][h] = float4(as_type<vec<T, 4>>(ushort4(p1[h])));
-            const float4 f1 = x1[j][h];
+            x1[j][h] = ushort4(p1[h]);
+            const float4 f1 = float4(as_type<vec<T, 4>>(x1[j][h]));
             s1 += f1[0]; s1 += f1[1]; s1 += f1[2]; s1 += f1[3];
           }
           sum0[j] = s0; sum1[j] = s1;
@@ -932,26 +1066,38 @@ enum Qwen4ExpWideGroupTail {
           float acc[ST * R];
           _Pragma("clang loop unroll(full)")
           for (uint r = 0; r < R; ++r) {
-            const uint p0 = (n0 + r) * 128u + lane * 2u;
-            const uint g0 = (n0 + r) * 4u + (lane >> 4);
+            #ifdef QWEN4_GT_FOLDED_FINISH
+            // Permute the four weights at the load. Lane bits zero and
+            // one have already chosen the owner when the sums are halved.
+            const uint row = n0 + (r ^ (lane & 3u));
+            #else
+            const uint row = n0 + r;
+            #endif
+            const uint p0 = row * 128u + lane * 2u;
+            const uint g0 = row * 4u + (lane >> 4);
             const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0));
             const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
             const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
             const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
-            const half4 even0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 odd0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const float4 lo0f(even0.x, odd0.x, even0.y, odd0.y);
-            const float4 hi0f(even0.z, odd0.z, even0.w, odd0.w);
-            const half4 even1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const half4 odd1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
-            const float4 lo1f(even1.x, odd1.x, even1.y, odd1.y);
-            const float4 hi1f(even1.z, odd1.z, even1.w, odd1.w);
+            #ifdef QWEN4_GT_FOLDED_FINISH
+            const half4 ev0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo0f(float(ev0.x), float(od0.x), float(ev0.y), float(od0.y));
+            const float4 hi0f(float(ev0.z), float(od0.z), float(ev0.w), float(od0.w));
+            const half4 ev1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo1f(float(ev1.x), float(od1.x), float(ev1.y), float(od1.y));
+            const float4 hi1f(float(ev1.z), float(od1.z), float(ev1.w), float(od1.w));
+            #else
+            const float4 lo0f = float4(half4(as_type<uchar4>(pw0.x))), hi0f = float4(half4(as_type<uchar4>(pw0.y)));
+            const float4 lo1f = float4(half4(as_type<uchar4>(pw1.x))), hi1f = float4(half4(as_type<uchar4>(pw1.y)));
+            #endif
             _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < ST; ++j) {
-              const float4 a0 = x0[j][0];
-              const float4 b0 = x0[j][1];
-              const float4 a1 = x1[j][0];
-              const float4 b1 = x1[j][1];
+              const float4 a0 = float4(as_type<vec<T, 4>>(x0[j][0]));
+              const float4 b0 = float4(as_type<vec<T, 4>>(x0[j][1]));
+              const float4 a1 = float4(as_type<vec<T, 4>>(x1[j][0]));
+              const float4 b1 = float4(as_type<vec<T, 4>>(x1[j][1]));
               float q0 = 0.0f;
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += a0[k] * lo0f[k];
               _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += b0[k] * hi0f[k];
@@ -964,10 +1110,15 @@ enum Qwen4ExpWideGroupTail {
               acc[j * R + r] = v;
             }
           }
+        #endif
         #ifdef QWEN4_GT_SHARED_REDUCE
           // Lane 4j+r owns token j, channel r. Keep the intermediate BF16
           // product rounded before adding it to the eight rank-ordered terms.
+          #ifdef QWEN4_GT_FOLDED_FINISH
+          const T value = T(qwen4_lane_sum<ST * R>(acc, lane & ~3u));
+          #else
           const T value = T(qwen4_lane_sum<ST * R>(acc, lane));
+          #endif
           if (lane < ST * R) {
             const uint c = n0 + lane % R;
             T out = T(0.0f);

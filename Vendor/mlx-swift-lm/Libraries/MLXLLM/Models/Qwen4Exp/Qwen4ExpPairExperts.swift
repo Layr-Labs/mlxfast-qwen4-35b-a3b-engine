@@ -1031,7 +1031,11 @@ extension Qwen4ExpPairExperts {
         }
         tailInputs += [f[4], f[1]]
         let out = Qwen4ExpWideGroupTail.served(rows: rows)
-            .flatMap { Qwen4ExpWideGroupTail.run($0, tailInputs, packets: packets) }.map { [$0] } ?? sel.tail(tailInputs)
+            .flatMap {
+                Qwen4ExpWideGroupTail.run(
+                    $0, tailInputs, packets: packets,
+                    original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil)
+            }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
         return [out[0].reshaped(1, rows, 2048)]
     }
@@ -1042,6 +1046,7 @@ extension Qwen4ExpPairExperts {
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
+        var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
@@ -1143,7 +1148,7 @@ extension Qwen4ExpPairExperts {
                 if let sel = wideLock.withLock({ wideSelected[n] }) {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
-                        model.layers.map(\.mlp), rows: rows,
+                        model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])

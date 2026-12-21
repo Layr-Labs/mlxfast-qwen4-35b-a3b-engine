@@ -2806,16 +2806,19 @@ private let quadUpmixSource = """
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint off = row * 64 + lane * 2;
-        const uchar4 lo = as_type<uchar4>(w[off]);
-        const uchar4 hi = as_type<uchar4>(w[off + 1]);
+        const uint2 pw = uint2(w[off], w[off + 1]);
+        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
         const float scale = float(scales[row * 4 + lane / 8]);
         const float bias = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
         for (int t = 0; t < TOKENS; ++t) {
             // hcu_qdot<8, 8>, then the original one-block accumulation.
             float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lo[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
             float result = 0.0f;
             result += scale * accum + sum[t] * bias;
             const T up = T(simd_sum(result));
@@ -2872,8 +2875,11 @@ private let pairedUpmixSource = """
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint off = row * 64 + lane * 2;
-        const uchar4 lo = as_type<uchar4>(w[off]);
-        const uchar4 hi = as_type<uchar4>(w[off + 1]);
+        const uint2 pw = uint2(w[off], w[off + 1]);
+        const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+        const float4 lof(float(ev.x), float(od.x), float(ev.y), float(od.y));
+        const float4 hif(float(ev.z), float(od.z), float(ev.w), float(od.w));
         const float scale = float(scales[row * 4 + lane / 8]);
         const float bias = float(biases[row * 4 + lane / 8]);
         _Pragma("clang loop unroll(full)")
@@ -2881,8 +2887,8 @@ private let pairedUpmixSource = """
             if (first + t >= TOKENS) continue;
             // hcu_qdot<8, 8>, then the original one-block accumulation.
             float accum = 0.0f;
-            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lo[i];
-            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hi[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][i] * lof[i];
+            for (int i = 0; i < 4; ++i) accum += xv[t][4 + i] * hif[i];
             float result = 0.0f;
             result += scale * accum + sum[t] * bias;
             up[t][s] = T(simd_sum(result));
@@ -2925,11 +2931,22 @@ private let windowProjectionStockHeader = """
         for (int u = 0; u < step; ++u) {
             const uint b = sg * step + u;
             const uint col = (b * 32 + lane) * N;
-            uchar4 q[R][N / 4];
+            float4 q[R][N / 4];
             float s[R], bias[R];
             for (int r = 0; r < R; ++r) {
                 const uint p = (row0 + r) * 8192 + col;
-                for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                if (N == 8) {
+                    const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                    const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                    q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                } else {
+                    const uint pw1 = w[p >> 2u];
+                    const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                    q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                }
                 s[r] = float(scales[p / 64]);
                 bias[r] = float(biases[p / 64]);
             }
@@ -3114,11 +3131,22 @@ enum Qwen4ExpHCWindowHoist {
                 for (int u = 0; u < step; ++u) {
                     const uint b = sg * step + u;
                     const uint col = (b * 32 + lane) * N;
-                    uchar4 q[R][N / 4];
+                    float4 q[R][N / 4];
                     float s[R], bias[R];
                     for (int r = 0; r < R; ++r) {
                         const uint p = (row0 + r) * 8192 + col;
-                        for (int j = 0; j < N / 4; ++j) q[r][j] = as_type<uchar4>(w[p / 4 + j]);
+                        if (N == 8) {
+                            const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                            const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                            const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                            q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                        } else {
+                            const uint pw1 = w[p >> 2u];
+                            const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                            const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                            q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                        }
                         s[r] = float(scales[p / 64]);
                         bias[r] = float(biases[p / 64]);
                     }
@@ -3134,14 +3162,20 @@ enum Qwen4ExpHCWindowHoist {
             with: """
                     float lead[W * R] = {};
                     // Every block's weight words, scales and biases first: one memory round trip, not `step`.
-                    uchar4 qa[step][R][N / 4];
+                    uint qa[step][R][N / 4];
                     float sa[step][R], ba[step][R];
                     _Pragma("clang loop unroll(full)")
                     for (int u = 0; u < step; ++u) {
                         const uint col = ((sg * step + u) * 32 + lane) * N;
                         for (int r = 0; r < R; ++r) {
                             const uint p = (row0 + r) * 8192 + col;
-                            for (int j = 0; j < N / 4; ++j) qa[u][r][j] = as_type<uchar4>(w[p / 4 + j]);
+                            if (N == 8) {
+                                const uint2 pw = uint2(*(const device packed_uint2*)(w + (p >> 2u)));
+                                qa[u][r][0] = pw.x;
+                                qa[u][r][N / 4 - 1] = pw.y;
+                            } else {
+                                qa[u][r][0] = w[p >> 2u];
+                            }
                             sa[u][r] = float(scales[p / 64]);
                             ba[u][r] = float(biases[p / 64]);
                         }
@@ -3150,10 +3184,21 @@ enum Qwen4ExpHCWindowHoist {
                     for (int u = 0; u < step; ++u) {
                         const uint b = sg * step + u;
                         const uint col = (b * 32 + lane) * N;
-                        uchar4 q[R][N / 4];
+                        float4 q[R][N / 4];
                         float s[R], bias[R];
                         for (int r = 0; r < R; ++r) {
-                            for (int j = 0; j < N / 4; ++j) q[r][j] = qa[u][r][j];
+                            if (N == 8) {
+                                const uint2 pw = uint2(qa[u][r][0], qa[u][r][N / 4 - 1]);
+                                const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                                const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                                q[r][N / 4 - 1] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+                            } else {
+                                const uint pw1 = qa[u][r][0];
+                                const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                                const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+                                q[r][0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+                            }
                             s[r] = sa[u][r];
                             bias[r] = ba[u][r];
                         }
@@ -4048,7 +4093,269 @@ extension Qwen4ExpHCFused {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return r == "force" ? "force" : (["0", "off", "false"].contains(r ?? "") ? "off" : "race")
     }()
-    typealias WideSet = (proj: MLXFast.MLXFastKernel.Launch, up: MLXFast.MLXFastKernel.Launch, sums: Bool)
+    /// A local table of immutable HC down weights. Retain the selected
+    /// summed launch as the fallback for missing or replaced weights.
+    struct WideDown {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let bank: Bank
+        let width: Int
+        let launch: MLXFast.MLXFastKernel.Launch
+
+        func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
+            guard bank.stream == .default, a.count == 8,
+                a[0].shape == [1, width, 8192], a[0].dtype == .bfloat16,
+                a[7].shape == [width, 1024], a[7].dtype == .float32,
+                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+            else { return nil }
+            return launch([a[0], table[0], table[1], a[4], a[5], a[6], a[7]])
+        }
+
+        static func prepare(_ mixers: [Qwen4ExpGatedResidual], up: Bool = false) -> Bank? {
+            guard wideSumsEnabled, wideLanesEnabled, wideHCSplit,
+                Qwen4ExpPrefillMoE.flag(up ? "DARKBLOOM_QWEN4_HC_UP_FRAGMENTS" : "DARKBLOOM_QWEN4_HC_DOWN_FRAGMENTS"),
+                Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_FRAGMENTS"),
+                Bank.verifiedOrder()
+            else { return nil }
+            let weights = mixers.compactMap { m -> (QuantizedLinear, MLXArray)? in
+                guard let q = (up ? m.inputMixWeightUp : m.inputMixWeightDown) as? QuantizedLinear,
+                    let b = q.biases else { return nil }
+                return (q, b)
+            }
+            guard weights.count == mixers.count else { return nil }
+            return try? withError { fault -> Bank? in
+                let table = try Bank.pack(weights, k: up ? 256 : 8192, n: up ? 8192 : 256)
+                try fault.check()
+                return table
+            }
+        }
+
+        // Check the projection, the rounded sigmoid product and its FP32
+        // sums before the existing complete HC checks and timing comparison.
+        func agrees(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
+                    using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+            guard !inputs.isEmpty,
+                let sample = mixers.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first
+            else { return false }
+            let pass = try? withError { fault -> Bool in
+                for (i, m) in mixers.enumerated() {
+                    guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases
+                    else { return false }
+                    let inj = m.blockInjectWeight as? QuantizedLinear ?? sample
+                    guard inj.bits == 8, inj.groupSize == 64, inj.mode == .affine,
+                        inj.weight.shape == [4, 2048], inj.weight.dtype == .uint32,
+                        inj.scales.shape == [4, 128], inj.scales.dtype == .bfloat16,
+                        let bias = inj.biases, bias.shape == inj.scales.shape, bias.dtype == .bfloat16
+                    else { return false }
+                    let x = inputs[i % inputs.count]
+                    let gamma = m.hcNorm.weight
+                    let norm = wideNormLaunch(tokens: width, weight: gamma.dtype, residual: false, sums: true)
+                    let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+                    let n = norm([x, x, x, gamma, eps, inv])
+                    guard n.count == 3 else { return false }
+                    let a = [n[1], q.weight, q.scales, b, inj.weight, inj.scales, bias, n[2]]
+                    guard let next = self(a), next.count == 3 else { return false }
+                    let old = scalar(a)
+                    guard old.count == 3 else { return false }
+                    let equal = old.indices.map { j in
+                        let dt: DType = j == 2 ? .uint32 : .uint16
+                        return arrayEqual(old[j].view(dtype: dt), next[j].view(dtype: dt))
+                    }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if !equal.allSatisfy({ $0.item(Bool.self) }) { return false }
+                }
+                return true
+            }
+            return pass == true
+        }
+
+        static let kernel = MLXFast.metalKernel(
+            name: "qwen4_hc_down_fragments",
+            inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+            outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
+                + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+
+        static func make(_ w: Int, bank: Bank) -> WideDown? {
+            guard bank.k == 8192, bank.n == 256, w >= 24, w <= 128, w % 8 == 0 else { return nil }
+            let p = w == 24 ? 3 : (w % 16 == 0 ? 2 : 1)
+            let q = p == 3 ? 1 : (p == 2 ? 2 : 4)
+            let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
+            let launch = kernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
+                grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
+                outputDTypes: [.bfloat16, .bfloat16, .float32])
+            return WideDown(bank: bank, width: w, launch: launch)
+        }
+    }
+
+    // Interleaving the four streams in the weight table lets two adjacent
+    // lanes finish the BF16 four-way mix without a second dispatch.
+    struct WideUp {
+        typealias Bank = Qwen4ExpWideWindow.MatrixBank
+        let bank: Bank
+        let width: Int
+        let launch: MLXFast.MLXFastKernel.Launch
+
+        func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? {
+            guard bank.stream == .default, a.count == 7,
+                a[0].shape == [1, width, 260], a[0].dtype == .bfloat16,
+                a[4].shape == [1, width, 8192], a[4].dtype == .bfloat16,
+                a[5].shape == [1, width, 256], a[5].dtype == .bfloat16,
+                a[6].shape == [width, 32], a[6].dtype == .float32,
+                let key = Bank.key(a[1], a[2], a[3]), let table = bank.entries[key]
+            else { return nil }
+            return launch([a[0], table[0], table[1], a[4], a[5], a[6]])
+        }
+
+        func agrees(_ mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray],
+                    using scalar: MLXFast.MLXFastKernel.Launch) -> Bool {
+            guard !inputs.isEmpty else { return false }
+            let pass = try? withError { fault -> Bool in
+                let probes = inputs.map { x -> [MLXArray] in
+                    let a = contiguous(x[0..., 0..., 0 ..< 256])
+                    let sums = MLX.sum(a.asType(.float32).reshaped(width, 32, 8), axis: 2)
+                    return [contiguous(x[0..., 0..., 0 ..< 260]), x, a, sums]
+                }
+                for (i, m) in mixers.enumerated() {
+                    guard let q = m.inputMixWeightUp as? QuantizedLinear, let b = q.biases
+                    else { return false }
+                    let p = probes[i % probes.count]
+                    let a = [p[0], q.weight, q.scales, b, p[1], p[2], p[3]]
+                    guard let next = self(a), next.count == 2 else { return false }
+                    let old = scalar(a)
+                    guard old.count == 2 else { return false }
+                    let equal = old.indices.map { j in
+                        arrayEqual(old[j].view(dtype: .uint16), next[j].view(dtype: .uint16))
+                    }
+                    try checkedEval(equal)
+                    try fault.check()
+                    if !equal.allSatisfy({ $0.item(Bool.self) }) { return false }
+                }
+                return true
+            }
+            return pass == true
+        }
+
+        static let kernel = MLXFast.metalKernel(
+            name: "qwen4_hc_up_fragments",
+            inputNames: ["combined", "w", "params", "normed", "act", "sums"],
+            outputNames: ["mixed", "injection"], source: """
+                constexpr uint K=256u, OUT=4u, TS=W/(8*P);
+                static_assert(W%(8*P)==0 && P*Q==4, "tile");
+                const uint lane=thread_index_in_simdgroup;
+                const uint sid=simdgroup_index_in_threadgroup;
+                const uint tid=threadgroup_position_in_grid.y;
+                if (tid==0u) {
+                    for (uint a=sid*32u+lane; a<W*4u; a+=128u) {
+                        const T v=combined[(a/4u)*260u+256u+a%4u];
+                        injection[a]=T(2.0f)*hcu_sigmoid(v/T(4.0f));
+                    }
+                    return;
+                }
+                const uint job=tid-1u;
+                const uint xi=(job%TS)*P, wi=(job/TS)*Q;
+                const uint i=((lane/4)&4)+((lane/2)%4);
+                const uint j=((lane/4)&2)*2+(lane%2)*2;
+                using Mat=simdgroup_matrix<float,8,8>;
+                // Each SIMD group does the eight dots for one 64-channel affine group.
+                float2 per[OUT][2];
+                #pragma clang loop unroll(full)
+                for (int z=0; z<2; z++) {
+                    const uint halfGroup=sid*2u+z;
+                    uint4 aa[P];
+                    float4 sm[P], coeff[Q];
+                    uint2 bb[Q];
+                    _Pragma("clang loop unroll(full)")
+                    for (int u=0; u<P; u++) {
+                        const uint at=((xi+u)*8u+i)*K+halfGroup*32u;
+                        _Pragma("clang loop unroll(full)")
+                        for (uint r=0; r<4; r++) aa[u][r]=*(const device uint*)(act+at+r*8u+j);
+                        sm[u]=*(const device float4*)(sums+at/8u);
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int v=0; v<Q; v++) {
+                        const uint b=(wi+v)*8u+halfGroup;
+                        bb[v]=*(const device uint2*)(w+(b*32u+lane)*2u);
+                        coeff[v]=float4(as_type<bfloat4>(*(const device uint2*)(params+(b/2u)*8u+j)));
+                    }
+                    float2 vals[OUT][4];
+                    _Pragma("clang loop unroll(full)")
+                    for (int r=0; r<4; r++) {
+                        Mat A[P], B[Q];
+                        _Pragma("clang loop unroll(full)")
+                        for (int u=0; u<P; u++) {
+                            const float2 ax=float2(as_type<bfloat2>(aa[u][r]));
+                            A[u].thread_elements()[0]=ax.x;
+                            A[u].thread_elements()[1]=ax.y;
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int v=0; v<Q; v++) {
+                            const uint bits=(bb[v][r/2]>>((r%2)*8))&0x00ff00ffu;
+                            const float2 wx=float2(as_type<half2>(bits|0x64006400u)-half(1024));
+                            B[v].thread_elements()[0]=wx.x;
+                            B[v].thread_elements()[1]=wx.y;
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int u=0; u<P; u++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int v=0; v<Q; v++) {
+                                Mat D;
+                                simdgroup_multiply_accumulate(D,A[u],B[v],make_filled_simdgroup_matrix<float,8,8>(0.0f));
+                                const float2 part=float2(D.thread_elements()[0],D.thread_elements()[1]);
+                                vals[u*Q+v][r]=coeff[v].xz*part+sm[u][r]*coeff[v].yw;
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int v=0; v<OUT; v++) {
+                        per[v][z]=(vals[v][0]+vals[v][1])+(vals[v][2]+vals[v][3]);
+                    }
+                }
+                // Transpose the four group partials so that each output has one writer.
+                threadgroup float2 partials[4*OUT*32];
+                #pragma clang loop unroll(full)
+                for (uint v=0; v<OUT; v++) {
+                    partials[(sid*OUT+v)*32u+lane]=per[v][0]+per[v][1];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float2 v[4];
+                #pragma clang loop unroll(full)
+                for (uint g=0; g<4; g++) v[g]=partials[(g*OUT+sid)*32u+lane];
+                const float2 value=(v[0]+v[1])+(v[2]+v[3]);
+                // Adjacent lanes own streams 0,1 and 2,3 for one column. Preserve
+                // the BF16 sigmoid, the explicit positive zero and all three additions.
+                const uint row=(xi+sid/Q)*8u+i, col=(wi+sid%Q)*2u+j/4u;
+                const uint at=row*8192u+col+(j%4u)*2048u;
+                const T a=hcu_sigmoid(T(value.x))*normed[at]+T(0);
+                const T b=hcu_sigmoid(T(value.y))*normed[at+2048u]+T(0);
+                const uint other=simd_shuffle_xor(as_type<uint>(bfloat2(a,b)),ushort(1));
+                const bfloat2 peer=as_type<bfloat2>(other);
+                if ((lane&1u)==0u) mixed[row*2048u+col]=(peer.y+(peer.x+(b+a)))*T(0.25f);
+                """, header: "#include <metal_simdgroup_matrix>\n" + upmixHeader, ensureRowContiguous: true)
+
+        static func make(_ w: Int, bank: Bank) -> WideUp? {
+            guard bank.k == 256, bank.n == 8192, w >= 24, w <= 128, w % 8 == 0 else { return nil }
+            let p = w % 16 == 0 ? 2 : 1
+            let q = 4 / p
+            let jobs = 1 + 8192 * w / (p * q * 64)
+            let launch = kernel.prepare(
+                template: [("T", DType.bfloat16), ("W", w), ("P", p), ("Q", q)],
+                grid: (32, 4 * jobs, 1), threadGroup: (32, 4, 1),
+                outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
+            return WideUp(bank: bank, width: w, launch: launch)
+        }
+    }
+
+    struct WideSet {
+        let proj: MLXFast.MLXFastKernel.Launch
+        let up: MLXFast.MLXFastKernel.Launch
+        let sums: Bool
+        var down: WideDown? = nil
+        var lift: WideUp? = nil
+    }
+
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
@@ -4306,7 +4613,10 @@ static __attribute__((always_inline)) inline void hc_lane_project(
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         c[0] = float4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = float4(ev.z, od.z, ev.w, od.w);
       } else {
-        c[0] = float4(half4(as_type<uchar4>(w[rr * 2048u + wi])));
+        const uint pw1 = w[rr * 2048u + wi];
+        const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        c[0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
       }
       const float sc = float(scales[rr * 128u + grp]), bi = float(biases[rr * 128u + grp]);
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
@@ -4447,11 +4757,11 @@ else {
         guard n.count == expected else { return nil }
         var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
         if set.sums { down.append(n[2]) }
-        let p = set.proj(down)
+        let p = set.down?(down) ?? set.proj(down)
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
-        let u = set.up(up)
+        let u = set.lift?(up) ?? set.up(up)
         guard u.count == 2 else { return nil }
         return (res ? n[0] : hyper, u[0], u[1])
     }
@@ -4484,7 +4794,7 @@ else {
             grid: (32, 16 * 129 * (linear ? groups : 1), linear ? 1 : groups),
             threadGroup: (32, 16, 1),
             outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
-        return (proj: proj, up: up, sums: true)
+        return WideSet(proj: proj, up: up, sums: true)
     }
 
     static func prepareWideHC(_ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow) {
@@ -4493,6 +4803,8 @@ else {
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+        let matrix = WideDown.prepare(mixers)
+        let liftBank = WideDown.prepare(mixers, up: true)
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -4536,7 +4848,7 @@ else {
                     grid: (32, 16 * 129 * (linear ? (w == 24 ? 3 : 4) : 1), linear ? 1 : w / 8),
                     threadGroup: (32, 16, 1),
                     outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
-                cands.append((name: "split", set: (
+                cands.append((name: "split", set: WideSet(
                     proj: pK2.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132 * (w / 8), 1), threadGroup: (32, 8, 1),
                         outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                     up: up2, sums: false)))
@@ -4545,7 +4857,7 @@ else {
                         outputNames: ["combined", "act"], source: wideLaneSource(width: w), header: w <= 32
                             ? wideLaneHeader.replacingOccurrences(of: "unroll(disable)", with: "unroll_count(2)")
                             : wideLaneHeader, ensureRowContiguous: true)
-                    cands.append((name: "lanes", set: (
+                    cands.append((name: "lanes", set: WideSet(
                         proj: pK3.prepare(template: [("T", DType.bfloat16)], grid: (32, (w / 4) * (w <= 32 ? 65 : 33), 1), threadGroup: (32, 1, 1),
                             outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                         up: up2, sums: false)))
@@ -4566,12 +4878,32 @@ else {
                     }
                 }
             }
-            if w == 32 { cands.append((name: "fused", set: (
+            if w == 32 { cands.append((name: "fused", set: WideSet(
                 proj: pK.prepare(template: [("T", DType.bfloat16)], grid: (32, 8 * 132, 1), threadGroup: (32, 8, 1),
                     outputShapes: [[1, w, 260], [1, w, 256]], outputDTypes: [.bfloat16, .bfloat16]),
                 up: uK.prepare(template: [("T", DType.bfloat16)], grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
                     outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16]), sums: false))) }
             let samples = mk(w, min(6, cold.count), 0x5748_4300)
+            if let matrix, let down = WideDown.make(w, bank: matrix),
+                var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
+                    ?? cands.first(where: { $0.name == "lane_sums" })?.set,
+                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+            {
+                candidate.down = down
+                cands.append((name: "down_fragments", set: candidate))
+            }
+            if let liftBank, let lift = WideUp.make(w, bank: liftBank),
+                var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
+                    ?? cands.first(where: { $0.name == "lane_sums" })?.set,
+                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+            {
+                candidate.lift = lift
+                cands.append((name: "up_fragments", set: candidate))
+                if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
+                    candidate.down = down
+                    cands.append((name: "both_fragments", set: candidate))
+                }
+            }
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
                 for (i, s) in samples.enumerated() {
