@@ -4967,6 +4967,32 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                if let bothCand = passed.first(where: { $0.name == "both_fragments" }),
+                    let cur = chosen, cur.name != "both_fragments"
+                {
+                    let fragWins = (try? withError { _ in
+                        try Qwen4ExpKernelChoice.preferAlternative(
+                            "wide HC runoff W=\(w) both_fragments vs \(cur.name)",
+                            outputs: 3, timeGraphConstruction: false, trials: 20, cutoff: 1.0
+                        ) { alt, i in
+                            let m = cold[i % cold.count], s = xs[i & 1]
+                            guard let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: alt ? bothCand.set : cur.set)
+                            else { return [] }
+                            return [g.0, g.1, g.2]
+                        }
+                    }) ?? false
+                    if fragWins {
+                        chosen = bothCand
+                        report.append("runoff=both_fragments")
+                    }
+                }
+                let pinKey = "DARKBLOOM_QWEN4_HC_PIN_\(w)"
+                if let pin = Qwen4ExpEnvironment.snapshot[pinKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !pin.isEmpty, let pinned = passed.first(where: { $0.name == pin })
+                {
+                    chosen = pinned
+                    report.append("pinned=\(pin)")
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
