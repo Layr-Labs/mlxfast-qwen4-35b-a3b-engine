@@ -358,6 +358,58 @@ extension EngineLoopV2 {
                 }
             }
         }
+        if let late = step.lateOpening {
+            step.lateOpening = nil
+            if pendingMTPCopyPrefix == nil, verify.rows.count == 1, k + 1 == CBv2CopiedWide.opening,
+                late.width == 104,
+                let row = verify.rows.first, late.requestID == row.id, !step.discard.contains(row.id),
+                mtp.config.acceptance == .exact, !verify.hasAcceptMask,
+                let record = scheduler.record(for: row.id), !record.cancelRequested, !record.isPaused,
+                let state = row.assistantState,
+                let predictor = mtp.drafter as? any CBv2MTPCopyPrefixPredicting,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                let kv = kvStates[row.id], Self.positionOffset(kv) == late.expectedPosition,
+                let recurrentState = recurrentStates[row.id],
+                host.count >= 2 * k + 1,
+                host.prefix(k).elementsEqual(host[k ..< 2 * k]),
+                !host[k ... 2 * k].contains(where: {
+                    $0 < 0 || record.request.stopTokens.contains(Int($0))
+                }),
+                let tokens = predictor.predictOpeningLeadWindow(
+                    requestState: state, width: late.width,
+                    remaining: record.request.maxTokens - record.generatedTokenCount - (k + 1),
+                    stopTokens: record.request.stopTokens, bonus: Int(host[2 * k])),
+                tokens.count == late.width, tokens.first == Int(host[2 * k]),
+                (try? requireNativeWork()) != nil,
+                let detached = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
+                    layerIndices: CBv2MTPCopyPrefixScope.$opensWide.withValue(true) {
+                        targetProvider.cbv2MTPWideLeadStateIndices
+                    }),
+                let lead = CBv2MTPCopyPrefixScope.$opensWide.withValue(true, operation: {
+                    targetProvider.cbv2BuildMTPWideLead(
+                        requestID: row.id, tokens: tokens, expectedPosition: late.expectedPosition,
+                        detachedEvaluation: detached,
+                        sortMinimumAssignments: late.sortMinimumAssignments, after: late.after)
+                })
+            {
+                if let handle = retainNativeWork(lead.evaluationRoots, owners: [lead]) {
+                    step.nativeRootIDs.append(handle)
+                }
+                do {
+                    try withError { fault in
+                        for roots in lead.stageRoots { asyncEval(roots) }
+                        asyncEval(lead.evaluationRoots)
+                        try fault.check()
+                    }
+                    try nativeWorkSubmitted()
+                    // As the opening lead: the next target checks it all before adopting it.
+                    pendingMTPCopyPrefix = lead
+                    predictor.noteWideLeadStaged(requestState: state)
+                } catch {
+                    // No prefix published. Run the next round from layer zero.
+                }
+            }
+        }
         if let tracking = nativeShutdownState {
             guard tracking.beginCommit() else { return }
             nativeCommitHeld = true

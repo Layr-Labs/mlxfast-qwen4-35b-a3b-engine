@@ -548,6 +548,49 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            if CBv2LateOpeningLead.enabled, step.openingLead == nil, pendingMTPCopyPrefix == nil,
+                let verify = graph.verify, verify.rows.count == 1, !adjacent.started,
+                let opening = CBv2CopiedWide.opening, verify.k + 1 == opening,
+                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                verify.diagnostics.isEmpty,
+                CBv2DeferredHostFill.current == nil,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode != .serialTarget,
+                logitDiagnostic == nil, !CBv2StepProfiler.enabled,
+                scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                let targetProvider = mtp.model as? any CBv2MTPCopyPrefixTargetProviding,
+                targetProvider.cbv2MTPCopyPrefixEnabled,
+                targetProvider.cbv2MTPWideLeadLayers == 1,
+                let server = mtp.model as? any CBv2MTPWideVerifyServing,
+                (mtp.drafter as? any CBv2MTPCopyPrefixPredicting) != nil,
+                verify.rows[0].assistantState != nil,
+                let record = scheduler.record(for: verify.rows[0].id),
+                !record.cancelRequested, !record.isPaused,
+                record.request.tokenConstraint == nil,
+                record.request.multimodal == nil,
+                record.request.positionState == nil,
+                record.request.sampling.temperature == 0,
+                record.request.sampling.topLogprobs == 0,
+                record.request.sampling.logitBias.isEmpty,
+                !CBv2MTPVerifyPenalties.appliesAny(record.request.sampling),
+                let kvState = kvStates[verify.rows[0].id],
+                recurrentStates[verify.rows[0].id] != nil,
+                // The widest width that fits after the opening, as the planner tries them: 104 only.
+                CBv2CopiedWide.widths.first(where: { width in
+                    CBv2CopiedWide.fits(
+                        width: width, generated: record.generatedTokenCount + verify.k + 1,
+                        remaining: record.request.maxTokens - record.generatedTokenCount
+                            - (verify.k + 1))
+                        && server.cbv2ServesWideVerify(width: width, position: Self.positionOffset(kvState))
+                }) == 104
+            {
+                step.lateOpening = CBv2LateOpeningLead(
+                    requestID: verify.rows[0].id, width: 104,
+                    expectedPosition: Self.positionOffset(kvState),
+                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                        rows: 1, width: 104, drafter: mtp.drafter.verifySortMinimumAssignments),
+                    after: verify.targetTokens)
+            }
             shapes?.attach()
             return step
         } catch {
