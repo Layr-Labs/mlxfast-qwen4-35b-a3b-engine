@@ -19,7 +19,7 @@
 // Buffers, W tokens, K inputs, N outputs (row-contiguous):
 //   rows:    x bf16 [1, W, K]
 //            -> top int8 [W, K]; rest bf16 [W, K] (three: int8 [2, W, K]); grp f32 [W, K / 64, 2] = sum, unit;
-//               lim bf16 [W, K / 32] = K / 64 weights, K / 64 flats
+//               lim bf16 [W, factors] = the row half of the allowance, one factor for each of `caps`
 //   product: top, rest, grp, lim, codes, pairs, caps -> y1 bf16 [1, W, N], mask uint8 [W, N / 4], 4 bits an entry
 //   redo:    x, codes, scales, biases, mask, y1 -> y bf16 [1, W, N]
 import Foundation
@@ -40,8 +40,13 @@ enum Qwen4ExpAccelQ8 {
         let scales, biases: MLXArray
         let codes: MLXArray  // [N, K] int8: the codes less 128
         let pairs: MLXArray  // [N / 32][K / 64][32 scales, 32 biases] bf16
-        let caps: MLXArray  // [N][K / 64 norms, K / 64 largest of |b| and |b + 128 s|] bf16, rounded up
+        let caps: MLXArray  // [N][K / block norms of s q + b, K / 64 norms of s (q - 128), K / 64 |b|, K / 64 |b + 128 s|] bf16, rounded up
     }
+
+    /// Columns that share one norm in the allowance: 4, 8 or 64. Fewer give a smaller allowance and a longer product for it.
+    private static let block = 64
+    /// Factors a row or a column brings to the allowance: its norms, then three for each 64-column group.
+    private static func factors(_ k: Int) -> Int { k / block + 3 * (k / 64) }
 
     /// nil when a coefficient is outside the range the allowance was derived for.
     static func makeTable(weight: MLXArray, scales: MLXArray, biases: MLXArray, k: Int, n: Int) throws -> Table? {
@@ -56,8 +61,8 @@ enum Qwen4ExpAccelQ8 {
         }
         let inside = within(scales) .&& within(biases)
         let out = columns(
-            [weight, scales, biases], template: [("K", k), ("N", n)], grid: (k / 64, n, 1), threadGroup: (k / 64, 1, 1),
-            outputShapes: [[n, k], [n / 32, k / 64, 64], [n, k / 32]], outputDTypes: [.int8, .bfloat16, .bfloat16])
+            [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", factors(k))], grid: (k / 64, n, 1),
+            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)]], outputDTypes: [.int8, .bfloat16, .bfloat16])
         guard out.count == 3 else { return nil }
         try checkedEval(out + [inside])
         guard inside.item(Bool.self) else { return nil }
@@ -67,6 +72,8 @@ enum Qwen4ExpAccelQ8 {
     struct Plan {
         let w: Int, k: Int, n: Int
         let rows, product, redo: Launch
+        /// The product again, with the places of its results compared (CHECK).
+        let checked: Launch
 
         func callAsFunction(_ x: MLXArray, _ t: Table) -> MLXArray? {
             guard x.dtype == .bfloat16, x.shape == [1, w, k] else { return nil }
@@ -75,6 +82,19 @@ enum Qwen4ExpAccelQ8 {
             let p = product(r + [t.codes, t.pairs, t.caps])
             guard p.count == 2 else { return nil }
             return redo([x, t.codes, t.scales, t.biases, p[1], p[0]]).first
+        }
+
+        /// Load only: whether every lane holds its results where the product reads them. If so, the checked form marks the same outputs.
+        func placesAgree(_ x: MLXArray, _ t: Table) throws -> Bool {
+            let r = rows([x])
+            guard r.count == 4 else { return false }
+            let a = product(r + [t.codes, t.pairs, t.caps]), b = checked(r + [t.codes, t.pairs, t.caps])
+            guard a.count == 2, b.count == 2 else { return false }
+            let plain: MLXArray = a[1][0 ..< w], marked: MLXArray = b[1][0 ..< w]  // the rows in use
+            let some: MLXArray = (marked .!= 15).any()
+            let same: MLXArray = arrayEqual(plain, marked) .&& some
+            try checkedEval(same)
+            return same.item(Bool.self)
         }
     }
 
@@ -122,7 +142,7 @@ enum Qwen4ExpAccelQ8 {
             FileHandle.standardError.write(Data("[qwen4-accel-q8] \(k)x\(n) layers=\(all.count) \(text)\n".utf8))
         }
         let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
-        guard Memory.activeMemory + (all.count + 4) * n * (k + k / 4) <= cap / 10 * 8 else { return say("no room") }
+        guard Memory.activeMemory + (all.count + 4) * n * (k + k / 2) <= cap / 10 * 8 else { return say("no room") }
         let made: [ObjectIdentifier: Site]? = try? withError { fault -> [ObjectIdentifier: Site]? in
             var made = [ObjectIdentifier: Site]()
             for (q, b) in all {
@@ -141,6 +161,10 @@ enum Qwen4ExpAccelQ8 {
                 continue
             }
             let xs = probes(w: w, k: k)
+            guard let first = made[ObjectIdentifier(all[0].0)], (try? withError { _ in try plan.placesAgree(xs[0], first.table) }) == true else {
+                say("W=\(w) -> not tried: the products do not place their results alike")
+                continue
+            }
             func got(_ i: Int, _ x: MLXArray) -> [MLXArray] {
                 made[ObjectIdentifier(all[i].0)].flatMap { plan(x, $0.table) }.map { [$0] } ?? []
             }
@@ -201,25 +225,29 @@ enum Qwen4ExpAccelQ8 {
     static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
         let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = 1
         guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
+        func product(_ check: Int) -> Launch {
+            (three ? productThree : productMixed).prepare(
+                template: [("K", k), ("N", n), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg)), ("LIM", factors(k)), ("CHECK", check)],
+                grid: (32 * sg * (p / mt), n / nt, 1), threadGroup: (32 * sg, 1, 1),
+                outputShapes: [[1, p, n], [p, n / 4]], outputDTypes: [.bfloat16, .uint8])
+        }
         return Plan(
             w: w, k: k, n: n,
             rows: (three ? rowsThree : rowsMixed).prepare(
-                template: [("W", p), ("K", k)], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, k / 32]],
+                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]],
                 outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16]),
-            product: (three ? productThree : productMixed).prepare(
-                template: [("K", k), ("N", n), ("W", p), ("MT", mt), ("NT", nt), ("SG", sg), ("CAP", max(mt, 16) * nt / (32 * sg))],
-                grid: (32 * sg * (p / mt), n / nt, 1), threadGroup: (32 * sg, 1, 1),
-                outputShapes: [[1, p, n], [p, n / 4]], outputDTypes: [.bfloat16, .uint8]),
+            product: product(0),
             redo: redoKernel.prepare(
                 template: [("K", k), ("N", n), ("SPAN", span)],
                 grid: (32 * w, (n + 32 * span - 1) / (32 * span), 1), threadGroup: (32, 1, 1),
-                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]))
+                outputShapes: [[1, w, n]], outputDTypes: [.bfloat16]),
+            checked: product(1))
     }
 
     private static func header(_ three: Bool) -> String {
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n"
-            + "using namespace mpp::tensor_ops;\n#define THREE \(three ? 1 : 0)\n#define REST 252.0f\n"
+            + "using namespace mpp::tensor_ops;\n#define THREE \(three ? 1 : 0)\n#define REST 252.0f\n#define BLK \(block)\n"
     }
     private static func rowsKernel(_ three: Bool) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
@@ -237,30 +265,36 @@ enum Qwen4ExpAccelQ8 {
         name: "qwen4_accel_q8_redo", inputNames: ["x", "w", "sc", "bi", "mask", "y1"], outputNames: ["y"],
         source: redoSource, header: "using namespace metal;\n", ensureRowContiguous: true)
 
-    /// Load only. The integer sums are exact; the norm adds 2^-20 of the terms it was formed from before it is rounded up.
+    /// Load only. The integer sums are exact; a norm adds 2^-20 of the terms it was formed from before it is rounded up.
     private static let columns = MLXFast.metalKernel(
         name: "qwen4_accel_q8_columns", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"],
         source: """
-            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y;
-            int s1 = 0, s2 = 0;
-            for (uint i = 0; i < 16u; ++i) {
-                const uint v = w[n * uint(K / 4) + g * 16u + i] ^ 0x80808080u;
-                ((device uint*)codes)[n * uint(K / 4) + g * 16u + i] = v;
-                const int4 q = int4(as_type<char4>(v));
-                s1 += q.x + q.y + q.z + q.w; s2 += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-            }
+            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, at = ((n >> 5u) * uint(K / 64) + g) * 64u + (n & 31u);
             const bfloat s0 = sc[n * uint(K / 64) + g], b0 = bi[n * uint(K / 64) + g];
-            const float s = float(s0), b = float(b0), shifted = fma(s, 128.0f, b);
-            const float own = s * s * float(s2), flat = 64.0f * shifted * shifted;
-            const float whole = own + 2.0f * s * shifted * float(s1) + flat;
-            const float norm = sqrt(max(own, whole) + 0x1p-20f * (own + flat)) * (1.0f + 0x1p-20f);
-            const float level = max(metal::abs(b), metal::abs(shifted) * (1.0f + 0x1p-20f));
-            const uint at = ((n >> 5u) * uint(K / 64) + g) * 64u + (n & 31u);
             pairs[at] = s0; pairs[at + 32u] = b0;
-            caps[n * uint(K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(norm) + 0xffffu) >> 16));
-            caps[n * uint(K / 32) + uint(K / 64) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
+            const float s = float(s0), b = float(b0), shifted = fma(s, 128.0f, b), square = float(BLK) * shifted * shifted;
+            device bfloat* c = caps + n * uint(LIM);
+            int whole = 0;
+            for (uint h = 0; h < uint(64 / BLK); ++h) {
+                int s1 = 0, s2 = 0;
+                for (uint i = 0; i < uint(BLK / 4); ++i) {
+                    const uint word = n * uint(K / 4) + g * 16u + h * uint(BLK / 4) + i, v = w[word] ^ 0x80808080u;
+                    ((device uint*)codes)[word] = v;
+                    const int4 q = int4(as_type<char4>(v));
+                    s1 += q.x + q.y + q.z + q.w; s2 += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+                }
+                whole += s2;
+                const float own = s * s * float(s2);
+                const float both = own + 2.0f * s * shifted * float(s1) + square;
+                const float norm = sqrt(max(both, 0.0f) + 0x1p-20f * (own + square)) * (1.0f + 0x1p-20f);
+                c[g * uint(64 / BLK) + h] = as_type<bfloat>(ushort((as_type<uint>(norm) + 0xffffu) >> 16));
+            }
+            const float rest = sqrt(s * s * float(whole)) * (1.0f + 0x1p-20f), level = metal::abs(shifted) * (1.0f + 0x1p-20f);
+            c[uint(K / BLK) + g] = as_type<bfloat>(ushort((as_type<uint>(rest) + 0xffffu) >> 16));
+            c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));   // exact
+            c[uint(K / BLK + K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
             """,
-        header: "using namespace metal;\n", ensureRowContiguous: true)
+        header: "using namespace metal;\n#define BLK \(block)\n", ensureRowContiguous: true)
 
     /// x as bytes, each group's sum and unit, and the row half of the allowance.
     private static let rowsSource = """
@@ -293,44 +327,57 @@ enum Qwen4ExpAccelQ8 {
           const float4 la = a - fa * unit, lb = b - fb * unit;   // exact, and a bf16 value: a multiple of x's last bit, at most 2^7 of them
           ((device bfloat4*)(rest + m * uint(K) + col))[0] = bfloat4(la); ((device bfloat4*)(rest + m * uint(K) + col))[1] = bfloat4(lb);
         #endif
-          // Bound factors, in units of 2^-24. All partial sums of the octet's products are exact
-          // as long as they fit 24 bits above the lowest bit in use; only the prefixes that do not are counted.
+          // Row factors of the allowance, in units of 2^-24. All partial sums of the octet's products are exact as long as they fit 24 bits
+          // above the lowest bit in use; only the prefixes that do not are counted: pre (against the norm of w), walkP and walkT (against |b|).
         #define LSB(v) (isinf(v) ? INFINITY : as_type<float>((as_type<uint>(v) >> 23) << 23))
-          const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-          float sq = v[0] * v[0], s = v[0], mass = abs(v[0]), low = v[0] == 0.0f ? INFINITY : abs(v[0]), pre = 0.0f, walk = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (int j = 1; j < 8; ++j) {
-            sq = fma(v[j], v[j], sq); s += v[j]; mass += abs(v[j]); low = v[j] == 0.0f ? low : min(low, abs(v[j]));
-            const float cap = LSB(low) * 131072.0f; const bool deep = low > 0x1p-100f;
-            if (!(mass * 256.0f < cap && deep)) { pre += sqrt(sq); walk += abs(s); }
-            if (!(mass * 1.01f < cap && deep)) walk += abs(s);
-          }
-          const uint step = kk * 8u + sid, steps = uint(K / 256);
-          float ao = fma(sqrt(sq), float(steps - max(step, 1u) + 4u), pre); ao *= ao;
-          const float4 ea = abs(la), eb = abs(lb);
-          float rmass = (ea.x + ea.y + ea.z + ea.w) + (eb.x + eb.y + eb.z + eb.w), rsq = dot(la, la) + dot(lb, lb);
-          float along = abs(s), total = s;
+        #define UP16(v) as_type<bfloat>(ushort((as_type<uint>(v) + 0xffffu) >> 16))
         #define RED8(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 4);
         #define LOW8(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2)); v = min(v, simd_shuffle_xor(v, 4));
-          RED8(ao) RED8(total) RED8(along) RED8(walk) RED8(mass) RED8(rmass) RED8(rsq) LOW8(low)
+          const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+          constexpr int B = BLK < 8 ? BLK : 8, Parts = 8 / B;   // the octet's part of the blocks that share one norm
+          float sq[Parts] = {}, pre[Parts] = {};
+          float s = 0.0f, mass = 0.0f, low = INFINITY, walkP = 0.0f, walkT = 0.0f;
+          _Pragma("clang loop unroll(full)")
+          for (int j = 0; j < 8; ++j) {
+            sq[j / B] = fma(v[j], v[j], sq[j / B]); s = j == 0 ? v[0] : s + v[j]; mass += abs(v[j]); low = v[j] == 0.0f ? low : min(low, abs(v[j]));
+            const float cap = LSB(low) * 131072.0f; const bool deep = low > 0x1p-100f;
+            if (j != 0 && !(mass * 256.0f < cap && deep)) {
+              _Pragma("clang loop unroll(full)")
+              for (int h = 0; h <= j / B; ++h) pre[h] += sqrt(sq[h]) + 0x1p-60f;
+              walkP += abs(s);
+            }
+            if (j != 0 && !(mass * 1.01f < cap && deep)) walkT += abs(s);
+          }
+          // Two roundings of scale * p + bias * t (it need not be fused), the additions into the lane's sum, and the first two levels of the closing tree.
+          const uint step = kk * 8u + sid, steps = uint(K / 256);
+          const float count = float(steps - max(step, 1u) + 4u), grow = 1.0f + 0x1p-10f;
+          float along = abs(s), total = s;
+          const float4 ea = abs(la), eb = abs(lb);
+          float rmass = (ea.x + ea.y + ea.z + ea.w) + (eb.x + eb.y + eb.z + eb.w), rsq = dot(la, la) + dot(lb, lb);
+          RED8(total) RED8(along) RED8(walkP) RED8(walkT) RED8(mass) RED8(rmass) RED8(rsq) LOW8(low)
           const bool sumExact = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f);
+        #if BLK == 64
+          float ao = fma(sqrt(sq[0]) + 0x1p-60f, count, pre[0]); ao *= ao; RED8(ao)
+          if ((lane & 7u) == 0u) lim[m * uint(LIM) + (col >> 6u)] = UP16(usable ? sqrt(ao) * grow : 0.0f);
+        #else
+          _Pragma("clang loop unroll(full)")
+          for (int h = 0; h < Parts; ++h) lim[m * uint(LIM) + (col + uint(h * B)) / uint(B)] = UP16(usable ? fma(sqrt(sq[h]) + 0x1p-60f, count, pre[h]) * grow : 0.0f);
+        #endif
         #if THREE
           // The part left out multiplies s (q - 128) only. 2^-10: the int32 to float conversion's share of the lowest byte.
-          float gsq = sq; RED8(gsq)
-          const float left = 0x1p24f * (rmass == 0.0f ? 0.0f : sqrt(rsq) + 0x1p-58f) + 0x1p-10f * sqrt(gsq), scaled = unit * 0x1p-7f;
+          float gsq = dot(a, a) + dot(b, b); RED8(gsq)
+          const float left = 0x1p24f * (rmass == 0.0f ? 0.0f : sqrt(rsq) + 0x1p-58f) + 0x1p-10f * (sqrt(gsq) + 0x1p-60f), scaled = unit * 0x1p-7f;
         #else
           // REST: the allowance for the FP32 product of the rest, in units of 2^-24 * sum |r q'|. 63 is what 64 FP32 additions can lose in any
           // order; four times that is carried in every group, also where the sums fit 24 bits and would come out exact.
           const float left = rmass == 0.0f ? 0.0f : REST * (sqrt(rsq) + 0x1p-58f), scaled = unit;
         #endif
-          const float grow = 1.0f + 0x1p-10f;
-          const float weight = usable ? (sqrt(ao) + left) * grow : INFINITY;
-          const float flat = usable ? ((THREE ? 4.0f : 3.0f) * abs(total) + 2.0f * along + walk + (sumExact ? 0.0f : abs(total) + 2.0f * along + walk)) * grow : INFINITY;
-          const bool head = (lane & 7u) == 0u;
-          if (head) {
-            ((device float2*)grp)[m * uint(K / 64) + (col >> 6u)] = float2(usable ? total : NAN, scaled);   // an unusable group sends its row to the redo stage
-        #define UP16(v) as_type<bfloat>(ushort((as_type<uint>(v) + 0xffffu) >> 16))
-            lim[m * uint(K / 32) + (col >> 6u)] = UP16(usable ? weight : 0.0f); lim[m * uint(K / 32) + uint(K / 64) + (col >> 6u)] = UP16(usable ? flat : 0.0f);
+          if ((lane & 7u) == 0u) {
+            const uint g = col >> 6u, at = m * uint(LIM) + uint(K / BLK) + g;
+            ((device float2*)grp)[m * uint(K / 64) + g] = float2(usable ? total : NAN, scaled);   // an unusable group sends its row to the redo stage
+            lim[at] = UP16(usable ? left * grow : 0.0f);                                                        // against |s (q - 128)|
+            lim[at + uint(K / 64)] = UP16(usable ? (2.0f * along + walkP + walkT) * grow : 0.0f);                      // against |b|
+            lim[at + uint(K / 32)] = UP16(usable ? ((THREE ? 4.0f : 3.0f) * abs(total) + (sumExact ? 0.0f : abs(total) + 2.0f * along + walkT)) * grow : 0.0f);   // against |b + 128 s|
           }
         }
         """
@@ -357,11 +404,26 @@ enum Qwen4ExpAccelQ8 {
         auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
         #endif
         constexpr uint C = uint(CAP);
-        float4 tot[C / 4]; ushort mi[C / 4], ni[C / 4]; bool on[C / 4];
+        // Which lane holds which output, and where, is the library's choice, and the products are combined entry by entry. CHECK, at load:
+        // a four counts only if all products place it alike; whatever else a lane holds is marked.
+        #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
+        #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
+        #define REOPEN(i) { const auto to = ih.get_multidimensional_index(uint16_t(i)); mask[(m0 + uint(to[1])) * uint(N / 4) + ((n0 + uint(to[0])) >> 2u)] = 15u; }
+        float4 tot[C / 4]; ushort mi[C / 4], ni[C / 4]; bool fits[C / 4];
         float4 run[C / 4];
         _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / 4; ++c) { const auto at = ih.get_multidimensional_index(uint16_t(4 * c)); tot[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]); on[c] = ih.is_valid_element(uint16_t(4 * c));
+        for (uint16_t c = 0; c < C / 4; ++c) { const auto at = ih.get_multidimensional_index(uint16_t(4 * c)); tot[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
           run[c] = 0;
+          if (CHECK == 0) continue;
+          bool ok = (ni[c] & 3u) == 0u;
+          _Pragma("clang loop unroll(full)")
+          for (uint16_t j = 0; j < 4; ++j) {
+            ok = ok && PLACED(ih, 4 * c + j, mi[c], ni[c] + j) && PLACED(il, 4 * c + j, mi[c], ni[c] + j);
+        #if THREE
+            ok = ok && PLACED(ir, 4 * c + j, mi[c], ni[c] + j);
+        #endif
+          }
+          fits[c] = ok;
         }
         _Pragma("clang loop unroll(disable)")
         for (int g = 0; g < K / 64; ++g) {
@@ -390,17 +452,24 @@ enum Qwen4ExpAccelQ8 {
             run[c] += fma(abs(t), THREE ? 6.0f : 5.0f, abs(tot[c]));
           }
         }
-        // sum over the groups of weight * norm + flat * |b|: non-negative terms, two bf16 factors rounded up; the final factor carries 2^-6.
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(K / 32), dextents<int32_t, 2>(K / 32, MT));
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(K / 32), dextents<int32_t, 2>(K / 32, NT));
-        constexpr auto small = matmul2d_descriptor(MT, NT, K / 32, false, true, false, matmul2d_descriptor::mode::multiply);
+        // Row factors times column factors: non-negative terms, both factors bf16 and rounded up; the final factor carries 2^-6.
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim) + m0 * uint(LIM), dextents<int32_t, 2>(LIM, MT));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl) + n0 * uint(LIM), dextents<int32_t, 2>(LIM, NT));
+        constexpr auto small = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<small, execution_simdgroups<SG>> bop;
-        auto ps = P.template slice<K / 32, MT>(0, 0); auto zs = Z.template slice<K / 32, NT>(0, 0);
+        auto ps = P.template slice<LIM, MT>(0, 0); auto zs = Z.template slice<LIM, NT>(0, 0);
         auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
         bop.run(ps, zs, ib);
         _Pragma("clang loop unroll(full)")
         for (uint16_t c = 0; c < C / 4; ++c) {
-          if (!on[c]) continue;
+          if (CHECK != 0) {
+            bool ok = fits[c];
+            for (uint16_t j = 0; j < 4; ++j) ok = ok && PLACED(ib, 4 * c + j, mi[c], ni[c] + j);
+            if (!ok) {
+              for (uint16_t j = 0; j < 4; ++j) if (HOLDS(ih, 4 * c + j)) REOPEN(4 * c + j)
+              continue;
+            }
+          } else if (!ih.is_valid_element(uint16_t(4 * c))) continue;
           const uint m = m0 + mi[c], n = n0 + ni[c];
           const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
           const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d);
@@ -408,18 +477,19 @@ enum Qwen4ExpAccelQ8 {
           const bool4 same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
           mask[m * uint(N / 4) + (n >> 2u)] = uchar((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u));
         }
+        if (CHECK != 0) for (uint i = C; i < uint(ih.get_capacity()); ++i) if (HOLDS(ih, i)) REOPEN(i)
         """
 
     /// The marked outputs again, in the fragment kernel's order: 32 lanes of eight columns, then pairs of lanes.
     private static let redoSource = """
         const uint lane = thread_index_in_simdgroup, m = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * uint(32 * SPAN);
-        uint open[SPAN]; uint any_open = 0u;
+        uint open[SPAN]; uint any_open = 0u, every = 0xffffffffu;
         _Pragma("clang loop unroll(full)")
         for (uint p = 0; p < uint(SPAN); ++p) {
           const uint nb = first + p * 32u;
           const uint own = lane < 8u && nb < uint(N) ? uint(mask[m * uint(N / 4) + (nb >> 2u) + lane]) << (lane * 4u) : 0u;
           open[p] = simd_or(own); any_open |= open[p];
-          if (nb < uint(N)) y[m * uint(N) + nb + lane] = y1[m * uint(N) + nb + lane];
+          if (nb < uint(N)) { every &= open[p]; y[m * uint(N) + nb + lane] = y1[m * uint(N) + nb + lane]; }
         }
         simdgroup_barrier(mem_flags::mem_device);
         if (any_open == 0u) return;
@@ -433,24 +503,32 @@ enum Qwen4ExpAccelQ8 {
           float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w; sm[i] = s;
         }
         uint p = 0u, bits = open[0];
-        while (true) {
-          while (bits == 0u) { if (++p >= uint(SPAN)) return; bits = open[p]; }
-          const uint n = first + p * 32u + ctz(bits); bits &= bits - 1u;
-          const device int8_t* wr = w + n * uint(K) + lane * 8u;
-          const uint c0 = n * uint(K / 64) + (lane >> 3u);
-          float sum = 0.0f;
-          _Pragma("clang loop unroll(full)")
-          for (uint i = 0; i < uint(K / 256); ++i) {
-            const float4 xa = float4(as_type<bfloat4>(xw[i].xy)), xc = float4(as_type<bfloat4>(xw[i].zw));
-            const uint2 ww = *(const device uint2*)(wr + i * 256u) ^ 0x80808080u;   // back to the unsigned codes
-            // Products first, as the engine's kernel: a product that overflows must overflow here too.
-            const float4 pa = xa * float4(as_type<uchar4>(ww.x)), pc = xc * float4(as_type<uchar4>(ww.y));
-            float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
-            sum += fma(float(sc[c0 + i * 4u]), q, sm[i] * float(bi[c0 + i * 4u]));   // the engine kernel's contraction
-          }
-          sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4);
-          sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16);
-          if (lane == 0u) y[m * uint(N) + n] = bfloat(sum);
+        #define RECOMPUTE(OCTET) \\
+        while (true) { \\
+          while (bits == 0u) { if (++p >= uint(SPAN)) return; bits = open[p]; } \\
+          const uint n = first + p * 32u + ctz(bits); bits &= bits - 1u; \\
+          const device int8_t* wr = w + n * uint(K) + lane * 8u; \\
+          const uint c0 = n * uint(K / 64) + (lane >> 3u); \\
+          float sum = 0.0f; \\
+          _Pragma("clang loop unroll(full)") \\
+          for (uint i = 0; i < uint(K / 256); ++i) { \\
+            const float4 xa = float4(as_type<bfloat4>(xw[i].xy)), xc = float4(as_type<bfloat4>(xw[i].zw)); \\
+            const uint2 ww = *(const device uint2*)(wr + i * 256u) ^ 0x80808080u; \\
+            const float4 wa = float4(as_type<uchar4>(ww.x)), wc = float4(as_type<uchar4>(ww.y)); \\
+            float q; OCTET \\
+            sum += fma(float(sc[c0 + i * 4u]), q, sm[i] * float(bi[c0 + i * 4u])); \\
+          } \\
+          sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); \\
+          sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16); \\
+          if (lane == 0u) y[m * uint(N) + n] = bfloat(sum); \\
         }
+        #define APART const float4 pa = xa * wa, pc = xc * wc; q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
+        #define CHAIN q = xa.x * wa.x; q = fma(xa.y, wa.y, q); q = fma(xa.z, wa.z, q); q = fma(xa.w, wa.w, q); \\
+          q = fma(xc.x, wc.x, q); q = fma(xc.y, wc.y, q); q = fma(xc.z, wc.z, q); q = fma(xc.w, wc.w, q);
+        // A bf16 times a byte is exact, so fusing it into the addition changes nothing, unless the product alone would overflow. A row
+        // with a value of 2^60 or more has a group that is not usable, and then all its outputs are open: one that is not rules that out.
+        if (every != 0xffffffffu) { RECOMPUTE(CHAIN) }
+        // Products first, as the engine's kernel: a product that overflows must overflow here too.
+        RECOMPUTE(APART)
         """
 }

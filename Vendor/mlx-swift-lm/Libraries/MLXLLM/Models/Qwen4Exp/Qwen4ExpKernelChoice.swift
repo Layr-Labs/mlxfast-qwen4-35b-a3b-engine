@@ -195,6 +195,9 @@ enum Qwen4ExpKernelChoice {
         "expert tail balanced4 vs parallelR2 rows=2": false,
         "expert tail balanced4 vs parallelR2 rows=3": false,
         "expert tail balanced4 vs parallelR2 rows=4": false,
+        // Scale and bias in one word: 0.970x over 245 loads, below 1 in 221 of them. The wide tail is built on the same table,
+        // so a load that kept two tables here also lost the wide forms that need one.
+        "pair tail cold sb vs dense": true,
         // One launch for both windows' routers; its bits are still compared.
         "pair router two inputs": true,
         // Fixed weight-reusing 8-row paired HC mixers (16 KiB TGP, 513-TG upmix);
@@ -322,6 +325,13 @@ enum Qwen4ExpKernelChoice {
         // Won 3 of 22 short races; forced on against off it was 0.28 % faster on a
         // whole 128-row decode (2+2 loads).
         "gdn paired rows=128": true,
+        // The busy experts on the matrix units: forced on against off in whole decodes.
+        "routed experts on the matrix units 104": true,
+        "routed experts on the matrix units 128": true,
+        // The same for their down projection. Replayed with each launch on its own layer's weights: 243 -> 220 us at 128
+        // rows, 199 -> 193 at 104, against the packets with fractional codes.
+        "routed down on the matrix units 104": true,
+        "routed down on the matrix units 128": true,
         // Dense Q8 and KVI fragments: the default tile.
         "wide KVI fragments 104 p1q4": true,
         "wide KVI fragments 128 p2q2": true,

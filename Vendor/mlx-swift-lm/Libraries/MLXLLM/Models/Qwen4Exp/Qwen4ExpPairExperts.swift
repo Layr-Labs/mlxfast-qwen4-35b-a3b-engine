@@ -1008,6 +1008,10 @@ extension Qwen4ExpPairExperts {
                 plan.boundCoefficients = pair.bank.lookup(routed.scales, routed.biases)
                 plan.boundRows = plan.packedRows?.bank.lookup(routed.weight)
             }
+            if let accel = plan.accel {
+                let routed = banks.routed.gateUp
+                plan.accel?.bound = accel.table(routed.weight, routed.scales, routed.biases)
+            }
             if var matrix = plan.matrix {
                 let g = banks.gate, u = banks.up
                 matrix.bound = matrix.lookup([g.weight, g.scales, g.biases, u.weight, u.scales, u.biases])
@@ -1036,6 +1040,7 @@ extension Qwen4ExpPairExperts {
         else { return nil }
         let f: [MLXArray]
         var packets: [MLXArray]?
+        var cut: Qwen4ExpAccelFront.Routed?
         if let gf = plans?.front ?? Qwen4ExpWideGroupFront.served(rows: rows) {
             var inputs = [x]
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
@@ -1044,6 +1049,7 @@ extension Qwen4ExpPairExperts {
             guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs) else { return nil }
             f = grouped.outputs
             packets = grouped.packets
+            cut = grouped.routed
         } else {
             guard let sf = runWideFront(sel.front, route: sel.route, sums: sel.sums, sharedFour: sel.sharedFour, banks: banks, x: x, logits: logits) else { return nil }
             f = sf
@@ -1068,7 +1074,7 @@ extension Qwen4ExpPairExperts {
         let out = (plans?.tail ?? Qwen4ExpWideGroupTail.served(rows: rows))
             .flatMap {
                 Qwen4ExpWideGroupTail.run(
-                    $0, tailInputs, packets: packets,
+                    $0, tailInputs, packets: packets, routed: cut,
                     original: sel.sb20i ? (banks.routed.down.scales, banks.routed.down.biases) : nil)
             }.map { [$0] } ?? sel.tail(tailInputs)
         guard out.count == 1 else { return nil }
@@ -1083,6 +1089,8 @@ extension Qwen4ExpPairExperts {
         var report = [String](), anySB = false, anySB20i = false
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
         var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
+        var accelTables: Qwen4ExpAccelFront.Tables?
+        var accelTailTables: Qwen4ExpAccelTail.Tables?
         var packedDown: Qwen4ExpWideGroupTail.DownPairs?
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
@@ -1190,7 +1198,7 @@ extension Qwen4ExpPairExperts {
                     let sf = sel.front, sr = sel.route, ss = sel.sums, ssh4 = sel.sharedFour
                     Qwen4ExpWideGroupFront.prepare(
                         model.layers.map(\.mlp), rows: rows, resident: &gateUpCoefficients,
-                        rowTiles: &rowTiles, sharedBank: frontBank,
+                        rowTiles: &rowTiles, accelTables: &accelTables, sharedBank: frontBank,
                         stock: { a in
                             if let route = sr, let sh4 = ssh4 {
                                 let r = route([a[13]])
@@ -1217,9 +1225,20 @@ extension Qwen4ExpPairExperts {
                             }
                             return sf(a)
                         })
+                    if let route = Qwen4ExpWideGroupFront.served(rows: rows)?.accel?.route {
+                        Qwen4ExpWideGroupTail.accelerate(experts, rows: rows, cut: route, tables: &accelTailTables)
+                    }
                     if Qwen4ExpWideGroupFront.served(rows: rows) != nil {
                         for l in model.layers { l.wideExperts.reset(windows: n) }
-                        let groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        var groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        if !groupedOK, Qwen4ExpWideGroupTail.dropAccel(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
+                        if !groupedOK, Qwen4ExpWideGroupFront.dropAccel(rows: rows) {
+                            for l in model.layers { l.wideExperts.reset(windows: n) }
+                            groupedOK = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
+                        }
                         if !groupedOK {
                             _ = Qwen4ExpWideGroupFront.drop(rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }
