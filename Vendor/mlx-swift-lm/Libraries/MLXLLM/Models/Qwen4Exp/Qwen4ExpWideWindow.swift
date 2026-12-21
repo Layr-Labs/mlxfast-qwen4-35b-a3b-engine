@@ -985,12 +985,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                         return true
                     }) ?? false
                 }
-                func makeWideQ8(_ w: Int, r: Int, f32x: Int, parts: Int = 1) -> MLXFast.MLXFastKernel.Launch {
+                func makeWideQ8(_ w: Int, r: Int, f32x: Int, parts: Int = 1, hoist: Int = 0) -> MLXFast.MLXFastKernel.Launch {
                     let sg = w / 4
                     return wideQ8PairKernel.prepare(
                         template: [
                             ("T", DType.bfloat16), ("W", w), ("K", k), ("N", n),
-                            ("R", r), ("TPG", 4), ("HOIST", 0), ("F32X", f32x), ("PARTS", parts),
+                            ("R", r), ("TPG", 4), ("HOIST", hoist), ("F32X", f32x), ("PARTS", parts),
                         ],
                         grid: (32, sg * (n / r), 1), threadGroup: (32, sg / parts, 1),
                         outputShapes: [[1, w, n]], outputDTypes: [.bfloat16])
@@ -1079,14 +1079,29 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                     var cands: [(String, MLXFast.MLXFastKernel.Launch)] = [
                         ("single4", makeWideQ8(w, r: 4, f32x: 1)),
                     ]
+                    if k % 2048 == 0 {
+                        cands.append(("pair4_h1", makeWideQ8(w, r: 4, f32x: 1, hoist: 1)))
+                    }
                     if n >= 2048, n % 8 == 0 {
                         cands.append(("single8_f32x", makeWideQ8(w, r: 8, f32x: 1)))
                         cands.append(("single8_bf16", makeWideQ8(w, r: 8, f32x: 0)))
+                        if k % 2048 == 0 {
+                            cands.append(("pair8_h1", makeWideQ8(w, r: 8, f32x: 0, hoist: 1)))
+                        }
                         if stripedQ8 {
                             let parts = w == 24 ? 3 : (w == 128 ? 4 : (k == 2048 ? 13 : 2))
                             cands.append(("stripe8", makeWideQ8(w, r: 8, f32x: 1, parts: parts)))
                             if w == 128 {
                                 cands.append(("stripe8_p2", makeWideQ8(w, r: 8, f32x: 1, parts: 2)))
+                            }
+                            if w == 24 {
+                                cands.append(("stripe8_p2", makeWideQ8(w, r: 8, f32x: 1, parts: 2)))
+                                cands.append(("stripe8_p6", makeWideQ8(w, r: 8, f32x: 1, parts: 6)))
+                            } else if w == 104 {
+                                cands.append(("stripe8_p26", makeWideQ8(w, r: 8, f32x: 1, parts: 26)))
+                                if k == 4096 {
+                                    cands.append(("stripe8_p13", makeWideQ8(w, r: 8, f32x: 1, parts: 13)))
+                                }
                             }
                         }
                     }
@@ -1184,10 +1199,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         } else if w == 104 || w == 128 {
             specs.append(("wf_r4_t8_f32", 4, 8, 1))
             specs.append(("wf_r4_t8_bf16", 4, 8, 0))
+            specs.append(("r4_t4_f32", 4, 4, 1))
+            specs.append(("r4_t4_bf16", 4, 4, 0))
             if n >= 2048 && n % 8 == 0 {
                 specs.append(("r8_t4_bf16", 8, 4, 0))
-            } else {
-                specs.append(("r4_t4_f32", 4, 4, 1))
             }
         }
         func identical(_ cand: Launch) -> Bool {

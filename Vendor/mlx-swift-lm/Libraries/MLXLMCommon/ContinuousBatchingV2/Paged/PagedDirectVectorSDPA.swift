@@ -3446,6 +3446,9 @@ enum PagedDirectVectorSDPA {
                     ("h2_bf", 2, 2, 2), ("h1_f32", 1, 1, 2),
                     ("h2_f32_r4", 2, 1, 4), ("h4_bf_r4", 4, 2, 4),
                     ("h1_f32_r4", 1, 1, 4),
+                    ("h4_f32", 4, 1, 2), ("h4_f32_r4", 4, 1, 4),
+                    ("h2_bf_r4", 2, 2, 4), ("h1_bf", 1, 2, 2),
+                    ("h1_bf_r4", 1, 2, 4),
                 ]
                 var verified = [(name: String, launch: MLXFast.MLXFastKernel.Launch)]()
                 for sp in regSpecs {
