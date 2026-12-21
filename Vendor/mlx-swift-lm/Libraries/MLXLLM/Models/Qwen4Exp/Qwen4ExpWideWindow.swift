@@ -1889,6 +1889,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
 
     static func attentionProjections(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (query: MLXArray, keys: [MLXArray])? {
         let w = rows
+        if let y = Qwen4ExpAccelQ8.serveQSA(a, x) { return y }
         let (split, joint) = stateLock.withLock { (splitQSA[w], qsaSet[w]) }
         if let split, let y = split.apply(a, x) {
             Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
@@ -2050,6 +2051,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             say("W=\(w) \(served)")
         }
         stateLock.withLock { splitQSA = kept }
+        Qwen4ExpAccelQ8.prepareQSA(all, widths: CBv2CopiedWide.widths) { w, a, x in
+            if let s = kept[w], let y = s.apply(a, x) { return y }
+            if let j = joint[w], let y = j.apply(a, x) { return y }
+            let q = applyWideQ8(a.qProj, x, plain: true) ?? Qwen4ExpAffineQMM.apply(a.qProj, x)
+            guard let ks = $rows.withValue(w, operation: { keyProjections(a, x) }) else { return [] }
+            return [q] + ks
+        }
     }
 
     private static func prepareAttention(_ all: [Qwen4ExpAttention], _ keys: [Int: KeyEntry]) {
