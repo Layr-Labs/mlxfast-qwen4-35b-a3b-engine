@@ -80,8 +80,8 @@ enum Qwen4ExpAccelQ8 {
 
     // MARK: Serving
 
-    /// The GDN input projection and the attention query.
-    static let shapes = [[2048, 12_352], [2048, 8192]]
+    /// The GDN input projection, the attention query and the GDN output projection.
+    static let shapes = [[2048, 12_352], [2048, 8192], [4096, 2048]]
     static let widths = [32, 64, 96, 104, 128]
 
     private struct Site {
