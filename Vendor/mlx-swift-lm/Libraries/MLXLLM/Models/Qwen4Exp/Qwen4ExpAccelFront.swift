@@ -38,6 +38,9 @@ enum Qwen4ExpAccelFront {
     static let widths = [104, 128]
     /// Slots of one expert that make a tile. 8 ... 17: `route` holds at most W tiles of 16 rows.
     static let least = 14
+    /// `DARKBLOOM_QWEN4_ACCEL_FRONT_TILE_POLICY` (on by default, `=0` off): after the whole 32-row blocks, a remainder of 17 ... 28
+    /// slots takes a 32-row tile (cut 16) instead of 16 rows on a tile and the rest in the packet launch (cut 28).
+    private static let wideCut = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_ACCEL_FRONT_TILE_POLICY"] != "0" ? 16 : 28
 
     // MARK: Tables
 
@@ -188,10 +191,10 @@ enum Qwen4ExpAccelFront {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // After full tiles, a nearly empty second half wastes work in both projections.
-        // Keep 16 rows on the tile and handle up to 12 suffix slots in the packet launch.
+        // Remainders above CUT take a wide tile; at CUT 28, 16 rows stay on the tile and up to 12 suffix slots go to the packet launch.
         // Every tile preceding a packet contains a multiple of four slots, so the packet lists agree.
         const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed), whole = count / 32u, over = count & 31u;
-        constexpr uint CUT = 28u;
+        constexpr uint CUT = \(wideCut)u;
         const uint wide = whole + (over > CUT ? 1u : 0u), slim = over <= CUT && over >= uint(R) ? 1u : 0u;
         const uint kept = over < uint(R) ? over : (over <= CUT && over > 16u ? over - 16u : 0u);
         const uint4 here = uint4((count + 3u) / 4u, count, (kept + 3u) / 4u, wide | (slim << 16u));

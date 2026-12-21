@@ -44,6 +44,8 @@ enum Qwen4ExpWideGroupTail {
         let form: Int
         let rows: Int
         var pairs: (projection: Launch, bank: DownPairs)?
+        /// The plain row-pair launch for layers whose tile cannot take the fractional shift.
+        var pairsUnshifted: Launch? = nil
         /// The routed projection with tiles on the matrix units; needs the front's cut.
         var accel: Qwen4ExpAccelTail.Plan? = nil
     }
@@ -75,6 +77,9 @@ enum Qwen4ExpWideGroupTail {
             guard let tile = find(w, metadata) else { return nil }
             return [tile.rows, tile.scalesAndBiases]
         }
+
+        /// Whether this layer's scales and biases allow the fractional 2^24 shift.
+        func shiftable(_ w: MLXArray, _ metadata: [MLXArray]) -> Bool { find(w, metadata)?.canShift ?? false }
 
         static func pack(_ banks: [[MLXArray]], form: Int, reusing prior: DownPairs? = nil) throws -> DownPairs? {
             let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory))
@@ -125,6 +130,23 @@ enum Qwen4ExpWideGroupTail {
 
     // Feed each threadgroup a strided sequence of packets on dense routes.
     static let loopPackets = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_LOOP")
+    /// `DARKBLOOM_QWEN4_GT_DOWNFRAC_ROT`: row pairs R2 / S2 / NR16 on 256 jobs per strip, band 128,
+    /// fractional where every bank allows the shift (plain pairs otherwise), rotated (unset or
+    /// `1`, HELD), `unrot` (same tile without the lane rotation), `race`, `force` (also admits
+    /// the 5.6 GiB pack below an 80 GiB memory cap), or `0` off.
+    static let pairedRotated: String = variantMode("DARKBLOOM_QWEN4_GT_DOWNFRAC_ROT")
+    private static func variantMode(_ name: String, unset: String = "held") -> String {
+        let r = Qwen4ExpEnvironment.snapshot[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if r.isEmpty { return unset }
+        if ["0", "off", "false", "no"].contains(r) { return "off" }
+        return ["race", "force", "unrot"].contains(r) ? r : "held"
+    }
+    /// The packed row-pair bank (40 x 144 MiB) only where the memory cap leaves room beside the
+    /// other resident tables: at least 80 GiB, or forced.
+    static var pairsRoom: Bool {
+        min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)) >= 80 << 30
+            || pairedRotated == "force"
+    }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = [Int: Launches]()
@@ -196,9 +218,11 @@ enum Qwen4ExpWideGroupTail {
     /// packet-specialized routed down (`C=1/2/3/4`, compact BF16 `xraw`, `R=4, NR=8`).
     static func splitLaunches(
         rows: Int, form: Int, r: Int, s: Int, nr: Int, packetBand: Bool = false, rotated: Bool = false,
-        rowPairs: Bool = false, fraction: Bool = false
+        rowPairs: Bool = false, fraction: Bool = false, schedule: (jobs: Int, band: Int)? = nil
     ) -> Launches? {
-        guard !rotated || (rows >= 96 && form != 2 && packetBand && r == 4 && s == 2 && nr == 16),
+        guard !rotated || (rows >= 96 && form != 2 && packetBand && nr == 16
+            && ((r == 4 && s == 2) || (r == 2 && s == 4)
+                || (schedule != nil && (r == 2 || r == 4) && (s == 2 || s == 4)))),
             enabled, splitEnabled, rows % 4 == 0, (16 ... 128).contains(rows), (0 ... 2).contains(form),
             r == 2 || r == 4, (1 ... 8).contains(s), nr >= 1, 2048 % (r * s * nr) == 0,
             let base = Qwen4ExpExpertTail.wideGroupedHeader(sb20i: form == 2)
@@ -222,9 +246,14 @@ enum Qwen4ExpWideGroupTail {
             inputNames: ["xs", "w_s", "s_s", "b_s"],
             outputNames: ["ys"], source: splitSharedSource, header: header,
             ensureRowContiguous: true)
-        guard !fraction || rowPairs || (rotated && form == 1), !rowPairs || (form == 1 && !rotated && r == 2) else { return nil }
+        guard !fraction || rowPairs || (rotated && form == 1),
+            !rowPairs || (form == 1 && r == 2 && (!rotated || schedule != nil))
+        else { return nil }
+        // MLX keys a custom kernel by name and template values, not by header: the rotated
+        // row-pair tile needs its own name.
         let routedKernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "") + (rowPairs ? "_pairs" : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
+            name: "qwen4_wide_group_tail_routed_pkt" + (fraction ? "_frac" : "")
+                + (rowPairs ? (rotated ? "_pairs_rot" : "_pairs") : (rotated ? "_rot" : "")) + suffix + (tall ? "_tall" : ""),
             inputNames: ["xr", "w_r"] + routed + ["scores", "jobs", "slots", "job_count"],
             outputNames: ["yp"], source: splitRoutedSource, header: header,
             ensureRowContiguous: true)
@@ -238,9 +267,14 @@ enum Qwen4ExpWideGroupTail {
         // For long paired projections, double the output strip and visit
         // twice as many packets per strip. Grid size is unchanged.
         let jobsPerStrip = tall ? (rowPairs && nr == 32 ? 384 : 192) : 96
-        let maxJobs = rotated ? (rows == 128 ? 384 : 320) : (packetBand ? jobsPerStrip : originalJobs)
+        // The rotated long-band shape (R2 / S4) keeps the packet-band grid (JG 192, band 64).
+        let wideRotated = rotated && r == 4
+        let maxJobs = schedule?.jobs
+            ?? (wideRotated ? (rows == 128 ? 384 : 320) : (packetBand ? jobsPerStrip : originalJobs))
         let oldBand = maxJobs % 8 == 0 && s >= 2 && tall ? 8 : 1
-        let band = rotated && rows == 128 ? 128 : (packetBand ? (tall ? 64 : 16) : oldBand)
+        let band = schedule?.band
+            ?? (wideRotated && rows == 128 ? 128 : (packetBand ? (tall ? 64 : 16) : oldBand))
+        guard schedule.map({ tall && $0.jobs > 0 && $0.band > 0 }) ?? true else { return nil }
         guard maxJobs % band == 0 else { return nil }
         let tiles = 2048 / (r * s * nr)
         return Launches(
@@ -302,7 +336,9 @@ enum Qwen4ExpWideGroupTail {
             {
                 yp = [y]
             } else if let pairs = l.pairs, let bank = pairs.bank.lookup(a[6], metadata) {
-                yp = pairs.projection([a[4], bank[0], bank[1], a[7 + routedCount], r[0], r[1], r[2]])
+                let launch = l.pairsUnshifted.map { pairs.bank.shiftable(a[6], metadata) ? pairs.projection : $0 }
+                    ?? pairs.projection
+                yp = launch([a[4], bank[0], bank[1], a[7 + routedCount], r[0], r[1], r[2]])
             } else {
                 yp = l.proj(
                     [a[4], a[6]] + metadata
@@ -343,6 +379,12 @@ enum Qwen4ExpWideGroupTail {
             report(rows, "off: banks unavailable"); return
         }
         let cases = (0 ..< 3).map { i in tailInputs(banks[i], rows: rows, route: .copy, seed: 0x4754_0000 + i) }
+        // The same inputs without the injected zeros, for timing only. A zero fails the fractional
+        // tile's magnitude test, so a quarter of zeros sends every such packet to the fallback and
+        // times a path real activations do not take. Bit checks keep `cases` and their zeros.
+        let timingCases = (0 ..< 3).map { i in
+            tailInputs(banks[i], rows: rows, route: .copy, seed: 0x4754_0000 + i, signedZeros: false)
+        }
         var notes = [String]()
         var best: Launches? = nil
         for shape in shapes {
@@ -440,6 +482,49 @@ enum Qwen4ExpWideGroupTail {
                 if won { best = alt }
                 notes.append(won ? "rotated selected" : "rotated kept incumbent")
             }
+            // The long-band shape (R2 / S4 / NR16) with the same lane rotation, after the rotated
+            // R4 / S2 shape. `DARKBLOOM_QWEN4_WIDE_TAIL_LONG_ROTATE`: unset HELD (the GPU-confirmed
+            // saving is under 1% of a host-timed tail call; the incumbent must be faster to stay);
+            // `race` a plain race; `force` after the bit check; `0` off. A failed timing sample
+            // keeps the incumbent.
+            let longRotate = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_TAIL_LONG_ROTATE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if loopPackets, rows >= 96, !["0", "off", "false", "no"].contains(longRotate ?? ""),
+                let alt = splitLaunches(
+                    rows: rows, form: form == 2 ? 0 : form,
+                    r: 2, s: 4, nr: 16, packetBand: true, rotated: true)
+            {
+                let original = form == 2 ? picks.compactMap { bankInputs($0, form: 0) } : []
+                let incumbent = best
+                let won = (try? withError { fault -> Bool in
+                    guard form != 2 || original.count == 3,
+                        try matches(alt, stock, banks, rows: rows, original: original)
+                    else { return false }
+                    try fault.check()
+                    if longRotate == "force" { return true }
+                    // Held at W104 only: at W128 the R4 incumbent is the faster shape there and must
+                    // not need to beat the held cutoff (a plain race keeps it).
+                    let held = longRotate != "race" && rows == 104
+                    var failed = false
+                    let challengerWins = try Qwen4ExpKernelChoice.preferAlternative(
+                        held ? "held: wide grouped long rotated tail \(rows)" : "wide grouped long rotated tail \(rows)",
+                        outputs: 1, timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                    ) { pick, i in
+                        let useAlt = held ? !pick : pick
+                        let dense = original.isEmpty ? nil : (original[i][4], original[i][5])
+                        // A rotated incumbent also reads the original pair.
+                        let y = useAlt ? run(alt, cases[i], original: dense)
+                            : (incumbent.flatMap { run($0, cases[i], original: $0.form == 0 ? dense : nil) }
+                                ?? stock(cases[i]).first)
+                        if y == nil { failed = true }
+                        return y.map { [$0] } ?? []
+                    }
+                    if failed { return false }
+                    return held ? !challengerWins : challengerWins
+                }) ?? false
+                if won { best = alt }
+                notes.append(won ? "long rotated selected" : "long rotated kept incumbent")
+            }
         }
         // The shared projection can absorb the final reduction, but must then
         // wait for routed output. Compare the whole tail on the selected shape.
@@ -511,8 +596,87 @@ enum Qwen4ExpWideGroupTail {
             best = fractional
             notes.append("rotated fractional codes selected")
         }
+        // Row pairs on the long-band schedule (R2 / S2 / NR16, 256 jobs, band 128), raced on the
+        // sampled banks directly against the incumbent: the packed round below is not a
+        // prerequisite. Fractional (Y) where the sample allows the shift, plain (X) otherwise.
+        // All banks are packed only after a win, under the same reserve checks; the shift is
+        // checked again on every packed bank, and layers that cannot take it use the plain
+        // launch. Lost or refused: the sample's buffers leave the cache.
+        let room = pairsRoom
+        var pairsServe = false
+        if fractional == nil, rows == 104 || rows == 128, pairedRotated != "off", room, let incumbent = best,
+            incumbent.sharedProj != nil, form != 2, incumbent.form == form,
+            Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_ROW_PAIRS"),
+            let fracAlt = splitLaunches(
+                rows: rows, form: 1, r: 2, s: 2, nr: 16, packetBand: true, rotated: pairedRotated != "unrot",
+                rowPairs: true, fraction: true, schedule: (jobs: 256, band: 128)),
+            let plainAlt = splitLaunches(
+                rows: rows, form: 1, r: 2, s: 2, nr: 16, packetBand: true, rotated: pairedRotated != "unrot",
+                rowPairs: true, schedule: (jobs: 256, band: 128))
+        {
+            let fractionOn = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION")
+            let winner = try? withError { fault -> (bank: DownPairs, fraction: Bool)? in
+                guard let sample = try packedDown ?? DownPairs.pack(banks, form: form),
+                    banks.allSatisfy({ sample.lookup($0[3], Array($0[4...])) != nil })
+                else { return nil }
+                let useFraction = fractionOn && sample.canShift
+                var trial = incumbent
+                trial.pairs = ((useFraction ? fracAlt : plainAlt).proj, sample)
+                guard try matches(trial, stock, banks, rows: rows) else { return nil }
+                try fault.check()
+                if pairedRotated != "force" {
+                    let packets = timingCases.map { incumbent.route([$0[5]]) }
+                    try checkedEval(packets.flatMap { $0 })
+                    let held = pairedRotated != "race"
+                    var failed = false
+                    let label = "wide grouped rotated pairs " + (useFraction ? "frac " : "") + "\(rows)"
+                    let challengerWins = try Qwen4ExpKernelChoice.preferAlternative(
+                        held ? "held: " + label : label,
+                        outputs: 1, timeGraphConstruction: false, trials: 20, cutoff: 0.985
+                    ) { pick, j in
+                        let useAlt = held ? !pick : pick
+                        let y = run(useAlt ? trial : incumbent, timingCases[j], packets: packets[j])
+                        if y == nil { failed = true }
+                        return y.map { [$0] } ?? []
+                    }
+                    try fault.check()
+                    if failed || !(held ? !challengerWins : challengerWins) { return nil }
+                }
+                if let packedDown { return (packedDown, useFraction) }
+                let all = blocks.compactMap { bankInputs($0, form: form) }
+                guard all.count == blocks.count,
+                    let result = try DownPairs.pack(all, form: form, reusing: sample)
+                else { return nil }
+                try fault.check()
+                // Some packed layer cannot take the shift: its plain launch serves there, so it is
+                // bit-checked too before anything is installed.
+                if useFraction, !result.canShift {
+                    var plainTrial = incumbent
+                    plainTrial.pairs = (plainAlt.proj, result)
+                    guard try matches(plainTrial, stock, banks, rows: rows) else { return nil }
+                    try fault.check()
+                }
+                return (result, useFraction)
+            }
+            Memory.clearCache()
+            if let winner {
+                packedDown = winner.bank
+                if winner.fraction {
+                    best?.pairs = (fracAlt.proj, winner.bank)
+                    best?.pairsUnshifted = winner.bank.canShift ? nil : plainAlt.proj
+                } else {
+                    best?.pairs = (plainAlt.proj, winner.bank)
+                }
+                pairsServe = true
+                notes.append("rotated pairs " + (winner.fraction ? (winner.bank.canShift ? "frac" : "frac+plain layers") : "plain")
+                    + (pairedRotated == "unrot" ? " (unrotated)" : "") + " selected")
+            } else {
+                notes.append("rotated pairs kept incumbent")
+            }
+        }
         // On uneven routes the paired rows are slower than the rotated packets: not raced once those are chosen.
-        if fractional == nil, rows == 24 || rows == 104 || rows == 128, let incumbent = best, incumbent.sharedProj != nil,
+        if fractional == nil, !pairsServe, room, (rows == 24 || rows == 104 || rows == 128), let incumbent = best,
+            incumbent.sharedProj != nil,
             form != 2, incumbent.form == form, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_ROW_PAIRS"),
             let alt = splitLaunches(
                 rows: rows, form: 1, r: 2, s: 4, nr: rows == 24 ? 16 : 32,
@@ -548,7 +712,7 @@ enum Qwen4ExpWideGroupTail {
                 notes.append("paired routed rows selected")
             }
         }
-        if (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
+        if !pairsServe, (rows == 104 || rows == 128), let current = best, let pair = current.pairs,
             pair.bank.canShift, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FRACTION"),
             let alt = splitLaunches(rows: rows, form: 1, r: 2, s: 4, nr: 32,
                 packetBand: true, rowPairs: true, fraction: true)
@@ -559,13 +723,13 @@ enum Qwen4ExpWideGroupTail {
                 // The comparison also checks conversion of half subnormals on
                 // this GPU. Keep the regular packed projection on a mismatch.
                 guard try matches(trial, stock, banks, rows: rows) else { return false }
-                let packets = cases.map { current.route([$0[5]]) }
+                let packets = timingCases.map { current.route([$0[5]]) }
                 try checkedEval(packets.flatMap { $0 })
                 let faster = try Qwen4ExpKernelChoice.preferAlternative(
                     "routed down fractional codes \(rows)", outputs: 1,
                     timeGraphConstruction: false, trials: 28, cutoff: 0.993
                 ) { use, j in
-                    run(use ? trial : current, cases[j], packets: packets[j]).map { [$0] } ?? []
+                    run(use ? trial : current, timingCases[j], packets: packets[j]).map { [$0] } ?? []
                 }
                 try fault.check()
                 return faster
@@ -819,12 +983,12 @@ enum Qwen4ExpWideGroupTail {
 
     /// Stock-order tail inputs over one layer's banks.
     private static func tailInputs(
-        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1
+        _ banks: [MLXArray], rows: Int, route: Route, seed: Int, scale: Float = 1, signedZeros: Bool = true
     ) -> [MLXArray] {
         let k = MLXRandom.split(key: MLXRandom.key(UInt64(seed)), into: 6)
         let xs = (MLXRandom.normal([1, rows, 512], key: k[0]) * scale).asType(.bfloat16)
         var xr = (MLXRandom.normal([rows * 8, 512], key: k[1]) * scale).asType(.bfloat16)
-        if seed % 2 == 0 {
+        if signedZeros, seed % 2 == 0 {
             // Exact zeros of both signs.
             let u = MLXRandom.uniform(low: Float(0), high: Float(1), [rows * 8, 512], key: k[2])
             xr = which(u .< Float(0.25), MLXArray(Float(-0.0)).asType(.bfloat16), xr)
@@ -1295,7 +1459,7 @@ enum Qwen4ExpWideGroupTail {
             _Pragma("clang loop unroll(full)")
             for (uint r = 0; r < uint(R); ++r) {
               #if defined(GT_ROW_PAIRS)
-              const uint2 pw = r == 0 ? weights.xy : weights.zw;
+              const uint2 pw = (r ^ rowMask) == 0u ? weights.xy : weights.zw;
               #else
               const uint2 pw = uint2(*(const device packed_uint2*)(w_r + (first + (r ^ rowMask)) * 64u + lane * 2u));
               #endif
@@ -1304,7 +1468,7 @@ enum Qwen4ExpWideGroupTail {
               const float sc = float(s_r[g]), bi = float(b_r[g]);
         #elif GT_FORM == 1
               #if defined(GT_ROW_PAIRS)
-              const ushort2 pr = as_type<ushort2>(meta[r]);
+              const ushort2 pr = as_type<ushort2>(meta[r ^ rowMask]);
               #else
               const ushort2 pr = as_type<ushort2>(sb_r[(first + (r ^ rowMask)) * 8u + (lane >> 2)]);
               #endif
