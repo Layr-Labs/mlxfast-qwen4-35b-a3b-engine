@@ -334,6 +334,15 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["state_in", "tape", "tape_gb"],
         outputNames: ["y", "state_final"], source: pairSource, header: header + "\n#define QWEN4_PAIR_PREFETCH 1\n",
         ensureRowContiguous: true)
+    private static func pairedStore(_ opening: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: opening ? "qwen4_gdn_opening_store" : "qwen4_gdn_wide_store",
+            inputNames: ["state_in", "tape", "tape_gb"], outputNames: ["y", "state_final"],
+            source: pairSource,
+            header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n#define QWEN4_PAIR_STORE 1\n"
+                + (opening ? "#define QWEN4_PAIR_PREFETCH 1\n" : ""),
+            ensureRowContiguous: true)
+    }
     private static let norm = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_split_norm", inputNames: ["yr", "zg", "nw", "eps"],
         outputNames: ["y", "y_sums"], source: normSource, header: header,
@@ -460,6 +469,33 @@ enum Qwen4ExpGDNWideSplit {
                 return wins ? trial : nil
             }
             if let pick { lock.withLock { launches[w] = (makeTape, pick, normalize) } }
+            guard w == 24 || w == 104 || w == 128,
+                Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PAIR_STORE")
+            else { return }
+            let active = pick ?? prior
+            let stored = try withError { error -> Launch? in
+                let rows = makeTape(inputs)
+                guard rows.count == 3 else { return nil }
+                let args = [state, rows[1], rows[2]]
+                let trial = pairedStore(opening).prepare(
+                    template: [("T", DType.bfloat16), ("S", w)],
+                    grid: (32, 32, 32), threadGroup: (32, opening ? 1 : 2, 1),
+                    outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
+                    outputDTypes: [.bfloat16, .float32])
+                let reference = active(args), got = trial(args)
+                try error.check()
+                guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "gdn paired store rows=\(w)", outputs: 8,
+                    timeGraphConstruction: false, trials: 31, cutoff: 0.995
+                ) { alt, _ in
+                    let run = alt ? trial : active
+                    return run(args) + run(args) + run(args) + run(args)
+                }
+                try error.check()
+                return wins ? trial : nil
+            }
+            if let stored { lock.withLock { launches[w] = (makeTape, stored, normalize) } }
         } catch {
             Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
         }
@@ -872,7 +908,15 @@ enum Qwen4ExpGDNWideSplit {
           inputs[L-1]=vp[3u*n*HV*D+loc];
         #endif
           const float mine = reduce(out);
+        #if defined(QWEN4_PAIR_STORE)
+          // Even and odd lanes produce neighboring BF16 values. One aligned
+          // write per pair, after both lanes have rounded their own result.
+          const ushort vout = as_type<ushort>(static_cast<T>(mine));
+          const ushort adjacent = simd_shuffle_xor(vout, ushort(1));
+          if (cl == 0) *(device ushort2*)yp = ushort2(vout, adjacent);
+        #else
           if (cl < R) *yp = static_cast<T>(mine);
+        #endif
           yp += HV * D;
         }
         device float* so = state_final + (hv * D + row) * D;
