@@ -24,28 +24,32 @@ enum Qwen4ExpDecodeCommandBuffers {
     /// Dispatches per command buffer unless overridden: Inkling2's measured
     /// value for a hybrid model whose expert banks pass MLX's input bound.
     static let defaultOperations = 400
+    /// Wide copied-verify rounds are shorter than plain decode; a smaller
+    /// buffer lets the CPU encode further ahead of the GPU.
+    static let wideDefaultOperations = 128
 
     /// A whole number of operations; 0 or less is nil (MLX's defaults); unset
-    /// or anything else is `defaultOperations`.
-    static func operations(_ raw: String?) -> Int? {
+    /// or anything else is `fallback`.
+    static func operations(_ raw: String?, fallback: Int = defaultOperations) -> Int? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
             let value = Int(raw)
-        else { return defaultOperations }
+        else { return fallback }
         return value > 0 ? value : nil
     }
 
-    static func limits(_ raw: String?) -> GPU.CommandBufferLimits? {
-        operations(raw).map { GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20) }
+    static func limits(_ raw: String?, fallback: Int = defaultOperations) -> GPU.CommandBufferLimits? {
+        operations(raw, fallback: fallback).map { GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20) }
     }
 
     /// Read once per process. `DARKBLOOM_QWEN4_DECODE_CB_OPS=0` restores MLX's
     /// defaults for plain decode; `DARKBLOOM_QWEN4_MTP_CB_OPS=0` for narrow MTP;
-    /// `DARKBLOOM_QWEN4_WIDE_MTP_CB_OPS=0` for single-row 32-row copied-verify
+    /// `DARKBLOOM_QWEN4_WIDE_MTP_CB_OPS=0` for single-row wide copied-verify
     /// rounds (their 270 MB expert banks otherwise cut a buffer after almost
-    /// every MoE projection).
+    /// every MoE projection). Wide MTP defaults to 128 operations; `=400`
+    /// restores the previous default.
     static let decode = limits(ProcessInfo.processInfo.environment[decodeKey])
     static let mtp = limits(ProcessInfo.processInfo.environment[mtpKey])
-    static let wideMTP = limits(ProcessInfo.processInfo.environment[wideMTPKey])
+    static let wideMTP = limits(ProcessInfo.processInfo.environment[wideMTPKey], fallback: wideDefaultOperations)
 
     /// Tests only: replaces the environment's choice for both kinds of step
     /// (`.some(nil)` keeps MLX's defaults). Set it only from a serialized test

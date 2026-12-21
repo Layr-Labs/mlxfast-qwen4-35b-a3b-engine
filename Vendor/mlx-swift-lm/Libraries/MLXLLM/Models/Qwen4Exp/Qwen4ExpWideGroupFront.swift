@@ -49,11 +49,25 @@ enum Qwen4ExpWideGroupFront {
         var sharedFour: Launch?
         /// `[y, yl]` consuming `prep`'s 8-column `sums8` with multi-SG row striping.
         var sharedFourSum8: Launch?
+        /// `[y, yl]` on 8x8 matrices from `prep`'s `sums8`; nil: the tiles above.
+        var sharedMatrix: Qwen4ExpSharedFragments.Plan?
+        /// The `prep` it replaced, served with the tiles above when a layer's
+        /// table is not bound; nil: `prep` is the incumbent's.
+        var incumbentPrep: Launch?
         var prep: Launch
         let proj: Launch
         let rows: Int
         let packetBand: Int
         var paired: (projection: Launch, bank: Coefficients)?
+
+        /// These launches without the matrix shared expert: its incumbent's.
+        var incumbent: Launches {
+            var l = self
+            l.sharedMatrix = nil
+            if let prep = incumbentPrep { l.prep = prep }
+            l.incumbentPrep = nil
+            return l
+        }
     }
 
     /// The four scale/bias pairs consumed at one position of a packet tile,
@@ -355,6 +369,15 @@ enum Qwen4ExpWideGroupFront {
         guard x.shape == [1, l.rows, 2048], x.dtype == .bfloat16,
             logits.size == l.rows * 256, logits.dtype == .bfloat16
         else { return nil }
+        // Bind the layer's matrix table first, the same way eagerly and in a
+        // trace; unbound, serve the incumbent launches unchanged.
+        let matrix: (plan: Qwen4ExpSharedFragments.Plan, table: [MLXArray])?
+        if let plan = l.sharedMatrix {
+            guard let table = plan.bind(a) else { return runWithPackets(l.incumbent, a) }
+            matrix = (plan, table)
+        } else {
+            matrix = nil
+        }
         let rs = l.router([logits])
         guard rs.count == 2 else { return nil }
         let ids = rs[0], scores = rs[1]
@@ -363,18 +386,23 @@ enum Qwen4ExpWideGroupFront {
         var shared = [MLXArray]()
         let scaled: [MLXArray]
         let packets: [MLXArray]
-        if let fourSum8 {
+        if fourSum8 != nil || matrix != nil {
             scaled = l.prep([x])
             guard scaled.count == 3 else { return nil }
+            func sum8Shared(_ input: MLXArray) -> [MLXArray] {
+                let args = [input, scaled[2]] + a[1 ..< 10]
+                if let matrix { return matrix.plan.apply(args, table: matrix.table) }
+                return fourSum8.map { $0(args) } ?? []
+            }
             if !sharedLate {
-                shared = fourSum8([x, scaled[2]] + a[1 ..< 10])
+                shared = sum8Shared(x)
                 guard shared.count == 2 else { return nil }
             }
             packets = l.route([ids])
             guard packets.count == 3 else { return nil }
             if shared.isEmpty {
                 let late = depends(input: x, dependencies: [packets[0], scaled[0]])
-                shared = fourSum8([late, scaled[2]] + a[1 ..< 10])
+                shared = sum8Shared(late)
                 guard shared.count == 2 else { return nil }
             }
         } else {
@@ -486,6 +514,9 @@ enum Qwen4ExpWideGroupFront {
                 }) ?? false
                 if faster { l = candidate }
             }
+        }
+        if Qwen4ExpSharedFragments.available() {
+            l = sharedFragments(l, blocks, banks, cases, rows: rows, stock: stock)
         }
         let wins = (try? withError { _ in
             try Qwen4ExpKernelChoice.preferAlternative(
@@ -790,6 +821,75 @@ enum Qwen4ExpWideGroupFront {
             outputDTypes: [.bfloat16, .float32, .float32])
         candidate.sharedFourSum8 = sh8
         return candidate
+    }
+
+    /// `plan` with the shared expert on matrices, its prep writing `sums8`.
+    static func matrixVariant(_ plan: Launches, _ matrix: Qwen4ExpSharedFragments.Plan) -> Launches {
+        var candidate = plan
+        if plan.sharedFourSum8 == nil {
+            candidate.prep = prepSum8Kernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (128, plan.rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, plan.rows, 2048], [plan.rows, 128], [plan.rows, 256]],
+                outputDTypes: [.bfloat16, .float32, .float32])
+        }
+        candidate.sharedMatrix = matrix
+        candidate.incumbentPrep = plan.sharedFourSum8 == nil ? plan.prep : nil
+        return candidate
+    }
+
+    /// Bit-check and race each matrix shape on the three layers' banks, then
+    /// serve the winner from the bank of every layer, checked again.
+    private static func sharedFragments(
+        _ incumbent: Launches, _ blocks: [Qwen35SparseMoeBlock], _ banks: [[MLXArray]],
+        _ cases: [[MLXArray]], rows: Int, stock: ([MLXArray]) -> [MLXArray]
+    ) -> Launches {
+        var l = incumbent
+        let seed: Qwen4ExpSharedFragments.Bank?
+        do {
+            seed = try withError { _ in try Qwen4ExpSharedFragments.Bank.pack(banks) }
+        } catch {
+            report(rows, "shared fragments: pack error \(String(describing: error).prefix(200))")
+            return incumbent
+        }
+        guard let seed else {
+            report(rows, "shared fragments: bank unavailable")
+            return incumbent
+        }
+        var notes = [String]()
+        for shape in Qwen4ExpSharedFragments.shapes {
+            guard let plan = Qwen4ExpSharedFragments.plan(rows: rows, p: shape.p, g: shape.g, bank: seed)
+            else { continue }
+            let candidate = matrixVariant(incumbent, plan)
+            let prior = l
+            let exact = (try? withError { _ in try matches(candidate, stock, banks, rows: rows) }) ?? false
+            guard exact else { notes.append("\(plan.label) MISMATCH"); continue }
+            let faster = (try? withError { _ in
+                try Qwen4ExpKernelChoice.preferAlternative(
+                    "wide shared fragments \(plan.label) rows \(rows)", outputs: 5,
+                    timeGraphConstruction: false, trials: 12, cutoff: 0.985
+                ) { alt, i in run(alt ? candidate : prior, cases[i]) ?? [] }
+            }) ?? false
+            notes.append("\(plan.label) bit-exact \(faster ? "selected" : "kept")")
+            if faster { l = candidate }
+        }
+        guard let chosen = l.sharedMatrix else {
+            report(rows, "shared fragments: " + notes.joined(separator: ", "))
+            return incumbent
+        }
+        let served = (try? withError { _ -> Launches? in
+            let all = blocks.compactMap { bankInputs($0) }
+            guard all.count == blocks.count,
+                let full = try Qwen4ExpSharedFragments.residentBank(all, seed: seed),
+                let shape = Qwen4ExpSharedFragments.shapes.first(where: { "p\($0.p)g\($0.g)" == chosen.label }),
+                let plan = Qwen4ExpSharedFragments.plan(rows: rows, p: shape.p, g: shape.g, bank: full)
+            else { return nil }
+            let final = matrixVariant(incumbent, plan)
+            return try matches(final, stock, banks, rows: rows) ? final : nil
+        }) ?? nil
+        notes.append(served == nil ? "all-layer bank unavailable, off" : "all layers packed")
+        report(rows, "shared fragments: " + notes.joined(separator: ", "))
+        return served ?? incumbent
     }
 
     private static let sharedFourSum8Header = """
