@@ -174,6 +174,7 @@ final class Qwen4ExpMTPContextCopy {
         let length: Int
     }
     private var lastLongAnchor: Anchor?
+    static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
     /// After a long verbatim copy, an edit can skip a short run in
@@ -195,9 +196,16 @@ final class Qwen4ExpMTPContextCopy {
         let token = tokens[tail]
         guard first < last, tokens[first] != token,
             let at = tokens[(first + 1)...last].firstIndex(of: token),
-            !tokens[(at + 1)..<tail].contains(token),
-            !tokens[..<at].contains(token)
+            !tokens[(at + 1)..<(last + 1)].contains(token)
         else { return nil }
+        // A token elsewhere in the document only competes if the ordinary
+        // realignment can reach it. Check both directions from the mismatch.
+        if Self.localResume {
+            let low = max(0, first - Self.realignWindow)
+            guard !tokens[low..<first].contains(token) else { return nil }
+        } else if tokens[..<at].contains(token) || tokens[(last + 1)..<tail].contains(token) {
+            return nil
+        }
         var source = anchor.sourceEnd
         var target = anchor.targetEnd
         while source >= 0, tokens[source] == tokens[target] {
@@ -257,55 +265,6 @@ final class Qwen4ExpMTPContextCopy {
         // A common start in repeated rows is weak evidence for extending.
         guard let selected, selected.count >= 6 else { return nil }
         let start = selected.startIndex
-        let key = Self.key(tokens[start], tokens[start + 1], tokens[start + 2])
-        if let matches = index[key], matches.count >= 3 {
-            if matches.count > Self.candidates { return nil }
-            var occurrences = 0
-            for raw in matches {
-                let end = Int(raw)
-                guard end + 3 < tokens.count else { continue }
-                if tokens[end + 1] == tokens[start + 3],
-                    tokens[end + 2] == tokens[start + 4], tokens[end + 3] == tokens[start + 5]
-                {
-                    occurrences += 1
-                    if occurrences >= 3 { return nil }
-                }
-            }
-        }
-        return selected
-    }
-
-    /// Pre-carry mirror of `unambiguousOpening`: called at the end of prompt
-    /// prefill (one token before the carry is appended). Matches `minLength`
-    /// and `requiredRun` one token earlier and checks the identical post-carry
-    /// 6-gram starting at `selected.startIndex + 1` (`end + 2`), so any prompt
-    /// whose post-carry `unambiguousOpening` succeeds is guaranteed to pass.
-    func unambiguousOpeningPreCarry(
-        minLength: Int, lookahead: Int, margin: Int, requiredRun: Int = 0
-    ) -> ArraySlice<Int32>? {
-        let tail = tokens.count - 1
-        guard quiet == 0, minLength >= Self.enterMatch, tail >= minLength, lookahead > 0,
-            margin >= 0, let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return nil }
-        var selected: ArraySlice<Int32>?
-        var seen = 0
-        for raw in ends.reversed() {
-            let end = Int(raw)
-            if end >= tail { continue }
-            seen += 1
-            if seen > Self.candidates { return nil }
-            var length = 3
-            while end >= length && tokens[end - length] == tokens[tail - length] { length += 1 }
-            guard length >= minLength else { continue }
-            guard length >= requiredRun, (tail - end) - length - 2 >= lookahead + margin else {
-                return nil
-            }
-            let next = tokens[(end + 1)...(end + lookahead)]
-            if let selected, !selected.elementsEqual(next) { return nil }
-            selected = next
-        }
-        guard let selected, selected.count >= 7 else { return nil }
-        let start = selected.startIndex + 1
         let key = Self.key(tokens[start], tokens[start + 1], tokens[start + 2])
         if let matches = index[key], matches.count >= 3 {
             if matches.count > Self.candidates { return nil }

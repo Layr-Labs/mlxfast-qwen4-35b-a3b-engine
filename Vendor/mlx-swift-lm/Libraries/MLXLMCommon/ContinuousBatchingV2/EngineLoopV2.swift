@@ -5470,7 +5470,6 @@ public final class EngineLoopV2: @unchecked Sendable {
         var nonFiniteIndices = Set<Int>()
         func readback() {
             if let readback = step.sampledReadback {
-                mtpPrewarmOpening(step, while: readback)
                 CBv2ReadbackSpin.spinUntilAvailable([readback])
                 (host, nonFiniteIndices) = CBv2NonFiniteLogits.split(
                     readback.asArray(Int32.self), rows: step.sampledRows.count)

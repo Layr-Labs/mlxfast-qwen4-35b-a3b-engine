@@ -482,7 +482,6 @@ builtPlanes = fb
 }
 guard let planes = builtPlanes else { return nil }
 var routes: [Int: Route] = [:]
-var verifiedRoute4: Route? = nil
 for rows in 2 ... 4 {
 var route = split
 ? Self.route3(rows: rows, limit: limit)
@@ -613,7 +612,6 @@ FileHandle.standardError.write(Data(
 }
 }
 if !served { guard try verifyAgainstFull(route) else { continue } }
-if rows == 4 { verifiedRoute4 = route }
 // The first three probes have a clear winner, as accepted text does.
 let label = split
 ? "plane head 3 bits rows=\(rows)"
@@ -635,7 +633,7 @@ guard !routes.isEmpty else { return nil }
 var pair8: Pair8? = nil
 if v3, Self.pair8Enabled, Qwen4ExpHCPrefillNax.available,
 Qwen4ExpCopyPrefix.enabledByEnvironment, Qwen4ExpCopyPrefix.adjacentLayers > 0,
-Qwen4ExpCopyPrefix.pairLast, let route4 = routes[4] ?? verifiedRoute4
+Qwen4ExpCopyPrefix.pairLast, let route4 = routes[4]
 {
 pair8 = Self.preparePair8(
 sources: sources, planes: planes, route4: route4, limit: limit, full: full)
@@ -3288,9 +3286,11 @@ let tShift = tileN == 64 ? 4 : 5, ltMask = tileN / 4 - 1
         }
         """
 private static func columnScan(_ groups: Int) -> MLXFast.MLXFastKernel {
+// The epilogue consumes eight adjacent lanes per row. Each extra
+// SIMD group therefore covers four more rows before the next pass.
 let source = groups == 4 ? scanWide32Columns : scanWide32Columns
-    .replacingOccurrences(of: "simdgroups<4>", with: "simdgroups<2>")
-    .replacingOccurrences(of: "t += 16u", with: "t += 8u")
+    .replacingOccurrences(of: "simdgroups<4>", with: "simdgroups<\(groups)>")
+    .replacingOccurrences(of: "t += 16u", with: "t += \(groups * 4)u")
 return MLXFast.metalKernel(
 name: "qwen4_plane_head_scan_wide_n32_s\(groups)",
 inputNames: ["scan_x", "meta", "w_nax", "row_scale", "bounds"],
@@ -3353,6 +3353,9 @@ options = [
 ("n32_s\(groups)_four", 32, groups, columnScan(groups)),
 ("n64_s4_four", 64, 4, scanWideSG4Kernel),
 ]
+if wide.rows == 128 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_PLANE_HEAD_COLUMNS_8") {
+    options.append(("n32_s8_four", 32, 8, columnScan(8)))
+}
 }
 for entry in options where Self.n % entry.n == 0 {
 let pc = (limit + entry.n - 1) / entry.n

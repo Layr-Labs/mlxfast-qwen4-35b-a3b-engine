@@ -53,12 +53,7 @@ enum Qwen4ExpKernelChoice {
     private static let pins: [String: Bool] = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, !raw.isEmpty else {
-            let s77Off = ["0", "false", "no", "off"].contains(
-                Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_S77_PINS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            )
-            return s77Off ? calibrated : calibrated.merging(s77Calibrated) { _, new in new }
-        }
+        guard let raw, !raw.isEmpty else { return calibrated }
         var table = [String: Bool]()
         for entry in raw.split(separator: ";") {
             guard let at = entry.lastIndex(of: "=") else { continue }
@@ -202,10 +197,6 @@ enum Qwen4ExpKernelChoice {
         // race times three layers at once and ranks the 96-row grouped front 1.5x
         // slower, but in decode it saves about 4 ms per 96-row round. At 32 rows the
         // packets are too short to pay for the extra launches.
-        "plane head v3 f16 rows=2": true,
-        "plane head v3 f16 rows=3": true,
-        "plane head v3 f16 rows=4": true,
-        "wide grouped vs stock front 128": true,
         "wide grouped vs stock front 104": true,
         "wide grouped vs stock front 96": true,
         "wide grouped vs stock front 64": true,
@@ -216,81 +207,6 @@ enum Qwen4ExpKernelChoice {
         "GDN prompt XOR T=256 lanes=16 vs 8": false,
         "GDN prompt XOR T=512 lanes=16 vs 8": false,
         "pfmoe router sg vs 64t rows=512": true,
-    ]
-
-    /// Additional M5 Max whole-model calibrated pins (bit-checked before selection).
-    /// Eliminates startup race flips across W=24..128 wide verify and rows=4 narrow MoE.
-    /// Kill: `DARKBLOOM_QWEN4_S77_PINS=0`.
-    private static let s77Calibrated: [String: Bool] = [
-        // Wide PlaneHead direct scan (avoid falling back to 32-row slices).
-        "plane head wide 64 direct vs 32-row slices": true,
-        "plane head wide 96 direct vs 32-row slices": true,
-        "plane head wide 128 direct vs 32-row slices": true,
-        // Wide GDN deferred split (0.68-0.88x; losing W=128 split costs ~4.5 ms).
-        "gdn wide split rows=24": true,
-        "gdn wide split rows=32": true,
-        "gdn wide split rows=64": true,
-        "gdn wide split rows=96": true,
-        "gdn wide split rows=104": true,
-        "gdn wide split rows=128": true,
-        // Wide grouped MoE tail (0.72-0.85x stock, 0.85-0.91x pkt_r4s2n8; avoid pkt_r4s1n8 flips).
-        "wide grouped vs stock tail 24": true,
-        "wide grouped vs stock tail 32": true,
-        "wide grouped vs stock tail 64": true,
-        "wide grouped vs stock tail 96": true,
-        "wide grouped vs stock tail 104": true,
-        "wide grouped vs stock tail 128": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 24": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 32": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 64": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 96": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 104": true,
-        "wide grouped pkt_r4s2n8 vs incumbent tail 128": true,
-        "wide grouped pkt_r4s1n8 vs incumbent tail 64": false,
-        "wide grouped pkt_r4s1n8 vs incumbent tail 96": false,
-        "wide grouped pkt_r4s1n8 vs incumbent tail 104": false,
-        "wide grouped pkt_r4s1n8 vs incumbent tail 128": false,
-        "wide grouped pkt_r4s4n8 vs incumbent tail 64": false,
-        "wide grouped pkt_r4s4n8 vs incumbent tail 96": false,
-        "wide grouped pkt_r4s4n8 vs incumbent tail 104": false,
-        "wide grouped pkt_r4s4n8 vs incumbent tail 128": false,
-        // Wide Q8 dense W=128 single-read + precomputed 8-col sums (-2 ms on submit_128).
-        "wide Q8 128 2048x12352 single8_f32x": true,
-        "wide Q8 128 2048x12352 single8_bf16": false,
-        "wide Q8 128 2048x12352 stripe8": false,
-        "wide Q8 128 2048x12352 stripe8_p2": false,
-        "wide Q8 128 2048x12352 r8_t4_bf16 vs incumbent128": false,
-        "wide Q8 128 2048x8192 single8_f32x": true,
-        "wide Q8 128 2048x8192 single8_bf16": false,
-        "wide Q8 128 2048x8192 stripe8": false,
-        "wide Q8 128 2048x8192 stripe8_p2": false,
-        "wide Q8 128 2048x8192 r8_t4_bf16 vs incumbent128": false,
-        "wide Q8 128 4096x2048 single8_f32x": true,
-        "wide Q8 128 4096x2048 single8_bf16": false,
-        "wide Q8 128 4096x2048 stripe8": false,
-        "wide Q8 128 4096x2048 stripe8_p2": false,
-        "wide Q8 128 4096x2048 r8_t4_bf16 vs incumbent128": false,
-        "wide Q8 sums128 2048x12352": true,
-        "wide Q8 sums128 2048x8192": true,
-        "wide Q8 sums128 4096x2048": true,
-        "wide Q8 sums104 2048x12352": true,
-        "wide Q8 sums104 2048x8192": true,
-        "wide Q8 sums104 4096x2048": true,
-        "wide Q8 sums96 2048x12352": true,
-        "wide Q8 sums96 2048x8192": true,
-        "wide Q8 sums96 4096x2048": true,
-        "wide Q8 sums64 2048x12352": true,
-        "wide Q8 sums64 2048x8192": true,
-        "wide Q8 sums64 4096x2048": true,
-        "wide Q8 sums32 2048x12352": true,
-        "wide Q8 sums32 2048x8192": true,
-        "wide Q8 sums32 4096x2048": true,
-        "wide Q8 sums24 2048x12352": true,
-        "wide Q8 sums24 2048x8192": true,
-        // Narrow rows=4 MoE stability: avoid noisy flips that regress narrow_128 by ~4.5%.
-        "expert front folded-lanes-prep-x vs folded-lanes rows=4": false,
-        "expert front folded-lanes-prep-x vs folded-lanes-sums rows=4": false,
-        "expert tail cold parallelR2+sb vs parallelR2 rows=4": false,
     ]
 
     static func preferAlternative(
