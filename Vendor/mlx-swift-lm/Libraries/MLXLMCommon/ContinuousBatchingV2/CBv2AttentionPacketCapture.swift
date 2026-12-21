@@ -164,22 +164,34 @@ final class CBv2AttentionPacketForward {
 // (default 25,000); `0` keeps the sleeping wait. Read once.
 public enum CBv2ReadbackSpin {
     static let environmentKey = "DARKBLOOM_CBV2_READBACK_SPIN_US"
+    static let wideEnvironmentKey = "DARKBLOOM_CBV2_READBACK_SPIN_WIDE_US"
 
-    static func budgetNanos(_ raw: String?) -> UInt64 {
+    static func budgetNanos(_ raw: String?, defaultNanos: UInt64 = 25_000_000) -> UInt64 {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
             let micros = UInt64(raw)
-        else { return 25_000_000 }
+        else { return defaultNanos }
         return micros &* 1_000
     }
 
     static let budget = budgetNanos(ProcessInfo.processInfo.environment[environmentKey])
+    static let wideBudget: UInt64 =
+        budget == 0
+        ? 0
+        : budgetNanos(
+            ProcessInfo.processInfo.environment[wideEnvironmentKey],
+            defaultNanos: 120_000_000)
 
     /// Polls until every array of `arrays` is available or `budget` runs out.
     /// Only for arrays `asyncEval` already scheduled (an unscheduled array
     /// never becomes available here: it costs the budget, never a value), on
     /// the thread that owns them.
     public static func spinUntilAvailable(_ arrays: [MLXArray]) {
-        guard budget > 0, !arrays.isEmpty else { return }
+        spinUntilAvailable(arrays, budgetNs: budget)
+    }
+
+    /// Polls until every array of `arrays` is available or `budgetNs` runs out.
+    public static func spinUntilAvailable(_ arrays: [MLXArray], budgetNs: UInt64) {
+        guard budgetNs > 0, !arrays.isEmpty else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         var next = 0
         var polls: UInt32 = 0
@@ -192,7 +204,7 @@ public enum CBv2ReadbackSpin {
             }
             polls &+= 1
             if polls & 1023 == 0,
-                DispatchTime.now().uptimeNanoseconds &- start >= budget
+                DispatchTime.now().uptimeNanoseconds &- start >= budgetNs
             {
                 return
             }

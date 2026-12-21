@@ -235,6 +235,10 @@ enum Qwen4ExpWideGroupTail {
             var variants = packetShapes.map { (shape: $0, band: false) }
             if loopPackets, rows >= 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_PACKET_BAND") {
                 variants.append(((r: 4, s: 2, nr: 8), true))
+                if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_BAND_SHAPES") {
+                    variants.append(((r: 4, s: 4, nr: 8), true))
+                    variants.append(((r: 2, s: 4, nr: 8), true))
+                }
             }
             for (shape, band) in variants {
                 let kind = band ? "band" : "pkt"
@@ -402,12 +406,10 @@ enum Qwen4ExpWideGroupTail {
           return scale * accum + sum * bias;
         }
         inline void gt_decode8(const thread uint2& packed, thread float* wd) {
-          const half4 lo = half4(as_type<uchar4>(packed.x));
-          const half4 hi = half4(as_type<uchar4>(packed.y));
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[i] = float(lo[i]);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 4; ++i) wd[4 + i] = float(hi[i]);
+          const half4 ev = as_type<half4>((packed & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          const half4 od = as_type<half4>(((packed >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+          wd[0] = float(ev.x); wd[1] = float(od.x); wd[2] = float(ev.y); wd[3] = float(od.y);
+          wd[4] = float(ev.z); wd[5] = float(od.z); wd[6] = float(ev.w); wd[7] = float(od.w);
         }
         inline float gt_qdot8(
             const thread float* wd, const thread float* xt, float scale, float bias, float sum) {
@@ -838,6 +840,7 @@ enum Qwen4ExpWideGroupTail {
         """
 
     // Dedicated 0-spill wide-amortized 8-bit shared down (ST=4, R=2, NR=16; SG=8/12 SGs share L1).
+    // Paired-half4 0x64006400u byte unpack + pre-converted float4 activations (bit-identical, -10..15%).
     static let splitSharedSource = """
         constexpr uint ST = 4u, R = 2u, NR = 16u, TILES = 2048u / (R * NR);
         const uint z = threadgroup_position_in_grid.z;
@@ -845,6 +848,59 @@ enum Qwen4ExpWideGroupTail {
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint t0 = (grp * uint(SG) + sg) * ST;
         const uint nb = tile * (R * NR);
+        #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_SHARED_MAGIC") ? 1 : 0)
+        float4 x0a[ST], x0b[ST], x1a[ST], x1b[ST];
+        float sum0[ST], sum1[ST];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < ST; ++j) {
+          const device packed_ushort4* p0 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + lane * 8u);
+          const device packed_ushort4* p1 = (const device packed_ushort4*)(xs + (t0 + j) * 512u + 256u + lane * 8u);
+          x0a[j] = float4(as_type<vec<T, 4>>(ushort4(p0[0])));
+          x0b[j] = float4(as_type<vec<T, 4>>(ushort4(p0[1])));
+          x1a[j] = float4(as_type<vec<T, 4>>(ushort4(p1[0])));
+          x1b[j] = float4(as_type<vec<T, 4>>(ushort4(p1[1])));
+          float s0 = 0.0f, s1 = 0.0f;
+          s0 += x0a[j][0]; s0 += x0a[j][1]; s0 += x0a[j][2]; s0 += x0a[j][3];
+          s0 += x0b[j][0]; s0 += x0b[j][1]; s0 += x0b[j][2]; s0 += x0b[j][3];
+          s1 += x1a[j][0]; s1 += x1a[j][1]; s1 += x1a[j][2]; s1 += x1a[j][3];
+          s1 += x1b[j][0]; s1 += x1b[j][1]; s1 += x1b[j][2]; s1 += x1b[j][3];
+          sum0[j] = s0; sum1[j] = s1;
+        }
+        #pragma clang loop unroll(disable)
+        for (uint i = 0; i < NR; ++i) {
+          const uint n0 = nb + i * R;
+          float acc[ST * R];
+          _Pragma("clang loop unroll(full)")
+          for (uint r = 0; r < R; ++r) {
+            const uint p0 = (n0 + r) * 128u + lane * 2u;
+            const uint g0 = (n0 + r) * 4u + (lane >> 4);
+            const uint2 pw0 = uint2(*(const device packed_uint2*)(w_s + p0));
+            const uint2 pw1 = uint2(*(const device packed_uint2*)(w_s + p0 + 64u));
+            const float sc0 = float(s_s[g0]), bi0 = float(b_s[g0]);
+            const float sc1 = float(s_s[g0 + 2u]), bi1 = float(b_s[g0 + 2u]);
+            const half4 ev0 = as_type<half4>((pw0 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od0 = as_type<half4>(((pw0 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo0f(float(ev0.x), float(od0.x), float(ev0.y), float(od0.y));
+            const float4 hi0f(float(ev0.z), float(od0.z), float(ev0.w), float(od0.w));
+            const half4 ev1 = as_type<half4>((pw1 & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const half4 od1 = as_type<half4>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+            const float4 lo1f(float(ev1.x), float(od1.x), float(ev1.y), float(od1.y));
+            const float4 hi1f(float(ev1.z), float(od1.z), float(ev1.w), float(od1.w));
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < ST; ++j) {
+              float q0 = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += x0a[j][k] * lo0f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q0 += x0b[j][k] * hi0f[k];
+              float q1 = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += x1a[j][k] * lo1f[k];
+              _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; ++k) q1 += x1b[j][k] * hi1f[k];
+              float v = 0.0f;
+              v += sc0 * q0 + sum0[j] * bi0;
+              v += sc1 * q1 + sum1[j] * bi1;
+              acc[j * R + r] = v;
+            }
+          }
+        #else
         ushort4 x0[ST][2], x1[ST][2];
         float sum0[ST], sum1[ST];
         _Pragma("clang loop unroll(full)")
@@ -895,6 +951,7 @@ enum Qwen4ExpWideGroupTail {
               acc[j * R + r] = v;
             }
           }
+        #endif
           // Lanes 2j and 2j+1 own both output rows of token j. The same
           // butterfly folds all eight values together while dropping replicas.
         #if \(Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GT_FOLD8") ? 1 : 0)

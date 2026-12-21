@@ -1040,6 +1040,7 @@ extension Qwen4ExpPairExperts {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
+        Qwen4ExpRouterGEMV.prepareWide(model.layers)
         let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
         var report = [String](), anySB = false, anySB20i = false
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {

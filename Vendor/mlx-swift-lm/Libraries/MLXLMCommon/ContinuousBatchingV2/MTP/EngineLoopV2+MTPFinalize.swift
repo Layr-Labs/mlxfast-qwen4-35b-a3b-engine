@@ -254,7 +254,9 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
-                CBv2ReadbackSpin.spinUntilAvailable([verify.acceptancePacket])
+                CBv2ReadbackSpin.spinUntilAvailable(
+                    [verify.acceptancePacket],
+                    budgetNs: k >= 16 ? CBv2ReadbackSpin.wideBudget : CBv2ReadbackSpin.budget)
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2EngineWorkInterval.shared?.restartPeriod()
                 CBv2CoreInstrumentation.recordHostSync()

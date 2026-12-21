@@ -4306,7 +4306,10 @@ static __attribute__((always_inline)) inline void hc_lane_project(
         const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         c[0] = float4(ev.x, od.x, ev.y, od.y); c[N / 4 - 1] = float4(ev.z, od.z, ev.w, od.w);
       } else {
-        c[0] = float4(half4(as_type<uchar4>(w[rr * 2048u + wi])));
+        const uint pw1 = w[rr * 2048u + wi];
+        const half2 ev = as_type<half2>((pw1 & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 od = as_type<half2>(((pw1 >> 8u) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        c[0] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
       }
       const float sc = float(scales[rr * 128u + grp]), bi = float(biases[rr * 128u + grp]);
       _Pragma("clang loop unroll(full)") for (int t = 0; t < TPG; ++t) {
