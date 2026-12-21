@@ -112,6 +112,9 @@ enum Qwen4ExpKernelChoice {
         "stripes expert n1024 k2048 rows=1024 vs registers": true,
         "registers expert n2048 k512 rows=1024 vs staged": true,
         "stripes expert n2048 k512 rows=1024 vs registers": true,
+        // MLX's two launches against one, alone: 19.0 -> 12.6 us and 12.0 -> 4.6 us.
+        "prompt router in one launch": true,
+        "prompt gate in one launch": true,
         "prompt q rows=512->128": true,
         "prompt o rows=512->320": true,
         "packed GDN width=2 keep=0 carry=false": true,

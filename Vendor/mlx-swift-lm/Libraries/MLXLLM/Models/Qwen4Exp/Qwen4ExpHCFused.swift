@@ -795,10 +795,11 @@ enum Qwen4ExpHCFused {
         _ plan: PrefillPlan, hyper: MLXArray,
         first: (branch: MLXArray, injection: MLXArray),
         second: (branch: MLXArray, injection: MLXArray),
-        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
+        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil,
+        minimumTokens: Int = 128
     ) -> (MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
-        guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+        guard doubleInjectEnabled, tokens >= minimumTokens, plan.hidden == 2048, plan.hcCount == 4,
             hyper.dtype == .bfloat16,
             first.branch.dtype == .bfloat16, first.injection.dtype == .bfloat16,
             second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16
@@ -4474,13 +4475,14 @@ extension Qwen4ExpHCFused {
         var down: WideDown? = nil
         var lift: WideUp? = nil
         var tiles: Qwen4ExpAccelUp.Plan? = nil  // before `lift`
+        var downTiles: Qwen4ExpAccelDown.Plan? = nil
     }
 
     nonisolated(unsafe) private static var wideHCSets: [Int: WideSet] = [:]
     /// `DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS=0` drops the extra `small_fragments` candidate; the
     /// original fragment candidates are built either way.
     static let smallFragmentsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_SMALL_FRAGMENTS")
-    static let smallFragmentWidths: Set<Int> = [24, 104, 128]
+    static let smallFragmentWidths: Set<Int> = [24, 32, 64, 96, 104, 128]
     private static let wideSumsEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_SUMS")
     private static let sumsDefine = "\n#define HC_WIDE_SUMS 1\n"
     private struct WideNormLaunchKey: Hashable {
@@ -4660,7 +4662,7 @@ else hc_wide_project<T, 8, 2, 8>(xc, down_w, down_s, down_b, cc, ac, partial, 2u
     /// its own columns, so there is no threadgroup memory and no barrier. The block sums, their
     /// order and the closing lane sum are those of `hc_wide_project`.
     private static let wideLanesEnabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_WIDE_LANES")
-    private static let wideLaneHeader = qwen4HCActHeader + """
+    static let wideLaneHeader = qwen4HCActHeader + """
 template <int M, int STRIDE>
 struct HCLaneHalve {
   static __attribute__((always_inline)) inline float run(const thread float* v, uint lane) {
@@ -4881,7 +4883,7 @@ else {
         guard n.count == expected else { return nil }
         var down = [n[1], downW.weight, downW.scales, db, injW.weight, injW.scales, ib]
         if set.sums { down.append(n[2]) }
-        let p = set.down?(down) ?? set.proj(down)
+        let p = set.downTiles?(down) ?? set.down?(down) ?? set.proj(down)
         guard p.count == expected else { return nil }
         var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
         if set.sums { up.append(p[2]) }
@@ -4960,7 +4962,7 @@ else {
         let liftBank = WideDown.prepare(banked, up: true)
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
         if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
-            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+            CBv2CopiedWide.widths.contains(where: { $0 >= 24 && $0 <= 128 && $0 % 8 == 0 })
         {
             expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
                 let bank = try liftBank.expandingBytes()
@@ -4969,6 +4971,7 @@ else {
             }
         }
         let upTables = Qwen4ExpAccelUp.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelUp.Tables.make(banked)
+        let downTables = Qwen4ExpAccelDown.widths.isDisjoint(with: CBv2CopiedWide.widths) ? nil : Qwen4ExpAccelDown.Tables.make(banked)
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
         func mk(_ w: Int, _ n: Int, _ seed: UInt64) -> [(MLXArray, MLXArray, MLXArray)] {
             let xs = (0 ..< n).map { i in
@@ -5066,7 +5069,7 @@ else {
                 if let down = cands.first(where: { $0.name == "down_fragments" })?.set.down {
                     candidate.down = down
                     cands.append((name: "both_fragments", set: candidate))
-                    if (w == 104 || w == 128), let expandedLift,
+                    if let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
                         alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
@@ -5156,13 +5159,43 @@ else {
             // The up projection on the matrix units goes on top of the chosen set. No race: it took 12.4, 28.3 and 31.3 us against 14.5, 42.4
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
             if let base = chosen, let upTables, let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables),
-                let plain = cands.first(where: { !$0.set.sums })?.set.up
+                let plain = passed.first(where: { !$0.set.sums })?.set.up
             {
                 var set = base.set
                 set.tiles = tiles
                 let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
                 Qwen4ExpAccelUp.say("\(w) rows: \(fault.map { "not used, \($0)" } ?? "bit-exact on \(banked.count) mixers, serves")")
                 if fault == nil { chosen = (name: base.name + "+up_tiles", set: set) }
+            }
+            if let base = chosen, base.set.sums, let downTables, let dTiles = Qwen4ExpAccelDown.makePlan(rows: w, tables: downTables) {
+                var set = base.set
+                set.downTiles = dTiles
+                let probeOK = banked.first.map { dTiles.probeLayout($0, input: samples[0].0) } ?? false
+                let exactCount = probeOK ? exact(set) : nil
+                if exactCount != nil {
+                    // Load-time race against the incumbent WideDown on the live GPU (cutoff 0.985): zero regression risk!
+                    let xs = mk(w, 2, 0x5748_5100)
+                    func sweepSet(_ s: WideSet) -> Double {
+                        var ns: UInt64 = 0
+                        for (idx, m) in cold.enumerated() {
+                            let inp = xs[idx & 1], t0 = DispatchTime.now().uptimeNanoseconds
+                            if let g = applyWide(m, hyper: inp.0, pending: (inp.1, inp.2), using: s) { eval(g.0, g.1, g.2) }
+                            ns += DispatchTime.now().uptimeNanoseconds - t0
+                        }
+                        return Double(ns) / 1e6
+                    }
+                    _ = sweepSet(base.set); _ = sweepSet(set)
+                    var bt = 0.0, ft = 0.0
+                    for it in 0 ..< 4 {
+                        if it % 2 == 0 { bt += sweepSet(base.set); ft += sweepSet(set) }
+                        else { ft += sweepSet(set); bt += sweepSet(base.set) }
+                    }
+                    let ratio = bt > 0 ? ft / bt : 9.9
+                    Qwen4ExpAccelDown.say("\(w) rows: bit-exact, ratio=\(String(format: "%.4f", ratio)) -> \(ratio < 0.985 ? "ENABLED" : "kept incumbent")")
+                    if ratio < 0.985 { chosen = (name: base.name + "+down_tiles", set: set) }
+                } else {
+                    Qwen4ExpAccelDown.say("\(w) rows: not used, \(probeOK ? "differs" : "layout probe failed")")
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

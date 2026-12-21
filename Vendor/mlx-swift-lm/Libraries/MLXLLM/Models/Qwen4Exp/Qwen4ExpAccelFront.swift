@@ -159,7 +159,7 @@ enum Qwen4ExpAccelFront {
                 outputDTypes: [.bfloat16, .float32, .bfloat16]),
             tile32: tile(32), tile16: tile(16),
             finish: finishKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (32, s, 16), threadGroup: (32, 1, 1),
+                template: [("VEC", tables.columnsPerLane)], grid: (32, s, 4), threadGroup: (32, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -342,8 +342,8 @@ enum Qwen4ExpAccelFront {
         const float s = float(s0), b = float(b0), shifted = fma(s, 8.0f, b);
         const float own = s * s * float(s2), cross = 2.0f * s * b * float(s1), flat = 64.0f * b * b;
         const float whole = max(own + cross + flat, 0.0f) + 0x1p-20f * (own + abs(cross) + flat);
-        const uint at = ((e * 32u + (n >> 5u)) * 32u + g) * 64u + (n & 31u);
-        coef[at] = as_type<ushort>(s0); coef[at + 32u] = as_type<ushort>(b0);
+        const uint at = ((e * 32u + (n >> 5u)) * 32u + g) * 64u + ((n & 28u) * 2u) + (n & 3u);
+        coef[at] = as_type<ushort>(s0); coef[at + 4u] = as_type<ushort>(b0);
         const float grow = 1.0f + 0x1p-20f;
         const float norm = sqrt(whole) * grow, codes = 8.0f * abs(s), level = max(abs(b), abs(shifted) * grow);
         caps[row * 96u + g] = UP16(norm); caps[row * 96u + 32u + g] = UP16(codes); caps[row * 96u + 64u + g] = UP16(level);
@@ -477,8 +477,8 @@ enum Qwen4ExpAccelFront {
           op.run(ls, ys, il);
           _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / VEC; ++c) {
-            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
-            const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
+            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + ((n & 28u) * 2u) + (n & 3u);
+            const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 4u));
             const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
             // s sum(rounded * (c - 8)) + (b + 8 s) sum(x).
             Real dot;
@@ -528,23 +528,34 @@ enum Qwen4ExpAccelFront {
         outputNames: ["y1", "mask"], source: tileSource, header: header, ensureRowContiguous: true)
 
     static let finishSource = """
-        // One routed slot, 32 of its 512 outputs. A packet's slot is copied. A tile's slot has its marked gate and up values computed again in the
-        // present kernel's order (four products, the fours, the steps, 32 lanes), then the gate applied.
-        const uint slot = threadgroup_position_in_grid.y, block = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
-        const uint pl = place[slot], out = slot * 512u + block * 32u + lane;
-        if ((pl >> 31) == 0u) { y[out] = yr[out]; return; }
-        const uint q = pl & 0xffffu, first = ((pl >> 16) & 255u) * 1024u + block * 32u;
+        // One routed slot, 4 contiguous blocks of 32 outputs (128 of its 512 outputs), VEC-generic (VEC = 2 or 4).
+        // Packet slots copy 4 blocks; tile slots load `xs` and `sums` at most ONCE across all 4 blocks if any bit is open.
+        const uint slot = threadgroup_position_in_grid.y, group = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
+        const uint pl = place[slot], base_blk = group * 4u, out0 = slot * 512u + base_blk * 32u + lane;
+        if ((pl >> 31) == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (uint p = 0u; p < 4u; ++p) y[out0 + p * 32u] = yr[out0 + p * 32u];
+          return;
+        }
+        const uint q = pl & 0xffffu, ebase = ((pl >> 16) & 255u) * 1024u + base_blk * 32u;
         const bool small = ((pl >> 30) & 1u) != 0u;
         const device bfloat* y1 = small ? y16 : y32;
         const device uint8_t* mk = small ? m16 : m32;
-        const uint at = q * 1024u + block * 32u + lane;
-        const uint bytes = (q * 1024u + block * 32u) / uint(VEC) + lane;
-        bfloat val[2] = {y1[at], y1[at + 512u]};
-        const uint open[2] = {
-          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes]) << (lane * uint(VEC)) : 0u),
-          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes + uint(512 / VEC)]) << (lane * uint(VEC)) : 0u)
-        };
-        if ((open[0] | open[1]) != 0u) {
+        const uint at0 = q * 1024u + base_blk * 32u + lane;
+        const uint bytes0 = (q * 1024u + base_blk * 32u) / uint(VEC) + lane;
+        bfloat val0[4], val1[4];
+        uint open0[4], open1[4];
+        uint any_open = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint p = 0u; p < 4u; ++p) {
+          val0[p] = y1[at0 + p * 32u];
+          val1[p] = y1[at0 + p * 32u + 512u];
+          const uint b_at = bytes0 + p * uint(32 / VEC);
+          open0[p] = simd_or(lane < uint(32 / VEC) ? uint(mk[b_at]) << (lane * uint(VEC)) : 0u);
+          open1[p] = simd_or(lane < uint(32 / VEC) ? uint(mk[b_at + uint(512 / VEC)]) << (lane * uint(VEC)) : 0u);
+          any_open |= open0[p] | open1[p];
+        }
+        if (any_open != 0u) {
           const uint token = slot >> 3u;
           bfloat4 xv[16]; float sum[4];
           _Pragma("clang loop unroll(full)")
@@ -553,11 +564,13 @@ enum Qwen4ExpAccelFront {
             for (uint h = 0; h < 4u; ++h) xv[k * 4u + h] = ((const device bfloat4*)(xs + token * 2048u + k * 512u + lane * 16u))[h];
             sum[k] = sums[token * 128u + k * 32u + lane];
           }
-          for (uint h = 0; h < 2u; ++h) {
-            uint bits = open[h];
-            while (bits != 0u) {
-              const uint i = ctz(bits); bits &= bits - 1u;
-              const uint n = first + h * 512u + i;
+          _Pragma("clang loop unroll(full)")
+          for (uint p = 0u; p < 4u; ++p) {
+            const uint first = ebase + p * 32u;
+            uint bits0 = open0[p];
+            while (bits0 != 0u) {
+              const uint i = ctz(bits0); bits0 &= bits0 - 1u;
+              const uint n = first + i;
               float acc = 0.0f;
               _Pragma("clang loop unroll(full)")
               for (uint k = 0; k < 4u; ++k) {
@@ -575,14 +588,40 @@ enum Qwen4ExpAccelFront {
               }
               acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
               acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
-              if (lane == i) val[h] = bfloat(acc);
+              if (lane == i) val0[p] = bfloat(acc);
+            }
+            uint bits1 = open1[p];
+            while (bits1 != 0u) {
+              const uint i = ctz(bits1); bits1 &= bits1 - 1u;
+              const uint n = first + 512u + i;
+              float acc = 0.0f;
+              _Pragma("clang loop unroll(full)")
+              for (uint k = 0; k < 4u; ++k) {
+                const uint2 pw = *(const device uint2*)(w_r + n * 256u + k * 64u + lane * 2u);
+                float fours = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < 2u; ++j) {
+                  const uint4 lo = uint4(pw[j]) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u), hi = uint4(pw[j] >> 16) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u);
+                  const float4 c0 = float4(lo), c1 = float4(hi), x0 = float4(xv[k * 4u + j * 2u]), x1 = float4(xv[k * 4u + j * 2u + 1u]);
+                  fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
+                  fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
+                }
+                const float sc = float(s_r[n * 32u + k * 8u + (lane >> 2u)]), bi = float(b_r[n * 32u + k * 8u + (lane >> 2u)]);
+                acc += sc * fours + sum[k] * bi;
+              }
+              acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
+              acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
+              if (lane == i) val1[p] = bfloat(acc);
             }
           }
         }
-        const bfloat a = val[0], b = val[1];
-        const bfloat sv = accel_front_sigmoid(a);
-        const bfloat v = a * sv;
-        y[out] = v * b;
+        _Pragma("clang loop unroll(full)")
+        for (uint p = 0u; p < 4u; ++p) {
+          const bfloat a = val0[p], b = val1[p];
+          const bfloat sv = accel_front_sigmoid(a);
+          const bfloat v = a * sv;
+          y[out0 + p * 32u] = v * b;
+        }
         """
     private static let finishKernel = MLXFast.metalKernel(
         name: "qwen4_accel_front_finish",
