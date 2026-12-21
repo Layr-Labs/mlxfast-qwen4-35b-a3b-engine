@@ -452,16 +452,9 @@ enum Qwen4ExpWideGroupFront {
 
     // MARK: - Kernel
 
-    // Each SIMD group owns one packet of at most four slots
-    // of one expert, two gate rows and the matching two up rows. Packets of one,
-    // two and up to four slots run their own code: a short packet pays for its
-    // own slots only, and no slot is tested inside the loops. The weight words
-    // are read once per packet and decoded four columns at a time, so a SIMD
-    // group keeps four activations per slot live instead of sixteen; wider
-    // passes spill on the M5 and lose to the stock front. `xs` holds the
-    // activations divided by the nibble scales 1, 16, 256 and 4096 (exact in
-    // bfloat16: only the exponent changes) and `sums` the 16-column sums of the
-    // stock loader. Products and sums are `pair_qdot4`'s, in its order.
+    // Each SIMD group shares two gate and two up rows across at most four slots.
+    // Keep only one slot's dot products live. The prep kernel owns `xs` and
+    // writes 16 bfloat16 values per lane, so both uint4 reads are aligned.
     static let packetHeader = """
         template <typename T, int C>
         __attribute__((always_inline)) inline void gf_packet(
@@ -475,50 +468,42 @@ enum Qwen4ExpWideGroupFront {
           float acc[PAD] = {};
           #pragma clang loop unroll(disable)
           for (uint k = 0u; k < K; k += 512u) {
-            float q[4 * C] = {}, sum[C];
             uint2 pw[4];
+            float sc[4], bi[4];
             _Pragma("clang loop unroll(full)")
             for (uint a = 0; a < 4u; ++a) {
               const uint row = base + (a & 1u) + (a >> 1) * N;
               pw[a] = uint2(*(const device packed_uint2*)(
                   w_r + uint(row) * 256u + (k >> 3) + lane * 2u));
+              const uint g = row * 32u + (lane >> 2) + (k >> 6);
+              sc[a] = float(s_r[g]);
+              bi[a] = float(b_r[g]);
             }
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0; j < uint(C); ++j)
-              sum[j] = sums[(sl[j] >> 3u) * 128u + (k >> 4) + lane];
-            _Pragma("clang loop unroll(full)")
-            for (uint widx = 0u; widx < 2u; ++widx) {
-              float4 xv0[C], xv1[C];
+            for (uint j = 0; j < uint(C); ++j) {
+              const uint input = sl[j] >> 3u;
+              const float sum = sums[input * 128u + (k >> 4) + lane];
+              const device uint4* x = (const device uint4*)(xs + input * K + k + lane * 16u);
+              float4 q = {};
               _Pragma("clang loop unroll(full)")
-              for (uint j = 0; j < uint(C); ++j) {
-                const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
-                xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
-                xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
-              }
-              _Pragma("clang loop unroll(full)")
-              for (uint a = 0; a < 4u; ++a) {
-                const uint w = pw[a][widx];
-                const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-                const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
-                const half2 dc = half2(as_type<ushort2>(w & 0x0f000f00u));
-                const half2 dd = half2(as_type<ushort2>(w & 0xf000f000u));
-                const float4 wd0(float(da.x), float(db.x), float(dc.x), float(dd.x));
-                const float4 wd1(float(da.y), float(db.y), float(dc.y), float(dd.y));
+              for (uint widx = 0u; widx < 2u; ++widx) {
+                const uint4 bits = x[widx];
+                const float4 l = float4(as_type<vec<T, 4>>(bits.xy));
+                const float4 h = float4(as_type<vec<T, 4>>(bits.zw));
                 _Pragma("clang loop unroll(full)")
-                for (uint j = 0; j < uint(C); ++j) {
-                  q[4u * j + a] += (xv0[j].x * wd0.x + xv0[j].y * wd0.y + xv0[j].z * wd0.z + xv0[j].w * wd0.w);
-                  q[4u * j + a] += (xv1[j].x * wd1.x + xv1[j].y * wd1.y + xv1[j].z * wd1.z + xv1[j].w * wd1.w);
+                for (uint a = 0; a < 4u; ++a) {
+                  const uint w = pw[a][widx];
+                  const half2 da = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+                  const half2 db = as_type<half2>((w & 0x00F000F0u) | 0x64006400u) - half2(1024.0h);
+                  const half2 dc = half2(as_type<ushort2>(w & 0x0f000f00u));
+                  const half2 dd = half2(as_type<ushort2>(w & 0xf000f000u));
+                  q[a] += l.x * float(da.x) + l.y * float(db.x) + l.z * float(dc.x) + l.w * float(dd.x);
+                  q[a] += h.x * float(da.y) + h.y * float(db.y) + h.z * float(dc.y) + h.w * float(dd.y);
                 }
               }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (uint a = 0; a < 4u; ++a) {
-              const uint row = base + (a & 1u) + (a >> 1) * N;
-              const uint g = row * 32u + (lane >> 2) + (k >> 6);
-              const float sc = float(s_r[g]), bi = float(b_r[g]);
               _Pragma("clang loop unroll(full)")
-              for (uint j = 0; j < uint(C); ++j)
-                acc[4u * j + a] += sc * q[4u * j + a] + sum[j] * bi;
+              for (uint a = 0; a < 4u; ++a)
+                acc[4u * j + a] += sc[a] * q[a] + sum * bi[a];
             }
           }
           // Lane 4j + a ends with the sum of output a (gate, gate, up, up) of slot j.
