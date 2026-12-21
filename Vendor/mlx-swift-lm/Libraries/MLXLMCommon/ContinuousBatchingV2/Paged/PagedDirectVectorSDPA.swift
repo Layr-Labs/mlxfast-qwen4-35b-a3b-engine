@@ -3747,8 +3747,15 @@ enum PagedDirectVectorSDPA {
         }
     }
 
-    static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
-        guard let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0) else { return nil }
+    static func benchWidePair8(
+        width: Int = 32, frontier requestedFrontier: Int? = nil, segs: Int = 12
+    ) -> (Double, Double)? {
+        guard width > 0, width <= maximumKeys else { return nil }
+        // Start every width at the same prefix, with room for the widest launch.
+        let frontier = requestedFrontier ?? (maximumKeys - (wideWidths.last ?? width))
+        guard frontier >= 0, frontier <= maximumKeys - width,
+            let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0)
+        else { return nil }
         let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
         let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
         let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })

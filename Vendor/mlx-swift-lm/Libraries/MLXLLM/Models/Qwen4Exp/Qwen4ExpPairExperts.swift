@@ -992,7 +992,12 @@ extension Qwen4ExpPairExperts {
 
     /// Preserve the full activation through router, front and tail. This
     /// path is published only after checking scores and expert outputs.
-    static func wideExperts(_ block: Qwen35SparseMoeBlock, _ x: MLXArray) -> [MLXArray]? {
+    static func wideExperts(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray,
+        binding: Qwen4ExpSharedFragments.Binding? = nil,
+        affine: Qwen4ExpWideGroupFront.Coefficients.Binding? = nil,
+        boundTail: Qwen4ExpWideGroupTail.Launches? = nil
+    ) -> [MLXArray]? {
         let rows = x.ndim == 3 ? x.dim(1) : 0
         guard live, rows >= 24, rows % 4 == 0, x.shape == [1, rows, 2048], x.dtype == .bfloat16,
             let sel = wideLock.withLock({ wideSelected[rows / 4] }),
@@ -1006,7 +1011,7 @@ extension Qwen4ExpPairExperts {
             for q in [banks.gate, banks.up, banks.gateLogit] { inputs += [q.weight, q.scales, q.biases] }
             let routed = banks.routed.gateUp
             inputs += [routed.weight, routed.scales, routed.biases, logits]
-            guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs) else { return nil }
+            guard let grouped = Qwen4ExpWideGroupFront.runWithPackets(gf, inputs, binding: binding, affine: affine) else { return nil }
             f = grouped.outputs
             packets = grouped.packets
         } else {
@@ -1030,7 +1035,7 @@ extension Qwen4ExpPairExperts {
             tailInputs += [banks.routed.down.scales, banks.routed.down.biases]
         }
         tailInputs += [f[4], f[1]]
-        let out = Qwen4ExpWideGroupTail.served(rows: rows)
+        let out = (boundTail ?? Qwen4ExpWideGroupTail.served(rows: rows))
             .flatMap {
                 Qwen4ExpWideGroupTail.run(
                     $0, tailInputs, packets: packets,
@@ -1049,6 +1054,8 @@ extension Qwen4ExpPairExperts {
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
+            // Baseline traces must not capture a grouped front from an earlier prepare.
+            _ = Qwen4ExpWideGroupFront.drop(rows: rows)
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
                 let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(rows) unavail"); continue }
@@ -1181,14 +1188,30 @@ extension Qwen4ExpPairExperts {
                         if !groupedOK {
                             _ = Qwen4ExpWideGroupFront.drop(rows: rows)
                             for l in model.layers { l.wideExperts.reset(windows: n) }
-                            _ = attempt { try wideMatches(layers, windows: n) ? true : nil }
+                            ok = attempt { try wideMatches(layers, windows: n) ? true : nil } == true
                         }
                     }
                 }
-                _ = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil }
+                if ok {
+                    ok = attempt { try warmWideTraces(model.layers, windows: n) ? true : nil } == true
+                }
+                if !ok {
+                    // A late layer can miss the load sample. Retry the
+                    // ungrouped pair and retire this width if it also fails.
+                    _ = Qwen4ExpWideGroupFront.drop(rows: rows)
+                    _ = Qwen4ExpWideGroupTail.drop(rows: rows)
+                    for l in model.layers { l.wideExperts.reset(windows: n) }
+                    ok = attempt {
+                        guard try wideMatches(layers, windows: n) else { return nil }
+                        return try warmWideTraces(model.layers, windows: n) ? true : nil
+                    } == true
+                }
+            }
+            if ok {
                 if useSB { anySB = true }; if tailSB20 { anySB20i = true }
             } else {
                 _ = Qwen4ExpWideGroupFront.drop(rows: rows)
+                _ = Qwen4ExpWideGroupTail.drop(rows: rows)
                 wideLock.withLock { wideSelected[n] = nil }
                 for l in model.layers { l.wideExperts.reset(windows: n) }
             }
@@ -1260,8 +1283,11 @@ final class Qwen4ExpWideBlock: @unchecked Sendable {
     private func trace(_ block: Qwen35SparseMoeBlock, windows n: Int) -> @Sendable ([MLXArray]) -> [MLXArray] {
         lock.withLock {
             if let f = compiled[n] { return f }
+            let binding = Qwen4ExpWideGroupFront.traceShared(block, rows: 4 * n)
+            let affine = Qwen4ExpWideGroupFront.traceBinding(block, rows: 4 * n)
+            let tail = Qwen4ExpWideGroupTail.boundForTrace(block, rows: 4 * n)
             nonisolated(unsafe) let body = compile(inputs: [], outputs: []) { [unowned block] (a: [MLXArray]) -> [MLXArray] in
-                Qwen4ExpPairExperts.wideExperts(block, a[0]) ?? []
+                Qwen4ExpPairExperts.wideExperts(block, a[0], binding: binding, affine: affine, boundTail: tail) ?? []
             }
             let r: @Sendable ([MLXArray]) -> [MLXArray] = { body($0) }; compiled[n] = r; return r
         }
