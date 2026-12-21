@@ -1989,8 +1989,12 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
         var kept = [Int: SplitQSA]()
         for w in Qwen4ExpAccelQ8.widths.sorted() where CBv2CopiedWide.widths.contains(w) {
-            guard Qwen4ExpAccelQ8.plans(w, k: 2048, n: 8192), let pair = sums[q8Key(w, 2048, 8192)] else {
+            guard Qwen4ExpAccelQ8.plans(w, k: 2048, n: 8192) else {
                 say("W=\(w) not tried: the matrix units do not serve the query")
+                continue
+            }
+            guard let pair = sums[q8Key(w, 2048, 8192)] else {
+                say("W=\(w) not tried: the query has no summed launch to compare with")
                 continue
             }
             let entry = keys[w], fragment = fragments[w]
@@ -2636,7 +2640,19 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             Qwen4ExpAccelQ8.prepare(all, k: shape[0], n: shape[1], widths: CBv2CopiedWide.widths) { w in
                 let key = q8Key(w, shape[0], shape[1])
                 if let pair = summed[key] { return { pair($0) } }
-                return kept[key].map { launch in { launch($0) } }
+                if let launch = kept[key] { return { launch($0) } }
+                // No launch of its own: `applyWideQ8` runs the width as 32-row slices, so those are what serves.
+                guard w > 32, w % 32 == 0, let rows32 = kept[q8Key(32, shape[0], shape[1])] else { return nil }
+                return { a in
+                    var parts = [MLXArray]()
+                    for start in stride(from: 0, to: w, by: 32) {
+                        let xs = contiguous(a[0][0..., start ..< (start + 32), 0...])
+                        let out = rows32([xs, a[1], a[2], a[3]])
+                        guard out.count == 1 else { return [] }
+                        parts.append(out[0])
+                    }
+                    return [concatenated(parts, axis: 1)]
+                }
             }
         }
         if enableKVIFragments {
