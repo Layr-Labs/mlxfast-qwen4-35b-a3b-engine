@@ -2442,6 +2442,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Shorter prompt histories stay with the first round.
     static let primeAheadMinimumTokens = 16
     static let longOpening = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_LONG_OPENING")
+    /// Exact consecutive history a long first opening needs when two or more
+    /// whole blocks of source lie before the repeat (default 64, the minimum
+    /// verbatim match; `DARKBLOOM_QWEN4_MTP_LONG_OPENING_SOURCE_RUN=128` is
+    /// the one-block rule). Read once.
+    static let longOpeningSourceRun: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_LONG_OPENING_SOURCE_RUN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), value > 0 else { return 64 }
+        return value
+    }()
     static let omitCopyToken = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_OMISSION")
     /// Avoid computing unused head rows on a fresh long copy. Set to 0 for
     /// the eager prime and eager verification folds.
@@ -2946,7 +2956,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         func openingRun(_ remaining: Int) -> Int {
             guard remaining >= Self.wideSeamMargin else { return width }
             let usable = remaining - Self.wideSeamMargin
-            guard usable >= width, usable < 2 * width else { return width }
+            guard usable >= width else { return width }
+            // A source with two or more whole blocks before the repeat needs
+            // `longOpeningSourceRun` tokens of exact consecutive history.
+            guard usable < 2 * width else {
+                return min(width, max(Qwen4ExpMTPContextCopy.maximumMatch, Self.longOpeningSourceRun))
+            }
             return max(Qwen4ExpMTPContextCopy.maximumMatch, (usable + 1) / 2)
         }
         if width == 128, Self.longOpening, Self.wideSeam,
