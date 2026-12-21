@@ -493,25 +493,44 @@ extension EngineLoopV2 {
                             stopTokens: record.request.stopTokens).map { (width, $0) } : nil
                 }).first,
                 nextTokens.count == width,
+                case let opening = verify.k + 1 == CBv2CopiedWide.opening && width == 104
+                    && targetProvider.cbv2MTPWideLeadLayers == 1,
                 let detachedEvaluation = recurrentState.makeDetachedFullAcceptPrefixEvaluation(
-                    layerIndices: targetProvider.cbv2MTPWideLeadStateIndices),
+                    layerIndices: CBv2MTPCopyPrefixScope.$opensWide.withValue(opening) {
+                        targetProvider.cbv2MTPWideLeadStateIndices
+                    }),
                 (try? requireNativeWork()) != nil,
-                let prefix = targetProvider.cbv2BuildMTPWideLead(
-                    requestID: verify.rows[0].id,
-                    tokens: nextTokens,
-                    expectedPosition: Self.positionOffset(kvState),
-                    detachedEvaluation: detachedEvaluation,
-                    sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
-                        rows: 1, width: width,
-                        drafter: mtp.drafter.verifySortMinimumAssignments),
-                    after: verify.targetTokens)
+                let prefix = CBv2MTPCopyPrefixScope.$opensWide.withValue(opening, operation: {
+                    targetProvider.cbv2BuildMTPWideLead(
+                        requestID: verify.rows[0].id,
+                        tokens: nextTokens,
+                        expectedPosition: Self.positionOffset(kvState),
+                        detachedEvaluation: detachedEvaluation,
+                        sortMinimumAssignments: CBv2CopiedWide.sortMinimumAssignments(
+                            rows: 1, width: width,
+                            drafter: mtp.drafter.verifySortMinimumAssignments),
+                        after: verify.targetTokens)
+                })
             {
-                if verify.k + 1 == CBv2CopiedWide.opening, width == 104,
-                    targetProvider.cbv2MTPWideLeadLayers == 1
-                {
+                if opening {
                     // The next input starts at the bonus. A correct draft
                     // prefix alone does not imply this token will match.
                     step.openingLead = prefix
+                    if !prefix.aheadRoots.isEmpty {
+                        // It fills the time in which the host reads the opening back; nothing of it is adopted before that.
+                        if let handle = retainNativeWork(prefix.aheadRoots, owners: [prefix]) {
+                            step.nativeRootIDs.append(handle)
+                        }
+                        do {
+                            try withError { fault in
+                                asyncEval(prefix.aheadRoots)
+                                try fault.check()
+                            }
+                            _ = try? nativeWorkSubmitted()
+                        } catch {
+                            step.openingLead = nil
+                        }
+                    }
                 } else {
                     if let handle = retainNativeWork(prefix.evaluationRoots, owners: [prefix]) {
                         step.nativeRootIDs.append(handle)

@@ -1569,7 +1569,9 @@ final class Qwen4ExpAttention: Module {
                     Qwen4ExpWideWindow.applyWideQ8(qProj, x, plain: true, packed: p)
                 }
                 ?? qwen4Linear(qProj, x))
-        let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
+        let qSplit = wideOutputs?.gate.map {
+            [q.reshaped(B, L, attentionHeads, -1), $0.reshaped(B, L, attentionHeads, -1)]
+        } ?? q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
         let joinedKeys = denseIndexKeyOnly && folded == nil && Qwen4ExpWideWindow.rows == L
             ? (wideOutputs?.keys ?? Qwen4ExpWideWindow.keyProjections(self, x, sums: wideQSASums, packed: wideQSAPacked)) : nil
@@ -5309,12 +5311,15 @@ final class Qwen4ExpTextModelInner: Module {
         // same layer's state only, not for the whole prefix.
         let opensPair = CBv2MTPCopyPrefixScope.fillLayers != nil
         let stride = opensPair ? 1 : attentionViews.isEmpty ? 0 : Qwen4ExpCopyPrefix.submitStride
+        var ahead = [MLXArray](), stages = [[MLXArray]]()
         let built = SwitchGLUSortScope.$minimumAssignments.withValue(sortMinimumAssignments) {
             () -> Qwen4ExpDecoderLayer.Residual? in
             var current = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(resolvedInputIds))
             var nextView = 0
             var submits = stride > 0
             var unsubmitted = 0
+            // The opening's lead is started later, one layer at a time.
+            let staged = wide > 0 && CBv2MTPCopyPrefixScope.opensWide
             for (position, layerIndex) in layerIndices.enumerated() {
                 var view: PagedLayerCache?
                 if !layers[layerIndex].isLinear {
@@ -5330,7 +5335,13 @@ final class Qwen4ExpTextModelInner: Module {
                     positionIds: nil,
                     captureRecurrentWindow: true,
                     moeTailRows: 0,
-                    decodePLE: false)
+                    decodePLE: false,
+                    submitFirstMixer: staged && position == 0 ? { ahead = [$0] } : nil)
+                if staged, position == 0 || position + 1 < layerIndices.count, case .pending(let branch, _, _) = current,
+                    let states = detachedEvaluation.detachedStagedEvaluationRoots(for: copyPrefixStateIndices([layerIndex]))
+                {
+                    stages.append([branch] + states)
+                }
                 if let window = view?.aheadWindow, window.failed || !window.isComplete {
                     return nil
                 }
@@ -5387,6 +5398,12 @@ final class Qwen4ExpTextModelInner: Module {
             attentionChain: attentionChain)
         prefix.opensPair = opensPair
         prefix.wideRows = wide
+        prefix.aheadRoots = switch Qwen4ExpCopyPrefix.openingLeadAhead {
+        case 1: ahead
+        case 2: stages.first ?? []
+        default: []
+        }
+        prefix.stageRoots = stages
         if wide > 0 {
             Qwen4ExpCopyPrefix.recordWideLead(
                 adopted: false, layers: layerIndices.count, position: expectedPosition)
@@ -5396,7 +5413,8 @@ final class Qwen4ExpTextModelInner: Module {
 
     /// The layers a wide lead runs: the first recurrent layers only.
     func wideLeadLayerIndices() -> [Int] {
-        let count = min(Qwen4ExpCopyPrefix.wideLeadLayers, layers.count - 1)
+        let most = CBv2MTPCopyPrefixScope.opensWide ? Qwen4ExpCopyPrefix.openingLeadLayers : Qwen4ExpCopyPrefix.wideLeadLayers
+        let count = min(most, layers.count - 1)
         guard count >= 1,
             (0 ..< count).allSatisfy({ layers[$0].isLinear && layers[$0].linearAttn != nil })
         else { return [] }
@@ -5825,6 +5843,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.prepareWideHC(
             model.layers, hcWindow: hcWindow, finalMixer: model.hyperConnectionMixer)
         Qwen4ExpWideWindow.prepareWideQ8(model.layers)
+        Qwen4ExpGDNWideSplit.prepareParts(model.layers.compactMap(\.linearAttn))
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.prepareResident(model.layers)
@@ -7038,6 +7057,22 @@ enum Qwen4ExpCopyPrefix {
         return count
     }()
 
+    /// The same for the 104 rows behind the 24-row opening of a copy, where the host starts them once it has read the opening's
+    /// bonus: they run while it builds the rest of the round (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS=1...3`, default 1:
+    /// with 2 and the work ahead of the bonus the 24 + 104-row rounds were 0.2 to 0.5 ms slower on M5 Max, not faster).
+    static let openingLeadLayers: Int = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return 1 }
+        guard let count = Int(raw), (1 ... recurrentOnlyLayers).contains(count) else { return 1 }
+        return count
+    }()
+
+    /// How much of the first of those layers runs right behind the opening, before the bonus is known. The GPU waits about 0.6 ms
+    /// for the host there. 1: up to its DeltaNet output, which is shorter than that wait, so a wrong guess costs nothing but the
+    /// work; 2: all of it, 1.1 ms; 0: nothing (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD`, default 0).
+    static let openingLeadAhead = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_AHEAD"].flatMap { Int($0) } ?? 0
+
     /// A paired pass also runs the first layers of the next two copied windows,
     /// behind its own result (or beside it, `pairLeadBeside`), for the pass after
     /// next (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`, default 21, 1 to `maximumPairLead`
@@ -7574,6 +7609,7 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var opensPair = false
     /// Rows of the wide window this prefix belongs to (0: narrow).
     var wideRows = 0
+    var aheadRoots = [MLXArray](), stageRoots = [[MLXArray]]()
     /// Materialized final residual (`[1, 4, 8192]` BF16) and greedy head picks
     /// computed alongside Window A when the paired 8-row NAX head ran.
     var materializedResidual: MLXArray?

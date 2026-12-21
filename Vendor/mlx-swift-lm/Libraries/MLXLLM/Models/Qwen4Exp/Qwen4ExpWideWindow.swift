@@ -1360,6 +1360,12 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return best
     }
 
+    /// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil.
+    static func inputParts(_ linear: Linear, _ x: MLXArray, checking: Bool) -> [MLXArray]? {
+        guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
+        return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
+    }
+
     /// `packed`: x in the fragment layout, already made for the KVI (`widePacked`).
     static func applyWideQ8(
         _ linear: Linear, _ x: MLXArray, plain: Bool, sums: MLXArray? = nil, packed: [MLXArray]? = nil
@@ -1887,16 +1893,23 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     }
     nonisolated(unsafe) private static var qsaSet = [Int: QSAEntry]()
 
-    static func attentionProjections(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (query: MLXArray, keys: [MLXArray])? {
+    /// With `gate`, `query` holds the query's columns alone and `gate` the gate's; without, `query` holds both.
+    static func attentionProjections(
+        _ a: Qwen4ExpAttention, _ x: MLXArray
+    ) -> (query: MLXArray, gate: MLXArray?, keys: [MLXArray])? {
         let w = rows
-        let (split, joint) = stateLock.withLock { (splitQSA[w], qsaSet[w]) }
+        let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
+        if parts, let split, let y = split.applyParts(a, x) {
+            Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
+            return (y[0], y[1], Array(y[2...]))
+        }
         if let split, let y = split.apply(a, x) {
             Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
-            return (y[0], [y[1], y[2], y[3]])
+            return (y[0], nil, [y[1], y[2], y[3]])
         }
         guard let joint, let y = joint.apply(a, x) else { return nil }
         Qwen4ExpServedLog.note(.q8, "joint launch", (2048, 9344, w))
-        return (y[0], [y[1], y[2], y[3]])
+        return (y[0], nil, [y[1], y[2], y[3]])
     }
 
     /// The query on the matrix units and the three keys in a launch of their own, in place
@@ -1916,21 +1929,48 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         let fragment: KeyFragments?
         let separate: KeyEntry?
 
-        func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+        private func find(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (site: Site, input: [MLXArray])? {
             guard x.shape == [1, w, 2048], x.dtype == .bfloat16, stream == .default,
-                let site = sites[ObjectIdentifier(a)], let input = keyInputs(a, x),
-                let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192
+                let site = sites[ObjectIdentifier(a)], let input = keyInputs(a, x)
             else { return nil }
             for (i, id) in site.ids.enumerated() {
                 if let now = MatrixBank.key(input[3 * i + 1], input[3 * i + 2], input[3 * i + 3]), now != id {
                     return nil
                 }
             }
+            return (site, input)
+        }
+
+        /// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
+        /// recompute, and the gate's recompute beside what follows.
+        func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+            guard besideProduct, let fragment, let (site, _) = find(a, x), a.headDim == 256, a.attentionHeads == 16,
+                let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
+            let tables = site.tables
+            let beside = Qwen4ExpAccelQ8.Beside(
+                first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
+            guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
+                y.parts.count == 2, y.beside.count == 3 else { return nil }
+            return y.parts + y.beside
+        }
+
+        func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+            guard let (site, input) = find(a, x),
+                let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192
+            else { return nil }
             var keys = [MLXArray]()
             if let fragment {
+                let tables = site.tables
+                if besideProduct {
+                    let beside = Qwen4ExpAccelQ8.Beside(
+                        first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
+                    guard let (query, keys) = Qwen4ExpAccelQ8.serve(q, qb, x, k: k, n: n, beside: beside),
+                        keys.count == 3 else { return nil }
+                    return [query] + keys
+                }
                 let packed = fragment.pack([x])
                 guard packed.count == 2 else { return nil }
-                keys = fragment.launch(packed + site.tables)
+                keys = fragment.launch(packed + tables)
             } else if let separate {
                 if let sumLaunch = separate.sumLaunch {
                     guard let s = sumLaunch([x]).first else { return nil }
@@ -1944,6 +1984,11 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
     }
     nonisolated(unsafe) private static var splitQSA = [Int: SplitQSA]()
+    /// The widths of `splitQSA` that serve the query and the gate apart.
+    nonisolated(unsafe) private static var splitParts = Set<Int>()
+    /// The key fragments' place among the query's launches is fixed: beside its product.
+    /// `DARKBLOOM_QWEN4_WIDE_QSA_ORDER=0` leaves it to the graph.
+    private static let besideProduct = flagOn("DARKBLOOM_QWEN4_WIDE_QSA_ORDER")
 
     /// The query and the keys in separate launches: one activation pack for both where the
     /// key fragments share it, else the eight-column sums for both.
@@ -2053,7 +2098,32 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
             let served = kept[w]?.name ?? (joint[w] == nil ? "separate launches stay" : "joint launch stays")
             say("W=\(w) \(served)")
         }
-        stateLock.withLock { splitQSA = kept }
+        // The query and the gate apart, on every layer against the launch that serves them together.
+        var parts = Set<Int>()
+        for w in Qwen4ExpAccelQ8.partWidths where Qwen4ExpAccelQ8.queryPartsEnabled && besideProduct {
+            guard let split = kept[w], split.fragment != nil else { continue }
+            let same = (try? withError { fault -> Bool in
+                let xs = Qwen4ExpAccelQ8.probes(w: w, k: 2048)
+                try checkedEval(xs)
+                for a in all {
+                    for x in xs {
+                        guard let whole = split.apply(a, x), let y = split.applyParts(a, x), whole.count == 4, y.count == 5 else { return false }
+                        let halves = whole[0].reshaped(1, w, a.attentionHeads, -1).split(parts: 2, axis: -1)
+                        let want = halves.map { contiguous($0).reshaped(1, w, -1) } + whole[1...]
+                        let alike = zip(y, want).map {
+                            arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16))
+                        }
+                        try checkedEval(alike)
+                        try fault.check()
+                        guard alike.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                    }
+                }
+                return true
+            }) ?? false
+            if same { parts.insert(w) }
+            say("W=\(w) query and gate apart: \(same ? "bit-exact on \(all.count) layers, used" : "MISMATCH, off")")
+        }
+        stateLock.withLock { splitQSA = kept; splitParts = parts }
     }
 
     private static func prepareAttention(_ all: [Qwen4ExpAttention], _ keys: [Int: KeyEntry]) {
@@ -2310,7 +2380,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     static func prepareWideQ8(_ layers: [Qwen4ExpDecoderLayer]) {
         stateLock.withLock {
             wideQ8Sets.removeAll(); q8WithSums.removeAll(); keySet.removeAll(); keyFragments.removeAll()
-            q8Direct.removeAll(); qsaSet.removeAll(); splitQSA.removeAll()
+            q8Direct.removeAll(); qsaSet.removeAll(); splitQSA.removeAll(); splitParts.removeAll()
         }
         Qwen4ExpAccelQ8.reset()
         guard wideQ8Mode != "off", !CBv2CopiedWide.widths.isEmpty, raceMode != "off",
