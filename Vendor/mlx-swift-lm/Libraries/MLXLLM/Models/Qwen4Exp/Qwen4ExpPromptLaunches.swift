@@ -387,7 +387,8 @@ enum Qwen4ExpPrefillShared {
         guard let actVal = act(block.sharedExpert, x) else { return nil }
         return (
             actVal, down(block.sharedExpert, actVal),
-            Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            Qwen4ExpPromptOneLaunch.apply(block.sharedExpertGate, x)
+                ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         )
     }
 

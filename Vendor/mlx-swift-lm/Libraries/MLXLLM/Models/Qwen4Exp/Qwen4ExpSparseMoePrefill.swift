@@ -166,7 +166,7 @@ enum Qwen4ExpSparseMoePrefill {
         let route = P.substage(
             "moe.router",
             { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
-                var logits = block.gate(x)
+                var logits = Qwen4ExpPromptOneLaunch.apply(block.gate, x) ?? block.gate(x)
                 if let early = routerEarly { logits = depends(input: logits, dependencies: [early.act]) }
                 if Qwen4ExpPrefillMoE.routerEnabled {
                     let routed = Qwen4ExpPrefillMoE.route(logits: logits)
@@ -435,7 +435,8 @@ enum Qwen4ExpSparseMoePrefill {
             early?.output ?? Qwen4ExpPrefillShared.output(block.sharedExpert, x)
         }
         let sharedGateFull = P.substage("moe.sgate") {
-            early?.gate ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            early?.gate ?? Qwen4ExpPromptOneLaunch.apply(block.sharedExpertGate, x)
+                ?? Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
         }
         let sharedY = narrowTail ? sharedYFull[0..., tailStart..., 0...] : sharedYFull
         let sharedGate = narrowTail ? sharedGateFull[0..., tailStart..., 0...] : sharedGateFull

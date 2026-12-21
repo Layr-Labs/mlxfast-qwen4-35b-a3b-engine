@@ -113,6 +113,13 @@ enum Qwen4ExpAccelQ8 {
     static let queryPartsEnabled = brief && !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_QSA_PARTS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 
+    /// `DARKBLOOM_QWEN4_WIDE_PARTS_LATE=0`: z's recompute stays beside the tape and the gate's where the graph puts it, not beside
+    /// the recurrence and the attention scores.
+    static let lateEnabled = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PARTS_LATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    /// One part, recomputed right behind the launches that made the given arrays. At least one, each just made in this graph.
+    typealias Late = ([MLXArray]) -> MLXArray?
+
     struct Plan {
         let w: Int, k: Int, n: Int
         let rows, product, redo: Launch
@@ -148,7 +155,10 @@ enum Qwen4ExpAccelQ8 {
         /// barrier before a launch that reads what the present group wrote. `after` makes every product do so and open its
         /// group; `depends` keeps the order. `lastFirst`: the last recompute goes right before the launch that reads the other
         /// parts, else the graph decides. `beside`: as in `together`, the first beside `rows`, the second beside product 1.
-        func apart(_ x: MLXArray, _ t: Table, _ beside: Beside?, lastFirst: Bool) -> (parts: [MLXArray], beside: [MLXArray])? {
+        /// `late` makes the last part again, its recompute right behind the launches named: for a caller that knows a better place.
+        func apart(
+            _ x: MLXArray, _ t: Table, _ beside: Beside?, lastFirst: Bool
+        ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
             guard !parts.isEmpty, x.dtype == .bfloat16, x.shape == [1, w, k] else { return nil }
             var r = rows([x])
             guard r.count == outputs else { return nil }
@@ -156,8 +166,11 @@ enum Qwen4ExpAccelQ8 {
             if !first.isEmpty { r = depends(inputs: r, dependencies: first) }
             var second = [MLXArray]()
             var done = [MLXArray](), open = [MLXArray](), after = r[0]
+            func recompute(_ part: Part, _ p: [MLXArray]) -> MLXArray? {
+                part.redo([x, t.codes, t.scales, t.biases, p[1], p[0]] + r[4...]).first
+            }
             func close(_ part: Part, _ p: [MLXArray]) -> Bool {
-                guard let y = part.redo([x, t.codes, t.scales, t.biases, p[1], p[0]] + r[4...]).first else { return false }
+                guard let y = recompute(part, p) else { return false }
                 done.append(y)
                 return true
             }
@@ -176,9 +189,18 @@ enum Qwen4ExpAccelQ8 {
                 }
                 open = p
             }
-            guard close(parts[parts.count - 1], depends(inputs: open, dependencies: Array(done.suffix(1)))) else { return nil }
+            let products = open, before = Array(done.suffix(1)), end = parts[parts.count - 1]
+            guard close(end, depends(inputs: products, dependencies: before)) else { return nil }
             let last = done[done.count - 1]
-            return (lastFirst ? done.dropLast().map { depends(input: $0, dependencies: [last]) } + [last] : done, second)
+            return (
+                lastFirst ? done.dropLast().map { depends(input: $0, dependencies: [last]) } + [last] : done,
+                { launches in
+                    // `depends` runs on the stream of its first input's maker. The products may have been submitted by now and have none
+                    // left; the launches named have just been made.
+                    guard !launches.isEmpty else { return nil }
+                    return recompute(end, Array(depends(inputs: launches + products, dependencies: before)[launches.count...]))
+                }, second
+            )
         }
 
         /// Load only: whether every lane holds its results where the product reads them. If so, the checked form marks the same outputs.
@@ -233,19 +255,21 @@ enum Qwen4ExpAccelQ8 {
         return y
     }
 
-    /// The GDN input projection in its parts, `checking` also before they were compared.
-    static func apart(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool) -> [MLXArray]? {
+    /// The GDN input projection in its parts, `checking` also before they were compared. `late`: the last part, recomputed later.
+    static func apart(
+        _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
+    ) -> (parts: [MLXArray], late: Late?)? {
         guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }),
             let (site, plan) = find(q, biases, x, k: k, n: n),
-            let y = plan.apart(x, site.table, nil, lastFirst: true) else { return nil }
+            let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
         Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
-        return y.parts
+        return (y.parts, lateEnabled ? y.late : nil)
     }
 
     /// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`).
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
-    ) -> (parts: [MLXArray], beside: [MLXArray])? {
+    ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
         guard queryPartsEnabled, n == 8192, let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
         return plan.apart(x, site.table, beside, lastFirst: false)
     }

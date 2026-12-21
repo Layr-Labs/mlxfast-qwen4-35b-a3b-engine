@@ -795,10 +795,11 @@ enum Qwen4ExpHCFused {
         _ plan: PrefillPlan, hyper: MLXArray,
         first: (branch: MLXArray, injection: MLXArray),
         second: (branch: MLXArray, injection: MLXArray),
-        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
+        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil,
+        minimumTokens: Int = 128
     ) -> (MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
-        guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
+        guard doubleInjectEnabled, tokens >= minimumTokens, plan.hidden == 2048, plan.hcCount == 4,
             hyper.dtype == .bfloat16,
             first.branch.dtype == .bfloat16, first.injection.dtype == .bfloat16,
             second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16
@@ -5156,7 +5157,7 @@ else {
             // The up projection on the matrix units goes on top of the chosen set. No race: it took 12.4, 28.3 and 31.3 us against 14.5, 42.4
             // and 51.6 at 32, 104 and 128 rows in every serial run, and races at load have picked slower kernels by chance.
             if let base = chosen, let upTables, let tiles = Qwen4ExpAccelUp.makePlan(rows: w, tables: upTables),
-                let plain = cands.first(where: { !$0.set.sums })?.set.up
+                let plain = passed.first(where: { !$0.set.sums })?.set.up
             {
                 var set = base.set
                 set.tiles = tiles

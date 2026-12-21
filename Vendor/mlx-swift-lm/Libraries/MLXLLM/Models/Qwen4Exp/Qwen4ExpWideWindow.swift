@@ -1360,8 +1360,10 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return best
     }
 
-    /// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil.
-    static func inputParts(_ linear: Linear, _ x: MLXArray, checking: Bool) -> [MLXArray]? {
+    /// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil. `late`: z again.
+    static func inputParts(
+        _ linear: Linear, _ x: MLXArray, checking: Bool
+    ) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
         guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
         return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
     }
@@ -1896,20 +1898,20 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
     /// With `gate`, `query` holds the query's columns alone and `gate` the gate's; without, `query` holds both.
     static func attentionProjections(
         _ a: Qwen4ExpAttention, _ x: MLXArray
-    ) -> (query: MLXArray, gate: MLXArray?, keys: [MLXArray])? {
+    ) -> (query: MLXArray, gate: MLXArray?, lateGate: Qwen4ExpAccelQ8.Late?, keys: [MLXArray])? {
         let w = rows
         let (split, joint, parts) = stateLock.withLock { (splitQSA[w], qsaSet[w], splitParts.contains(w)) }
         if parts, let split, let y = split.applyParts(a, x) {
             Qwen4ExpServedLog.note(.q8, split.name + ", query and gate apart", (2048, 1152, w))
-            return (y[0], y[1], Array(y[2...]))
+            return (y.arrays[0], y.arrays[1], Qwen4ExpAccelQ8.lateEnabled ? y.late : nil, Array(y.arrays[2...]))
         }
         if let split, let y = split.apply(a, x) {
             Qwen4ExpServedLog.note(.q8, split.name, (2048, 1152, w))
-            return (y[0], nil, [y[1], y[2], y[3]])
+            return (y[0], nil, nil, [y[1], y[2], y[3]])
         }
         guard let joint, let y = joint.apply(a, x) else { return nil }
         Qwen4ExpServedLog.note(.q8, "joint launch", (2048, 9344, w))
-        return (y[0], nil, [y[1], y[2], y[3]])
+        return (y[0], nil, nil, [y[1], y[2], y[3]])
     }
 
     /// The query on the matrix units and the three keys in a launch of their own, in place
@@ -1942,8 +1944,8 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         }
 
         /// The query's columns, the gate's, then the keys as in `apply`: rows, pack | query, key fragments | gate, the query's
-        /// recompute, and the gate's recompute beside what follows.
-        func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
+        /// recompute, and the gate's recompute beside what follows. `late`: the gate again, its recompute behind given launches.
+        func applyParts(_ a: Qwen4ExpAttention, _ x: MLXArray) -> (arrays: [MLXArray], late: Qwen4ExpAccelQ8.Late)? {
             guard besideProduct, let fragment, let (site, _) = find(a, x), a.headDim == 256, a.attentionHeads == 16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192 else { return nil }
             let tables = site.tables
@@ -1951,7 +1953,7 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 first: { fragment.pack([$0]) }, second: { fragment.launch($0 + tables) })
             guard let y = Qwen4ExpAccelQ8.queryApart(q, qb, x, k: k, n: n, beside: beside),
                 y.parts.count == 2, y.beside.count == 3 else { return nil }
-            return y.parts + y.beside
+            return (y.parts + y.beside, y.late)
         }
 
         func apply(_ a: Qwen4ExpAttention, _ x: MLXArray) -> [MLXArray]? {
@@ -2107,9 +2109,13 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 try checkedEval(xs)
                 for a in all {
                     for x in xs {
-                        guard let whole = split.apply(a, x), let y = split.applyParts(a, x), whole.count == 4, y.count == 5 else { return false }
+                        guard let whole = split.apply(a, x), let parts = split.applyParts(a, x), whole.count == 4, parts.arrays.count == 5,
+                            let late = parts.late([parts.arrays[0]]) else { return false }
+                        var y = parts.arrays
+                        y.append(late)
                         let halves = whole[0].reshaped(1, w, a.attentionHeads, -1).split(parts: 2, axis: -1)
-                        let want = halves.map { contiguous($0).reshaped(1, w, -1) } + whole[1...]
+                        var want = halves.map { contiguous($0).reshaped(1, w, -1) } + whole[1...]
+                        want.append(want[1])
                         let alike = zip(y, want).map {
                             arrayEqual($0.view(dtype: .uint16), $1.view(dtype: .uint16))
                         }

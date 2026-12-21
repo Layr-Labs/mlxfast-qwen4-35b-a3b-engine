@@ -50,6 +50,18 @@ import MLX
 import MLXFast
 import MLXRandom
 
+/// `gate`, the output gate of the window whose attention is being built, made again so that its last launch comes right behind
+/// given ones. Set only while that one graph is built, on the thread that builds it, and used for that very array.
+public struct CBv2LateGate: @unchecked Sendable {
+    @TaskLocal public static var current: CBv2LateGate?
+    let gate: MLXArray
+    let make: ([MLXArray]) -> MLXArray?
+    public init(gate: MLXArray, make: @escaping ([MLXArray]) -> MLXArray?) {
+        self.gate = gate
+        self.make = make
+    }
+}
+
 enum PagedDirectVectorSDPA {
     static let environmentKey = "DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA"
     static let headDim = 256
@@ -1474,7 +1486,10 @@ enum PagedDirectVectorSDPA {
             guard a.count == 11, let p = pack([a[0], a[1], a[10]]).first,
                 let s = dot([p, a[4], a[5], a[7], a[9]]).first
             else { return [] }
-            return finish(a + [s])
+            var inputs = a
+            // The gate's last launch beside `dot`, which does not read it, instead of ahead of `pack`.
+            if let late = CBv2LateGate.current, late.gate === a[3], let gate = late.make([s]), gate.shape == a[3].shape { inputs[3] = gate }
+            return finish(inputs + [s])
         }
     }
 

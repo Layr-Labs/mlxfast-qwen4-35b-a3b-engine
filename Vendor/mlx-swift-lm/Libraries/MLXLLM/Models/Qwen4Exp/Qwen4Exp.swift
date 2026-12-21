@@ -1540,6 +1540,7 @@ final class Qwen4ExpAttention: Module {
         let trims: (query: Bool, output: Bool) =
             promptTail && positionIds == nil && folded == nil && assistantRow == nil
             ? projectionRows.prompt(x, cache: cache, budget: indexer.tokenBudget) : (false, false)
+        let lastRow = trims.output ? Qwen4ExpPromptLastRow.plan(self, x) : nil
         // Prompt prime-ahead (`Qwen4ExpPrimeQueryFree`): only the cache arrays
         // are evaluated. The keys take `q = k` in the fused q/k launch below
         // and every query reader gets a zero view, never evaluated.
@@ -1558,9 +1559,10 @@ final class Qwen4ExpAttention: Module {
             queryFree
             ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
             : trims.query
-            ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
-                qwen4Linear(qProj, $0)
-            } : (folded?[0]
+            ? (lastRow.map { Qwen4ExpPromptLastRow.query($0, x) }
+                ?? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
+                    qwen4Linear(qProj, $0)
+                }) : (folded?[0]
                 ?? wideOutputs?.query
                 ?? wideQSASums.flatMap {
                     Qwen4ExpWideWindow.applyWideQ8(qProj, x, plain: true, sums: $0)
@@ -1643,7 +1645,12 @@ final class Qwen4ExpAttention: Module {
                 }
                 rawIndexKeysArg = nil
             }
-            output = attendProjectedImpl(
+            // A wide window's gate may be finished beside the attention's scores, which do not read it.
+            var lateGate: CBv2LateGate?
+            if let fusedGate, let late = wideOutputs?.lateGate {
+                lateGate = CBv2LateGate(gate: fusedGate) { late($0)?.reshaped(fusedGate.shape) }
+            }
+            output = CBv2LateGate.$current.withValue(lateGate) { attendProjectedImpl(
                 x, queries: queries, keys: keys, values: values,
                 cache: cache, positionIds: positionIds,
                 indexProjection: indexProjectionArg,
@@ -1660,7 +1667,7 @@ final class Qwen4ExpAttention: Module {
                         rotaryDim: ropeDims) : nil,
                 alreadyGated: &alreadyGated,
                 tailQueryRows: tailQueryRows,
-                tailAttendedRows: &tailAttendedRows)
+                tailAttendedRows: &tailAttendedRows) }
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -1745,6 +1752,7 @@ final class Qwen4ExpAttention: Module {
         {
             return outProjection(take(warmed, assistantRow, axis: 1))
         }
+        if let lastRow { return Qwen4ExpPromptLastRow.output(lastRow, gated) }
         if tailAttendedRows > 0 {
             if trims.output {
                 let keep = Qwen4ExpAttentionRows.outputRows
@@ -3425,6 +3433,14 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
         submitFirstMixer?(attnBranch)
+        // The prompt's last layer: the output head reads its last row only.
+        if promptTail, selectOutputRow == nil, moeTailRows == Qwen4ExpAttentionRows.queryRows,
+            let lastRow = Qwen4ExpPromptLastRow.plan(self, branch: attnBranch, hyper: attnHyper)
+        {
+            return Qwen4ExpPromptLastRow.finish(
+                lastRow, branch: attnBranch, hyper: attnHyper, injection: attnInject,
+                first: deferredFirstInjection)
+        }
         // For the 1-layer MTP assistant, once attention/KV update finishes,
         // `mlp_hc` and `routedMLP` are token-independent: narrow to the single
         // kept output row before both blocks (saving 3/4 MoE rows on prefold
@@ -3613,6 +3629,11 @@ final class Qwen4ExpTextModelInner: Module {
         && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
         && Qwen4ExpDecodeProfile.dumpDirectory == nil && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         && Qwen4ExpStageRepeat.spec == nil
+    /// The same head start for the wide copied rounds: layer 0's DeltaNet output
+    /// is submitted while the host builds its experts
+    /// (`DARKBLOOM_QWEN4_WIDE_FIRST_MIXER=0`: off).
+    private static let earlyWideMixer =
+        earlyCopyMixer && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_MIXER"] != "0"
 
     let configuration: Qwen4ExpTextConfiguration
     /// `Qwen4ExpCPUPreramp` (`DARKBLOOM_QWEN4_CPU_PRERAMP`, off: nil): a helper
@@ -3935,8 +3956,9 @@ final class Qwen4ExpTextModelInner: Module {
             ? Qwen4ExpPrefillLayerSubmit.earlyLayers : 0
         var submitFirstMixer: ((MLXArray) -> Void)?
         if startLayer == 0, verifyLayers > 4, let plan = layerSubmission, plan.batchSize == 1,
-            (2 ... 4).contains(plan.sequenceWidth), plan.every == 1, recurrentState.count == 1,
-            CBv2CopiedVerify.matches(inputs), Self.earlyCopyMixer,
+            plan.every == 1, recurrentState.count == 1,
+            (2 ... 4).contains(plan.sequenceWidth) && CBv2CopiedVerify.matches(inputs) && Self.earlyCopyMixer
+                || CBv2CopiedWide.widths.contains(plan.sequenceWidth) && adjacent == nil && Self.earlyWideMixer,
             let first = layers.first, first.isLinear, !first.hasPLE,
             CBv2DeferredHostFill.current == nil, Device.defaultDevice().deviceType == .gpu
         {
@@ -5437,6 +5459,12 @@ final class Qwen4ExpTextModelInner: Module {
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE)
         return Qwen4ExpDecodeProfile.stage("final_hc") {
+            // The last layer already kept its own last rows (`Qwen4ExpPromptLastRow`).
+            if lastLayerTailRows > 0, residual.dim(1) == Qwen4ExpPromptLastRow.rows,
+                inputs.dim(1) > Qwen4ExpPromptLastRow.rows
+            {
+                return Qwen4ExpPromptLastRow.headRows(hyperConnectionMixer.mix(residual))
+            }
             // The stepper's long forward reads one row: mix the kept tail only.
             if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
                 Qwen4ExpPromptTailHead.enabledInProcess, residual.dim(1) > lastLayerTailRows
@@ -5829,6 +5857,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         // Prompt pieces of gunjoh001 (8b061e8e), compared and timed here.
         if configuration.modelType.hasPrefix("qwen4_moe") {
             Qwen4ExpPrefillMoE.preCheckRouter()
+            Qwen4ExpPromptOneLaunch.prepare(model.layers)
             Qwen4ExpIndexQueryKernel.preCheck(eps: configuration.rmsNormEps)
             Qwen4ExpGatheredQSA.preCheckPrefillTopK()
         }
@@ -5856,6 +5885,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            Qwen4ExpPromptLastRow.prepare(model.layers.last, model.hyperConnectionMixer)
+        }
         Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         prepareRouterGEMVSelfChecks()
         Qwen4ExpRouterGEMV.prepareFoldedRouter(
@@ -7059,7 +7091,7 @@ enum Qwen4ExpCopyPrefix {
 
     /// The same for the 104 rows behind the 24-row opening of a copy, where the host starts them once it has read the opening's
     /// bonus: they run while it builds the rest of the round (`DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS=1...3`, default 1:
-    /// with 2 and the work ahead of the bonus the 24 + 104-row rounds were 0.2 to 0.5 ms slower on M5 Max, not faster).
+    /// 2 with the work ahead of the bonus gained nothing on M5 Max; a copy that breaks at the opening never uses it).
     static let openingLeadLayers: Int = {
         guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_OPENING_LEAD_LAYERS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
