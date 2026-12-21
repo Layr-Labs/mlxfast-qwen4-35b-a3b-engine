@@ -103,9 +103,13 @@ enum Qwen4ExpAccelFront {
     struct Plan {
         let rows: Int
         let route, prep, tile32, tile16, finish: Launch
+        /// The finish with the tail's row prep fused in: `[y, rounded, grp]`. nil when the kernel has no room.
+        let finishTail: Launch?
         let tables: Tables
         /// Resolved before a trace, where arrays have no identity.
         var bound: Table?
+        /// The fused finish + tail row prep is the one served (set at load, after the tail's matrix-unit plan is chosen).
+        var fusedTail = false
 
         func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Table? { bound ?? tables.lookup(w, s, b) }
 
@@ -129,6 +133,15 @@ enum Qwen4ExpAccelFront {
         func join(_ done: [MLXArray], packed: MLXArray, scaled: [MLXArray], bank: [MLXArray], _ r: Routed) -> MLXArray? {
             Qwen4ExpServedLog.note(.front, "matrix units, then packets", (2048, 1024, rows))
             return finish(scaled + bank + [r.place, packed] + done).first
+        }
+
+        /// As `join`, with the tail's row prep fused into the finish launch: `[y, rounded, grp]`, or nil when the fused
+        /// launch is not the one served.
+        func joinTail(_ done: [MLXArray], packed: MLXArray, scaled: [MLXArray], bank: [MLXArray], _ r: Routed) -> [MLXArray]? {
+            guard fusedTail, let finishTail else { return nil }
+            Qwen4ExpServedLog.note(.front, "matrix units, then packets", (2048, 1024, rows))
+            let out = finishTail(scaled + bank + [r.place, packed] + done)
+            return out.count == 3 ? out : nil
         }
     }
 
@@ -161,6 +174,10 @@ enum Qwen4ExpAccelFront {
             finish: finishKernel.prepare(
                 template: [("VEC", tables.columnsPerLane)], grid: (32, s, 16), threadGroup: (32, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
+            finishTail: finishTailKernel.prepare(
+                template: [("VEC", tables.columnsPerLane)], grid: (32, s, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[s, 512], [s + 32, 512], [s + 32, 8, 4]],
+                outputDTypes: [.bfloat16, .bfloat16, .float32]),
             tables: tables)
     }
 
@@ -588,4 +605,135 @@ enum Qwen4ExpAccelFront {
         name: "qwen4_accel_front_finish",
         inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y16", "m16", "y32", "m32"], outputNames: ["y"],
         source: finishSource, header: header, ensureRowContiguous: true)
+
+    /// The finish and the tail's row prep in one launch: one SIMD group a slot, 16 outputs a lane, four lanes to a
+    /// 64-column group. Writes the finish output `y` as `finishSource`, and for a tile also the tail's rounded rows
+    /// and group table as `Qwen4ExpAccelTail.rowsSource`.
+    static let finishTailSource = """
+        const uint slot = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
+        const uint pl = place[slot], col = lane * 16u;
+        if ((pl >> 31) == 0u) {
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < 16u; ++j) y[slot * 512u + col + j] = yr[slot * 512u + col + j];
+          return;
+        }
+        const uint q = pl & 0xffffu, ex = (pl >> 16) & 255u;
+        const bool small = ((pl >> 30) & 1u) != 0u;
+        const device bfloat* y1 = small ? y16 : y32;
+        const device uint8_t* mk = small ? m16 : m32;
+        bfloat val[2][16];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 16u; ++j) {
+          val[0][j] = y1[q * 1024u + col + j];
+          val[1][j] = y1[q * 1024u + 512u + col + j];
+        }
+        uint openG = 0u, openU = 0u;
+        const uint mb = (q * 1024u + col) / uint(VEC);
+        _Pragma("clang loop unroll(full)")
+        for (uint b = 0; b < 16u / uint(VEC); ++b) {
+          const uint g = uint(mk[mb + b]), u = uint(mk[mb + uint(512 / VEC) + b]);
+          _Pragma("clang loop unroll(full)")
+          for (uint j = 0; j < uint(VEC); ++j) {
+            openG |= ((g >> j) & 1u) << (b * uint(VEC) + j);
+            openU |= ((u >> j) & 1u) << (b * uint(VEC) + j);
+          }
+        }
+        if (simd_any((openG | openU) != 0u)) {
+          const uint token = slot >> 3u;
+          bfloat4 xv[16]; float sum[4];
+          _Pragma("clang loop unroll(full)")
+          for (uint k = 0; k < 4u; ++k) {
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0; h < 4u; ++h) xv[k * 4u + h] = ((const device bfloat4*)(xs + token * 2048u + k * 512u + lane * 16u))[h];
+            sum[k] = sums[token * 128u + k * 32u + lane];
+          }
+          _Pragma("clang loop unroll(disable)")
+          for (uint h = 0; h < 2u; ++h) {
+            const uint bits = h == 0u ? openG : openU;
+            _Pragma("clang loop unroll(disable)")
+            for (uint j = 0; j < 16u; ++j) {
+              const bool mine = ((bits >> j) & 1u) != 0u;
+              uint lanes = uint(simd_vote::vote_t(simd_ballot(mine)));
+              while (lanes != 0u) {
+                const uint owner = ctz(lanes); lanes &= lanes - 1u;
+                const uint n = ex * 1024u + h * 512u + owner * 16u + j;
+                float acc = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (uint k = 0; k < 4u; ++k) {
+                  const uint2 pw = *(const device uint2*)(w_r + n * 256u + k * 64u + lane * 2u);
+                  float fours = 0.0f;
+                  _Pragma("clang loop unroll(full)")
+                  for (uint jj = 0; jj < 2u; ++jj) {
+                    const uint4 lo = uint4(pw[jj]) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u), hi = uint4(pw[jj] >> 16) & uint4(0xfu, 0xf0u, 0xf00u, 0xf000u);
+                    const float4 c0 = float4(lo), c1 = float4(hi), x0 = float4(xv[k * 4u + jj * 2u]), x1 = float4(xv[k * 4u + jj * 2u + 1u]);
+                    fours += (x0.x * c0.x + x0.y * c0.y + x0.z * c0.z + x0.w * c0.w);
+                    fours += (x1.x * c1.x + x1.y * c1.y + x1.z * c1.z + x1.w * c1.w);
+                  }
+                  const float sc = float(s_r[n * 32u + k * 8u + (lane >> 2u)]), bi = float(b_r[n * 32u + k * 8u + (lane >> 2u)]);
+                  acc += sc * fours + sum[k] * bi;
+                }
+                acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
+                acc += simd_shuffle_xor(acc, 8); acc += simd_shuffle_xor(acc, 16);
+                if (lane == owner) val[h][j] = bfloat(acc);
+              }
+            }
+          }
+        }
+        bfloat yb[16];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 16u; ++j) {
+          const bfloat a = val[0][j], b = val[1][j];
+          const bfloat sv = accel_front_sigmoid(a);
+          const bfloat v = a * sv;
+          yb[j] = v * b;
+          y[slot * 512u + col + j] = yb[j];
+        }
+        float4 x[4]; float sum2 = 0.0f, l1 = 0.0f, sq = 0.0f, big = 0.0f, low = INFINITY, wq = 0.0f;
+        const float4 inner(3.0f, 3.0f, 2.0f, 1.0f);
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+          const bfloat4 v = bfloat4(yb[4 * j], yb[4 * j + 1], yb[4 * j + 2], yb[4 * j + 3]);
+          const bfloat s4 = ((v[0] + v[1]) + v[2]) + v[3];
+          sum2 += float(s4);
+          x[j] = float4(v);
+          const float4 a = abs(x[j]), wt = a * (inner + inner[j]), nz = select(a, float4(INFINITY), a == 0.0f);
+          l1 += (a.x + a.y) + (a.z + a.w); sq += dot(a, a); wq += dot(wt, wt);
+          big = max(big, max(max(a.x, a.y), max(a.z, a.w)));
+          low = min(low, min(min(nz.x, nz.y), min(nz.z, nz.w)));
+        }
+        const bool exact = l1 == 0.0f || (low > 0x1p-100f && l1 * 15.5f < as_type<float>((as_type<uint>(low) & 0x7f800000u) + (17u << 23)));
+        const float m = quad_max(big);
+        const bool usable = m == 0.0f || (m > 0x1p-40f && m < 0x1p60f);
+        const float total = quad_sum(l1);
+        const int e = int(as_type<uint>(total) >> 23) - 127;
+        const bool active = usable && m > 0.0f && e > -60 && e < 80;
+        const float unit = active ? as_type<float>(uint(e - 19 + 127) << 23) : 1.0f;
+        const float inv = active ? as_type<float>(uint(19 - e + 127) << 23) : 0.0f;
+        float rq = 0.0f, units = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+          const float4 t = active ? rint(x[j] * inv) : float4(0.0f);
+          const float4 r = t * unit, left = abs(x[j] - r), u = abs(t);
+          rq += (left.x + left.y) + (left.z + left.w);
+          units += (u.x + u.y) + (u.z + u.w);
+          ((device bfloat4*)(rounded + q * 512u + lane * 16u))[j] = bfloat4(r);
+        }
+        const float mass = quad_sum(units);
+        const bool ok = usable && (m == 0.0f || active) && mass <= 1048640.0f;
+        const float up = 1.0f + 0x1p-9f;
+        const float err = (quad_sum(rq) + 0x1p-74f) * 15.0f * 0x1p25f * up;
+        const float nx = sqrt(quad_sum(sq)) * up, nw = sqrt(quad_sum(exact ? 0.0f : wq)) * up;
+        float x4 = sum2; x4 += quad_shuffle_xor(x4, 1); x4 += quad_shuffle_xor(x4, 2);
+        const float lx = quad_sum(abs(sum2)), all = total;
+        if ((lane & 3u) == 0u) {
+          const float a0 = nw, a1 = 3.0f * nx;
+          ((device uint4*)grp)[q * 8u + (lane >> 2u)] = uint4(as_type<uint>(err), as_type<uint>(ok ? x4 : NAN),
+            usable ? uint(TAIL_UP16(a0)) | (uint(TAIL_UP16(a1)) << 16u) : 0u, as_type<uint>(usable ? (4.0f * lx + 2.0f * abs(x4) + 0x1.4p-5f * all) * up : 0.0f));
+        }
+        """
+    private static let finishTailKernel = MLXFast.metalKernel(
+        name: "qwen4_accel_front_finish_tail",
+        inputNames: ["xs", "sums", "w_r", "s_r", "b_r", "place", "yr", "y16", "m16", "y32", "m32"],
+        outputNames: ["y", "rounded", "grp"], source: finishTailSource,
+        header: header + "\n#define TAIL_UP16(v) ushort((as_type<uint>(v) + 0xffffu) >> 16)\n", ensureRowContiguous: true)
 }

@@ -76,7 +76,7 @@ enum Qwen4ExpAccelQ8 {
         let inside = within(scales) .&& within(biases)
         let out = columns(
             [weight, scales, biases], template: [("K", k), ("N", n), ("LIM", factors(k))], grid: (k / 64, n, 1),
-            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], k == 2048 ? [n, factors(k)] : [1]],
+            threadGroup: (k / 64, 1, 1), outputShapes: [[n, k], [n / 32, k / 64, 64], [n, factors(k)], (k == 2048 || k == 256) ? [n, factors(k)] : [1]],
             outputDTypes: [.int8, .bfloat16, .bfloat16, .bfloat16])
         guard out.count == 4 else { return nil }
         try checkedEval(out + [inside])
@@ -649,6 +649,102 @@ enum Qwen4ExpAccelQ8 {
             outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16])
     }
 
+    /// The rows pass for the mixers' single BF16 x signed-byte product (K = 256): x as bf16, the group sums
+    /// and the row factors of the allowance, with no top byte and remainder (0d35f03a's DIRECT/SINGLE path,
+    /// 32 lanes = one 256-column group set, three outputs: rest, grp, lim).
+    private static let rowsUpSingle = MLXFast.metalKernel(
+        name: "qwen4_accel_q8_rows_up_single", inputNames: ["x"], outputNames: ["rest", "grp", "lim"],
+        source: rowsSource, header: header(false) + "#define DIRECT 1\n#define SINGLE 1\n", ensureRowContiguous: true)
+
+    static func rowsUpSingleLaunch(w: Int, padded p: Int, k: Int) -> Launch {
+        let lanes = min(k / 8, 256)
+        return rowsUpSingle.prepare(
+            template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * lanes, 1, 1), threadGroup: (lanes, 1, 1),
+            outputShapes: [[p, k], [p, k / 64, 2], [p, factors(k)]],
+            outputDTypes: [.bfloat16, .float32, .bfloat16])
+    }
+
+    /// Load only. The single-product layout for the mixers' up projection (MT = 16, NT = 32, one SIMD
+    /// group, 64-term product, 16-factor allowance): every position covered once in aligned runs of four,
+    /// and the product of a near-exact input within the off-grid charge of its integer reference.
+    static let upSingleLayout: Bool = {
+        (try? withError { fault -> Bool in
+            let test = MLXFast.metalKernel(
+                name: "qwen4_accel_up_single_layout", inputNames: ["x", "w", "lim", "cl"],
+                outputNames: ["places", "values"], source: """
+                constexpr int MT = 16, NT = 32, LIM = 16, C = 16;
+                const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * 32u;
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * 64u, dextents<int32_t, 2>(64, MT));
+                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device int8_t*>(w) + n * 64u, dextents<int32_t, 2>(64, NT));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(lim), dextents<int32_t, 2>(LIM, MT));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(cl), dextents<int32_t, 2>(LIM, NT));
+                constexpr auto d = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+                constexpr auto s = matmul2d_descriptor(MT, NT, LIM, false, true, false, matmul2d_descriptor::mode::multiply);
+                matmul2d<d, metal::execution_simdgroup> op;
+                matmul2d<s, metal::execution_simdgroup> bop;
+                auto a = L.template slice<64, MT>(0, 0); auto b = Y.template slice<64, NT>(0, 0);
+                auto p = P.template slice<LIM, MT>(0, 0); auto q = Z.template slice<LIM, NT>(0, 0);
+                auto y = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+                auto z = bop.template get_destination_cooperative_tensor<decltype(p), decltype(q), float>();
+                op.run(a, b, y); bop.run(p, q, z);
+                for (uint16_t j = 0; j < C; ++j) {
+                  const uint index = thread_position_in_grid.x * uint(C) + j;
+                  uint at = 0xffffffffu;
+                  float value = 0.0f;
+                  if (y.get_capacity() == C && z.get_capacity() == C && y.is_valid_element(j) && z.is_valid_element(j)) {
+                    const auto u = y.get_multidimensional_index(j), v = z.get_multidimensional_index(j);
+                    if (u[0] == v[0] && u[1] == v[1] && z[j] == float(LIM) && uint(u[0]) < 32u && uint(u[1]) < uint(MT)) {
+                      at = uint(u[1]) * 32u + uint(u[0]);
+                      value = y[j];
+                    }
+                  }
+                  places[index] = at; values[index] = value;
+                }
+                """, header: header(false), ensureRowContiguous: true)
+            let tiles = 512 / 16, width = 32 * 16, size = tiles * width
+            var x = [Float](repeating: 0, count: 2 * size)
+            var code = [Int8](repeating: 0, count: tiles * 2048)
+            var limits = [Int](repeating: 0, count: tiles * 16)
+            for m in 0 ..< tiles * 16 {
+                let shift = (m / 16) % 4
+                let grid = 1 << (1 + shift)
+                for i in 0 ..< 64 {
+                    let j = (i + m * 7) % 64
+                    let small = 1 + (j * 13 + m * 5) % 15
+                    var a = j == 0 ? 128_000 * grid : small * grid
+                    if j > 0 && j <= m % 8 { a += 1 }
+                    x[m * 64 + i] = Float((m + i) % 3 == 0 ? -a : a)
+                    if a % grid != 0 { limits[m] += grid }
+                    if a % (grid / 2) != 0 { limits[m] += grid }
+                }
+            }
+            for i in code.indices {
+                let j = i / 64
+                code[i] = j % 7 == 0 ? -128 : (j % 7 == 1 ? 127 : Int8((i * 97 + j * 51) % 256 - 128))
+            }
+            let ones = MLXArray.ones([64, 16], dtype: .bfloat16)
+            let out = test([MLXArray(x, [tiles * 16, 64]).asType(.bfloat16), MLXArray(code, [tiles * 32, 64]), ones, ones],
+                           grid: (32 * tiles, 1, 1), threadGroup: (32, 1, 1),
+                           outputShapes: [[size], [size]], outputDTypes: [.uint32, .float32])
+            guard out.count == 2 else { return false }
+            try checkedEval(out)
+            try fault.check()
+            let map = out[0].asArray(UInt32.self), value = out[1].asArray(Float.self)
+            var used = [Bool](repeating: false, count: size)
+            for i in 0 ..< size {
+                let tile = i / width, pos = Int(map[i])
+                guard pos < width, !used[tile * width + pos], pos % 4 == i % 4,
+                      pos == Int(map[i - i % 4]) + i % 4 else { return false }
+                used[tile * width + pos] = true
+                let m = tile * 16 + pos / 32, n = tile * 32 + pos % 32
+                var truth = 0
+                for j in 0 ..< 64 { truth += Int(x[m * 64 + j]) * Int(code[n * 64 + j]) }
+                guard abs(Double(value[i]) - Double(truth)) <= Double(limits[m]) else { return false }
+            }
+            return true
+        }) ?? false
+    }()
+
     private static func header(_ three: Bool) -> String {
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n"
             + "using namespace mpp::tensor_ops;\n#define THREE \(three ? 1 : 0)\n#define REST 252.0f\n#define BLK \(block)\n"
@@ -724,7 +820,7 @@ enum Qwen4ExpAccelQ8 {
             c[uint(K / BLK) + g] = as_type<bfloat>(ushort((as_type<uint>(rest) + 0xffffu) >> 16));
             c[uint(K / BLK + K / 64) + g] = bfloat(metal::abs(b));   // exact
             c[uint(K / BLK + K / 32) + g] = as_type<bfloat>(ushort((as_type<uint>(level) + 0xffffu) >> 16));
-            if (K == 2048) {
+            if (K == 2048 || K == 256) {
                 device bfloat* d = alternate + n * uint(LIM);
                 for (uint h = 0; h < uint(64 / BLK); ++h)
                     d[g * uint(64 / BLK) + h] = c[g * uint(64 / BLK) + h];
