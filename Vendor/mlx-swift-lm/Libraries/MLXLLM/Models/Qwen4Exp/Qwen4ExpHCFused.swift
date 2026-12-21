@@ -304,14 +304,20 @@ enum Qwen4ExpHCFused {
         return (2 ... 4).filter { raw.contains(String($0)) }
     }()
 
-    private static let quadUpmixKernel = MLXFast.metalKernel(
-        name: "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
-        inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
-        outputNames: ["mixed", "injection"],
-        source: readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource,
-        header: readsFirstUpmix && laneSummedQuad != nil
-            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader,
-        ensureRowContiguous: true)
+    private static let quadUpmixKernel = makeQuadUpmix(bytes: false)
+    private static let byteUpmixKernel = makeQuadUpmix(bytes: true)
+
+    private static func makeQuadUpmix(bytes: Bool) -> MLXFast.MLXFastKernel {
+        let header = readsFirstUpmix && laneSummedQuad != nil
+            ? upmixHeader + Qwen4ExpLaneSums.header : upmixHeader
+        return MLXFast.metalKernel(
+            name: bytes ? "qwen4_hc_upmix_act_quad_u8" : "qwen4_hc_upmix_act_quad" + (readsFirstUpmix ? "_rf" : ""),
+            inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+            outputNames: ["mixed", "injection"],
+            source: readsFirstUpmix ? laneSummedQuad ?? readsFirstUpmixSource : quadUpmixSource,
+            header: bytes ? "#define QWEN4_UPMIX_BYTES 1\n" + header : header,
+            ensureRowContiguous: true)
+    }
 
     /// `readsFirstUpmixSource` with its closing `TOKENS x 4` sums taken by
     /// `Qwen4ExpLaneSums` (use `quad`): lane l < 16 receives
@@ -372,32 +378,48 @@ enum Qwen4ExpHCFused {
                     ])
                 }
                 let reference = upmixLaunch(key, kernel: original, allowPair: false)
-                let candidate = quadUpmixKernel.prepare(
-                    template: [("T", DType.bfloat16), ("TOKENS", width)],
-                    grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
-                    outputShapes: [[1, width, 2048], [1, width, 4]],
-                    outputDTypes: [.bfloat16, .bfloat16])
-                try error.check()
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                for inputs in samples {
-                    let ref = reference(inputs)
-                    let got = candidate(inputs)
-                    try error.check()
-                    guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
-                        ref[1].shape == [1, width, 4]
-                    else { return nil }
-                    try checkedEval(ref, got)
-                    for (a, b) in zip(ref, got) {
-                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                func qualified(_ kernel: MLXFast.MLXFastKernel, _ probe: ErrorBox) throws -> MLXFast.MLXFastKernel.Launch? {
+                    let launch = kernel.prepare(
+                        template: [("T", DType.bfloat16), ("TOKENS", width)],
+                        grid: (32, 4 * 513, 1), threadGroup: (32, 4, 1),
+                        outputShapes: [[1, width, 2048], [1, width, 4]],
+                        outputDTypes: [.bfloat16, .bfloat16])
+                    try probe.check()
+                    for inputs in samples {
+                        let ref = reference(inputs)
+                        let got = launch(inputs)
+                        try probe.check()
+                        guard ref.count == 2, got.count == 2, ref[0].shape == [1, width, 2048],
+                            ref[1].shape == [1, width, 4]
                         else { return nil }
-                        let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
-                        try error.check()
-                        try checkedEval(same)
-                        guard same.item(Bool.self) else { return nil }
+                        try checkedEval(ref, got)
+                        for (a, b) in zip(ref, got) {
+                            guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16
+                            else { return nil }
+                            let same = arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                            try probe.check()
+                            try checkedEval(same)
+                            guard same.item(Bool.self) else { return nil }
+                        }
                     }
+                    try probe.check()
+                    return launch
                 }
-                try error.check()
-                return candidate
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                guard let originalQuad = try qualified(quadUpmixKernel, error) else { return nil }
+                guard readsFirstUpmix, width >= 3 else { return originalQuad }
+                let winner = try? withError { probe -> MLXFast.MLXFastKernel.Launch? in
+                    guard let bytes = try qualified(byteUpmixKernel, probe) else { return nil }
+                    let won = try Qwen4ExpKernelChoice.preferAlternative(
+                        "HC upmix bytes rows=\(width)", outputs: 2, timeGraphConstruction: false
+                    ) { alternative, i in
+                        let result = (alternative ? bytes : originalQuad)(samples[i])
+                        try probe.check()
+                        return result
+                    }
+                    return won ? bytes : nil
+                }
+                return winner ?? originalQuad
             }
             let chosen = selected ?? nil
             if let chosen { launchCacheLock.withLock { quadUpmixLaunches[width] = chosen } }
@@ -2803,17 +2825,25 @@ private let readsFirstUpmixSource = """
     const uint column = tg * 4 + sg;
     const uint lt = (lane / 4) % 4;
     const uint ls = lane % 4;
-    // Every read first.
+    #ifdef QWEN4_UPMIX_BYTES
+    uchar4 lo[4], hi[4];
+    #else
     half4 lo[4], hi[4];
+    #endif
     float scale[4], bias[4];
     _Pragma("clang loop unroll(full)")
     for (int s = 0; s < 4; ++s) {
         const uint row = column + s * 2048;
         const uint2 words = uint2(*(const device packed_uint2*)(w + row * 64 + lane * 2));
+        #ifdef QWEN4_UPMIX_BYTES
+        lo[s] = as_type<uchar4>(words.x);
+        hi[s] = as_type<uchar4>(words.y);
+        #else
         const half4 ev = as_type<half4>((words & 0x00ff00ffu) | 0x64006400u) - half(1024);
         const half4 od = as_type<half4>(((words >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
         lo[s] = half4(ev.x, od.x, ev.y, od.y);
         hi[s] = half4(ev.z, od.z, ev.w, od.w);
+        #endif
         scale[s] = float(scales[row * 4 + lane / 8]);
         bias[s] = float(biases[row * 4 + lane / 8]);
     }
@@ -5121,6 +5151,32 @@ else {
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
                 if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                if let bothCand = passed.first(where: { $0.name == "both_fragments" }),
+                    let cur = chosen, cur.name != "both_fragments"
+                {
+                    let fragWins = (try? withError { _ in
+                        try Qwen4ExpKernelChoice.preferAlternative(
+                            "wide HC runoff W=\(w) both_fragments vs \(cur.name)",
+                            outputs: 3, timeGraphConstruction: false, trials: 20, cutoff: 1.0
+                        ) { alt, i in
+                            let m = cold[i % cold.count], s = xs[i & 1]
+                            guard let g = applyWide(m, hyper: s.0, pending: (s.1, s.2), using: alt ? bothCand.set : cur.set)
+                            else { return [] }
+                            return [g.0, g.1, g.2]
+                        }
+                    }) ?? false
+                    if fragWins {
+                        chosen = bothCand
+                        report.append("runoff=both_fragments")
+                    }
+                }
+                let pinKey = "DARKBLOOM_QWEN4_HC_PIN_\(w)"
+                if let pin = Qwen4ExpEnvironment.snapshot[pinKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !pin.isEmpty, let pinned = passed.first(where: { $0.name == pin })
+                {
+                    chosen = pinned
+                    report.append("pinned=\(pin)")
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))
