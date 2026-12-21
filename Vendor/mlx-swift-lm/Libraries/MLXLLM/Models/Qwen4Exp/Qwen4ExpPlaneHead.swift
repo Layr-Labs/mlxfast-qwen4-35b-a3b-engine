@@ -1791,12 +1791,22 @@ let badDecl = f16Factors ? "threadgroup uint tg_bad[8];" : ""
 private static func makeScanV3Source(fp16: Bool, f16Factors: Bool) -> String {
 let unpack = fp16
             ? """
-              const half4 lo = half4(c & uchar4(15));
-              const half4 hi = half4(c >> uchar4(4));
+              const uint cw = codes[r];
+              const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half4 lo(lo0.x, lo1.x, lo0.y, lo1.y);
+              const half4 hi(hi0.x, hi1.x, hi0.y, hi1.y);
               """
             : """
-              const float4 lo = float4(c & uchar4(15));
-              const float4 hi = float4(c >> uchar4(4));
+              const uint cw = codes[r];
+              const half2 lo0 = as_type<half2>((cw & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 lo1 = as_type<half2>(((cw >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 hi0 = as_type<half2>(((cw >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const half2 hi1 = as_type<half2>(((cw >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+              const float4 lo(float(lo0.x), float(lo1.x), float(lo0.y), float(lo1.y));
+              const float4 hi(float(hi0.x), float(hi1.x), float(hi0.y), float(hi1.y));
               """
 let accum = fp16
             ? """
@@ -1860,7 +1870,6 @@ let reachOffset = f16Factors ? "1088u" : "1152u"
                 }
                 _Pragma("clang loop unroll(full)")
                 for (int r = 0; r < 4; ++r) {
-                  const uchar4 c = as_type<uchar4>(codes[r]);
                   \(unpack)
                   \(factorLoad)
                   const float s4 = float(sm.x), mid = float(sm.y);

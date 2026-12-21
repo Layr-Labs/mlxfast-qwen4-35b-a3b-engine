@@ -323,6 +323,12 @@ enum Qwen4ExpGDNWideSplit {
         inputNames: ["state_in", "tape", "tape_gb"],
         outputNames: ["y", "state_final"], source: pairSource, header: header,
         ensureRowContiguous: true)
+    private static let rotatedPair = MLXFast.metalKernel(
+        name: "qwen4_gdn_wide_rotated_pair",
+        inputNames: ["state_in", "tape", "tape_gb"],
+        outputNames: ["y", "state_final"], source: pairSource,
+        header: header + "\n#define QWEN4_GDN_PAIR_ROTATED 1\n",
+        ensureRowContiguous: true)
     private static let openingPair = MLXFast.metalKernel(
         name: "qwen4_gdn_wide_pair_opening",
         inputNames: ["state_in", "tape", "tape_gb"],
@@ -424,39 +430,38 @@ enum Qwen4ExpGDNWideSplit {
                 return wins ? pair : nil
             }
             if let faster { lock.withLock { launches[w] = (makeTape, faster, normalize) } }
-        } catch {
-            Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
-        }
-        guard w == 24, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_PAIR") else { return }
-        // The two-step register queue is only competitive at short widths.
-        // Time it against the installed winner, even when the first pair lost.
-        let installed = launch(w).1
-        do {
-            let best = try withError { error -> Launch? in
+            let opening = w <= 24
+            guard (opening && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_OPENING_PAIR"))
+                || (w >= 64 && Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_ROTATE_PAIR"))
+            else { return }
+            let prior = faster ?? original
+            // Keep the first decision if this specialization cannot compile
+            // or fails against the actual winner. No changes to the tape.
+            let pick = try withError { error -> Launch? in
                 let rows = makeTape(inputs)
                 guard rows.count == 3 else { return nil }
                 let args = [state, rows[1], rows[2]]
-                let candidate = openingPair.prepare(
+                let trial = (opening ? openingPair : rotatedPair).prepare(
                     template: [("T", DType.bfloat16), ("S", w)],
-                    grid: (32, 32, 32), threadGroup: (32, 1, 1),
+                    grid: (32, 32, 32), threadGroup: (32, opening ? 1 : 2, 1),
                     outputShapes: [[1, w, 32, 128], [1, 32, 128, 128]],
                     outputDTypes: [.bfloat16, .float32])
-                let reference = original(args), got = candidate(args)
+                let reference = prior(args), got = trial(args)
                 try error.check()
                 guard reference.count == 2, try Qwen4ExpWideWindows.bitEqual(reference, got) else { return nil }
                 let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "gdn opening pair rows=\(w)", outputs: 8,
-                    timeGraphConstruction: false, trials: 28, cutoff: 0.985
+                    "gdn \(opening ? "opening" : "rotated") pair rows=\(w)", outputs: 8,
+                    timeGraphConstruction: false, trials: opening ? 28 : 22, cutoff: 0.985
                 ) { alt, _ in
-                    let run = alt ? candidate : installed
+                    let run = alt ? trial : prior
                     return run(args) + run(args) + run(args) + run(args)
                 }
                 try error.check()
-                return wins ? candidate : nil
+                return wins ? trial : nil
             }
-            if let best { lock.withLock { launches[w] = (makeTape, best, normalize) } }
+            if let pick { lock.withLock { launches[w] = (makeTape, pick, normalize) } }
         } catch {
-            Qwen4ExpWideWindows.report("gdn opening pair rows=\(w)", "kept prior")
+            Qwen4ExpWideWindows.report("gdn paired rows=\(w)", "kept original")
         }
     }
 
@@ -743,9 +748,19 @@ enum Qwen4ExpGDNWideSplit {
         #endif
         const uint loc = cl & 1u;
         const device float* sp = state_in + (hv * D + row) * D;
+        // In the rotated version, registers 0 and 1 always hold the row
+        // whose correction this lane owns. Registers 2 and 3 belong to
+        // the neighbor. Move the swap outside the recurrence.
+        auto physical = [&](uint r) {
+        #if defined(QWEN4_GDN_PAIR_ROTATED)
+          return (r / H) ^ loc;
+        #else
+          return r / H;
+        #endif
+        };
         float4 state[R * H];
         _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < R * H; ++r) state[r] = *(const device float4*)(sp + r / H * D + 4 * (cl * H + r % H));
+        for (int r = 0; r < R * H; ++r) state[r] = *(const device float4*)(sp + physical(uint(r)) * D + 4 * (cl * H + r % H));
         const device T* tp = tape + hv * D + 4 * H * cl;
         const device T* vp = tape + (2 * HV + hv) * D + row;
         const device float2* gp = (const device float2*)tape_gb + hv;
@@ -772,7 +787,11 @@ enum Qwen4ExpGDNWideSplit {
           // First add adjacent four-column partials, then share
           // both rows' next exchange between even and odd lanes.
           const float even = v[0] + v[1], odd = v[2] + v[3];
+        #if defined(QWEN4_GDN_PAIR_ROTATED)
+          float z = even + simd_shuffle_xor(odd, ushort(1));
+        #else
           float z = (loc ? odd : even) + simd_shuffle_xor(loc ? even : odd, ushort(1));
+        #endif
           _Pragma("clang loop unroll(full)")
           for (int i = 2; i < 16; i *= 2) z += simd_shuffle_xor(z, ushort(i));
           return z;
@@ -820,9 +839,13 @@ enum Qwen4ExpGDNWideSplit {
           const float reduced = reduce(kv_mem);
           const float own = (static_cast<float>(v_here) - reduced) * beta_v;
           const float peer = simd_shuffle_xor(own, ushort(1));
+        #if defined(QWEN4_GDN_PAIR_ROTATED)
+          const float adjust[R] = {own, peer};
+        #else
           float adjust[R];
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < R; ++j) adjust[j] = j == loc ? own : peer;
+        #endif
           _Pragma("clang loop unroll(full)")
           for (int r = 0; r < R * H; ++r) {
             state[r] += k_vec[r % H] * adjust[r / H];
@@ -854,7 +877,7 @@ enum Qwen4ExpGDNWideSplit {
         }
         device float* so = state_final + (hv * D + row) * D;
         _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < R * H; ++r) *(device float4*)(so + r / H * D + 4 * (cl * H + r % H)) = state[r];
+        for (int r = 0; r < R * H; ++r) *(device float4*)(so + physical(uint(r)) * D + 4 * (cl * H + r % H)) = state[r];
         """
     private static let normSource = """
         using V = metal::vec<T, 4>;
