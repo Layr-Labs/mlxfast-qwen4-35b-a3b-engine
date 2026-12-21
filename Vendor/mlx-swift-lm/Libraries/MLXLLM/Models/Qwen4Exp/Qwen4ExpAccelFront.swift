@@ -8,8 +8,10 @@
 // slots into tiles of 32 and 16 rows for the matrix units and leaves the rest to the present packets. The three
 // launches share no output and run side by side; `finish` puts their results into the front's one output.
 //
-// As in `Qwen4ExpAccelQ8` the matrix units add in their own order, so each result carries an allowance for that. Where
-// it could change the bf16 value, `finish` computes the sum again in the packets' order.
+// The activations for each group of 64 are rounded onto a common binary grid. On
+// this grid every partial sum against the original 4-bit codes fits in FP32.
+// The error interval includes the discarded activation tails. Values near a
+// BF16 boundary are still computed again by finish in the original order.
 //
 // `DARKBLOOM_QWEN4_WIDE_FRONT_ACCEL=0` turns it off.
 //
@@ -17,11 +19,11 @@
 // is free, as in the present route, and all outputs of one launch agree on it.
 //   route:   ids u32 [W, 8]
 //            -> jobs, slots, job_count: the packets of all slots, as `Qwen4ExpWideGroupTail.routeLaunch` makes them, for the tail
-//               jobs2, slots2, count2: the same for the slots without a tile
+//               jobs2, slots2, count2: the same for the slots without a tile, including the 1...4 left after a 16-row tile
 //               tiles32 u32 [W / 2, 2], tiles16 u32 [W, 2]: expert | first of its packets in `jobs` << 8, first p | rows << 16; tile_count u32 [2]
 //               place u32 [S]: p | expert << 16 | a tile of 16 << 30 | a tile << 31
-//   rows:    x bf16 [1, W, 2048], place -> top u8 [S + 32, 2048], rest bf16 [S + 32, 2048], grp f32 [S + 32, 32, 4], lim bf16 [S + 32, 96], by p
-//   tiles:   top, rest, grp, lim, w_r, coef, caps, tiles, tile_count -> y1 bf16 [S, 1024], mask u8 [S, 256]; for 32 and for 16 rows
+//   rows: x bf16 [1, W, 2048], place -> rounded bf16 [S + 32, 2048], grp f32 [S + 32, 32, 2], lim bf16 [S + 32, 96], by p
+//   tiles: rounded, grp, lim, w_r, coef, caps, tiles, tile_count -> y1 bf16 [S, 1024], mask u8 [S, 1024 / columns]
 //   finish:  xs, sums, w_r, s_r, b_r, place, yr (packets), y16, m16, y32, m32 -> y bf16 [S, 512]
 import Cmlx
 import Foundation
@@ -41,11 +43,12 @@ enum Qwen4ExpAccelFront {
 
     /// One layer's immutable tables, made once at load.
     struct Table {
-        let coef: MLXArray  // [256][N / 32][K / 64][32 scales, 32 biases, 32 code sums], 16 bits each
+        let coef: MLXArray  // [256][N / 32][K / 64][32 scales, 32 biases], 16 bits each
         let caps: MLXArray  // [256][N][96] bf16, rounded up
     }
 
     struct Tables {
+        let columnsPerLane: Int
         private let stream: StreamOrDevice
         private let snapshots: [MLXArray]  // held, so that an identity stays its own
         private let entries: [Qwen4ExpWideWindow.MatrixBank.Key: Table]
@@ -57,9 +60,10 @@ enum Qwen4ExpAccelFront {
 
         /// nil when a layer's coefficients are outside the range the allowance was derived for, or without room.
         static func make(_ banks: [[MLXArray]]) throws -> Tables? {
-            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * 96 * 2 * 2
+            let cap = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory)), each = 256 * 1024 * (64 + 96) * 2
             guard !banks.isEmpty, banks.count <= 64, Device.defaultDevice().deviceType == .gpu,
-                Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap
+                Memory.activeMemory + (banks.count + 2) * each + min(25 << 30, cap / 3) < cap,
+                let columnsPerLane = try vectorWidth()
             else { return nil }
             var entries = [Qwen4ExpWideWindow.MatrixBank.Key: Table](), snapshots = [MLXArray]()
             for bank in banks {
@@ -84,7 +88,7 @@ enum Qwen4ExpAccelFront {
                 }
                 entries[id] = Table(coef: out[0], caps: out[1])
             }
-            return Tables(stream: .default, snapshots: snapshots, entries: entries)
+            return Tables(columnsPerLane: columnsPerLane, stream: .default, snapshots: snapshots, entries: entries)
         }
     }
 
@@ -113,7 +117,7 @@ enum Qwen4ExpAccelFront {
         /// and the shared expert read: made any later, it would put a barrier between the tiles and the packets.
         func tiles(_ x: MLXArray, after ready: [MLXArray], w: MLXArray, _ r: Routed, _ t: Table) -> (done: [MLXArray], left: [MLXArray])? {
             let v = prep([x, depends(input: r.place, dependencies: ready)])
-            guard v.count == 4 else { return nil }
+            guard v.count == 3 else { return nil }
             let large = tile32(v + [w, t.coef, t.caps, r.tiles32, r.count])
             guard large.count == 2 else { return nil }
             let small = tile16(v + [w, t.coef, t.caps, depends(input: r.tiles16, dependencies: [large[0]]), r.count])
@@ -139,9 +143,9 @@ enum Qwen4ExpAccelFront {
         let s = 8 * w, jobs = (s + 768) / 4
         func tile(_ m: Int) -> Launch {
             tileKernel.prepare(
-                template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2)],
+                template: [("K", 2048), ("MT", m), ("NT", tileColumns), ("SG", 2), ("VEC", tables.columnsPerLane)],
                 grid: (64 * (m == 32 ? w / 2 : w), 1024 / tileColumns, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[s, 1024], [s, 256]], outputDTypes: [.bfloat16, .uint8])
+                outputShapes: [[s, 1024], [s, 1024 / tables.columnsPerLane]], outputDTypes: [.bfloat16, .uint8])
         }
         return Plan(
             rows: w,
@@ -151,11 +155,11 @@ enum Qwen4ExpAccelFront {
                 outputDTypes: Array(repeating: .uint32, count: 10)),
             prep: rowsKernel.prepare(
                 grid: (128 * w, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[s + 32, 2048], [s + 32, 2048], [s + 32, 32, 4], [s + 32, 96]],
-                outputDTypes: [.uint8, .bfloat16, .float32, .bfloat16]),
+                outputShapes: [[s + 32, 2048], [s + 32, 32, 2], [s + 32, 96]],
+                outputDTypes: [.bfloat16, .float32, .bfloat16]),
             tile32: tile(32), tile16: tile(16),
             finish: finishKernel.prepare(
-                grid: (32, s, 16), threadGroup: (32, 1, 1),
+                template: [("VEC", tables.columnsPerLane)], grid: (32, s, 16), threadGroup: (32, 1, 1),
                 outputShapes: [[s, 512]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -183,9 +187,13 @@ enum Qwen4ExpAccelFront {
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Whole tiles of 32 first. Of what is over, more than 16 slots are another tile of 32 and R or more one of 16.
+        // After full tiles, a nearly empty second half wastes work in both projections.
+        // Keep 16 rows on the tile and handle up to 12 suffix slots in the packet launch.
+        // Every tile preceding a packet contains a multiple of four slots, so the packet lists agree.
         const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed), whole = count / 32u, over = count & 31u;
-        const uint wide = whole + (over > 16u ? 1u : 0u), slim = over <= 16u && over >= uint(R) ? 1u : 0u, kept = over < uint(R) ? over : 0u;
+        constexpr uint CUT = 28u;
+        const uint wide = whole + (over > CUT ? 1u : 0u), slim = over <= CUT && over >= uint(R) ? 1u : 0u;
+        const uint kept = over < uint(R) ? over : (over <= CUT && over > 16u ? over - 16u : 0u);
         const uint4 here = uint4((count + 3u) / 4u, count, (kept + 3u) / 4u, wide | (slim << 16u));
         const uint4 offset = simd_prefix_exclusive_sum(here);
         if (lane == 31u) totals[sg] = offset + here;
@@ -203,12 +211,12 @@ enum Qwen4ExpAccelFront {
           const uint at = tid + 256u * q;
           if (at < SLOTS) {
             const uint e = expert[q], held = atomic_load_explicit(&counts[e], memory_order_relaxed), last = held & 31u;
-            const uint tiled = held - (last < uint(R) ? last : 0u);
+            const uint tiled = held - (last < uint(R) ? last : (last <= CUT && last > 16u ? last - 16u : 0u));
             const uint4 b = base[e];
             ((threadgroup ushort*)full)[4u * b.x + pos[q]] = ushort(at);
             uint to = (b.y + pos[q]) | (e << 16u);
             if (pos[q] >= tiled) ((threadgroup ushort*)left)[4u * b.z + pos[q] - tiled] = ushort(at);
-            else to |= last <= 16u && pos[q] >= held - last ? 3u << 30u : 1u << 31u;
+            else to |= last <= CUT && pos[q] >= held - last ? 3u << 30u : 1u << 31u;
             place[at] = to;
           }
         }
@@ -223,12 +231,82 @@ enum Qwen4ExpAccelFront {
         }
         for (uint q = 0; q < wide; ++q)
           ((device uint2*)tiles32)[(first.w & 65535u) + q] = uint2(tid | ((first.x + 8u * q) << 8u), (first.y + 32u * q) | (min(32u, count - 32u * q) << 16u));
-        if (slim != 0u) ((device uint2*)tiles16)[first.w >> 16u] = uint2(tid | ((first.x + 8u * whole) << 8u), (first.y + 32u * whole) | (over << 16u));
+        if (slim != 0u) ((device uint2*)tiles16)[first.w >> 16u] = uint2(tid | ((first.x + 8u * whole) << 8u), (first.y + 32u * whole) | (min(16u, over) << 16u));
         """
     private static let routeKernel = MLXFast.metalKernel(
         name: "qwen4_accel_front_route", inputNames: ["ids"],
         outputNames: ["jobs", "slots", "job_count", "jobs2", "slots2", "count2", "tiles32", "tiles16", "tile_count", "place"],
         source: routeSource, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    // Verify the reduction on whole numbers with low-order bits spread across
+    // the group. Inspect both matrix layouts before forming vector loads.
+    private static func vectorWidth() throws -> Int? {
+        let probe = MLXFast.metalKernel(
+            name: "qwen4_accel_front_layout", inputNames: ["x", "w", "px", "pw"],
+            outputNames: ["places"], source: """
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> X(const_cast<device bfloat*>(x), dextents<int32_t, 2>(2048, MT));
+                tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w), dextents<int32_t, 2>(2048, 32));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> P(const_cast<device bfloat*>(px), dextents<int32_t, 2>(96, MT));
+                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> Z(const_cast<device bfloat*>(pw), dextents<int32_t, 2>(96, 32));
+                constexpr auto a = matmul2d_descriptor(MT, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+                constexpr auto b = matmul2d_descriptor(MT, 32, 96, false, true, false, matmul2d_descriptor::mode::multiply);
+                matmul2d<a, execution_simdgroups<2>> op;
+                matmul2d<b, execution_simdgroups<2>> cap;
+                auto u = X.template slice<64, MT>(0, 0); auto v = Y.template slice<64, 32>(0, 0);
+                auto p = P.template slice<96, MT>(0, 0); auto q = Z.template slice<96, 32>(0, 0);
+                auto y = op.template get_destination_cooperative_tensor<decltype(u), decltype(v), float>();
+                auto z = cap.template get_destination_cooperative_tensor<decltype(p), decltype(q), float>();
+                op.run(u, v, y); cap.run(p, q, z);
+                constexpr uint C = uint(MT) / 2u;
+                for (uint16_t i = 0; i < C; ++i) {
+                  uint index = 0xffffffffu;
+                  if (uint(y.get_capacity()) == C && uint(z.get_capacity()) == C && y.is_valid_element(i) && z.is_valid_element(i)) {
+                    const auto dest = y.get_multidimensional_index(i), other = z.get_multidimensional_index(i);
+                    const uint n = uint(dest[0]), m = uint(dest[1]);
+                    if (n < 32u && m < uint(MT) && uint(other[0]) == n && uint(other[1]) == m) {
+                      int dot = 0;
+                      for (uint j = 0; j < 64u; ++j) {
+                        const uint word = w[n * 256u + (j >> 3u)];
+                        dot += int(float(x[m * 2048u + j])) * int((word >> (4u * (j & 7u))) & 15u);
+                      }
+                      if (float(y[i]) == float(dot) && float(z[i]) == 96.0f) index = m * 32u + n;
+                    }
+                  }
+                  places[thread_position_in_grid.x * C + i] = index;
+                }
+                """, header: header, ensureRowContiguous: true)
+        var x = [Float](repeating: 0, count: 32 * 2048)
+        var words = [UInt32](repeating: 0, count: 32 * 256)
+        for i in 0 ..< 32 {
+            for j in 0 ..< 64 {
+                let sign: Float = (j + i) % 3 == 0 ? -1 : 1
+                x[i * 2048 + j] = sign * (i == j ? 1_040_384 : Float(1 + (j * 7 + i * 19) % 31))
+                let code = i == 0 ? 15 : ((i * 13 + j * 7) & 15)
+                words[i * 256 + j / 8] |= UInt32(code) << (4 * (j % 8))
+            }
+        }
+        let ones = MLXArray.ones([32, 96], dtype: .bfloat16)
+        let inputs = [MLXArray(x, [32, 2048]).asType(.bfloat16), MLXArray(words, [32, 256]), ones, ones]
+        var width = 4
+        for m in [16, 32] {
+            let a = probe(inputs, template: [("MT", m)], grid: (64, 1, 1), threadGroup: (64, 1, 1),
+                          outputShapes: [[m * 32]], outputDTypes: [.uint32])
+            guard a.count == 1 else { return nil }
+            try checkedEval(a)
+            let map = a[0].asArray(UInt32.self)
+            guard map.count == m * 32, Set(map).count == map.count, map.allSatisfy({ $0 < UInt32(m * 32) }) else { return nil }
+            func linear(_ count: Int) -> Bool {
+                for j in map.indices {
+                    let first = map[j - j % count]
+                    if first % UInt32(count) != 0 || map[j] != first + UInt32(j % count) { return false }
+                }
+                return true
+            }
+            guard linear(2) else { return nil }
+            if !linear(4) { width = 2 }
+        }
+        return width
+    }
 
     static let tileColumns = 32
 
@@ -250,8 +328,8 @@ enum Qwen4ExpAccelFront {
         """
 
     static let columnsSource = """
-        // Load only: per output row and 64-column group, scale, bias and code sum (coef), and what the allowance needs (caps):
-        // the norm of s c + b, the norm of s c, the larger of |b| and |b + 8 s|. c = 0 .. 15, the codes as stored.
+        // Load only: per output row and 64-column group, scale and bias (coef), and what the allowance needs (caps):
+        // the norm of s c + b, 8 |s|, the larger of |b| and |b + 8 s|. c = 0 .. 15, the codes as stored.
         const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, e = thread_position_in_grid.z, row = e * 1024u + n;
         uint s1 = 0u, s2 = 0u;
         for (uint i = 0; i < 8u; ++i) {
@@ -264,17 +342,17 @@ enum Qwen4ExpAccelFront {
         const float s = float(s0), b = float(b0), shifted = fma(s, 8.0f, b);
         const float own = s * s * float(s2), cross = 2.0f * s * b * float(s1), flat = 64.0f * b * b;
         const float whole = max(own + cross + flat, 0.0f) + 0x1p-20f * (own + abs(cross) + flat);
-        const uint at = ((e * 32u + (n >> 5u)) * 32u + g) * 96u + (n & 31u);
-        coef[at] = as_type<ushort>(s0); coef[at + 32u] = as_type<ushort>(b0); coef[at + 64u] = ushort(s1);
+        const uint at = ((e * 32u + (n >> 5u)) * 32u + g) * 64u + (n & 31u);
+        coef[at] = as_type<ushort>(s0); coef[at + 32u] = as_type<ushort>(b0);
         const float grow = 1.0f + 0x1p-20f;
-        const float norm = sqrt(whole) * grow, codes = sqrt(own) * grow, level = max(abs(b), abs(shifted) * grow);
+        const float norm = sqrt(whole) * grow, codes = 8.0f * abs(s), level = max(abs(b), abs(shifted) * grow);
         caps[row * 96u + g] = UP16(norm); caps[row * 96u + 32u + g] = UP16(codes); caps[row * 96u + 64u + g] = UP16(level);
         """
     private static func columns(_ a: [MLXArray]) -> [MLXArray] {
         MLXFast.metalKernel(
             name: "qwen4_accel_front_columns", inputNames: ["w_r", "s_r", "b_r"], outputNames: ["coef", "caps"],
             source: columnsSource, header: header, ensureRowContiguous: true
-        )(a, grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 96], [256 * 1024 * 96]],
+        )(a, grid: (32, 1024, 256), threadGroup: (32, 1, 1), outputShapes: [[256 * 32 * 32 * 64], [256 * 1024 * 96]],
             outputDTypes: [.uint16, .bfloat16])
     }
 
@@ -283,7 +361,7 @@ enum Qwen4ExpAccelFront {
         // Written once per routed slot of this token that sits on a tile, at the slot's place in expert order.
         const uint m = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup, step = simdgroup_index_in_threadgroup;
         const uint col = step * 512u + lane * 16u, g = step * 8u + (lane >> 2u);
-        float4 v[4], r[4]; uchar4 bytes[4];
+        float4 v[4], r[4];
         float gm = 0.0f;
         _Pragma("clang loop unroll(full)")
         for (uint h = 0; h < 4u; ++h) {
@@ -293,17 +371,6 @@ enum Qwen4ExpAccelFront {
         gm = max(gm, simd_shuffle_xor(gm, 1)); gm = max(gm, simd_shuffle_xor(gm, 2));
         const int ex = int(as_type<uint>(gm) >> 23) - 127;
         const bool usable = gm == 0.0f || (ex > -40 && ex < 60), some = usable && gm != 0.0f;
-        const float up = some ? as_type<float>(uint(6 - ex + 127) << 23) : 0.0f, unit = some ? as_type<float>(uint(ex - 6 + 127) << 23) : 0.0f;
-        // x = unit * byte + rest, exactly: rest is a multiple of x's last bit, at most 2^7 of them. The byte is stored plus 128.
-        int whole = 0; float over = 0.0f, rmass = 0.0f, rsq = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (uint h = 0; h < 4u; ++h) {
-          const float4 f = min(rint(v[h] * up), 127.0f); const int4 i = int4(f);
-          bytes[h] = uchar4(i + 128); whole += i.x + i.y + i.z + i.w;
-          r[h] = v[h] - f * unit;
-          const float4 ar = abs(r[h]);
-          over += r[h].x; over += r[h].y; over += r[h].z; over += r[h].w; rmass += (ar.x + ar.y) + (ar.z + ar.w); rsq += dot(r[h], r[h]);
-        }
         // The present kernel's own rounding, in units of 2^-24. Sums of x c, c <= 15, are exact as long as they fit 24 bits above the lowest
         // bit in use. It adds four products, then the fours: only the sums that may not fit are counted, by norm (pre) and by sum of x (walk).
         #define FITS(mass, low) ((mass) == 0.0f || ((mass) * 16.5f < LSB(low) * 131072.0f && (low) > 0x1p-100f))
@@ -326,78 +393,99 @@ enum Qwen4ExpAccelFront {
         float along = abs(s), total = s;
         #define RED4(v) v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
         #define LOW4(v) v = min(v, simd_shuffle_xor(v, 1)); v = min(v, simd_shuffle_xor(v, 2));
-        RED4(ao) RED4(total) RED4(along) RED4(walk) RED4(part) RED4(mass) RED4(over) RED4(rmass) RED4(rsq) LOW4(low)
-        whole += simd_shuffle_xor(whole, 1); whole += simd_shuffle_xor(whole, 2);
-        const bool exact = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f);   // then every sum of x and of rest above is exact
+        RED4(ao) RED4(total) RED4(along) RED4(walk) RED4(part) RED4(mass) LOW4(low)
+        // Choose a binary grid with at most 2^20 units of absolute mass.
+          // Check the rounded mass itself, with room for 64 half-unit errors.
+          // 15 * (2^20 + 64) < 2^24, so even the unsigned code dot and
+          // every partial sum are exact in FP32, in any reduction order.
+          // Scaling a BF16 number by a power of two keeps its significand.
+          // If rounding it to an integer changes it, its magnitude was below
+          // 128 and the result also fits in BF16.
+        const int e = int(as_type<uint>(mass) >> 23) - 127;
+        const bool active = some && e > -60 && e < 80;
+        const float unit = active ? as_type<float>(uint(e - 19 + 127) << 23) : 1.0f;
+        const float mult = active ? as_type<float>(uint(19 - e + 127) << 23) : 0.0f;
+        float center = 0.0f, rmass = 0.0f, units = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 4u; ++h) {
+          const float4 val = active ? rint(v[h] * mult) : float4(0.0f);
+          const float4 q = abs(val);
+          units += (q.x + q.y) + (q.z + q.w);
+          r[h] = val * unit;
+          const float4 tail = abs(v[h] - r[h]);
+          center += (r[h].x + r[h].y) + (r[h].z + r[h].w);
+          rmass += (tail.x + tail.y) + (tail.z + tail.w);
+        }
+        RED4(center) RED4(rmass) RED4(units)
+        const bool exact = mass == 0.0f || (mass * 1.01f < LSB(low) * 131072.0f && low > 0x1p-100f);   // then every sum of x above is exact
         const float grow = 1.0f + 0x1p-10f;
-        // 253: 63 is what 64 FP32 additions can lose in any order; four times that is carried for the matrix units, and 1 for taking 8 sum(rest) off.
-        const float weight = usable ? sqrt(ao) * grow : INFINITY, left = rmass == 0.0f ? 0.0f : 253.0f * (sqrt(rsq) + 0x1p-58f) * grow;
-        // Where they are not: b meets the present kernel's own lane sums, added over the lanes (2 along); 8 s, at most twice max(|b|, |b + 8 s|),
-        // meets what those sums (part), their addition (2 along) and the sum of rest (16 and 2 additions) lose.
+        const float weight = usable ? sqrt(ao) * grow : INFINITY;
+        // The centered residual costs at most 8 |s| times the sum of
+        // absolute discarded tails. Store its factor in units of 2^-24.
+        // The flat term retains the reference summation and bias allowance.
+        const float left = (rmass + 0x1p-74f) * 0x1p24f * grow;
         const float flat = usable ? (3.0f * abs(total) + 2.0f * along + walk + 2.0f * rmass + 0x1p-10f * mass + (exact ? 0.0f : 2.0f * part + 6.0f * along + 36.0f * rmass)) * grow : INFINITY;
-        const uint4 row = uint4(as_type<uint>(usable ? total : NAN), as_type<uint>(unit), as_type<uint>(-8.0f * over), uint(8 * whole));   // NAN: the row goes to the finish
+        const bool safe = usable && (!some || active) && units <= 1048640.0f;
+        const float2 row = float2(safe ? total : NAN, -8.0f * center);
         for (uint k = 0; k < 8u; ++k) {
           const uint pl = place[m * 8u + k];
           if ((pl >> 31) == 0u) continue;
           const uint q = pl & 0xffffu;
           _Pragma("clang loop unroll(full)")
           for (uint h = 0; h < 4u; ++h) {
-            ((device uchar4*)(top + q * 2048u + col))[h] = bytes[h];
-            ((device bfloat4*)(rest + q * 2048u + col))[h] = bfloat4(r[h]);
+            ((device bfloat4*)(rounded + q * 2048u + col))[h] = bfloat4(r[h]);
           }
           if ((lane & 3u) == 0u) {
-            ((device uint4*)grp)[q * 32u + g] = row;
+            ((device float2*)grp)[q * 32u + g] = row;
             lim[q * 96u + g] = UP16(usable ? weight : 0.0f); lim[q * 96u + 32u + g] = UP16(usable ? left : 0.0f); lim[q * 96u + 64u + g] = UP16(usable ? flat : 0.0f);
           }
         }
         """
     private static let rowsKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_rows", inputNames: ["x", "place"], outputNames: ["top", "rest", "grp", "lim"],
+        name: "qwen4_accel_front_rows", inputNames: ["x", "place"], outputNames: ["rounded", "grp", "lim"],
         source: rowsSource, header: header, ensureRowContiguous: true)
 
     static let tileSource = """
-        // One expert's rows against NT of its outputs. t = s sum x (c - 8) + (b + 8 s) sum x over 64 columns:
-        //   sum x (c - 8) = unit * (sum (byte + 128) c - 128 sum c - 8 sum byte) + (sum rest c - 8 sum rest),
-        // where the first bracket is whole numbers throughout. Rows past the tile's own count belong to the next expert: read, never written.
         const uint tile = threadgroup_position_in_grid.x, n0 = threadgroup_position_in_grid.y * uint(NT);
         if (tile >= tile_count[MT == 32 ? 0 : 1]) return;
         const uint e = tiles[2u * tile] & 255u, q0 = tiles[2u * tile + 1u] & 0xffffu, own = tiles[2u * tile + 1u] >> 16;
-        tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> H(const_cast<device uint8_t*>(top) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rest) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
+        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(rounded) + q0 * uint(K), dextents<int32_t, 2>(K, MT));
         tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint*>(w_r + (e * 1024u + n0) * 256u), dextents<int32_t, 2>(K, NT));
         constexpr auto desc = matmul2d_descriptor(MT, NT, 64, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroups<SG>> op;
-        auto h0 = H.template slice<64, MT>(0, 0); auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
-        auto ih = op.template get_destination_cooperative_tensor<decltype(h0), decltype(y0), int32_t>();
+        auto l0 = L.template slice<64, MT>(0, 0); auto y0 = Y.template slice<64, NT>(0, 0);
         auto il = op.template get_destination_cooperative_tensor<decltype(l0), decltype(y0), float>();
         constexpr uint C = uint(MT * NT) / uint(32 * SG);
         #define HOLDS(T, i) (uint(i) < uint(T.get_capacity()) && T.is_valid_element(uint16_t(i)))
         #define PLACED(T, i, m, n) (HOLDS(T, i) && uint(T.get_multidimensional_index(uint16_t(i))[0]) == uint(n) && uint(T.get_multidimensional_index(uint16_t(i))[1]) == uint(m))
-        #define REOPEN(i) { const auto to = ih.get_multidimensional_index(uint16_t(i)); if (uint(to[1]) < own) mask[(q0 + uint(to[1])) * 256u + ((n0 + uint(to[0])) >> 2u)] = 15u; }
-        float4 tot[C / 4], run[C / 4]; ushort mi[C / 4], ni[C / 4]; bool fits[C / 4];
+        #define REOPEN(i) { const auto to = il.get_multidimensional_index(uint16_t(i)); if (uint(to[1]) < own) mask[(q0 + uint(to[1])) * uint(1024 / VEC) + (n0 + uint(to[0])) / uint(VEC)] = uchar((1u << VEC) - 1u); }
+        using Real = vec<float, VEC>;
+        using Word = vec<bfloat, VEC>;
+        using Flags = vec<bool, VEC>;
+        Real tot[C / VEC], run[C / VEC]; ushort mi[C / VEC], ni[C / VEC]; bool fits[C / VEC];
         _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / 4; ++c) {
-          const auto at = ih.get_multidimensional_index(uint16_t(4 * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
-          bool ok = (ni[c] & 3u) == 0u;
+        for (uint16_t c = 0; c < C / VEC; ++c) {
+          const auto at = il.get_multidimensional_index(uint16_t(VEC * c)); tot[c] = 0; run[c] = 0; ni[c] = ushort(at[0]); mi[c] = ushort(at[1]);
+          bool ok = (ni[c] & uint(VEC - 1)) == 0u;
           _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < 4; ++j) ok = ok && PLACED(ih, 4 * c + j, mi[c], ni[c] + j) && PLACED(il, 4 * c + j, mi[c], ni[c] + j);
+          for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(il, VEC * c + j, mi[c], ni[c] + j);
           fits[c] = ok;
         }
         _Pragma("clang loop unroll(disable)")
         for (int g = 0; g < K / 64; ++g) {
-          auto hs = H.template slice<64, MT>(g * 64, 0); auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
-          op.run(hs, ys, ih);
+          auto ls = L.template slice<64, MT>(g * 64, 0); auto ys = Y.template slice<64, NT>(g * 64, 0);
           op.run(ls, ys, il);
           _Pragma("clang loop unroll(full)")
-          for (uint16_t c = 0; c < C / 4; ++c) {
-            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 96u + (n & 31u);
-            const float4 sv = float4(*(const device bfloat4*)(coef + at)), bv = float4(*(const device bfloat4*)(coef + at + 32u));
-            const int4 cs = int4(*(const device ushort4*)(coef + at + 64u));
-            const uint4 gx = ((const device uint4*)grp)[(q0 + mi[c]) * 32u + uint(g)];
-            const int4 hi = int4(ih[4 * c], ih[4 * c + 1], ih[4 * c + 2], ih[4 * c + 3]) - cs * 128 - int(gx.w);
-            const float4 lo = float4(il[4 * c], il[4 * c + 1], il[4 * c + 2], il[4 * c + 3]) + as_type<float>(gx.z);
-            const float4 dg = fma(float4(hi), as_type<float>(gx.y), lo);
-            const float4 t = fma(dg, sv, as_type<float>(gx.x) * fma(sv, 8.0f, bv));
+          for (uint16_t c = 0; c < C / VEC; ++c) {
+            const uint n = n0 + ni[c], at = ((e * 32u + (n >> 5u)) * 32u + uint(g)) * 64u + (n & 31u);
+            const Real sv = Real(*(const device Word*)(coef + at)), bv = Real(*(const device Word*)(coef + at + 32u));
+            const float2 gx = ((const device float2*)grp)[(q0 + mi[c]) * 32u + uint(g)];
+            // s sum(rounded * (c - 8)) + (b + 8 s) sum(x).
+            Real dot;
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t j = 0; j < VEC; ++j) dot[j] = il[VEC * c + j];
+            const Real dg = dot + gx.y;
+            const Real t = fma(dg, sv, gx.x * fma(sv, 8.0f, bv));
             tot[c] += t;
             run[c] += fma(abs(t), 6.0f, abs(tot[c]));
           }
@@ -411,26 +499,32 @@ enum Qwen4ExpAccelFront {
         auto ib = bop.template get_destination_cooperative_tensor<decltype(ps), decltype(zs), float>();
         bop.run(ps, zs, ib);
         _Pragma("clang loop unroll(full)")
-        for (uint16_t c = 0; c < C / 4; ++c) {
+        for (uint16_t c = 0; c < C / VEC; ++c) {
           bool ok = fits[c];
           _Pragma("clang loop unroll(full)")
-          for (uint16_t j = 0; j < 4; ++j) ok = ok && PLACED(ib, 4 * c + j, mi[c], ni[c] + j);
+          for (uint16_t j = 0; j < VEC; ++j) ok = ok && PLACED(ib, VEC * c + j, mi[c], ni[c] + j);
           if (!ok) {
-            for (uint16_t j = 0; j < 4; ++j) if (HOLDS(ih, 4 * c + j)) REOPEN(4 * c + j)
+            for (uint16_t j = 0; j < VEC; ++j) if (HOLDS(il, VEC * c + j)) REOPEN(VEC * c + j)
             continue;
           }
           if (uint(mi[c]) >= own) continue;
           const uint q = q0 + mi[c], n = n0 + ni[c];
-          const float4 d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + float4(ib[4 * c], ib[4 * c + 1], ib[4 * c + 2], ib[4 * c + 3]));
-          const bfloat4 a = bfloat4(tot[c] - d), b = bfloat4(tot[c] + d);
-          *(device bfloat4*)(y1 + q * 1024u + n) = a;
-          const bool4 same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-          mask[q * 256u + (n >> 2u)] = uchar((same.x ? 0u : 1u) | (same.y ? 0u : 2u) | (same.z ? 0u : 4u) | (same.w ? 0u : 8u));
+          Real allowance;
+          _Pragma("clang loop unroll(full)")
+          for (uint16_t j = 0; j < VEC; ++j) allowance[j] = ib[VEC * c + j];
+          const Real d = ((1.0f + 0x1p-6f) * 0x1p-24f) * (run[c] + abs(tot[c]) + allowance);
+          const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
+          *(device Word*)(y1 + q * 1024u + n) = a;
+          const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
+          uint bits = 0;
+          _Pragma("clang loop unroll(full)")
+          for (uint16_t j = 0; j < VEC; ++j) bits |= same[j] ? 0u : 1u << j;
+          mask[q * uint(1024 / VEC) + n / uint(VEC)] = uchar(bits);
         }
-        for (uint i = C; i < uint(ih.get_capacity()); ++i) if (HOLDS(ih, i)) REOPEN(i)
+        for (uint i = C; i < uint(il.get_capacity()); ++i) if (HOLDS(il, i)) REOPEN(i)
         """
     private static let tileKernel = MLXFast.metalKernel(
-        name: "qwen4_accel_front_tile", inputNames: ["top", "rest", "grp", "lim", "w_r", "coef", "caps", "tiles", "tile_count"],
+        name: "qwen4_accel_front_tile", inputNames: ["rounded", "grp", "lim", "w_r", "coef", "caps", "tiles", "tile_count"],
         outputNames: ["y1", "mask"], source: tileSource, header: header, ensureRowContiguous: true)
 
     static let finishSource = """
@@ -443,9 +537,13 @@ enum Qwen4ExpAccelFront {
         const bool small = ((pl >> 30) & 1u) != 0u;
         const device bfloat* y1 = small ? y16 : y32;
         const device uint8_t* mk = small ? m16 : m32;
-        const uint at = q * 1024u + block * 32u + lane, bytes = q * 256u + block * 8u + lane;
+        const uint at = q * 1024u + block * 32u + lane;
+        const uint bytes = (q * 1024u + block * 32u) / uint(VEC) + lane;
         bfloat val[2] = {y1[at], y1[at + 512u]};
-        const uint open[2] = {simd_or(lane < 8u ? uint(mk[bytes]) << (lane * 4u) : 0u), simd_or(lane < 8u ? uint(mk[bytes + 128u]) << (lane * 4u) : 0u)};
+        const uint open[2] = {
+          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes]) << (lane * uint(VEC)) : 0u),
+          simd_or(lane < uint(32 / VEC) ? uint(mk[bytes + uint(512 / VEC)]) << (lane * uint(VEC)) : 0u)
+        };
         if ((open[0] | open[1]) != 0u) {
           const uint token = slot >> 3u;
           bfloat4 xv[16]; float sum[4];

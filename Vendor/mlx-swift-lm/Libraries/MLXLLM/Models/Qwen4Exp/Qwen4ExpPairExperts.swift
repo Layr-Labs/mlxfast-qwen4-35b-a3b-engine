@@ -1085,7 +1085,7 @@ extension Qwen4ExpPairExperts {
         wideLock.withLock { wideSelected = [:] }
         for l in model.layers { l.wideExperts.reset() }
         guard wideWindows > 0, Qwen4ExpWideWindow.raceMode != "off", let cur = current(), !cur.packed else { return (false, false) }
-        let layers = spread(model.layers), useSB = !tailSB20 && tailLabel != nil
+        let layers = spread(model.layers)
         var report = [String](), anySB = false, anySB20i = false
         var gateUpCoefficients: Qwen4ExpWideGroupFront.Coefficients?
         var rowTiles: Qwen4ExpWideGroupFront.RowTiles?
@@ -1095,10 +1095,24 @@ extension Qwen4ExpPairExperts {
         let experts = model.layers.map(\.mlp)
         let frontBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: false)
         let downBank = Qwen4ExpWideWindow.MatrixBank.sharedBank(experts, down: true)
+        // The narrow winner can use interleaved metadata while wide tiles
+        // need one word per scale and bias pair. Keep the narrow plan and
+        // reuse the wide tables only if every layer already has its own.
+        let narrowSB20 = tailSB20
+        let alternate = narrowSB20 && Qwen4ExpSB20Interleaved.decodeSB20Mode.force == nil
+            && Qwen4ExpAccelFront.enabled && Qwen4ExpAccelTail.enabled
+            && experts.allSatisfy { block in
+                guard let banks = ExpertBanks(block) else { return false }
+                return Qwen4ExpExpertTail.downSB(for: banks.routed.down) != nil
+            }
         for n in [6, 8, 16, 24, 26, 32] where n <= wideWindows && CBv2CopiedWide.widths.contains(4 * n) {
             let rows = 4 * n
+            let wideSB = alternate && Qwen4ExpAccelFront.widths.contains(rows)
+                ? Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: true, compactSB: false, sb20i: false) : nil
+            let tailSB20 = narrowSB20 && wideSB == nil
+            let useSB = wideSB != nil || (!tailSB20 && tailLabel != nil)
             guard let baseFront = Qwen4ExpExpertFront.wideWindowsLaunch(rows: rows),
-                let tail = Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
+                let tail = wideSB ?? Qwen4ExpExpertTail.wideWindowsLaunch(rows: rows, interleavedSB: useSB, compactSB: tailSB20 || tailLabel == "sb_c", sb20i: tailSB20)
             else { report.append("\(rows) unavail"); continue }
             Qwen4ExpWideGroupTail.prepare(
                 model.layers.map(\.mlp), rows: rows, form: tailSB20 ? 2 : (useSB ? 1 : 0), stock: tail,
@@ -1260,7 +1274,7 @@ extension Qwen4ExpPairExperts {
             "\(rows) \(model.layers.filter { $0.wideExperts.traced(windows: rows / 4) }.count)/\(model.layers.count)"
         }
         FileHandle.standardError.write(Data("[qwen4-wide-experts] traces \(traced.joined(separator: ", "))\n".utf8))
-        FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(tailSB20), sb=\(useSB)) \(report.joined(separator: ", "))\n".utf8))
+        FileHandle.standardError.write(Data("[qwen4-wide-experts] (sb20i=\(anySB20i), sb=\(anySB)) \(report.joined(separator: ", "))\n".utf8))
         return (anySB, anySB20i)
     }
     private static func wideMatches(_ layers: [Qwen4ExpDecoderLayer], windows n: Int) throws -> Bool {
