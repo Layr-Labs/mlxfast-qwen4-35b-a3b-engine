@@ -45,6 +45,27 @@ final class Qwen4ExpMTPContextCopy {
     private(set) var tokens: [Int32] = []
     /// 3-gram key → end positions (index of the 3-gram's last token), ascending.
     private var index: [UInt64: [Int32]] = [:]
+    /// Raw matches depend only on the committed tokens. Width selection can
+    /// ask for the same tail with several limits in one scheduling decision.
+    private struct RawMatch {
+        let end: Int
+        let length: Int
+    }
+    private final class RawMatchScan {
+        let tail: Int
+        let ends: [Int32]
+        var cursor: Int
+        var examined = 0
+        var matches: [RawMatch] = []
+        var complete = false
+
+        init(tail: Int, ends: [Int32]) {
+            self.tail = tail
+            self.ends = ends
+            self.cursor = ends.count
+        }
+    }
+    private var rawMatchCache: RawMatchScan?
     private var misses = 0
     private var quiet = 0
     private var shortMisses = 0
@@ -174,6 +195,7 @@ final class Qwen4ExpMTPContextCopy {
         let length: Int
     }
     private var lastLongAnchor: Anchor?
+    static let localResume = !off("DARKBLOOM_QWEN4_MTP_LOCAL_RESUME")
     private var lastConfirmedResumeStart = Int.min / 2
 
     /// After a long verbatim copy, an edit can skip a short run in
@@ -195,9 +217,16 @@ final class Qwen4ExpMTPContextCopy {
         let token = tokens[tail]
         guard first < last, tokens[first] != token,
             let at = tokens[(first + 1)...last].firstIndex(of: token),
-            !tokens[(at + 1)..<tail].contains(token),
-            !tokens[..<at].contains(token)
+            !tokens[(at + 1)..<(last + 1)].contains(token)
         else { return nil }
+        // A token elsewhere in the document only competes if the ordinary
+        // realignment can reach it. Check both directions from the mismatch.
+        if Self.localResume {
+            let low = max(0, first - Self.realignWindow)
+            guard !tokens[low..<first].contains(token) else { return nil }
+        } else if tokens[..<at].contains(token) || tokens[(last + 1)..<tail].contains(token) {
+            return nil
+        }
         var source = anchor.sourceEnd
         var target = anchor.targetEnd
         while source >= 0, tokens[source] == tokens[target] {
@@ -596,6 +625,7 @@ final class Qwen4ExpMTPContextCopy {
 
     private func truncate(to length: Int) {
         tokens.removeSubrange(length...)
+        rawMatchCache = nil
         resume = nil
         lastLongAnchor = nil
         index.removeAll(keepingCapacity: true)
@@ -776,22 +806,13 @@ final class Qwen4ExpMTPContextCopy {
             return ([], 0)
         }
         let tail = tokens.count - 1
-        guard let ends = index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])]
-        else { return ([], 0) }
         var bestEnd = -1
         var bestLength = 0
         var bestAnchor: (resume: Resume, rank: (Int, Int, Int), end: Int, raw: Int)?
-        var examined = 0
-        for rawEnd in ends.reversed() {
-            let end = Int(rawEnd)
-            if end >= tail { continue }
-            examined += 1
-            if examined > Self.candidates { break }
-            var raw = 3
-            let cap = min(Self.maximumMatch, end + 1)
-            while raw < cap && tokens[end - raw] == tokens[tail - raw] {
-                raw += 1
-            }
+        var candidate = 0
+        while let match = rawMatch(endingAt: tail, candidate: candidate) {
+            let end = match.end
+            let raw = match.length
             if raw >= Self.resumeMinimum {
                 updateLongAnchor(targetEnd: tail, sourceEnd: end, length: raw)
             } else if let cand = anchorResumeCandidate(rawLength: raw, end: end, tail: tail) {
@@ -805,6 +826,7 @@ final class Qwen4ExpMTPContextCopy {
                 bestLength = length
                 if length == Self.maximumMatch { break }
             }
+            candidate += 1
         }
         if bestLength < Self.resumeMinimum, let cand = bestAnchor {
             resume = cand.resume
@@ -819,6 +841,40 @@ final class Qwen4ExpMTPContextCopy {
         let last = min(tokens.count, first + limit)
         guard last - first >= Self.minimumCopy else { return ([], 0) }
         return (tokens[first ..< last].map(Int.init), bestLength)
+    }
+
+    /// Width probes at the same tail reuse raw candidates. Matches are filled
+    /// only as the proposal walk reaches them, preserving its early exit at
+    /// the first maximum-length match. Resume and anchor state stays live.
+    private func rawMatch(endingAt tail: Int, candidate: Int) -> RawMatch? {
+        if rawMatchCache?.tail != tail {
+            let ends = tail >= 2
+                ? index[Self.key(tokens[tail - 2], tokens[tail - 1], tokens[tail])] ?? []
+                : []
+            rawMatchCache = RawMatchScan(tail: tail, ends: ends)
+        }
+        guard let scan = rawMatchCache else { return nil }
+        while scan.matches.count <= candidate && !scan.complete {
+            guard scan.cursor > 0 else {
+                scan.complete = true
+                break
+            }
+            scan.cursor -= 1
+            let end = Int(scan.ends[scan.cursor])
+            if end >= tail { continue }
+            scan.examined += 1
+            if scan.examined > Self.candidates {
+                scan.complete = true
+                break
+            }
+            var length = 3
+            let cap = min(Self.maximumMatch, end + 1)
+            while length < cap && tokens[end - length] == tokens[tail - length] {
+                length += 1
+            }
+            scan.matches.append(RawMatch(end: end, length: length))
+        }
+        return candidate < scan.matches.count ? scan.matches[candidate] : nil
     }
 
     /// Predict the next verify window `[bonus, d_0, ..., d_{depth-1}]` (length

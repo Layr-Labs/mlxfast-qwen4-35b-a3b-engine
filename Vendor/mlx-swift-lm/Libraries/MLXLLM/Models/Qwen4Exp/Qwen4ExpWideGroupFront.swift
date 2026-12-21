@@ -36,13 +36,18 @@ enum Qwen4ExpWideGroupFront {
     static let sharedLate =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_SHARED_LATE"] == "1"
 
+    /// `DARKBLOOM_QWEN4_WIDE_SHARED_SUM8=0`: disable piggybacked `sums8` + multi-SG shared front.
+    static let sharedSum8Enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_SHARED_SUM8")
+
     struct Launches {
         let router: Launch
         let route: Launch
         let shared: Launch
         /// `[y, yl]` with four tokens per weight read; nil: `shared`.
         var sharedFour: Launch?
-        let prep: Launch
+        /// `[y, yl]` consuming `prep`'s 8-column `sums8` with multi-SG row striping.
+        var sharedFourSum8: Launch?
+        var prep: Launch
         let proj: Launch
         let rows: Int
     }
@@ -87,6 +92,31 @@ enum Qwen4ExpWideGroupFront {
                   vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
             }
             sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
+            """, header: "using namespace metal;\n", ensureRowContiguous: true)
+
+    private static let prepSum8Kernel = MLXFast.metalKernel(
+        name: "qwen4_wide_group_front_prep_sum8", inputNames: ["x"], outputNames: ["xs", "sums", "sums8"],
+        source: """
+            const size_t at = size_t(thread_position_in_grid.y) * 2048u
+                + thread_position_in_grid.x * 16u;
+            float sum = 0.0f, s8_0 = 0.0f, s8_1 = 0.0f;
+            for (uint h = 0; h < 4u; ++h) {
+              const float4 v = float4(as_type<vec<T, 4>>(
+                  ushort4(*(const device packed_ushort4*)(x + at + h * 4u))));
+              sum += v[0] + v[1] + v[2] + v[3];
+              if (h < 2u) {
+                s8_0 += v[0]; s8_0 += v[1]; s8_0 += v[2]; s8_0 += v[3];
+              } else {
+                s8_1 += v[0]; s8_1 += v[1]; s8_1 += v[2]; s8_1 += v[3];
+              }
+              *(device packed_ushort4*)(xs + at + h * 4u) = packed_ushort4(as_type<ushort4>(
+                  vec<T, 4>(float4(v[0], v[1] / 16.0f, v[2] / 256.0f, v[3] / 4096.0f))));
+            }
+            sums[thread_position_in_grid.y * 128u + thread_position_in_grid.x] = sum;
+            const size_t s8i = size_t(thread_position_in_grid.y) * 256u
+                + size_t(thread_position_in_grid.x) * 2u;
+            sums8[s8i] = s8_0;
+            sums8[s8i + 1u] = s8_1;
             """, header: "using namespace metal;\n", ensureRowContiguous: true)
 
     static func launches(rows: Int, shared: Launch, packetBand: Int = 0) -> Launches? {
@@ -134,10 +164,12 @@ enum Qwen4ExpWideGroupFront {
             route: route,
             shared: shared,
             sharedFour: sharedFourLaunch(rows: rows, header: header),
+            sharedFourSum8: nil,
             prep: prepKernel.prepare(
                 template: [("T", DType.bfloat16)],
                 grid: (128, rows, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[1, rows, 2048], [rows, 128]], outputDTypes: [.bfloat16, .float32]),
+                outputShapes: [[1, rows, 2048], [rows, 128]],
+                outputDTypes: [.bfloat16, .float32]),
             proj: proj.prepare(
                 template: [("T", DType.bfloat16), ("SG", sg), ("JG", stride),
                            ("BAND", band), ("TILE_RUN", runLength)],
@@ -165,20 +197,39 @@ enum Qwen4ExpWideGroupFront {
         let rs = l.router([logits])
         guard rs.count == 2 else { return nil }
         let ids = rs[0], scores = rs[1]
+        let fourSum8 = l.sharedFourSum8
         let four = l.sharedFour
         var shared = [MLXArray]()
-        if four == nil || !sharedLate {
-            shared = four.map { $0(Array(a[0 ..< 10])) } ?? l.shared(a)
-            guard shared.count == (four == nil ? 5 : 2) else { return nil }
-        }
-        let packets = l.route([ids])
-        guard packets.count == 3 else { return nil }
-        let scaled = l.prep([x])
-        guard scaled.count == 2 else { return nil }
-        if shared.isEmpty, let four {
-            let late = depends(input: x, dependencies: [packets[0], scaled[0]])
-            shared = four([late] + a[1 ..< 10])
-            guard shared.count == 2 else { return nil }
+        let scaled: [MLXArray]
+        let packets: [MLXArray]
+        if let fourSum8 {
+            scaled = l.prep([x])
+            guard scaled.count == 3 else { return nil }
+            if !sharedLate {
+                shared = fourSum8([x, scaled[2]] + a[1 ..< 10])
+                guard shared.count == 2 else { return nil }
+            }
+            packets = l.route([ids])
+            guard packets.count == 3 else { return nil }
+            if shared.isEmpty {
+                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                shared = fourSum8([late, scaled[2]] + a[1 ..< 10])
+                guard shared.count == 2 else { return nil }
+            }
+        } else {
+            if four == nil || !sharedLate {
+                shared = four.map { $0(Array(a[0 ..< 10])) } ?? l.shared(a)
+                guard shared.count == (four == nil ? 5 : 2) else { return nil }
+            }
+            packets = l.route([ids])
+            guard packets.count == 3 else { return nil }
+            scaled = l.prep([x])
+            guard scaled.count == 2 else { return nil }
+            if shared.isEmpty, let four {
+                let late = depends(input: x, dependencies: [packets[0], scaled[0]])
+                shared = four([late] + a[1 ..< 10])
+                guard shared.count == 2 else { return nil }
+            }
         }
         let p = l.proj([scaled[0], scaled[1], w_r, s_r, b_r, packets[0], packets[1], packets[2]])
         guard p.count == 1 else { return nil }
@@ -231,6 +282,33 @@ enum Qwen4ExpWideGroupFront {
                     return try Qwen4ExpKernelChoice.preferAlternative(
                         "wide front packet band sg\(size) rows \(rows)", outputs: 5,
                         timeGraphConstruction: false, trials: 14, cutoff: 0.985
+                    ) { alt, i in
+                        run(alt ? candidate : prior, cases[i]) ?? []
+                    }
+                }) ?? false
+                if faster { l = candidate }
+            }
+        }
+        if sharedSum8Enabled, l.sharedFour != nil,
+            let base = Qwen4ExpExpertFront.wideGroupedHeader()
+        {
+            let shHeader = base + "\n" + Qwen4ExpLaneSums.header
+            let prepSum8 = prepSum8Kernel.prepare(
+                template: [("T", DType.bfloat16)],
+                grid: (128, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, 2048], [rows, 128], [rows, 256]],
+                outputDTypes: [.bfloat16, .float32, .float32])
+            for sg in [4, 8] {
+                guard let sh8 = sharedFourSum8Launch(rows: rows, sg: sg, header: shHeader) else { continue }
+                var candidate = l
+                candidate.prep = prepSum8
+                candidate.sharedFourSum8 = sh8
+                let prior = l
+                let faster = (try? withError { _ -> Bool in
+                    guard try matches(candidate, stock, banks, rows: rows) else { return false }
+                    return try Qwen4ExpKernelChoice.preferAlternative(
+                        "wide front shared sum8 sg\(sg) rows \(rows)", outputs: 5,
+                        timeGraphConstruction: false, trials: 12, cutoff: 0.985
                     ) { alt, i in
                         run(alt ? candidate : prior, cases[i]) ?? []
                     }
@@ -357,14 +435,105 @@ enum Qwen4ExpWideGroupFront {
 
     // MARK: - Shared expert, four tokens per weight read
 
-    // One SIMD group decodes four gate rows and four up rows once and applies
-    // them to four tokens. Its 32 sums end one per lane. Products, their order
+    // One SIMD group decodes two gate rows and two up rows once and applies
+    // them to eight tokens. Its 32 sums end one per lane. Products, their order
     // and the butterfly are the stock tile's. The last tile is the gate logit.
     private static let sharedFourHeader = """
 
         template <typename T>
-        __attribute__((always_inline)) inline void gf_shared_four(
+        __attribute__((always_inline)) inline void gf_shared_eight(
             const device T* x, const device uint* w_g, const device T* s_g, const device T* b_g,
+            const device uint* w_u, const device T* s_u, const device T* b_u,
+            device T* y, uint tile, uint t0, uint lane) {
+          const uint r0 = 2u * tile;
+          float acc[32] = {};
+          #pragma clang loop unroll(disable)
+          for (uint k = 0u; k < 2048u; k += 256u) {
+            const uint col = k + 8u * lane;
+            float4 lof[4], hif[4];
+            float sc[4], bi[4];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              const bool up = r >= 2;
+              const uint row = r0 + uint(r & 1), g = row * 16u + (col >> 7u);
+              const uint2 pw = uint2(*(const device packed_uint2*)(
+                  (up ? w_u : w_g) + row * 512u + (col >> 2u)));
+              const half4 ev = as_type<half4>((pw & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              const half4 od = as_type<half4>(((pw >> 8u) & 0x00ff00ffu) | 0x64006400u) - half(1024);
+              lof[r] = float4(float(ev.x), float(od.x), float(ev.y), float(od.y));
+              hif[r] = float4(float(ev.z), float(od.z), float(ev.w), float(od.w));
+              sc[r] = float((up ? s_u : s_g)[g]);
+              bi[r] = float((up ? b_u : b_g)[g]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 8; ++t) {
+              const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * 2048u + col);
+              const float4 u = float4(as_type<vec<T, 4>>(pk.xy));
+              const float4 v = float4(as_type<vec<T, 4>>(pk.zw));
+              float s = 0.0f;
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += u[j];
+              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += v[j];
+              _Pragma("clang loop unroll(full)")
+              for (int r = 0; r < 4; ++r) {
+                float q = 0.0f;
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += u[j] * lof[r][j];
+                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) q += v[j] * hif[r][j];
+                acc[4 * t + 2 * (r & 1) + (r >= 2 ? 1 : 0)] += sc[r] * q + s * bi[r];
+              }
+            }
+          }
+          const float own = Qwen4LaneHalve<32, 1>::run(acc, lane);
+          const float other = simd_shuffle_xor(own, ushort(1));
+          if ((lane & 1u) == 0u) {
+            const T g = T(own);
+            const T sv = Qwen4SharedSigmoid()(g);
+            const T gv = g * sv;
+            y[size_t(t0 + (lane >> 2u)) * 512u + r0 + ((lane >> 1u) & 1u)] = gv * T(other);
+          }
+        }
+        """
+
+    static func standaloneSharedFourLaunch(rows: Int) -> Launch? {
+        guard sharedFourEnabled, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
+        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header)
+    }
+
+    private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
+        guard sharedFourEnabled, rows % 8 == 0 else { return nil }
+        let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let kernel = MLXFast.metalKernel(
+            name: "qwen4_wide_group_front_shared8",
+            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+            outputNames: ["y", "yl"],
+            source: """
+                const uint tile = threadgroup_position_in_grid.z;
+                const uint t0 = threadgroup_position_in_grid.y * 8u;
+                const uint lane = thread_index_in_simdgroup;
+                if (tile < 256u) {
+                  gf_shared_eight<T>(x, w_g, s_g, b_g, w_u, s_u, b_u, y, tile, t0, lane);
+                } else {
+                  for (uint t = t0; t < t0 + 8u; ++t) {
+                    float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
+                        x + size_t(t) * 2048u, w_l, s_l, b_l, 0, lane, logit);
+                    const float r = simd_sum(logit[0]);
+                    if (lane == 0) { yl[t] = T(r); }
+                  }
+                }
+                """,
+            header: header + sharedFourHeader, ensureRowContiguous: true)
+        return kernel.prepare(
+            template: [("T", DType.bfloat16), ("PPT2", logitPacks)],
+            grid: (32, rows / 8, 257), threadGroup: (32, 1, 1),
+            outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
+    }
+
+    private static let sharedFourSum8Header = """
+
+        template <typename T>
+        __attribute__((always_inline)) inline void gf_shared_four_sum8(
+            const device T* x, const device float* sums8,
+            const device uint* w_g, const device T* s_g, const device T* b_g,
             const device uint* w_u, const device T* s_u, const device T* b_u,
             device T* y, uint tile, uint t0, uint lane) {
           const uint r0 = 4u * tile;
@@ -376,13 +545,11 @@ enum Qwen4ExpWideGroupFront {
             float sm[4];
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < 4; ++t) {
-              const uint4 pk = *(const device uint4*)(x + size_t(t0 + uint(t)) * 2048u + col);
+              const size_t off = size_t(t0 + uint(t)) * 2048u + col;
+              const uint4 pk = *(const device uint4*)(x + off);
               u[t] = float4(as_type<vec<T, 4>>(pk.xy));
               v[t] = float4(as_type<vec<T, 4>>(pk.zw));
-              float s = 0.0f;
-              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += u[t][j];
-              _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) s += v[t][j];
-              sm[t] = s;
+              sm[t] = sums8[off >> 3u];
             }
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 8; ++r) {
@@ -415,25 +582,23 @@ enum Qwen4ExpWideGroupFront {
         }
         """
 
-    static func standaloneSharedFourLaunch(rows: Int) -> Launch? {
-        guard sharedFourEnabled, let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
-        return sharedFourLaunch(rows: rows, header: base + "\n" + Qwen4ExpLaneSums.header)
-    }
-
-    private static func sharedFourLaunch(rows: Int, header: String) -> Launch? {
-        guard sharedFourEnabled, rows % 4 == 0 else { return nil }
+    private static func sharedFourSum8Launch(rows: Int, sg: Int, header: String) -> Launch? {
+        guard sharedFourEnabled, sharedSum8Enabled, rows % 4 == 0, 128 % sg == 0 else { return nil }
         let logitPacks = Qwen4ExpAffineQMV.packsPerThread(inputDim: 2048, outputDim: 1, bits: 8)
+        let blocks = 128 / sg
         let kernel = MLXFast.metalKernel(
-            name: "qwen4_wide_group_front_shared4",
-            inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+            name: "qwen4_wide_group_front_shared4_sum8_sg\(sg)",
+            inputNames: ["x", "sums8", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
             outputNames: ["y", "yl"],
             source: """
-                const uint tile = threadgroup_position_in_grid.z;
+                const uint z = threadgroup_position_in_grid.z;
+                const uint sg_idx = simdgroup_index_in_threadgroup;
                 const uint t0 = threadgroup_position_in_grid.y * 4u;
                 const uint lane = thread_index_in_simdgroup;
-                if (tile < 128u) {
-                  gf_shared_four<T>(x, w_g, s_g, b_g, w_u, s_u, b_u, y, tile, t0, lane);
-                } else {
+                if (z < \(blocks)u) {
+                  gf_shared_four_sum8<T>(x, sums8, w_g, s_g, b_g, w_u, s_u, b_u, y,
+                      z * \(sg)u + sg_idx, t0, lane);
+                } else if (sg_idx == 0u) {
                   for (uint t = t0; t < t0 + 4u; ++t) {
                     float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     qwen4_qmv_rows<T, 8, 64, PPT2, 2048, 1>(
@@ -443,10 +608,10 @@ enum Qwen4ExpWideGroupFront {
                   }
                 }
                 """,
-            header: header + sharedFourHeader, ensureRowContiguous: true)
+            header: header + sharedFourSum8Header, ensureRowContiguous: true)
         return kernel.prepare(
             template: [("T", DType.bfloat16), ("PPT2", logitPacks)],
-            grid: (32, rows / 4, 129), threadGroup: (32, 1, 1),
+            grid: (32, (rows / 4) * sg, blocks + 1), threadGroup: (32, sg, 1),
             outputShapes: [[1, rows, 512], [1, rows, 1]], outputDTypes: [.bfloat16, .bfloat16])
     }
 
@@ -492,8 +657,11 @@ enum Qwen4ExpWideGroupFront {
               _Pragma("clang loop unroll(full)")
               for (uint j = 0; j < uint(C); ++j) {
                 const uint bx = uint(sl[j] >> 3u) * K + k + lane * 16u + widx * 8u;
-                xv0[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx))));
-                xv1[j] = float4(as_type<vec<T, 4>>(ushort4(*(const device packed_ushort4*)(xs + bx + 4u))));
+                // The prep kernel allocates xs and writes 16 elements per lane.
+                // Each 8-element half begins at a 16-byte boundary.
+                const uint4 bits = *(const device uint4*)(xs + bx);
+                xv0[j] = float4(as_type<vec<T, 4>>(bits.xy));
+                xv1[j] = float4(as_type<vec<T, 4>>(bits.zw));
               }
               _Pragma("clang loop unroll(full)")
               for (uint a = 0; a < 4u; ++a) {
