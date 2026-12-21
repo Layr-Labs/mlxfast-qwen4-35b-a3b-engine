@@ -198,6 +198,11 @@ enum Qwen4ExpKernelChoice {
         // Scale and bias in one word: 0.970x over 245 loads, below 1 in 221 of them. The wide tail is built on the same table,
         // so a load that kept two tables here also lost the wide forms that need one.
         "pair tail cold sb vs dense": true,
+        // The interleaved sb20 tail, raced live after it, turns the wide tail to its two-table form when it wins, and the
+        // routed down on the matrix units and the fractional tail need the one-table form: keep the one-table tail.
+        "pair tail cold sb20i vs sb": false,
+        "pair tail cold sb20i vs sb_c": false,
+        "pair tail cold sb20i vs dense": false,
         // One launch for both windows' routers; its bits are still compared.
         "pair router two inputs": true,
         // Fixed weight-reusing 8-row paired HC mixers (16 KiB TGP, 513-TG upmix);
