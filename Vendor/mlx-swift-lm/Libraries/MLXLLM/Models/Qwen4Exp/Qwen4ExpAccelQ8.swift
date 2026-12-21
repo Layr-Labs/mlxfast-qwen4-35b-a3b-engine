@@ -80,9 +80,9 @@ enum Qwen4ExpAccelQ8 {
 
     // MARK: Serving
 
-    /// The GDN input projection.
-    static let shapes = [[2048, 12_352]]
-    static let widths = [24, 32, 104, 128]
+    /// The GDN input projection and the attention query.
+    static let shapes = [[2048, 12_352], [2048, 8192]]
+    static let widths = [32, 64, 96, 104, 128]
 
     private struct Site {
         let linear: QuantizedLinear  // held, so that its identity stays its own
@@ -185,7 +185,14 @@ enum Qwen4ExpAccelQ8 {
     }
 
     /// Tile rows, tile columns and SIMD groups of one product.
-    static func tile(_ w: Int) -> (Int, Int, Int) { w % 64 == 0 ? (64, 32, 2) : (w % 32 == 0 ? (32, 32, 1) : (8, 64, 1)) }
+    static func tile(_ w: Int) -> (Int, Int, Int) {
+        switch w {
+        case 24: (24, 16, 1)
+        case 32: (32, 16, 1)
+        case 64, 96: (32, 32, 1)
+        default: (64, 32, 2)
+        }
+    }
 
     /// Rows of the product. 104 rows have no tile of a good size; 24 unused rows more cost less than small tiles do.
     /// Nothing writes or reads those rows outside the product, and no row of a product depends on another.
