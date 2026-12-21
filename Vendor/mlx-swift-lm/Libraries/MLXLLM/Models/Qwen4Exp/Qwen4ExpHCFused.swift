@@ -698,12 +698,14 @@ enum Qwen4ExpHCFused {
     private struct SharedBranchKey: Hashable {
         let tokens: Int
         let weight: DType
+        var splitOutput = false
     }
 
     nonisolated(unsafe) private static var sharedBranchWeight: DType?
     nonisolated(unsafe) private static var sharedBranchLaunches:
         [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var doubleInjectWeight: DType?
+    nonisolated(unsafe) private static var splitGDNOutputWeight: DType?
     nonisolated(unsafe) private static var normOnlyLaunches:
         [SharedBranchKey: MLXFast.MLXFastKernel.Launch] = [:]
     nonisolated(unsafe) private static var doubleInjectLaunches:
@@ -718,6 +720,17 @@ enum Qwen4ExpHCFused {
     static func canDoubleInject(tokens: Int, weight: DType) -> Bool {
         guard doubleInjectEnabled, tokens >= 128 else { return false }
         return launchCacheLock.withLock { doubleInjectWeight == weight }
+    }
+
+    /// Kill: `DARKBLOOM_QWEN4_GDN_HC_SPLIT_OUTPUT=0`.
+    private static let splitGDNOutputEnabled = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_GDN_HC_SPLIT_OUTPUT")
+
+    static func acceptsSplitGDNOutput(tokens: Int, weight: DType) -> Bool {
+        guard splitGDNOutputEnabled, tokens >= 256, tokens.isMultiple(of: 8) else { return false }
+        return launchCacheLock.withLock {
+            doubleInjectWeight == weight && splitGDNOutputWeight == weight
+        }
     }
 
     private static func normOnlyLaunch(tokens: Int, weight: DType, probe: Bool = false)
@@ -737,15 +750,20 @@ enum Qwen4ExpHCFused {
         }
     }
 
-    private static func doubleInjectLaunch(tokens: Int, weight: DType, probe: Bool = false)
-        -> MLXFast.MLXFastKernel.Launch?
-    {
+    private static func doubleInjectLaunch(
+        tokens: Int, weight: DType, probe: Bool = false, splitOutput: Bool = false
+    ) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock {
             guard probe || doubleInjectWeight == weight else { return nil }
-            let key = SharedBranchKey(tokens: tokens, weight: weight)
+            let key = SharedBranchKey(tokens: tokens, weight: weight, splitOutput: splitOutput)
             if let cached = doubleInjectLaunches[key] { return cached }
-            let launch = doubleInjectKernel.prepare(
-                template: [("T", DType.bfloat16), ("H", 2048)],
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", DType.bfloat16), ("H", 2048),
+            ]
+            if splitOutput { template.append(("HALF_ROWS", tokens / 2)) }
+            let kernel = splitOutput ? doubleInjectSplitGDNKernel : doubleInjectKernel
+            let launch = kernel.prepare(
+                template: template,
                 grid: (512, 1, tokens), threadGroup: (512, 1, 1),
                 outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
                 outputDTypes: [.bfloat16, .bfloat16])
@@ -777,23 +795,75 @@ enum Qwen4ExpHCFused {
         _ plan: PrefillPlan, hyper: MLXArray,
         first: (branch: MLXArray, injection: MLXArray),
         second: (branch: MLXArray, injection: MLXArray),
-        norm: Qwen4ExpRMSNorm
+        norm: Qwen4ExpRMSNorm, outputHalves: Qwen4ExpGDNPrefill.OutputHalves? = nil
     ) -> (MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
         guard doubleInjectEnabled, tokens >= 128, plan.hidden == 2048, plan.hcCount == 4,
             hyper.dtype == .bfloat16,
             first.branch.dtype == .bfloat16, first.injection.dtype == .bfloat16,
-            second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16,
-            let launch = doubleInjectLaunch(tokens: tokens, weight: norm.weight.dtype)
+            second.branch.dtype == .bfloat16, second.injection.dtype == .bfloat16
         else { return nil }
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        if let halves = outputHalves, acceptsSplitGDNOutput(tokens: tokens, weight: norm.weight.dtype),
+            halves.first.dtype == .bfloat16, halves.second.dtype == .bfloat16,
+            halves.first.shape == [1, tokens / 2, 2048], halves.second.shape == halves.first.shape,
+            let splitLaunch = doubleInjectLaunch(
+                tokens: tokens, weight: norm.weight.dtype, splitOutput: true)
+        {
+            let outputs = splitLaunch([
+                hyper, first.branch, first.injection, halves.first, second.injection,
+                norm.weight, eps, inverse, halves.second,
+            ])
+            if outputs.count == 2 { return (outputs[0], outputs[1]) }
+        }
+        guard let launch = doubleInjectLaunch(tokens: tokens, weight: norm.weight.dtype)
+        else { return nil }
         let outputs = launch([
             hyper, first.branch, first.injection, second.branch, second.injection,
             norm.weight, eps, inverse,
         ])
         guard outputs.count == 2 else { return nil }
         return (outputs[0], outputs[1])
+    }
+
+    /// Compare both outputs of the double-inject norm using separate GDN
+    /// buffers and the incumbent concatenation on the real mixer norm weight.
+    static func preCheckSplitGDNOutput(_ norm: Qwen4ExpRMSNorm?) {
+        launchCacheLock.withLock { splitGDNOutputWeight = nil }
+        guard splitGDNOutputEnabled, let norm, canDoubleInject(tokens: 256, weight: norm.weight.dtype),
+            Qwen4ExpGDNPrefill.splitRows, Qwen4ExpGDNPrefill.splitVerified,
+            Qwen4ExpGDNPrefill.splitFull, Qwen4ExpGDNHalfOut.verified
+        else { return }
+        let ok = (try? withError { fault -> Bool in
+            for (index, tokens) in [256, 512, 520].enumerated() {
+                func sample(_ rows: Int, _ cols: Int, _ seed: Int, scale: Float = 1) -> MLXArray {
+                    let key = MLXRandom.key(UInt64(18200 + 10 * index + seed))
+                    return (MLXRandom.normal([1, rows, cols], key: key) * scale).asType(.bfloat16)
+                }
+                guard let joined = doubleInjectLaunch(tokens: tokens, weight: norm.weight.dtype),
+                    let split = doubleInjectLaunch(
+                        tokens: tokens, weight: norm.weight.dtype, splitOutput: true)
+                else { return false }
+                let first = sample(tokens / 2, 2048, 3)
+                let second = sample(tokens / 2, 2048, 4, scale: 4)
+                let base = [
+                    sample(tokens, 8192, 0), sample(tokens, 2048, 1), sample(tokens, 4, 2),
+                ]
+                let tail = [
+                    sample(tokens, 4, 5),
+                    norm.weight, MLXArray([norm.eps]), MLXArray([Float(1) / 2048]),
+                ]
+                let reference = joined(base + [concatenated([first, second], axis: 1)] + tail)
+                let candidate = split(base + [first] + tail + [second])
+                try fault.check()
+                guard try Qwen4ExpGDNPrefill.sameBits(candidate, reference) else { return false }
+            }
+            return true
+        }) ?? false
+        launchCacheLock.withLock { splitGDNOutputWeight = ok ? norm.weight.dtype : nil }
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-split-gdn-output] load-time bit check: \(ok ? "passed" : "declined")\n".utf8))
     }
 
     /// Bitwise (0-ULP uint16) and timing self-check for skipping the attention
@@ -977,6 +1047,16 @@ enum Qwen4ExpHCFused {
         outputNames: ["hidden", "normed"],
         source: doubleInjectSource, header: "", ensureRowContiguous: true)
 
+    private static let doubleInjectSplitGDNKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_prefill_double_inject_split_gdn",
+        inputNames: [
+            "hyper", "branch1", "inject1", "branch2", "inject2", "weight", "eps", "inv",
+            "second_half",
+        ],
+        outputNames: ["hidden", "normed"],
+        source: doubleInjectSource, header: "#define HC_SPLIT_GDN_OUTPUT 1\n",
+        ensureRowContiguous: true)
+
     private static let upmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix",
         inputNames: ["combined", "w", "scales", "biases", "normed"],
@@ -1125,6 +1205,11 @@ private let doubleInjectSource = """
     const uint lane = thread_index_in_simdgroup;
     const uint tok = threadgroup_position_in_grid.z;
     const size_t base = size_t(tok) * 4 * H + lid * 4;
+    #ifdef HC_SPLIT_GDN_OUTPUT
+    const bool second = tok >= uint(HALF_ROWS);
+    const device T* attention = second ? second_half : branch2;
+    const uint attention_row = second ? tok - uint(HALF_ROWS) : tok;
+    #endif
     T b1[4];
     T b2[4];
     float xs[4][4];
@@ -1134,7 +1219,11 @@ private let doubleInjectSource = """
     for (short i = 0; i < 4; ++i) {
         const size_t boff = size_t(tok) * H + lid * 4 + i;
         b1[i] = branch1[boff];
+        #ifdef HC_SPLIT_GDN_OUTPUT
+        b2[i] = attention[size_t(attention_row) * H + lid * 4 + i];
+        #else
         b2[i] = branch2[boff];
+        #endif
     }
     _Pragma("clang loop unroll(full)")
     for (short s = 0; s < 4; ++s) {
@@ -4176,6 +4265,13 @@ extension Qwen4ExpHCFused {
             header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n"
                 + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
 
+        static let expandedKernel = MLXFast.metalKernel(
+            name: "qwen4_hc_down_bf16_codes",
+            inputNames: ["x", "w", "params", "inject_w", "inject_s", "inject_b", "sums"],
+            outputNames: ["combined", "act", "act_sums"], source: Bank.dotSource,
+            header: "#include <metal_simdgroup_matrix>\n#define HC_DOWN_FRAGMENTS 1\n#define Q8_EXPANDED 1\n"
+                + sumsDefine + wideLaneHeader, ensureRowContiguous: true)
+
         /// `small`: the 1x4 (24 rows) or 1x1 (104 and 128 rows) output tiles of the extra
         /// `small_fragments` candidate; otherwise the original tiles.
         static func make(_ w: Int, bank: Bank, small: Bool = false) -> WideDown? {
@@ -4183,8 +4279,8 @@ extension Qwen4ExpHCFused {
                 !small || smallFragmentWidths.contains(w) else { return nil }
             let p = small ? 1 : (w == 24 ? 3 : (w % 16 == 0 ? 2 : 1))
             let q = small ? (w == 24 ? 4 : 1) : (p == 3 ? 1 : (p == 2 ? 2 : 4))
-            let blocks = (w + 31) / 32 + (w / (8 * p)) * (256 / (8 * q))
-            let launch = kernel.prepare(
+            let blocks = (w + 31) / 32 + ((w + 8 * p - 1) / (8 * p)) * (256 / (8 * q))
+            let launch = (bank.expanded ? expandedKernel : kernel).prepare(
                 template: [("T", DType.bfloat16), ("W", w), ("K", 8192), ("N", 256), ("P", p), ("Q", q)],
                 grid: (32, blocks * 8, 1), threadGroup: (32, 8, 1),
                 outputShapes: [[1, w, 260], [1, w, 256], [w, 32]],
@@ -4831,16 +4927,14 @@ else {
         return WideSet(proj: proj, up: up, sums: true)
     }
 
-    private static func packable(_ q: QuantizedLinear, scales shape: [Int]) -> Bool {
-        guard let biases = q.biases else { return false }
-        guard q.weight.dtype == .uint32 else { return false }
-        guard q.scales.shape == shape, q.scales.dtype == .bfloat16 else { return false }
-        return biases.shape == shape && biases.dtype == .bfloat16
+    private static func packableFinal(_ q: QuantizedLinear, scales shape: [Int]) -> Bool {
+        guard let biases = q.biases, q.weight.dtype == .uint32,
+            q.scales.shape == shape, q.scales.dtype == .bfloat16,
+            biases.shape == shape, biases.dtype == .bfloat16
+        else { return false }
+        return true
     }
 
-    /// The final mixer when its two projections have the layer mixers' shapes, for
-    /// their fragment tables: it runs the launches selected for them.
-    /// `DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS=0` leaves it out, so it misses them.
     private static func finalMixerBank(_ mixer: Qwen4ExpGatedResidual?) -> [Qwen4ExpGatedResidual] {
         guard Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FINAL_HC_FRAGMENTS"), let mixer,
             let down = mixer.inputMixWeightDown as? QuantizedLinear,
@@ -4848,34 +4942,41 @@ else {
             down.bits == 8, up.bits == 8, down.groupSize == 64, up.groupSize == 64,
             down.mode == .affine, up.mode == .affine, down.bias == nil, up.bias == nil,
             down.weight.shape == [256, 2048], up.weight.shape == [8192, 64],
-            // One bank that cannot be packed would cost every mixer its table.
-            packable(down, scales: [256, 128]), packable(up, scales: [8192, 4])
+            packableFinal(down, scales: [256, 128]), packableFinal(up, scales: [8192, 4])
         else { return [] }
         return [mixer]
     }
 
     static func prepareWideHC(
-        _ layers: [Qwen4ExpDecoderLayer], hcWindow: Qwen4ExpHCWindow,
-        finalMixer: Qwen4ExpGatedResidual? = nil
+        _ layers: [Qwen4ExpDecoderLayer], finalMixer: Qwen4ExpGatedResidual? = nil,
+        hcWindow: Qwen4ExpHCWindow
     ) {
         launchCacheLock.withLock { wideHCSets = [:] }
         guard wideHCMode != "off", !CBv2CopiedWide.widths.isEmpty, Qwen4ExpWideWindow.raceMode != "off",
             Device.defaultDevice().deviceType == .gpu, let hc4 = hcWindow.window(rows: 4)
         else { return }
         let mixers = layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
-        // The tables and their bit checks take the final mixer too; the timing
-        // below stays on the layer mixers.
-        let banked = mixers + finalMixerBank(finalMixer)
-        let matrix = WideDown.prepare(banked)
-        let liftBank = WideDown.prepare(banked, up: true)
+        let tableMixers = mixers + finalMixerBank(finalMixer)
+        let matrix = WideDown.prepare(tableMixers)
+        let liftBank = WideDown.prepare(tableMixers, up: true)
+        var expandedDown: Qwen4ExpWideWindow.MatrixBank?
         var expandedLift: Qwen4ExpWideWindow.MatrixBank?
-        if let liftBank, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
-            CBv2CopiedWide.widths.contains(where: { $0 == 104 || $0 == 128 })
+        if Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_Q8_EXPANDED"),
+            CBv2CopiedWide.widths.contains(where: { $0 == 24 || $0 == 104 || $0 == 128 })
         {
-            expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
-                let bank = try liftBank.expandingBytes()
-                try fault.check()
-                return bank
+            if let liftBank {
+                expandedLift = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                    let bank = try liftBank.expandingBytes()
+                    try fault.check()
+                    return bank
+                }
+            }
+            if let matrix {
+                expandedDown = try? withError { fault -> Qwen4ExpWideWindow.MatrixBank? in
+                    let bank = try matrix.expandingBytes()
+                    try fault.check()
+                    return bank
+                }
             }
         }
         let cold = mixers.count >= 24 ? (0 ..< 24).map { mixers[$0 * (mixers.count - 1) / 23] } : mixers
@@ -4960,7 +5061,7 @@ else {
             if let matrix, let down = WideDown.make(w, bank: matrix),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj)
+                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
             {
                 candidate.down = down
                 cands.append((name: "down_fragments", set: candidate))
@@ -4968,7 +5069,7 @@ else {
             if let liftBank, let lift = WideUp.make(w, bank: liftBank),
                 var candidate = cands.first(where: { $0.name == "lane_quarters" })?.set
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
-                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
+                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.lift = lift
                 cands.append((name: "up_fragments", set: candidate))
@@ -4977,10 +5078,17 @@ else {
                     cands.append((name: "both_fragments", set: candidate))
                     if (w == 104 || w == 128), let expandedLift,
                         let alt = WideUp.make(w, bank: expandedLift),
-                        alt.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
+                        alt.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
                     {
                         candidate.lift = alt
                         cands.append((name: "expanded_fragments", set: candidate))
+                        if let expandedDown, let altDown = WideDown.make(w, bank: expandedDown),
+                            altDown.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                        {
+                            var bothExp = candidate
+                            bothExp.down = altDown
+                            cands.append((name: "expanded_both", set: bothExp))
+                        }
                     }
                 }
             }
@@ -4991,12 +5099,26 @@ else {
                     ?? cands.first(where: { $0.name == "lane_sums" })?.set,
                 let down = WideDown.make(w, bank: matrix, small: true),
                 let lift = WideUp.make(w, bank: liftBank, small: true),
-                down.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.proj),
-                lift.agrees(banked, inputs: samples.map { $0.0 }, using: candidate.up)
+                down.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj),
+                lift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
             {
                 candidate.down = down
                 candidate.lift = lift
                 cands.append((name: "small_fragments", set: candidate))
+                if let expandedLift, let expLift = WideUp.make(w, bank: expandedLift, small: true),
+                    expLift.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.up)
+                {
+                    var expUp = candidate
+                    expUp.lift = expLift
+                    cands.append((name: "expanded_small_up", set: expUp))
+                    if let expandedDown, let expDown = WideDown.make(w, bank: expandedDown, small: true),
+                        expDown.agrees(mixers, inputs: samples.map { $0.0 }, using: candidate.proj)
+                    {
+                        var expBoth = expUp
+                        expBoth.down = expDown
+                        cands.append((name: "expanded_small_both", set: expBoth))
+                    }
+                }
             }
             func exact(_ set: WideSet) -> Int? {
                 var checks = 0
@@ -5060,7 +5182,29 @@ else {
                     ratios = race(); report.append("re-raced")
                 }
                 for (k, c) in passed.enumerated() { report.append(String(format: "%@ ratio=%.4f", c.name, ratios[k])) }
-                if let k = ratios.indices.min(by: { ratios[$0] < ratios[$1] }), ratios[k] < 0.985 { chosen = passed[k] }
+                let ranked = ratios.indices.sorted { ratios[$0] < ratios[$1] }
+                if let first = ranked.first, ratios[first] < 0.985 {
+                    var winnerIdx = first
+                    // Head-to-head alternating runoff between the top 2 passing candidates
+                    // when close, eliminating baseline jitter between fragment layouts.
+                    if ranked.count >= 2, ratios[ranked[1]] < ratios[first] * 1.05 {
+                        let aIdx = first, bIdx = ranked[1]
+                        _ = sweep(passed[aIdx].set); _ = sweep(passed[bIdx].set)
+                        var ta = 0.0, tb = 0.0
+                        for it in 0 ..< 8 {
+                            if it % 2 == 0 {
+                                ta += sweep(passed[aIdx].set); tb += sweep(passed[bIdx].set)
+                            } else {
+                                tb += sweep(passed[bIdx].set); ta += sweep(passed[aIdx].set)
+                            }
+                        }
+                        if tb < ta { winnerIdx = bIdx }
+                        report.append(String(
+                            format: "runoff(%@ vs %@=%.4f)",
+                            passed[bIdx].name, passed[aIdx].name, ta > 0 ? tb / ta : 1.0))
+                    }
+                    chosen = passed[winnerIdx]
+                }
             }
             launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
             FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

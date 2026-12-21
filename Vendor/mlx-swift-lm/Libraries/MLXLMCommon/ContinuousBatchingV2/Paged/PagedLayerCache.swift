@@ -3714,7 +3714,7 @@ extension PagedLayerCache {
     public func qwen4AttendDenseGated(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
         prework: Qwen4QKPrework? = nil
-    ) -> (output: MLXArray, gated: Bool)? {
+    ) -> (output: MLXArray, gated: Bool, sums: MLXArray?)? {
         guard let aheadWindow else {
             return qwen4AttendDenseGatedWindow(
                 queries: queries, keys: keys, values: values, gate: gate, scale: scale,
@@ -3740,7 +3740,7 @@ extension PagedLayerCache {
             // Never continue on a path that could write outside the view. The
             // shape-only result is dropped with the whole window.
             aheadWindow.failed = true
-            return (queries, false)
+            return (queries, false, nil)
         }
         aheadWindow.isComplete = true
         return result
@@ -3954,7 +3954,7 @@ extension PagedLayerCache {
     private func qwen4AttendDenseGatedWindow(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float,
         prework: Qwen4QKPrework? = nil
-    ) -> (output: MLXArray, gated: Bool)? {
+    ) -> (output: MLXArray, gated: Bool, sums: MLXArray?)? {
         guard PagedDirectVectorSDPA.isEnabled else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.ndim == 4, queries.dim(0) == 1, keys.ndim == 4,
@@ -4016,7 +4016,7 @@ extension PagedLayerCache {
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
-        else { return (faultOutput(queries), false) }
+        else { return (faultOutput(queries), false, nil) }
         // With `prework` the window's own launch can norm and rope q/k; the
         // submission then holds their projections, not the separate launch.
         CBv2LayerSubmission.layerBoundary(
@@ -4031,10 +4031,10 @@ extension PagedLayerCache {
                 tokens: l, layerIndex: layerIndex),
             validateGatheredCall(queries: queries, rows: pagedRows, writing: true, sinks: nil)
         else {
-            return (faultOutput(queries), false)
+            return (faultOutput(queries), false, nil)
         }
         guard beginAttentionWork(queries: queries, rows: pagedRows) else {
-            return (faultOutput(queries), false)
+            return (faultOutput(queries), false, nil)
         }
         defer { if pool.usesStepOwnedAttention { pool.activeAttentionLayer = nil } }
         retainedPrefillKV = []
@@ -4044,31 +4044,42 @@ extension PagedLayerCache {
             !pool.writeValidation.isFaulted, row.absoluteOffset == frontier + l
         else {
             advancePositionOffsets(by: l)
-            return (finishAttentionCall(faultOutput(queries)), false)
+            return (finishAttentionCall(faultOutput(queries)), false, nil)
         }
         let plan = row.cachedSelectedGatherPlan()
         if plan.segmentIDs.count == 1,
             let segment = group.segments[plan.segmentIDs[0]],
-            pool.authorizeAttentionRead(row: row, start: 0, count: frontier + l),
-            let direct = wide
-                ? PagedDirectVectorSDPA.writeAndAttendGatedWide(
+            pool.authorizeAttentionRead(row: row, start: 0, count: frontier + l)
+        {
+            if wide,
+                let direct = PagedDirectVectorSDPA.writeAndAttendGatedWide(
                     queries: queries, keys: keys, values: values, gate: gate,
                     group: group, segment: segment, plan: plan,
                     pages: row.table, offsets: cachedPositionOffsets,
                     writeSlots: writeSlots, frontier: frontier, scale: scale)
-                : PagedDirectVectorSDPA.writeAndAttendGated(
+            {
+                if l > 1 { PagedCausalVectorVerify.record() }
+                lastDirectWrite = (
+                    row.serial, frontier + l, row.mutationGeneration, group.writeFence)
+                aheadWindow?.slots = writeSlots
+                advancePositionOffsets(by: l, fused: direct.nextOffsets)
+                Qwen4DenseDecodeReadInvocation.record(width: l)
+                return (finishAttentionCall(direct.output), true, direct.sums)
+            } else if !wide,
+                let direct = PagedDirectVectorSDPA.writeAndAttendGated(
                     queries: queries, keys: keys, values: values, gate: gate,
                     group: group, segment: segment, plan: plan,
                     pages: row.table, offsets: cachedPositionOffsets,
                     writeSlots: writeSlots, frontier: frontier, scale: scale, prework: prework)
-        {
-            if l > 1 { PagedCausalVectorVerify.record() }
-            lastDirectWrite = (
-                row.serial, frontier + l, row.mutationGeneration, group.writeFence)
-            aheadWindow?.slots = writeSlots
-            advancePositionOffsets(by: l, fused: direct.nextOffsets)
-            Qwen4DenseDecodeReadInvocation.record(width: l)
-            return (finishAttentionCall(direct.output), true)
+            {
+                if l > 1 { PagedCausalVectorVerify.record() }
+                lastDirectWrite = (
+                    row.serial, frontier + l, row.mutationGeneration, group.writeFence)
+                aheadWindow?.slots = writeSlots
+                advancePositionOffsets(by: l, fused: direct.nextOffsets)
+                Qwen4DenseDecodeReadInvocation.record(width: l)
+                return (finishAttentionCall(direct.output), true, nil)
+            }
         }
         // Multi-segment fallback: commit reserved slots and finish via covering gather.
         pool.writeTokens(
@@ -4115,7 +4126,7 @@ extension PagedLayerCache {
         }
         advancePositionOffsets(by: l)
         Qwen4DenseDecodeReadInvocation.record(width: l)
-        return (finishAttentionCall(output), false)
+        return (finishAttentionCall(output), false, nil)
     }
 }
 

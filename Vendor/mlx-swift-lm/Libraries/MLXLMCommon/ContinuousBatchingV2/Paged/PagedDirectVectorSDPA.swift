@@ -491,7 +491,7 @@ enum PagedDirectVectorSDPA {
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray,
         group: PagedKVGroup, segment: PagedKVSegment, plan: PagedSelectedGather.Plan,
         pages: [Int32], offsets: MLXArray, writeSlots: [Int32], frontier: Int, scale: Float
-    ) -> (output: MLXArray, nextOffsets: MLXArray?)? {
+    ) -> (output: MLXArray, nextOffsets: MLXArray?, sums: MLXArray?)? {
         let width = queries.ndim == 4 ? queries.dim(2) : 0
         guard wideActive(queries.dtype, width: width),
             Device.defaultDevice().deviceType == .gpu,
@@ -529,10 +529,12 @@ enum PagedDirectVectorSDPA {
                 queries, keys, values, gate, segment.storage,
                 plan.table, offsets, meta, vbase, group.writeFence, cachedScale(scale),
             ])
-        }), outputs.count == 3 || outputs.count == 5 else { return nil }
+        }), outputs.count >= 3 && outputs.count <= 5 else { return nil }
         group.writeFence = outputs[1]
         record(width: width)
-        return (outputs[0], outputs.count == 3 ? outputs[2] : outputs[3])
+        let nextOff = outputs.count == 5 ? outputs[3] : outputs[2]
+        let outSums: MLXArray? = outputs.count == 5 ? outputs[4] : (outputs.count == 4 ? outputs[3] : nil)
+        return (outputs[0], nextOff, outSums)
     }
 
     private static func pair8Launch(dtype: DType) -> MLXFast.MLXFastKernel.Launch {
@@ -1150,7 +1152,7 @@ enum PagedDirectVectorSDPA {
     private static let wideRegKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_wide_reg",
         inputNames: wideInputNames,
-        outputNames: ["out", "fence", "next_offsets"],
+        outputNames: ["out", "fence", "next_offsets", "out_sums"],
         source: wideRegKernelSource,
         header: fastHeader)
 
@@ -1384,11 +1386,28 @@ enum PagedDirectVectorSDPA {
             }
           }
           const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          float my_y = 0.0f;
           if (simd_lid < 8u) {
             const int qh = q_head_base + qi;
             const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
             PagedDirectSigmoid sig;
-            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          const float y1 = simd_shuffle(my_y, ushort(1));
+          const float y2 = simd_shuffle(my_y, ushort(2));
+          const float y3 = simd_shuffle(my_y, ushort(3));
+          const float y4 = simd_shuffle(my_y, ushort(4));
+          const float y5 = simd_shuffle(my_y, ushort(5));
+          const float y6 = simd_shuffle(my_y, ushort(6));
+          const float y7 = simd_shuffle(my_y, ushort(7));
+          if (simd_lid == 0u) {
+            float lane_sum = 0.0f;
+            lane_sum += my_y; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+            lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+            const int qh = q_head_base + qi;
+            out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid)] = lane_sum;
           }
         }
         """
@@ -1546,20 +1565,102 @@ enum PagedDirectVectorSDPA {
             """, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
         ensureRowContiguous: false)
 
-    private static func fragmentPlan(width: Int) -> WidePlan {
+    private static let fragmentDotQT = MLXFast.metalKernel(
+        name: "cbv2_sdpa_fragment_dot_qt",
+        inputNames: ["packed", "segment", "table", "meta", "previous"], outputNames: ["scores"],
+        source: """
+            // Each SIMD group covers eight causal keys across QT consecutive queries,
+            // sharing K loads and reducing 32 K8 fragments via a streaming binary tree
+            // matching cbv2_sdpa_fragment_dot's exact FP32 addition order (0 ULP diff).
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+            const uint t0 = threadgroup_position_in_grid.y * uint(QT);
+            const uint hg = threadgroup_position_in_grid.z;
+            const uint frontier = meta[1], end = frontier + t0 + uint(QT);
+            const uint base = (threadgroup_position_in_grid.x * 4u + sg) * 8u;
+            if (base >= end) return;
+            const uint row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+            const uint col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+            const uint key = base + row;
+            const uint pos = min(key, end - 1u);
+            const device T* ptr;
+            if (pos < frontier) {
+              ptr = segment + (table[pos / 16u] - meta[3]) * 8192u + hg * 4096u + (pos % 16u) * 256u;
+            } else {
+              ptr = (const device T*)(packed + 2048u * W + (hg * W + pos - frontier) * 128u);
+            }
+            using Mat = simdgroup_matrix<float, 8, 8>;
+            float2 l2[QT], l3[QT], l4[QT];
+            float2 out_pair[QT];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 8u; ++j) {
+              float2 p0[QT], p01[QT], p2[QT];
+              _Pragma("clang loop unroll(full)")
+              for (uint m = 0u; m < 4u; ++m) {
+                const uint i = j * 4u + m;
+                const uint d = i * 8u + col;
+                Mat A;
+                float2 kx = float2(as_type<bfloat2>(ushort2(*((const device packed_ushort2*)(ptr + d)))));
+                A.thread_elements()[0] = kx.x;
+                A.thread_elements()[1] = kx.y;
+                _Pragma("clang loop unroll(full)")
+                for (uint q = 0u; q < uint(QT); ++q) {
+                  Mat B, D;
+                  float2 qy = float2(as_type<bfloat2>(packed[((hg * W + t0 + q) * 32u + i) * 32u + lane]));
+                  B.thread_elements()[0] = qy.x;
+                  B.thread_elements()[1] = qy.y;
+                  simdgroup_multiply_accumulate(D, A, B, make_filled_simdgroup_matrix<float, 8, 8>(0.0f));
+                  const float2 part = float2(D.thread_elements()[0], D.thread_elements()[1]);
+                  if (m == 0u) {
+                    p0[q] = part;
+                  } else if (m == 1u) {
+                    p01[q] = p0[q] + part;
+                  } else if (m == 2u) {
+                    p2[q] = part;
+                  } else {
+                    const float2 xj = p01[q] + (p2[q] + part);
+                    if ((j & 1u) == 0u) {
+                      l2[q] = xj;
+                    } else if ((j & 3u) == 1u) {
+                      l3[q] = l2[q] + xj;
+                    } else if (j == 3u) {
+                      l4[q] = l3[q] + (l2[q] + xj);
+                    } else {
+                      out_pair[q] = l4[q] + (l3[q] + (l2[q] + xj));
+                    }
+                  }
+                }
+              }
+            }
+            const uint head_base = (hg * 4u + col / 2u) * W + t0;
+            _Pragma("clang loop unroll(full)")
+            for (uint q = 0u; q < uint(QT); ++q) {
+              ((device float2*)scores)[(head_base + q) * 1024u + key] = out_pair[q];
+            }
+            """, header: "#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        ensureRowContiguous: false)
+
+    private static func fragmentPlan(width: Int, qt: Int = 1) -> WidePlan {
         let pack = fragmentPack.prepare(
             template: [("T", DType.bfloat16), ("W", width)],
             grid: (1024, width, 2), threadGroup: (128, 1, 1),
             outputShapes: [[width * 2304]], outputDTypes: [.uint32])
-        let dot = fragmentDot.prepare(
-            template: [("T", DType.bfloat16), ("W", width)],
-            grid: (4096, width, 2), threadGroup: (128, 1, 1),
-            outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
+        let dot: MLXFast.MLXFastKernel.Launch
+        if qt > 1 {
+            dot = fragmentDotQT.prepare(
+                template: [("T", DType.bfloat16), ("W", width), ("QT", qt)],
+                grid: (4096, width / qt, 2), threadGroup: (128, 1, 1),
+                outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
+        } else {
+            dot = fragmentDot.prepare(
+                template: [("T", DType.bfloat16), ("W", width)],
+                grid: (4096, width, 2), threadGroup: (128, 1, 1),
+                outputShapes: [[width * 16 * 1024]], outputDTypes: [.float32])
+        }
         let finish = fragmentPV.prepare(
             template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
             grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
-            outputShapes: [[1, width, 16 * headDim], [1], [1]],
-            outputDTypes: [.bfloat16, .int32, .int32])
+            outputShapes: [[1, width, 16 * headDim], [1], [1], [width * 16 * (headDim / 8)]],
+            outputDTypes: [.bfloat16, .int32, .int32, .float32])
         return WidePlan(finish, pack: pack, dot: dot)
     }
 
@@ -1568,13 +1669,13 @@ enum PagedDirectVectorSDPA {
     private static let wideTwinKernel = pageKernel(
         name: "cbv2_paged_verify_sdpa_wide_twin",
         inputNames: wideInputNames,
-        outputNames: ["out", "fence", "next_offsets"],
+        outputNames: ["out", "fence", "next_offsets", "out_sums"],
         source: wideTwinSource, header: fastHeader)
 
     private static let fragmentPV = pageKernel(
         name: "cbv2_paged_verify_sdpa_fragment_pv",
         inputNames: wideInputNames + ["scores"],
-        outputNames: ["out", "fence", "next_offsets"],
+        outputNames: ["out", "fence", "next_offsets", "out_sums"],
         source: wideTwinSource, header: fastHeader + "\n#define CBV2_QK_FRAGMENTS 1\n")
 
     private static let wideTwinSource = """
@@ -1813,11 +1914,32 @@ enum PagedDirectVectorSDPA {
             if (jl / (2 * RB) == c0 / (2 * RB)) acc = val;
           }
           const float val = total_sum == 0.0f ? acc : metal::precise::divide(acc, total_sum);
+          float my_y = 0.0f;
           if (simd_lid < 16u) {
             const int qh = q_head_base + qi;
             const size_t o_base = (size_t(tok) * size_t(HQ) + size_t(qh)) * D + size_t(out_d0);
             PagedDirectSigmoid sig;
-            out[o_base + size_t(jl)] = static_cast<T>(val) * sig(g_pre[qi]);
+            const T y_val = static_cast<T>(val) * sig(g_pre[qi]);
+            out[o_base + size_t(jl)] = y_val;
+            my_y = static_cast<float>(y_val);
+          }
+          {
+            const uint base8 = simd_lid & 8u;
+            const float y0 = my_y;
+            const float y1 = simd_shuffle(my_y, ushort(base8 + 1u));
+            const float y2 = simd_shuffle(my_y, ushort(base8 + 2u));
+            const float y3 = simd_shuffle(my_y, ushort(base8 + 3u));
+            const float y4 = simd_shuffle(my_y, ushort(base8 + 4u));
+            const float y5 = simd_shuffle(my_y, ushort(base8 + 5u));
+            const float y6 = simd_shuffle(my_y, ushort(base8 + 6u));
+            const float y7 = simd_shuffle(my_y, ushort(base8 + 7u));
+            if (simd_lid == 0u || simd_lid == 8u) {
+              float lane_sum = 0.0f;
+              lane_sum += y0; lane_sum += y1; lane_sum += y2; lane_sum += y3;
+              lane_sum += y4; lane_sum += y5; lane_sum += y6; lane_sum += y7;
+              const int qh = q_head_base + qi;
+              out_sums[(size_t(tok) * size_t(HQ) + size_t(qh)) * (D / 8) + size_t(simd_gid) * 2u + size_t(base8 >> 3)] = lane_sum;
+            }
           }
         }
         """
@@ -1826,8 +1948,8 @@ enum PagedDirectVectorSDPA {
         wideTwinKernel.prepare(
             template: [("T", DType.bfloat16), ("W", width), ("KVH", 2), ("HQ", 16), ("GQA", 8)],
             grid: (512 * 8, width, 1), threadGroup: (512, 1, 1),
-            outputShapes: [[1, width, 16 * headDim], [1], [1]],
-            outputDTypes: [.bfloat16, .int32, .int32])
+            outputShapes: [[1, width, 16 * headDim], [1], [1], [width * 16 * (headDim / 8)]],
+            outputDTypes: [.bfloat16, .int32, .int32, .float32])
     }
 
     private static func wideStockLaunch(dtype: DType, width: Int) -> MLXFast.MLXFastKernel.Launch? {
@@ -1857,8 +1979,8 @@ enum PagedDirectVectorSDPA {
                     ("HPT", hpt), ("QMODE", qMode), ("REDUCE_BLOCK", reduce), ("FOLD_MODE", foldMode),
                 ],
                 grid: (1024 * (16 / hpt), width, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[1, width, 16 * headDim], [1], [1]],
-                outputDTypes: [dtype, .int32, .int32])
+                outputShapes: [[1, width, 16 * headDim], [1], [1], [width * 16 * (headDim / 8)]],
+                outputDTypes: [dtype, .int32, .int32, .float32])
         }
     }
 
@@ -3592,12 +3714,12 @@ enum PagedDirectVectorSDPA {
             }
             let meta = MLXArray([Int32(frontier + width), Int32(frontier), Int32(width), Int32(bound0)])
             let cand = candLaunch([q, k, v, gate, segCand, table, MLXArray([Int32(frontier)]), meta, vbase, prev, scale])
-            guard cand.count == 3 || cand.count == 5 else { return false }
+            guard cand.count >= 3 && cand.count <= 5 else { return false }
             let refOut = concatenated(refOuts, axis: 1), refFloat = refOut.asType(.float32)
             try error.check()
             try checkedEval([refOut, refFloat, offsets] + cand)
-            if cand.count == 5 {
-                let vals = refFloat.asArray(Float.self), sums = cand[4].asArray(Float.self)
+            if cand.count >= 4 {
+                let vals = refFloat.asArray(Float.self), sums = cand[cand.count - 1].asArray(Float.self)
                 guard vals.count == sums.count * 8 else { return false }
                 for idx in 0 ..< sums.count {
                     var tot: Float = 0
@@ -3605,7 +3727,7 @@ enum PagedDirectVectorSDPA {
                     if tot.bitPattern != sums[idx].bitPattern { return false }
                 }
             }
-            let candOff = cand.count == 3 ? cand[2] : cand[3]
+            let candOff = cand.count == 5 ? cand[3] : cand[2]
             func bits(_ x: MLXArray) -> [UInt16] { x.view(dtype: .uint16).asArray(UInt16.self) }
             return bits(refOut) == bits(cand[0])
                 && offsets.asArray(Int32.self) == candOff.asArray(Int32.self)
@@ -3674,6 +3796,12 @@ enum PagedDirectVectorSDPA {
                         {
                             let plan = fragmentPlan(width: width)
                             if verifyAll(plan) { verified.append(("qk_fragments", plan)) }
+                            if ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SDPA_QK_QT"] != "0" {
+                                for qt in [2, 4] where width % qt == 0 {
+                                    let qplan = fragmentPlan(width: width, qt: qt)
+                                    if verifyAll(qplan) { verified.append(("qk_fragments_qt\(qt)", qplan)) }
+                                }
+                            }
                         }
                     }
                 }
@@ -3720,14 +3848,16 @@ enum PagedDirectVectorSDPA {
                         for cand in verified {
                             let med = pairedRatio(stock, cand.launch)
                             raceNotes.append(String(format: "%@=%.4f", cand.name, med))
-                            if med < 0.97 && med < bestRatio {
+                            let isFrag = cand.name.hasPrefix("qk_fragments")
+                            let headToHead = isFrag && pickName.hasPrefix("qk_fragments") && med < bestRatio * 1.03
+                            if (med < 0.97 && med < bestRatio) || headToHead {
                                 // Price both extra dispatches against the current winner as well.
-                                if cand.name == "qk_fragments" && pickName != "stock" {
+                                if isFrag && pickName != "stock" {
                                     let direct = pairedRatio(picked, cand.launch)
-                                    raceNotes.append(String(format: "qk_vs_%@=%.4f", pickName, direct))
-                                    guard direct < 0.97 else { continue }
+                                    raceNotes.append(String(format: "%@_vs_%@=%.4f", cand.name, pickName, direct))
+                                    guard direct < (pickName.hasPrefix("qk_fragments") ? 0.99 : 0.97) else { continue }
                                 }
-                                bestRatio = med; picked = cand.launch; pickName = cand.name
+                                bestRatio = min(bestRatio, med); picked = cand.launch; pickName = cand.name
                             }
                         }
                         FileHandle.standardError.write(Data(
@@ -3738,7 +3868,7 @@ enum PagedDirectVectorSDPA {
             cacheLock.withLock {
                 wideVerdicts[WideKey(dtype: dtype, width: width)] = same
                 if same {
-                    let scaled = pickName == "h2_bf_twin" || pickName == "qk_fragments"
+                    let scaled = pickName == "h2_bf_twin" || pickName.hasPrefix("qk_fragments")
                     wideSelected[WideKey(dtype: dtype, width: width)] = (picked, scaled)
                 }
             }
@@ -3747,8 +3877,14 @@ enum PagedDirectVectorSDPA {
         }
     }
 
-    static func benchWidePair8(width: Int = 32, frontier: Int = 1024, segs: Int = 12) -> (Double, Double)? {
-        guard let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0) else { return nil }
+    static func benchWidePair8(width: Int = 32, frontier prefix: Int? = nil, segs: Int = 12) -> (Double, Double)? {
+        // Use the same fill fraction as the kernel comparison, reserving space
+        // for the longest query and its equivalent sequence of 8-row launches.
+        guard wideWidths.contains(width), width > 0, width % 8 == 0, segs > 0 else { return nil }
+        let frontier = prefix ?? ((maximumKeys - (wideWidths.max() ?? width)) * 3 / 4)
+        guard frontier >= 0, frontier <= maximumKeys - width,
+            let wide = wideLaunch(dtype: .bfloat16, width: width, scale: 1.0 / 16.0)
+        else { return nil }
         let p8 = pair8Launch(dtype: .bfloat16), rp = (frontier + width + pageSize - 1) / pageSize, kvH = 2, qH = 16
         let sp = rp + 3, vo = sp * kvH * pageSize * headDim, b0 = 5
         let tab = MLXArray((1 ... rp).map { Int32($0 + b0) })

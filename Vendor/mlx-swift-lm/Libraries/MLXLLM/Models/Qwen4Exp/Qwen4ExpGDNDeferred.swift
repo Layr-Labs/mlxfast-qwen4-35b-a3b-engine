@@ -85,11 +85,6 @@ enum Qwen4ExpGDNDeferred {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
-    /// The replay binds the previous tape as it is: a launch's whole output, rows
-    /// `a ..< b` of one with a leading 1, or a concatenation, all dense. MLX's
-    /// `contiguous` copies a dense array too when its buffer came back from the
-    /// cache more than 16 KB too large. `DARKBLOOM_QWEN4_GDN_TAPE_IN_PLACE=0`
-    /// keeps the call.
     static let tapeInPlace = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_TAPE_IN_PLACE")
 
     /// Maximum cumulative previous accepted steps replayed in registers inside
