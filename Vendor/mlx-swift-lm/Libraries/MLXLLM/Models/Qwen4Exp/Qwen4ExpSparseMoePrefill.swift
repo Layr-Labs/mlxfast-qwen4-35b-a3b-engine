@@ -287,7 +287,11 @@ enum Qwen4ExpSparseMoePrefill {
         var early =
             routerEarly
             ?? (besideExperts && !sharedLast
-                ? Qwen4ExpPrefillShared.early(block, depends(input: x, dependencies: [ids])) : nil)
+                ? Qwen4ExpPrefillShared.early(
+                    block,
+                    depends(
+                        input: x.reshaped([x.dim(0) * x.dim(1), x.dim(2)]).reshaped(x.shape),
+                        dependencies: [ids])) : nil)
         let inverseOrder = sorted.inverse
         let rows: () -> MLXArray = {
             sorted.rows ?? MLX.expandedDimensions(flatX[sorted.rowMap!], axis: -2)

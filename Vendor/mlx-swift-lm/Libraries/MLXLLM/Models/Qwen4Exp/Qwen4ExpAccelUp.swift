@@ -41,7 +41,7 @@ enum Qwen4ExpAccelUp {
         fileprivate let stream: StreamOrDevice
 
         fileprivate func lookup(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Qwen4ExpAccelQ8.Table? {
-            guard stream == .default, let key = Bank.key(w, s, b) else { return nil }
+            guard stream == .default, let key = Bank.key(w, s, b, inTrace: true) else { return nil }
             return entries[key]?.table
         }
 
@@ -262,8 +262,9 @@ enum Qwen4ExpAccelUp {
             op.run(ls, ys, il);
             _Pragma("clang loop unroll(full)")
             for (uint16_t c = 0; c < C / 4; ++c) {
-              const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
-              const float4 sv = float4(*(const device bfloat4*)(pairs + at)), bv = float4(*(const device bfloat4*)(pairs + at + 32u));
+              const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + ((n & 31u) << 1u);
+              const uint4 raw = *(const device uint4*)(pairs + at);
+              const float4 sv = float4(as_type<bfloat4>(raw.xy)), bv = float4(as_type<bfloat4>(raw.zw));
               const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
               // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
               const float4 bp = fma(sv, 128.0f, bv);
@@ -292,27 +293,29 @@ enum Qwen4ExpAccelUp {
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         // The open values again, four at a time, as the reference adds them: octets, scale and bias, then 32 lanes in pairs.
-        _Pragma("clang loop unroll(disable)")
-        for (uint k = 0; k < count; k += 4u) {
-          float acc[4]; ushort to[4];
-          _Pragma("clang loop unroll(full)")
-          for (uint i = 0; i < 4u; ++i) {
-            const uint at = min(k + i, count - 1u);
-            to[i] = every ? ushort(at) : open[at];
-            const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
-            const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
-            const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
-            const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
-            const float4 pa = xa * float4(as_type<uchar4>(ww.x)), pc = xc * float4(as_type<uchar4>(ww.y));
-            float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
-            float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
-            const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (n & 31u);
-            acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 32u]));
+        if (count != 0u) {
+          _Pragma("clang loop unroll(disable)")
+          for (uint k = 0; k < count; k += 4u) {
+            float acc[4]; ushort to[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0; i < 4u; ++i) {
+              const uint at = min(k + i, count - 1u);
+              to[i] = every ? ushort(at) : open[at];
+              const uint m = m0 + to[i] / uint(NT), n = n0 + to[i] % uint(NT);
+              const uint4 xw = *(const device uint4*)(act + m * uint(K) + lane * 8u);
+              const float4 xa = float4(as_type<bfloat4>(xw.xy)), xc = float4(as_type<bfloat4>(xw.zw));
+              const uint2 ww = *(const device uint2*)(codes + n * uint(K) + lane * 8u) ^ 0x80808080u;
+              const float4 pa = xa * float4(as_type<uchar4>(ww.x)), pc = xc * float4(as_type<uchar4>(ww.y));
+              float q = pa.x; q += pa.y; q += pa.z; q += pa.w; q += pc.x; q += pc.y; q += pc.z; q += pc.w;
+              float s = 0; s += xa.x; s += xa.y; s += xa.z; s += xa.w; s += xc.x; s += xc.y; s += xc.z; s += xc.w;
+              const uint c0 = ((n >> 5u) * uint(K / 64) + (lane >> 3u)) * 64u + (((n & 28u) << 1u) | (n & 3u));
+              acc[i] = 0.0f + fma(float(pairs[c0]), q, s * float(pairs[c0 + 4u]));
+            }
+            const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
+            if (lane < 4u && k + lane < count) gates[to[lane]] = gate[as_type<ushort>(value)];
           }
-          const bfloat value = bfloat(qwen4_lane_sum<4>(acc, lane));
-          if (lane < 4u && k + lane < count) gates[to[lane]] = gate[as_type<ushort>(value)];
+          simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         // The mix: output 32 (c / 8) + 8 s + c % 8 of the bank is column c of stream s. The gates times the normed streams, the explicit zero and the
         // three additions as the reference has them. Four columns of one row a lane.
         static_assert(MT * NT / 16 <= 32, "a lane for every piece");

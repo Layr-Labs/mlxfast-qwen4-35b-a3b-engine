@@ -221,6 +221,16 @@ enum Qwen4ExpGDNPrefill {
 
     private enum Schedule: String { case standard, separate, combined }
     nonisolated(unsafe) private static var schedule = Schedule.standard
+    /// Opt-in (`DARKBLOOM_QWEN4_GDN_PHASES=1`): single-layer L2-warm schedule
+    /// racing regressed 30-layer cold prefill on M5 Max (57d89e5c, 1d15d6ec).
+    static let phasesEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PHASES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+    /// Encode Epoch-4 `outProj(A)` (NAX) before `rec(B)` (ALU) so tensor units
+    /// launch first and overlap with recurrence. Kill: `DARKBLOOM_QWEN4_GDN_PREFILL_NAX_FIRST=0`.
+    static let naxFirstEpoch4 = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_PREFILL_NAX_FIRST")
 
     private static func splitRecurrent(
         _ gdn: Qwen35GatedDeltaNet, _ inputs: MLXArray, states: [CBv2RecurrentLayerState?],
@@ -283,13 +293,30 @@ enum Qwen4ExpGDNPrefill {
                 ? (preA.convState ?? contiguous(a.qkv[0..., (h - nKeep)..., 0...]))
                 : contiguous(a.qkv[0..., (h - nKeep)..., 0...])
             guard let preB = prework(convB, middle.qkv),
-                let normA = norm(depends(input: recA.0, dependencies: [preB.q]), middle.z),
-                let recB = recur((depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
-                    a: middle.ba[0..., 0..., 32...], b: middle.ba[0..., 0..., ..<32], state: recA.1)
+                let normA = norm(depends(input: recA.0, dependencies: [preB.q]), middle.z)
             else { return nil }
-            let outA = Qwen4ExpGDNHalfOut.launch(
-                depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half)
-            let zB = plan.last(depends(input: x, dependencies: [recB.0]), compact: compact)
+            let outA: MLXArray
+            let recB: (MLXArray, MLXArray)
+            let zB: MLXArray
+            if naxFirstEpoch4 {
+                outA = Qwen4ExpGDNHalfOut.launch(
+                    depends(input: normA.reshaped([h, -1]), dependencies: [preB.q]), half)
+                guard let rB = recur(
+                    (depends(input: preB.q, dependencies: [outA]), preB.k, preB.v),
+                    a: middle.ba[0..., 0..., 32...], b: middle.ba[0..., 0..., ..<32], state: recA.1)
+                else { return nil }
+                recB = rB
+                zB = plan.last(depends(input: x, dependencies: [recB.0]), compact: compact)
+            } else {
+                guard let rB = recur(
+                    (depends(input: preB.q, dependencies: [normA]), preB.k, preB.v),
+                    a: middle.ba[0..., 0..., 32...], b: middle.ba[0..., 0..., ..<32], state: recA.1)
+                else { return nil }
+                recB = rB
+                outA = Qwen4ExpGDNHalfOut.launch(
+                    depends(input: normA.reshaped([h, -1]), dependencies: [recB.0]), half)
+                zB = plan.last(depends(input: x, dependencies: [recB.0]), compact: compact)
+            }
             guard let normB = norm(depends(input: recB.0, dependencies: [outA, zB]), zB) else { return nil }
             let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
             let y = concatenated([outA, outB], axis: 0).reshaped(1, S, -1)
@@ -332,15 +359,28 @@ enum Qwen4ExpGDNPrefill {
         var outputHalves: OutputHalves?
         let recB: (MLXArray, MLXArray)
         if fullForm, let half = Qwen4ExpGDNHalfOut.supports(gdn.outProj) {
-            // [prework(B), norm(A)] then [rec(B), out(A)]: order-only dependencies.
-            guard let normA = norm(depends(input: recA.0, dependencies: [preB.q]), zA),
-                let rB = recur(
+            // [prework(B), norm(A)] then [out(A) NAX, rec(B) ALU]: order-only dependencies.
+            guard let normA = norm(depends(input: recA.0, dependencies: [preB.q]), zA) else { return nil }
+            let outA: MLXArray
+            let rB: (MLXArray, MLXArray)
+            if naxFirstEpoch4 {
+                outA = Qwen4ExpGDNHalfOut.launch(
+                    depends(input: normA.reshaped([h, -1]), dependencies: [preB.q]), half)
+                guard let rec = recur(
+                    (depends(input: preB.q, dependencies: [outA]), preB.k, preB.v), a: b0.a,
+                    b: b0.b, state: recA.1)
+                else { return nil }
+                rB = rec
+            } else {
+                guard let rec = recur(
                     (depends(input: preB.q, dependencies: [normA]), preB.k, preB.v), a: b0.a,
-                    b: b0.b, state: recA.1),
-                case let outA = Qwen4ExpGDNHalfOut.launch(
-                    depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half),
-                let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z)
-            else { return nil }
+                    b: b0.b, state: recA.1)
+                else { return nil }
+                rB = rec
+                outA = Qwen4ExpGDNHalfOut.launch(
+                    depends(input: normA.reshaped([h, -1]), dependencies: [rB.0]), half)
+            }
+            guard let normB = norm(depends(input: rB.0, dependencies: [outA]), b0.z) else { return nil }
             recB = rB
             let outB = Qwen4ExpGDNHalfOut.launch(normB.reshaped([h, -1]), half)
             if receiveHalves != nil {
@@ -422,7 +462,7 @@ enum Qwen4ExpGDNPrefill {
                 + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
         if ok {
             PromptDelta.prepare(gdn)
-            if splitFull && splitRows && Qwen4ExpGDNHalfOut.verified,
+            if phasesEnabled && splitFull && splitRows && Qwen4ExpGDNHalfOut.verified,
                 Qwen4ExpPrefillDense.splitInput(gdn) != nil
             {
                 selectSchedule(gdn)

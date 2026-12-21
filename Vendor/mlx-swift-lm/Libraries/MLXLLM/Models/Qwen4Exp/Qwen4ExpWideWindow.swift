@@ -459,11 +459,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             return MatrixBank(k: k, n: n, stream: stream, entries: full, snapshots: snapshots, expanded: true)
         }
 
-        static func key(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> Key? {
+        static func key(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray, inTrace: Bool = false) -> Key? {
             var wi: UInt = 0, si: UInt = 0, bi: UInt = 0, ok = false
-            guard _mlx_array_constant_cache_identity(&wi, &ok, w.ctx) == 0, ok,
-                _mlx_array_constant_cache_identity(&si, &ok, s.ctx) == 0, ok,
-                _mlx_array_constant_cache_identity(&bi, &ok, b.ctx) == 0, ok
+            guard _mlx_array_constant_cache_identity(&wi, &ok, w.ctx) == 0, ok || inTrace,
+                _mlx_array_constant_cache_identity(&si, &ok, s.ctx) == 0, ok || inTrace,
+                _mlx_array_constant_cache_identity(&bi, &ok, b.ctx) == 0, ok || inTrace
             else { return nil }
             return Key(w: wi, s: si, b: bi)
         }
@@ -473,14 +473,8 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         /// retains every packed source, hence an id found in `entries` is that
         /// same constant, inside a trace too.
         func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray, inTrace: Bool) -> [MLXArray]? {
-            if let id = Self.key(w, s, b) { return entries[id] }
-            guard inTrace else { return nil }
-            var wi: UInt = 0, si: UInt = 0, bi: UInt = 0, ok = false
-            guard _mlx_array_constant_cache_identity(&wi, &ok, w.ctx) == 0,
-                _mlx_array_constant_cache_identity(&si, &ok, s.ctx) == 0,
-                _mlx_array_constant_cache_identity(&bi, &ok, b.ctx) == 0
-            else { return nil }
-            return entries[Key(w: wi, s: si, b: bi)]
+            guard let id = Self.key(w, s, b, inTrace: inTrace) else { return nil }
+            return entries[id]
         }
 
         /// Shapes packed only with `DARKBLOOM_QWEN4_KVI_FRAGMENTS`: the KVI
@@ -571,7 +565,7 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
             func apply(_ a: [MLXArray], sums: MLXArray? = nil, packed shared: [MLXArray]? = nil) -> [MLXArray]? {
                 guard a.count == 4, bank.stream == .default,
                     a[0].dtype == .bfloat16, a[0].shape == [1, w, bank.k],
-                    let id = MatrixBank.key(a[1], a[2], a[3]), let table = bank.entries[id]
+                    let table = bank.table(a[1], a[2], a[3], inTrace: true)
                 else {
                     Qwen4ExpLaunchLog.eager("fragments", w) { "\(bank.k)x\(bank.n) missed" }
                     return nil
@@ -1360,10 +1354,11 @@ wq8_pair_run<T, K, N, 4, 4, 0, 1>(x + uint(row) * uint(K), w, scales, biases,
         return best
     }
 
-    /// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil. `late`: z again.
+    /// The fused GDN input projection of a wide window as [q, k, b, a], [v], [z] (`Qwen4ExpAccelQ8.Plan.apart`), or nil.
+    /// `late`: z's redo later; `lateProduct`: Schedule G4 (z's product NAX-first beside recurrence, then redo).
     static func inputParts(
         _ linear: Linear, _ x: MLXArray, checking: Bool
-    ) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?)? {
+    ) -> (parts: [MLXArray], late: Qwen4ExpAccelQ8.Late?, lateProduct: Qwen4ExpAccelQ8.LateZProduct?)? {
         guard rows == x.dim(1), x.dim(0) == 1, let (q, qb, k, n) = asQ8(linear) else { return nil }
         return Qwen4ExpAccelQ8.apart(q, qb, x, k: k, n: n, checking: checking)
     }
@@ -1525,9 +1520,9 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
         func callAsFunction(_ a: [MLXArray], packed: [MLXArray]? = nil) -> [MLXArray]? {
             guard a.count == 10, kv.stream == .default, index.stream == .default,
                 a[0].dtype == .bfloat16, a[0].shape == [1, w, 2048],
-                let ki = MatrixBank.key(a[1], a[2], a[3]), let kt = kv.entries[ki],
-                let vi = MatrixBank.key(a[4], a[5], a[6]), let vt = kv.entries[vi],
-                let ii = MatrixBank.key(a[7], a[8], a[9]), let it = index.entries[ii],
+                let kt = kv.table(a[1], a[2], a[3], inTrace: true),
+                let vt = kv.table(a[4], a[5], a[6], inTrace: true),
+                let it = index.table(a[7], a[8], a[9], inTrace: true),
                 kt.count == 2, vt.count == 2, it.count == 2
             else {
                 Qwen4ExpLaunchLog.eager("kvi-fragments", w) { "missed" }
@@ -1878,10 +1873,10 @@ static __attribute__((always_inline)) inline void wq8_kvi_sums_run(
                 x.shape == [1, query.w, 2048], x.dtype == .bfloat16,
                 let (q, qb, k, n) = asQ8(a.qProj), k == 2048, n == 8192,
                 let input = keyInputs(a, x),
-                let qid = MatrixBank.key(q.weight, q.scales, qb), let qp = query.bank.entries[qid],
-                let kid = MatrixBank.key(input[1], input[2], input[3]), let kp = other.kv.entries[kid],
-                let vid = MatrixBank.key(input[4], input[5], input[6]), let vp = other.kv.entries[vid],
-                let iid = MatrixBank.key(input[7], input[8], input[9]), let ip = other.index.entries[iid]
+                let qp = query.bank.table(q.weight, q.scales, qb, inTrace: true),
+                let kp = other.kv.table(input[1], input[2], input[3], inTrace: true),
+                let vp = other.kv.table(input[4], input[5], input[6], inTrace: true),
+                let ip = other.index.table(input[7], input[8], input[9], inTrace: true)
             else { return nil }
             var args = query.prep([x])
             guard args.count == 2 else { return nil }

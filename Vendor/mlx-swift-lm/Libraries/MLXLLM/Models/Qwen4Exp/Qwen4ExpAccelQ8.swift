@@ -39,6 +39,13 @@ enum Qwen4ExpAccelQ8 {
     /// `redo` with the octet sums from `rows` and a shorter form of its products; `DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO=0`: as before.
     static let brief = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_BRIEF_REDO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    /// Output blocks of 32 columns per `brief` redo threadgroup (`DARKBLOOM_QWEN4_WIDE_Q8_REDO_SPAN=1` restores 1).
+    static let redoSpan: Int = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_Q8_REDO_SPAN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = raw.flatMap { Int($0) } ?? 4
+        return [1, 2, 4].contains(v) ? v : 4
+    }()
 
     /// One projection's immutable tables, made once at load.
     struct Table {
@@ -117,8 +124,14 @@ enum Qwen4ExpAccelQ8 {
     /// the recurrence and the attention scores.
     static let lateEnabled = !["0", "false", "off", "no"].contains(
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_PARTS_LATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    /// `DARKBLOOM_QWEN4_GDN_Z_BESIDE_REC=0`: keep z's matrix-unit product in Epoch 4 instead of beside the recurrence (Schedule G4).
+    static let zBesideRecEnabled = !["0", "false", "off", "no"].contains(
+        (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_Z_BESIDE_REC"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     /// One part, recomputed right behind the launches that made the given arrays. At least one, each just made in this graph.
     typealias Late = ([MLXArray]) -> MLXArray?
+    /// Schedule G4: launch z's matrix-unit product after `tape` (NAX first in Epoch 6), return `tape` order-dependent on
+    /// `p2[0]` (so `recurrence` runs concurrently ALU second in Epoch 6), and a `finish` closure running `P2.redo` in Epoch 7.
+    typealias LateZProduct = (MLXArray) -> (tape: MLXArray, finish: Late)?
 
     struct Plan {
         let w: Int, k: Int, n: Int
@@ -157,8 +170,8 @@ enum Qwen4ExpAccelQ8 {
         /// parts, else the graph decides. `beside`: as in `together`, the first beside `rows`, the second beside product 1.
         /// `late` makes the last part again, its recompute right behind the launches named: for a caller that knows a better place.
         func apart(
-            _ x: MLXArray, _ t: Table, _ beside: Beside?, lastFirst: Bool
-        ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
+            _ x: MLXArray, _ t: Table, _ beside: Beside?, lastFirst: Bool, deferLastProduct: Bool = false
+        ) -> (parts: [MLXArray], late: Late, lateProduct: LateZProduct?, beside: [MLXArray])? {
             guard !parts.isEmpty, x.dtype == .bfloat16, x.shape == [1, w, k] else { return nil }
             var r = rows([x])
             guard r.count == outputs else { return nil }
@@ -173,6 +186,32 @@ enum Qwen4ExpAccelQ8 {
                 guard let y = recompute(part, p) else { return false }
                 done.append(y)
                 return true
+            }
+            if deferLastProduct, parts.count == 3, beside == nil {
+                let p0 = parts[0].product(r[0 ..< 4] + [t.codes, t.pairs, t.caps, r[0]])
+                guard p0.count == 2 else { return nil }
+                let p1 = parts[1].product(r[0 ..< 4] + [t.codes, t.pairs, t.caps, p0[1]])
+                guard p1.count == 2 else { return nil }
+                guard close(parts[0], depends(inputs: p0, dependencies: p1)) else { return nil }
+                guard close(parts[1], depends(inputs: p1, dependencies: [done[0]])) else { return nil }
+                // Lazy fallback for `whole.z` (verified in `prepareParts`; dead-code eliminated in serving when `lateProduct` runs).
+                let end = parts[2]
+                let p2Eager = end.product(r[0 ..< 4] + [t.codes, t.pairs, t.caps, done[1]])
+                guard p2Eager.count == 2, close(end, p2Eager) else { return nil }
+                let lateProduct: LateZProduct = { tape in
+                    let p2 = end.product(r[0 ..< 4] + [t.codes, t.pairs, t.caps, tape])
+                    guard p2.count == 2 else { return nil }
+                    let readyTape = depends(input: tape, dependencies: [p2[0]])
+                    return (readyTape, { launches in
+                        guard !launches.isEmpty else { return nil }
+                        return recompute(end, depends(inputs: p2, dependencies: launches))
+                    })
+                }
+                let lateRedo: Late = { launches in
+                    guard !launches.isEmpty else { return nil }
+                    return recompute(end, Array(depends(inputs: launches + p2Eager, dependencies: [done[1]])[launches.count...]))
+                }
+                return (done, lateRedo, lateProduct, second)
             }
             for (i, part) in parts.enumerated() {
                 var p = part.product(r[0 ..< 4] + [t.codes, t.pairs, t.caps, after])
@@ -199,7 +238,7 @@ enum Qwen4ExpAccelQ8 {
                     // left; the launches named have just been made.
                     guard !launches.isEmpty else { return nil }
                     return recompute(end, Array(depends(inputs: launches + products, dependencies: before)[launches.count...]))
-                }, second
+                }, nil, second
             )
         }
 
@@ -256,22 +295,25 @@ enum Qwen4ExpAccelQ8 {
     }
 
     /// The GDN input projection in its parts, `checking` also before they were compared. `late`: the last part, recomputed later.
+    /// `lateProduct`: Schedule G4 — defers z's matrix-unit product too so it runs NAX-first beside the recurrence.
     static func apart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
-    ) -> (parts: [MLXArray], late: Late?)? {
+    ) -> (parts: [MLXArray], late: Late?, lateProduct: LateZProduct?)? {
+        let deferZ = lateEnabled && zBesideRecEnabled
         guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }),
             let (site, plan) = find(q, biases, x, k: k, n: n),
-            let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
+            let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled, deferLastProduct: deferZ) else { return nil }
         Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
-        return (y.parts, lateEnabled ? y.late : nil)
+        return (y.parts, lateEnabled ? y.late : nil, deferZ ? y.lateProduct : nil)
     }
 
     /// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`).
     static func queryApart(
         _ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, beside: Beside
     ) -> (parts: [MLXArray], late: Late, beside: [MLXArray])? {
-        guard queryPartsEnabled, n == 8192, let (site, plan) = find(q, biases, x, k: k, n: n) else { return nil }
-        return plan.apart(x, site.table, beside, lastFirst: false)
+        guard queryPartsEnabled, n == 8192, let (site, plan) = find(q, biases, x, k: k, n: n),
+            let y = plan.apart(x, site.table, beside, lastFirst: false) else { return nil }
+        return (y.parts, y.late, y.beside)
     }
 
     private static func find(_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int) -> (Site, Plan)? {
@@ -381,7 +423,7 @@ enum Qwen4ExpAccelQ8 {
     static func rowsLaunched(_ w: Int) -> Int { w == 104 ? 128 : w }
 
     static func makePlan(w: Int, k: Int, n: Int) -> Plan? {
-        let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = 1
+        let p = rowsLaunched(w), (mt, nt, sg) = tile(p), span = brief ? redoSpan : 1
         guard p >= w, p % mt == 0, n % nt == 0, n % 32 == 0, k % 2048 == 0 else { return nil }
         func product(_ kernel: MLXFast.MLXFastKernel, check: Int, _ part: Cut) -> Launch {
             kernel.prepare(
@@ -402,7 +444,7 @@ enum Qwen4ExpAccelQ8 {
         return Plan(
             w: w, k: k, n: n,
             rows: (three ? rowsThree : rowsMixed).prepare(
-                template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * 256, 1, 1), threadGroup: (256, 1, 1),
+                template: [("W", p), ("LIVE_ROWS", w), ("K", k), ("LIM", factors(k))], grid: (p * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]] + (brief ? [[p, k / 8 + k / 64]] : []),
                 outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16] + (brief ? [.float32] : [])),
             product: product(one, check: 0, whole),
@@ -415,7 +457,7 @@ enum Qwen4ExpAccelQ8 {
     static func rowsLaunch(w: Int, padded p: Int, k: Int) -> Launch {
         let lanes = min(k / 8, 256)
         return rowsPlain.prepare(
-            template: [("W", p), ("K", k), ("LIM", factors(k))], grid: (w * lanes, 1, 1), threadGroup: (lanes, 1, 1),
+            template: [("W", p), ("LIVE_ROWS", w), ("K", k), ("LIM", factors(k))], grid: (p * lanes, 1, 1), threadGroup: (lanes, 1, 1),
             outputShapes: [[p, k], three ? [2, p, k] : [p, k], [p, k / 64, 2], [p, factors(k)]],
             outputDTypes: [.int8, three ? .int8 : .bfloat16, .float32, .bfloat16])
     }
@@ -449,9 +491,11 @@ enum Qwen4ExpAccelQ8 {
     private static let columns = MLXFast.metalKernel(
         name: "qwen4_accel_q8_columns", inputNames: ["w", "sc", "bi"], outputNames: ["codes", "pairs", "caps"],
         source: """
-            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y, at = ((n >> 5u) * uint(K / 64) + g) * 64u + (n & 31u);
+            const uint g = thread_position_in_grid.x, n = thread_position_in_grid.y;
+            // Pack (4 scales, 4 biases) contiguously so each tile loads both in a single 16-byte uint4 read.
+            const uint at = ((n >> 5u) * uint(K / 64) + g) * 64u + (((n & 28u) << 1u) | (n & 3u));
             const bfloat s0 = sc[n * uint(K / 64) + g], b0 = bi[n * uint(K / 64) + g];
-            pairs[at] = s0; pairs[at + 32u] = b0;
+            pairs[at] = s0; pairs[at + 4u] = b0;
             const float s = float(s0), b = float(b0), shifted = fma(s, 128.0f, b), square = float(BLK) * shifted * shifted;
             device bfloat* c = caps + n * uint(LIM);
             int whole = 0;
@@ -478,10 +522,10 @@ enum Qwen4ExpAccelQ8 {
 
     /// x as bytes, each group's sum and unit, and the row half of the allowance.
     private static let rowsSource = """
-        const uint m = threadgroup_position_in_grid.x, lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
+        const uint m = threadgroup_position_in_grid.x, src = min(m, uint(LIVE_ROWS - 1)), lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
         for (uint kk = 0; kk < uint(max(K / 2048, 1)); ++kk) {
           const uint col = (kk * 8u + sid) * 256u + lane * 8u;
-          const uint4 raw = *(const device uint4*)(x + m * uint(K) + col);
+          const uint4 raw = *(const device uint4*)(x + src * uint(K) + col);
           const float4 a = float4(as_type<bfloat4>(raw.xy)), b = float4(as_type<bfloat4>(raw.zw));
           const float4 aa = abs(a), ab = abs(b);
           float gm = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));
@@ -623,8 +667,9 @@ enum Qwen4ExpAccelQ8 {
         #endif
           _Pragma("clang loop unroll(full)")
           for (uint16_t c = 0; c < C / 4; ++c) {
-            const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + (n & 31u);
-            const float4 sv = float4(*(const device bfloat4*)(co + at)), bv = float4(*(const device bfloat4*)(co + at + 32u));
+            const uint n = n0 + ni[c], at = ((n >> 5u) * uint(K / 64) + uint(g)) * 64u + ((n & 31u) << 1u);
+            const uint4 raw = *(const device uint4*)(co + at);
+            const float4 sv = float4(as_type<bfloat4>(raw.xy)), bv = float4(as_type<bfloat4>(raw.zw));
             const float2 gx = ((const device float2*)grp)[(m0 + mi[c]) * uint(K / 64) + uint(g)];
             // sum x (s q + b) = s sum x (q - 128) + (b + 128 s) sum x
             const float4 bp = fma(sv, 128.0f, bv);
@@ -726,33 +771,48 @@ enum Qwen4ExpAccelQ8 {
     /// FP32's normal range: with every x zero or at least 2^-93 all of them are multiples of 2^-124. Other rows, and those
     /// with a group out of range (0 in `octets`), take the engine's steps one by one: there a product may overflow by itself.
     private static let briefSource = """
-        const uint lane = thread_index_in_simdgroup, m = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * 32u;
+        const uint lane = thread_index_in_simdgroup, m = threadgroup_position_in_grid.x, first = threadgroup_position_in_grid.y * uint(32 * SPAN);
         constexpr uint P = uint(K / 256);
-        const uint skip = (first >= uint(LOW) ? uint(SKIP) : 0u) + (first >> 8u) * uint(GAP);   // from an output to its column of the tables
-        uint bits = simd_or(lane < 8u ? uint(mask[m * uint(N / 4) + (first >> 2u) + lane]) << (lane * 4u) : 0u);
-        if (((bits >> lane) & 1u) == 0u) y[m * uint(N) + first + lane] = y1[m * uint(N) + first + lane];
-        if (bits == 0u) return;
+        uint open[SPAN]; uint any_open = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0u; s < uint(SPAN); ++s) {
+          const uint col = first + s * 32u;
+          if (col < uint(N)) {
+            const uint bits = simd_or(lane < 8u ? uint(mask[m * uint(N / 4) + (col >> 2u) + lane]) << (lane * 4u) : 0u);
+            open[s] = bits; any_open |= bits;
+            if (((bits >> lane) & 1u) == 0u) y[m * uint(N) + col + lane] = y1[m * uint(N) + col + lane];
+          } else {
+            open[s] = 0u;
+          }
+        }
+        if (any_open == 0u) return;
         const device bfloat* xr = x + m * uint(K) + lane * 8u;
         const device float* octet = octets + m * uint(K / 8 + K / 64);
         uint4 xw[P]; float sm[P];
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < P; ++i) { xw[i] = *(const device uint4*)(xr + i * 256u); sm[i] = octet[i * 32u + lane]; }
         #define RECOMPUTE(OCTET, SCALE) \\
-        while (bits != 0u) { \\
-          const uint n = first + ctz(bits); bits &= bits - 1u; \\
-          const device int8_t* wr = w + (n + skip) * uint(K) + lane * 8u; \\
-          const uint c0 = (n + skip) * uint(K / 64) + (lane >> 3u); \\
-          float sum = 0.0f; \\
-          _Pragma("clang loop unroll(full)") \\
-          for (uint i = 0; i < P; ++i) { \\
-            const float4 a = float4(as_type<bfloat4>(xw[i].xy)), b = float4(as_type<bfloat4>(xw[i].zw)); \\
-            const uint2 ww = *(const device uint2*)(wr + i * 256u) ^ 0x80808080u; \\
-            float q; OCTET \\
-            sum += fma(float(sc[c0 + i * 4u]) * SCALE, q, sm[i] * float(bi[c0 + i * 4u])); \\
+        for (uint s = 0u; s < uint(SPAN); ++s) { \\
+          uint bits = open[s]; \\
+          if (bits == 0u) continue; \\
+          const uint col = first + s * 32u; \\
+          const uint skip = (col >= uint(LOW) ? uint(SKIP) : 0u) + (col >> 8u) * uint(GAP); \\
+          while (bits != 0u) { \\
+            const uint n = col + ctz(bits); bits &= bits - 1u; \\
+            const device int8_t* wr = w + (n + skip) * uint(K) + lane * 8u; \\
+            const uint c0 = (n + skip) * uint(K / 64) + (lane >> 3u); \\
+            float sum = 0.0f; \\
+            _Pragma("clang loop unroll(full)") \\
+            for (uint i = 0; i < P; ++i) { \\
+              const float4 a = float4(as_type<bfloat4>(xw[i].xy)), b = float4(as_type<bfloat4>(xw[i].zw)); \\
+              const uint2 ww = *(const device uint2*)(wr + i * 256u) ^ 0x80808080u; \\
+              float q; OCTET \\
+              sum += fma(float(sc[c0 + i * 4u]) * SCALE, q, sm[i] * float(bi[c0 + i * 4u])); \\
+            } \\
+            sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); \\
+            sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16); \\
+            if (lane == 0u) y[m * uint(N) + n] = bfloat(sum); \\
           } \\
-          sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2); sum += simd_shuffle_xor(sum, 4); \\
-          sum += simd_shuffle_xor(sum, 8); sum += simd_shuffle_xor(sum, 16); \\
-          if (lane == 0u) y[m * uint(N) + n] = bfloat(sum); \\
         }
         #define BRIEF const uint2 even = ww & 0x00FF00FFu, odd = (ww >> 8u) & 0x00FF00FFu; \\
           const half2 h0 = as_type<half2>(even.x), h1 = as_type<half2>(odd.x), h2 = as_type<half2>(even.y), h3 = as_type<half2>(odd.y); \\

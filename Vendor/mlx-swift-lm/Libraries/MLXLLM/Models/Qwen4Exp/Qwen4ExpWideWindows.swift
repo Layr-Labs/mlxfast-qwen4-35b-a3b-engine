@@ -294,16 +294,23 @@ extension Qwen35GatedDeltaNet {
         guard qkNormalization == .qwen4L2, keyDim == 2048, valueDim == 4096, numVHeads == 32, headVDim == 128,
             inputs.ndim == 3, Qwen4ExpAccelQ8.partWidths.contains(inputs.dim(1)),
             prepareFusedInputProjection(), let fused = Qwen4ExpGDNWideSplit.fusedInput(self),
-            let (parts, late) = Qwen4ExpWideWindow.inputParts(fused, inputs, checking: checking), parts.count == 3
+            let (parts, late, lateProduct) = Qwen4ExpWideWindow.inputParts(fused, inputs, checking: checking), parts.count == 3
         else { return nil }
         let qk = parts[0][0..., 0..., 0 ..< 4096], v = parts[1], shape = [1, inputs.dim(1), numVHeads, headVDim]
         var lateZ: Qwen4ExpAccelQ8.Late?
         if let late { lateZ = { late($0)?.reshaped(shape) } }
+        var lateZProduct: Qwen4ExpAccelQ8.LateZProduct?
+        if let lateProduct {
+            lateZProduct = { tape in
+                guard let pair = lateProduct(tape) else { return nil }
+                return (pair.tape, { pair.finish($0)?.reshaped(shape) })
+            }
+        }
         return (
             (
                 concatenated([qk, v], axis: 2), parts[2].reshaped(shape),
                 parts[0][0..., 0..., 4096 ..< 4128], parts[0][0..., 0..., 4128 ..< 4160]
-            ), Qwen4ExpGDNWideSplit.Channels(qk: qk, v: v, lateZ: lateZ)
+            ), Qwen4ExpGDNWideSplit.Channels(qk: qk, v: v, lateZ: lateZ, lateZProduct: lateZProduct)
         )
     }
 }
@@ -315,6 +322,7 @@ enum Qwen4ExpGDNWideSplit {
     struct Channels {
         let qk, v: MLXArray
         let lateZ: Qwen4ExpAccelQ8.Late?
+        let lateZProduct: Qwen4ExpAccelQ8.LateZProduct?
     }
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_GDN_WIDE_SPLIT")
@@ -647,9 +655,20 @@ enum Qwen4ExpGDNWideSplit {
         let (p, r, n) = launch(qkv.dim(1))
         let two = p.apart == nil ? nil : apart
         let rows = p([two?.qk ?? qkv, a, b, convState, gdn.conv1d.weight, gdn.aLog, gdn.dtBias, qScale.reshaped([1])], v: two?.v)
-        let state = r([ssm, rows[1], rows[2]])
-        // z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
-        let gated = two?.lateZ?([state[0]]) ?? z
+        let state: [MLXArray]
+        let gated: MLXArray
+        // Schedule G4: launch z's matrix-unit product NAX-first beside the recurrence (ALU second), then z's redo before norm.
+        if let deferred = two?.lateZProduct?(rows[1]),
+            case let s = r([ssm, deferred.tape, rows[2]]), s.count == 2,
+            let zOut = deferred.finish([s[0]])
+        {
+            state = s
+            gated = zOut
+        } else {
+            state = r([ssm, rows[1], rows[2]])
+            // z's recompute right behind the recurrence's launch and in its group: only the norm reads either.
+            gated = two?.lateZ?([state[0]]) ?? z
+        }
         let out = n([state[0], gated, gdn.norm.weight, ResidualRMSNorm.Constants.shared.epsilon(gdn.norm.eps)])
         let history = p.finalOnly
             ? Qwen4ExpGDNDeferred.ConvReplay(previous: convState, projected: two?.qk ?? qkv, rest: two?.v) : nil

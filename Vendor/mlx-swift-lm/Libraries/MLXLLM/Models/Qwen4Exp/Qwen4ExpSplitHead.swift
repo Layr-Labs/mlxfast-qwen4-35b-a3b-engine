@@ -67,7 +67,8 @@ return out.count == 3 ? out : nil
 /// Reuses this `197 MB` bank (`0` extra weight bytes) for `W=1..4` and `Wide32`.
 func withExtra(
 widths: [Int], wide32 hasW32: Bool, limit: Int, sources: [MLXArray],
-probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray
+probes8: [MLXArray], full: @escaping (MLXArray) -> MLXArray,
+raceSmall: ((Int, MLXArray) -> [MLXArray])? = nil
 ) -> Qwen4ExpSplitHead {
 guard Self.mode != "pair8", Self.enabled, !probes8.isEmpty else { return self }
 var copy = self
@@ -133,8 +134,26 @@ if !checks.allSatisfy({ $0.item(Bool.self) }) { return false }
 }
 return groups > 0
 }) ?? false
+if ok, tc < 32, let raceSmall {
+let none = MLXArray([Int32](repeating: -1, count: tc))
+let xs = (0 ..< min(3, probes8.count)).map { contiguous(probes8[$0][0..., 0 ..< tc, 0...]) }
+eval(xs + [none])
+let faster = xs.count == 3 && ((try? withError { err -> Bool in
+let won = try Qwen4ExpKernelChoice.preferAlternative(
+"plane head split small rows=\(tc) vs v3", outputs: 2, trials: 16, cutoff: 0.985
+) { alt, i in
+if alt { return Array(copy.runExtra(ex, xs[i], sources, seedTokens: none).prefix(2)) }
+return raceSmall(tc, xs[i])
+}
+try err.check()
+return won
+}) ?? false)
+logs.append("w\(tc)=\(faster ? "ON" : "kept-v3")")
+if faster { copy.small[tc] = ex }
+} else {
 logs.append("w\(tc)=\(ok ? "ON" : "MISMATCH")")
 if ok { if tc == 32 { copy.wide32 = ex } else { copy.small[tc] = ex } }
+}
 }
 FileHandle.standardError.write(
 Data("[qwen4-split-head-ext] shared 197MB bank [\(logs.joined(separator: " "))]\n".utf8))
@@ -556,7 +575,7 @@ header: Qwen4ExpPlaneHead.headerV3, ensureRowContiguous: true, atomicOutputs: tr
 private static let mergeGenKernel = MLXFast.metalKernel(
 name: "qwen4_split_head_merge_gen", inputNames: ["state"], outputNames: ["tokens", "flags"],
 source: """
-const uint t = threadgroup_position_in_grid.x;
+const uint t = thread_position_in_grid.x;
 uint best = 0u, bp = 0u;
 for (uint p = 0; p < 4u; ++p) {
 const uint c = state[t * 4u + p];

@@ -19,6 +19,9 @@ enum Qwen4ExpAccelTail {
     typealias Launch = MLXFast.MLXFastKernel.Launch
 
     static let enabled = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_WIDE_TAIL_ACCEL")
+    /// Schedule matrix-unit `tail_tile` threadgroups before ALU packet threadgroups (bijection over grid.x).
+    /// Kill: `DARKBLOOM_QWEN4_ACCEL_TAIL_NAX_FIRST=0`.
+    static let naxFirst = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_ACCEL_TAIL_NAX_FIRST")
 
     // MARK: Tables
 
@@ -143,7 +146,7 @@ enum Qwen4ExpAccelTail {
             // One threadgroup for each piece of work: at most (S + 3 * 256) / 4 packets of 16 pieces, and a tile has no more
             // than the packets of its rows would.
             main: mainKernel.prepare(
-                template: [("VEC", tables.columnsPerLane)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
+                template: [("VEC", tables.columnsPerLane), ("NAX_FIRST", naxFirst ? 1 : 0)], grid: (64 * 4 * (s + 768), 1, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[s, 2048]], outputDTypes: [.bfloat16]),
             tables: tables)
     }
@@ -231,16 +234,26 @@ enum Qwen4ExpAccelTail {
             const Real d = ((1.0f + 0x1p-6f) * 0x1p-25f) * run[c];       // the norms in the table are in halves
             const Word a = Word(tot[c] - d), b = Word(tot[c] + d);
             const Flags same = a == b && isfinite(d) && isfinite(a) && abs(tot[c]) > 0x1p-60f;
-            *(device Word*)(yp + uint(slot[r]) * 2048u + n0 + n) = Word(Real(a) * float(scores[slot[r]]));
-            _Pragma("clang loop unroll(full)")
-            for (uint i = 0; i < uint(VEC); ++i)
-              if (!same[i]) open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+            const uint sl = uint(slot[r]);
+            const float sc = float(scores[sl]);
+            const uint dst = sl * 2048u + n0 + n;
+            if (all(same)) {
+              *(device Word*)(yp + dst) = Word(Real(a) * sc);
+            } else {
+              _Pragma("clang loop unroll(full)")
+              for (uint i = 0; i < uint(VEC); ++i) {
+                if (same[i]) yp[dst + i] = bfloat(float(a[i]) * sc);
+                else open[atomic_fetch_add_explicit(tally, 1u, memory_order_relaxed) & 1023u] = ushort(r * uint(NT) + n + i);
+              }
+            }
           }
-          threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);   // yp: an open value is written again below, by another thread
+          threadgroup_barrier(mem_flags::mem_threadgroup);   // single-writer yp on hot path: no device fence needed unless !placed fallback
           // Four open values at a time, in the packets' order: fours, the fours of a lane, scale and bias, 32 lanes.
           const uint seen = atomic_load_explicit(tally, memory_order_relaxed);
           const bool every = (seen >> 31) != 0u;
           const uint total = every ? own * uint(NT) : seen;
+          if (total == 0u) return;
+          if (every) threadgroup_barrier(mem_flags::mem_device);
           _Pragma("clang loop unroll(disable)")
           for (uint k = sid * 4u; k < total; k += 8u) {
             float acc[4]; uint to[4]; float score[4];
@@ -368,11 +381,12 @@ enum Qwen4ExpAccelTail {
         // The routed down projection: the packets of the experts with few slots, then the tiles of the busy ones, in one list of work items.
         // A packet has 16 items of 128 outputs (64 for each SIMD group), a tile of 16 rows 32 items of 64 outputs; a tile of 32 rows is two of 16.
         const uint lane = thread_index_in_simdgroup, sid = simdgroup_index_in_threadgroup;
-        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], ALL = P + (wide + tile_count[1]) * 32u;
+        const uint P = count2[0] * 16u, wide = 2u * tile_count[0], T = (wide + tile_count[1]) * 32u, ALL = P + T;
         // One threadgroup an item. 4 (8 W + 768) threadgroups cover every route: 256 experts of up to R - 1 <= 15 slots beside the tiles make at most
         // (8 W + 3 * 256) / 4 packets, and a tile has no more items than the packets of its rows.
-        const uint at = threadgroup_position_in_grid.x;
-        if (at >= ALL) return;
+        const uint physical = threadgroup_position_in_grid.x;
+        if (physical >= ALL) return;
+        const uint at = NAX_FIRST ? (physical < T ? P + physical : physical - T) : physical;
         if (at < P) {
           // one strip of outputs over up to 64 packets, then the next strip
           const uint band = at / 1024u, in = at % 1024u, size = min(64u, count2[0] - 64u * band), job = 64u * band + in % size, part = in / size;
